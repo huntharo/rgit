@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     num::NonZeroU32,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use rgit_kernel::{oid::HashKind, refname::validate_refname};
@@ -599,7 +599,21 @@ fn fetch_with_heads(
     }
     let bundle_enabled = match options.bundle_uri {
         Some(enabled) => enabled,
-        None => repo.config_bool("transfer.bundleuri")?.unwrap_or(false),
+        None => match &stack {
+            Some(settings) => settings
+                .iter()
+                .rev()
+                .map(|s| &s.entry)
+                .find(|e| {
+                    e.section.as_ref() == b"transfer"
+                        && e.subsection.is_none()
+                        && e.name == b"bundleuri"
+                })
+                .map(crate::store::config::boolean)
+                .transpose()?
+                .unwrap_or(false),
+            None => repo.config_bool("transfer.bundleuri")?.unwrap_or(false),
+        },
     };
     let bundles = bundle_uri::plan(
         &mut peer,
@@ -1424,7 +1438,7 @@ pub struct CloneReference<'a> {
 /// An opened reference repository: its absolute object directory and the
 /// commits its refs name, offered to the peer as haves.
 struct Borrowed {
-    objects: Vec<u8>,
+    objects: PathBuf,
     tips: BTreeSet<rgit_kernel::oid::Oid>,
 }
 
@@ -1438,10 +1452,17 @@ fn install_references(
         // The clone is still private, so the alternates file needs no lock
         // against other writers; it is synced before any object depends on it.
         let mut contents = Vec::new();
-        for opened in borrowed {
-            contents.extend(crate::store::alternates::quote(&opened.objects));
+        let mut seen = BTreeSet::new();
+        for opened in &borrowed {
+            // Compare canonical native paths before encoding them for the file.
+            if !seen.insert(opened.objects.as_path()) {
+                continue;
+            }
+            contents.extend(crate::store::alternates::quote(
+                opened.objects.as_os_str().as_encoded_bytes(),
+            ));
             contents.push(b'\n');
-            reference_haves.extend(opened.tips);
+            reference_haves.extend(&opened.tips);
         }
         let objects = repo.inner.shared().sub(b"objects")?;
         if objects.mkdir(b"info")? {
@@ -1457,7 +1478,7 @@ fn install_references(
 /// Why a `--reference` repository could not be used, with its cause.
 #[derive(Debug)]
 struct ReferenceError {
-    path: std::path::PathBuf,
+    path: PathBuf,
     source: Error,
 }
 
@@ -1510,6 +1531,15 @@ fn open_reference_inner(
             "reference repository object format differs from remote",
         ));
     }
+    if !shallow::read(&repo, repo.inner.shared())?.is_empty() {
+        return Err(Error::Protocol(
+            "cannot use a shallow repository as a reference",
+        ));
+    }
+    borrow_store(&repo, options)
+}
+
+fn borrow_store(repo: &Repository, options: &Options) -> Result<Borrowed, Error> {
     let objects = repo.inner.common_dir().join("objects").canonicalize()?;
     let db = repo.inner.local_object_database()?;
     let mut reader = crate::store::odb::ReadSession::new(&db);
@@ -1526,10 +1556,7 @@ fn open_reference_inner(
             tips.insert(peeled);
         }
     }
-    Ok(Borrowed {
-        objects: objects.as_os_str().as_encoded_bytes().to_vec(),
-        tips,
-    })
+    Ok(Borrowed { objects, tips })
 }
 
 pub fn clone(
@@ -1571,21 +1598,112 @@ pub fn clone_with(
 
 /// Explicit overrides for clone defaults inferred from the source and depth.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct CloneMode {
+pub struct CloneMode<'a> {
+    pub shared: bool,
+    pub origin: Option<&'a [u8]>,
+    pub revision: Option<&'a [u8]>,
+    pub reject_shallow: Option<bool>,
+    pub config: &'a [std::ffi::OsString],
     /// A bare clone mapping all advertised refs to the same local names.
     pub mirror: bool,
     pub local: Option<bool>,
     pub single_branch: Option<bool>,
 }
 
+fn clone_config(entries: &[crate::store::config::Entry]) -> Result<Vec<u8>, Error> {
+    use write::config::{assignment, header};
+    let mut config_append = b"\n".to_vec();
+    for entry in entries {
+        if let Some(reason) = super::config_refusal(entry) {
+            return Err(reason.into());
+        }
+        match (entry.section.as_ref(), entry.name.as_slice()) {
+            (b"core", b"bare" | b"worktree" | b"repositoryformatversion")
+            | (b"extensions" | b"include" | b"includeif", _)
+            | (b"remote", b"url" | b"pushurl" | b"promisor" | b"partialclonefilter")
+            | (b"fetch" | b"transfer", b"fsckobjects") => {
+                return Err(Error::Protocol("unsupported clone configuration"));
+            }
+            _ => {}
+        }
+        config_append.extend(header(&entry.section, entry.subsection.as_deref())?);
+        config_append.extend_from_slice(b"\n\t");
+        config_append.extend(assignment(
+            &entry.name,
+            entry.value.as_deref().unwrap_or(b"true"),
+        )?);
+        config_append.push(b'\n');
+    }
+    Ok(config_append)
+}
+
+fn revision_target(announced: &RemoteRefs, name: &[u8]) -> Result<RemoteRef, Error> {
+    let short = |prefix: &[u8]| {
+        announced
+            .refs
+            .iter()
+            .find(|r| r.name.strip_prefix(prefix) == Some(name) && r.id.is_some())
+    };
+    if let Some(found) = short(b"")
+        .or_else(|| short(b"refs/tags/"))
+        .or_else(|| short(b"refs/heads/"))
+    {
+        return Ok(RemoteRef {
+            name: found.name.clone(),
+            id: found.id,
+            symref_target: None,
+            peeled: found.peeled,
+        });
+    }
+    let id = ObjectId::from_hex(name)
+        .ok()
+        .filter(|id| id.kind() == announced.object_format)
+        .ok_or(Error::Protocol("requested clone revision not advertised"))?;
+    // A raw want has no corresponding advertised ref name for ref-in-want.
+    Ok(RemoteRef {
+        name: Vec::new(),
+        id: Some(id),
+        symref_target: None,
+        peeled: None,
+    })
+}
+
 pub fn clone_with_mode(
     remote: &[u8],
     destination: &Path,
     clone: CloneOptions<'_>,
-    mode: CloneMode,
+    mode: CloneMode<'_>,
     options: &Options,
 ) -> Result<Repository, Error> {
     refuse_incoming_object_checks(None, options)?;
+    if mode.revision.is_some() && (clone.branch.is_some() || mode.mirror) {
+        return Err(Error::Protocol("revision conflicts with branch or mirror"));
+    }
+    let settings = super::config_stack(None, options)?.unwrap_or_default();
+    let extra = mode
+        .config
+        .iter()
+        .map(|pair| crate::store::config_stack::pair(pair.as_encoded_bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut config_append = clone_config(&extra)?;
+    let entries = settings.iter().map(|s| &s.entry).chain(&extra);
+    let setting = |name: &[u8]| {
+        entries
+            .clone()
+            .rfind(|e| e.section.as_ref() == b"clone" && e.subsection.is_none() && e.name == name)
+    };
+    let origin = mode
+        .origin
+        .or_else(|| setting(b"defaultremotename").and_then(|e| e.value.as_deref()))
+        .unwrap_or(b"origin");
+    let tracking = tracking_prefix(origin)?;
+    let reject_shallow = match mode.reject_shallow {
+        Some(value) => value,
+        None => setting(b"rejectshallow")
+            .map(crate::store::config::boolean)
+            .transpose()?
+            .unwrap_or(false),
+    };
     let filter = clone.filter.map(Filter::parse).transpose()?;
     let explicit_bundle = clone.bundle_uri.map(bundle_uri::validate).transpose()?;
     let super::Approved {
@@ -1605,6 +1723,8 @@ pub fn clone_with_mode(
             .single_branch
             .unwrap_or(clone.single_branch || depth != Depth::Keep);
     let copy_local_pack = (mode.local != Some(false)
+        && mode.revision.is_none()
+        && !mode.shared
         && depth == Depth::Keep
         && !single
         && filter.is_none()
@@ -1637,6 +1757,14 @@ pub fn clone_with_mode(
         return Err(Error::Protocol("shallow clone requires Git protocol v2"));
     }
     let mut borrowed = Vec::new();
+    if let Peer::Local(source, _) = &peer {
+        if reject_shallow && !shallow::read(source, source.inner.shared())?.is_empty() {
+            return Err(Error::Protocol("source repository is shallow"));
+        }
+        if mode.shared && mode.local != Some(false) && !url.starts_with(b"file:") {
+            borrowed.push(borrow_store(source, options)?);
+        }
+    }
     for reference in clone.references {
         match open_reference(reference, announced.object_format, options) {
             Ok(opened) => borrowed.push(opened),
@@ -1647,7 +1775,19 @@ pub fn clone_with_mode(
     let bundles = bundle_uri::plan(
         &mut peer,
         explicit_bundle,
-        options.bundle_uri.unwrap_or(false),
+        match options.bundle_uri {
+            Some(enabled) => enabled,
+            None => entries
+                .clone()
+                .rfind(|e| {
+                    e.section.as_ref() == b"transfer"
+                        && e.subsection.is_none()
+                        && e.name == b"bundleuri"
+                })
+                .map(crate::store::config::boolean)
+                .transpose()?
+                .unwrap_or(false),
+        },
         filter.as_ref(),
     )?;
     if !bundles.is_empty() && depth != Depth::Keep {
@@ -1657,7 +1797,29 @@ pub fn clone_with_mode(
         .refs
         .iter()
         .find(|reference| reference.name == b"HEAD");
-    let default_branch = head.and_then(|reference| reference.symref_target.as_deref());
+    // Bundles and detached sources can omit symref metadata. Git
+    // infers a branch only if it points at the advertised HEAD.
+    let default_branch = head.and_then(|head| {
+        head.symref_target.as_deref().or_else(|| {
+            let id = head.id?;
+            let preferred = entries
+                .clone()
+                .rfind(|e| e.section.as_ref() == b"init" && e.name == b"defaultbranch")
+                .and_then(|e| e.value.as_deref())
+                .unwrap_or(b"master");
+            announced
+                .refs
+                .iter()
+                .filter(|r| r.id == Some(id))
+                .filter_map(|r| {
+                    r.name
+                        .strip_prefix(b"refs/heads/")
+                        .map(|short| (short, r.name.as_slice()))
+                })
+                .min_by_key(|(short, _)| (*short != preferred, *short != b"master"))
+                .map(|(_, full)| full)
+        })
+    });
     if let (Some(branch), Some(head)) = (default_branch, head)
         && announced
             .refs
@@ -1670,7 +1832,13 @@ pub fn clone_with_mode(
             "remote HEAD disagrees with its advertised branch",
         ));
     }
-    let selected = if let Some(name) = clone.branch {
+    let revision = mode
+        .revision
+        .map(|name| revision_target(&announced, name))
+        .transpose()?;
+    let selected = if let Some(target) = &revision {
+        Some(target)
+    } else if let Some(name) = clone.branch {
         Some(
             [b"refs/heads/".as_slice(), b"refs/tags/".as_slice()]
                 .into_iter()
@@ -1688,7 +1856,9 @@ pub fn clone_with_mode(
     } else {
         head
     };
-    let branch = if clone.branch.is_some() {
+    let branch = if mode.revision.is_some() {
+        None
+    } else if clone.branch.is_some() {
         selected
             .filter(|r| r.name.starts_with(b"refs/heads/"))
             .map(|r| r.name.as_slice())
@@ -1698,11 +1868,11 @@ pub fn clone_with_mode(
     let initial = branch
         .and_then(|name| name.strip_prefix(b"refs/heads/"))
         .unwrap_or(b"master");
-    let checkout_id = selected.and_then(|reference| reference.peeled.or(reference.id));
+    let mut checkout_id = selected.and_then(|reference| reference.peeled.or(reference.id));
 
     use write::config::{assignment, header};
     let configured_url = match (&peer, super::local::path(&url)?) {
-        (Peer::Local(_, _), Some(path)) if path.is_relative() => {
+        (Peer::Local(_, _) | Peer::Bundle(..), Some(path)) if path.is_relative() => {
             let base = options
                 .directory
                 .clone()
@@ -1715,8 +1885,38 @@ pub fn clone_with_mode(
         }
         _ => url,
     };
-    let mut config_append = b"\n".to_vec();
-    config_append.extend(header(b"remote", Some(b"origin"))?);
+    let mut extra_fetch = BTreeMap::new();
+    for entry in entries.filter(|e| {
+        e.section.as_ref() == b"remote"
+            && e.subsection.as_deref() == Some(origin)
+            && e.name == b"fetch"
+    }) {
+        let spec = FetchSpec::parse(
+            entry.value.as_deref().unwrap_or_default(),
+            announced.object_format,
+        )?;
+        let target = spec
+            .target
+            .ok_or(Error::Protocol("clone fetch mapping needs a destination"))?;
+        for reference in &announced.refs {
+            if let Some(id) = reference.id
+                && let Some(part) = spec.capture(&reference.name)
+            {
+                let destination = substitute(target, part);
+                validate_refname(&destination).map_err(crate::Error::from)?;
+                if extra_fetch
+                    .insert(destination, (id, reference))
+                    .is_some_and(|(prior, _)| prior != id)
+                {
+                    return Err(Error::Protocol("conflicting clone fetch mappings"));
+                }
+                if extra_fetch.len() > super::wire::MAX_REFS {
+                    return Err(Error::Protocol("too many clone fetch mappings"));
+                }
+            }
+        }
+    }
+    config_append.extend(header(b"remote", Some(origin))?);
     config_append.push(b'\n');
     let append = |config: &mut Vec<u8>, name: &[u8], value: &[u8]| -> Result<(), Error> {
         config.push(b'\t');
@@ -1728,24 +1928,24 @@ pub fn clone_with_mode(
     if mode.mirror {
         append(&mut config_append, b"fetch", b"+refs/*:refs/*")?;
         append(&mut config_append, b"mirror", b"true")?;
-    } else if !clone.bare {
+    } else if !clone.bare && mode.revision.is_none() {
         if !single {
             append(
                 &mut config_append,
                 b"fetch",
-                b"+refs/heads/*:refs/remotes/origin/*",
+                &[b"+refs/heads/*:", tracking.as_slice(), b"*"].concat(),
             )?;
         } else if let Some(branch) = branch {
             append(
                 &mut config_append,
                 b"fetch",
-                &[b"+", branch, b":refs/remotes/origin/", initial].concat(),
+                &[b"+", branch, b":", &tracking, initial].concat(),
             )?;
         }
         if let Some(branch) = branch {
             config_append.extend(header(b"branch", Some(initial))?);
             config_append.push(b'\n');
-            append(&mut config_append, b"remote", b"origin")?;
+            append(&mut config_append, b"remote", origin)?;
             append(&mut config_append, b"merge", branch)?;
         }
     }
@@ -1779,7 +1979,7 @@ pub fn clone_with_mode(
     let borrows = !borrowed.is_empty();
     let reference_haves = install_references(&repo, borrowed)?;
     let root = preflight(&repo)?;
-    let mut haves = bundle_uri::seed(&repo, &root, bundles, options, Some(b"origin"))?;
+    let mut haves = bundle_uri::seed(&repo, &root, bundles, options, Some(origin))?;
     haves.extend(reference_haves);
     let mut refs = Vec::new();
     let mut optional_tags = Vec::new();
@@ -1794,8 +1994,12 @@ pub fn clone_with_mode(
             },
         );
     };
-    let tracking = tracking_prefix(b"origin")?;
-    for reference in &announced.refs {
+    let advertised = if revision.is_some() {
+        &[][..]
+    } else {
+        &announced.refs[..]
+    };
+    for reference in advertised {
         let Some(new) = reference.id else { continue };
         if mode.mirror && reference.name.starts_with(b"refs/") {
             set(reference.name.clone(), new);
@@ -1824,6 +2028,26 @@ pub fn clone_with_mode(
             refs.push(reference);
         }
     }
+    if let Some(reference) = &revision {
+        refs.push(reference);
+    }
+    for (name, (id, reference)) in extra_fetch {
+        if let Some(edit) = updates.get(&name) {
+            if !matches!(edit.action, RefAction::Set(prior) if prior == id) {
+                return Err(Error::Protocol("conflicting clone fetch mappings"));
+            }
+            continue;
+        }
+        updates.insert(
+            name.clone(),
+            RefEdit {
+                name,
+                action: RefAction::Set(id),
+                expected: RefExpectation::MustNotExist,
+            },
+        );
+        refs.push(reference);
+    }
     receive(
         &repo,
         &mut peer,
@@ -1833,21 +2057,29 @@ pub fn clone_with_mode(
             optional_tags,
             updates,
             depth,
-            update_shallow: true,
-            filter: filter.as_ref().map(|filter| (filter, b"origin".as_slice())),
+            update_shallow: !reject_shallow || depth != Depth::Keep,
+            filter: filter.as_ref().map(|filter| (filter, origin)),
             haves,
             copy_local_pack,
             log: None,
         },
     )?;
+    if (revision.is_some() || matches!(peer, Peer::Bundle(..)))
+        && let Some(id) = checkout_id
+    {
+        let db = repo.inner.local_object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
+        checkout_id = Some(reader.peel(id.oid(), None)?.0.into());
+    }
     if !clone.bare
+        && mode.revision.is_none()
         && head.is_some_and(|reference| reference.id.is_some())
         && let Some(default) = default_branch
         && (!single || branch == Some(default))
         && let Some(short) = default.strip_prefix(b"refs/heads/")
     {
         let target = [&tracking[..], short].concat();
-        repo.edit_symbolic_ref(b"refs/remotes/origin/HEAD", Some(&target), None)?;
+        repo.edit_symbolic_ref(&[&tracking[..], b"HEAD"].concat(), Some(&target), None)?;
     }
     if branch.is_none()
         && let Some(head) = checkout_id
@@ -1962,9 +2194,22 @@ fn receive(
             .any(|name| name.starts_with(b"refs/heads/"));
     let common = repo.inner.shared();
     let previous = shallow::read(repo, common)?;
-    let destination = (!previous.is_empty() || !plan.haves.is_empty())
-        .then(|| repo.inner.local_object_database())
-        .transpose()?;
+    if let Peer::Bundle(_, header, _) = &*peer {
+        if plan.depth != Depth::Keep || !previous.is_empty() || plan.filter.is_some() {
+            return Err(Error::Protocol("bundle transfer requires complete history"));
+        }
+        let db = repo.inner.local_object_database()?;
+        for id in &header.prerequisites {
+            cancel.check()?;
+            if db.read(id.oid())?.kind != rgit_kernel::oid::ObjectKind::Commit {
+                return Err(Error::Protocol("bundle prerequisite must be a commit"));
+            }
+        }
+    }
+    let destination =
+        (!previous.is_empty() || !plan.haves.is_empty() || matches!(peer, Peer::Bundle(..)))
+            .then(|| repo.inner.local_object_database())
+            .transpose()?;
     let mut available = shallow::Boundaries::new();
     if let Some(db) = &destination {
         let mut reader = crate::store::odb::ReadSession::new(db);

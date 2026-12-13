@@ -152,9 +152,9 @@ pub(crate) struct AddArgs {
     pub no_warn_embedded_repo: bool,
     #[arg(short, long, conflicts_with_all = ["update", "all", "force"])]
     pub patch: bool,
-    #[arg(short = 'u', long, overrides_with = "all")]
+    #[arg(short = 'u', long, conflicts_with = "all")]
     pub update: bool,
-    #[arg(short = 'A', long, overrides_with = "update")]
+    #[arg(short = 'A', long)]
     pub all: bool,
     #[arg(short, long)]
     pub force: bool,
@@ -162,13 +162,20 @@ pub(crate) struct AddArgs {
     /// `-u`).
     #[arg(long, conflicts_with = "patch")]
     pub renormalize: bool,
+    #[arg(long, value_parser=["+x", "-x"], allow_hyphen_values=true, conflicts_with="patch")]
+    pub chmod: Option<String>,
+    #[arg(long, conflicts_with_all=["patch","all","update","intent_to_add","renormalize"])]
+    pub resolved: bool,
+    #[arg(short, long)]
+    pub verbose: bool,
+    #[arg(long, overrides_with = "no_ignore_errors", conflicts_with = "patch")]
+    pub ignore_errors: bool,
+    #[arg(long, overrides_with = "ignore_errors")]
+    pub no_ignore_errors: bool,
     #[command(flatten)]
     pub file: crate::PathspecFile,
     #[arg(short = 'n', long)]
     pub dry_run: bool,
-    #[arg(required_unless_present_any = [
-        "update", "all", "patch", "renormalize", "pathspec_from_file", "pathspec_file_nul",
-    ])]
     pub paths: Vec<OsString>,
 }
 

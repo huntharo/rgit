@@ -319,7 +319,20 @@ impl Repository {
         let common = self.common_anchor()?;
         let mut objects = InspectionObjects::new(self, &common)?;
         let mut shown = Vec::new();
-        let mut id = self.resolve(revision)?;
+        let mut id =
+            if let Some(spec) = revision.strip_prefix(b":").filter(|s| !s.starts_with(b"/")) {
+                let (stage, path) = match spec {
+                    [digit @ b'0'..=b'3', b':', path @ ..] => (u32::from(*digit - b'0'), path),
+                    _ => (0, spec),
+                };
+                self.index_entries()?
+                    .into_iter()
+                    .find(|row| row.stage == stage && row.path == path)
+                    .ok_or_else(|| Error::MissingDiffPath(path.to_vec()))?
+                    .id
+            } else {
+                self.resolve(revision)?
+            };
         let mut label = revision.to_vec();
         for _ in 0..64 {
             let (kind, data) = objects.read(id)?;

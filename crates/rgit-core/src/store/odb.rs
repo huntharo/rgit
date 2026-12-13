@@ -38,7 +38,11 @@ impl Repository {
     }
 
     pub(crate) fn raw_object_database(&self) -> Result<ObjectDatabase, Error> {
-        let mut db = self.local_object_database()?;
+        let mut db = if self.read_alternates.is_empty() {
+            self.local_object_database()?
+        } else {
+            ObjectDatabase::open_with(self.shared(), self.format().hash, &self.read_alternates)?
+        };
         if crate::transport::promisor::configured(self) {
             db.promisor = Some(Box::new(self.clone()));
         }
@@ -65,8 +69,16 @@ pub struct ObjectDatabase {
 
 impl ObjectDatabase {
     pub(crate) fn open(shared: &Anchor, kind: HashKind) -> Result<Self, Error> {
+        Self::open_with(shared, kind, &[])
+    }
+
+    fn open_with(
+        shared: &Anchor,
+        kind: HashKind,
+        paths: &[std::path::PathBuf],
+    ) -> Result<Self, Error> {
         let mut db = Self::own(shared.sub(b"objects")?, kind);
-        db.alternates = alternates::load(&db.objects)?
+        db.alternates = alternates::load_with(&db.objects, paths)?
             .into_iter()
             .map(|objects| Arc::new(Self::own(objects, kind)))
             .collect();

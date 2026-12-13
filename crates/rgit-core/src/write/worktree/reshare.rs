@@ -216,6 +216,158 @@ impl LocalRepository {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl LocalRepository {
+    /// The same byte and metadata proof protects both manual and sampled repairs.
+    fn verify_member(
+        &self,
+        wt: &Anchor,
+        member: &Member,
+        uid: u32,
+    ) -> Result<Result<Oid, &'static str>, Error> {
+        let Ok((file, opened)) = wt.open_read(&member.path) else {
+            return Ok(Err("changed during reshare"));
+        };
+        if !same_state(&opened, &member.meta) {
+            return Ok(Err("changed during reshare"));
+        }
+        let details = crate::fsx::cow_details(&file)?;
+        let reason = if details.links > 1 {
+            Some("hard-linked")
+        } else if details.uid != uid {
+            Some("owned by another user")
+        } else if details.flags != 0 {
+            Some("file flags set")
+        } else if crate::fsx::has_user_attributes(&file)? {
+            Some("extended attributes set")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Ok(Err(reason));
+        }
+        let Some(bytes) = read_image(&file, member.meta.len)? else {
+            return Ok(Err("changed during reshare"));
+        };
+        if wt
+            .lstat(&member.path)?
+            .is_none_or(|meta| !same_state(&meta, &member.meta))
+        {
+            return Ok(Err("changed during reshare"));
+        }
+        let digest = super::super::hash_object(self.hash(), crate::ObjectKind::Blob, &bytes)?.oid();
+        if digest != member.leaf.oid && !member.matches_converted(bytes)? {
+            return Ok(Err("modified"));
+        }
+        Ok(Ok(digest))
+    }
+
+    /// Repair only this checkout. Other worktrees (including local origins)
+    /// are read-only donors, subject to the checkout pin and index budget.
+    pub(in crate::write) fn reshare_checkout(&self, donors: &cow::Donors) -> Result<(), Error> {
+        let wt = self.workdir()?;
+        let index_lock = LockFile::acquire_at(&self.git, b"index")?;
+        // An add may have completed since projection. Never publish an index
+        // from the sample, or even refresh stat rows over concurrent staging.
+        let snapshot = IndexSnapshot::read(&self.git)?;
+        let state = snapshot.decode(self)?;
+        let lock = LockFile::acquire_at(&self.common, cow::LEDGER)?;
+        let mut records = ledger::load(&self.common)?;
+        if !cow::probe::clones(wt)? || !cow::probe::exchanges(wt)? {
+            return Ok(());
+        }
+        let uid = crate::fsx::current_owner()?;
+        let repo = crate::Repository {
+            inner: self.store.clone(),
+        };
+        let config = Config::read(&repo.inner).ok().map(Config::for_diff);
+        let mut attributes = AttributeCache::default();
+        snapshot.confirm(&self.git)?;
+        for entry in state.entries {
+            if entry.stage != 0
+                || entry.assume_valid
+                || entry.skip_worktree
+                || entry.intent_to_add
+                || !matches!(entry.mode, 0o100644 | 0o100755)
+            {
+                continue;
+            }
+            let Some(meta) = wt.lstat(&entry.path).ok().flatten() else {
+                continue;
+            };
+            if meta.kind
+                != (Kind::File {
+                    executable: entry.mode == 0o100755,
+                })
+                || meta.len == 0
+                || meta.len > FILE_LIMIT
+            {
+                continue;
+            }
+            let leaf = super::super::switch::Leaf {
+                mode: entry.mode,
+                oid: entry.id.oid(),
+            };
+            let target = Member {
+                tree: 0,
+                conversion: Clean::for_path(&repo, config, &mut attributes, &entry.path),
+                path: entry.path,
+                leaf,
+                meta,
+            };
+            let mut verified = None;
+            donors.find(&target.path, leaf, meta.len, |root, donor| {
+                if donor.meta.id.volume != meta.id.volume || donor.meta.id == meta.id {
+                    return Ok(None);
+                }
+                let lineage = records
+                    .get(&ledger::key(donor.meta.id))
+                    .filter(|r| r.fresh(&donor.meta))
+                    .map_or(donor.meta.id, |r| r.lineage);
+                if records
+                    .get(&ledger::key(meta.id))
+                    .is_some_and(|r| r.fresh(&meta) && r.lineage == lineage)
+                {
+                    return Ok(Some(()));
+                }
+                let digest = match verified {
+                    Some(digest) => digest,
+                    None => {
+                        let Ok(digest) = self.verify_member(wt, &target, uid)? else {
+                            return Ok(Some(()));
+                        };
+                        verified = Some(digest);
+                        digest
+                    }
+                };
+                // The private donor clone must hash to this exact verified
+                // target image, including any conversion or LFS hydration.
+                index_lock.confirm_ownership()?;
+                lock.confirm_ownership()?;
+                match self.replace_with_clone(
+                    wt,
+                    &target,
+                    root,
+                    &target.path,
+                    &donor.meta,
+                    digest,
+                )? {
+                    Outcome::Shared(published) => {
+                        records.remove(&ledger::key(meta.id));
+                        for m in [&donor.meta, &published] {
+                            records.insert(ledger::key(m.id), ledger::Record::of(m, lineage));
+                        }
+                        while records.len() > ledger::RECORDS {
+                            records.pop_first();
+                        }
+                        Ok(Some(()))
+                    }
+                    Outcome::Skipped(_) => Ok(None),
+                    Outcome::Retained(_) => Ok(Some(())),
+                }
+            })?;
+        }
+        ledger::publish(lock, &records)
+    }
+
     fn reshare_engine(&self, dry_run: bool) -> Result<ReshareReport, Error> {
         let mut report = ReshareReport {
             dry_run,
@@ -227,7 +379,6 @@ impl LocalRepository {
             .then(|| LockFile::acquire_at(&self.common, cow::LEDGER))
             .transpose()?;
         let known = ledger::load(&self.common)?;
-        let hash = self.hash();
         let uid = crate::fsx::current_owner()?;
 
         let mut trees = Vec::new();
@@ -380,52 +531,13 @@ impl LocalRepository {
             for member in group {
                 let root = &trees[member.tree];
                 let path = shown(root, &member.path)?;
-                let skip = |reason| ReshareSkip {
-                    path: path.clone(),
-                    reason,
+                let digest = match self.verify_member(&root.wt, &member, uid)? {
+                    Ok(digest) => digest,
+                    Err(reason) => {
+                        report.skipped.push(ReshareSkip { path, reason });
+                        continue;
+                    }
                 };
-                let Ok((file, opened)) = root.wt.open_read(&member.path) else {
-                    report.skipped.push(skip("changed during reshare"));
-                    continue;
-                };
-                if !same_state(&opened, &member.meta) {
-                    report.skipped.push(skip("changed during reshare"));
-                    continue;
-                }
-                let details = crate::fsx::cow_details(&file)?;
-                let reason = if details.links > 1 {
-                    Some("hard-linked")
-                } else if details.uid != uid {
-                    Some("owned by another user")
-                } else if details.flags != 0 {
-                    Some("file flags set")
-                } else if details.extended_attributes {
-                    Some("extended attributes set")
-                } else {
-                    None
-                };
-                if let Some(reason) = reason {
-                    report.skipped.push(skip(reason));
-                    continue;
-                }
-                let Some(bytes) = read_image(&file, member.meta.len)? else {
-                    report.skipped.push(skip("changed during reshare"));
-                    continue;
-                };
-                if root
-                    .wt
-                    .lstat(&member.path)?
-                    .is_none_or(|meta| !same_state(&meta, &member.meta))
-                {
-                    report.skipped.push(skip("changed during reshare"));
-                    continue;
-                }
-                let digest =
-                    super::super::hash_object(hash, crate::ObjectKind::Blob, &bytes)?.oid();
-                if digest != member.leaf.oid && !member.matches_converted(bytes)? {
-                    report.skipped.push(skip("modified"));
-                    continue;
-                }
                 verified
                     .entry(digest)
                     .or_default()
@@ -507,7 +619,14 @@ impl LocalRepository {
             let donor_tree = &trees[donor.tree];
             let target_tree = &trees[target.tree];
             let path = shown(target_tree, &target.path)?;
-            match self.replace_with_clone(target_tree, &target, donor_tree, &donor, digest)? {
+            match self.replace_with_clone(
+                &target_tree.wt,
+                &target,
+                &donor_tree.wt,
+                &donor.path,
+                &donor.meta,
+                digest,
+            )? {
                 Outcome::Shared(meta) => {
                     fresh_records.insert(ledger::key(meta.id), ledger::Record::of(&meta, lineage));
                     report.shared.push(ReshareItem {
@@ -591,14 +710,15 @@ impl LocalRepository {
 
     fn replace_with_clone(
         &self,
-        target_tree: &Tree,
+        target_tree: &Anchor,
         target: &Member,
-        donor_tree: &Tree,
-        donor: &Member,
+        donor_tree: &Anchor,
+        donor_path: &[u8],
+        donor_meta: &Meta,
         digest: Oid,
     ) -> Result<Outcome, Error> {
         let hash = self.hash();
-        let (parent, leaf) = split(&target_tree.wt, &target.path)?;
+        let (parent, leaf) = split(target_tree, &target.path)?;
         let temp = [
             PREFIX,
             super::super::object::unique_suffix().as_bytes(),
@@ -606,10 +726,10 @@ impl LocalRepository {
             &digest.to_hex()?,
         ]
         .concat();
-        let Ok((source, observed)) = donor_tree.wt.open_read(&donor.path) else {
+        let Ok((source, observed)) = donor_tree.open_read(donor_path) else {
             return Ok(Outcome::Skipped("donor changed during reshare"));
         };
-        if !same_state(&observed, &donor.meta) {
+        if !same_state(&observed, donor_meta) {
             return Ok(Outcome::Skipped("donor changed during reshare"));
         }
         let (current, current_meta) = parent.open_read(&leaf)?;

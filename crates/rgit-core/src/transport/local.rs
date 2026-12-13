@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -31,6 +31,7 @@ pub(super) enum Peer<'a> {
         Option<wire::Protocol>,
     ),
     Local(Box<Repository>, &'a Cancellation),
+    Bundle(File, Box<crate::bundle::BundleHeader>, &'a Cancellation),
 }
 
 pub(super) struct FetchRequest<'a> {
@@ -72,6 +73,26 @@ impl<'a> Peer<'a> {
             .directory
             .as_deref()
             .map_or(path.clone(), |base| base.join(&path));
+        // A plain file can be a bundle. Keep the header and pack on the
+        // same open handle, even if the pathname is replaced during fetch.
+        if !url.starts_with(b"file:")
+            && let (Some(parent), Some(leaf)) = (path.parent(), path.file_name())
+        {
+            use crate::fsx::{Anchor, Kind, Root};
+            let dir = Anchor::open(&std::path::absolute(parent)?, Root::Worktree)?;
+            let leaf = leaf.as_encoded_bytes();
+            if dir
+                .lstat(leaf)?
+                .is_some_and(|meta| matches!(meta.kind, Kind::File { .. }))
+            {
+                let (mut file, _) = dir.open_read(leaf)?;
+                let header = crate::bundle::BundleHeader::read(&mut file)?;
+                if header.heads.len() > wire::MAX_REFS || header.filter.is_some() {
+                    return Err(Error::Protocol("unsupported filtered or oversized bundle"));
+                }
+                return Ok(Self::Bundle(file, Box::new(header), &options.cancellation));
+            }
+        }
         let repo = Repository {
             inner: store::Repository::open_transport(&path)?,
         };
@@ -83,7 +104,7 @@ impl<'a> Peer<'a> {
     pub(super) fn cancel(&self) -> &'a Cancellation {
         match self {
             Self::Network(connection, ..) => connection.cancel(),
-            Self::Local(_, cancel) => cancel,
+            Self::Local(_, cancel) | Self::Bundle(_, _, cancel) => cancel,
         }
     }
 
@@ -100,6 +121,25 @@ impl<'a> Peer<'a> {
                 })
             }
             Self::Local(repo, cancel) => list(repo, cancel),
+            Self::Bundle(_, header, _) => {
+                if filter {
+                    return Err(Error::FilterUnsupported);
+                }
+                Ok(RemoteRefs {
+                    object_format: header.heads[0].id.kind(),
+                    refs: header
+                        .heads
+                        .iter()
+                        .rev()
+                        .map(|r| RemoteRef {
+                            name: r.name.clone(),
+                            id: Some(r.id),
+                            peeled: None,
+                            symref_target: None,
+                        })
+                        .collect(),
+                })
+            }
         };
         self.cancel().finish(result)
     }
@@ -111,7 +151,8 @@ impl<'a> Peer<'a> {
     pub(super) fn bundle_uris(&mut self) -> Result<Vec<Vec<u8>>, Error> {
         match self {
             Self::Network(connection, policy, _) => wire::bundle_uris(connection, policy),
-            Self::Local(_, _) => Ok(Vec::new()),
+            Self::Local(repo, _) => Ok(super::bundle_uri::advertised(repo)?.unwrap_or_default()),
+            Self::Bundle(..) => Ok(Vec::new()),
         }
     }
 
@@ -156,6 +197,17 @@ impl<'a> Peer<'a> {
                     wire::fetch(connection, policy, *discovery, plan, !tags.is_empty(), out)?;
                 Ok(FetchedPack {
                     boundaries,
+                    index: None,
+                })
+            }
+            Self::Bundle(file, _, cancel) => {
+                cancel.check()?;
+                let size = std::io::copy(&mut file.take(wire::MAX_STREAM_PACK + 1), out)?;
+                if size > wire::MAX_STREAM_PACK {
+                    return Err(Error::Protocol("bundle exceeds pack limit"));
+                }
+                Ok(FetchedPack {
+                    boundaries: Boundaries::new(),
                     index: None,
                 })
             }

@@ -74,7 +74,7 @@ fn open_session(
     } else {
         variant
     };
-    let upload = service == SshService::Upload;
+    let protocol = target.protocol_parameter(service);
     let mut command = Command::new(ssh_program(&program)?);
     command
         .args(options)
@@ -82,12 +82,12 @@ fn open_session(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .env_remove("GIT_PROTOCOL");
-    if upload {
-        command.env("GIT_PROTOCOL", "version=2");
+    if let Some(version) = protocol {
+        command.env("GIT_PROTOCOL", version);
     }
     match variant {
         SshVariant::Ssh | SshVariant::Riser => {
-            if upload {
+            if protocol.is_some() {
                 command.args(["-o", "SendEnv=GIT_PROTOCOL"]);
             }
             if let Some(port) = target.port() {

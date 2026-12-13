@@ -80,6 +80,37 @@ pub fn parse_missing(value: &[u8]) -> Option<bool> {
     }
 }
 
+/// Signoffs use the committer, independent of the author and trailer aliases.
+pub fn signoff(input: &[u8], who: &crate::write::Signature) -> Vec<u8> {
+    let line = [
+        b"Signed-off-by: ".as_slice(),
+        &who.name,
+        b" <",
+        &who.email,
+        b">",
+    ]
+    .concat();
+    // Git appends to a trailer block or a cherry-pick origin line. Keep
+    // existing bytes, including any nonstandard trailer separators.
+    let body = input.trim_ascii_end();
+    let last = body.rsplit(|&b| b == b'\n').next().unwrap_or_default();
+    if last == line {
+        return input.to_vec();
+    }
+    let mut result = body.to_vec();
+    if !body.is_empty() {
+        result.push(b'\n');
+        if !last.starts_with(b"(cherry picked from commit ")
+            && message_trailers(body, &Config::default()).is_empty()
+        {
+            result.push(b'\n');
+        }
+    }
+    result.extend_from_slice(&line);
+    result.push(b'\n');
+    result
+}
+
 pub struct Addition {
     pub input: Vec<u8>,
     pub rule: Rule,

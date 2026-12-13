@@ -682,6 +682,7 @@ fn push_raw(
                 Ok((updates, pack, outcomes))
             },
         ),
+        Peer::Bundle(..) => return Err(Error::Protocol("cannot push to a bundle")),
         Peer::Local(destination, _) => {
             check_receiver(&destination)?;
             if !push_options.is_empty()

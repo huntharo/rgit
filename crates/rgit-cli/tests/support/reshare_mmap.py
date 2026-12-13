@@ -123,13 +123,23 @@ def main():
         dry = reshare("--dry-run", "--verbose")
         assert f"would reshare {path} " not in dry, f"{phase}: dry run offered the edit\n{dry}"
         assert f"skipped {path}: modified" in dry, f"{phase}: dry run missed the edit\n{dry}"
-        live = reshare("--verbose")
-        assert f"reshared {path} " not in live, f"{phase}: reshare swapped the edit\n{live}"
-        assert f"skipped {path}: modified" in live, f"{phase}: reshare missed the edit\n{live}"
         tool = os.path.join(linked_root, "tool.sh")
-        assert f"reshared {tool} from " in live, f"{phase}: live run did no work\n{live}"
+        sampled = checkout == ["--sampled"]
+        if sampled:
+            initial = os.stat(tool).st_ino
+            result = subprocess.run(
+                [binary, "-C", linked_root, "switch", "--detach", "HEAD"],
+                capture_output=True, timeout=30, check=False,
+            )
+            assert result.returncode == 0, result.stderr
+            assert os.stat(tool).st_ino != initial, "automatic repair did no work"
+        else:
+            live = reshare("--verbose")
+            assert f"reshared {path} " not in live, f"{phase}: reshare swapped the edit\n{live}"
+            assert f"skipped {path}: modified" in live, f"{phase}: reshare missed the edit\n{live}"
+            assert f"reshared {tool} from " in live, f"{phase}: live run did no work\n{live}"
 
-        if checkout:
+        if checkout and not sampled:
             # Pin the edited donor while the mapping is still live (or just
             # unmapped). The recipient must get the original smudged bytes.
             destination, log = checkout

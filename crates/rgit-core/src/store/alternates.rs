@@ -34,20 +34,112 @@ pub(crate) const FILE_LIMIT: usize = 1024 * 1024;
 
 const FILE: &[u8] = b"info/alternates";
 
+impl crate::Repository {
+    /// Add caller-supplied stores to an object query only. Transport,
+    /// quarantine and publication continue to use local_object_database.
+    pub fn with_read_alternates(
+        mut self,
+        base: &Path,
+        paths: &std::ffi::OsStr,
+    ) -> Result<Self, Error> {
+        let separator = if cfg!(windows) { b';' } else { b':' };
+        let mut input = paths.as_encoded_bytes();
+        while !input.is_empty() {
+            let (entry, tail) = if let Some(rest) = input.strip_prefix(b"\"") {
+                super::attributes::unquote(rest)
+                    .ok_or(Error::Malformed("quoted alternate directory"))?
+            } else {
+                let end = input
+                    .iter()
+                    .position(|b| *b == separator)
+                    .unwrap_or(input.len());
+                (input[..end].to_vec(), &input[end..])
+            };
+            if !entry.is_empty() {
+                self.inner.read_alternates.push(resolve(base, &entry)?);
+            }
+            if tail.is_empty() {
+                break;
+            }
+            input = tail
+                .strip_prefix(&[separator])
+                .ok_or(Error::Malformed("alternate separator"))?;
+        }
+        Ok(self)
+    }
+
+    pub fn alternate_ref_tips(
+        &self,
+        directory: &Path,
+        overrides: &[std::ffi::OsString],
+    ) -> Result<Vec<crate::ObjectId>, Error> {
+        let settings = self.config_stack(directory, None, true, overrides)?;
+        let mut prefixes: &[u8] = b"";
+        for entry in settings.iter().map(|setting| &setting.entry) {
+            if super::config_stack::matches_key(entry, b"core.alternateRefsCommand")? {
+                return Err(Error::Unsupported("core.alternateRefsCommand"));
+            }
+            if super::config_stack::matches_key(entry, b"core.alternateRefsPrefixes")? {
+                prefixes = entry.value.as_deref().unwrap_or_default();
+            }
+        }
+        let mut tips = Vec::new();
+        let mut seen = HashSet::new();
+        for store in load_with(
+            &self.inner.shared().sub(b"objects")?,
+            &self.inner.read_alternates,
+        )? {
+            let path = store.display_path();
+            if path.file_name() != Some(std::ffi::OsStr::new("objects")) {
+                continue;
+            }
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            let alternate = match super::Repository::open_transport(parent) {
+                Ok(repo) => repo,
+                Err(Error::NotRepository(_)) => continue,
+                Err(err) => return Err(err),
+            };
+            for reference in alternate.reference_names_and_ids()? {
+                if (prefixes.is_empty()
+                    || prefixes
+                        .split(u8::is_ascii_whitespace)
+                        .any(|p| !p.is_empty() && reference.name.starts_with(p)))
+                    && seen.insert(crate::ObjectId::from(reference.oid))
+                {
+                    tips.push(reference.oid.into());
+                }
+            }
+        }
+        Ok(tips)
+    }
+}
+
 /// Every alternate object directory reachable from `objects`, in
 /// breadth-first order.
 pub(crate) fn load(objects: &Anchor) -> Result<Vec<Anchor>, Error> {
-    let Some(first) = read_file(objects)? else {
+    load_with(objects, &[])
+}
+
+pub(super) fn load_with(objects: &Anchor, extra: &[PathBuf]) -> Result<Vec<Anchor>, Error> {
+    let first = read_file(objects)?;
+    if first.is_none() && extra.is_empty() {
         return Ok(Vec::new());
-    };
+    }
     let mut seen = HashSet::new();
     seen.insert(identity(objects)?);
     let mut stores = Vec::new();
     let mut pending = VecDeque::new();
-    pending.push_back((objects.display_path().to_path_buf(), first, 0usize));
-    while let Some((base, contents, depth)) = pending.pop_front() {
+    let mut roots = extra.to_vec();
+    if let Some(contents) = first {
         for entry in entries(&contents) {
-            let path = resolve(&base, &entry)?;
+            roots.push(resolve(objects.display_path(), &entry)?);
+        }
+    }
+    pending.push_back((roots, 0usize));
+    while let Some((paths, depth)) = pending.pop_front() {
+        for path in paths {
             let Some(anchor) = open_store(&path)? else {
                 continue;
             };
@@ -63,7 +155,11 @@ pub(crate) fn load(objects: &Anchor) -> Result<Vec<Anchor>, Error> {
             if nested <= MAX_NESTING
                 && let Some(next) = read_file(&anchor)?
             {
-                pending.push_back((path, next, nested));
+                let children = entries(&next)
+                    .iter()
+                    .map(|entry| resolve(&path, entry))
+                    .collect::<Result<_, _>>()?;
+                pending.push_back((children, nested));
             }
             stores.push(anchor);
         }

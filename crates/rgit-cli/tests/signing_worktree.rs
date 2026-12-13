@@ -555,7 +555,10 @@ fn ssh_signing_config_overrides_and_supported_key_algorithms() -> Result {
         verified(&f.git(&["verify-tag", "signed"])?)?;
         f.git(&["tag", "-s", "-m", "git signature", "git-signed"])?;
         verified(&f.rgit(&["verify-tag", "git-signed"], 0)?)?;
-        f.rgit(&["commit", "--amend", "--no-edit", "-S"], 0)?;
+        f.rgit(
+            &["commit", "--amend", "--allow-empty", "--no-edit", "-S"],
+            0,
+        )?;
         verified(&f.git(&["verify-commit", "HEAD"])?)?;
         let head = f.git(&["rev-parse", "HEAD"])?.stdout;
         let object_count = f.git(&["count-objects", "-v"])?.stdout;
