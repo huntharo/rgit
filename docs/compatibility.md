@@ -314,10 +314,15 @@ It compares rename pairs together and emits matching file changes when a diff
 format is requested. `--pickaxe-all` retains all selected paths in a commit
 with any matching change, including changes to binary blobs. Equal subtrees are skipped by object ID and
 each distinct candidate blob is counted once per walk. `log --follow -- <path>`
-tracks one literal file starting at one commit, including exact and similar
-renames. With merges and ambiguous renames, the followed lineage or similarity
+tracks one literal file starting at one commit. When an addition has no
+rename match, the walker checks the parent tree for copy sources, including
+unchanged files. The scan counts against the history tree budget.
+With merges and ambiguous matches, the followed lineage or similarity
 score can differ from C Git. Explicit `--decorate[=short|full|no]` displays
-branch, remote-tracking, tag, stash and HEAD labels. Text patches use the
+branch, remote-tracking, tag, stash and HEAD labels. Colored headers and
+`%C(auto)%d` use the corresponding `color.decorate` slots even for short
+names. Ordinary log and show patches abbreviate index IDs with the repository
+abbreviation view. Text patches use the
 existing rgit hunk renderer and can group edits differently from C Git.
 
 `patch-id [--stable|--unstable|--verbatim]` reads Git unified patches from
@@ -2231,7 +2236,9 @@ including `--oneline` and headerless templates via `--no-commit-header`.
 
 `rev-parse` and `rev-list` accept checkout and tracking selectors, numbered
 reflogs, absolute ISO dates and message searches rooted at one commit or all
-refs. Message expressions use the bounded extended grep engine. Relative
+refs. For `@{push}`, rgit checks configured push refspecs in order and maps
+the first matching destination through the selected remote's fetch mapping.
+Message expressions use the bounded extended grep engine. Relative
 natural-language dates are outside this slice. `rev-parse --disambiguate`
 lists matching local objects. A colliding abbreviation can use an object
 kind from `core.disambiguate` or the peel operator. `--prefix` applies to
@@ -3094,7 +3101,7 @@ The source of product requirements is the
 
 ## History display and diff output
 
-`log --follow` traces one literal path across exact and similarity renames.
+`log --follow` traces one literal path across renames and copies.
 `log -S <string>` selects changes in occurrence count. `--pickaxe-regex`
 counts matches of a byte-oriented extended expression. `log -G <regex>`
 matches added and removed text lines. `--pickaxe-all` retains other changes
@@ -3295,6 +3302,11 @@ its raw diff against the first parent (root commits against the empty tree).
 It accepts the log pretty options, `-n` and paths. rgit does not require
 C Git's `--i-still-use-this` acknowledgement, but accepts it.
 
+`merge-index [-o] [-q] <program> (-a | -- <path>...)` checks literal index
+paths. Resolved paths succeed without running the program. Missing paths
+fail. Any selected conflict stage requires external execution, which rgit
+refuses before changing the index or worktree.
+
 `show-branch [--all|--remotes|--list|--merge-base|--current|--more=<n>|--no-name|
 --sha1-name|--sparse] [<ref>...]` compares up to 25 tips. Commits appear in
 graph order and output stops after the first commit common to every tip,
@@ -3356,8 +3368,11 @@ Walkers and maintenance treat registered boundaries as roots.
 `--show-notes[=<ref>]` and `--no-notes`. Default log and show layouts can
 display the default notes ref and additional `notes.displayRef` refs.
 `%N` inserts note text in custom formats. Manual notes merges leave
-resolution files in `NOTES_MERGE_WORKTREE`; use `notes merge --commit`
+resolution files in `NOTES_MERGE_WORKTREE`. Use `notes merge --commit`
 to publish or `notes merge --abort` to discard the pending merge.
+`notes add` and `notes append` clean up message input by default.
+`--no-stripspace` preserves input bytes and separates successive messages
+with a single LF. `--stripspace` restores cleanup.
 `notes get-ref` prints the effective ref. An explicit merge strategy takes
 precedence over `notes.<short-ref>.mergeStrategy`, then `notes.mergeStrategy`.
 The default is `manual`. Other strategies are `ours`, `theirs`, `union` and

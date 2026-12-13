@@ -5542,6 +5542,7 @@ mod tests {
                 &["rgit", "cherry", "-v", "main"],
                 &["rgit", "commit", "--fixup=HEAD"],
                 &["rgit", "rebase", "--autosquash", "base"],
+                &["rgit", "merge-index", "unused", "-a"][..],
                 &["rgit", "merge-tree", "--write-tree", "left", "right"][..],
                 &["rgit", "range-diff", "old...new"],
                 &["rgit", "write-tree", "--missing-ok"],

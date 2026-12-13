@@ -122,6 +122,8 @@ mod rerere_and_blame;
 mod reset_keep_blame_filters;
 mod revision_p1_batch1;
 mod revision_p1_batch2;
+
+mod revision_log_refs_p2_matrix;
 mod server_services;
 mod signing_worktree;
 mod split_index_untr_attrs_stash;

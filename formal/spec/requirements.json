@@ -4653,6 +4653,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::kept_packs_cut_commits_but_unpacked_also_skips_blobs"
     },
+    "REQ-DAG-740": {
+      "statement": "Previous checkouts, worktree-relative prefixes and push targets selected from multiple refspecs resolve like Git across both hashes and ref stores.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::checkout_and_push_selectors"
+    },
+    "REQ-DAG-741": {
+      "statement": "Parent bounds, TREESAME paths, stdin exclusions, date bounds, ancestry boundaries and object disk usage agree with Git on a two-parent history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::history_selection_and_storage"
+    },
+    "REQ-DAG-742": {
+      "statement": "Resolved index selections need no merge program. Missing paths fail and selected conflict stages refuse external execution without changing the index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::merge_index_selects_only_unresolved_paths"
+    },
+    "REQ-DAG-743": {
+      "statement": "Following a copy reaches the retained source and reports a copy, while merge path history follows the parent that supplies the file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::follow_copies_and_merge_parents"
+    },
+    "REQ-DAG-744": {
+      "statement": "Color slots preserve decoration namespaces, and graph indentation, cherry marks, show output and encoded subjects agree with Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::decorations_graph_and_show"
+    },
+    "REQ-DAG-745": {
+      "statement": "Mixed flat and fanout notes survive copy, prune and union merge with unrelated leaves preserved and the working index untouched.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::mixed_notes_and_fanout_merge"
+    },
+    "REQ-DAG-746": {
+      "statement": "Notes cleanup and verbatim append preserve Git's message bytes, and explicit and configured display refs select the same notes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::notes_whitespace_and_display_refs"
+    },
+    "REQ-DAG-747": {
+      "statement": "Excluded loose branches survive packing and successful and rejected reference transactions preserve Git-visible refs and reflogs after detaching HEAD.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::packed_exclusions_and_reflog_transactions"
+    },
     "REQ-DAG-900": {
       "statement": "Across both hashes and ref stores, rebase --onto selects the suffix after the upstream and parents it at the destination.",
       "tier": "os_oracle",

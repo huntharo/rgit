@@ -27,6 +27,28 @@ impl Repository {
         Ok(index.iter().map(|entry| entry.to_index_entry()).collect())
     }
 
+    /// Check merge-index selection without invoking an external program.
+    /// An empty selection means all paths. Stage zero needs no merge.
+    pub fn merge_index_missing_path<'a>(
+        &self,
+        paths: &'a [Vec<u8>],
+    ) -> Result<Option<&'a [u8]>, Error> {
+        let entries = self.index_entries()?;
+        let unsupported = Error::UnsupportedCapability("external merge programs");
+        if paths.is_empty() && entries.iter().any(|entry| entry.stage != 0) {
+            return Err(unsupported);
+        }
+        for path in paths {
+            let Ok(index) = entries.binary_search_by(|entry| entry.path.cmp(path)) else {
+                return Ok(Some(path));
+            };
+            if entries[index].stage != 0 {
+                return Err(unsupported);
+            }
+        }
+        Ok(None)
+    }
+
     /// Flatten a tree, retaining gitlinks and symlinks without visiting worktrees.
     pub fn tree_entries(&self, revision: &BStr) -> Result<Vec<IndexEntry>, Error> {
         let git = self.git_dir_anchor()?;
