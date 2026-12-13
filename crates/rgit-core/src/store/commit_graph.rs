@@ -9,7 +9,9 @@
 //! whose stored values disagree.
 use std::ops::Range;
 
-use rgit_kernel::commit_graph::{Commit, append_chunks, fanout, hash_version};
+use rgit_kernel::commit_graph::{
+    Commit, append_chunks, chunk_range, corrected_date, fanout, hash_version,
+};
 
 use crate::fsx::Anchor;
 
@@ -535,10 +537,8 @@ impl Graph {
                 }
                 let overflow = Error::Malformed("commit-graph generation overflow");
                 levels[row] = level.checked_add(1).ok_or(overflow)?;
-                corrected[row] = times[row].max(
-                    date.checked_add(1)
-                        .ok_or(Error::Malformed("commit-graph generation overflow"))?,
-                );
+                corrected[row] = corrected_date(date, times[row])
+                    .map_err(|_| Error::Malformed("commit-graph generation overflow"))?;
                 state[row] = 2;
                 stack.pop();
             }
@@ -697,15 +697,12 @@ fn read_chunks(body: &[u8], count: usize) -> Result<Chunks, Error> {
             .map_err(|_| Error::Malformed("commit-graph chunk offset"))?;
         let end = usize::try_from(wide(body, at + 16)?)
             .map_err(|_| Error::Malformed("commit-graph chunk offset"))?;
-        if offset != start
-            || end < start
-            || end > body.len()
-            || id == [0; 4]
-            || chunks.iter().any(|(name, _)| *name == id)
-        {
+        let range = chunk_range(start, offset, end, body.len())
+            .map_err(|_| Error::Malformed("commit-graph chunk table"))?;
+        if id == [0; 4] || chunks.iter().any(|(name, _)| *name == id) {
             return Err(Error::Malformed("commit-graph chunk table"));
         }
-        chunks.push((id, start..end));
+        chunks.push((id, range));
         start = end;
     }
     if word(body, 8 + count * 12)? != 0 || start != body.len() {

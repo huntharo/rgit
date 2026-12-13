@@ -35,6 +35,8 @@
       "bundle::capability_delimiter",
       "bundle::capability_key_byte",
       "bundle::capability_value_byte",
+      "commit_graph::checked_chunk_span",
+      "commit_graph::checked_corrected_date",
       "commit_graph::last_edge",
       "commit_graph::time_high",
       "config::key_first_byte",

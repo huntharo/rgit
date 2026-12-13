@@ -15,6 +15,8 @@ import tempfile
 # Each arithmetic root has concrete witnesses independent of the symbolic model.
 # Bind the arity and specification as well as the exact expected rfl diagnostic.
 WORD_CERTIFICATES = {
+    "commit_graph::checked_chunk_span": ("returnsFourWords", "chunkSpan", "checkChunkBoundary"),
+    "commit_graph::checked_corrected_date": ("returnsWords", "correctedDate", "checkDateBoundary"),
     "index::checked_entry_span": ("returnsWords", "entrySpan", "checkEntryBoundary"),
     "pack::checked_delta_base": ("returnsWords", "deltaBase", "checkDeltaBoundary"),
     "pack::checked_offset_digit": ("returnsWords", "offsetDigit", "checkOffsetBoundary"),
@@ -33,6 +35,22 @@ MUTATIONS = (
      "bundle-key-mutant.json"),
     ("src/bundle.rs", "(byte > 32)", "(byte >= 32)",
      "bundle-value-mutant.json"),
+    ("src/commit_graph.rs", "offset == cursor", "offset >= cursor",
+     "chunk-gap-mutant.json"),
+    ("src/commit_graph.rs", "offset <= end", "offset < end",
+     "chunk-empty-mutant.json"),
+    ("src/commit_graph.rs", "offset <= end && ", "",
+     "chunk-underflow-mutant.json"),
+    ("src/commit_graph.rs", "end <= limit", "end < limit",
+     "chunk-last-fit-mutant.json"),
+    ("src/commit_graph.rs", "end - offset", "end + offset",
+     "chunk-width-mutant.json"),
+    ("src/commit_graph.rs", "parent < u64::MAX", "parent <= u64::MAX",
+     "date-overflow-mutant.json"),
+    ("src/commit_graph.rs", "parent + 1", "parent + 0",
+     "date-successor-mutant.json"),
+    ("src/commit_graph.rs", "time > next", "time < next",
+     "date-floor-mutant.json"),
     ("src/commit_graph.rs", "low & 3", "low & 1",
      "commit-graph-time-high-mutant.json"),
     ("src/commit_graph.rs", "first & 128 != 0", "first & 64 != 0",
@@ -359,6 +377,10 @@ def check_structure(here, request):
         diagnostics[root] = (diagnostic, proof.count("\n", 0, match.end()) + 1)
     if f"| _ + {len(roots)}, hFound" not in proof:
         raise SystemExit("Anneal proof dispatch has the wrong number of bodies")
+    # Inserting a root shifts both the program indices and captured body names.
+    witnesses = re.findall(r"⟨(\d+), Captured\.body_(\d+), rfl, rfl,", proof)
+    if witnesses != [(str(i), str(i)) for i in range(len(roots))]:
+        raise SystemExit("Anneal specification witnesses must pair each index with its captured body")
     return diagnostics
 
 

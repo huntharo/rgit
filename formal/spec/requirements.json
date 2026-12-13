@@ -6827,6 +6827,44 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-kernel/src/reftable.rs::overflowing_continuation_precedes_truncation"
     },
+    "REQ-ANNEAL-730": {
+      "statement": "For any four u64 inputs, return the width below u64::MAX that advances the cursor from the declared chunk offset exactly to the next offset within the body. Return u64::MAX if no such width exists.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "commit_graph::checked_chunk_span"
+      ],
+      "rust_symbol": "crates/rgit-kernel/src/commit_graph.rs::checked_chunk_span",
+      "notes": "REQ-ANNEAL-732 and 733 cover arithmetic and table decoding. Linux CI checks the v3 receipt and five mutations."
+    },
+    "REQ-ANNEAL-731": {
+      "statement": "For any u64 maximum parent date and commit time, return the least u64 at least as large as the time and strictly greater than the parent date, or zero if none exists.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "commit_graph::checked_corrected_date"
+      ],
+      "rust_symbol": "crates/rgit-kernel/src/commit_graph.rs::checked_corrected_date",
+      "notes": "REQ-ANNEAL-734 covers the date recurrence and typed overflow. Linux CI checks the v3 receipt and three mutations."
+    },
+    "REQ-ANNEAL-732": {
+      "statement": "Chunk widths agree with checked subtraction across cursor, ordering and body boundaries including the largest word.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/commit_graph.rs::chunk_spans_match_bounded_ranges"
+    },
+    "REQ-ANNEAL-733": {
+      "statement": "Chunk decoding accepts adjacent empty and nonempty payloads and rejects gaps, overlaps, descending offsets, overrun and trailing bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/commit_graph.rs::chunk_table_accepts_empty_and_rejects_bad_offsets"
+    },
+    "REQ-ANNEAL-734": {
+      "statement": "Corrected dates agree with wide arithmetic, propagate the latest parent across merges and report overflow at the largest parent date.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/commit_graph.rs::corrected_dates_match_wide_successors"
+    },
     "REQ-ANNEAL-976": {
       "statement": "For every pair of u64 inputs, return the earlier pack record position at or beyond byte 12 whose sum with the distance equals the current offset, or zero if no such position exists.",
       "tier": "anneal_mir",

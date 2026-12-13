@@ -1,7 +1,7 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-It selects 54 byte functions and seven arithmetic routines over unrestricted u64 inputs.
+The 63 roots comprise 54 byte functions and nine arithmetic routines over unrestricted u64 inputs.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
@@ -9,6 +9,8 @@ Each call returns the specified value with caller memory unchanged.
 | `bundle::capability_delimiter` | Equals is the capability key/value separator. |
 | `bundle::capability_key_byte` | Capability keys admit lowercase ASCII letters and hyphen. |
 | `bundle::capability_value_byte` | Capability values admit visible ASCII bytes. |
+| `commit_graph::checked_chunk_span` | Return the width of a contiguous, bounded chunk, including zero for an empty chunk. All ones denotes failure. |
+| `commit_graph::checked_corrected_date` | Return the earliest date satisfying the commit timestamp and strict parent ordering, or zero on overflow. |
 | `commit_graph::last_edge` | Bytes at or above 128 terminate a commit's extra-parent list. |
 | `commit_graph::time_high` | The low two bits of the generation word supply the high bits of the timestamp. |
 | `config::key_first_byte` | Config variable names start with an ASCII letter. |
@@ -85,7 +87,7 @@ path, including temporary copies, and requires a non-underflowing subtraction
 for both `Sub` and `SubUnchecked`. Comparison operands can be reversed and
 all six integer comparisons are supported on the three pairs.
 
-The seven arithmetic proofs use `checkRegion` to follow the symbolic
+The nine arithmetic proofs use `checkRegion` to follow the symbolic
 tree for each combination of comparison outcomes. Each `WordModel`
 identifies intermediate words, comparison ranks and the expected return.
 `Models` requires a proof that these agree with concrete evaluation,
@@ -139,6 +141,18 @@ A reftable continuation accepts digits through 127 and sums through
 the next digit. Rust tests cover the terminal byte, consumed length
 and overflow before truncation.
 
+For `commit_graph::checked_chunk_span` (REQ-ANNEAL-730), 27 regions
+compare the offset with the cursor, the next offset and the body limit
+in sequence. The proof admits subtraction only on nondecreasing offsets
+and shows that the width reconstructs the next offset exactly. All ones
+is reserved because actual chunks start after the table.
+
+For `commit_graph::checked_corrected_date` (REQ-ANNEAL-731), nine regions
+cover parent successor overflow and the timestamp floor. The proof
+relates the machine successor to the unbounded maximum. A virtual
+parent date of zero makes the earliest root date one. Both the kernel
+decoder and the core split-chain reader use these checks.
+
 The scalar Rust routines use expression branches to avoid intermediate unit
 assignments and enum discriminants. The pinned V2 symbolic executor rejects
 `Rvalue.discriminant`, so the typed adapters remain separate Rust test
@@ -146,8 +160,9 @@ obligations. These include the OR with the prior size accumulator and the
 translation of each sentinel to its pack error. The existing byte shift
 predicate cross-checks accepted shifts in debug builds. Unsupported
 expressions, calls and cuts cannot produce a passing certificate.
-The symbolic proof uses the standard axioms
-`Classical.choice`, `propext` and `Quot.sound`.
+The nine arithmetic soundness theorems use only `propext` and
+`Quot.sound`. Split negated conjunctions with explicit decidability
+before invoking `omega` to keep `Classical.choice` out of these proofs.
 
 The full validators, codecs, DAG traversal, write planner and I/O
 lifecycle are outside this selected unit. The scheme and tree mode inputs
@@ -169,13 +184,13 @@ cargo anneal verify --request formal/anneal/request.json \
 cargo anneal inspect target/anneal-receipts/kernel.json \
   --verify-artifacts target/anneal-artifacts --require-exact-artifacts \
   --unknown-fields deny --require-untainted --require-containment \
-  --require-kernel-replay 1 --allowed-axioms Classical.choice,Quot.sound,propext
+  --require-kernel-replay 1 --allowed-axioms Quot.sound,propext
 python3 formal/anneal/check_receipt.py target/anneal-receipts/kernel.json
 python3 formal/anneal/check_mutations.py \
   --receipt-out target/anneal-receipts/dag-mutant.json
 ```
 
-The mutation gate includes 78 mutations, at least one per root across all 19 kernel modules.
+The mutation gate includes 86 mutations, at least one per root across all 19 kernel modules.
 Each mutant changes one selected routine in a separate temporary copy. The
 verifier runs each copy against the same Lean specification and proof. The gate
 requires exit 1 with an untainted Receipt v3 audit failure at the exact
@@ -189,6 +204,10 @@ table, reject the maximum count, widen offsets or consume all record
 space. Index mutations remove the fixed-length guard, reject the last
 fit, change alignment or drop the terminator. Continuation mutations
 admit digit 128, reject the last fit, omit the bias or halve the radix.
+Chunk mutations allow a gap, reject empty chunks, permit subtraction
+underflow, reject a chunk ending at the body limit or add the offsets.
+Date mutations allow successor overflow, omit the increment or choose
+the earlier date.
 Each boundary check requires successful symbolic
 execution and tests concrete witnesses independently of branch layout.
 Run `python3 formal/anneal/check_mutations.py --dry-run` to check root
