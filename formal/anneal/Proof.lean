@@ -566,6 +566,7 @@ private theorem checkDeltaTree_sound {tree : SymTreeV2} (cert : checkDeltaTree t
 private inductive DigitWord where
   | input | raw | literal (n : Nat) | payload
   | biased | scaled | appended
+  | tens | decimal
   | limit | placed
   deriving DecidableEq
 
@@ -578,6 +579,8 @@ private def digitValue (a b : Nat) : DigitWord → Nat
   | .scaled => ((a + 1) % 2^64 * 128) % 2^64
   | .appended => (((a + 1) % 2^64 * 128) % 2^64 + b % 128) % 2^64
   | .limit => (2^64 - 1) / 2^(a % 64)
+  | .tens => (a * 10) % 2^64
+  | .decimal => ((a * 10) % 2^64 + b) % 2^64
   | .placed => (b % 128 * 2^(a % 64)) % 2^64
 
 private theorem digitBound {a b : Nat} (ha : a < 2^64) (hb : b < 2^64) (w : DigitWord) :
@@ -592,6 +595,8 @@ private def digitOp : BinOp → DigitWord → DigitWord → Option DigitWord
   | .add, .input, .literal 1 => some .biased
   | .mul, .biased, .literal 128 => some .scaled
   | .add, .scaled, .payload => some .appended
+  | .mul, .input, .literal 10 => some .tens
+  | .add, .tens, .raw => some .decimal
   | .shr, .literal n, .input => if n = 2^64 - 1 then some .limit else none
   | .shl, .payload, .input => some .placed
   | _, _, _ => none
@@ -611,6 +616,16 @@ private theorem digitOp_sound {a b : Nat} (ha : a < 2^64) (hb : b < 2^64)
     have mask : Nat.land (digitValue a b .raw) (digitValue a b (.literal 127)) = b % 128 :=
       Anneal.NatBitwise.land_two_pow_sub_one_eq_mod b 7
     rw [mask, truncateBits_of_toNat_lt (by rw [wordBits (by omega)]; exact digitBound ha hb .payload)]
+    rfl
+  · cases h
+    unfold valBinOp? Specs.word
+    rw [evalBinOp_add_unsigned_eq .i64 (fits _) (fits _),
+        wordBits (digitBound ha hb _), wordBits (digitBound ha hb _)]
+    rfl
+  · cases h
+    unfold valBinOp? Specs.word
+    rw [evalBinOp_mul_unsigned_eq .i64 (fits _) (fits _),
+        wordBits (digitBound ha hb _), wordBits (digitBound ha hb _)]
     rfl
   · cases h
     unfold valBinOp? Specs.word
@@ -709,6 +724,49 @@ private theorem readDigit_sound {a b : Nat} (ha : a < 2^64) (hb : b < 2^64) :
     | _ + 2 => cases h
   · exact fun _ lt => Nat.mod_eq_of_lt lt
   · exact fun h => digitOp_sound ha hb h
+
+-- Compare the digit with both the decimal ceiling and the last available
+-- units digit. The prefix comparison decides which bound is active.
+private def decimalOrder (digit room last : Rank) : DigitWord → DigitWord → Option Rank
+  | .raw, .literal 9 => some digit
+  | .literal 9, .raw => some digit.swap
+  | .input, .literal n => if n = (2^64 - 1) / 10 then some room else none
+  | .literal n, .input => if n = (2^64 - 1) / 10 then some room.swap else none
+  | .raw, .literal 5 => some last
+  | .literal 5, .raw => some last.swap
+  | _, _ => none
+
+private def decimalModel (digit room last : Rank) : WordModel DigitWord :=
+  ⟨readDigit, decimalOrder digit room last,
+    if digit ≠ .gt ∧ (room = .lt ∨ (room = .eq ∧ last ≠ .gt)) then .decimal else .literal 0⟩
+
+private def checkDecimalTree (tree : SymTreeV2) : Bool :=
+  everyRank fun digit => everyRank fun room => everyRank fun last =>
+    checkRegion (decimalModel digit room last) tree
+
+private theorem checkDecimalTree_sound {tree : SymTreeV2} (cert : checkDecimalTree tree = true)
+    (a b : Nat) (ha : a < 2^64) (hb : b < 2^64) :
+    checkTree [Specs.word a, Specs.word b] (Specs.decimalStep a b) tree = true := by
+  let digit := relation b 9
+  let room := relation a ((2^64 - 1) / 10)
+  let last := relation b 5
+  apply checkRegion_sound (value := digitValue a b) _ tree
+    (everyRank_sound (everyRank_sound (everyRank_sound cert digit) room) last)
+  refine ⟨digitBound ha hb, fun h => readDigit_sound ha hb _ _ h, ?_, ?_⟩
+  · intro x y o h
+    change decimalOrder digit room last x y = some o at h
+    unfold decimalOrder at h
+    split at h <;> try contradiction
+    all_goals try split at h <;> try contradiction
+    all_goals
+      try rename_i eq; subst eq
+      cases h
+      first | rfl | exact relation_swap _ _
+  · simp only [decimalModel, digit, room, last, ne_eq, rankGt, rankLt, rankEq, Specs.decimalStep]
+    split <;> split <;> first
+      | rfl
+      | congr 1 <;> simp only [digitValue, Decidable.not_and_iff_or_not, not_or, Nat.not_lt] at *
+        all_goals omega
 
 -- All 128 payloads fit up to prefix 2^57 - 2. At the next prefix even
 -- a zero payload overflows, so one comparison suffices for all raw words.
@@ -971,12 +1029,12 @@ private theorem checkPacketTree_sound {tree : SymTreeV2} (cert : checkPacketTree
         first | rfl | congr 1 <;> omega
     · rfl
 
--- Both codecs check a ≤ cap ≤ limit, then b ≤ limit - a. Share the
+-- These codecs check a ≤ cap ≤ limit, then b ≤ limit - a. Share the
 -- region proof, including the non-wrapping subtraction, but evaluate
 -- each codec's subsequent arithmetic with the actual word semantics.
 private inductive SumWord where
   | a | b | literal (n : Nat) | room | sum
-  | blocks | aligned | span
+  | blocks | aligned | span | framed
   | biased | advanced
   deriving DecidableEq
 
@@ -986,6 +1044,7 @@ private def sumValue (limit a b : Nat) : SumWord → Nat
   | .literal n => n % 2^64
   | .room => limit - a
   | .sum => (a + b) % 2^64
+  | .framed => ((a + b) % 2^64 + 2) % 2^64
   | .blocks => (a + b) % 2^64 / 8
   | .aligned => ((a + b) % 2^64 / 8 * 8) % 2^64
   | .span => (((a + b) % 2^64 / 8 * 8) % 2^64 + 8) % 2^64
@@ -1005,6 +1064,7 @@ private def sumOp (limit : Nat) (first : Rank) : BinOp → SumWord → SumWord �
   | .shr, .sum, .literal 3 => some .blocks
   | .mul, .blocks, .literal 8 => some .aligned
   | .add, .aligned, .literal 8 => some .span
+  | .add, .sum, .literal 2 => some .framed
   | .add, .sum, .literal 1 => some .biased
   | .mul, .biased, .literal 128 => some .advanced
   | _, _, _ => none
@@ -1109,6 +1169,18 @@ private theorem checkSumTree_sound {cap limit : Nat} {result : SumWord} {tree : 
     split <;> split <;> first | rfl | exact False.elim (by
       simp only [Decidable.not_and_iff_or_not, Nat.not_lt] at *
       omega)
+
+private abbrev checkTreeEntryTree := checkSumTree (2^64 - 3) (2^64 - 3) .framed
+
+private theorem checkTreeEntryTree_sound {tree : SymTreeV2} (cert : checkTreeEntryTree tree = true)
+    (a b : Nat) (ha : a < 2^64) (hb : b < 2^64) :
+    checkTree [Specs.word a, Specs.word b] (Specs.treeEntryLen a b) tree = true := by
+  apply checkSumTree_sound (by decide) (by decide) cert ha hb
+  simp only [Specs.treeEntryLen, sumValue]
+  split <;> split <;> first
+    | rfl
+    | congr 1 <;> try simp only [Decidable.not_and_iff_or_not] at *
+      all_goals omega
 
 private abbrev checkEntryTree := checkSumTree (2^64 - 9) (2^64 - 9) .span
 private abbrev checkContinuationTree := checkSumTree 127 (2^57 - 2) .advanced
@@ -1508,301 +1580,332 @@ private theorem reflogMessageCorrect (q : Query) (hValid : ValidEntryArgsV2 Capt
       Specs.returns (entryProgForBody Captured.program 22) q (Specs.reflogMessageByte n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem oidCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_23 q) :
-    WellFormedV2 (entryProgForBody Captured.program 23) q ∧
-    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 23) q (Specs.hex n) :=
-  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+private noncomputable def checkDecimalBoundary (body : Body) {tree : SymTreeV2}
+    (_ : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 23 body) [] = .ok tree) :
+    Bool :=
+  [(0, 0), (12, 9), (1, 10), (2^64 / 10, 5), (2^64 / 10, 6), (2^64 / 10, 7),
+   (2^64 / 10 + 1, 0)].all
+    fun (a, b) => checkTree [Specs.word a, Specs.word b] (Specs.decimalStep a b) tree
 
-private theorem oidDigitCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_24 q) :
+private theorem decimalBoundary : checkDecimalBoundary Captured.body_23 rfl = true := by rfl
+
+private theorem decimalCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_23 q) :
+    WellFormedV2 (entryProgForBody Captured.program 23) q ∧
+      ∃ a b : Nat, a < 2^64 ∧ b < 2^64 ∧ q.args = [Specs.word a, Specs.word b] ∧
+        Specs.returns (entryProgForBody Captured.program 23) q (Specs.decimalStep a b) :=
+  wordFunction (result := Specs.decimalStep) (p := Captured.program) (id := 23)
+    (body := Captured.body_23) rfl rfl rfl rfl rfl (checkDecimalTree_sound (by rfl)) q hValid
+
+private theorem oidCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_24 q) :
     WellFormedV2 (entryProgForBody Captured.program 24) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 24) q (Specs.oidDigit n) :=
+      Specs.returns (entryProgForBody Captured.program 24) q (Specs.hex n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
+private theorem oidDigitCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_25 q) :
+    WellFormedV2 (entryProgForBody Captured.program 25) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 25) q (Specs.oidDigit n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
 -- Require successful execution even for the negative control. Only a
 -- wrong result at the header, zero distance or underflow counts as a hit.
 private noncomputable def checkDeltaBoundary (body : Body) {tree : SymTreeV2}
-    (_ : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 25 body) [] = .ok tree) :
+    (_ : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 26 body) [] = .ok tree) :
     Bool :=
   [1, 0, 14].all fun d => checkTree [Specs.word 13, Specs.word d] (Specs.deltaBase 13 d) tree
 
-private theorem deltaBoundary : checkDeltaBoundary Captured.body_25 rfl = true := by rfl
+private theorem deltaBoundary : checkDeltaBoundary Captured.body_26 rfl = true := by rfl
 
-private theorem deltaCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_25 q) :
-    WellFormedV2 (entryProgForBody Captured.program 25) q ∧
+private theorem deltaCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_26 q) :
+    WellFormedV2 (entryProgForBody Captured.program 26) q ∧
       ∃ a d : Nat, a < 2^64 ∧ d < 2^64 ∧ q.args = [Specs.word a, Specs.word d] ∧
-        Specs.returns (entryProgForBody Captured.program 25) q (Specs.deltaBase a d) :=
-  wordFunction (result := Specs.deltaBase) (p := Captured.program) (id := 25) (body := Captured.body_25)
+        Specs.returns (entryProgForBody Captured.program 26) q (Specs.deltaBase a d) :=
+  wordFunction (result := Specs.deltaBase) (p := Captured.program) (id := 26) (body := Captured.body_26)
     rfl rfl rfl rfl rfl (checkDeltaTree_sound (by rfl)) q hValid
 
 private noncomputable def checkOffsetBoundary (body : Body) {tree : SymTreeV2}
-    (_ : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 26 body) [] = .ok tree) :
+    (_ : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 27 body) [] = .ok tree) :
     Bool :=
   [(0, 0), (2^57 - 2, 255), (2^57 - 1, 127)].all fun (a, b) =>
     checkTree [Specs.word a, Specs.word b] (Specs.offsetDigit a b) tree
 
-private theorem offsetBoundary : checkOffsetBoundary Captured.body_26 rfl = true := by rfl
+private theorem offsetBoundary : checkOffsetBoundary Captured.body_27 rfl = true := by rfl
 
-private theorem offsetCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_26 q) :
-    WellFormedV2 (entryProgForBody Captured.program 26) q ∧
+private theorem offsetCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_27 q) :
+    WellFormedV2 (entryProgForBody Captured.program 27) q ∧
       ∃ a d : Nat, a < 2^64 ∧ d < 2^64 ∧ q.args = [Specs.word a, Specs.word d] ∧
-        Specs.returns (entryProgForBody Captured.program 26) q (Specs.offsetDigit a d) :=
-  wordFunction (result := Specs.offsetDigit) (p := Captured.program) (id := 26) (body := Captured.body_26)
+        Specs.returns (entryProgForBody Captured.program 27) q (Specs.offsetDigit a d) :=
+  wordFunction (result := Specs.offsetDigit) (p := Captured.program) (id := 27) (body := Captured.body_27)
     rfl rfl rfl rfl rfl (checkOffsetTree_sound (by rfl)) q hValid
 
 private noncomputable def checkSizeBoundary (body : Body) {tree : SymTreeV2}
-    (_ : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 27 body) [] = .ok tree) :
+    (_ : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 28 body) [] = .ok tree) :
     Bool :=
   [(4, 255), (63, 1), (63, 2), (64, 0)].all fun (a, b) =>
     checkTree [Specs.word a, Specs.word b] (Specs.sizeDigit a b) tree
 
-private theorem sizeBoundary : checkSizeBoundary Captured.body_27 rfl = true := by rfl
+private theorem sizeBoundary : checkSizeBoundary Captured.body_28 rfl = true := by rfl
 
-private theorem sizeCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_27 q) :
-    WellFormedV2 (entryProgForBody Captured.program 27) q ∧
+private theorem sizeCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_28 q) :
+    WellFormedV2 (entryProgForBody Captured.program 28) q ∧
       ∃ a d : Nat, a < 2^64 ∧ d < 2^64 ∧ q.args = [Specs.word a, Specs.word d] ∧
-        Specs.returns (entryProgForBody Captured.program 27) q (Specs.sizeDigit a d) :=
-  wordFunction (result := Specs.sizeDigit) (p := Captured.program) (id := 27) (body := Captured.body_27)
+        Specs.returns (entryProgForBody Captured.program 28) q (Specs.sizeDigit a d) :=
+  wordFunction (result := Specs.sizeDigit) (p := Captured.program) (id := 28) (body := Captured.body_28)
     rfl rfl rfl rfl rfl (checkSizeTree_sound (by rfl)) q hValid
 
-private theorem packTypeCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_28 q) :
-    WellFormedV2 (entryProgForBody Captured.program 28) q ∧
-    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 28) q (Specs.packType n) :=
-  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
-
-private theorem packSizeNibbleCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_29 q) :
+private theorem packTypeCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_29 q) :
     WellFormedV2 (entryProgForBody Captured.program 29) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 29) q (Specs.packSizeNibble n) :=
+      Specs.returns (entryProgForBody Captured.program 29) q (Specs.packType n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem validSizeShiftCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_30 q) :
+private theorem packSizeNibbleCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_30 q) :
     WellFormedV2 (entryProgForBody Captured.program 30) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 30) q (Specs.validSizeShift n) :=
+      Specs.returns (entryProgForBody Captured.program 30) q (Specs.packSizeNibble n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem packContinuesCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_31 q) :
+private theorem validSizeShiftCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_31 q) :
     WellFormedV2 (entryProgForBody Captured.program 31) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 31) q (Specs.packContinues n) :=
+      Specs.returns (entryProgForBody Captured.program 31) q (Specs.validSizeShift n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem packDigitCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_32 q) :
+private theorem packContinuesCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_32 q) :
     WellFormedV2 (entryProgForBody Captured.program 32) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 32) q (Specs.packDigit n) :=
+      Specs.returns (entryProgForBody Captured.program 32) q (Specs.packContinues n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem pathCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_33 q) :
+private theorem packDigitCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_33 q) :
     WellFormedV2 (entryProgForBody Captured.program 33) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 33) q (Specs.lower n) :=
+      Specs.returns (entryProgForBody Captured.program 33) q (Specs.packDigit n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem forbiddenComponentCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_34 q) :
+private theorem pathCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_34 q) :
     WellFormedV2 (entryProgForBody Captured.program 34) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 34) q (Specs.forbiddenComponent n) :=
+      Specs.returns (entryProgForBody Captured.program 34) q (Specs.lower n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
+private theorem forbiddenComponentCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_35 q) :
+    WellFormedV2 (entryProgForBody Captured.program 35) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 35) q (Specs.forbiddenComponent n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
 private noncomputable def checkPacketBoundary (body : Body) {tree : SymTreeV2}
-    (_ : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 35 body) [] = .ok tree) :
+    (_ : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 36 body) [] = .ok tree) :
     Bool :=
   [(0, 0, 0, 3), (1, 2, 3, 4), (15, 15, 15, 0), (15, 15, 15, 1), (0, 0, 0, 255)].all
     fun (a, b, c, d) => checkTree [Specs.word a, Specs.word b, Specs.word c, Specs.word d]
       (Specs.packetLength a b c d) tree
 
-private theorem packetBoundary : checkPacketBoundary Captured.body_35 rfl = true := by rfl
+private theorem packetBoundary : checkPacketBoundary Captured.body_36 rfl = true := by rfl
 
-private theorem packetLengthCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_35 q) :
-    WellFormedV2 (entryProgForBody Captured.program 35) q ∧
+private theorem packetLengthCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_36 q) :
+    WellFormedV2 (entryProgForBody Captured.program 36) q ∧
       ∃ a b c d : Nat, a < 2^64 ∧ b < 2^64 ∧ c < 2^64 ∧ d < 2^64 ∧
         q.args = [Specs.word a, Specs.word b, Specs.word c, Specs.word d] ∧
-        Specs.returns (entryProgForBody Captured.program 35) q (Specs.packetLength a b c d) :=
-  fourWordFunction (result := Specs.packetLength) (p := Captured.program) (id := 35)
-    (body := Captured.body_35) rfl rfl rfl rfl rfl (checkPacketTree_sound (by rfl)) q hValid
+        Specs.returns (entryProgForBody Captured.program 36) q (Specs.packetLength a b c d) :=
+  fourWordFunction (result := Specs.packetLength) (p := Captured.program) (id := 36)
+    (body := Captured.body_36) rfl rfl rfl rfl rfl (checkPacketTree_sound (by rfl)) q hValid
 
-private theorem packetCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_36 q) :
-    WellFormedV2 (entryProgForBody Captured.program 36) q ∧
-    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 36) q (Specs.packetDigit n) :=
-  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
-
-private theorem refnameCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_37 q) :
+private theorem packetCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_37 q) :
     WellFormedV2 (entryProgForBody Captured.program 37) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 37) q (Specs.forbidden n) :=
+      Specs.returns (entryProgForBody Captured.program 37) q (Specs.packetDigit n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem leadingDotCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_38 q) :
+private theorem refnameCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_38 q) :
     WellFormedV2 (entryProgForBody Captured.program 38) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 38) q (Specs.leadingDot n) :=
+      Specs.returns (entryProgForBody Captured.program 38) q (Specs.forbidden n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
+private theorem leadingDotCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_39 q) :
+    WellFormedV2 (entryProgForBody Captured.program 39) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 39) q (Specs.leadingDot n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
 private noncomputable def checkContinuationBoundary (body : Body) {tree : SymTreeV2}
-    (_ : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 39 body) [] = .ok tree) :
+    (_ : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 40 body) [] = .ok tree) :
     Bool :=
   [(0, 0), (127, 128), (128, 0), (126, 2^57 - 128), (127, 2^57 - 128)].all fun (a, b) =>
     checkTree [Specs.word a, Specs.word b] (Specs.continuationValue a b) tree
 
-private theorem continuationBoundary : checkContinuationBoundary Captured.body_39 rfl = true := by rfl
+private theorem continuationBoundary : checkContinuationBoundary Captured.body_40 rfl = true := by rfl
 
-private theorem continuationValueCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_39 q) :
-    WellFormedV2 (entryProgForBody Captured.program 39) q ∧
+private theorem continuationValueCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_40 q) :
+    WellFormedV2 (entryProgForBody Captured.program 40) q ∧
       ∃ a b : Nat, a < 2^64 ∧ b < 2^64 ∧ q.args = [Specs.word a, Specs.word b] ∧
-        Specs.returns (entryProgForBody Captured.program 39) q (Specs.continuationValue a b) :=
-  wordFunction (result := Specs.continuationValue) (p := Captured.program) (id := 39)
-    (body := Captured.body_39) rfl rfl rfl rfl rfl (checkContinuationTree_sound (by rfl)) q hValid
+        Specs.returns (entryProgForBody Captured.program 40) q (Specs.continuationValue a b) :=
+  wordFunction (result := Specs.continuationValue) (p := Captured.program) (id := 40)
+    (body := Captured.body_40) rfl rfl rfl rfl rfl (checkContinuationTree_sound (by rfl)) q hValid
 
 private noncomputable def checkRestartBoundary (body : Body) {tree : SymTreeV2}
-    (_ : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 40 body) [] = .ok tree) :
+    (_ : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 41 body) [] = .ok tree) :
     Bool :=
   [(6, 0), (5, 1), (6, 1), (9, 2), (196608, 65535), (196612, 65536)].all fun (a, b) =>
     checkTree [Specs.word a, Specs.word b] (Specs.restartBytes a b) tree
 
-private theorem restartBoundary : checkRestartBoundary Captured.body_40 rfl = true := by rfl
+private theorem restartBoundary : checkRestartBoundary Captured.body_41 rfl = true := by rfl
 
-private theorem restartCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_40 q) :
-    WellFormedV2 (entryProgForBody Captured.program 40) q ∧
-      ∃ a b : Nat, a < 2^64 ∧ b < 2^64 ∧ q.args = [Specs.word a, Specs.word b] ∧
-        Specs.returns (entryProgForBody Captured.program 40) q (Specs.restartBytes a b) :=
-  wordFunction (result := Specs.restartBytes) (p := Captured.program) (id := 40)
-    (body := Captured.body_40) rfl rfl rfl rfl rfl (checkRestartTree_sound (by rfl)) q hValid
-
-private theorem valueTagCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_41 q) :
+private theorem restartCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_41 q) :
     WellFormedV2 (entryProgForBody Captured.program 41) q ∧
-    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 41) q (Specs.valueTag n) :=
-  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+      ∃ a b : Nat, a < 2^64 ∧ b < 2^64 ∧ q.args = [Specs.word a, Specs.word b] ∧
+        Specs.returns (entryProgForBody Captured.program 41) q (Specs.restartBytes a b) :=
+  wordFunction (result := Specs.restartBytes) (p := Captured.program) (id := 41)
+    (body := Captured.body_41) rfl rfl rfl rfl rfl (checkRestartTree_sound (by rfl)) q hValid
 
-private theorem continuationCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_42 q) :
+private theorem valueTagCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_42 q) :
     WellFormedV2 (entryProgForBody Captured.program 42) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 42) q (Specs.continuation n) :=
+      Specs.returns (entryProgForBody Captured.program 42) q (Specs.valueTag n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem digitCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_43 q) :
+private theorem continuationCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_43 q) :
     WellFormedV2 (entryProgForBody Captured.program 43) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 43) q (Specs.base128Digit n) :=
+      Specs.returns (entryProgForBody Captured.program 43) q (Specs.continuation n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem resolveUndoTerminatorCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_44 q) :
+private theorem digitCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_44 q) :
     WellFormedV2 (entryProgForBody Captured.program 44) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 44) q (Specs.resolveUndoTerminator n) :=
+      Specs.returns (entryProgForBody Captured.program 44) q (Specs.base128Digit n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem resolveUndoModeDigitCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_45 q) :
+private theorem resolveUndoTerminatorCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_45 q) :
     WellFormedV2 (entryProgForBody Captured.program 45) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 45) q (Specs.resolveUndoModeDigit n) :=
+      Specs.returns (entryProgForBody Captured.program 45) q (Specs.resolveUndoTerminator n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem sshFirstCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_46 q) :
+private theorem resolveUndoModeDigitCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_46 q) :
     WellFormedV2 (entryProgForBody Captured.program 46) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 46) q (Specs.sshFirstByte n) :=
+      Specs.returns (entryProgForBody Captured.program 46) q (Specs.resolveUndoModeDigit n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem sshNameCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_47 q) :
+private theorem sshFirstCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_47 q) :
     WellFormedV2 (entryProgForBody Captured.program 47) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 47) q (Specs.sshNameByte n) :=
+      Specs.returns (entryProgForBody Captured.program 47) q (Specs.sshFirstByte n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem sshPathCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_48 q) :
+private theorem sshNameCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_48 q) :
     WellFormedV2 (entryProgForBody Captured.program 48) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 48) q (Specs.sshPathByte n) :=
+      Specs.returns (entryProgForBody Captured.program 48) q (Specs.sshNameByte n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem sshQuoteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_49 q) :
+private theorem sshPathCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_49 q) :
     WellFormedV2 (entryProgForBody Captured.program 49) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 49) q (Specs.sshQuoteByte n) :=
+      Specs.returns (entryProgForBody Captured.program 49) q (Specs.sshPathByte n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem doublePaddingCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_50 q) :
+private theorem sshQuoteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_50 q) :
     WellFormedV2 (entryProgForBody Captured.program 50) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 50) q (Specs.doublePadding n) :=
+      Specs.returns (entryProgForBody Captured.program 50) q (Specs.sshQuoteByte n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem sshsigPaddingCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_51 q) :
+private theorem doublePaddingCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_51 q) :
     WellFormedV2 (entryProgForBody Captured.program 51) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 51) q (Specs.sshsigPadding n) :=
+      Specs.returns (entryProgForBody Captured.program 51) q (Specs.doublePadding n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem sshsigVersionCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_52 q) :
+private theorem sshsigPaddingCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_52 q) :
     WellFormedV2 (entryProgForBody Captured.program 52) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 52) q (Specs.sshsigVersion n) :=
+      Specs.returns (entryProgForBody Captured.program 52) q (Specs.sshsigPadding n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem capabilityKeyByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_53 q) :
+private theorem sshsigVersionCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_53 q) :
     WellFormedV2 (entryProgForBody Captured.program 53) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 53) q (Specs.capabilityKeyByte n) :=
+      Specs.returns (entryProgForBody Captured.program 53) q (Specs.sshsigVersion n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem pushSchemeCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_54 q) :
+private theorem capabilityKeyByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_54 q) :
     WellFormedV2 (entryProgForBody Captured.program 54) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 54) q (Specs.pushScheme n) :=
+      Specs.returns (entryProgForBody Captured.program 54) q (Specs.capabilityKeyByte n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem serverOptionByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_55 q) :
+private theorem pushSchemeCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_55 q) :
     WellFormedV2 (entryProgForBody Captured.program 55) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 55) q (Specs.serverOptionByte n) :=
+      Specs.returns (entryProgForBody Captured.program 55) q (Specs.pushScheme n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem shallowRevisionByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_56 q) :
+private theorem serverOptionByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_56 q) :
     WellFormedV2 (entryProgForBody Captured.program 56) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 56) q (Specs.shallowRevisionByte n) :=
+      Specs.returns (entryProgForBody Captured.program 56) q (Specs.serverOptionByte n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem urlByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_57 q) :
+private theorem shallowRevisionByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_57 q) :
     WellFormedV2 (entryProgForBody Captured.program 57) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 57) q (Specs.urlByte n) :=
+      Specs.returns (entryProgForBody Captured.program 57) q (Specs.shallowRevisionByte n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem treeModeSeparatorCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_58 q) :
+private theorem urlByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_58 q) :
     WellFormedV2 (entryProgForBody Captured.program 58) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 58) q (Specs.treeModeSeparator n) :=
+      Specs.returns (entryProgForBody Captured.program 58) q (Specs.urlByte n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem treeNameTerminatorCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_59 q) :
+private noncomputable def checkTreeEntryBoundary (body : Body) {tree : SymTreeV2}
+    (_ : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 59 body) [] = .ok tree) :
+    Bool :=
+  [(0, 0), (26, 1), (26, 2^64 - 29), (26, 2^64 - 28), (26, 2^64 - 27), (2^64 - 1, 1)].all
+    fun (a, b) => checkTree [Specs.word a, Specs.word b] (Specs.treeEntryLen a b) tree
+
+private theorem treeEntryBoundary : checkTreeEntryBoundary Captured.body_59 rfl = true := by rfl
+
+private theorem treeEntryCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_59 q) :
     WellFormedV2 (entryProgForBody Captured.program 59) q ∧
-    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 59) q (Specs.treeNameTerminator n) :=
-  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+      ∃ a b : Nat, a < 2^64 ∧ b < 2^64 ∧ q.args = [Specs.word a, Specs.word b] ∧
+        Specs.returns (entryProgForBody Captured.program 59) q (Specs.treeEntryLen a b) :=
+  wordFunction (result := Specs.treeEntryLen) (p := Captured.program) (id := 59)
+    (body := Captured.body_59) rfl rfl rfl rfl rfl (checkTreeEntryTree_sound (by rfl)) q hValid
 
-private theorem sortSuffixCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_60 q) :
+private theorem treeModeSeparatorCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_60 q) :
     WellFormedV2 (entryProgForBody Captured.program 60) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 60) q (Specs.sortSuffix n) :=
+      Specs.returns (entryProgForBody Captured.program 60) q (Specs.treeModeSeparator n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem writeNeedsHeadLockCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_61 q) :
+private theorem treeNameTerminatorCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_61 q) :
     WellFormedV2 (entryProgForBody Captured.program 61) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 61) q (Specs.writeNeedsHeadLock n) :=
+      Specs.returns (entryProgForBody Captured.program 61) q (Specs.treeNameTerminator n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem requiresHeadMatchCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_62 q) :
+private theorem sortSuffixCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_62 q) :
     WellFormedV2 (entryProgForBody Captured.program 62) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 62) q (Specs.requiresHeadMatch n) :=
+      Specs.returns (entryProgForBody Captured.program 62) q (Specs.sortSuffix n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
+private theorem writeNeedsHeadLockCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_63 q) :
+    WellFormedV2 (entryProgForBody Captured.program 63) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 63) q (Specs.writeNeedsHeadLock n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
+private theorem requiresHeadMatchCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_64 q) :
+    WellFormedV2 (entryProgForBody Captured.program 64) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 64) q (Specs.requiresHeadMatch n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
 public theorem verify : Expected.claim := by
@@ -1904,164 +2007,172 @@ public theorem verify : Expected.claim := by
     | 23, hFound =>
       have hEq : Captured.body_23 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (oidCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (decimalCorrect q hv).1⟩
     | 24, hFound =>
       have hEq : Captured.body_24 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (oidDigitCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (oidCorrect q hv).1⟩
     | 25, hFound =>
       have hEq : Captured.body_25 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (deltaCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (oidDigitCorrect q hv).1⟩
     | 26, hFound =>
       have hEq : Captured.body_26 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (offsetCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (deltaCorrect q hv).1⟩
     | 27, hFound =>
       have hEq : Captured.body_27 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (sizeCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (offsetCorrect q hv).1⟩
     | 28, hFound =>
       have hEq : Captured.body_28 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (packTypeCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (sizeCorrect q hv).1⟩
     | 29, hFound =>
       have hEq : Captured.body_29 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (packSizeNibbleCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (packTypeCorrect q hv).1⟩
     | 30, hFound =>
       have hEq : Captured.body_30 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (validSizeShiftCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (packSizeNibbleCorrect q hv).1⟩
     | 31, hFound =>
       have hEq : Captured.body_31 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (packContinuesCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (validSizeShiftCorrect q hv).1⟩
     | 32, hFound =>
       have hEq : Captured.body_32 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (packDigitCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (packContinuesCorrect q hv).1⟩
     | 33, hFound =>
       have hEq : Captured.body_33 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (pathCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (packDigitCorrect q hv).1⟩
     | 34, hFound =>
       have hEq : Captured.body_34 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (forbiddenComponentCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (pathCorrect q hv).1⟩
     | 35, hFound =>
       have hEq : Captured.body_35 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (packetLengthCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (forbiddenComponentCorrect q hv).1⟩
     | 36, hFound =>
       have hEq : Captured.body_36 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (packetCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (packetLengthCorrect q hv).1⟩
     | 37, hFound =>
       have hEq : Captured.body_37 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (refnameCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (packetCorrect q hv).1⟩
     | 38, hFound =>
       have hEq : Captured.body_38 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (leadingDotCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (refnameCorrect q hv).1⟩
     | 39, hFound =>
       have hEq : Captured.body_39 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (continuationValueCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (leadingDotCorrect q hv).1⟩
     | 40, hFound =>
       have hEq : Captured.body_40 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (restartCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (continuationValueCorrect q hv).1⟩
     | 41, hFound =>
       have hEq : Captured.body_41 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (valueTagCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (restartCorrect q hv).1⟩
     | 42, hFound =>
       have hEq : Captured.body_42 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (continuationCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (valueTagCorrect q hv).1⟩
     | 43, hFound =>
       have hEq : Captured.body_43 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (digitCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (continuationCorrect q hv).1⟩
     | 44, hFound =>
       have hEq : Captured.body_44 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (resolveUndoTerminatorCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (digitCorrect q hv).1⟩
     | 45, hFound =>
       have hEq : Captured.body_45 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (resolveUndoModeDigitCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (resolveUndoTerminatorCorrect q hv).1⟩
     | 46, hFound =>
       have hEq : Captured.body_46 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (sshFirstCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (resolveUndoModeDigitCorrect q hv).1⟩
     | 47, hFound =>
       have hEq : Captured.body_47 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (sshNameCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (sshFirstCorrect q hv).1⟩
     | 48, hFound =>
       have hEq : Captured.body_48 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (sshPathCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (sshNameCorrect q hv).1⟩
     | 49, hFound =>
       have hEq : Captured.body_49 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (sshQuoteCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (sshPathCorrect q hv).1⟩
     | 50, hFound =>
       have hEq : Captured.body_50 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (doublePaddingCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (sshQuoteCorrect q hv).1⟩
     | 51, hFound =>
       have hEq : Captured.body_51 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (sshsigPaddingCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (doublePaddingCorrect q hv).1⟩
     | 52, hFound =>
       have hEq : Captured.body_52 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (sshsigVersionCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (sshsigPaddingCorrect q hv).1⟩
     | 53, hFound =>
       have hEq : Captured.body_53 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (capabilityKeyByteCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (sshsigVersionCorrect q hv).1⟩
     | 54, hFound =>
       have hEq : Captured.body_54 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (pushSchemeCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (capabilityKeyByteCorrect q hv).1⟩
     | 55, hFound =>
       have hEq : Captured.body_55 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (serverOptionByteCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (pushSchemeCorrect q hv).1⟩
     | 56, hFound =>
       have hEq : Captured.body_56 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (shallowRevisionByteCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (serverOptionByteCorrect q hv).1⟩
     | 57, hFound =>
       have hEq : Captured.body_57 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (urlByteCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (shallowRevisionByteCorrect q hv).1⟩
     | 58, hFound =>
       have hEq : Captured.body_58 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (treeModeSeparatorCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (urlByteCorrect q hv).1⟩
     | 59, hFound =>
       have hEq : Captured.body_59 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (treeNameTerminatorCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (treeEntryCorrect q hv).1⟩
     | 60, hFound =>
       have hEq : Captured.body_60 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (sortSuffixCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (treeModeSeparatorCorrect q hv).1⟩
     | 61, hFound =>
       have hEq : Captured.body_61 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (writeNeedsHeadLockCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (treeNameTerminatorCorrect q hv).1⟩
     | 62, hFound =>
       have hEq : Captured.body_62 = body := Option.some.inj hFound
       subst body
+      exact ⟨hFound, rfl, fun q hv _ => (sortSuffixCorrect q hv).1⟩
+    | 63, hFound =>
+      have hEq : Captured.body_63 = body := Option.some.inj hFound
+      subst body
+      exact ⟨hFound, rfl, fun q hv _ => (writeNeedsHeadLockCorrect q hv).1⟩
+    | 64, hFound =>
+      have hEq : Captured.body_64 = body := Option.some.inj hFound
+      subst body
       exact ⟨hFound, rfl, fun q hv _ => (requiresHeadMatchCorrect q hv).1⟩
-    | _ + 63, hFound => cases hFound
+    | _ + 65, hFound => cases hFound
   · exact ⟨⟨0, Captured.body_0, rfl, rfl, fun q h => (bundleDelimiterCorrect q h).2⟩,
       ⟨1, Captured.body_1, rfl, rfl, fun q h => (bundleKeyByteCorrect q h).2⟩,
       ⟨2, Captured.body_2, rfl, rfl, fun q h => (bundleValueByteCorrect q h).2⟩,
@@ -2085,45 +2196,47 @@ public theorem verify : Expected.claim := by
       ⟨20, Captured.body_20, rfl, rfl, fun q h => (objectSizeDigitCorrect q h).2⟩,
       ⟨21, Captured.body_21, rfl, rfl, fun q h => (identityForbiddenCorrect q h).2⟩,
       ⟨22, Captured.body_22, rfl, rfl, fun q h => (reflogMessageCorrect q h).2⟩,
-      ⟨23, Captured.body_23, rfl, rfl, fun q h => (oidCorrect q h).2⟩,
-      ⟨24, Captured.body_24, rfl, rfl, fun q h => (oidDigitCorrect q h).2⟩,
-      ⟨25, Captured.body_25, rfl, rfl, fun q h => (deltaCorrect q h).2⟩,
-      ⟨26, Captured.body_26, rfl, rfl, fun q h => (offsetCorrect q h).2⟩,
-      ⟨27, Captured.body_27, rfl, rfl, fun q h => (sizeCorrect q h).2⟩,
-      ⟨28, Captured.body_28, rfl, rfl, fun q h => (packTypeCorrect q h).2⟩,
-      ⟨29, Captured.body_29, rfl, rfl, fun q h => (packSizeNibbleCorrect q h).2⟩,
-      ⟨30, Captured.body_30, rfl, rfl, fun q h => (validSizeShiftCorrect q h).2⟩,
-      ⟨31, Captured.body_31, rfl, rfl, fun q h => (packContinuesCorrect q h).2⟩,
-      ⟨32, Captured.body_32, rfl, rfl, fun q h => (packDigitCorrect q h).2⟩,
-      ⟨33, Captured.body_33, rfl, rfl, fun q h => (pathCorrect q h).2⟩,
-      ⟨34, Captured.body_34, rfl, rfl, fun q h => (forbiddenComponentCorrect q h).2⟩,
-      ⟨35, Captured.body_35, rfl, rfl, fun q h => (packetLengthCorrect q h).2⟩,
-      ⟨36, Captured.body_36, rfl, rfl, fun q h => (packetCorrect q h).2⟩,
-      ⟨37, Captured.body_37, rfl, rfl, fun q h => (refnameCorrect q h).2⟩,
-      ⟨38, Captured.body_38, rfl, rfl, fun q h => (leadingDotCorrect q h).2⟩,
-      ⟨39, Captured.body_39, rfl, rfl, fun q h => (continuationValueCorrect q h).2⟩,
-      ⟨40, Captured.body_40, rfl, rfl, fun q h => (restartCorrect q h).2⟩,
-      ⟨41, Captured.body_41, rfl, rfl, fun q h => (valueTagCorrect q h).2⟩,
-      ⟨42, Captured.body_42, rfl, rfl, fun q h => (continuationCorrect q h).2⟩,
-      ⟨43, Captured.body_43, rfl, rfl, fun q h => (digitCorrect q h).2⟩,
-      ⟨44, Captured.body_44, rfl, rfl, fun q h => (resolveUndoTerminatorCorrect q h).2⟩,
-      ⟨45, Captured.body_45, rfl, rfl, fun q h => (resolveUndoModeDigitCorrect q h).2⟩,
-      ⟨46, Captured.body_46, rfl, rfl, fun q h => (sshFirstCorrect q h).2⟩,
-      ⟨47, Captured.body_47, rfl, rfl, fun q h => (sshNameCorrect q h).2⟩,
-      ⟨48, Captured.body_48, rfl, rfl, fun q h => (sshPathCorrect q h).2⟩,
-      ⟨49, Captured.body_49, rfl, rfl, fun q h => (sshQuoteCorrect q h).2⟩,
-      ⟨50, Captured.body_50, rfl, rfl, fun q h => (doublePaddingCorrect q h).2⟩,
-      ⟨51, Captured.body_51, rfl, rfl, fun q h => (sshsigPaddingCorrect q h).2⟩,
-      ⟨52, Captured.body_52, rfl, rfl, fun q h => (sshsigVersionCorrect q h).2⟩,
-      ⟨53, Captured.body_53, rfl, rfl, fun q h => (capabilityKeyByteCorrect q h).2⟩,
-      ⟨54, Captured.body_54, rfl, rfl, fun q h => (pushSchemeCorrect q h).2⟩,
-      ⟨55, Captured.body_55, rfl, rfl, fun q h => (serverOptionByteCorrect q h).2⟩,
-      ⟨56, Captured.body_56, rfl, rfl, fun q h => (shallowRevisionByteCorrect q h).2⟩,
-      ⟨57, Captured.body_57, rfl, rfl, fun q h => (urlByteCorrect q h).2⟩,
-      ⟨58, Captured.body_58, rfl, rfl, fun q h => (treeModeSeparatorCorrect q h).2⟩,
-      ⟨59, Captured.body_59, rfl, rfl, fun q h => (treeNameTerminatorCorrect q h).2⟩,
-      ⟨60, Captured.body_60, rfl, rfl, fun q h => (sortSuffixCorrect q h).2⟩,
-      ⟨61, Captured.body_61, rfl, rfl, fun q h => (writeNeedsHeadLockCorrect q h).2⟩,
-      ⟨62, Captured.body_62, rfl, rfl, fun q h => (requiresHeadMatchCorrect q h).2⟩⟩
+      ⟨23, Captured.body_23, rfl, rfl, fun q h => (decimalCorrect q h).2⟩,
+      ⟨24, Captured.body_24, rfl, rfl, fun q h => (oidCorrect q h).2⟩,
+      ⟨25, Captured.body_25, rfl, rfl, fun q h => (oidDigitCorrect q h).2⟩,
+      ⟨26, Captured.body_26, rfl, rfl, fun q h => (deltaCorrect q h).2⟩,
+      ⟨27, Captured.body_27, rfl, rfl, fun q h => (offsetCorrect q h).2⟩,
+      ⟨28, Captured.body_28, rfl, rfl, fun q h => (sizeCorrect q h).2⟩,
+      ⟨29, Captured.body_29, rfl, rfl, fun q h => (packTypeCorrect q h).2⟩,
+      ⟨30, Captured.body_30, rfl, rfl, fun q h => (packSizeNibbleCorrect q h).2⟩,
+      ⟨31, Captured.body_31, rfl, rfl, fun q h => (validSizeShiftCorrect q h).2⟩,
+      ⟨32, Captured.body_32, rfl, rfl, fun q h => (packContinuesCorrect q h).2⟩,
+      ⟨33, Captured.body_33, rfl, rfl, fun q h => (packDigitCorrect q h).2⟩,
+      ⟨34, Captured.body_34, rfl, rfl, fun q h => (pathCorrect q h).2⟩,
+      ⟨35, Captured.body_35, rfl, rfl, fun q h => (forbiddenComponentCorrect q h).2⟩,
+      ⟨36, Captured.body_36, rfl, rfl, fun q h => (packetLengthCorrect q h).2⟩,
+      ⟨37, Captured.body_37, rfl, rfl, fun q h => (packetCorrect q h).2⟩,
+      ⟨38, Captured.body_38, rfl, rfl, fun q h => (refnameCorrect q h).2⟩,
+      ⟨39, Captured.body_39, rfl, rfl, fun q h => (leadingDotCorrect q h).2⟩,
+      ⟨40, Captured.body_40, rfl, rfl, fun q h => (continuationValueCorrect q h).2⟩,
+      ⟨41, Captured.body_41, rfl, rfl, fun q h => (restartCorrect q h).2⟩,
+      ⟨42, Captured.body_42, rfl, rfl, fun q h => (valueTagCorrect q h).2⟩,
+      ⟨43, Captured.body_43, rfl, rfl, fun q h => (continuationCorrect q h).2⟩,
+      ⟨44, Captured.body_44, rfl, rfl, fun q h => (digitCorrect q h).2⟩,
+      ⟨45, Captured.body_45, rfl, rfl, fun q h => (resolveUndoTerminatorCorrect q h).2⟩,
+      ⟨46, Captured.body_46, rfl, rfl, fun q h => (resolveUndoModeDigitCorrect q h).2⟩,
+      ⟨47, Captured.body_47, rfl, rfl, fun q h => (sshFirstCorrect q h).2⟩,
+      ⟨48, Captured.body_48, rfl, rfl, fun q h => (sshNameCorrect q h).2⟩,
+      ⟨49, Captured.body_49, rfl, rfl, fun q h => (sshPathCorrect q h).2⟩,
+      ⟨50, Captured.body_50, rfl, rfl, fun q h => (sshQuoteCorrect q h).2⟩,
+      ⟨51, Captured.body_51, rfl, rfl, fun q h => (doublePaddingCorrect q h).2⟩,
+      ⟨52, Captured.body_52, rfl, rfl, fun q h => (sshsigPaddingCorrect q h).2⟩,
+      ⟨53, Captured.body_53, rfl, rfl, fun q h => (sshsigVersionCorrect q h).2⟩,
+      ⟨54, Captured.body_54, rfl, rfl, fun q h => (capabilityKeyByteCorrect q h).2⟩,
+      ⟨55, Captured.body_55, rfl, rfl, fun q h => (pushSchemeCorrect q h).2⟩,
+      ⟨56, Captured.body_56, rfl, rfl, fun q h => (serverOptionByteCorrect q h).2⟩,
+      ⟨57, Captured.body_57, rfl, rfl, fun q h => (shallowRevisionByteCorrect q h).2⟩,
+      ⟨58, Captured.body_58, rfl, rfl, fun q h => (urlByteCorrect q h).2⟩,
+      ⟨59, Captured.body_59, rfl, rfl, fun q h => (treeEntryCorrect q h).2⟩,
+      ⟨60, Captured.body_60, rfl, rfl, fun q h => (treeModeSeparatorCorrect q h).2⟩,
+      ⟨61, Captured.body_61, rfl, rfl, fun q h => (treeNameTerminatorCorrect q h).2⟩,
+      ⟨62, Captured.body_62, rfl, rfl, fun q h => (sortSuffixCorrect q h).2⟩,
+      ⟨63, Captured.body_63, rfl, rfl, fun q h => (writeNeedsHeadLockCorrect q h).2⟩,
+      ⟨64, Captured.body_64, rfl, rfl, fun q h => (requiresHeadMatchCorrect q h).2⟩⟩
 
 end Proof

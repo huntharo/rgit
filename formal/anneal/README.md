@@ -1,7 +1,7 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-The 63 roots comprise 54 byte functions and nine arithmetic routines over unrestricted u64 inputs.
+The 65 roots comprise 54 byte functions and eleven arithmetic routines over unrestricted u64 inputs.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
@@ -29,6 +29,7 @@ Each call returns the specified value with caller memory unchanged.
 | `object::header_size_digit` | Loose object headers declare their size with ASCII decimal digits. |
 | `object::identity_forbidden_byte` | NUL, line feed and angle brackets cannot appear in an identity name or email. |
 | `object::reflog_message_byte` | Reflog messages keep every byte except NUL and the four collapsed whitespace bytes. |
+| `oid::checked_decimal_step` | Append a decimal size digit, returning zero for an invalid digit or overflow. |
 | `oid::hex_byte` | The byte's base-16 digits select its two lowercase ASCII characters. |
 | `oid::hex_digit` | Decimal digits and lowercase a–f decode to 0–15. Other bytes return 255. |
 | `pack::checked_delta_base` | Given two u64 inputs, return the earlier position whose sum with the positive distance equals the current offset and which lies at or after byte 12. Return zero if none exists. |
@@ -64,6 +65,7 @@ Each call returns the specified value with caller memory unchanged.
 | `reftable::varint_digit` | Each byte contributes its residue modulo 128 to the decoded digit. |
 | `resolve_undo::field_terminator` | NUL terminates each path or mode field. |
 | `resolve_undo::mode_digit` | Only ASCII octal digits occur in a mode. |
+| `tree::checked_entry_len` | Add the fixed fields, name, space and NUL, or return zero on overflow. |
 | `tree::mode_separator` | ASCII space separates the mode from the name. |
 | `tree::name_terminator` | NUL separates the name from the binary object ID. |
 | `tree::sort_suffix` | Directory names sort with a trailing slash, all other names with NUL. |
@@ -87,7 +89,7 @@ path, including temporary copies, and requires a non-underflowing subtraction
 for both `Sub` and `SubUnchecked`. Comparison operands can be reversed and
 all six integer comparisons are supported on the three pairs.
 
-The nine arithmetic proofs use `checkRegion` to follow the symbolic
+The eleven arithmetic proofs use `checkRegion` to follow the symbolic
 tree for each combination of comparison outcomes. Each `WordModel`
 identifies intermediate words, comparison ranks and the expected return.
 `Models` requires a proof that these agree with concrete evaluation,
@@ -153,6 +155,17 @@ relates the machine successor to the unbounded maximum. A virtual
 parent date of zero makes the earliest root date one. Both the kernel
 decoder and the core split-chain reader use these checks.
 
+For `oid::checked_decimal_step` (REQ-ANNEAL-740), 27 regions compare
+the digit with 9 and 5 and the prefix with ⌊(2^64 − 1) / 10⌋. Only
+the last prefix needs the tighter digit bound. The parser checks ASCII
+and leading zeros, so zero is valid only for the first digit of an
+empty payload. It checks native size after each step.
+
+For `tree::checked_entry_len` (REQ-ANNEAL-741), `checkSumTree` reserves
+two bytes for the space and NUL. The nine regions prove the remaining
+mode, ID and name lengths fit before either addition. The encoder supplies
+the mode and ID widths and checks the running total separately.
+
 The scalar Rust routines use expression branches to avoid intermediate unit
 assignments and enum discriminants. The pinned V2 symbolic executor rejects
 `Rvalue.discriminant`, so the typed adapters remain separate Rust test
@@ -160,7 +173,7 @@ obligations. These include the OR with the prior size accumulator and the
 translation of each sentinel to its pack error. The existing byte shift
 predicate cross-checks accepted shifts in debug builds. Unsupported
 expressions, calls and cuts cannot produce a passing certificate.
-The nine arithmetic soundness theorems use only `propext` and
+The eleven arithmetic soundness theorems use only `propext` and
 `Quot.sound`. Split negated conjunctions with explicit decidability
 before invoking `omega` to keep `Classical.choice` out of these proofs.
 
@@ -190,7 +203,7 @@ python3 formal/anneal/check_mutations.py \
   --receipt-out target/anneal-receipts/dag-mutant.json
 ```
 
-The mutation gate includes 86 mutations, at least one per root across all 19 kernel modules.
+The mutation gate includes 94 mutations, at least one per root across all 19 kernel modules.
 Each mutant changes one selected routine in a separate temporary copy. The
 verifier runs each copy against the same Lean specification and proof. The gate
 requires exit 1 with an untainted Receipt v3 audit failure at the exact
@@ -207,7 +220,10 @@ admit digit 128, reject the last fit, omit the bias or halve the radix.
 Chunk mutations allow a gap, reject empty chunks, permit subtraction
 underflow, reject a chunk ending at the body limit or add the offsets.
 Date mutations allow successor overflow, omit the increment or choose
-the earlier date.
+the earlier date. Decimal mutations admit digit 10, relax the last
+prefix guard, reject the maximum or change the radix. Tree mutations
+drop the fixed-field guard, reject the last fit, ignore fixed bytes in
+the name budget or omit a delimiter.
 Each boundary check requires successful symbolic
 execution and tests concrete witnesses independently of branch layout.
 Run `python3 formal/anneal/check_mutations.py --dry-run` to check root

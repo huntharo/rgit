@@ -180,6 +180,16 @@ noncomputable def returnsByteFunction (p : Program) (identity : String) (result 
 
 def word (n : Nat) : Val := .scalar ⟨.i64, false, BitVec.ofNat 128 n⟩
 
+/-- Append a decimal digit using the mathematical size. Zero also represents
+the empty payload when both arguments are zero. -/
+def decimalStep (base digit : Nat) : Val :=
+  word (if digit < 10 ∧ 10 * base + digit < 2^64 then 10 * base + digit else 0)
+
+/-- Mode and ID bytes, space, name and NUL must all fit in one word. -/
+def treeEntryLen (fixed name : Nat) : Val :=
+  let size := fixed + 1 + name + 1
+  word (if size < 2^64 then size else 0)
+
 /-- A valid distance identifies a strictly earlier position in the record area.
 The sum is mathematical, so this condition cannot wrap. -/
 def deltaBase (offset distance : Nat) : Val :=
@@ -278,6 +288,7 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::object::header_size_digit" objectSizeDigit ∧
     returnsByteFunction p "rust-path-v1::object::identity_forbidden_byte" identityForbidden ∧
     returnsByteFunction p "rust-path-v1::object::reflog_message_byte" reflogMessageByte ∧
+    returnsWords p "rust-path-v1::oid::checked_decimal_step" decimalStep ∧
     returnsByteFunction p "rust-path-v1::oid::hex_byte" hex ∧
     returnsByteFunction p "rust-path-v1::oid::hex_digit" oidDigit ∧
     returnsWords p "rust-path-v1::pack::checked_delta_base" deltaBase ∧
@@ -313,6 +324,7 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::transport::server_option_byte" serverOptionByte ∧
     returnsByteFunction p "rust-path-v1::transport::shallow_revision_byte" shallowRevisionByte ∧
     returnsByteFunction p "rust-path-v1::transport::url_byte_allowed" urlByte ∧
+    returnsWords p "rust-path-v1::tree::checked_entry_len" treeEntryLen ∧
     returnsByteFunction p "rust-path-v1::tree::mode_separator" treeModeSeparator ∧
     returnsByteFunction p "rust-path-v1::tree::name_terminator" treeNameTerminator ∧
     returnsByteFunction p "rust-path-v1::tree::sort_suffix" sortSuffix ∧
