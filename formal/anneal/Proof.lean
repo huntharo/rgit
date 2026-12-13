@@ -1340,7 +1340,7 @@ private theorem wordFunction {result : Nat → Nat → Val} {p : Program} {id : 
       (checkTreeSound tree hc)
   exact ⟨h.1, a, d, ha, hd, hArgs, h.2⟩
 
-private theorem bundleDelimiterCorrectprivate theorem bundleDelimiterCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_0 q) :
+private theorem bundleDelimiterCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_0 q) :
     WellFormedV2 (entryProgForBody Captured.program 0) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
       Specs.returns (entryProgForBody Captured.program 0) q (Specs.bundleDelimiter n) :=
