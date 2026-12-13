@@ -5,7 +5,10 @@ use crate::{
     fsx::{Anchor, FileId, Kind, Meta},
     inspection::validate_path,
     status::join,
-    store::{discover::Settings, ignore::IgnoreCache},
+    store::{
+        discover::Settings,
+        ignore::{IgnoreCache, IgnoreRules},
+    },
     write::{LockFile, failpoint},
 };
 
@@ -28,6 +31,16 @@ pub struct CleanOptions {
 impl Repository {
     /// List or remove untracked entries within a worktree-relative directory.
     pub fn clean(&self, prefix: &[u8], options: CleanOptions) -> Result<Vec<Vec<u8>>, Error> {
+        self.clean_with_excludes(prefix, options, &[])
+    }
+
+    /// Command-line exclusions have precedence over standard rules, even under -x.
+    pub fn clean_with_excludes(
+        &self,
+        prefix: &[u8],
+        options: CleanOptions,
+        excludes: &[&[u8]],
+    ) -> Result<Vec<Vec<u8>>, Error> {
         if options.include_ignored && options.only_ignored {
             return Err(Error::UnsupportedCapability(
                 "clean cannot combine -x and -X",
@@ -89,7 +102,11 @@ impl Repository {
             Some(root.sub(prefix)?)
         };
         let start_anchor = start.as_ref().unwrap_or(&root);
+        if excludes.iter().any(|rule| rule.contains(&b'\n')) {
+            return Err(Error::UnsupportedCapability("multiline clean exclusion"));
+        }
         let mut plan = Plan {
+            excludes: IgnoreRules::new(&excludes.join(&b'\n'), settings.ignore_case),
             repo: self,
             options,
             root: &root,
@@ -151,6 +168,7 @@ struct Plan<'a> {
     tracked_dir_paths: BTreeSet<Vec<u8>>,
     settings: Settings,
     ignore: IgnoreCache,
+    excludes: IgnoreRules,
     directories: BTreeMap<Vec<u8>, FileId>,
     entries: Vec<Entry>,
 }
@@ -195,13 +213,18 @@ impl Plan<'_> {
                         && !self.tracked_paths.contains(&spelling)
                         && kind != Kind::Other
                     {
-                        let ignored = !self.options.include_ignored
-                            && self
-                                .ignore
-                                .matching(&self.repo.inner, &relative, is_dir)?
-                                .is_some_and(|rule| rule.ignored);
-                        let selected =
-                            self.options.include_ignored || ignored == self.options.only_ignored;
+                        let ignored = self
+                            .ignore
+                            .matching_with(
+                                &self.repo.inner,
+                                &relative,
+                                is_dir,
+                                (!self.options.include_ignored, None),
+                                Some(&self.excludes),
+                                &[],
+                            )?
+                            .is_some_and(|rule| rule.ignored);
+                        let selected = ignored == self.options.only_ignored;
                         if is_dir {
                             let indexed = self.tracked_dirs.contains(&id(meta.id))
                                 || self.tracked_dir_paths.contains(&spelling);

@@ -6511,6 +6511,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch2.rs::nul_pairs_preserve_renames"
     },
+    "REQ-PARITY-720": {
+      "statement": "Continuing a resolved three-way mailbox conflict commits the staged resolution and processes the remaining messages in order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/misc_workflows_p1_matrix.rs::continue_resumes_the_remaining_mail"
+    },
+    "REQ-PARITY-721": {
+      "statement": "Splitting a CRLF patch series preserves message boundaries and envelopes, honors the CR option and refuses existing outputs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/misc_workflows_p1_matrix.rs::mailsplit_preserves_envelopes_and_cr_choice"
+    },
+    "REQ-PARITY-722": {
+      "statement": "Reverse blame carries the starting lines through edits and a rename to their last surviving revisions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/misc_workflows_p1_matrix.rs::reverse_blame_tracks_last_survival"
+    },
+    "REQ-PARITY-723": {
+      "statement": "Grep independently selects worktree, index, committed and nonignored untracked content and exits one for no match.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/misc_workflows_p1_matrix.rs::grep_distinguishes_index_worktree_and_untracked"
+    },
+    "REQ-PARITY-724": {
+      "statement": "A prefixed ZIP export uses the committed export-ignore and export-subst rules even when worktree attributes differ.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/misc_workflows_p1_matrix.rs::zip_projects_committed_export_attributes"
+    },
+    "REQ-PARITY-725": {
+      "statement": "Move preview reports each tracked directory member without moving it and forced replacement preserves unstaged bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/misc_workflows_p1_matrix.rs::move_previews_directories_and_forces_replacement"
+    },
+    "REQ-PARITY-726": {
+      "statement": "Clean respects command-line exclusions even with standard ignore rules disabled and distinguishes ignored-only removal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/misc_workflows_p1_matrix.rs::clean_previews_and_removes_with_exclusions"
+    },
+    "REQ-PARITY-727": {
+      "statement": "A reftable stash keeps the requested index, renders abbreviated patch IDs and restores staged, unstaged and untracked changes through apply, pop and branch.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/misc_workflows_p1_matrix.rs::stash_keep_index_restore_and_branch"
+    },
     "REQ-PARITY-900": {
       "statement": "Range-diff pairs a reworded change and identifies a new commit in both range and common-base forms.",
       "tier": "os_oracle",

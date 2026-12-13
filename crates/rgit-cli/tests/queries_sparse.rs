@@ -1134,12 +1134,11 @@ fn sparse_directory_stash_matches_git_snapshots_and_index() -> Result {
                     assert!(!root.join("app/extra").exists());
                     assert!(!root.join("docs/deep").exists());
                 }
-                let patch = if use_git {
-                    git(root, &["-c", "core.abbrev=no", "stash", "show", "-p"])?
-                } else {
-                    stash(&["stash", "show", "-p"])?
-                };
-                let mut rows = vec![stash(&["stash", "list"])?.stdout, patch.stdout];
+                let patch = stash(&["stash", "show", "-p"])?;
+                git(root, &["config", "core.abbrev", "no"])?;
+                let full = stash(&["stash", "show", "-p"])?;
+                assert_ne!(patch.stdout, full.stdout);
+                let mut rows = vec![stash(&["stash", "list"])?.stdout, patch.stdout, full.stdout];
                 for rev in ["stash", "stash^2", "stash^3"] {
                     rows.push(git(root, &["ls-tree", "-r", rev])?.stdout);
                 }

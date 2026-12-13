@@ -94,45 +94,97 @@ pub(crate) fn read_mbox_with(input: &[u8], options: MailOptions) -> Result<Vec<M
     if input.len() > super::PATCH_LIMIT || input.contains(&0) {
         return Err(invalid());
     }
-    // Like Git's mailsplit, drop the CR of each CRLF line unless asked to
-    // keep it. Encoded bodies are decoded afterwards and keep their bytes.
-    let stripped;
-    let input = if options.keep_cr || !input.windows(2).any(|pair| pair == b"\r\n") {
-        input
-    } else {
-        stripped = strip_cr(input);
-        stripped.as_slice()
-    };
-    let mut mail = Vec::new();
-    let mut position = 0;
-    let mut begin = 0;
-    for line in input.split_inclusive(|&byte| byte == b'\n') {
-        if line
-            .strip_prefix(b"From ")
-            .and_then(|rest| split_once(rest, b' '))
-            .is_some_and(|(id, date)| {
-                matches!(id.len(), 40 | 64)
-                    && id.iter().all(u8::is_ascii_hexdigit)
-                    && date.starts_with(b"Mon Sep 17 ")
-            })
-        {
-            if position > begin {
-                mail.push(parse_mail(&input[begin..position], options)?);
-                if mail.len() >= 10_000 {
-                    return Err(invalid());
+    split_mailbox(input, options.keep_cr, true)?
+        .iter()
+        .map(|raw| {
+            let info = mail_info(raw, options.scissors)?;
+            let mut message = info.subject;
+            if !info.body.is_empty() {
+                message.extend_from_slice(b"\n\n");
+                for line in info.body.split_inclusive(|&byte| byte == b'\n') {
+                    message.extend_from_slice(
+                        line.strip_prefix(b">")
+                            .filter(|rest| rest.trim_start_with(|c| c == '>').starts_with(b"From "))
+                            .unwrap_or(line),
+                    );
                 }
             }
-            begin = position + line.len();
-        }
-        position += line.len();
+            message.push(b'\n');
+            let files = if info.diff_start < info.patch.len() {
+                super::parse(&info.patch[info.diff_start..], 1, false)?
+            } else {
+                Vec::new()
+            };
+            Ok(Mail {
+                author: info.author,
+                message: stripspace(&message),
+                files,
+                message_id: info.message_id,
+            })
+        })
+        .collect()
+}
+
+fn envelope(line: &[u8]) -> bool {
+    let Some(rest) = line.strip_prefix(b"From ") else {
+        return false;
+    };
+    // Require a ctime-style date. A body line mentioning a time alone
+    // (e.g. "From noon to 12:30:00 ...") is not a record boundary.
+    let mut words = rest
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let Some(year) = words.next_back() else {
+        return false;
+    };
+    if year.len() != 4 || !year.iter().all(u8::is_ascii_digit) {
+        return false;
     }
-    if begin < input.len() {
-        mail.push(parse_mail(&input[begin..], options)?);
-    }
-    if mail.is_empty() {
+    words.skip(4).any(|field| {
+        matches!(field.len(), 5 | 8)
+            && field.iter().enumerate().all(|(i, c)| {
+                if i == 2 || i == 5 {
+                    *c == b':'
+                } else {
+                    c.is_ascii_digit()
+                }
+            })
+    })
+}
+
+/// Split mbox records without decoding transfer encodings. Retain the envelope.
+pub fn split_mailbox(input: &[u8], keep_cr: bool, bare: bool) -> Result<Vec<Vec<u8>>, Error> {
+    if input.is_empty() || input.len() > super::PATCH_LIMIT {
         return Err(invalid());
     }
-    Ok(mail)
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    for line in input.split_inclusive(|&b| b == b'\n') {
+        if envelope(line) {
+            if starts.len() >= 10_000 {
+                return Err(invalid());
+            }
+            starts.push(offset);
+        } else if offset == 0 {
+            if !bare {
+                return Err(invalid());
+            }
+            starts.push(0);
+        }
+        offset += line.len();
+    }
+    starts.push(offset);
+    Ok(starts
+        .windows(2)
+        .map(|range| {
+            let bytes = &input[range[0]..range[1]];
+            if keep_cr {
+                bytes.to_vec()
+            } else {
+                strip_cr(bytes)
+            }
+        })
+        .collect())
 }
 
 fn strip_cr(input: &[u8]) -> Vec<u8> {
@@ -207,7 +259,25 @@ pub(crate) fn stripspace(message: &[u8]) -> Vec<u8> {
     output
 }
 
-fn parse_mail(raw: &[u8], options: MailOptions) -> Result<Mail, Error> {
+/// Decoded single-part patch mail, before parsing the diff or cleaning the log.
+pub struct MailInfo {
+    pub author: Signature,
+    pub subject: Vec<u8>,
+    pub date: Vec<u8>,
+    pub body: Vec<u8>,
+    pub patch: Vec<u8>,
+    diff_start: usize,
+    message_id: Option<Vec<u8>>,
+}
+
+pub fn mail_info(raw: &[u8], scissors: bool) -> Result<MailInfo, Error> {
+    if raw.len() > super::PATCH_LIMIT || raw.contains(&0) {
+        return Err(invalid());
+    }
+    let raw = match split_once(raw, b'\n') {
+        Some((first, rest)) if envelope(first) => rest,
+        _ => raw,
+    };
     let mut headers = Vec::<(&[u8], Vec<u8>)>::new();
     let mut offset = 0;
     let mut ended = false;
@@ -261,7 +331,8 @@ fn parse_mail(raw: &[u8], options: MailOptions) -> Result<Mail, Error> {
         )?,
         Some(_) => return Err(Error::UnsupportedCapability("patch mail transfer encoding")),
     };
-    let (seconds, offset_minutes) = rfc_date(header(b"Date").ok_or_else(invalid)?)?;
+    let mut date = header(b"Date").ok_or_else(invalid)?.to_vec();
+    let (seconds, offset_minutes) = rfc_date(&date)?;
     let sender = decode_header(header(b"From").ok_or_else(invalid)?)?;
     let open = sender
         .iter()
@@ -304,7 +375,7 @@ fn parse_mail(raw: &[u8], options: MailOptions) -> Result<Mail, Error> {
     // A mail without a diff is an empty patch; `am --empty` decides.
     let start = diff_start.unwrap_or(body.len());
     let mut text = &body[..separator.unwrap_or(start)];
-    if options.scissors {
+    if scissors {
         let mut offset = 0;
         let mut cut = None;
         for line in text.split_inclusive(|&byte| byte == b'\n') {
@@ -317,29 +388,15 @@ fn parse_mail(raw: &[u8], options: MailOptions) -> Result<Mail, Error> {
             text = &text[cut..];
         }
     }
-    text = in_body_headers(text, &mut subject, &mut author)?;
-    let text = text.trim_ascii_end();
-    let mut message = subject;
-    if !text.is_empty() {
-        message.extend_from_slice(b"\n\n");
-        for line in text.split_inclusive(|&byte| byte == b'\n') {
-            message.extend_from_slice(
-                line.strip_prefix(b">")
-                    .filter(|rest| rest.trim_start_with(|c| c == '>').starts_with(b"From "))
-                    .unwrap_or(line),
-            );
-        }
-    }
-    message.push(b'\n');
-    let files = if start < body.len() {
-        super::parse(&body[start..], 1, false)?
-    } else {
-        Vec::new()
-    };
-    Ok(Mail {
+    text = in_body_headers(text, &mut subject, &mut author, &mut date)?;
+    let patch_start = separator.unwrap_or(start);
+    Ok(MailInfo {
         author,
-        message: stripspace(&message),
-        files,
+        subject,
+        date,
+        body: text.to_vec(),
+        patch: body[patch_start..].to_vec(),
+        diff_start: start - patch_start,
         message_id,
     })
 }
@@ -361,6 +418,7 @@ fn in_body_headers<'a>(
     mut text: &'a [u8],
     subject: &mut Vec<u8>,
     author: &mut Signature,
+    date: &mut Vec<u8>,
 ) -> Result<&'a [u8], Error> {
     while let Some(rest) = text.strip_prefix(b"\n") {
         text = rest;
@@ -393,7 +451,8 @@ fn in_body_headers<'a>(
             author.name = name.to_vec();
             author.email = sender[open + 1..close].to_vec();
         } else if let Some(value) = line.strip_prefix(b"Date:") {
-            (author.seconds, author.offset_minutes) = rfc_date(value.trim_ascii())?;
+            *date = value.trim_ascii().to_vec();
+            (author.seconds, author.offset_minutes) = rfc_date(date)?;
         } else {
             break;
         }
