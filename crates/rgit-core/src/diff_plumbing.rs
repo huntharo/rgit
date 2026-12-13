@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::diff::{DiffChange, Version, WorktreeRead, detect_renames, diff_blob, rename_stat_path};
+use crate::diff::{
+    DiffChange, Version, WorktreeRead, classify_similarity, diff_blob, rename_stat_path,
+};
 use crate::inspection::{InspectionObjects, decode_tree, tree_mode_bits, validate_path};
 use crate::log_show::{Commit, FileStat, file_stat};
 use crate::pathspec::Pathspecs;
@@ -34,9 +36,11 @@ pub enum TreeDiffInput<'a> {
 #[derive(Default)]
 pub struct TreeDiffOptions<'a> {
     pub recursive: bool,
+    pub max_depth: Option<usize>,
     pub stats: bool,
     pub root: bool,
     pub renames: Option<u8>,
+    pub similarity: crate::SimilarityOptions,
     pub paths: &'a [Vec<u8>],
 }
 
@@ -46,6 +50,55 @@ pub struct TreeDiff {
 }
 
 impl Repository {
+    /// Render already classified tree pairs. No worktree path is ever opened.
+    pub fn pair_diff(
+        &self,
+        rows: &[RawDiff],
+        style: crate::log_show::HistoryDiff,
+        mut content: crate::diff_options::ContentDiff<'_>,
+    ) -> Result<crate::log_show::CommitDiff, Error> {
+        let common = self.common_anchor()?;
+        let mut objects = InspectionObjects::new(self, &common)?;
+        if content.algorithm.is_none() {
+            content.algorithm = self
+                .config_value("diff.algorithm")
+                .map(crate::diff_options::DiffAlgorithm::parse)
+                .transpose()?;
+        }
+        if content.indent_heuristic.is_none() {
+            content.indent_heuristic = self.config_bool("diff.indentheuristic")?;
+        }
+        let mut report = crate::DiffReport::default();
+        for row in rows {
+            let old = row
+                .old
+                .map(|ep| stat_blob(&mut objects, row.from.as_deref().unwrap_or(&row.path), ep))
+                .transpose()?;
+            let new = row
+                .new
+                .map(|ep| stat_blob(&mut objects, &row.path, ep))
+                .transpose()?;
+            let change = DiffChange {
+                path: row.path.clone(),
+                code: row.status,
+                rename: row.from.as_ref().map(|from| crate::Rename {
+                    from: from.clone(),
+                    score: row.similarity.unwrap_or(100),
+                }),
+                dissimilarity: row.similarity.filter(|_| row.status == b'M'),
+            };
+            crate::diff::render_classified(
+                &mut report,
+                &change,
+                old.as_ref(),
+                new.as_ref(),
+                style,
+                content,
+            )?;
+        }
+        Ok(report.diff)
+    }
+
     pub fn diff_tree(
         &self,
         input: TreeDiffInput<'_>,
@@ -123,15 +176,42 @@ impl Repository {
         }
         let recursive = options.recursive || options.stats;
         let old = old
-            .map(|id| tree_snapshot(self, &mut objects, id, recursive, options.paths))
+            .map(|id| {
+                tree_snapshot_depth(
+                    self,
+                    &mut objects,
+                    id,
+                    recursive,
+                    options.paths,
+                    options.max_depth,
+                    true,
+                )
+            })
             .transpose()?
             .unwrap_or_default();
-        let new = tree_snapshot(self, &mut objects, new, recursive, options.paths)?;
+        let new = tree_snapshot_depth(
+            self,
+            &mut objects,
+            new,
+            recursive,
+            options.paths,
+            options.max_depth,
+            true,
+        )?;
         let before = stage_zero(&old);
         let after = stage_zero(&new);
-        let mut rows = compare(&before, &after, &BTreeSet::new());
-        if let Some(threshold) = options.renames {
-            let changes = rows
+        let duplicates = old.len() != before.len() || new.len() != after.len();
+        let mut rows = if duplicates {
+            compare_occurrences(&old, &new)
+        } else {
+            compare(&before, &after, &BTreeSet::new())
+        };
+        if !duplicates
+            && (options.renames.is_some()
+                || options.similarity.copies.is_some()
+                || options.similarity.copies_harder)
+        {
+            let mut changes = rows
                 .iter()
                 .filter(|row| {
                     row.old
@@ -145,22 +225,33 @@ impl Repository {
                     dissimilarity: None,
                 })
                 .collect::<Vec<_>>();
-            let mut pairs = detect_renames(&changes, &before, &after, threshold, |entry| {
-                Ok(diff_blob(&mut objects, entry)?.data)
-            })?;
-            let used = pairs
-                .values()
-                .map(|pair| pair.from.clone())
-                .collect::<BTreeSet<_>>();
+            classify_similarity(
+                &mut changes,
+                &before,
+                &after,
+                options.renames,
+                options.similarity,
+                |entry, _| Ok(diff_blob(&mut objects, entry)?.data),
+            )?;
+            let mut pairs = BTreeMap::new();
+            let mut used = BTreeSet::new();
+            for change in changes {
+                if let Some(rename) = change.rename {
+                    if change.code == b'R' {
+                        used.insert(rename.from.clone());
+                    }
+                    pairs.insert(change.path, (change.code, rename));
+                }
+            }
             rows.retain(|row| row.status != b'D' || !used.contains(&row.path));
             for row in &mut rows {
-                if let Some(pair) = pairs.remove(&row.path) {
+                if let Some((status, pair)) = pairs.remove(&row.path) {
                     row.old = before
                         .get(pair.from.as_slice())
                         .map(|entry| endpoint(entry));
                     row.similarity = Some(pair.score);
                     row.from = Some(pair.from);
-                    row.status = b'R';
+                    row.status = status;
                 }
             }
         }
@@ -398,6 +489,18 @@ pub(crate) fn tree_snapshot(
     recursive: bool,
     paths: &[Vec<u8>],
 ) -> Result<Vec<IndexEntry>, Error> {
+    tree_snapshot_depth(repo, objects, root, recursive, paths, None, false)
+}
+
+fn tree_snapshot_depth(
+    repo: &Repository,
+    objects: &mut InspectionObjects,
+    root: ObjectId,
+    recursive: bool,
+    paths: &[Vec<u8>],
+    max_depth: Option<usize>,
+    listing: bool,
+) -> Result<Vec<IndexEntry>, Error> {
     let specs = validate_paths(paths)?;
     let mut pending = vec![(Vec::<u8>::new(), root, 0)];
     let mut rows = Vec::new();
@@ -413,7 +516,28 @@ pub(crate) fn tree_snapshot(
                 actual: kind,
             });
         }
-        for entry in decode_tree(&data, repo.object_hash())? {
+        let entries = match decode_tree(&data, repo.object_hash()) {
+            // Only a read-only diff-tree listing can compare duplicate file
+            // rows. All consumers that build an index or a merge tree stay strict.
+            Err(Error::Kernel(rgit_kernel::KernelError::InvalidTreeOrder)) if listing => {
+                let mut rest = &data[..];
+                let mut records = Vec::new();
+                while !rest.is_empty() {
+                    let (entry, tail) = rgit_kernel::tree::parse_entry(rest, repo.object_hash())?;
+                    if let Some(prev) = records.last() {
+                        let order = rgit_kernel::tree::compare(prev, &entry);
+                        if order.is_gt() || order.is_eq() && entry.mode == TreeMode::Tree {
+                            return Err(rgit_kernel::KernelError::InvalidTreeOrder.into());
+                        }
+                    }
+                    records.push(entry);
+                    rest = tail;
+                }
+                records
+            }
+            other => other?,
+        };
+        for entry in entries {
             visited += 1;
             if visited > 1_000_000 {
                 return Err(Error::UnsupportedCapability("tree plumbing entry limit"));
@@ -425,7 +549,36 @@ pub(crate) fn tree_snapshot(
                 let next = path.len();
                 let child_selected = !specs.is_empty() && specs.may_match_below(&path);
                 path.push(b'/');
-                if recursive || child_selected {
+                // At the limit a changed subtree is a single 040000 row.
+                // A literal pathspec shifts the starting depth to that subtree.
+                let descend = match max_depth {
+                    None => recursive || child_selected,
+                    Some(limit) => {
+                        let start = specs
+                            .items()
+                            .iter()
+                            .filter_map(|spec| {
+                                let root = spec.pattern.strip_suffix(b"/").unwrap_or(&spec.pattern);
+                                if root.starts_with(&path) {
+                                    Some(if root.len() > path.len() {
+                                        depth + 1
+                                    } else {
+                                        depth
+                                    })
+                                } else if path.starts_with(root)
+                                    && path.get(root.len()) == Some(&b'/')
+                                {
+                                    Some(root.split(|b| *b == b'/').count().saturating_sub(1))
+                                } else {
+                                    None
+                                }
+                            })
+                            .max()
+                            .unwrap_or(0);
+                        depth < start.saturating_add(limit)
+                    }
+                };
+                if descend {
                     if matches || child_selected {
                         pending.push((path, entry.oid.into(), depth + 1));
                     }
@@ -446,7 +599,7 @@ pub(crate) fn tree_snapshot(
             }
         }
     }
-    rows.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    rows.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(rows)
 }
 
@@ -468,6 +621,31 @@ fn endpoint(row: &IndexEntry) -> DiffEndpoint {
     }
 }
 
+// In a malformed tree, compare the nth instance of a path with the
+// nth instance on the other side. A path-keyed map would lose records.
+fn compare_occurrences(mut old: &[IndexEntry], mut new: &[IndexEntry]) -> Vec<RawDiff> {
+    let mut rows = Vec::new();
+    while let Some(path) = old
+        .first()
+        .into_iter()
+        .chain(new.first())
+        .map(|r| r.path.as_slice())
+        .min()
+    {
+        let take = |entries: &mut &[IndexEntry]| {
+            if let Some((entry, tail)) = entries.split_first()
+                && entry.path == path
+            {
+                *entries = tail;
+                return Some(endpoint(entry));
+            }
+            None
+        };
+        compare_path(&mut rows, path, take(&mut old), take(&mut new));
+    }
+    rows
+}
+
 fn compare(
     before: &BTreeMap<&[u8], &IndexEntry>,
     after: &BTreeMap<&[u8], &IndexEntry>,
@@ -482,22 +660,31 @@ fn compare(
     for path in paths.difference(conflicts) {
         let old = before.get(path).map(|row| endpoint(row));
         let new = after.get(path).map(|row| endpoint(row));
-        match (old, new) {
-            _ if old == new => {}
-            (Some(old), Some(new)) if (old.mode == 0o040000) != (new.mode == 0o040000) => {
-                rows.push(raw(path, Some(old), None, b'D'));
-                rows.push(raw(path, None, Some(new), b'A'));
-            }
-            (Some(old), Some(new)) if old.mode & 0o170000 != new.mode & 0o170000 => {
-                rows.push(raw(path, Some(old), Some(new), b'T'))
-            }
-            (Some(_), Some(_)) => rows.push(raw(path, old, new, b'M')),
-            (None, Some(_)) => rows.push(raw(path, None, new, b'A')),
-            (Some(_), None) => rows.push(raw(path, old, None, b'D')),
-            (None, None) => {}
-        }
+        compare_path(&mut rows, path, old, new);
     }
     rows
+}
+
+fn compare_path(
+    rows: &mut Vec<RawDiff>,
+    path: &[u8],
+    old: Option<DiffEndpoint>,
+    new: Option<DiffEndpoint>,
+) {
+    match (old, new) {
+        _ if old == new => {}
+        (Some(old), Some(new)) if (old.mode == 0o040000) != (new.mode == 0o040000) => {
+            rows.push(raw(path, Some(old), None, b'D'));
+            rows.push(raw(path, None, Some(new), b'A'));
+        }
+        (Some(old), Some(new)) if old.mode & 0o170000 != new.mode & 0o170000 => {
+            rows.push(raw(path, Some(old), Some(new), b'T'))
+        }
+        (Some(_), Some(_)) => rows.push(raw(path, old, new, b'M')),
+        (None, Some(_)) => rows.push(raw(path, None, new, b'A')),
+        (Some(_), None) => rows.push(raw(path, old, None, b'D')),
+        (None, None) => {}
+    }
 }
 
 fn raw(path: &[u8], old: Option<DiffEndpoint>, new: Option<DiffEndpoint>, status: u8) -> RawDiff {

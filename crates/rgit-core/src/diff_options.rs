@@ -55,7 +55,10 @@ pub enum Whitespace {
 }
 
 #[derive(Clone, Copy)]
-pub struct ContentDiff {
+pub struct ContentDiff<'a> {
+    pub anchors: &'a [Vec<u8>],
+    pub indent_heuristic: Option<bool>,
+    pub reverse_prefixes: bool,
     pub context: usize,
     pub whitespace: Whitespace,
     pub ignore_blank_lines: bool,
@@ -68,9 +71,12 @@ pub struct ContentDiff {
     pub abbreviation: Option<usize>,
 }
 
-impl Default for ContentDiff {
+impl Default for ContentDiff<'_> {
     fn default() -> Self {
         Self {
+            anchors: &[],
+            indent_heuristic: None,
+            reverse_prefixes: false,
             context: 3,
             whitespace: Whitespace::Exact,
             ignore_blank_lines: false,
@@ -82,9 +88,63 @@ impl Default for ContentDiff {
     }
 }
 
-impl ContentDiff {
+impl ContentDiff<'_> {
     pub(crate) fn is_binary(&self, old: &[u8], new: &[u8]) -> bool {
         old.len().max(new.len()) > self.big_file_threshold || is_binary(old, new)
+    }
+}
+
+/// Ordering is applied to classified pairs before producing any output format.
+#[derive(Default, Clone, Copy)]
+pub struct DiffOrder<'a> {
+    pub patterns: &'a [Vec<u8>],
+    pub start: Option<&'a [u8]>,
+    pub skip: bool,
+}
+
+impl DiffOrder<'_> {
+    pub fn load(path: &std::path::Path) -> Result<Vec<Vec<u8>>, Error> {
+        let file = crate::text_plumbing::read_merge_input(path)?;
+        Ok(file
+            .data
+            .split(|b| *b == b'\n')
+            .filter(|p| !p.is_empty() && !p.starts_with(b"#"))
+            .map(<[u8]>::to_vec)
+            .collect())
+    }
+
+    pub fn apply<T>(&self, items: &mut Vec<T>, path: impl Fn(&T) -> &[u8]) -> Result<(), Error> {
+        if !self.patterns.is_empty() {
+            items.sort_by_cached_key(|item| {
+                self.patterns
+                    .iter()
+                    .position(|pattern| {
+                        let mut name = path(item);
+                        loop {
+                            if crate::store::glob::wild(pattern, name, false, false) {
+                                return true;
+                            }
+                            let Some(pos) = name.iter().rposition(|b| *b == b'/') else {
+                                return false;
+                            };
+                            name = &name[..pos];
+                        }
+                    })
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        if let Some(start) = self.start {
+            let pos = items
+                .iter()
+                .position(|item| path(item) == start)
+                .ok_or_else(|| Error::MissingDiffPath(start.to_vec()))?;
+            if self.skip {
+                items.drain(..pos);
+            } else {
+                items.rotate_left(pos);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -271,8 +331,20 @@ impl<'a> TextChanges<'a> {
         let old: Vec<_> = old.split_inclusive(|&byte| byte == b'\n').collect();
         let new: Vec<_> = new.split_inclusive(|&byte| byte == b'\n').collect();
         let algorithm = options.algorithm.unwrap_or_default();
-        let ops = match options.whitespace {
-            Whitespace::Exact => alignment::align(&old, &new, algorithm),
+        let anchored: Vec<_> = if options.anchors.is_empty() {
+            Vec::new()
+        } else {
+            old.iter()
+                .map(|line| {
+                    options
+                        .anchors
+                        .iter()
+                        .any(|prefix| line.starts_with(prefix))
+                })
+                .collect()
+        };
+        let mut ops = match options.whitespace {
+            Whitespace::Exact => alignment::align_with_anchors(&old, &new, algorithm, &anchored),
             mode => {
                 let keys = |lines: &[&[u8]]| {
                     lines
@@ -280,9 +352,15 @@ impl<'a> TextChanges<'a> {
                         .map(|line| normalized(line, mode))
                         .collect::<Vec<_>>()
                 };
-                alignment::align(&keys(&old), &keys(&new), algorithm)
+                alignment::align_with_anchors(&keys(&old), &keys(&new), algorithm, &anchored)
             }
         };
+        if let Some(enabled) = options
+            .indent_heuristic
+            .or((algorithm == DiffAlgorithm::Histogram).then_some(true))
+        {
+            alignment::shift_blocks(&mut ops, &old, &new, enabled);
+        }
         let mut hunks = group_diff_ops(ops, options.context.min(old.len().max(new.len())));
         if options.ignore_blank_lines {
             hunks.retain(|hunk| {

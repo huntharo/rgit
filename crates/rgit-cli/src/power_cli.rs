@@ -739,6 +739,8 @@ fn whatchanged(
         let diff = repo.diff_tree(
             TreeDiffInput::Commit(BStr::new(hex.as_bytes())),
             &TreeDiffOptions {
+                max_depth: None,
+                similarity: Default::default(),
                 recursive: true,
                 stats: false,
                 root: true,
@@ -1214,6 +1216,7 @@ fn request_pull(
             ..ContentDiff::default()
         },
         filter: &filter,
+        order: Default::default(),
         raw: true,
         check: false,
         submodule: rgit_core::submodule::SubmoduleFormat::Short,

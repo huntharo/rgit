@@ -5975,6 +5975,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/reset_keep_blame_filters.rs::filtered_blob_respects_driver_trust"
     },
+    "REQ-PARITY-700": {
+      "statement": "Diff patch and raw IDs extend through a seven-digit blob collision for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch2.rs::unique_blob_prefixes"
+    },
+    "REQ-PARITY-701": {
+      "statement": "Diffstat shortens paths and retains counts for hidden rows when a display limit is given.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch2.rs::stat_shortens_paths_and_counts_hidden_rows"
+    },
+    "REQ-PARITY-702": {
+      "statement": "Diff applies order patterns before rotation, supports skipping and diagnoses a missing start path.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch2.rs::diff_order_then_rotate_or_skip"
+    },
+    "REQ-PARITY-703": {
+      "statement": "Combined name output lists a merge-only addition and a resolution while excluding files unchanged from one parent.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch2.rs::combined_paths_intersect_all_parents"
+    },
+    "REQ-PARITY-704": {
+      "statement": "An anchored diff retains the selected unique line across a crossing block and honors a later histogram option.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch2.rs::anchored_prefers_requested_unique_line"
+    },
+    "REQ-PARITY-705": {
+      "statement": "Explicit merge-base selection agrees with symmetric comparison on divergent commits and accepts a peeled tag.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch2.rs::explicit_base_tracks_divergence"
+    },
+    "REQ-PARITY-706": {
+      "statement": "A two-parent remerge diff reproduces the text conflict and merge-only addition without persisting temporary objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch2.rs::remerge_replays_conflict_in_memory"
+    },
+    "REQ-PARITY-707": {
+      "statement": "A NUL-delimited raw pair stream reproduces the patch for a rename with a space and an independent addition.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch2.rs::nul_pairs_preserve_renames"
+    },
     "REQ-PARITY-900": {
       "statement": "Range-diff pairs a reworded change and identifies a new commit in both range and common-base forms.",
       "tier": "os_oracle",

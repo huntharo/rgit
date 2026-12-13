@@ -2790,6 +2790,36 @@ follows symlink entries. Files larger than 64 MiB and special files are
 refused. Empty directories have no diff entries. Unix path and content bytes
 are preserved, and standalone patch IDs use SHA-1.
 
+### Diff selection and rendering (PWR-679)
+
+`diff`, `diff-tree` and `diff-index` accept `--merge-base` to select
+a unique common ancestor. This form refuses multiple bases. Two-tree
+name listings support `--max-depth` with literal paths. At the depth
+limit, a changed directory appears as a tree entry.
+Index and worktree comparisons reject depth limits.
+
+`diff` supports order files (`-O` and `diff.orderFile`), `--rotate-to` and
+`--skip-to`. Order patterns apply to paths and directory prefixes.
+`--anchored=<prefix>` favors unique matching lines in patience alignment.
+Explicit indent heuristic settings adjust the placement of repeated lines.
+Ambiguous blocks can still align differently. `--stat` accepts width,
+name width and count limits. `--ws-error-highlight` selects old, new
+and context lines for trailing whitespace coloring. Standalone comparisons
+support `-R` and `--stat -p`.
+
+`diff-tree`, `diff-index` and `diff-files` support patch output and raw
+ID abbreviation. Read-only tree listings preserve duplicate file entries
+in occurrence order. Rename matching is disabled for duplicate paths.
+`diff-tree -C -C` considers unchanged copy sources.
+`diff-pairs -z` renders full-ID NUL-delimited file pairs
+from tree diffs. `diff-tree -p`, `show` and `log` support `--remerge-diff`
+for two-parent commits by comparing an in-memory merge plan to the recorded
+tree. Octopus replay is unsupported. Conflict presentation can differ for
+renames, binary files and non-default merge drivers.
+
+`difftool` can check an empty selection. If paths require comparison it
+refuses external execution. It never runs a configured tool or shell.
+
 ## Merge strategies, diff presentation and maintainer commands (PWR-483)
 
 `merge`, `rebase`, `cherry-pick` and `revert` accept `-X`
@@ -2846,11 +2876,12 @@ unless a merge or rgit integration still owns it. The checkout and index
 use the integration journal; see
 [ADR-0003](decisions/0003-local-write-lifecycle.md#squash-merges-pwr-483).
 
-`diff --word-diff[=plain|porcelain|none]` re-renders each run of removed
+`diff --word-diff[=plain|porcelain|color|none]` re-renders each run of removed
 and added lines as whitespace-separated words, with `[-…-]` and `{+…+}`
 markers that close at line breaks, or porcelain `-`/`+`/` `/`~` lines.
-`--word-diff=color` is refused. `--summary` lists creations, deletions,
-mode changes, renames and copies. `--dirstat[=changes|lines|files,
+The `color` mode uses ANSI red and green for changed words.
+`--summary` lists creations, deletions, mode changes, renames and copies.
+`--dirstat[=changes|lines|files,
 cumulative|noncumulative,<limit>]` reports per-directory shares truncated to
 permille. A directory below the limit (3% by default) is folded into its
 parent unless `cumulative` is given, and files in the root directory count
@@ -3049,10 +3080,9 @@ leftover conflict markers. Against a tree (`diff HEAD`), an unmerged path's
 worktree file is compared like any other; against the index (`diff
 --cached`), a patch names it as `* Unmerged path <path>`. Statistics and raw
 listings of unmerged paths against the index or worktree are refused.
-Combined merge-commit diffs of added, deleted, special or binary files are
-refused. Line alignment
-uses rgit's diff engine, so inputs with repeated lines may align differently
-from C Git; inputs with unique lines match.
+Combined merge-commit patches of added, deleted, special or binary files are
+refused. Combined name listings include these paths when they differ from
+every parent. Repeated lines can align differently from C Git.
 
 ## Bisect modes and replay (PWR-553)
 

@@ -94,7 +94,8 @@ pub struct DiffRequest<'a> {
     pub style: HistoryDiff,
     pub renames: Option<u8>,
     pub similarity: SimilarityOptions,
-    pub content: ContentDiff,
+    pub content: ContentDiff<'a>,
+    pub order: crate::diff_options::DiffOrder<'a>,
     pub filter: &'a DiffFilter,
     pub raw: bool,
     pub check: bool,
@@ -229,6 +230,15 @@ impl Repository {
             right,
             multiple_bases: bases.len() > 1,
         })
+    }
+
+    /// Unlike three-dot syntax, --merge-base refuses ambiguous bases.
+    pub fn diff_merge_base(
+        &self,
+        left: &crate::BStr,
+        right: &crate::BStr,
+    ) -> Result<Vec<ObjectId>, Error> {
+        self.integration_bases(self.commit_id(left)?, self.commit_id(right)?)
     }
 
     fn first_diff_merge_base(
@@ -375,6 +385,7 @@ impl Repository {
                 similarity: SimilarityOptions::default(),
                 content: ContentDiff::default(),
                 filter: &DiffFilter::default(),
+                order: Default::default(),
                 raw: false,
                 check: false,
                 submodule: crate::submodule::SubmoduleFormat::Short,
@@ -420,6 +431,7 @@ impl Repository {
                 similarity: SimilarityOptions::default(),
                 content: ContentDiff::default(),
                 filter: &DiffFilter::default(),
+                order: Default::default(),
                 raw: true,
                 check: false,
                 submodule: crate::submodule::SubmoduleFormat::Short,
@@ -448,6 +460,9 @@ impl Repository {
             HeadToIndex, IndexToWorktree, TreeToIndex, TreeToWorktree, Trees, TreesById,
         };
         let mut options = *request;
+        if options.content.indent_heuristic.is_none() {
+            options.content.indent_heuristic = self.config_bool("diff.indentheuristic")?;
+        }
         options.content.big_file_threshold = self.big_file_threshold()?;
         if options.content.algorithm.is_none() {
             options.content.algorithm = self
@@ -764,11 +779,17 @@ impl Repository {
             conversion_warnings,
             ..DiffReport::default()
         };
-        if changes.is_empty() {
+        if changes.is_empty() && request.order.start.is_none() {
             return Ok(report);
         }
         let mut objects = InspectionObjects::new(self, &common)?;
         let mut whitespace = WhitespaceLookup::new(self, request)?;
+        let mut abbreviations =
+            if style == HistoryDiff::Patch && request.content.abbreviation.is_some() {
+                Some(self.abbreviations(request.content.abbreviation)?)
+            } else {
+                None
+            };
         let mut headings = if style == HistoryDiff::Patch {
             Headings::new(self)?
         } else {
@@ -807,6 +828,7 @@ impl Repository {
             .filter
             .selects_all(changes.iter().map(|change| change.code));
         changes.retain(|change| all || request.filter.matches(change.code));
+        request.order.apply(&mut changes, |c| &c.path)?;
         let worktree = matches!(source, IndexToWorktree | TreeToWorktree(_));
         for change in changes {
             let path = change.path.as_slice();
@@ -908,6 +930,7 @@ impl Repository {
                     change.code,
                     request,
                     headings.for_path(from)?,
+                    abbreviations.as_mut(),
                 )?;
                 // Only the recorded commit counts towards statistics; a
                 // dirty marker alone changes no lines.
@@ -951,6 +974,7 @@ impl Repository {
                             b'M',
                             request,
                             None,
+                            abbreviations.as_mut(),
                         )?;
                     }
                     if combined_worktree {
@@ -1099,6 +1123,7 @@ pub(crate) fn report_pair(
     status: u8,
     request: &DiffRequest<'_>,
     heading: Option<&Heading>,
+    mut abbreviations: Option<&mut crate::log_show::Abbreviations>,
 ) -> Result<Option<crate::log_show::FileStat>, Error> {
     let old = pair.old.map_or(&[][..], |version| version.data.as_slice());
     let new = pair.new.map_or(&[][..], |version| version.data.as_slice());
@@ -1144,6 +1169,7 @@ pub(crate) fn report_pair(
                     },
                     &request.content,
                     PatchText::Default,
+                    abbreviations.as_deref_mut(),
                 )?;
                 render_pair(
                     &mut report.diff.patch,
@@ -1154,6 +1180,7 @@ pub(crate) fn report_pair(
                     },
                     &request.content,
                     PatchText::Default,
+                    abbreviations.as_deref_mut(),
                 )?;
             } else {
                 render_pair(
@@ -1162,6 +1189,7 @@ pub(crate) fn report_pair(
                     &request.content,
                     text.as_ref()
                         .map_or(PatchText::Default, |text| PatchText::Aligned(text, heading)),
+                    abbreviations,
                 )?;
             }
         }
@@ -2465,7 +2493,13 @@ pub(crate) fn render_change(
         copy: false,
         dissimilarity: None,
     };
-    render_pair(output, &pair, &ContentDiff::default(), PatchText::Default)
+    render_pair(
+        output,
+        &pair,
+        &ContentDiff::default(),
+        PatchText::Default,
+        None,
+    )
 }
 
 pub(crate) fn render_line_trace(
@@ -2493,6 +2527,7 @@ pub(crate) fn render_line_trace(
             ..ContentDiff::default()
         },
         PatchText::Traced(hunks),
+        None,
     )
 }
 
@@ -2537,6 +2572,7 @@ pub(crate) fn render_classified(
             similarity: SimilarityOptions::default(),
             content,
             filter: &filter,
+            order: Default::default(),
             raw: false,
             check: false,
             submodule: crate::submodule::SubmoduleFormat::Short,
@@ -2544,6 +2580,7 @@ pub(crate) fn render_classified(
             combined: Combined::Dense,
             whitespace: None,
         },
+        None,
         None,
     )?;
     Ok(())
@@ -2554,6 +2591,7 @@ fn render_pair(
     pair: &DiffPair<'_>,
     options: &ContentDiff,
     text: PatchText<'_>,
+    abbreviations: Option<&mut crate::log_show::Abbreviations>,
 ) -> Result<(), Error> {
     let DiffPair {
         from,
@@ -2574,8 +2612,13 @@ fn render_pair(
     {
         return Ok(());
     }
-    let a = patch_path(b"a/", from.strip_prefix(b"/").unwrap_or(from));
-    let b = patch_path(b"b/", path.strip_prefix(b"/").unwrap_or(path));
+    let (src, dst) = if options.reverse_prefixes {
+        (b"b/", b"a/")
+    } else {
+        (b"a/", b"b/")
+    };
+    let a = patch_path(src, from.strip_prefix(b"/").unwrap_or(from));
+    let b = patch_path(dst, path.strip_prefix(b"/").unwrap_or(path));
     output.extend_from_slice(b"diff --git ");
     output.extend_from_slice(&a);
     output.push(b' ');
@@ -2622,12 +2665,22 @@ fn render_pair(
         return Ok(());
     }
     if old_id != new_id {
-        let (old_id, new_id) = (old_id.to_string(), new_id.to_string());
-        let len = options
-            .abbreviation
-            .unwrap_or(old_id.len())
-            .clamp(4, old_id.len());
-        writeln_index(output, &old_id[..len], &new_id[..len], old, new)?;
+        if let Some(ids) = abbreviations {
+            writeln_index(
+                output,
+                &ids.diff_id(old_id)?,
+                &ids.diff_id(new_id)?,
+                old,
+                new,
+            )?;
+        } else {
+            let (old_id, new_id) = (old_id.to_string(), new_id.to_string());
+            let len = options
+                .abbreviation
+                .unwrap_or(old_id.len())
+                .clamp(4, old_id.len());
+            writeln_index(output, &old_id[..len], &new_id[..len], old, new)?;
+        }
     }
     let old_data = old.map_or(&[][..], |version| version.data.as_slice());
     let new_data = new.map_or(&[][..], |version| version.data.as_slice());

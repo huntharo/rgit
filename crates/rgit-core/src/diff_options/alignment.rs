@@ -11,6 +11,15 @@ const QUICK_DISTANCE: usize = 32;
 const HISTOGRAM_OCCURRENCES: usize = 64;
 
 pub(crate) fn align<T: Eq + Hash>(old: &[T], new: &[T], kind: DiffAlgorithm) -> Vec<DiffOp> {
+    align_with_anchors(old, new, kind, &[])
+}
+
+pub(super) fn align_with_anchors<T: Eq + Hash>(
+    old: &[T],
+    new: &[T],
+    kind: DiffAlgorithm,
+    preferred: &[bool],
+) -> Vec<DiffOp> {
     let mut intern = HashMap::new();
     let mut next = 0;
     let [old, new] = [old, new].map(|lines| {
@@ -29,6 +38,7 @@ pub(crate) fn align<T: Eq + Hash>(old: &[T], new: &[T], kind: DiffAlgorithm) -> 
     let mut scan_budget = (old.len() + new.len()).saturating_mul(32);
     align_range(
         Lines {
+            preferred,
             old: &old,
             new: &new,
             a: 0,
@@ -54,6 +64,7 @@ pub(crate) fn align<T: Eq + Hash>(old: &[T], new: &[T], kind: DiffAlgorithm) -> 
 
 #[derive(Clone, Copy)]
 struct Lines<'a> {
+    preferred: &'a [bool],
     old: &'a [usize],
     new: &'a [usize],
     a: usize,
@@ -63,6 +74,7 @@ struct Lines<'a> {
 impl Lines<'_> {
     fn sub(self, a: usize, b: usize, end_a: usize, end_b: usize) -> Self {
         Self {
+            preferred: self.preferred,
             old: &self.old[a..end_a],
             new: &self.new[b..end_b],
             a: self.a + a,
@@ -280,6 +292,7 @@ fn patience(lines: Lines<'_>) -> Vec<(usize, usize, usize)> {
     let right = unique_positions(lines.new);
     let mut chain: Vec<(usize, usize, Option<usize>)> = Vec::new();
     let mut tails: Vec<usize> = Vec::new();
+    let mut pinned = 0;
     for (a, id) in lines.old.iter().enumerate() {
         if left[id].is_none() {
             continue;
@@ -288,6 +301,15 @@ fn patience(lines: Lines<'_>) -> Vec<(usize, usize, usize)> {
             continue;
         };
         let index = tails.partition_point(|&slot| chain[slot].1 < b);
+        // A requested unique line pins the prefix of the increasing chain.
+        // Later candidates may extend it but cannot displace it.
+        if index < pinned {
+            continue;
+        }
+        if lines.preferred.get(lines.a + a) == Some(&true) {
+            tails.truncate(index);
+            pinned = index + 1;
+        }
         let previous = index.checked_sub(1).map(|slot| tails[slot]);
         let slot = chain.len();
         chain.push((a, b, previous));
@@ -347,6 +369,90 @@ fn histogram(lines: Lines<'_>, budget: &mut usize) -> Option<(usize, usize, usiz
         }
     }
     best
+}
+
+// Move a pure insertion/deletion through identical context. Prefer a split
+// after a blank line and before a less indented line, breaking ties downward.
+pub(super) fn shift_blocks(ops: &mut Vec<DiffOp>, old: &[&[u8]], new: &[&[u8]], heuristic: bool) {
+    for i in 1..ops.len().saturating_sub(1) {
+        let [
+            DiffOp::Equal { len: before, .. },
+            edit,
+            DiffOp::Equal {
+                old_index: x,
+                new_index: y,
+                len: after,
+            },
+        ] = &mut ops[i - 1..=i + 1]
+        else {
+            continue;
+        };
+        let (lines, start, size) = match *edit {
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => (new, new_index, new_len),
+            DiffOp::Delete {
+                old_index, old_len, ..
+            } => (old, old_index, old_len),
+            _ => continue,
+        };
+        let mut first = start;
+        while first > start - *before && lines[first - 1] == lines[first - 1 + size] {
+            first -= 1;
+        }
+        let mut last = start;
+        while last < start + *after && lines[last] == lines[last + size] {
+            last += 1;
+        }
+        let score = |p: usize| -> i32 {
+            if p == 0 || p == lines.len() {
+                return 30;
+            }
+            let line = lines[p];
+            if line.trim_ascii().is_empty() {
+                return -10;
+            }
+            let indent = line
+                .iter()
+                .take(16)
+                .take_while(|b| b.is_ascii_whitespace())
+                .count() as i32;
+            if lines[p - 1].trim_ascii().is_empty() {
+                20 - indent
+            } else {
+                -indent
+            }
+        };
+        let pos = if heuristic {
+            (first..=last)
+                .max_by_key(|&p| score(p) + score(p + size))
+                .unwrap_or(start)
+        } else {
+            last
+        };
+        let delta = pos as isize - start as isize;
+        *before = before.saturating_add_signed(delta);
+        *after = after.saturating_add_signed(-delta);
+        *x = x.saturating_add_signed(delta);
+        *y = y.saturating_add_signed(delta);
+        match edit {
+            DiffOp::Insert {
+                old_index,
+                new_index,
+                ..
+            }
+            | DiffOp::Delete {
+                old_index,
+                new_index,
+                ..
+            } => {
+                *old_index = old_index.saturating_add_signed(delta);
+                *new_index = new_index.saturating_add_signed(delta);
+            }
+            _ => unreachable!(),
+        }
+    }
+    ops.retain(|op| !matches!(op, DiffOp::Equal { len: 0, .. }));
 }
 
 #[cfg(test)]
@@ -409,6 +515,7 @@ mod tests {
                 let mut ops = Vec::new();
                 align_range(
                     Lines {
+                        preferred: &[],
                         old: &old,
                         new: &new,
                         a: 0,
