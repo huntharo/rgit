@@ -51,19 +51,14 @@ impl Config {
     }
 
     pub(crate) fn read(repo: &store::Repository) -> Result<Self, Error> {
-        let config = |name: &[u8]| {
-            repo.worktree_config()
-                .filter(|config| config.get(b"core", None, name).is_some())
-                .unwrap_or_else(|| repo.config())
-        };
+        let config = crate::filter::checkout_config(repo)?;
         let value = |name| {
-            config(name)
+            config
                 .get(b"core", None, name)
                 .and_then(|entry| entry.value.as_deref())
         };
-        let boolean = |name| -> Result<bool, Error> {
-            Ok(config(name).boolean(b"core", name)?.unwrap_or(false))
-        };
+        let boolean =
+            |name| -> Result<bool, Error> { Ok(config.boolean(b"core", name)?.unwrap_or(false)) };
         let autocrlf =
             if value(b"autocrlf").is_some_and(|value| value.eq_ignore_ascii_case(b"input")) {
                 Some(Eol::Lf)
@@ -85,10 +80,7 @@ impl Config {
         } else {
             Safe::Off
         };
-        let diff_warn = safe != Safe::Off
-            || config(b"safecrlf")
-                .get(b"core", None, b"safecrlf")
-                .is_none();
+        let diff_warn = safe != Safe::Off || config.get(b"core", None, b"safecrlf").is_none();
         Ok(Self {
             autocrlf,
             eol,
@@ -256,6 +248,51 @@ pub(crate) struct Conversion {
     ident: Option<HashKind>,
 }
 
+// Resolve explicit attributes before applying repository defaults. The
+// pre-default state is also the attr/ column of ls-files --eol.
+fn text_attributes(
+    text: &Attribute,
+    crlf: &Attribute,
+    eol: &Attribute,
+) -> (Option<Text>, Option<Eol>) {
+    let classify = |attr: &Attribute| match attr {
+        Attribute::Unset => Some((Text::Binary, None)),
+        Attribute::Set => Some((Text::Force, None)),
+        Attribute::Value(value) if value == b"auto" => Some((Text::Auto, None)),
+        Attribute::Value(value) if value == b"input" => Some((Text::Force, Some(Eol::Lf))),
+        _ => None,
+    };
+    let action = classify(text).or_else(|| classify(crlf));
+    if matches!(action, Some((Text::Binary, _))) {
+        return (Some(Text::Binary), None);
+    }
+    let ending = match eol {
+        Attribute::Value(value) if value == b"lf" => Some(Eol::Lf),
+        Attribute::Value(value) if value == b"crlf" => Some(Eol::Crlf),
+        _ => action.and_then(|(_, ending)| ending),
+    };
+    (
+        action.map(|(text, _)| text).or(ending.map(|_| Text::Force)),
+        ending,
+    )
+}
+
+pub(crate) fn eol_attributes(text: &Attribute, crlf: &Attribute, eol: &Attribute) -> Vec<u8> {
+    let (text, eol) = text_attributes(text, crlf, eol);
+    let mut result = match text {
+        None => Vec::new(),
+        Some(Text::Binary) => b"-text".to_vec(),
+        Some(Text::Force) => b"text".to_vec(),
+        Some(Text::Auto) => b"text=auto".to_vec(),
+    };
+    match eol {
+        Some(Eol::Lf) => result.extend_from_slice(b" eol=lf"),
+        Some(Eol::Crlf) => result.extend_from_slice(b" eol=crlf"),
+        None => {}
+    }
+    result
+}
+
 impl Conversion {
     pub(crate) const IDENTITY: Self = Self {
         text: Text::Binary,
@@ -270,36 +307,15 @@ impl Conversion {
         attributes: &BTreeMap<Vec<u8>, Attribute>,
     ) -> Result<Self, Error> {
         let attr = |key: &[u8]| attributes.get(key).unwrap_or(&Attribute::Unspecified);
-        let eol = match attr(b"eol") {
-            Attribute::Value(value) if value.eq_ignore_ascii_case(b"lf") => Some(Eol::Lf),
-            Attribute::Value(value) if value.eq_ignore_ascii_case(b"crlf") => Some(Eol::Crlf),
-            _ => None,
-        };
-        let mut legacy_input = false;
-        let text = match attr(b"text") {
-            Attribute::Unspecified => match attr(b"crlf") {
-                Attribute::Value(value) if value == b"input" => {
-                    legacy_input = true;
-                    &Attribute::Set
-                }
-                legacy => legacy,
-            },
-            text => text,
-        };
-        let text = match text {
-            Attribute::Unset => Text::Binary,
-            Attribute::Set => Text::Force,
-            Attribute::Value(value) if value == b"auto" => Text::Auto,
-            _ if eol.is_some() => Text::Force,
-            _ if config.autocrlf.is_some() => Text::Auto,
-            _ => Text::Binary,
-        };
+        let (text, eol) = text_attributes(attr(b"text"), attr(b"crlf"), attr(b"eol"));
+        let text = text.unwrap_or(if config.autocrlf.is_some() {
+            Text::Auto
+        } else {
+            Text::Binary
+        });
         Ok(Self {
             text,
-            eol: eol
-                .or(legacy_input.then_some(Eol::Lf))
-                .or(config.autocrlf)
-                .unwrap_or(config.eol),
+            eol: eol.or(config.autocrlf).unwrap_or(config.eol),
             safe: config.safe,
             encoding: Encoding::parse(attr(b"working-tree-encoding"))?,
             // Only a set `ident` enables keywords; `ident=<value>` does not.
