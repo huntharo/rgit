@@ -44,12 +44,15 @@ pub(crate) enum ObjectCommand {
     /// Run a three-way file merge, inside or outside a repository.
     MergeFile(Box<MergeFile>),
     /// External merge tools are disabled.
-    Mergetool {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        arguments: Vec<OsString>,
-    },
+    Mergetool(Box<MergetoolArgs>),
     /// Clean up message text, optionally stripping or adding comments.
     Stripspace(Box<Stripspace>),
+}
+
+#[derive(Args)]
+pub(crate) struct MergetoolArgs {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    arguments: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -236,6 +239,12 @@ pub struct CatFile {
 
 #[derive(Args)]
 pub struct Grep {
+    #[arg(long, overrides_with = "no_recurse_submodules")]
+    recurse_submodules: bool,
+    #[arg(long, overrides_with = "recurse_submodules")]
+    no_recurse_submodules: bool,
+    #[arg(short = 'G', long, overrides_with_all = ["fixed_strings","extended_regexp"])]
+    basic_regexp: bool,
     #[arg(short = 'n', long)]
     line_number: bool,
     #[arg(short = 'i', long)]
@@ -482,7 +491,10 @@ pub fn run(
             writeln!(out, "{}", repo.commit_tree(tree, &parents, &request)?)?;
         }
         ObjectCommand::CatFile(args) => {
-            let repo = Repository::discover_scripting(directory)?;
+            let mut repo = Repository::discover_scripting(directory)?;
+            if let Some(paths) = std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES") {
+                repo = repo.with_read_alternates(directory, &paths)?;
+            }
             let batch =
                 args.batch.is_some() || args.batch_check.is_some() || args.batch_command.is_some();
             if (!batch
@@ -548,8 +560,8 @@ pub fn run(
         ObjectCommand::Replace(args) => {
             replace(&Repository::discover_scripting(directory)?, args, out)?
         }
-        ObjectCommand::Grep(args) => return grep(directory, args, out).map(Some),
-        ObjectCommand::Mergetool { .. } => return Err("external merge tools are disabled".into()),
+        ObjectCommand::Grep(args) => return grep(directory, args, overrides, out).map(Some),
+        ObjectCommand::Mergetool(_) => return Err("external merge tools are disabled".into()),
         ObjectCommand::MergeFile(args) => return merge_file(directory, args, out).map(Some),
         ObjectCommand::Stripspace(args) => {
             let repo = crate::metadata_cli::optional_repo(directory)?;
@@ -1279,7 +1291,7 @@ fn cat_file(
     Ok(())
 }
 
-fn grep(directory: &Path, args: &Grep, out: &mut impl Write) -> Result<u8> {
+fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Write) -> Result<u8> {
     use rgit_core::grep::{Matches, Query, Source};
 
     let repo = if args.no_index {
@@ -1347,10 +1359,46 @@ fn grep(directory: &Path, args: &Grep, out: &mut impl Write) -> Result<u8> {
     if !revisions.is_empty() && (args.cached || args.untracked) {
         return Err("grep tree operands cannot be combined with --cached or --untracked".into());
     }
+    let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
+    let setting = |section, name| {
+        crate::external_git::setting(&settings, section, None, name).map(|s| &s.entry)
+    };
+    let recurse_submodules = !args.no_index
+        && !args.no_recurse_submodules
+        && (args.recurse_submodules
+            || setting(b"submodule", b"recurse")
+                .map(|e| e.boolean())
+                .transpose()?
+                .unwrap_or(false));
+    let (fixed, extended) = if args.fixed_strings || args.extended_regexp || args.basic_regexp {
+        (args.fixed_strings, args.extended_regexp)
+    } else {
+        match setting(b"grep", b"patterntype")
+            .and_then(|e| e.value.as_deref())
+            .map(|v| v.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some(b"fixed") => (true, false),
+            Some(b"extended") => (false, true),
+            Some(b"basic") => (false, false),
+            Some(b"default") | None => (
+                false,
+                setting(b"grep", b"extendedregexp")
+                    .map(|e| e.boolean())
+                    .transpose()?
+                    .unwrap_or(false),
+            ),
+            _ => return Err("unsupported grep.patternType".into()),
+        }
+    };
+    if recurse_submodules && args.untracked {
+        return Err("--untracked not supported with --recurse-submodules".into());
+    }
     let query = Query {
+        recurse_submodules,
         patterns: &patterns,
-        fixed: args.fixed_strings,
-        extended: args.extended_regexp,
+        fixed,
+        extended,
         ignore_case: args.ignore_case,
         invert: args.invert_match,
         word: args.word_regexp,

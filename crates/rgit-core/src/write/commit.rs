@@ -67,6 +67,9 @@ pub struct CommitSelection<'a> {
     pub all: bool,
     pub paths: &'a [Vec<u8>],
     pub include: bool,
+    /// Porcelain refuses to replace a non-merge commit by an empty change
+    /// unless the caller explicitly permits it.
+    pub reject_empty_amend: bool,
 }
 
 struct CommitMode<'a> {
@@ -411,6 +414,19 @@ impl Repository {
         Ok(outcome)
     }
 
+    /// Resolve both fields from the same object for commit -C and -c.
+    pub fn commit_source(&self, revision: &crate::BStr) -> Result<(Signature, Vec<u8>), Error> {
+        let id = self.commit_id(revision)?;
+        let (_, raw) = self
+            .inner
+            .object_database()?
+            .peel(id.oid(), ObjectKind::Commit.kernel())?;
+        Ok((
+            super::merge::commit_author(&raw.data)?,
+            crate::log_show::split_message(&raw.data)?.1.to_vec(),
+        ))
+    }
+
     /// Read the commit message for an amend editor.
     pub fn commit_message(&self, revision: &crate::BStr) -> Result<Vec<u8>, Error> {
         let id = self.commit_id(revision)?;
@@ -429,17 +445,28 @@ impl Repository {
         body: &[u8],
     ) -> Result<Vec<u8>, Error> {
         let raw: &[u8] = target.as_ref();
-        if !squash && (raw.starts_with(b"amend:") || raw.starts_with(b"reword:")) {
-            return Err(Error::UnsupportedCapability(
-                "amend: and reword: fixup modes",
-            ));
-        }
+        let replacement = if squash {
+            None
+        } else {
+            raw.strip_prefix(b"amend:")
+                .or_else(|| raw.strip_prefix(b"reword:"))
+        };
+        let target = crate::BStr::new(replacement.unwrap_or(raw));
         let id = self.commit_id(target)?;
         let (_, raw) = self
             .inner
             .object_database()?
             .peel(id.oid(), ObjectKind::Commit.kernel())?;
         let title = crate::log_show::commit_subject(crate::log_show::split_message(&raw.data)?.1);
+        if replacement.is_some() {
+            if !body.is_empty() {
+                return Err(Error::UnsupportedCapability(
+                    "cannot combine -m and --fixup=amend: or reword:",
+                ));
+            }
+            let original = crate::log_show::split_message(&raw.data)?.1;
+            return Ok([b"amend! ".as_slice(), &title, b"\n\n", original].concat());
+        }
         let prefix: &[u8] = if squash { b"squash! " } else { b"fixup! " };
         Ok(if body.is_empty() {
             [prefix, &title, b"\n"].concat()
@@ -508,7 +535,7 @@ impl Repository {
             request.author.as_ref(),
             &request.committer,
             CommitMode {
-                allow_empty: true,
+                allow_empty: !selection.reject_empty_amend,
                 amend: true,
                 selection,
             },
@@ -758,8 +785,21 @@ impl Repository {
             self.plan_tree_from_index(&anchors)?
         };
         let tree = plan.root;
-        if !allow_empty && parent_tree.unwrap_or_else(|| ObjectId::empty_tree(hash)) == tree {
-            return Err(Error::NothingToCommit);
+        if !allow_empty && parents.len() <= 1 {
+            let base = if amend {
+                parents
+                    .first()
+                    .map(|id| {
+                        let raw = self.parent_commit(&anchors, *id)?;
+                        object_link(&raw, b"tree ", hash)
+                    })
+                    .transpose()?
+            } else {
+                parent_tree
+            };
+            if base.unwrap_or_else(|| ObjectId::empty_tree(hash)) == tree {
+                return Err(Error::NothingToCommit);
+            }
         }
         let mut data = format!("tree {}\n", tree.to_hex()).into_bytes();
         for parent in &parents {

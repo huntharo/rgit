@@ -14,7 +14,7 @@ use rgit_core::{
 
 use crate::{Result, porcelain_v2, worktree_prefix, write_quoted_path};
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub(crate) struct StatusArgs {
     #[command(flatten)]
     color: crate::terminal::ColorArgs,

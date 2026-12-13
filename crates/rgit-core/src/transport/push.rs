@@ -261,7 +261,7 @@ fn push_raw(
     } = approve(Some(repo), remote, super::SshService::Receive, options)?;
     if depth != 0 {
         if named.is_none() {
-            return Err(Error::Protocol("submodule origin is missing"));
+            return Err(Error::Protocol("submodule remote is missing"));
         }
         super::submodule_protocol(repo, &url, options)?;
     }
@@ -653,7 +653,7 @@ fn push_raw(
             }
         }
         if push.recurse != PushSubmodules::No && !updates.is_empty() {
-            push_modules(repo, &updates, push, options, depth)?;
+            push_modules(repo, named.as_deref(), &updates, push, options, depth)?;
         }
         if push.dry_run {
             for update in updates.drain(..) {
@@ -682,6 +682,7 @@ fn push_raw(
                 Ok((updates, pack, outcomes))
             },
         ),
+        Peer::Bundle(..) => return Err(Error::Protocol("cannot push to a bundle")),
         Peer::Local(destination, _) => {
             check_receiver(&destination)?;
             if !push_options.is_empty()
@@ -925,6 +926,7 @@ fn plan_updates(
 // that no longer occur at the tip. The index may describe a different tree.
 fn push_modules(
     repo: &Repository,
+    remote: Option<&[u8]>,
     updates: &[ReceiveUpdate],
     push: PushOptions<'_>,
     options: &Options,
@@ -1013,7 +1015,7 @@ fn push_modules(
             let next = options.for_module(module.worktree);
             let result = push_raw(
                 &super::TransportRepository(child),
-                Some(b"origin"),
+                remote,
                 &[],
                 PushOptions {
                     recurse: push.recurse,

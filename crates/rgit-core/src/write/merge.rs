@@ -283,7 +283,10 @@ pub struct ReplayOptions {
     pub no_commit: bool,
     /// `-X` options for every content merge of the sequence.
     pub strategy: StrategyOptions,
-    /// `--empty`; None keeps rgit's default of dropping such a pick.
+    pub record_origin: bool,
+    pub signoff: bool,
+    pub allow_empty: bool,
+    /// Explicit empty replay policy.
     pub empty: Option<EmptyMode>,
 }
 
@@ -562,12 +565,31 @@ impl Repository {
         request: &CommitRequest,
         options: ReplayOptions,
     ) -> Result<HistoryOutcome, Error> {
+        self.replay_signed(
+            kind,
+            revisions,
+            request,
+            options,
+            crate::signing::Signing::Config,
+        )
+    }
+
+    pub fn replay_signed(
+        &self,
+        kind: HistoryKind,
+        revisions: &[&[u8]],
+        request: &CommitRequest,
+        options: ReplayOptions,
+        signing: crate::signing::Signing,
+    ) -> Result<HistoryOutcome, Error> {
         if !matches!(kind, HistoryKind::CherryPick | HistoryKind::Revert) || revisions.is_empty() {
             return Err(Error::UnsupportedCapability(
                 "replay requires cherry-pick or revert commits",
             ));
         }
-        if kind == HistoryKind::Revert && options.empty.is_some() {
+        if kind == HistoryKind::Revert
+            && (options.empty.is_some() || options.record_origin || options.allow_empty)
+        {
             return Err(Error::UnsupportedCapability("revert --empty"));
         }
         if options.mainline == Some(0) {
@@ -575,7 +597,14 @@ impl Repository {
                 "mainline expects a number greater than zero",
             ));
         }
-        let history = History::open(self, request)?;
+        let mut history = History::open_for_commit(self, request)?;
+        if !options.no_commit {
+            history.signer = crate::signing::Signer::new(
+                &self.inner,
+                signing,
+                self.config_bool("commit.gpgSign")?.unwrap_or(false),
+            )?;
+        }
         let (head, old) = history.start()?;
         let todo = revisions
             .iter()
@@ -589,6 +618,12 @@ impl Repository {
         state.no_commit = options.no_commit;
         state.strategy = options.strategy;
         state.empty = options.empty;
+        state.replay = super::rebase::ReplayFlags {
+            origin: options.record_origin,
+            signoff: options.signoff,
+            allow_empty: options.allow_empty,
+            signed: history.signer.is_some(),
+        };
         history.begin(&mut state)
     }
 
@@ -853,48 +888,18 @@ impl Repository {
         self.inspection_execution_policy()?;
         let local = History::open_local(self)?;
         let _guard = local.worktrees_lock()?;
-        let git = &local.git;
-        let Some(state) = State::load(git, local.hash())? else {
-            if git.lstat(HistoryKind::Merge.marker())?.is_some() {
-                return Err(Error::UnsupportedCapability("quit an external merge"));
-            }
-            return Ok(());
-        };
-        if state.kind != HistoryKind::Merge
-            || !matches!(state.phase, Phase::Stopped(_))
-            || state.squash
-            || read(git, state.kind.marker(), LIMIT)? != Some(state.marker_contents()?)
-        {
-            return Err(Error::UnsupportedCapability(
-                "quit requires a stopped rgit merge",
-            ));
+        finish_stopped(&local, Some(HistoryKind::Merge), || Ok(()))
+    }
+
+    /// Discard only our sequencer metadata, retaining files and index stages.
+    pub fn quit_replay(&self, kind: HistoryKind) -> Result<(), Error> {
+        if !matches!(kind, HistoryKind::CherryPick | HistoryKind::Revert) {
+            return Err(Error::UnsupportedCapability("expected a replay"));
         }
-        // Claim the entire set before removing any marker. Leave MERGE_HEAD
-        // until last so an interrupted cleanup can retry --quit.
-        let files = [
-            (MESSAGE, read(git, MESSAGE, LIMIT)?),
-            (MODE, read(git, MODE, LIMIT)?),
-            (state.kind.marker(), Some(state.marker_contents()?)),
-            (JOURNAL, Some(state.encode()?)),
-        ];
-        let locks = files
-            .iter()
-            .map(|(name, _)| LockFile::acquire_at(git, name))
-            .collect::<Result<Vec<_>, _>>()?;
-        local.check_head(&state.head(), Some(state.current))?;
-        for (name, expected) in &files {
-            if read(git, name, LIMIT)? != *expected {
-                return Err(WorkflowError::Conflict(name.to_vec()).into());
-            }
-        }
-        for ((name, expected), lock) in files.into_iter().zip(&locks) {
-            lock.confirm_ownership()?;
-            if expected.is_some() {
-                git.unlink(name)?;
-            }
-        }
-        git.sync()?;
-        Ok(())
+        self.inspection_execution_policy()?;
+        let local = History::open_local(self)?;
+        let _guard = local.worktrees_lock()?;
+        finish_stopped(&local, Some(kind), || Ok(()))
     }
 
     pub fn recover_history(
@@ -950,7 +955,7 @@ impl Repository {
         } else if kind == HistoryKind::Merge {
             History::open_projected(self, request)?
         } else {
-            History::open(self, request)?
+            History::open_for_commit(self, request)?
         };
         history.hooks = hooks;
         history.sequence = sequence;
@@ -980,6 +985,13 @@ impl Repository {
                 }
             }
         }
+        if state.replay.signed && action != HistoryAction::Abort {
+            history.signer = Some(
+                crate::signing::Signer::new(&self.inner, signing, true)?.ok_or(
+                    Error::UnsupportedCapability("signed replay requires signing to resume"),
+                )?,
+            );
+        }
         let outcome = match action {
             HistoryAction::Abort => {
                 history.adopt_edit(&mut state)?;
@@ -989,6 +1001,9 @@ impl Repository {
                 return Ok(HistoryOutcome::Complete);
             }
             HistoryAction::Skip if kind != HistoryKind::Merge => {
+                if state.between_reverts() {
+                    return history.run(&mut state);
+                }
                 if matches!(state.phase, Phase::Paused(Pause::Exec)) {
                     history.resume_pause(&mut state)?;
                 } else {
@@ -1025,7 +1040,7 @@ impl Repository {
                 if matches!(state.phase, Phase::Paused(_)) {
                     history.resume_pause(&mut state)?;
                 }
-                if matches!(state.phase, Phase::Stopped(_)) && state.no_commit {
+                if matches!(state.phase, Phase::Stopped(_)) && state.unmarked_pick() {
                     history.stage_resolution(&mut state)?;
                 } else if matches!(state.phase, Phase::Stopped(_))
                     && history.empty_resolution(&state)?
@@ -1104,7 +1119,7 @@ impl Repository {
     pub fn integration_merge_message(&self) -> Result<Option<Vec<u8>>, Error> {
         let git = self.git_dir_anchor()?;
         if let Some(state) = State::load(&git, self.object_hash())?
-            && state.kind == HistoryKind::Merge
+            && state.manual_resolution()
             && matches!(state.phase, Phase::Stopped(_))
             && !externally_finished(&git, &state)?
         {
@@ -1134,10 +1149,7 @@ impl Repository {
             history.clean_external_merge(&state)?;
             return Ok(None);
         }
-        if state.kind != HistoryKind::Merge
-            || state.squash
-            || !matches!(state.phase, Phase::Stopped(_))
-        {
+        if !state.manual_resolution() || state.squash || !matches!(state.phase, Phase::Stopped(_)) {
             return Err(Error::UnsupportedCapability(
                 "commit during integration; use --continue or --abort",
             ));
@@ -1155,7 +1167,7 @@ impl Repository {
         }
         let message = history.merge_message(&state, &request.message)?;
         let message = self.commit_hook_message(hooks, &message, false, true, None)?;
-        state.manual_merge_commit = true;
+        state.manual_merge_commit = state.kind == HistoryKind::Merge;
         let commit = history.commit_resolution(&mut state, signer, Some(&message))?;
         history.finish(&state)?;
         Ok(Some((commit, message)))
@@ -1199,6 +1211,7 @@ impl State {
             no_commit: false,
             staged: None,
             empty: None,
+            replay: Default::default(),
         }
     }
 
@@ -1207,6 +1220,23 @@ impl State {
             .get(position)
             .copied()
             .unwrap_or(ReplayAction::Pick)
+    }
+
+    // A no-commit pick never creates CHERRY_PICK_HEAD. A no-commit
+    // revert still publishes REVERT_HEAD for an explicit commit.
+    fn unmarked_pick(&self) -> bool {
+        self.no_commit && self.kind == HistoryKind::CherryPick
+    }
+
+    fn between_reverts(&self) -> bool {
+        self.kind == HistoryKind::Revert && self.position > 0 && matches!(self.phase, Phase::Ready)
+    }
+
+    fn manual_resolution(&self) -> bool {
+        self.kind == HistoryKind::Merge
+            || (matches!(self.kind, HistoryKind::CherryPick | HistoryKind::Revert)
+                && self.todo.len() == 1
+                && !self.unmarked_pick())
     }
 
     fn marker_contents(&self) -> Result<Vec<u8>, Error> {
@@ -1810,6 +1840,16 @@ impl<'a> History<'a> {
                 }
                 Phase::Stopped(_) => {
                     let conflicts = self.conflicts()?;
+                    if state.unmarked_pick() && state.todo.len() == 1 {
+                        // No sequencer for a single -n pick. Resolution is
+                        // ordinary staging, with no --continue to run.
+                        self.clear_state(state)?;
+                        return Ok(HistoryOutcome::Conflicted(conflicts));
+                    }
+                    if state.kind == HistoryKind::Revert && state.no_commit && conflicts.is_empty()
+                    {
+                        return Ok(HistoryOutcome::Complete);
+                    }
                     // A stop whose index equals HEAD is an empty stop; a stop
                     // that rerere resolved completely is still a conflict.
                     if conflicts.is_empty()
@@ -1834,7 +1874,16 @@ impl<'a> History<'a> {
                         failpoint("integration.autosquash-after-ref")?;
                     }
                     failpoint("integration.after-ref")?;
+                    let empty_revert = state.kind == HistoryKind::Revert && result == state.current;
                     self.advance(state, Some(result))?;
+                    if empty_revert {
+                        // Git consumes an empty revert without a commit or
+                        // REVERT_HEAD. A sequence can continue at the next item.
+                        if state.todo.len() == 1 {
+                            self.finish(state)?;
+                        }
+                        return Ok(HistoryOutcome::StoppedEmpty);
+                    }
                 }
                 Phase::Ready if state.position == state.todo.len() => {
                     self.finish(state)?;
@@ -2141,6 +2190,26 @@ impl<'a> History<'a> {
 
     fn replay_request(&self, state: &State, change: ReplayChange) -> Result<CommitRequest, Error> {
         let mut request = change.request(self.request);
+        if state.replay.origin {
+            let origin = state.todo[state.position].to_hex()?;
+            let trailers = crate::trailers::message_trailers(&request.message, &Default::default());
+            let separator = if trailers.is_empty() {
+                b"\n\n".as_slice()
+            } else {
+                b"\n"
+            };
+            request.message = [
+                request.message.trim_ascii_end(),
+                separator,
+                b"(cherry picked from commit ",
+                &origin,
+                b")\n",
+            ]
+            .concat();
+        }
+        if state.replay.signoff {
+            request.message = crate::trailers::signoff(&request.message, &request.committer);
+        }
         let action = state.action(state.position);
         if action.folds() {
             let previous = read_commit(&self.db, state.current)?;
@@ -2327,7 +2396,12 @@ impl<'a> History<'a> {
         index_lock.sync_content()?;
         state.phase = Phase::Applying(worktree);
         self.write_state(state)?;
-        if !squash && (deferred || conflict || merge_hooks.is_some() || empty_stop) {
+        let pending_revert = state.kind == HistoryKind::Revert
+            && state.no_commit
+            && state.position + 1 == state.todo.len();
+        if !squash
+            && (deferred || conflict || merge_hooks.is_some() || empty_stop || pending_revert)
+        {
             let mut message = request
                 .ok_or(WorkflowError::Malformed("conflict message"))?
                 .message;
@@ -2346,7 +2420,7 @@ impl<'a> History<'a> {
         failpoint("integration.before-checkout")?;
         checkout.apply(wt, None)?;
         index_lock.publish_synced()?;
-        if state.no_commit && !conflict {
+        if state.no_commit && !conflict && !pending_revert {
             // The staged tree is the next step's base; HEAD never moves.
             state.staged = Some(worktree);
             self.advance(state, None)?;
@@ -2420,7 +2494,7 @@ impl<'a> History<'a> {
     /// A rebase keeps a commit that started empty under `--keep-empty` and
     /// applies `--empty` to one that became empty. An explicit cherry-pick
     /// `--empty=drop|stop` stops on a commit that started empty, as C Git
-    /// does; without `--empty` rgit drops both.
+    /// does. Cherry-pick defaults to Stop and rebase to Drop.
     fn empty_choice(&self, state: &State, target: Oid) -> Result<EmptyChoice, Error> {
         if state.action(state.position).folds() {
             return Ok(EmptyChoice::Drop);
@@ -2447,10 +2521,13 @@ impl<'a> History<'a> {
                 }
             }
             HistoryKind::Rebase => mode(state.empty),
+            HistoryKind::CherryPick if state.replay.allow_empty && started_empty()? => {
+                EmptyChoice::Keep
+            }
             HistoryKind::CherryPick if state.empty == Some(EmptyMode::Drop) && started_empty()? => {
                 EmptyChoice::Stop
             }
-            HistoryKind::CherryPick => mode(state.empty),
+            HistoryKind::CherryPick => mode(state.empty.or(Some(EmptyMode::Stop))),
             HistoryKind::Merge | HistoryKind::Revert => EmptyChoice::Drop,
         })
     }
@@ -2458,8 +2535,12 @@ impl<'a> History<'a> {
     /// Whether a stopped cherry-pick or rebase under `--empty=drop|stop` has
     /// a fully merged index equal to HEAD's tree.
     fn empty_resolution(&self, state: &State) -> Result<bool, Error> {
-        if !matches!(state.kind, HistoryKind::CherryPick | HistoryKind::Rebase)
-            || !matches!(state.empty, Some(EmptyMode::Drop | EmptyMode::Stop))
+        let check = match state.kind {
+            HistoryKind::CherryPick => state.empty != Some(EmptyMode::Keep),
+            HistoryKind::Rebase => matches!(state.empty, Some(EmptyMode::Drop | EmptyMode::Stop)),
+            _ => false,
+        };
+        if !check
             || state.no_commit
             || state.action(state.position).folds()
             || state.control().is_some()
@@ -2580,6 +2661,9 @@ impl<'a> History<'a> {
         snapshot.confirm(&self.local.git)?;
         state.staged = Some(staged);
         failpoint("integration.no-commit-before-advance")?;
+        if staged != tree_id(&self.db, state.current)? {
+            return Err(WorkflowError::ChangedPath(b"index".to_vec()).into());
+        }
         self.advance(state, None)?;
         drop(lock);
         Ok(())
@@ -2641,6 +2725,12 @@ impl<'a> History<'a> {
         }
         validate_names(&self.local, tree.keys().map(Vec::as_slice))?;
         let plan = self.plan_tree(&tree)?;
+        if matches!(state.kind, HistoryKind::CherryPick | HistoryKind::Revert)
+            && !self.request.allow_empty
+            && plan.root.oid() == tree_id(&self.db, state.current)?
+        {
+            return Err(Error::NothingToCommit);
+        }
         let (data, parent) = self.prepare_commit(state, plan.root.oid(), second, &request)?;
         let mut data = data;
         if let Some(signer) = signer {
@@ -2892,11 +2982,13 @@ impl<'a> History<'a> {
             write_file(&dir, b"message", message)?;
             self.rebase_todo(state, &dir)?;
         }
-        if state.no_commit {
-            // C Git records no CHERRY_PICK_HEAD or REVERT_HEAD for -n.
+        if state.unmarked_pick() {
             return Ok(());
         }
-        write_file(git, state.kind.marker(), &state.marker_contents()?)
+        // The loose copy belongs to the recovery journal. Reftable readers
+        // resolve replay pseudorefs through the per-worktree stack.
+        write_file(git, state.kind.marker(), &state.marker_contents()?)?;
+        replay_marker(&self.local, state, true)
     }
 
     fn rebase_todo(&self, state: &State, dir: &Anchor) -> Result<(), Error> {
@@ -2999,7 +3091,7 @@ impl<'a> History<'a> {
         result: Option<Oid>,
         pause: Option<Pause>,
     ) -> Result<(), Error> {
-        self.clear_stop(state.kind)?;
+        self.clear_stop(state)?;
         let rewritten = result.filter(|&id| {
             (state.position != 0 || state.root_replay)
                 && (id != state.current || state.replaying_root())
@@ -3052,8 +3144,9 @@ impl<'a> History<'a> {
         self.rebase_todo(state, &dir)
     }
 
-    fn clear_stop(&self, kind: HistoryKind) -> Result<(), Error> {
-        for name in [kind.marker(), MESSAGE, MODE] {
+    fn clear_stop(&self, state: &State) -> Result<(), Error> {
+        replay_marker(&self.local, state, false)?;
+        for name in [state.kind.marker(), MESSAGE, MODE] {
             remove_file(&self.local.git, name)?;
         }
         Ok(())
@@ -3195,7 +3288,7 @@ impl<'a> History<'a> {
     }
 
     fn clear_state(&self, state: &State) -> Result<(), Error> {
-        self.clear_stop(state.kind)?;
+        self.clear_stop(state)?;
         self.forget_sequence(state)
     }
 
@@ -3532,7 +3625,7 @@ impl IntegrationPlan {
             if plan.stages.contains_key(*path) {
                 continue;
             }
-            let result = match super::merge_tree::resolve_entry(stages) {
+            let result = match super::merge_tree::resolve_path(history.repo, path, stages)? {
                 EntryPlan::Resolved(leaf) => leaf,
                 EntryPlan::Unmerged(_) => {
                     plan.stages.insert((*path).clone(), stages);
@@ -3891,7 +3984,7 @@ fn replay_change(
     })
 }
 
-fn commit_author(data: &[u8]) -> Result<Signature, Error> {
+pub(super) fn commit_author(data: &[u8]) -> Result<Signature, Error> {
     let author = headers(data, b"author ")
         .next()
         .ok_or(WorkflowError::Malformed("commit author"))?;
@@ -4058,6 +4151,117 @@ pub(super) fn clear_squash_messages(git: &Anchor) -> Result<(), Error> {
     Ok(())
 }
 
+fn replay_marker(local: &LocalRepository, state: &State, create: bool) -> Result<(), Error> {
+    use crate::reftable::{Change, RefValue};
+    if state.unmarked_pick() || !matches!(state.kind, HistoryKind::CherryPick | HistoryKind::Revert)
+    {
+        return Ok(());
+    }
+    let Some(target) = state.todo.get(state.position) else {
+        return Ok(());
+    };
+    let Some(stack) = local.store.transport_reftable()? else {
+        return Ok(());
+    };
+    let name = state.kind.marker();
+    let id = RefValue::Direct(target.as_bytes().to_vec());
+    let current = stack.reference(name).map_err(boxed)?;
+    if !create && current.is_none() {
+        return Ok(());
+    }
+    let (expected, value) = if create {
+        (None, id)
+    } else {
+        (Some(id), RefValue::Deletion)
+    };
+    stack
+        .update(
+            &[Change {
+                name: name.to_vec(),
+                expected,
+                value,
+            }],
+            &[],
+        )
+        .map_err(boxed)?;
+    Ok(())
+}
+
+/// Claim the marker set before reset starts. A refused reset leaves a
+/// stopped operation resumable. Only retire markers after publication.
+pub(super) fn reset_stopped(
+    local: &LocalRepository,
+    reset: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    finish_stopped(local, None, reset)
+}
+
+fn finish_stopped(
+    local: &LocalRepository,
+    expected: Option<HistoryKind>,
+    publish: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let git = &local.git;
+    let Some(state) = State::load(git, local.hash())? else {
+        local.preflight()?;
+        return publish();
+    };
+    if expected.is_none() && externally_finished(git, &state)? {
+        local.preflight()?;
+        return publish();
+    }
+    if expected.is_some_and(|kind| kind != state.kind)
+        || state.kind == HistoryKind::Rebase
+        || !(matches!(state.phase, Phase::Stopped(_)) || state.between_reverts())
+        || state.squash
+    {
+        return Err(Error::UnsupportedCapability(
+            "requires a matching stopped rgit operation",
+        ));
+    }
+    let marker = if state.unmarked_pick() || state.between_reverts() {
+        None
+    } else {
+        Some(state.marker_contents()?)
+    };
+    let files = [
+        (MESSAGE, read(git, MESSAGE, LIMIT)?),
+        (
+            MODE,
+            if state.kind == HistoryKind::Merge {
+                read(git, MODE, LIMIT)?
+            } else {
+                None
+            },
+        ),
+        (state.kind.marker(), marker),
+        (JOURNAL, Some(state.encode()?)),
+    ];
+    let locks = files
+        .iter()
+        .map(|(name, _)| LockFile::acquire_at(git, name))
+        .collect::<Result<Vec<_>, _>>()?;
+    local.check_head(&state.head(), Some(state.current))?;
+    for (name, contents) in &files {
+        if read(git, name, LIMIT)? != *contents {
+            return Err(WorkflowError::Conflict(name.to_vec()).into());
+        }
+    }
+    publish()?;
+    replay_marker(local, &state, false)?;
+    for ((name, contents), lock) in files.into_iter().zip(&locks) {
+        lock.confirm_ownership()?;
+        if contents.is_some() {
+            if read(git, name, LIMIT)? != contents {
+                return Err(WorkflowError::Conflict(name.to_vec()).into());
+            }
+            git.unlink(name)?;
+        }
+    }
+    git.sync()?;
+    Ok(())
+}
+
 pub(super) fn integration_in_progress(
     git: &Anchor,
     hash: rgit_kernel::oid::HashKind,
@@ -4090,8 +4294,10 @@ pub(super) fn can_stage_resolution(repo: &Repository, git: &Anchor) -> Result<bo
             return Ok(false);
         }
         if matches!(state.phase, Phase::Stopped(_)) {
-            let expected = state.marker_contents()?;
-            if read(git, state.kind.marker(), LIMIT)? == Some(expected) {
+            let expected = (!state.unmarked_pick())
+                .then(|| state.marker_contents())
+                .transpose()?;
+            if read(git, state.kind.marker(), LIMIT)? == expected {
                 return Ok(true);
             }
         }

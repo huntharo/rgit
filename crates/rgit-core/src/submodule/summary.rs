@@ -41,9 +41,126 @@ pub(crate) struct GitlinkChange<'a> {
     pub(crate) worktree: bool,
 }
 
+pub struct SubmoduleSummary {
+    pub path: Vec<u8>,
+    pub old: String,
+    pub new: String,
+    pub count: usize,
+    pub subjects: Vec<(Side, Vec<u8>)>,
+}
+
 const MAX_LOG: usize = 100_000;
 
 impl Repository {
+    pub(crate) fn has_module_commit(&self, id: ObjectId) -> Result<bool, Error> {
+        has_commit(self, id)
+    }
+
+    pub fn submodule_summary(
+        &self,
+        revision: Option<&BStr>,
+        cached: bool,
+        files: bool,
+        paths: &[Vec<u8>],
+        limit: Option<usize>,
+    ) -> Result<Vec<SubmoduleSummary>, Error> {
+        use std::collections::BTreeMap;
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let filter = crate::pathspec::Pathspecs::new(paths)?;
+        let index = self.index_entries()?;
+        let before = if files {
+            index.clone()
+        } else if let Some(rev) = revision {
+            self.tree_entries(rev)?
+        } else {
+            self.head_entries(&self.git_dir_anchor()?, &self.common_anchor()?)?
+        };
+        let mut links = BTreeMap::new();
+        for entry in before
+            .into_iter()
+            .filter(|e| e.mode == super::GITLINK && e.stage == 0)
+        {
+            links.insert(entry.path, (Some(entry.id), None));
+        }
+        for entry in index
+            .into_iter()
+            .filter(|e| e.mode == super::GITLINK && e.stage == 0)
+        {
+            links.entry(entry.path).or_default().1 = Some(entry.id);
+        }
+        let mut summaries = Vec::new();
+        for (path, (old, mut new)) in links {
+            if !filter.is_match(&path)? {
+                continue;
+            }
+            if !cached && new.is_some() {
+                let wt = self.worktree_anchor()?;
+                if let Some(child) = open_child(&wt, &self.common_anchor()?, &path)? {
+                    new = child.inner.head_id()?.map(ObjectId::from).or(new);
+                } else if wt.lstat(&path)?.is_none() {
+                    new = None;
+                }
+            }
+            if old == new {
+                continue;
+            }
+            let child = self.gitlink_repository(&path)?;
+            let short = |id: Option<ObjectId>| -> Result<String, Error> {
+                match (&child, id) {
+                    (Some(child), Some(id)) if has_commit(child, id)? => child.abbreviate(id),
+                    (_, Some(id)) => Ok(id.to_string()[..7].to_owned()),
+                    (_, None) => Ok("0000000".to_owned()),
+                }
+            };
+            let mut row = SubmoduleSummary {
+                path,
+                old: short(old)?,
+                new: short(new)?,
+                count: 0,
+                subjects: Vec::new(),
+            };
+            if let (Some(child), Some(new)) = (child, new)
+                && has_commit(&child, new)?
+                && old
+                    .map(|id| has_commit(&child, id))
+                    .transpose()?
+                    .unwrap_or(true)
+            {
+                let range = old.map_or_else(|| new.to_string(), |old| format!("{old}...{new}"));
+                let commits = child
+                    .rev_list(
+                        &[BStr::new(range.as_bytes())],
+                        &RevListOptions {
+                            first_parent: true,
+                            max_count: Some(MAX_LOG + 1),
+                            ..RevListOptions::default()
+                        },
+                        GraphLimits::default(),
+                    )?
+                    .commits;
+                if commits.len() > MAX_LOG {
+                    return Err(crate::store::Error::Limit("submodule summary").into());
+                }
+                row.count = commits.len();
+                let db = child.inner.object_database()?;
+                let take = if old.is_none() {
+                    1
+                } else {
+                    limit.unwrap_or(MAX_LOG)
+                };
+                for commit in commits.into_iter().take(take) {
+                    let object = db.read(commit.id.oid())?;
+                    let (_, message) = split_message(&object.data)?;
+                    row.subjects.push((commit.side, commit_subject(message)));
+                }
+            }
+            summaries.push(row);
+        }
+        Ok(summaries)
+    }
+
     /// The `diff.submodule` presentation, defaulting to `short`.
     pub fn diff_submodule_format(&self) -> Result<SubmoduleFormat, Error> {
         self.config_value("diff.submodule")
@@ -206,7 +323,7 @@ impl Repository {
 
     /// The checked-out repository at a gitlink path, or else its absorbed
     /// Git directory under `modules/`, which still holds its history.
-    fn gitlink_repository(&self, path: &[u8]) -> Result<Option<Repository>, Error> {
+    pub(crate) fn gitlink_repository(&self, path: &[u8]) -> Result<Option<Repository>, Error> {
         let Some(wt) = self.inner.worktree_anchor() else {
             return Ok(None);
         };

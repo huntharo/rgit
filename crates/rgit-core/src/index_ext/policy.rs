@@ -13,7 +13,7 @@ use std::io::Read;
 use rgit_kernel::oid::{HashKind, Oid};
 
 use super::{Link, SHARED_LIMIT, SHARED_PREFIX, UntrackedCache, encode_rows, extensions, split};
-use crate::fsx::{Anchor, Kind};
+use crate::fsx::{Anchor, Kind, git_path_spelling};
 use crate::inspection::{StoredEntry, decode_raw_index, store_corrupt};
 use crate::write::{LockFile, failpoint};
 use crate::{Error, ObjectId, store};
@@ -82,23 +82,6 @@ fn setting<'a>(
 pub(crate) fn git_worktree_path(path: &std::path::Path) -> Vec<u8> {
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     git_path_spelling(real.into_os_string().into_encoded_bytes(), cfg!(windows))
-}
-
-fn git_path_spelling(bytes: Vec<u8>, windows: bool) -> Vec<u8> {
-    if !windows {
-        return bytes;
-    }
-    let bytes = if let Some(unc) = bytes.strip_prefix(br"\\?\UNC\") {
-        [br"\\".as_slice(), unc].concat()
-    } else if let Some(local) = bytes.strip_prefix(br"\\?\") {
-        local.to_vec()
-    } else {
-        bytes
-    };
-    bytes
-        .into_iter()
-        .map(|byte| if byte == b'\\' { b'/' } else { byte })
-        .collect()
 }
 
 impl IndexPolicy {

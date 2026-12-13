@@ -33,6 +33,25 @@ mod windows;
 #[cfg(windows)]
 use windows as backend;
 
+/// Git paths use slash separators and omit Windows verbatim prefixes.
+/// This changes spelling only and never resolves an untrusted path.
+pub(crate) fn git_path_spelling(bytes: Vec<u8>, windows: bool) -> Vec<u8> {
+    if !windows {
+        return bytes;
+    }
+    let bytes = if let Some(unc) = bytes.strip_prefix(br"\\?\UNC\") {
+        [br"\\".as_slice(), unc].concat()
+    } else if let Some(local) = bytes.strip_prefix(br"\\?\") {
+        local.to_vec()
+    } else {
+        bytes
+    };
+    bytes
+        .into_iter()
+        .map(|byte| if byte == b'\\' { b'/' } else { byte })
+        .collect()
+}
+
 /// Which guarantee the compiled filesystem backend provides for write
 /// operations. Exposed as `rgit_core::write::FilesystemHardening`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,10 +115,10 @@ pub(crate) struct Meta {
     pub(crate) ctime: (i64, u32),
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) use unix::purge_extended_attributes;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use unix::{cow_details, current_owner};
+pub(crate) use unix::{cow_details, current_owner, has_user_attributes, shares_blocks};
+#[cfg(target_os = "macos")]
+pub(crate) use unix::{purge_extended_attributes, set_checkout_metadata};
 
 /// An open directory within one policy root.
 #[derive(Clone)]

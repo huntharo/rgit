@@ -22,6 +22,7 @@ use rgit_core::write::{
 use rgit_core::{BStr, GraphLimits, Repository};
 
 mod blame_cli;
+mod commit_cli;
 mod config_cli;
 mod credential_cli;
 mod daily;
@@ -307,6 +308,8 @@ enum WorkflowCommand {
 #[derive(Subcommand)]
 #[command(defer = true)]
 enum TransportCommand {
+    /// Materialize missing objects reachable from a revision in a partial clone.
+    Backfill(Box<BackfillArgs>),
     /// List references advertised by a repository.
     LsRemote(Box<LsRemoteArgs>),
     /// Clone into a new directory.
@@ -355,6 +358,9 @@ struct PullArgs {
 #[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort","quit"])))]
 #[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff", "ff"])))]
 struct MergeArgs {
+    /// Use the generated message. This is already the noninteractive default.
+    #[arg(long)]
+    no_edit: bool,
     #[arg(long)]
     quit: bool,
     #[arg(long, requires = "target")]
@@ -477,7 +483,7 @@ struct SwitchArgs {
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("reset_mode").args(["soft", "mixed", "hard", "keep"])))]
+#[command(group(ArgGroup::new("reset_mode").args(["soft", "mixed", "hard", "keep","merge"])))]
 struct ResetArgs {
     #[arg(short, long)]
     quiet: bool,
@@ -491,11 +497,15 @@ struct ResetArgs {
     mixed: bool,
     #[arg(long)]
     hard: bool,
+    #[arg(long)]
+    merge: bool,
+    #[arg(short='N',long,conflicts_with_all=["soft","hard","keep","merge","patch"])]
+    intent_to_add: bool,
     /// Reset the index, preserving local edits on unchanged paths.
     #[arg(long)]
     keep: bool,
-    #[arg(default_value = "HEAD")]
-    revision: OsString,
+    #[arg(value_name = "REVISION_OR_PATH")]
+    operands: Vec<OsString>,
     #[arg(last = true)]
     paths: Vec<OsString>,
 }
@@ -527,10 +537,8 @@ struct CommitArgs {
     messages: Vec<OsString>,
     #[arg(long)]
     amend: bool,
-    #[arg(long, requires = "amend")]
-    no_edit: bool,
-    #[arg(long, requires = "amend")]
-    reset_author: bool,
+    #[command(flatten)]
+    input: commit_cli::Input,
     #[arg(long)]
     allow_empty: bool,
     #[arg(short = 'q', long)]
@@ -684,6 +692,13 @@ struct RebaseEmptyAndRefs {
 }
 
 #[derive(Args)]
+struct BackfillArgs {
+    #[arg(long)]
+    no_sparse: bool,
+    revision: Option<OsString>,
+}
+
+#[derive(Args)]
 struct LsRemoteArgs {
     #[command(flatten)]
     server: ServerOptions,
@@ -717,15 +732,17 @@ struct ServerOptions {
 }
 
 impl ServerOptions {
-    fn apply(&self, mut options: Options) -> Result<Options> {
-        options.upload_pack = self
-            .upload_pack
-            .as_deref()
-            .map(os_bytes)
-            .transpose()?
-            .map(|b| b.to_vec());
-        options.server_options = self
-            .values
+    fn apply(&self, options: Options) -> Result<Options> {
+        Self::apply_values(options, self.upload_pack.as_deref(), &self.values)
+    }
+
+    fn apply_values(
+        mut options: Options,
+        upload_pack: Option<&std::ffi::OsStr>,
+        values: &[OsString],
+    ) -> Result<Options> {
+        options.upload_pack = upload_pack.map(os_bytes).transpose()?.map(|b| b.to_vec());
+        options.server_options = values
             .iter()
             .map(|value| os_bytes(value).map(|bytes| bytes.to_vec()))
             .collect::<Result<_>>()?;
@@ -757,10 +774,39 @@ impl ShallowCutArgs {
     }
 }
 
+// Keep clap's generated debug frames within the 256 KiB parser stack on x86_64.
+#[derive(Args)]
+#[group(skip)]
+struct CloneSourceArgs {
+    #[arg(short = 's', long)]
+    shared: bool,
+    #[arg(short = 'o', long)]
+    origin: Option<OsString>,
+    #[arg(short = 'c', long = "config", value_name = "KEY=VALUE")]
+    config: Vec<OsString>,
+    #[arg(long, conflicts_with_all = ["branch", "mirror"])]
+    revision: Option<OsString>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CloneServerArgs {
+    #[arg(long, overrides_with = "no_reject_shallow")]
+    reject_shallow: bool,
+    #[arg(long, overrides_with = "reject_shallow")]
+    no_reject_shallow: bool,
+    #[arg(short = 'u', long, value_name = "PATH")]
+    upload_pack: Option<OsString>,
+    #[arg(long = "server-option")]
+    server_options: Vec<OsString>,
+}
+
 #[derive(Args)]
 struct CloneArgs {
     #[command(flatten)]
-    server: ServerOptions,
+    source: CloneSourceArgs,
+    #[command(flatten)]
+    server: CloneServerArgs,
     #[command(flatten)]
     cut: ShallowCutArgs,
     #[arg(long)]
@@ -858,8 +904,7 @@ struct FetchArgs {
     write_fetch_head: bool,
     #[arg(short = 'q', long)]
     quiet: bool,
-    #[arg(default_value = "origin")]
-    remote: OsString,
+    remote: Option<OsString>,
     refspecs: Vec<OsString>,
 }
 
@@ -910,9 +955,21 @@ struct PushArgs {
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("replay_action").required(true).args(["revisions", "resume", "skip", "abort"])))]
+#[command(group(ArgGroup::new("replay_action").required(true).args(["revisions", "resume", "skip", "abort","quit"])))]
 #[command(args_override_self = true)]
 struct ReplayArgs {
+    #[arg(long)]
+    quit: bool,
+    #[arg(short = 'x', requires = "revisions")]
+    record_origin: bool,
+    #[arg(short = 's', long, requires = "revisions")]
+    signoff: bool,
+    #[arg(long, requires = "revisions")]
+    allow_empty: bool,
+    #[arg(long="strategy",value_parser=["ort","recursive"],requires="revisions")]
+    strategy_name: Option<String>,
+    #[command(flatten)]
+    signing: signing_cli::CommitSigning,
     #[command(flatten)]
     recovery: RecoveryArgs,
     #[command(flatten)]
@@ -980,9 +1037,7 @@ enum RefsCommand {
     /// List references using the for-each-ref format engine.
     List(Box<plumbing_cli::ForEachRef>),
     /// Test whether an exact reference exists, including dangling symrefs.
-    Exists {
-        name: OsString,
-    },
+    Exists(Box<RefExistsArgs>),
     Create(Box<plumbing_cli::CreateRef>),
     Delete(Box<plumbing_cli::DeleteRef>),
     Rename(Box<plumbing_cli::RenameRef>),
@@ -995,6 +1050,11 @@ enum RefsCommand {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Args)]
+struct RefExistsArgs {
+    name: OsString,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -1019,6 +1079,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     let mut flags = true;
     let mut ls_remote_short_help = None;
     let mut refreshed = false;
+    let mut attr_source = None;
     for (position, mut arg) in input.into_iter().enumerate() {
         if position == 0 || !flags {
             args.push(arg);
@@ -1030,7 +1091,15 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             && !matches!(
                 command.as_deref(),
                 Some(
-                    "diff" | "diff-tree" | "show" | "log" | "grep" | "blame" | "branch" | "switch"
+                    "diff"
+                        | "diff-tree"
+                        | "show"
+                        | "log"
+                        | "grep"
+                        | "blame"
+                        | "branch"
+                        | "switch"
+                        | "commit"
                 )
             )
             || command.is_none() && arg == "-c"
@@ -1043,6 +1112,20 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             }
             flags = false;
         } else if let Some(text) = arg.to_str() {
+            if command.is_none() && text.starts_with("--attr-source=") {
+                attr_source = Some(args.len());
+            }
+            // A -C after commit reuses a commit, before it changes directory.
+            if command.as_deref() == Some("commit")
+                && let Some(value) = text.strip_prefix("-C")
+            {
+                args.push(if value.is_empty() {
+                    "--reuse-message".into()
+                } else {
+                    format!("--reuse-message={value}").into()
+                });
+                continue;
+            }
             if command.as_deref() == Some("switch")
                 && let Some(value) = text.strip_prefix("-C")
             {
@@ -1187,6 +1270,17 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
         && args.len() == index + 1
     {
         args[index] = "-h".into();
+    }
+    // Pass the global spelling through the same parser as check-attr --source.
+    if let Some(pos) = attr_source
+        && let Some(index) = subcommand_index(&args).filter(|&i| args[i] == "check-attr")
+        && let Some(value) = args[pos]
+            .to_str()
+            .and_then(|s| s.strip_prefix("--attr-source="))
+    {
+        let option = format!("--source={value}");
+        args.remove(pos);
+        args.insert(index, option.into());
     }
     args
 }
@@ -1343,6 +1437,7 @@ fn dispatch() -> Result<u8> {
                             argv[i].to_str(),
                             Some(
                                 "ls-files"
+                                    | "ls-tree"
                                     | "update-index"
                                     | "cat-file"
                                     | "mktag"
@@ -1396,6 +1491,15 @@ fn dispatch() -> Result<u8> {
         .any(|name| key.eq_ignore_ascii_case(name))
         {
             return Err("external HTTP transport commands are unsupported".into());
+        }
+        if key.eq_ignore_ascii_case(b"shell") {
+            return Err("git shell is unsupported; use a native Git service directly".into());
+        }
+        if key
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"remote-"))
+        {
+            return Err("external remote helpers are unsupported".into());
         }
         if key.eq_ignore_ascii_case(b"filter-branch") {
             return Err("filter-branch is unsupported: shell filters are disabled".into());
@@ -1747,7 +1851,7 @@ fn run_command(
         out.flush()?;
         return Ok(code);
     }
-    if let Some(code) = ergonomics_cli::run(&cli.command, &directory, out)? {
+    if let Some(code) = ergonomics_cli::run(&cli.command, &directory, overrides, out)? {
         out.flush()?;
         return Ok(code);
     }
@@ -1763,10 +1867,10 @@ fn run_command(
     if let Command::Workflow(WorkflowCommand::Refs { action }) = &cli.command {
         match action {
             RefsCommand::List(args) => return args.run(directory.as_path(), overrides, out, err),
-            RefsCommand::Exists { name } => {
+            RefsCommand::Exists(args) => {
                 return ergonomics_cli::ref_exists(
                     &Repository::discover_scripting(&directory)?,
-                    name,
+                    &args.name,
                 );
             }
             RefsCommand::Create(_) | RefsCommand::Delete(_) | RefsCommand::Rename(_) => {
@@ -2067,10 +2171,24 @@ fn run_command(
             return print_history(out, result, "merge");
         }
         Command::Workflow(WorkflowCommand::CherryPick(args)) => {
-            return run_replay(out, &repo, HistoryKind::CherryPick, *args);
+            return run_replay(
+                out,
+                &repo,
+                HistoryKind::CherryPick,
+                *args,
+                &directory,
+                overrides,
+            );
         }
         Command::Workflow(WorkflowCommand::Revert(args)) => {
-            return run_replay(out, &repo, HistoryKind::Revert, *args);
+            return run_replay(
+                out,
+                &repo,
+                HistoryKind::Revert,
+                *args,
+                &directory,
+                overrides,
+            );
         }
         Command::Workflow(WorkflowCommand::History(args)) => {
             use rgit_core::write::HistoryEdit;
@@ -2320,6 +2438,12 @@ fn run_command(
         Command::Workflow(WorkflowCommand::Add(args)) => {
             let ergonomics_cli::AddArgs {
                 intent_to_add,
+                no_warn_embedded_repo,
+                chmod,
+                resolved,
+                ignore_errors,
+                no_ignore_errors,
+                verbose,
                 paths,
                 update,
                 all,
@@ -2330,11 +2454,7 @@ fn run_command(
                 dry_run,
             } = *args;
             let paths = file.read(&directory, &paths, patch.then_some("--interactive/--patch"))?;
-            if (renormalize || file.pathspec_from_file.is_some())
-                && paths.is_empty()
-                && !update
-                && !all
-            {
+            if !resolved && !patch && paths.is_empty() && !update && !all {
                 eprintln!("Nothing specified, nothing added.");
                 eprintln!("hint: Maybe you wanted to say 'git add .'?");
                 eprintln!(
@@ -2360,79 +2480,24 @@ fn run_command(
             let magic = paths.iter().any(|path| {
                 path.starts_with(b":") || path.iter().any(|byte| b"*?[\\".contains(byte))
             });
-            if dry_run {
-                let specs: Vec<&BStr> = paths.iter().map(BStr::new).collect();
-                let preview = repo.preview_add(
-                    &specs,
-                    rgit_core::write::AddOptions {
-                        intent_to_add,
-                        resolve_unmerged: !paths.is_empty(),
-                        update,
-                        all,
-                        force,
-                        renormalize,
-                    },
-                )?;
-                for (verb, names) in [("remove", preview.removed), ("add", preview.staged)] {
-                    for name in names {
-                        write!(out, "{verb} '")?;
-                        out.write_all(&name)?;
-                        writeln!(out, "'")?;
-                    }
-                }
-                return Ok(0);
-            }
-            if magic {
-                let specs: Vec<&BStr> = paths.iter().map(BStr::new).collect();
-                let result = repo.add_with_options(
-                    &specs,
-                    rgit_core::write::AddOptions {
-                        intent_to_add,
-                        resolve_unmerged: !paths.is_empty(),
-                        update,
-                        all,
-                        force,
-                        renormalize,
-                    },
-                );
-                if let Err(rgit_core::Error::Other(error)) = &result
-                    && let Some(refusal) = error.downcast_ref::<rgit_core::write::AddRefusal>()
-                {
-                    match refusal {
-                        rgit_core::write::AddRefusal::Ignored(path) => {
-                            eprintln!(
-                                "The following paths are ignored by one of your .gitignore files:"
-                            );
-                            eprintln!("{}", BStr::new(path));
-                            return Ok(1);
-                        }
-                        rgit_core::write::AddRefusal::PathspecNoMatch(path) => {
-                            let original = paths
-                                .iter()
-                                .position(|candidate| candidate == path)
-                                .and_then(|at| raw_paths.get(at))
-                                .map_or_else(
-                                    || BStr::new(path).to_string(),
-                                    |raw| raw.to_string_lossy().into_owned(),
-                                );
-                            return Err(
-                                format!("pathspec '{original}' did not match any files").into()
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-                for (path, reason) in result?.warnings {
-                    line_ending_warning(&path, reason);
-                }
-                return Ok(0);
-            }
+            let options = rgit_core::write::AddOptions {
+                intent_to_add,
+                resolve_unmerged: !paths.is_empty() || update || all,
+                update,
+                all,
+                force,
+                renormalize,
+                resolved,
+                chmod: chmod.map(|mode| mode == "+x"),
+                ignore_errors: ignore_errors
+                    || !no_ignore_errors && repo.config_bool("add.ignoreErrors")?.unwrap_or(false),
+            };
             let root = repo
                 .work_dir()
                 .ok_or("this operation must be run in a work tree")?;
             let mut literal = Vec::with_capacity(paths.len());
             for path in &paths {
-                match path.strip_suffix(b"/") {
+                match path.strip_suffix(b"/").filter(|_| !magic) {
                     Some(directory) => {
                         // `path/` must be a directory, as in C Git.
                         let on_disk = root.join(
@@ -2453,27 +2518,63 @@ fn run_command(
                     None => literal.push(BStr::new(path)),
                 }
             }
-            let paths = literal;
-            let result = repo.add_with_options(
-                &paths,
-                rgit_core::write::AddOptions {
-                    intent_to_add,
-                    resolve_unmerged: !paths.is_empty(),
-                    update,
-                    all,
-                    force,
-                    renormalize,
-                },
-            );
+            let result = if dry_run {
+                repo.preview_add(&literal, options)
+            } else {
+                repo.add_with_options(&literal, options)
+            };
             if let Err(rgit_core::Error::Other(error)) = &result
-                && let Some(rgit_core::write::AddRefusal::Ignored(path)) = error.downcast_ref()
+                && let Some(refusal) = error.downcast_ref::<rgit_core::write::AddRefusal>()
             {
-                eprintln!("The following paths are ignored by one of your .gitignore files:");
-                eprintln!("{}", BStr::new(path));
-                return Ok(1);
+                use rgit_core::write::AddRefusal;
+                match refusal {
+                    AddRefusal::Ignored(path) => {
+                        eprintln!(
+                            "The following paths are ignored by one of your .gitignore files:"
+                        );
+                        eprintln!("{}", BStr::new(path));
+                        return Ok(1);
+                    }
+                    AddRefusal::PathspecNoMatch(path) if magic => {
+                        let original = paths
+                            .iter()
+                            .position(|candidate| candidate == path)
+                            .and_then(|at| raw_paths.get(at))
+                            .map_or_else(
+                                || BStr::new(path).to_string(),
+                                |raw| raw.to_string_lossy().into_owned(),
+                            );
+                        return Err(format!("pathspec '{original}' did not match any files").into());
+                    }
+                    _ => {}
+                }
             }
-            for (path, reason) in result?.warnings {
+            let outcome = result?;
+            if dry_run || verbose {
+                for (verb, names) in [("remove", outcome.removed), ("add", outcome.staged)] {
+                    for name in names {
+                        write!(out, "{verb} '")?;
+                        out.write_all(&name)?;
+                        writeln!(out, "'")?;
+                    }
+                }
+            }
+            if !dry_run && !no_warn_embedded_repo {
+                for path in outcome.embedded {
+                    eprintln!(
+                        "warning: adding embedded git repository: {}",
+                        BStr::new(&path)
+                    );
+                }
+            }
+            for (path, reason) in outcome.warnings {
                 line_ending_warning(&path, reason);
+            }
+            if !outcome.skipped.is_empty() {
+                for (path, reason) in outcome.skipped {
+                    eprintln!("error: {}: {reason}", BStr::new(&path));
+                }
+                return Ok(1);
             }
         }
         Command::Workflow(WorkflowCommand::Commit(args)) => {
@@ -2491,8 +2592,7 @@ fn run_command(
                 squash,
                 messages,
                 amend,
-                no_edit,
-                reset_author,
+                input,
                 allow_empty,
                 quiet,
             } = *args;
@@ -2510,10 +2610,18 @@ fn run_command(
             if all && (include || only || !paths.is_empty()) {
                 return Err("cannot combine -a with paths, --include or --only".into());
             }
-            if paths.is_empty() && (include || (only && !amend)) {
+            let reword = fixup
+                .as_ref()
+                .is_some_and(|s| s.as_encoded_bytes().starts_with(b"reword:"));
+            if reword && (only || include || all || !paths.is_empty()) {
+                return Err("cannot combine --fixup=reword: with path or index selection".into());
+            }
+            let only = only || reword;
+            let allow_empty = allow_empty || reword;
+            if paths.is_empty() && (include || (only && !amend && !allow_empty)) {
                 return Err("No paths with --include/--only does not make sense.".into());
             }
-            let specs = if paths.is_empty() && only && amend {
+            let specs = if paths.is_empty() && only {
                 // --only --amend without operands reuses HEAD's tree. A
                 // negative match-all selects no worktree paths.
                 vec![b":(exclude).".to_vec()]
@@ -2534,41 +2642,20 @@ fn run_command(
             let settings = external_git::settings(&directory, Some(&repo), overrides)?;
             let identity = |role| identity_with_stack(&repo, role, now, &settings);
             let committer = identity("COMMITTER")?;
-            // Like C Git's `-m`: paragraphs joined by a blank line, then the
-            // default `whitespace` cleanup (stripspace without comments).
-            let mut raw = Vec::new();
-            for part in &messages {
-                if !raw.is_empty() {
-                    raw.push(b'\n');
-                }
-                raw.extend_from_slice(os_bytes(part)?);
-                if raw.last() != Some(&b'\n') {
-                    raw.push(b'\n');
-                }
-            }
-            let edit = messages.is_empty() && !no_edit && fixup.is_none() && squash.is_none();
-            let merge_message = if edit && !amend {
-                repo.integration_merge_message()?
-            } else {
-                None
+            let context = commit_cli::Context {
+                repo: &repo,
+                directory: &directory,
+                settings: &settings,
+                overrides,
+                amend,
+                committer: &committer,
+                now,
             };
-            let message = if let Some(target) = fixup.as_deref().or(squash.as_deref()) {
-                repo.commit_marker_message(os_bytes(target)?, squash.is_some(), &stripspace(&raw))?
-            } else if let Some(message) = merge_message {
-                message
-            } else if edit {
-                let initial = if amend {
-                    repo.commit_message(rgit_core::BStr::new(b"HEAD"))?
-                } else {
-                    repo.squash_message()?.unwrap_or_default()
-                };
-                edited_message(&external_git::edit(&repo, &settings, &initial, false)?)
-            } else {
-                stripspace(&raw)
+            let Some(commit_cli::Prepared { author, message }) =
+                context.prepare(&input, &messages, fixup.as_deref(), squash.as_deref())?
+            else {
+                return Ok(1);
             };
-            if message.is_empty() && (!amend || !no_edit || !messages.is_empty()) {
-                return Err("aborting commit due to empty commit message".into());
-            }
             let launcher = external_git::GpgLauncher {
                 repo: &repo,
                 settings: &settings,
@@ -2583,12 +2670,13 @@ fn run_command(
                 all,
                 paths: &specs,
                 include,
+                reject_empty_amend: !allow_empty,
             };
             let result = if amend {
                 repo.amend_selected(
                     &AmendRequest {
-                        message: (edit || !messages.is_empty()).then_some(message),
-                        author: reset_author.then(|| identity("AUTHOR")).transpose()?,
+                        message,
+                        author,
                         committer,
                     },
                     selection,
@@ -2598,8 +2686,8 @@ fn run_command(
             } else {
                 repo.commit_selected(
                     &CommitRequest {
-                        message,
-                        author: identity("AUTHOR")?,
+                        message: message.unwrap_or_default(),
+                        author: author.ok_or("missing commit author")?,
                         committer,
                         allow_empty,
                     },
@@ -2617,7 +2705,9 @@ fn run_command(
                 )));
                 return Err(pathspec_no_match(error, &specs, &paths, false));
             }
-            if !specs.is_empty() && matches!(result, Err(rgit_core::Error::NothingToCommit)) {
+            if (amend || !specs.is_empty())
+                && matches!(result, Err(rgit_core::Error::NothingToCommit))
+            {
                 return Ok(1);
             }
             let (outcome, message) = result?;
@@ -2739,7 +2829,16 @@ fn run_replay(
     repo: &Repository,
     kind: HistoryKind,
     args: ReplayArgs,
+    directory: &Path,
+    overrides: &[OsString],
 ) -> Result<u8> {
+    if args.quit {
+        repo.quit_replay(kind)?;
+        return Ok(0);
+    }
+    if kind == HistoryKind::Revert && (args.record_origin || args.allow_empty) {
+        return Err("revert does not support -x or --allow-empty".into());
+    }
     let mut mode = None;
     if let Some(empty) = &args.empty {
         // C Git's revert has no --empty, and an unknown value is a usage
@@ -2773,8 +2872,18 @@ fn run_replay(
         });
     }
     let request = integration_request(repo, &[])?;
+    let settings = external_git::settings(directory, Some(repo), overrides)?;
+    let launcher = external_git::GpgLauncher {
+        repo,
+        settings: &settings,
+    };
+    let signing = if args.no_commit || args.recovery.abort {
+        rgit_core::signing::Signing::Off
+    } else {
+        signing_cli::configured(args.signing.mode()?, &launcher, b"commit", false)?
+    };
     let result = if let Some(action) = args.recovery.action() {
-        repo.recover_history(kind, action, &request)?
+        repo.recover_history_signed(kind, action, &request, None, None, signing)?
     } else {
         let revisions = args
             .revisions
@@ -2782,12 +2891,15 @@ fn run_replay(
             .map(|name| os_bytes(name).map(AsRef::as_ref))
             .collect::<Result<Vec<&[u8]>>>()?;
         let options = rgit_core::write::ReplayOptions {
+            record_origin: args.record_origin,
+            signoff: args.signoff,
+            allow_empty: args.allow_empty,
             mainline: args.mainline,
             no_commit: args.no_commit,
             strategy: args.strategy.parse()?,
             empty: mode,
         };
-        match repo.replay_with_options(kind, &revisions, &request, options) {
+        match repo.replay_signed(kind, &revisions, &request, options, signing) {
             Err(rgit_core::Error::Other(error))
                 if error
                     .downcast_ref::<rgit_core::write::MainlineError>()
@@ -2820,6 +2932,10 @@ fn run_replay(
 
 fn print_history(out: &mut impl Write, outcome: HistoryOutcome, command: &str) -> Result<u8> {
     let code = match outcome {
+        HistoryOutcome::StoppedEmpty if command == "revert" => {
+            writeln!(out, "nothing to commit, working tree clean")?;
+            1
+        }
         HistoryOutcome::StoppedEmpty => {
             eprintln!(
                 "The previous cherry-pick is now empty, possibly due to conflict resolution.\n\
@@ -2974,14 +3090,17 @@ fn run_local(
             return hook.finish(&discovered, true).map(Some);
         }
         Command::Reset(args) => {
+            let (revision, paths) = reset_arguments(args, directory)?;
             let raw = args
                 .file
-                .read(directory, &args.paths, args.patch.then_some("--patch"))?;
+                .read(directory, paths, args.patch.then_some("--patch"))?;
             if !args.patch && !raw.is_empty() {
                 let mode = if args.soft {
                     Some("soft")
                 } else if args.hard {
                     Some("hard")
+                } else if args.merge {
+                    Some("merge")
                 } else if args.keep {
                     Some("keep")
                 } else {
@@ -2992,8 +3111,11 @@ fn run_local(
                 }
                 let repo = Repository::discover_history(directory)?;
                 let paths = pathspec_arguments(&repo, &worktree_prefix(&repo, directory)?, &raw)?;
-                LocalRepository::discover_ergonomics(directory)?
-                    .reset_paths(&paths, os_bytes(&args.revision)?)?;
+                LocalRepository::discover_ergonomics(directory)?.reset_paths_with_intent(
+                    &paths,
+                    os_bytes(revision)?,
+                    args.intent_to_add,
+                )?;
                 if !args.quiet {
                     let changes = repo.diff_entries(false)?;
                     if !changes.is_empty() {
@@ -3008,15 +3130,15 @@ fn run_local(
             }
             if args.patch {
                 let repo = Repository::discover_history(directory)?;
-                let source = if args.revision == "HEAD" {
+                let source = if revision == "HEAD" {
                     rgit_core::DiffSource::HeadToIndex
                 } else {
-                    rgit_core::DiffSource::TreeToIndex(os_bytes(&args.revision)?)
+                    rgit_core::DiffSource::TreeToIndex(os_bytes(revision)?)
                 };
                 patch_cli::interactive(
                     &repo,
                     directory,
-                    &args.paths,
+                    &raw,
                     source,
                     rgit_core::write::ApplyTarget::Index,
                     true,
@@ -3025,11 +3147,7 @@ fn run_local(
                 return Ok(Some(0));
             }
             let ResetArgs {
-                soft,
-                hard,
-                keep,
-                revision,
-                ..
+                soft, hard, keep, ..
             } = args.as_ref();
             let repo = LocalRepository::discover_ergonomics(directory)?;
             let mode = if *soft {
@@ -3038,6 +3156,10 @@ fn run_local(
                 ResetMode::Hard
             } else if *keep {
                 ResetMode::Keep
+            } else if args.merge {
+                ResetMode::Merge
+            } else if args.intent_to_add {
+                ResetMode::MixedIntent
             } else {
                 ResetMode::Mixed
             };
@@ -3059,6 +3181,42 @@ fn run_local(
     }
     out.flush()?;
     Ok(Some(0))
+}
+
+/// A separator forces the first operand to be a revision. Without one,
+/// an existing tracked path can begin the path list.
+fn reset_arguments<'a>(
+    args: &'a ResetArgs,
+    directory: &Path,
+) -> Result<(&'a std::ffi::OsStr, &'a [OsString])> {
+    let head = std::ffi::OsStr::new("HEAD");
+    let Some((first, rest)) = args.operands.split_first() else {
+        return Ok((head, &args.paths));
+    };
+    if !args.paths.is_empty() {
+        if !rest.is_empty() {
+            return Err("expected one revision before --".into());
+        }
+        return Ok((first, &args.paths));
+    }
+    if first != "HEAD"
+        && !args.soft
+        && !args.hard
+        && !args.keep
+        && !args.merge
+        && args.file.pathspec_from_file.is_none()
+    {
+        let repo = Repository::discover_history(directory)?;
+        if let Err(error) = repo.resolve(os_bytes(first)?) {
+            let prefix = worktree_prefix(&repo, directory)?;
+            let specs = pathspec_arguments(&repo, &prefix, std::slice::from_ref(first))?;
+            if !repo.matches_index_path(&specs)? {
+                return Err(error.into());
+            }
+            return Ok((head, &args.operands));
+        }
+    }
+    Ok((first, rest))
 }
 
 struct CheckoutHook {
@@ -3655,6 +3813,21 @@ fn run_transport(
     out: &mut impl Write,
 ) -> Result<Option<u8>> {
     let code = match command {
+        Command::Transport(TransportCommand::Backfill(args)) => {
+            let repo = Repository::discover_history(dir)?;
+            let revision = args
+                .revision
+                .as_deref()
+                .map(os_bytes)
+                .transpose()?
+                .unwrap_or_else(|| BStr::new(b"HEAD"));
+            repo.backfill(
+                revision,
+                args.no_sparse,
+                &transport_options(dir, Some(overrides))?,
+            )?;
+            0
+        }
         Command::Transport(TransportCommand::LsRemote(args)) => {
             let repo = match transport::TransportRepository::discover(dir) {
                 Ok(repo) => Some(repo),
@@ -3669,6 +3842,8 @@ fn run_transport(
         }
         Command::Transport(TransportCommand::Clone(args)) => {
             let CloneArgs {
+                source,
+                server,
                 remote,
                 target,
                 bare,
@@ -3676,7 +3851,6 @@ fn run_transport(
                 no_checkout,
                 no_hardlinks,
                 depth,
-                server,
                 cut,
                 single_branch,
                 no_single_branch,
@@ -3742,11 +3916,31 @@ fn run_transport(
                         .map(AsRef::as_ref),
                 },
                 transport::CloneMode {
+                    shared: source.shared,
+                    origin: source
+                        .origin
+                        .as_deref()
+                        .map(os_bytes)
+                        .transpose()?
+                        .map(AsRef::as_ref),
+                    revision: source
+                        .revision
+                        .as_deref()
+                        .map(os_bytes)
+                        .transpose()?
+                        .map(AsRef::as_ref),
+                    config: &source.config,
+                    reject_shallow: (server.reject_shallow || server.no_reject_shallow)
+                        .then_some(server.reject_shallow),
                     mirror: *mirror,
                     local: (*local || *no_local).then_some(*local),
                     single_branch: no_single_branch.then_some(false),
                 },
-                &server.apply(transport_options(dir, Some(overrides))?)?,
+                &ServerOptions::apply_values(
+                    transport_options(dir, Some(overrides))?,
+                    server.upload_pack.as_deref(),
+                    &server.server_options,
+                )?,
             )?;
             if *recurse_submodules {
                 let repo = Repository::discover_queries(&target)?;
@@ -3809,9 +4003,17 @@ fn run_transport(
                 .iter()
                 .map(|arg| os_bytes(arg).map(AsRef::as_ref))
                 .collect::<Result<Vec<&[u8]>>>()?;
+            let selected;
+            let remote = match remote {
+                Some(name) => os_bytes(name)?.as_ref(),
+                None => {
+                    selected = repo.default_remote(&options)?;
+                    selected.as_slice()
+                }
+            };
             let result = transport::fetch_with(
                 &repo,
-                os_bytes(remote)?,
+                remote,
                 FetchOptions {
                     refspecs: &refspecs,
                     force: *force,
@@ -4329,14 +4531,18 @@ fn ls_remote(
     overrides: &[OsString],
     out: &mut impl Write,
 ) -> Result<u8> {
-    let remote = args
-        .remote
-        .as_deref()
-        .unwrap_or(std::ffi::OsStr::new("origin"));
-    let remote = os_bytes(remote)?;
     let options = args
         .server
         .apply(transport_options(dir, Some(overrides))?)?;
+    let selected;
+    let remote: &[u8] = match (&args.remote, repo) {
+        (Some(name), _) => os_bytes(name)?.as_ref(),
+        (None, Some(repo)) => {
+            selected = repo.default_remote(&options)?;
+            &selected
+        }
+        (None, None) => b"origin",
+    };
     if args.get_url {
         out.write_all(&transport::remote_url(repo, remote, &options)?)?;
         out.write_all(b"\n")?;
@@ -4800,7 +5006,7 @@ mod tests {
                 size_of::<maintenance::MaintenanceCommand>(),
                 24,
             ),
-            ("WorkflowCommand", size_of::<WorkflowCommand>(), 64),
+            ("WorkflowCommand", size_of::<WorkflowCommand>(), 16),
             ("TransportCommand", size_of::<TransportCommand>(), 64),
             ("DailyCommand", size_of::<daily::DailyCommand>(), 64),
             (
@@ -4821,12 +5027,12 @@ mod tests {
             (
                 "MetadataCommand",
                 size_of::<query_cli::MetadataCommand>(),
-                64,
+                16,
             ),
             (
                 "ObjectCommand",
                 size_of::<plumbing_cli::ObjectCommand>(),
-                64,
+                16,
             ),
             (
                 "PackPlumbing",
@@ -4894,6 +5100,10 @@ mod tests {
             ));
             for args in [
                 &["rgit", "status", "--porcelain=v2", "-z"][..],
+                &["rgit", "refs", "exists", "refs/heads/main"],
+                &["rgit", "submodule--helper", "get-default-remote", "lib"],
+                &["rgit", "mergetool", "--no-prompt", "file"],
+                &["rgit", "backfill", "--no-sparse", "HEAD"],
                 &[
                     "rgit",
                     "upload-pack",
@@ -5218,6 +5428,7 @@ mod tests {
                 &["rgit", "branch", "-avv", "--contains", "HEAD", "topic*"],
                 &["rgit", "branch", "-u", "origin/main"],
                 &["rgit", "ls-tree", "-r", "-t", "-l", "HEAD"],
+                &["rgit", "ls-tree", "--format=%(path)", "--abbrev=8", "HEAD"],
                 &["rgit", "add", "-u"],
                 &["rgit", "checkout", "-B", "topic", "@{u}"],
                 &["rgit", "checkout", "--ours", "--", "path"],

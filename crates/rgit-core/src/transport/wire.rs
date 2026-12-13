@@ -714,7 +714,7 @@ pub(super) fn bundle_uris(
 fn named_wants<'a>(cap: &Capabilities, plan: &FetchRequest<'a>) -> BTreeMap<&'a [u8], Oid> {
     plan.named
         .iter()
-        .filter(|_| cap.ref_in_want)
+        .filter(|r| cap.ref_in_want && !r.name.is_empty())
         .filter_map(|r| Some((r.name.as_slice(), r.id?.oid())))
         .collect()
 }
@@ -989,6 +989,9 @@ fn receive_advertisement(
             return Err(Error::Protocol("expected receive-pack advertisement"));
         }
         lines = read.lines(input)?;
+    }
+    if lines.first().is_some_and(|line| line == b"version 1") {
+        lines.remove(0);
     }
     let first = lines
         .first_mut()

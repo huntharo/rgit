@@ -47,6 +47,11 @@ pub(crate) enum MetadataCommand {
     CheckAttr(Box<OrderedArgs>),
     /// Inspect and manage indexed submodules.
     Submodule(Box<crate::submodule_cli::SubmoduleArgs>),
+    #[command(name = "submodule--helper", hide = true)]
+    SubmoduleHelper {
+        #[command(subcommand)]
+        action: Box<crate::submodule_cli::Helper>,
+    },
 }
 
 #[derive(Args)]
@@ -85,6 +90,8 @@ pub struct Describe {
 #[derive(Args)]
 #[group(skip)]
 pub(crate) struct RefSelectors {
+    #[arg(long, num_args = 0, default_missing_value = "")]
+    alternate_refs: Vec<OsString>,
     #[arg(long, num_args = 0, default_missing_value = "")]
     all: Vec<OsString>,
     #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="")]
@@ -392,14 +399,22 @@ pub fn run(
             }
             0
         }
-        Command::RevList(args) => rev_list(
-            &discover()?,
-            directory,
-            overrides,
-            out,
-            args,
-            args.filters()?.as_ref(),
-        )?,
+        Command::RevList(args) => {
+            let mut repo = discover()?;
+            if args.inputs.iter().any(|arg| arg == b"--alternate-refs")
+                && let Some(paths) = std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            {
+                repo = repo.with_read_alternates(directory, &paths)?;
+            }
+            rev_list(
+                &repo,
+                directory,
+                overrides,
+                out,
+                args,
+                args.filters()?.as_ref(),
+            )?
+        }
         Command::Metadata(MetadataCommand::RevParse(args)) => match args.args.split_first() {
             Some((flag, operands)) if flag == "--parseopt" => parseopt::run(out, operands)?,
             Some((flag, [path])) if flag == "--resolve-git-dir" => {
@@ -430,7 +445,10 @@ pub fn run(
             check_ignore(&discover()?, directory, out, args)?
         }
         Command::Metadata(MetadataCommand::CheckAttr(args)) => {
-            check_attr(&discover()?, directory, out, &args.args)?
+            check_attr(&discover()?, directory, overrides, out, &args.args)?
+        }
+        Command::Metadata(MetadataCommand::SubmoduleHelper { action }) => {
+            crate::submodule_cli::helper(action, directory, out)?
         }
         Command::Metadata(MetadataCommand::Submodule(args)) => {
             crate::submodule_cli::run(args, directory, overrides, out, err)?
@@ -1894,6 +1912,7 @@ fn check_ignore(
 fn check_attr(
     repo: &Repository,
     directory: &Path,
+    overrides: &[OsString],
     out: &mut impl Write,
     args: &[OsString],
 ) -> Result<u8> {
@@ -1903,7 +1922,11 @@ fn check_attr(
     let mut cached = false;
     let mut separator = None;
     let mut positional = Vec::new();
-    for arg in args {
+    let mut source = std::env::var_os("GIT_ATTR_SOURCE")
+        .map(|arg| os_bytes(&arg).map(|bytes| bytes.to_vec()))
+        .transpose()?;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         if separator.is_none() {
             let raw: &[u8] = os_bytes(arg)?.as_ref();
             match raw {
@@ -1922,6 +1945,16 @@ fn check_attr(
                 }
                 b"--stdin" => {
                     stdin = true;
+                    continue;
+                }
+                b"--source" => {
+                    source = Some(
+                        os_bytes(args.next().ok_or("--source requires a tree-ish")?)?.to_vec(),
+                    );
+                    continue;
+                }
+                _ if raw.starts_with(b"--source=") => {
+                    source = Some(raw[b"--source=".len()..].to_vec());
                     continue;
                 }
                 b"--cached" => {
@@ -1957,10 +1990,10 @@ fn check_attr(
     } else {
         Vec::new()
     };
-    let mut query = repo.metadata_query(true)?;
-    if cached {
-        query = query.index_attributes_only();
-    }
+    let settings = repo.config_stack(directory, None, true, overrides)?;
+    let mut query = repo
+        .metadata_query(cached || source.is_none())?
+        .attribute_sources(&settings, source.as_deref().map(BStr::new), cached)?;
     paths(path_args, stdin, nul, |arg| {
         let relative = if arg.is_empty() { b"." } else { arg };
         let mut path = normalize(repo, &prefix, relative)?;

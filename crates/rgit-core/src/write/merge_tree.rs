@@ -382,7 +382,7 @@ impl Repository {
             if plan.conflicts.contains_key(*path) {
                 continue;
             }
-            let result = match resolve_entry(stages) {
+            let result = match resolve_path(self, path, stages)? {
                 EntryPlan::Resolved(leaf) => leaf,
                 EntryPlan::Unmerged(_) => {
                     plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
@@ -832,7 +832,49 @@ impl Alignment {
 
 // With different executable bits on two added files, preserve the index
 // modes but still merge their contents using our mode in the worktree.
-pub(super) fn resolve_entry(stages: Stages) -> EntryPlan {
+// A divergent parent history can still record a linear child history.
+// Only the child object store can establish ancestry of a gitlink.
+pub(super) fn resolve_path(
+    repo: &Repository,
+    path: &[u8],
+    stages: Stages,
+) -> Result<EntryPlan, Error> {
+    let plan = resolve_entry(stages);
+    let (EntryPlan::Unmerged(_), Some(base), Some(left), Some(right)) =
+        (plan, stages.base, stages.ours, stages.theirs)
+    else {
+        return Ok(plan);
+    };
+    if [base, left, right]
+        .iter()
+        .any(|entry| entry.mode != crate::submodule::GITLINK)
+    {
+        return Ok(plan);
+    }
+    let Some(child) = repo.gitlink_repository(path)? else {
+        return Ok(plan);
+    };
+    let [base_id, ours, theirs] = [base, left, right].map(|entry| ObjectId::from(entry.oid));
+    for id in [base_id, ours, theirs] {
+        if !child.has_module_commit(id)? {
+            return Ok(plan);
+        }
+    }
+    let common = child.integration_bases(ours, theirs)?;
+    let (ancestor, descendant) = if common == [ours] {
+        (ours, right)
+    } else if common == [theirs] {
+        (theirs, left)
+    } else {
+        return Ok(plan);
+    };
+    if child.integration_bases(base_id, ancestor)? == [base_id] {
+        return Ok(EntryPlan::Resolved(Some(descendant)));
+    }
+    Ok(plan)
+}
+
+fn resolve_entry(stages: Stages) -> EntryPlan {
     if let (None, Some(a), Some(b)) = (stages.base, stages.ours, stages.theirs)
         && matches!(
             (a.mode, b.mode),

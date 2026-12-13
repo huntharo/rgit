@@ -182,16 +182,9 @@ impl Repository {
             }
         }
         let (_, index) = snapshot(self, roots.git)?;
-        if roots
-            .wt
-            .lstat(GITMODULES)?
-            .is_some_and(|meta| !matches!(meta.kind, Kind::File { .. }))
-        {
-            return Err(Error::UnsupportedCapability(
-                "symlinked or special .gitmodules",
-            ));
-        }
-        let raw = read(roots.wt, GITMODULES, MODULE_LIMIT)?.unwrap_or_default();
+        let raw = self
+            .gitmodules_bytes(crate::submodule::GitModulesSource::Worktree)?
+            .unwrap_or_default();
         let config = Config::parse(raw.clone())?;
         let declared = GitModules::parse(&raw)?;
         let mapping = module_paths(raw)?;
@@ -248,28 +241,56 @@ impl Repository {
 
     pub fn submodule_init(&self, paths: &[Vec<u8>]) -> Result<Vec<SubmoduleRegistered>, Error> {
         let roots = self.module_roots()?;
-        let modules = self.selected_modules(&roots, paths)?;
+        let mut modules = self.selected_modules(&roots, paths)?;
+        self.filter_init(paths, &mut modules)?;
         let fresh = unregistered(self, &modules);
         register(roots.common, &modules, false)?;
         Ok(fresh)
     }
 
-    pub fn submodule_sync(&self, paths: &[Vec<u8>], recursive: bool) -> Result<(), Error> {
-        self.sync_modules(paths, recursive, 0)
+    fn filter_init(&self, paths: &[Vec<u8>], modules: &mut Vec<Module>) -> Result<(), Error> {
+        if paths.is_empty()
+            && self
+                .inner
+                .config()
+                .get(b"submodule", None, b"active")
+                .is_some()
+        {
+            let mut active = Vec::new();
+            for module in modules.drain(..) {
+                if self.submodule_active(&module.name, &module.path)? {
+                    active.push(module);
+                }
+            }
+            *modules = active;
+        }
+        Ok(())
     }
 
-    fn sync_modules(&self, paths: &[Vec<u8>], recursive: bool, depth: usize) -> Result<(), Error> {
+    pub fn submodule_sync(
+        &self,
+        paths: &[Vec<u8>],
+        recursive: bool,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let mut synced = Vec::new();
+        self.sync_modules(paths, recursive, 0, b"", &mut synced)?;
+        Ok(synced)
+    }
+
+    fn sync_modules(
+        &self,
+        paths: &[Vec<u8>],
+        recursive: bool,
+        depth: usize,
+        prefix: &[u8],
+        synced: &mut Vec<Vec<u8>>,
+    ) -> Result<(), Error> {
         check_depth(depth)?;
         let roots = self.module_roots()?;
         let modules = self.selected_modules(&roots, paths)?;
         let mut children = Vec::new();
         for module in &modules {
-            if self
-                .inner
-                .config()
-                .get(b"submodule", Some(&module.name), b"url")
-                .is_some()
-            {
+            if self.submodule_active(&module.name, &module.path)? {
                 children.push((module, absorbed_child(&roots, module)?));
             }
         }
@@ -278,41 +299,126 @@ impl Repository {
             |config| {
                 let mut edits = Vec::new();
                 for (module, _) in &children {
-                    if config
-                        .get(b"submodule", Some(&module.name), b"url")
-                        .is_some()
-                    {
-                        setting(
-                            config,
-                            &mut edits,
-                            b"submodule",
-                            &module.name,
-                            b"url",
-                            &module.url,
-                        )?;
-                    }
+                    setting(
+                        config,
+                        &mut edits,
+                        b"submodule",
+                        &module.name,
+                        b"url",
+                        &module.url,
+                    )?;
                 }
                 Ok((edits, ()))
             },
             |()| Ok(()),
         )?;
         for (module, child) in children {
+            let path = [prefix, &module.path].concat();
+            synced.push(path.clone());
             if let Some(child) = child {
                 edit_settings(
                     child.inner.shared(),
                     b"remote",
-                    b"origin",
+                    child.default_module_remote()?,
                     &[(b"url", &module.url)],
                 )?;
                 if recursive {
-                    // Reload from the held roots so relative nested URLs see the new origin.
                     let child =
                         absorbed_child(&roots, module)?.ok_or_else(|| changed(&module.path))?;
-                    child.sync_modules(&[], true, depth + 1)?;
+                    child.sync_modules(
+                        &[],
+                        true,
+                        depth + 1,
+                        &[path.as_slice(), b"/"].concat(),
+                        synced,
+                    )?;
                 }
             }
         }
         Ok(())
+    }
+
+    pub fn submodule_set_url(&self, path: &[u8], url: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+        resolve_url(self, url, true)?;
+        let paths = [path.to_vec()];
+        let roots = self.module_roots()?;
+        let modules = self.selected_modules(&roots, &paths)?;
+        let module = modules
+            .first()
+            .filter(|m| m.path == path)
+            .ok_or_else(|| changed(path))?;
+        if self.submodule_active(&module.name, path)? {
+            absorbed_child(&roots, module)?;
+        }
+        self.edit_module(path, b"url", Some(url))?;
+        self.submodule_sync(&paths, false)
+    }
+
+    pub fn submodule_set_branch(&self, path: &[u8], branch: Option<&[u8]>) -> Result<bool, Error> {
+        if let Some(branch) = branch {
+            crate::submodule::validate_branch(branch)?;
+        }
+        self.edit_module(path, b"branch", branch)
+    }
+
+    // Change one assignment in place. Retain comments, unrelated keys and
+    // unstaged edits. Never recreate an absent sparse worktree file.
+    fn edit_module(&self, path: &[u8], key: &[u8], value: Option<&[u8]>) -> Result<bool, Error> {
+        let roots = self.module_roots()?;
+        validate_module_path(path)?;
+        config::edit_named(
+            roots.wt,
+            GITMODULES,
+            |config| {
+                let modules = GitModules::parse(config.raw())?;
+                let module = modules
+                    .by_path(path)
+                    .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
+                let mut replacement = Vec::new();
+                if let Some(value) = value {
+                    replacement.extend_from_slice(key);
+                    replacement.extend_from_slice(b" = ");
+                    crate::submodule::write_value(&mut replacement, value);
+                }
+                let mut edits = Vec::new();
+                let mut last = None;
+                for (entry, range) in config.entries().iter().zip(&config.variables) {
+                    if entry.section.as_ref() == b"submodule"
+                        && entry.subsection.as_deref() == Some(&module.name)
+                    {
+                        last = Some(range.end);
+                        if entry.name == key {
+                            let mut range = range.clone();
+                            if value.is_none() {
+                                let start = config.raw()[..range.start]
+                                    .iter()
+                                    .rposition(|&c| c == b'\n')
+                                    .map_or(0, |i| i + 1);
+                                if config.raw()[start..range.start].trim_ascii().is_empty()
+                                    && config.raw().get(range.end) == Some(&b'\n')
+                                {
+                                    range = start..range.end + 1;
+                                }
+                            }
+                            edits.push((range, replacement.clone()));
+                        }
+                    }
+                }
+                if edits.len() > 1 {
+                    return Err(changed(GITMODULES));
+                }
+                if edits.is_empty() && value.is_some() {
+                    let end = last.ok_or_else(|| changed(GITMODULES))?;
+                    let at = config.raw()[end..]
+                        .iter()
+                        .position(|&c| c == b'\n')
+                        .map_or(config.raw().len(), |i| end + i);
+                    edits.push((at..at, [b"\n\t".as_slice(), &replacement].concat()));
+                }
+                Ok((edits, ()))
+            },
+            |()| Ok(()),
+        )
     }
 
     pub fn submodule_add(
@@ -538,6 +644,7 @@ impl Repository {
         let roots = self.checkout_roots()?;
         let mut modules = self.selected_modules(&roots, paths)?;
         if options.init {
+            self.filter_init(paths, &mut modules)?;
             register(roots.common, &modules, false)?;
         }
         let config =
@@ -549,9 +656,11 @@ impl Repository {
             else {
                 continue;
             };
-            if let Some(entry) = config.get(b"submodule", Some(&module.name), b"active")
-                && !active_value(entry.value.as_deref())?
-            {
+            let active = match config.get(b"submodule", Some(&module.name), b"active") {
+                Some(entry) => active_value(entry.value.as_deref())?,
+                None => self.submodule_active_pattern(&module.path)?.unwrap_or(true),
+            };
+            if !active {
                 continue;
             }
             let configured = config
@@ -649,10 +758,19 @@ impl Repository {
         )
     }
 
-    /// Populated, active modules for `submodule foreach`, in index order.
+    /// Populated active modules for recursive repository operations.
     /// Each entry holds the opened module so a caller can recurse into it
     /// after running its command there.
     pub fn submodule_populated(&self) -> Result<Vec<PopulatedModule>, Error> {
+        self.populated_modules(true)
+    }
+
+    /// Foreach visits every populated checkout even if recursion is disabled.
+    pub fn submodule_foreach(&self) -> Result<Vec<PopulatedModule>, Error> {
+        self.populated_modules(false)
+    }
+
+    fn populated_modules(&self, active_only: bool) -> Result<Vec<PopulatedModule>, Error> {
         let roots = self.module_roots()?;
         let (_, index) = snapshot(self, roots.git)?;
         if !index.entries.iter().any(|row| row.mode == GITLINK) {
@@ -668,7 +786,7 @@ impl Repository {
             let Some(module) = modules.by_path(&row.path) else {
                 continue;
             };
-            if !self.submodule_active(&module.name, &row.path)? {
+            if active_only && !self.submodule_active(&module.name, &row.path)? {
                 continue;
             }
             let Some(repo) = open_child(roots.wt, roots.common, &row.path)? else {
@@ -686,6 +804,129 @@ impl Repository {
             });
         }
         Ok(result)
+    }
+
+    /// Move embedded repositories under the superproject without copying
+    /// objects or overwriting an existing module directory.
+    pub fn submodule_absorb_gitdirs(&self, paths: &[Vec<u8>]) -> Result<(), Error> {
+        let roots = self.checkout_roots()?;
+        let modules = self.selected_modules(&roots, paths)?;
+        let mut moves = Vec::new();
+        for module in modules {
+            let Some(child) = open_child(roots.wt, roots.common, &module.path)? else {
+                continue;
+            };
+            let wt = roots.wt.sub(&module.path)?;
+            let git = child.inner.git_anchor();
+            if wt
+                .lstat(b".git")?
+                .is_some_and(|m| matches!(m.kind, Kind::File { .. }))
+            {
+                absorbed_child(&roots, &module)?;
+                continue;
+            }
+            child.checkout_roots()?;
+            let destination = join(b"modules", &module.name);
+            if roots.common.lstat(&destination)?.is_some()
+                || git.lstat(b"worktrees")?.is_some()
+                || git.lstat(b"modules")?.is_some()
+                || git.lstat(b"objects/info/alternates")?.is_some()
+                || child
+                    .inner
+                    .config()
+                    .get(b"core", None, b"worktree")
+                    .is_some()
+                || child.object_hash() != self.object_hash()
+            {
+                return Err(Error::UnsupportedCapability(
+                    "non-standalone embedded git directory or occupied destination",
+                ));
+            }
+            let final_git = roots.common.display_path().join(bytes_path(&destination)?);
+            let setting = git_relative(&final_git, wt.display_path())?;
+            let pointer = git_relative(wt.display_path(), &final_git)?;
+            // Keep only the identity. Windows cannot rename the directory
+            // while the repository or a lock inside it holds open handles.
+            moves.push((module, wt, git.id()?, destination, setting, pointer));
+        }
+        for (module, wt, id, destination, setting, pointer) in moves {
+            let (parent, leaf) = ensure_parent(roots.common, &destination)?;
+            let mut marker = LockFile::acquire_at(&wt, b".git")?;
+            marker.write_all(&[b"gitdir: ".as_slice(), &pointer, b"\n"].concat())?;
+            marker.sync_content()?;
+            let snapshot = read(&wt, b".git/config", MODULE_LIMIT)?.unwrap_or_default();
+            failpoint("submodule.absorb-before-move")?;
+            marker.confirm_ownership()?;
+            if roots.wt.sub(&module.path)?.id()? != wt.id()? || wt.sub(b".git")?.id()? != id {
+                return Err(changed(&module.path));
+            }
+            if wt.lstat(b".git/config.lock")?.is_some() {
+                return Err(Error::Locked(wt.display_path().join(".git/config.lock")));
+            }
+            wt.rename_to(b".git", &parent, &leaf)?;
+            // Acquire config.lock only at the new location. Check the
+            // pre-move bytes as well as edit_at's under-lock preimage.
+            let result = (|| {
+                let git = parent.sub(&leaf)?;
+                if git.id()? != id {
+                    return Err(changed(&module.path));
+                }
+                parent.sync()?;
+                wt.sync()?;
+                failpoint("submodule.absorb-after-move")?;
+                config::edit_at(
+                    &git,
+                    |config| {
+                        if config.raw() != snapshot
+                            || config.get(b"core", None, b"worktree").is_some()
+                        {
+                            return Err(changed(&module.path));
+                        }
+                        Ok((
+                            vec![append(
+                                config,
+                                [
+                                    b"[core]\n\t".as_slice(),
+                                    &assignment(b"worktree", &setting)?,
+                                    b"\n",
+                                ]
+                                .concat(),
+                            )],
+                            (),
+                        ))
+                    },
+                    |()| {
+                        marker.confirm_ownership()?;
+                        if roots.common.sub(&destination)?.id()? != id
+                            || roots.wt.sub(&module.path)?.id()? != wt.id()?
+                        {
+                            return Err(changed(&module.path));
+                        }
+                        Ok(())
+                    },
+                )
+            })();
+            if let Err(error) = result {
+                // Drop the reopened gitdir and lock before the reverse rename.
+                // Never clobber a successor marker or roll back a published config.
+                if !super::lock::after_publication(&error)
+                    && parent.lstat(&leaf)?.is_some_and(|meta| meta.id == id)
+                {
+                    parent.rename_to(&leaf, &wt, b".git")?;
+                    wt.sync()?;
+                    parent.sync()?;
+                }
+                return Err(error);
+            }
+            if roots.common.sub(&destination)?.id()? != id
+                || roots.wt.sub(&module.path)?.id()? != wt.id()?
+            {
+                return Err(changed(&module.path));
+            }
+            marker.commit_new()?;
+            failpoint("submodule.absorb-published")?;
+        }
+        Ok(())
     }
 
     pub fn submodule_deinit(&self, paths: &[Vec<u8>], all: bool, force: bool) -> Result<(), Error> {
@@ -1081,6 +1322,16 @@ fn register_edits(
 ) -> Result<Vec<Edit>, Error> {
     let mut edits = Vec::new();
     for module in modules {
+        if config.boolean(b"extensions", b"submodulepathconfig")? == Some(true) {
+            setting(
+                config,
+                &mut edits,
+                b"submodule",
+                &module.name,
+                b"gitdir",
+                &join(b".git/modules", &module.name),
+            )?;
+        }
         // `add` (overwrite) records the URL first; `init` records activity first.
         let active = (b"active".as_slice(), module.active.as_deref());
         let url = (b"url".as_slice(), Some(module.url.as_slice()));
@@ -1314,7 +1565,13 @@ fn fetch_target(
 ) -> Result<ObjectId, Error> {
     let target = if update.no_fetch && target.is_none() {
         let branch = module.branch.as_deref().unwrap_or(b"HEAD");
-        let name = [b"refs/remotes/origin/".as_slice(), branch].concat();
+        let name = [
+            b"refs/remotes/",
+            repo.default_module_remote()?,
+            b"/",
+            branch,
+        ]
+        .concat();
         Some(
             repo.inner
                 .exact_ref_id(&name)?
@@ -1612,43 +1869,7 @@ fn require_clean(repo: &Repository, depth: usize) -> Result<(), Error> {
 }
 
 fn remove_checkout(roots: &Roots<'_>, module: &Module, child: Repository) -> Result<(), Error> {
-    let worktree = child
-        .inner
-        .worktree_anchor()
-        .ok_or_else(|| changed(&module.path))?;
-    let id = worktree.id()?;
-    refuse_embedded_gitdirs(worktree)?;
-    let stash = PrivateDir::new(roots.wt, ".rgit-deinit-").map_err(boxed)?;
-    let trash = stash.anchor().map_err(boxed)?;
-    if roots
-        .wt
-        .lstat(&module.path)?
-        .is_none_or(|meta| meta.id != id)
-    {
-        return Err(changed(&module.path));
-    }
-    drop(child);
-    roots.wt.rename_to(&module.path, &trash, b"checkout")?;
-    let verify = || {
-        let meta = trash
-            .lstat(b"checkout")?
-            .ok_or_else(|| changed(&module.path))?;
-        if meta.id != id || meta.kind != Kind::Dir {
-            return Err(changed(&module.path));
-        }
-        refuse_embedded_gitdirs(&trash.sub(b"checkout")?)
-    };
-    if let Err(error) = verify() {
-        if trash
-            .rename_to(b"checkout", roots.wt, &module.path)
-            .is_err()
-        {
-            // A competing writer holds the original name. Keep the moved
-            // directory intact so it can be restored without losing data.
-            std::mem::forget(stash);
-        }
-        return Err(error);
-    }
+    clear_checkout(roots.wt, &module.path, child)?;
     if !roots.wt.mkdir(&module.path)? {
         return Err(changed(&module.path));
     }
@@ -1672,5 +1893,58 @@ fn refuse_embedded_gitdirs(worktree: &Anchor) -> Result<(), Error> {
             }
         }
     }
+    Ok(())
+}
+
+/// Validate a module before a regular file takes its place. Untracked
+/// contents, a different HEAD and embedded metadata all block replacement.
+pub(super) fn replaceable_checkout(
+    wt: &Anchor,
+    common: &Anchor,
+    path: &[u8],
+    pin: ObjectId,
+) -> Result<Option<Repository>, Error> {
+    let Some(child) = open_child(wt, common, path)? else {
+        if wt.lstat(path)?.is_some() && !wt.read_dir(path)?.is_empty() {
+            return Err(changed(path));
+        }
+        return Ok(None);
+    };
+    if child.inner.head_id()? != Some(pin.oid()) {
+        return Err(changed(path));
+    }
+    refuse_embedded_gitdirs(&wt.sub(path)?)?;
+    require_clean(&child, 0)?;
+    Ok(Some(child))
+}
+
+pub(super) fn clear_checkout(wt: &Anchor, path: &[u8], child: Repository) -> Result<(), Error> {
+    let worktree = child.inner.worktree_anchor().ok_or_else(|| changed(path))?;
+    let id = worktree.id()?;
+    refuse_embedded_gitdirs(worktree)?;
+    let stash = PrivateDir::new(wt, ".rgit-deinit-").map_err(boxed)?;
+    let trash = stash.anchor().map_err(boxed)?;
+    if wt.lstat(path)?.is_none_or(|meta| meta.id != id) {
+        return Err(changed(path));
+    }
+
+    drop(child);
+    wt.rename_to(path, &trash, b"checkout")?;
+    let verify = || {
+        let meta = trash.lstat(b"checkout")?.ok_or_else(|| changed(path))?;
+        if meta.id != id || meta.kind != Kind::Dir {
+            return Err(changed(path));
+        }
+        refuse_embedded_gitdirs(&trash.sub(b"checkout")?)
+    };
+    if let Err(error) = verify() {
+        if trash.rename_to(b"checkout", wt, path).is_err() {
+            // A competing writer holds the original name. Keep the moved
+            // directory intact so it can be restored without losing data.
+            std::mem::forget(stash);
+        }
+        return Err(error);
+    }
+    wt.sync()?;
     Ok(())
 }

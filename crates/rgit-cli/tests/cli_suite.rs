@@ -35,6 +35,7 @@ mod bisect_filters_branch_base;
 mod cgit_disk_lock_interop;
 mod checkout_index_refs_geometric;
 mod checkout_p1_matrix;
+mod commit_add_reset_p1_matrix;
 mod config_branch_worktree_diff;
 mod config_execution;
 mod conformance;
@@ -44,6 +45,8 @@ mod cow_lfs_filter_sharing;
 mod cow_multivolume_donors;
 #[cfg(unix)]
 mod cow_reflink_worktree;
+#[cfg(unix)]
+mod cow_sampled_repair;
 mod daily_workflows;
 mod diff;
 mod diff_cli;
@@ -124,6 +127,7 @@ mod ssh_v0_fallback_and_pack_exec;
 mod status;
 mod status_trust;
 mod submodule_p1_batch1;
+mod submodule_p1_batch2;
 mod submodule_zip_bundle;
 mod submodules;
 mod submodules_fs_security_p0_matrix;
@@ -135,9 +139,12 @@ mod transport_http;
 mod transport_local;
 mod transport_p1_batch1;
 mod transport_p1_batch2;
+mod transport_p1_batch3;
 mod transport_remote_fetch_head;
 mod transport_ssh;
 mod tree_plumbing;
+
+mod tree_attrs_policy_p1_matrix;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;

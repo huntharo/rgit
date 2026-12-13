@@ -25,6 +25,7 @@ enum Entry {
 #[derive(Clone)]
 pub struct Repository {
     pub(super) git: Anchor,
+    pub(super) read_alternates: Vec<PathBuf>,
     pub(super) common: Option<Anchor>,
     pub(super) worktree: Option<Anchor>,
     config: Arc<Config>,
@@ -345,6 +346,7 @@ impl Repository {
         shared.sub(b"refs")?;
         read_optional(&git, b"HEAD", POINTER_LIMIT)?.ok_or(Error::Malformed("HEAD"))?;
         Ok(Self {
+            read_alternates: Vec::new(),
             git,
             common,
             worktree: worktree.filter(|_| !settings.bare),
