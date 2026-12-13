@@ -190,7 +190,7 @@ pub use index_ext::policy::{SplitRequest, UntrackedCacheProbe, UntrackedRequest}
 mod inspection;
 mod query_list;
 pub use query_list::{
-    FileListing, FileSelection, LineEndings, ListingError, TreeListing, TreeSelection,
+    FileListing, FileSelection, LineEndings, ListingError, TreeListing, TreeSelection, TreeWalk,
 };
 pub mod log_show;
 pub mod mailmap;

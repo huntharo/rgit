@@ -130,10 +130,18 @@ pub(crate) struct LsTreeArgs {
     directories_only: bool,
     #[arg(short = 't')]
     include_directories: bool,
-    #[arg(short, long)]
+    #[arg(short, long, group = "tree_output")]
     long: bool,
-    #[arg(long, visible_alias = "name-status")]
+    #[arg(long, group = "tree_output")]
     name_only: bool,
+    #[arg(long, group = "tree_output")]
+    name_status: bool,
+    #[arg(long, group = "tree_output")]
+    object_only: bool,
+    #[arg(long, group = "tree_output")]
+    format: Option<String>,
+    #[arg(long, value_name = "N", num_args = 0..=1, require_equals = true)]
+    abbrev: Option<Option<usize>>,
     #[arg(long)]
     full_name: bool,
     #[arg(long)]
@@ -177,7 +185,12 @@ pub(crate) struct AddArgs {
     pub paths: Vec<OsString>,
 }
 
-pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+pub(crate) fn run(
+    command: &Command,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<Option<u8>> {
     let Command::Listing(command) = command else {
         return Ok(None);
     };
@@ -188,49 +201,142 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
     let code = match command {
         ListingCommand::ShowRef(args) => show_ref(&repo, args, out)?,
         ListingCommand::LsFiles(args) => ls_files(&repo, directory, args, out)?,
-        ListingCommand::LsTree(args) => {
-            let prefix = if args.full_tree {
-                Vec::new()
-            } else {
-                prefix(&repo, directory)?
-            };
-            let paths = if args.paths.is_empty() {
-                listing_paths(&prefix, &args.paths)?
-            } else {
-                crate::literal_pathspec_arguments(&repo, &prefix, &args.paths)?
-            };
-            let output_prefix = if args.full_tree || args.full_name {
-                &[]
-            } else {
-                prefix.as_slice()
-            };
-            for row in repo.list_tree(
-                os_bytes(&args.revision)?,
-                &TreeSelection {
-                    recursive: args.recursive,
-                    directories_only: args.directories_only,
-                    include_directories: args.include_directories,
-                    long: args.long && !args.name_only,
-                },
-                &paths,
-            )? {
-                if !args.name_only {
-                    write!(out, "{:06o} {} {}", row.mode, row.kind.as_str(), row.id)?;
-                    if args.long {
-                        match row.size {
-                            Some(size) => write!(out, " {size:>7}")?,
-                            None => write!(out, " {:>7}", "-")?,
-                        }
-                    }
-                    out.write_all(b"\t")?;
-                }
-                write_entry_path(out, &relative(output_prefix, &row.path), args.nul, false)?;
-            }
-            0
-        }
+        ListingCommand::LsTree(args) => ls_tree(&repo, directory, overrides, args, out)?,
     };
     out.flush()?;
     Ok(Some(code))
+}
+
+fn tree_abbrev(value: &[u8]) -> Result<usize> {
+    if value.eq_ignore_ascii_case(b"auto") {
+        return Ok(7);
+    }
+    if [b"no".as_slice(), b"off", b"false"]
+        .iter()
+        .any(|word| value.eq_ignore_ascii_case(word))
+    {
+        return Ok(usize::MAX);
+    }
+    let length = std::str::from_utf8(value)?.parse()?;
+    if !(4..=64).contains(&length) {
+        return Err("core.abbrev length out of range".into());
+    }
+    Ok(length)
+}
+
+fn ls_tree(
+    repo: &Repository,
+    directory: &Path,
+    overrides: &[OsString],
+    args: &LsTreeArgs,
+    out: &mut impl Write,
+) -> Result<u8> {
+    const DEFAULT: &str = "%(objectmode) %(objecttype) %(objectname)%x09%(path)";
+    const LONG: &str = "%(objectmode) %(objecttype) %(objectname) %(objectsize:padded)%x09%(path)";
+    let format = match &args.format {
+        Some(format) => format.as_str(),
+        None if args.name_only || args.name_status => "%(path)",
+        None if args.object_only => "%(objectname)",
+        None if args.long => LONG,
+        None => DEFAULT,
+    };
+    // Git's built-in templates write raw paths with -z. A path atom in
+    // a custom template stays quoted even with a NUL record terminator.
+    let raw_path = args.nul && matches!(format, DEFAULT | LONG | "%(path)");
+    let fields = parse_listing_format(format, true)?;
+    let prefix = if args.full_tree {
+        Vec::new()
+    } else {
+        prefix(repo, directory)?
+    };
+    let paths = if args.paths.is_empty() {
+        listing_paths(&prefix, &args.paths)?
+    } else {
+        let mut paths = crate::literal_pathspec_arguments(repo, &prefix, &args.paths)?;
+        for (path, raw) in paths.iter_mut().zip(&args.paths) {
+            // A final dot or parent component selects directory contents.
+            let raw = os_bytes(raw)?;
+            let last = raw
+                .rsplit(|&b| b == b'/' || cfg!(windows) && b == b'\\')
+                .next();
+            if path != b"." && !path.ends_with(b"/") && matches!(last, Some(b"" | b"." | b"..")) {
+                path.push(b'/');
+            }
+        }
+        paths
+    };
+    let output_prefix = if args.full_name { &[][..] } else { &prefix };
+    let settings = repo.config_stack(directory, None, true, overrides)?;
+    let depth = crate::external_git::setting(&settings, b"core", None, b"maxtreedepth")
+        .map(|setting| setting.entry.value.as_deref().unwrap_or_default());
+    let configured_abbrev = crate::external_git::setting(&settings, b"core", None, b"abbrev")
+        .map(|setting| setting.entry.value.as_deref().unwrap_or_default())
+        .map(tree_abbrev)
+        .transpose()?;
+    // Reuse the prefix lookup session across rows. A gitlink may point
+    // outside the local object database, just like an unstaged diff ID.
+    let mut abbreviations = match args.abbrev {
+        None | Some(Some(0)) => None,
+        Some(length) => Some(repo.abbreviations(length.or(configured_abbrev))?),
+    };
+    let walk = repo.list_tree_with_depth(
+        os_bytes(&args.revision)?,
+        &TreeSelection {
+            recursive: args.recursive,
+            directories_only: args.directories_only,
+            include_directories: args.include_directories,
+            long: fields
+                .iter()
+                .any(|field| matches!(field, FileField::Size(_))),
+        },
+        &paths,
+        depth,
+    )?;
+    for row in walk.rows {
+        for field in &fields {
+            match field {
+                FileField::Bytes(bytes) => out.write_all(bytes)?,
+                FileField::Mode => write!(out, "{:06o}", row.mode)?,
+                FileField::Type => out.write_all(row.kind.as_str().as_bytes())?,
+                FileField::Name => match &mut abbreviations {
+                    Some(session) => out.write_all(session.diff_id(row.id)?.as_bytes())?,
+                    None => write!(out, "{}", row.id)?,
+                },
+                FileField::Size(padded) => {
+                    let size = match row.size {
+                        Some(size) => size.to_string(),
+                        None if row.kind != rgit_core::ObjectKind::Blob => "-".to_owned(),
+                        None if format == LONG => "BAD".to_owned(),
+                        None => {
+                            return Err(rgit_core::Error::MissingObject(row.id).into());
+                        }
+                    };
+                    write!(out, "{size:>width$}", width = if *padded { 7 } else { 0 })?;
+                }
+                FileField::Path => {
+                    let path = relative(output_prefix, &row.path);
+                    crate::write_quoted_path(
+                        out,
+                        if path.is_empty() { b"./" } else { &path },
+                        raw_path,
+                        false,
+                    )?;
+                }
+                FileField::Stage
+                | FileField::IndexEol
+                | FileField::WorktreeEol
+                | FileField::Attributes => {
+                    unreachable!("ls-files-only fields are rejected while parsing")
+                }
+            }
+        }
+        out.write_all(&[if args.nul { 0 } else { b'\n' }])?;
+    }
+    if walk.depth_exceeded {
+        eprintln!("error: exceeded maximum allowed tree depth");
+        return Ok(1);
+    }
+    Ok(0)
 }
 
 fn ls_files(
@@ -270,7 +376,11 @@ fn ls_files(
         eprintln!("error: incompatible ls-files output options with --format");
         return Ok(129);
     }
-    let format = args.format.as_deref().map(parse_file_format).transpose()?;
+    let format = args
+        .format
+        .as_deref()
+        .map(|fmt| parse_listing_format(fmt, false))
+        .transpose()?;
     let needs_eol = format.as_ref().is_some_and(|parts| {
         parts.iter().any(|p| {
             matches!(
@@ -476,23 +586,26 @@ enum FileField {
     Attributes,
 }
 
-fn parse_file_format(mut input: &str) -> Result<Vec<FileField>> {
+fn parse_listing_format(mut input: &str, tree: bool) -> Result<Vec<FileField>> {
+    let command = if tree { "ls-tree" } else { "ls-files" };
     let mut fields = Vec::new();
     while !input.is_empty() {
         if let Some(rest) = input.strip_prefix("%(") {
-            let (atom, tail) = rest.split_once(')').ok_or("unterminated ls-files format")?;
+            let (atom, tail) = rest
+                .split_once(')')
+                .ok_or_else(|| format!("unterminated {command} format"))?;
             fields.push(match atom {
                 "objectmode" => FileField::Mode,
                 "objectname" => FileField::Name,
                 "objecttype" => FileField::Type,
                 "objectsize" => FileField::Size(false),
                 "objectsize:padded" => FileField::Size(true),
-                "stage" => FileField::Stage,
+                "stage" if !tree => FileField::Stage,
                 "path" => FileField::Path,
-                "eolinfo:index" => FileField::IndexEol,
-                "eolinfo:worktree" => FileField::WorktreeEol,
-                "eolattr" => FileField::Attributes,
-                _ => return Err(format!("bad ls-files format: %({atom})").into()),
+                "eolinfo:index" if !tree => FileField::IndexEol,
+                "eolinfo:worktree" if !tree => FileField::WorktreeEol,
+                "eolattr" if !tree => FileField::Attributes,
+                _ => return Err(format!("bad {command} format: %({atom})").into()),
             });
             input = tail;
         } else if let Some(tail) = input.strip_prefix("%%") {
@@ -505,6 +618,8 @@ fn parse_file_format(mut input: &str) -> Result<Vec<FileField>> {
         {
             fields.push(FileField::Bytes(vec![byte]));
             input = &tail[2..];
+        } else if tree && input.starts_with('%') {
+            return Err(format!("bad ls-tree format: {input}").into());
         } else {
             let end = input
                 .char_indices()

@@ -195,6 +195,9 @@ pub fn credential(
             "credential requires protocol and host or path",
         ));
     }
+    // A complete fill echoes its input, including the HTTP path. Helper
+    // lookup settings only apply when there is a lookup to perform.
+    let passthrough = matches!(operation, CredentialOperation::Get) && record.complete();
     let had_host = record.host.is_some();
     let mut exchange = Exchange {
         helpers: Vec::new(),
@@ -205,7 +208,9 @@ pub fn credential(
         password: record.password,
         quit: false,
     };
-    exchange.configure(settings)?;
+    if !passthrough {
+        exchange.configure(settings)?;
+    }
     match operation {
         CredentialOperation::Get => {
             if !exchange.fill(runner)? {

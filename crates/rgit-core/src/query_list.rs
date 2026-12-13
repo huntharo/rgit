@@ -89,12 +89,14 @@ struct TextStats {
     printable: usize,
     nonprintable: usize,
     pending_cr: bool,
+    final_ctrl_z: bool,
 }
 
 impl TextStats {
     fn feed(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             self.seen = true;
+            self.final_ctrl_z = byte == 26;
             if self.pending_cr {
                 self.pending_cr = false;
                 if byte == b'\n' {
@@ -108,7 +110,7 @@ impl TextStats {
                 b'\n' => self.lone_lf += 1,
                 0 => self.nul += 1,
                 127 => self.nonprintable += 1,
-                8 | 9 | 12 | 27 | 26 => self.printable += 1,
+                8 | 9 | 12 | 27 => self.printable += 1,
                 byte if byte < 32 => self.nonprintable += 1,
                 _ => self.printable += 1,
             }
@@ -118,6 +120,9 @@ impl TextStats {
     fn class(mut self) -> &'static str {
         if self.pending_cr {
             self.lone_cr += 1;
+        }
+        if self.final_ctrl_z {
+            self.nonprintable -= 1;
         }
         if !self.seen {
             "none"
@@ -147,6 +152,13 @@ pub struct TreeSelection {
     pub directories_only: bool,
     pub include_directories: bool,
     pub long: bool,
+}
+
+/// A depth-limited listing may return the prefix preceding the first
+/// disallowed descent. Missing or corrupt trees never return partial rows.
+pub struct TreeWalk {
+    pub rows: Vec<TreeListing>,
+    pub depth_exceeded: bool,
 }
 
 pub struct TreeListing {
@@ -567,33 +579,12 @@ impl Repository {
         let mut objects = InspectionObjects::new(self, &common)?;
         let mut query = self.metadata_query(true)?;
         let mut attributes = |path: &[u8]| -> Result<Vec<u8>, Error> {
-            use crate::store::attributes::Attribute;
-            let values = query.check_attributes(path, &[b"text", b"eol"], false)?;
-            let mut text = None;
-            let mut eol = None;
-            for (name, value) in values {
-                if name == b"text" {
-                    text = Some(value);
-                } else {
-                    eol = Some(value);
-                }
-            }
-            let mut parts: Vec<Vec<u8>> = Vec::new();
-            let eol = match eol {
-                Some(Attribute::Value(value)) => Some(value),
-                _ => None,
-            };
-            match text {
-                Some(Attribute::Set) => parts.push(b"text".to_vec()),
-                Some(Attribute::Unset) => parts.push(b"-text".to_vec()),
-                Some(Attribute::Value(value)) => parts.push([b"text=".as_slice(), &value].concat()),
-                _ if eol.is_some() => parts.push(b"text".to_vec()),
-                _ => {}
-            }
-            if let Some(value) = eol {
-                parts.push([b"eol=".as_slice(), &value].concat());
-            }
-            Ok(parts.join(&b' '))
+            let values = query.check_attributes(path, &[b"text", b"crlf", b"eol"], false)?;
+            Ok(crate::conversion::eol_attributes(
+                &values[0].1,
+                &values[1].1,
+                &values[2].1,
+            ))
         };
         let worktree_class = |path: &[u8]| -> Result<&'static str, Error> {
             let Some(anchor) = &anchor else {
@@ -659,6 +650,28 @@ impl Repository {
         opts: &TreeSelection,
         paths: &[Vec<u8>],
     ) -> Result<Vec<TreeListing>, Error> {
+        let walk = self.list_tree_with_depth(revision, opts, paths, None)?;
+        if walk.depth_exceeded {
+            return Err(Error::UnsupportedCapability("ls-tree depth limit"));
+        }
+        Ok(walk.rows)
+    }
+
+    pub fn list_tree_with_depth(
+        &self,
+        revision: &BStr,
+        opts: &TreeSelection,
+        paths: &[Vec<u8>],
+        depth_setting: Option<&[u8]>,
+    ) -> Result<TreeWalk, Error> {
+        let mut rows = Vec::new();
+        let max_depth = match depth_setting.or_else(|| self.config_value("core.maxtreedepth")) {
+            None => 2048,
+            Some(raw) => store::config::integer(raw)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or(Error::UnsupportedCapability("invalid core.maxTreeDepth"))?
+                .max(0) as usize,
+        };
         validate_query_paths(paths)?;
         let git = self.git_dir_anchor()?;
         let common = self.common_anchor()?;
@@ -667,24 +680,31 @@ impl Repository {
         let mut objects = InspectionObjects::new(self, &common)?;
         let root = objects.tree(id, self.object_hash())?;
         let mut pending = Vec::new();
-        let load = |parent: &[u8], data: &[u8], pending: &mut Vec<_>| -> Result<(), Error> {
-            for entry in decode_tree(data, self.object_hash())?.into_iter().rev() {
-                let path = join(parent, entry.name);
-                validate_path(&path)?;
-                pending.push((path, entry.mode, entry.oid));
-            }
-            Ok(())
-        };
-        load(b"", &root, &mut pending)?;
-        let mut result = Vec::new();
+        let load =
+            |parent: &[u8], depth: usize, data: &[u8], pending: &mut Vec<_>| -> Result<(), Error> {
+                for entry in decode_tree(data, self.object_hash())?.into_iter().rev() {
+                    let path = join(parent, entry.name);
+                    validate_path(&path)?;
+                    pending.push((path, depth, entry.mode, entry.oid));
+                }
+                Ok(())
+            };
+        load(b"", 0, &root, &mut pending)?;
         let mut visits = 0;
-        while let Some((path, mode, id)) = pending.pop() {
+        while let Some((path, depth, mode, id)) = pending.pop() {
             visits += 1;
             if visits > 1_000_000 {
                 return Err(Error::UnsupportedCapability("ls-tree entry limit"));
             }
             let tree = mode == TreeMode::Tree;
-            let selected = paths.is_empty() || paths.iter().any(|spec| matches_path(spec, &path));
+            // A gitlink is directory-like for -d and a trailing slash, but
+            // its target belongs to a different object database.
+            let gitlink = mode == TreeMode::Gitlink;
+            let selected = paths.is_empty()
+                || paths.iter().any(|spec| {
+                    matches_path(spec, &path)
+                        || gitlink && spec.strip_suffix(b"/") == Some(path.as_slice())
+                });
             let toward_path = tree
                 && paths.iter().any(|spec| {
                     spec.strip_prefix(path.as_slice())
@@ -694,9 +714,9 @@ impl Repository {
             let recursive_parent = toward_path && opts.recursive && opts.directories_only;
             if (selected || toward_path && opts.include_directories || recursive_parent)
                 && if tree {
-                    !descend || opts.include_directories || opts.directories_only
+                    !descend || opts.include_directories || opts.recursive && opts.directories_only
                 } else {
-                    !opts.directories_only
+                    gitlink || !opts.directories_only
                 }
             {
                 let kind = match mode {
@@ -705,11 +725,15 @@ impl Repository {
                     TreeMode::File | TreeMode::Executable | TreeMode::Symlink => ObjectKind::Blob,
                 };
                 let size = if opts.long && kind == ObjectKind::Blob {
-                    Some(objects.read(id.into())?.1.len())
+                    match objects.read(id.into()) {
+                        Ok((_, bytes)) => Some(bytes.len()),
+                        Err(Error::MissingObject(_)) => None,
+                        Err(error) => return Err(error),
+                    }
                 } else {
                     None
                 };
-                result.push(TreeListing {
+                rows.push(TreeListing {
                     path: path.clone(),
                     mode: tree_mode_bits(mode),
                     kind,
@@ -718,6 +742,12 @@ impl Repository {
                 });
             }
             if descend {
+                if depth >= max_depth {
+                    return Ok(TreeWalk {
+                        rows,
+                        depth_exceeded: true,
+                    });
+                }
                 let (actual, data) = objects.read(id.into())?;
                 if actual != ObjectKind::Tree {
                     return Err(Error::UnexpectedKind {
@@ -725,10 +755,13 @@ impl Repository {
                         actual,
                     });
                 }
-                load(&path, &data, &mut pending)?;
+                load(&path, depth + 1, &data, &mut pending)?;
             }
         }
-        Ok(result)
+        Ok(TreeWalk {
+            rows,
+            depth_exceeded: false,
+        })
     }
 }
 

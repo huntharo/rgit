@@ -24,7 +24,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit -C <directory> cat-file <type> <object>` | Raw bytes for blob/tree/commit/tag, with bounded tag/commit peeling to the requested type. |
 | `rgit show-ref [--head] [--heads] [--tags] [--verify] [--hash[=<n>]] [--abbrev[=<n>]] [-d] [-q] [<pattern>...]` | List sorted refs matched by complete trailing components. `--head` includes HEAD even when a pattern filters the other names. `--exclude-existing[=<prefix>]` reads candidate lines on stdin. With `--verify`, match full ref names. `--exists <ref>` tests the stored reference and exits 0 when found, 2 when absent, or 1 on lookup failure. |
 | `rgit ls-files [--recurse-submodules] [-c] [-o] [-i] [-m] [-d] [--exclude-standard] [-s] [-u] [-z] [<pathspec>...]` | Select cached, untracked, ignored, modified or deleted paths. Unmerged output includes all conflict stages. Standard excludes use the repository ignore cache. |
-| `rgit ls-tree [-r] [-d] [-t] [-l] [--name-only] [--full-name] [--full-tree] [-z] <revision> [<path>...]` | List the immediate entries by default. Optional recursion, directory rows and blob sizes. Tree and gitlink sizes are displayed as a dash. |
+| `rgit ls-tree [-r] [-d] [-t] [-l\|--name-only\|--name-status\|--object-only\|--format=<format>] [--abbrev[=<n>]] [--full-name] [--full-tree] [-z] <revision> [<path>...]` | List the immediate entries by default. Optional recursion, directory rows and blob sizes. Tree and gitlink sizes are displayed as a dash. |
 | `rgit -C <directory> status [--long\|-s\|--porcelain[=v1\|v2]] [--branch] [-z] [--ignored] [-u[no\|normal\|all]] [--no-renames] [--[no-]ahead-behind] [--[no-]show-stash] [-- <pathspec>...]` | Git's long human format by default (see [status formats](#status-formats-and-pathspecs)), or short and porcelain v1/v2 output with tracked, untracked and ignored groups separately sorted. |
 | `rgit -C <directory> diff [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [--cc\|-c]` | Index-to-worktree or HEAD-to-index comparison; default output is a patch. Unmerged paths print Git's combined conflict patch. Quiet implies exit-code; changes exit 1, unchanged exits 0, errors exit 128. |
 | `rgit -C <directory> merge-base [-a/--all] <left> <right>` | Best common ancestor(s); no base exits 1 with no output. Multiple bases follow descending committer date, with ties in discovery order. Plain mode returns the first. |
@@ -670,6 +670,18 @@ PWR-488 adds one byte-preserving pathspec engine (`rgit-core::pathspec`) for
   tree walk does.
 - **ls-tree** accepts only literal items with `top` and `literal` magic; glob
   characters are literal and other magic refuses with C Git's wording.
+  A trailing slash, dot or parent component selects directory contents.
+  Gitlinks match `-d` and a trailing slash but are never traversed.
+  Output modes are mutually exclusive (exit 129). Formats accept
+  `%(objectmode)`, `%(objecttype)`, `%(objectname)`, `%(objectsize)`,
+  `%(objectsize:padded)`, `%(path)`, `%%` and `%xHH`. With `-z`, each record
+  ends in NUL. The built-in templates emit raw paths while a path atom in
+  a custom format retains Git quoting. A missing blob prints `BAD` under
+  `-l` and fails an explicit size lookup. The listing honors
+  `core.maxTreeDepth` (default 2048) when entering a subtree. A limit
+  failure returns 1 and retains earlier rows. A missing or malformed
+  subtree still fails before any output. This limit applies here to
+  `ls-tree` only. Other walkers retain their own resource limits.
 - **Partial stash.** The index commit records the whole index and the worktree
   commit records the index with the selected paths' worktree content; with
   `-u`, only selected untracked files are saved. Selected paths then return to
@@ -1039,8 +1051,12 @@ and archive apply line-ending expansion before encoding output. Symlink
 targets stay byte-preserving.
 
 Supported attributes are `text`, `-text`, `text=auto`, `eol=lf`,
-`eol=crlf`, `working-tree-encoding` and `ident`. Repository-local `core.autocrlf`,
-`core.eol` and `core.safecrlf` are supported. Automatic classification
+`eol=crlf`, `working-tree-encoding` and `ident`. The CLI conversion pipeline resolves
+`core.autocrlf`, `core.eol` and `core.safecrlf` from its configuration
+stack, including `-c`. `ls-files --eol` displays explicit conversion
+attributes before configuration defaults. Legacy `crlf`, `-crlf` and
+`crlf=input` apply when `text` has no recognized action. `-text`
+suppresses `eol` and only lowercase `lf` and `crlf` select an ending. Automatic classification
 preserves binary content and respects pre-existing CRLF blobs in the index.
 `core.safecrlf=true` rejects an irreversible line-ending conversion during
 staging, and `warn` reports the change while staging it. Worktree diff uses the
@@ -1392,7 +1408,10 @@ single indexed pack when all its objects belong to the selected history.
   `rgit upload-archive` service spelling. `upload-archive` accepts named refs and their subtrees by
   default, with tar, tar.gz or ZIP output.
 - `credential fill|approve|reject` uses configured helpers and the
-  existing execution trust checks. The built-in `credential-store`
+  existing execution trust checks. A blank helper entry resets the chain.
+  A complete fill preserves its input path regardless of `useHttpPath`.
+  An incomplete fill with no remaining helper fails without prompting.
+  The built-in `credential-store`
   uses the usual home and XDG credential files or an explicit path.
   On Unix it publishes plaintext files at mode 0600. `credential-cache`
   uses a private Unix socket and expiring in-memory entries. The daemon
@@ -1400,13 +1419,17 @@ single indexed pack when all its objects belong to the selected history.
   listener's non-blocking flag), and both sides retry `EAGAIN`, `EINTR`
   and per-call timeouts with exponential backoff capped at 250 ms inside a
   10-second exchange deadline. Windows
-  reports that credential-cache is unsupported.
+  reports that credential-cache is unsupported. A Unix cache miss on
+  get, erase or exit does not start a daemon. External helpers, when
+  enabled, run only through the CLI execution boundary.
 
 Receiver hooks run in the CLI’s audited launcher and receive push metadata
 over environment and stdin. The wire servers accept byte streams after
 the caller has authenticated the peer. The stateless switches let a web
 server provide the HTTP transport. Repository namespaces, configured
 hidden refs and specialized receiver hooks are explicitly refused.
+In particular, `receive.procReceiveRefs` fails before advertisement or
+status reporting. The CLI cannot negotiate a proc-receive report.
 A process killed while holding a ref lock can leave the usual stale
 lock. The operator must establish that the writer has exited before
 removing its lock. [External execution boundary](decisions/0007-hardened-external-execution.md)
@@ -2123,7 +2146,7 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `rev-parse [<query-or-revision>...]` | Full or unique abbreviated IDs, full or abbreviated symbolic ref names, per-worktree and shared Git paths, worktree prefix, parent and superproject paths, location predicates, local environment variable names, and hash/ref formats. `--sq-quote` quotes arbitrary arguments without repository discovery. |
 | `symbolic-ref [-q] [--short] [--no-recurse] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains or report only the immediate target with `--no-recurse`. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. Like Git, switching HEAD without `-m` logs an entry with an empty message when `core.logAllRefUpdates` is `always` or true, unset in a non-bare repository, or when HEAD already has a log. Without a configured identity that entry uses `rgit <rgit@localhost>`, as `switch` does. |
 | `check-ignore [-q] [-v] [-n] [--no-index] [-z] [--stdin] [--] <path>...` | Read index tracking and anchored ignore rules. Verbose output includes source, line and rule, including negated matches. |
-| `check-attr [-a] [-z] [--stdin] [--cached] [<attr>...] [--] <path>...` | Read anchored attributes with index fallback for missing files. `--cached` reads `.gitattributes` only from the index, also in bare repositories. Named attributes include unspecified values. |
+| `check-attr [-a] [-z] [--stdin] [--cached] [--source=<tree-ish>] [<attr>...] [--] <path>...` | Read anchored attributes with index fallback for missing files. `--cached` reads `.gitattributes` only from the index, also in bare repositories. Named attributes include unspecified values. |
 | `submodule [status] [--cached] [--recursive] [--] [<path>...]` | Report indexed gitlinks as uninitialized, clean, different or unmerged, with paths relative to the current directory. `--cached` reports and describes the recorded commit. Initialized gitdirs must live inside the nested checkout or the parent repository's anchored modules directory. |
 | `submodule init [--] [<path>...]` | Register indexed modules with `active=true` (unless a `submodule.active` pattern selects them), the resolved URL and a copied `update` strategy. Preserve existing repository-local values. |
 | `submodule sync [--recursive] [--] [<path>...]` | Refresh registered URLs and the corresponding absorbed repository's origin. |
@@ -2132,6 +2155,22 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `submodule deinit [-f\|--force] (--all \| <path>...)` | Clear selected checkouts and remove their local configuration while retaining absorbed repositories. Refuse dirty contents without force. |
 | `submodule [--quiet] foreach [--recursive] <command>` | Run an operator command in each active, populated module, depth first, through the audited CLI launcher. |
 | `sparse-checkout init\|set\|add\|list\|reapply\|disable\|check-rules` | Cone and non-cone rules, stdin for set and add, NUL-framed rule queries, SKIP_WORKTREE and optional cone-mode sparse directories. |
+
+For `check-attr`, the lowest-priority explicit source is
+`core.attributesFile`. Protected configuration can name an absolute
+external file. Repository-selected paths must stay under the anchored
+worktree or bare repository. Per-directory `.gitattributes` overrides that
+source and common `info/attributes` wins per attribute. Top-level macros
+expand when set. `--source`, global `--attr-source=<tree-ish>` for this
+command, `GIT_ATTR_SOURCE` and `attr.tree` select a tree for the
+per-directory files. `--cached` takes precedence over a valid source.
+An invalid explicit source fails. A named `builtin_objectmode` query
+reports the worktree mode or, with `--cached`, the stage-zero index mode.
+`core.ignoreCase` also applies to the attribute patterns when set with
+`-c`. This diagnostic does not implicitly
+load system or XDG attributes. The diagnostic's file access does not
+extend to writes or status, which retain their restrictions on custom
+repository attribute files.
 
 The commands support SHA-1 and SHA-256. Queries understand files and reftable
 references wherever repository discovery supports those formats. Date-ordered
@@ -2819,6 +2858,15 @@ whitespace. Form feed is an ordinary byte, so it is kept in values and makes
 a name or header invalid. A comment may follow a value but not a bare key:
 `flag #note` and `flag;note` are syntax errors, as in C Git. Section, key and
 first-key bytes follow the Anneal-verified `rgit_kernel::config` predicates.
+
+There is no built-in `hook run`, Scalar registration or clone command,
+shell completion generator or shell prompt. With no matching alias or
+extension, `hook`, `scalar`, `completion` and `prompt` report an unknown
+command (exit 128). Reading `hook.*`, `maintenance.repo` or
+`completion.commands` via `config` does not run anything. A caller can
+query `rev-parse --git-path hooks/<name>` with `core.hooksPath` or
+`symbolic-ref --short HEAD` without launching hooks or sourcing shell
+scripts. Bash and Zsh scripts are outside this project.
 
 Unknown commands can use ordinary and shell aliases, or external
 `rgit-*` and `git-*` programs. The CLI supports commit message hooks,
