@@ -4893,6 +4893,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/index_p1_matrix.rs::with_tree_adds_only_historical_paths_and_rejects_stage"
     },
+    "REQ-IDX-740": {
+      "statement": "Re-updating a split index stages only matching stage-zero entries changed relative to HEAD and preserves unrelated worktree changes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::reupdate_only_staged_paths_in_split_index"
+    },
+    "REQ-IDX-741": {
+      "statement": "Object lookup, enumeration and verification agree with Git across multi-pack-index layers in SHA-1 and SHA-256 stores.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::incremental_midx_reads_across_layers"
+    },
+    "REQ-IDX-742": {
+      "statement": "Formatted recursive tree listings and mktree reconstruction from unordered entries match Git in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::formatted_tree_and_unsorted_mktree_round_trip"
+    },
+    "REQ-IDX-743": {
+      "statement": "Checkout prefers an existing branch over a matching path, reports carried edits and honors explicit path selection.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::branch_beats_path_until_explicit_separator"
+    },
+    "REQ-IDX-744": {
+      "statement": "A fresh unreachable blob remains readable after age-limited GC and a Git-verifiable commit-graph update.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::fresh_unreachable_blob_survives_gc_and_graph_update"
+    },
+    "REQ-IDX-745": {
+      "statement": "Commit-tree preserves paragraph boundaries and reports duplicate parents while writing one parent header per distinct commit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::commit_tree_duplicate_parent_and_paragraphs"
+    },
+    "REQ-IDX-746": {
+      "statement": "A linked worktree configuration overrides the common value without changing the main worktree's effective configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::linked_config_shadows_common_only_in_its_worktree"
+    },
+    "REQ-IDX-747": {
+      "statement": "Log and rev-list reject an ambiguous revision and filename without a separator and honor explicit revision and path positions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::ambiguous_revision_and_filename_require_separator"
+    },
     "REQ-IDX-900": {
       "statement": "Dry-run and actual read-tree merges detect dirty paths and untracked obstructions, project file-directory replacements and leave C Git-compatible conflict stages.",
       "tier": "os_oracle",

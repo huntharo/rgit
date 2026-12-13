@@ -128,6 +128,10 @@ pub(crate) struct PackObjects {
     #[arg(long)]
     incremental: bool,
     #[arg(long)]
+    include_tag: bool,
+    #[arg(long)]
+    delta_islands: bool,
+    #[arg(long)]
     filter: Vec<String>,
     #[arg(long, requires = "revs")]
     missing: Option<String>,
@@ -290,6 +294,8 @@ pub(crate) fn run(
                     offset_limit: index_version(&args.index_version)?,
                     stdin_packs: args.stdin_packs,
                     incremental: args.incremental,
+                    include_tag: args.include_tag,
+                    delta_islands: args.delta_islands,
                     filter: crate::query_cli::object_filter(&args.filter)?,
                     missing: match args.missing.as_deref() {
                         None | Some("error") => MissingAction::Error,

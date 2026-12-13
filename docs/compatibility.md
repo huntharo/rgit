@@ -243,11 +243,17 @@ index if the commit was published, or retries staging when HEAD still holds
 the expected old value. Recovery compares the observed images to the journal
 and refuses unrelated edits. After a process interruption, remove stale locks
 only after confirming their owner has exited. Reftable checkout covers main
-and linked worktrees. The checkout CLI uses silent success output and
-[pathspecs](#pathspecs). Explicit ignored add operands refuse the
-whole command.
+and linked worktrees. Checkout and switch report tracked edits carried to
+the destination as a status letter and path. Path checkout accepts
+[pathspecs](#pathspecs). Explicit ignored add operands refuse the whole
+command.
 
 ## Log, tag verification and status boundaries (PWR-664)
+
+Without `--`, `log` and `rev-list` treat an existing worktree path that
+does not resolve as a revision as the start of the path list. A name that
+resolves both ways requires a separator. Use `log name --` for the revision
+or `log -- name` for the path.
 
 `log` accepts `--topo-order`, `--date-order` and `--author-date-order`.
 The date orders select the newest ready commit after its children.
@@ -494,6 +500,12 @@ plumbing commands use raw object bytes and bypass checkout conversion.
 
 ## Tree and index plumbing (experimental)
 
+Object lookups accept `:path` for the staged object and `:0:path` through
+`:3:path` for an explicit index stage. Paths here are repository-relative.
+`ls-files --deleted` omits files replaced by directories, which still appear
+under `--modified`. With `--directory --no-empty-directory`, directories
+containing only excluded files are omitted.
+
 | Invocation | Contract |
 | --- | --- |
 | `merge-tree --write-tree [--merge-base=<commit>] [--allow-unrelated-histories] [--name-only] [--[no-]messages] [-z] <branch1> <branch2>` | Merge two commit trees in memory. Print the resulting tree ID and exit 0 for a clean merge or emit conflict stages or names and exit 1 for conflicts. Conflicted text is stored with markers. Paths added under a directory the other side renamed follow `merge.directoryRenames` as `merge` does. Loose blobs and trees are the only writes, including in bare repositories. |
@@ -501,6 +513,7 @@ plumbing commands use raw object bytes and bypass checkout conversion.
 | `write-tree [--missing-ok] [--prefix=<subpath>/]` | Store the staged tree or subtree and print its ID. Refuse unmerged entries. Validate referenced blobs unless missing objects were explicitly allowed. |
 | `read-tree [--recurse-submodules] [--no-sparse-checkout] [-n\|--dry-run] [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and conflict stages with up to six merge bases. `-u` projects a merge, prefix or reset into the worktree. Dry runs validate obstructions without publishing an index or worktree changes. |
 | `update-index [--verbose] [--add] [--remove] [--force-remove] [--cacheinfo <mode>,<oid>,<path>] [--chmod=+x\|-x] [--[no-]skip-worktree] [--[no-]assume-unchanged] [--] [<path>...]` | Batch literal path edits, cache entries and per-path flags in one index publication. Cache entries require present blob objects except for gitlinks. A nested repository with a directory or a gitfile pointing into the common modules directory stages its HEAD as mode 160000. |
+| `update-index (--again\|-g) [<pathspec>...]` | Re-stage selected stage-zero entries whose mode or object ID differs from HEAD, including new entries. An explicit `--remove` drops a skipped entry without reading its worktree contents. |
 | `update-index [-z] --index-info` | Apply a stream of cache records, removals and numbered conflict stages in one index publication. New staged blobs must exist. Newline-delimited input accepts C-quoted paths. NUL-delimited input uses literal path bytes. |
 | `update-index [--[no-]split-index] [--untracked-cache\|--no-untracked-cache\|--force-untracked-cache]` | Write the index as a split index with a fresh shared base, as a complete index, or with an empty or no untracked cache. The last cache option wins. A request against `core.splitIndex` or `core.untrackedCache` prints Git's warning. |
 | `update-index --test-untracked-cache` | Probe that directory modification times change on create, delete and rmdir inside the worktree, print Git's `Testing mtime in '<worktree>' ...... OK` report, and exit 1 when a check fails. The index is not written. |
@@ -1747,7 +1760,7 @@ redirects, crash visibility, and pack and ref limits.
 | `verify-pack [-v \| -s] <idx-or-pack>...` | Decode pack v2 and verify its trailer, object IDs and each index v2 CRC. Verbose output includes physical record sizes and delta bases. Both report modes include a chain-depth histogram and perform full verification. |
 | `index-pack [--index-version=2[,<offset>]] [--stdin [--fix-thin]] [-v] [-o <idx>] [--strict] [<pack>]` | Validate and index a self-contained pack. Stdin is spooled to private storage. Without an explicit pack path, stdin publishes a content-addressed pack under `objects/pack`. `--fix-thin` reads missing REF_DELTA bases from the object database and appends them as full objects, so the published pack is self-contained. `-v` is accepted; no progress is printed. Standalone file indexing defaults to SHA-1. An existing read-only pack index can be atomically replaced on supported Windows filesystems. |
 | `unpack-objects [-n] [-q] [-r] [--strict]` | Check stdin and resolve both delta forms before writing loose objects. REF_DELTA bases can come from the existing object database. Dry-run validates without writing. `-r` writes every object that decodes, skipping damaged records and unresolvable deltas, then still exits 128 for a damaged pack. |
-| `pack-objects (--stdout \| <base-name>) [--revs] [--all] [--stdin-packs] [--incremental] [--filter=<spec>] [--missing=<action>] [--index-version=2[,<offset>]] [--thin] [--delta-base-offset] [--no-reuse-delta] [--no-reuse-object] [-q]` | Read object IDs or revision lines from stdin. Revision mode selects the reachable objects, with `--all` including refs. Write a pack v2 stream or a named pack and index v2 pair. `--delta-base-offset` enables bounded OFS_DELTA selection. `--thin` (with `--stdout --revs`) may emit REF_DELTA records against blobs and trees of each excluded `^` commit without sending those bases. |
+| `pack-objects (--stdout \| <base-name>) [--revs] [--all] [--stdin-packs] [--incremental] [--include-tag] [--delta-islands] [--filter=<spec>] [--missing=<action>] [--index-version=2[,<offset>]] [--thin] [--delta-base-offset] [--no-reuse-delta] [--no-reuse-object] [-q]` | Read object IDs or revision lines from stdin. Revision mode selects the reachable objects, with `--all` including refs. Write a pack v2 stream or a named pack and index v2 pair. `--delta-base-offset` enables bounded OFS_DELTA selection. `--thin` (with `--stdout --revs`) may emit REF_DELTA records against blobs and trees of each excluded `^` commit without sending those bases. |
 | `multi-pack-index write [--[no-]bitmap] [--preferred-pack=<pack>]\|verify` | Write a standalone MIDX from physical pack indexes or check its mappings against the packs and indexes. Without a bitmap or preferred pack the MIDX is v2, which Git 2.54 or later can verify. `--bitmap` writes a v1 MIDX with an embedded reverse index (RIDX) and a `multi-pack-index-<checksum>.bitmap` that C Git reads. |
 | `cat-file (--batch \| --batch-check)[=<format>] --batch-all-objects [--unordered] [--buffer] [-Z]` | Enumerate all distinct loose and packed objects, including unreachable objects. OID order is guaranteed without `--unordered`. |
 
@@ -1771,9 +1784,14 @@ The PWR-692 fixtures exercise both hash formats. The following limits apply.
   `--[no-]rev-index` flag overrides `pack.writeReverseIndex`.
   `fsck` checks reverse indexes unless restricted to connectivity. Writing
   new reverse indexes is unsupported.
-- Object reads and `multi-pack-index verify` support a fully compacted
-  single-layer chain and check its checksum against the chain file.
-  Multi-layer chains, incremental writes and native compaction are unsupported.
+- Object reads and `multi-pack-index verify` accept incremental chains.
+  Each layer must match the digest listed in the chain. Pack slots are local
+  to the layer. The existing byte and pack limits apply to the whole chain.
+  Incremental writes and native compaction remain unsupported.
+- `pack-objects --include-tag` adds annotated tags that peel to selected
+  objects, including intermediate tag objects. With `--delta-islands` the
+  writer emits independent full records to prevent cross-island dependencies.
+  This trades compression for isolation.
 - `repack -m` requests a MIDX. `repack -a --drop-filtered --dry-run
   --filter=blob:limit=<n>` lists matching promisor blobs and refuses if
   any are in the current index. Removing filtered objects is unsupported.
