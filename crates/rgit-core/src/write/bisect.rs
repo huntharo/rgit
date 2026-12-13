@@ -27,7 +27,9 @@ use super::{
     object::check_object_store,
     refs::create_ref_dirs,
     refs_migrate::{encode_log, parse_log},
-    switch::{Checkout, IndexSnapshot, Tree, check_content, indexed, tree_index, validate_names},
+    switch::{
+        Checkout, IndexSnapshot, Tree, check_content, indexed_gitlinks, tree_index, validate_names,
+    },
 };
 
 const START: &[u8] = b"BISECT_START";
@@ -399,6 +401,22 @@ fn replay_error(reason: &'static str) -> Error {
 }
 
 impl Repository {
+    // Non-recursive bisect changes only the recorded pin. The checked-out
+    // child can differ from it immediately after the first midpoint.
+    fn bisect_dirty(&self) -> Result<bool, Error> {
+        let report = self.status_report(crate::StatusOptions {
+            untracked: UntrackedMode::None,
+            ..Default::default()
+        })?;
+        Ok(report.tracked.iter().any(|row| {
+            row.stages.is_some()
+                || row.index.mode != crate::submodule::GITLINK
+                || row.head.mode != row.index.mode
+                || row.index.id != row.head.id
+                || row.worktree_mode != row.index.mode
+        }))
+    }
+
     pub fn bisect_terms(&self) -> Result<BisectTerms, Error> {
         let git = self.git_dir_anchor()?;
         if read(&git, JOURNAL, JOURNAL_LIMIT)?.is_some() {
@@ -459,7 +477,7 @@ impl Repository {
             let no_checkout = bisect.no_checkout()?;
             verify_candidate(&local, id, no_checkout)?;
             // A test that leaves build output behind keeps bisecting.
-            if !no_checkout && !self.status(UntrackedMode::None)?.is_empty() {
+            if !no_checkout && self.bisect_dirty()? {
                 return Err(Error::UnsupportedCapability(
                     "bisect requires a clean worktree and index",
                 ));
@@ -606,8 +624,7 @@ impl Repository {
         // no-checkout session never touches the worktree or index.
         let starts_without_checkout =
             StartSpec::from_action(&action)?.is_some_and(|spec| spec.no_checkout);
-        if !no_checkout && !starts_without_checkout && !self.status(UntrackedMode::None)?.is_empty()
-        {
+        if !no_checkout && !starts_without_checkout && self.bisect_dirty()? {
             return Err(Error::UnsupportedCapability(
                 "bisect requires a clean worktree and index",
             ));
@@ -1343,7 +1360,7 @@ impl Bisect<'_> {
         let checkout = if checkout_needed {
             let old = local.tree(Some(plan.old_id))?;
             let target = local.tree(Some(plan.target_id))?;
-            let staged = indexed(&snapshot.decode(local)?.entries)?;
+            let staged = indexed_gitlinks(&snapshot.decode(local)?.entries, false)?;
             if !(staged == old || recovery && staged == target) {
                 return Err(conflict(b"index"));
             }
@@ -1385,6 +1402,14 @@ impl Bisect<'_> {
                         continue;
                     };
                     if meta.kind == Kind::Dir {
+                        if old
+                            .get(path)
+                            .into_iter()
+                            .chain(target.get(path))
+                            .all(|leaf| leaf.mode == crate::submodule::GITLINK)
+                        {
+                            continue;
+                        }
                         if old.contains_key(path) && target.contains_key(path) {
                             return Err(conflict(path));
                         }

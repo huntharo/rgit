@@ -589,6 +589,7 @@ pub(super) struct Checkout {
     remove: BTreeSet<Vec<u8>>,
     directories: BTreeSet<Vec<u8>>,
     gitlinks: BTreeSet<Vec<u8>>,
+    replaced_modules: BTreeMap<Vec<u8>, (Anchor, Oid)>,
     observed: BTreeMap<Vec<u8>, Option<Meta>>,
     clean: BTreeMap<Vec<u8>, Change>,
     trust_mode: bool,
@@ -877,6 +878,9 @@ impl Checkout {
         // A gitlink identifies a foreign commit. Its directory belongs to
         // the child checkout and must never enter the blob or removal plans.
         let mut gitlinks = BTreeSet::new();
+        let mut replaced_modules = BTreeMap::new();
+        let mut empty_modules = BTreeSet::new();
+        let mut source_files = std::borrow::Cow::Borrowed(source);
         let mut files = std::borrow::Cow::Borrowed(paths);
         for path in paths {
             let old = source.get(path);
@@ -884,6 +888,26 @@ impl Checkout {
             if old.is_some_and(|leaf| leaf.mode == 0o160000)
                 || new.is_some_and(|leaf| leaf.mode == 0o160000)
             {
+                if let (Some(old), Some(new), Some(wt)) = (old, new, wt)
+                    && old.mode == 0o160000
+                    && matches!(new.mode, 0o100644 | 0o100755)
+                {
+                    if super::submodule::replaceable_checkout(
+                        wt,
+                        &repo.common,
+                        path,
+                        old.oid.into(),
+                    )?
+                    .is_some()
+                    {
+                        replaced_modules.insert(path.clone(), (repo.common.clone(), old.oid));
+                    } else if wt.lstat(path)?.is_some() {
+                        empty_modules.insert(path.clone());
+                    }
+                    // The old object is a foreign commit, never a blob.
+                    source_files.to_mut().remove(path);
+                    continue;
+                }
                 if old.into_iter().chain(new).any(|leaf| leaf.mode != 0o160000) {
                     return Err(Error::UnsupportedCapability("gitlink type change"));
                 }
@@ -909,6 +933,7 @@ impl Checkout {
                 }
             }
         }
+        let source = source_files.as_ref();
         let paths = files.as_ref();
         let (db, blobs) = objects;
         let config = repo.store.config();
@@ -918,7 +943,8 @@ impl Checkout {
         let mut plan = Self {
             write: BTreeMap::new(),
             remove: BTreeSet::new(),
-            directories: BTreeSet::new(),
+            directories: empty_modules,
+            replaced_modules,
             gitlinks,
             observed: BTreeMap::new(),
             clean: BTreeMap::new(),
@@ -1237,6 +1263,9 @@ impl Checkout {
             self.observed.insert(path.clone(), meta);
             match meta.map(|meta| meta.kind) {
                 Some(Kind::Dir)
+                    if self.replaced_modules.contains_key(&path)
+                        || self.directories.contains(&path) => {}
+                Some(Kind::Dir)
                     if self.write.contains_key(&path)
                         && (!source.contains_key(&path) || !require_clean) =>
                 {
@@ -1391,6 +1420,12 @@ impl Checkout {
                 parent.sync()?;
                 failpoint("checkout.after-leaf")?;
             }
+        }
+        for (path, (common, pin)) in &self.replaced_modules {
+            require_identity(wt, path, self.observed[path])?;
+            let current = super::submodule::replaceable_checkout(wt, common, path, (*pin).into())?
+                .ok_or_else(|| WorkflowError::ChangedPath(path.clone()))?;
+            super::submodule::clear_checkout(wt, path, current)?;
         }
         for path in self.directories.iter().rev() {
             let (parent, leaf) = self.open_parent(wt, path, false)?;

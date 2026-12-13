@@ -12,8 +12,9 @@ mod gitmodules;
 mod summary;
 pub(crate) mod worktree;
 
-pub use summary::SubmoduleFormat;
+pub(crate) use gitmodules::write_value;
 pub(crate) use summary::{GitlinkChange, empty_tree};
+pub use summary::{SubmoduleFormat, SubmoduleSummary};
 
 pub use gitmodules::{
     GitModules, GitModulesSource, IgnoreSubmodules, ModuleEntry, ModuleUpdate, validate_branch,
@@ -69,6 +70,36 @@ impl Repository {
                 .then(|| parent.to_path_buf()));
         }
         Ok(None)
+    }
+
+    pub fn submodule_default_remote(&self, path: &[u8]) -> Result<Vec<u8>, Error> {
+        crate::submodule::validate_path(path)?;
+        let child = open_child(&self.worktree_anchor()?, &self.common_anchor()?, path)?
+            .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
+        Ok(child.default_module_remote()?.to_vec())
+    }
+
+    pub(crate) fn default_module_remote(&self) -> Result<&[u8], Error> {
+        let config = self.inner.config();
+        if let Some(reference) = self.inner.head_reference()?.0
+            && let Some(branch) = reference.strip_prefix(b"refs/heads/")
+            && let Some(remote) = config
+                .get(b"branch", Some(branch), b"remote")
+                .and_then(|entry| entry.value.as_deref())
+        {
+            return Ok(remote);
+        }
+        let mut remotes = config
+            .entries()
+            .iter()
+            .filter(|entry| entry.section.as_ref() == b"remote" && entry.name == b"url")
+            .filter_map(|entry| entry.subsection.as_deref());
+        if let Some(only) = remotes.next()
+            && remotes.all(|name| name == only)
+        {
+            return Ok(only);
+        }
+        Ok(b"origin")
     }
 
     pub fn submodule_status(&self, recursive: bool) -> Result<Vec<SubmoduleStatus>, Error> {
@@ -217,36 +248,28 @@ impl Repository {
             .any(|config| config.get(b"submodule", Some(name), b"url").is_some()))
     }
 
-    /// Evaluate `submodule.active` literal path patterns, if any are set.
+    /// Evaluate `submodule.active` pathspecs, if any are set.
     pub(crate) fn submodule_active_pattern(&self, path: &[u8]) -> Result<Option<bool>, Error> {
         let configs = self
             .inner
             .worktree_config()
             .into_iter()
             .chain(std::iter::once(self.inner.config()));
-        let mut selected = None;
-        for entry in configs.flat_map(Config::entries).filter(|entry| {
-            entry.section.as_ref() == b"submodule"
-                && entry.subsection.is_none()
-                && entry.name == b"active"
-        }) {
-            let pattern = entry.value.as_deref().unwrap_or_default();
-            let pattern = pattern.strip_suffix(b"/").unwrap_or(pattern);
-            if !matches!(pattern, b"" | b".")
-                && (pattern.starts_with(b":")
-                    || pattern.iter().any(|byte| b"*?[]\\".contains(byte))
-                    || rgit_kernel::path::validate_path(pattern).is_err())
-            {
-                return Err(Error::UnsupportedCapability("submodule.active pathspec"));
-            }
-            let matches = matches!(pattern, b"" | b".")
-                || path == pattern
-                || path
-                    .strip_prefix(pattern)
-                    .is_some_and(|rest| rest.starts_with(b"/"));
-            selected = Some(selected.unwrap_or(false) || matches);
+        let patterns: Vec<_> = configs
+            .flat_map(Config::entries)
+            .filter(|entry| {
+                entry.section.as_ref() == b"submodule"
+                    && entry.subsection.is_none()
+                    && entry.name == b"active"
+            })
+            .map(|entry| entry.value.clone().unwrap_or_default())
+            .collect();
+        if patterns.is_empty() {
+            return Ok(None);
         }
-        Ok(selected)
+        crate::pathspec::Pathspecs::new(&patterns)?
+            .matches_directory(path)
+            .map(Some)
     }
 
     fn submodule_description(&self, id: ObjectId) -> Result<Vec<u8>, Error> {

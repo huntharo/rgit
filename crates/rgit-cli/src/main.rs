@@ -355,6 +355,9 @@ struct PullArgs {
 #[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort","quit"])))]
 #[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff", "ff"])))]
 struct MergeArgs {
+    /// Use the generated message. This is already the noninteractive default.
+    #[arg(long)]
+    no_edit: bool,
     #[arg(long)]
     quit: bool,
     #[arg(long, requires = "target")]
@@ -2259,6 +2262,7 @@ fn run_command(
         Command::Workflow(WorkflowCommand::Add(args)) => {
             let ergonomics_cli::AddArgs {
                 intent_to_add,
+                no_warn_embedded_repo,
                 paths,
                 update,
                 all,
@@ -2321,6 +2325,19 @@ fn run_command(
                 }
                 return Ok(0);
             }
+            let report = |outcome: rgit_core::write::AddOutcome| {
+                if !no_warn_embedded_repo {
+                    for path in outcome.embedded {
+                        eprintln!(
+                            "warning: adding embedded git repository: {}",
+                            BStr::new(&path)
+                        );
+                    }
+                }
+                for (path, reason) in outcome.warnings {
+                    line_ending_warning(&path, reason);
+                }
+            };
             if magic {
                 let specs: Vec<&BStr> = paths.iter().map(BStr::new).collect();
                 let result = repo.add_with_options(
@@ -2361,9 +2378,7 @@ fn run_command(
                         _ => {}
                     }
                 }
-                for (path, reason) in result?.warnings {
-                    line_ending_warning(&path, reason);
-                }
+                report(result?);
                 return Ok(0);
             }
             let root = repo
@@ -2411,9 +2426,7 @@ fn run_command(
                 eprintln!("{}", BStr::new(path));
                 return Ok(1);
             }
-            for (path, reason) in result?.warnings {
-                line_ending_warning(&path, reason);
-            }
+            report(result?);
         }
         Command::Workflow(WorkflowCommand::Commit(args)) => {
             let CommitArgs {

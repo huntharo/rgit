@@ -3532,7 +3532,7 @@ impl IntegrationPlan {
             if plan.stages.contains_key(*path) {
                 continue;
             }
-            let result = match super::merge_tree::resolve_entry(stages) {
+            let result = match super::merge_tree::resolve_path(history.repo, path, stages)? {
                 EntryPlan::Resolved(leaf) => leaf,
                 EntryPlan::Unmerged(_) => {
                     plan.stages.insert((*path).clone(), stages);

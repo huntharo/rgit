@@ -206,6 +206,12 @@ pub struct CatFile {
 
 #[derive(Args)]
 pub struct Grep {
+    #[arg(long, overrides_with = "no_recurse_submodules")]
+    recurse_submodules: bool,
+    #[arg(long, overrides_with = "recurse_submodules")]
+    no_recurse_submodules: bool,
+    #[arg(short = 'G', long, overrides_with_all = ["fixed_strings","extended_regexp"])]
+    basic_regexp: bool,
     #[arg(short = 'n', long)]
     line_number: bool,
     #[arg(short = 'i', long)]
@@ -433,7 +439,7 @@ pub fn run(
         ObjectCommand::Replace(args) => {
             replace(&Repository::discover_scripting(directory)?, args, out)?
         }
-        ObjectCommand::Grep(args) => return grep(directory, args, out).map(Some),
+        ObjectCommand::Grep(args) => return grep(directory, args, overrides, out).map(Some),
         ObjectCommand::Mergetool { .. } => return Err("external merge tools are disabled".into()),
         ObjectCommand::MergeFile(args) => return merge_file(directory, args, out).map(Some),
         ObjectCommand::Stripspace(args) => {
@@ -1023,7 +1029,7 @@ fn cat_file(repo: &Repository, args: &CatFile, out: &mut impl Write) -> Result<(
     Ok(())
 }
 
-fn grep(directory: &Path, args: &Grep, out: &mut impl Write) -> Result<u8> {
+fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Write) -> Result<u8> {
     use rgit_core::grep::{Matches, Query, Source};
 
     let repo = if args.no_index {
@@ -1091,10 +1097,46 @@ fn grep(directory: &Path, args: &Grep, out: &mut impl Write) -> Result<u8> {
     if !revisions.is_empty() && (args.cached || args.untracked) {
         return Err("grep tree operands cannot be combined with --cached or --untracked".into());
     }
+    let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
+    let setting = |section, name| {
+        crate::external_git::setting(&settings, section, None, name).map(|s| &s.entry)
+    };
+    let recurse_submodules = !args.no_index
+        && !args.no_recurse_submodules
+        && (args.recurse_submodules
+            || setting(b"submodule", b"recurse")
+                .map(|e| e.boolean())
+                .transpose()?
+                .unwrap_or(false));
+    let (fixed, extended) = if args.fixed_strings || args.extended_regexp || args.basic_regexp {
+        (args.fixed_strings, args.extended_regexp)
+    } else {
+        match setting(b"grep", b"patterntype")
+            .and_then(|e| e.value.as_deref())
+            .map(|v| v.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some(b"fixed") => (true, false),
+            Some(b"extended") => (false, true),
+            Some(b"basic") => (false, false),
+            Some(b"default") | None => (
+                false,
+                setting(b"grep", b"extendedregexp")
+                    .map(|e| e.boolean())
+                    .transpose()?
+                    .unwrap_or(false),
+            ),
+            _ => return Err("unsupported grep.patternType".into()),
+        }
+    };
+    if recurse_submodules && args.untracked {
+        return Err("--untracked not supported with --recurse-submodules".into());
+    }
     let query = Query {
+        recurse_submodules,
         patterns: &patterns,
-        fixed: args.fixed_strings,
-        extended: args.extended_regexp,
+        fixed,
+        extended,
         ignore_case: args.ignore_case,
         invert: args.invert_match,
         word: args.word_regexp,

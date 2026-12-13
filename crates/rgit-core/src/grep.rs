@@ -24,6 +24,7 @@ pub enum Source {
 }
 
 pub struct Query<'a> {
+    pub recurse_submodules: bool,
     pub patterns: &'a [Vec<u8>],
     pub fixed: bool,
     pub extended: bool,
@@ -60,53 +61,38 @@ impl Repository {
         mut visit: impl FnMut(Matches) -> Result<(), Error>,
     ) -> Result<bool, Error> {
         let mut search = Search::new(query, &mut visit)?;
-        let common = self.common_anchor()?;
-        let mut objects = InspectionObjects::new(self, &common)?;
-        if query.revisions.is_empty() {
-            let entries = self.index_entries()?;
-            if source == Source::Index {
-                let mut seen = BTreeSet::new();
-                for entry in entries {
-                    if entry.stage != 0 || !regular(entry.mode) || !search.includes(&entry.path)? {
-                        continue;
-                    }
-                    if seen.insert(entry.path.clone()) {
-                        search.file(&[], entry.path, blob(&mut objects, entry.id)?)?;
-                    }
-                }
-            } else {
-                let root = self.worktree_anchor()?;
-                let mut paths: BTreeSet<_> = entries
-                    .iter()
-                    .filter(|entry| regular(entry.mode))
-                    .map(|entry| entry.path.clone())
-                    .collect();
-                if source == Source::Untracked {
-                    let mut ignored = IgnoreCache::default();
-                    let (others, _) = untracked_paths(
-                        &entries,
-                        UntrackedMode::All,
-                        false,
-                        &walk_worktree(&root)?,
-                        self.inner.settings().ignore_case,
-                        |path, directory| {
-                            Ok(ignored
-                                .matching(&self.inner, path, directory)?
-                                .is_some_and(|rule| rule.ignored))
-                        },
-                    )?;
-                    paths.extend(others);
-                }
-                search.worktree(&root, paths)?;
+        if source == Source::Untracked {
+            if query.recurse_submodules {
+                return Err(Error::UnsupportedCapability("recursive untracked grep"));
             }
+            let root = self.worktree_anchor()?;
+            let entries = self.index_entries()?;
+            let mut paths: BTreeSet<_> = entries
+                .iter()
+                .filter(|entry| regular(entry.mode))
+                .map(|entry| entry.path.clone())
+                .collect();
+            let mut ignored = IgnoreCache::default();
+            let (others, _) = untracked_paths(
+                &entries,
+                UntrackedMode::All,
+                false,
+                &walk_worktree(&root)?,
+                self.inner.settings().ignore_case,
+                |path, directory| {
+                    Ok(ignored
+                        .matching(&self.inner, path, directory)?
+                        .is_some_and(|rule| rule.ignored))
+                },
+            )?;
+            paths.extend(others);
+            search.worktree(&root, paths)?;
+        } else if query.revisions.is_empty() {
+            search.repository(self, source, &[], None, &[], 0)?;
         } else {
             for rev in query.revisions {
                 let id = self.resolve(rev.as_bstr())?;
-                for entry in self.tree_entries_at(&common, id)? {
-                    if regular(entry.mode) && search.includes(&entry.path)? {
-                        search.file(rev, entry.path, blob(&mut objects, entry.id)?)?;
-                    }
-                }
+                search.repository(self, source, rev, Some(id), &[], 0)?;
             }
         }
         Ok(search.found)
@@ -202,25 +188,121 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
         self.specs.matches(path).map(|found| found.is_some())
     }
 
-    fn worktree(&mut self, root: &Anchor, paths: BTreeSet<Vec<u8>>) -> Result<(), Error> {
-        for path in paths {
-            if !self.includes(&path)? {
-                continue;
+    // Keep a single matcher, pathspec set and work budget across repositories.
+    // Tree searches follow the recorded pin, cached searches the child's index.
+    fn repository(
+        &mut self,
+        repo: &Repository,
+        source: Source,
+        revision: &[u8],
+        tree: Option<crate::ObjectId>,
+        prefix: &[u8],
+        depth: usize,
+    ) -> Result<(), Error> {
+        use crate::submodule::{GITLINK, GitModulesSource, open_child};
+        if depth > 64 {
+            return Err(crate::store::Error::Limit("nested submodules").into());
+        }
+        let common = repo.common_anchor()?;
+        let mut objects = InspectionObjects::new(repo, &common)?;
+        let entries = match tree {
+            Some(id) => repo.tree_entries_at(&common, id)?,
+            None => repo.index_entries()?,
+        };
+        let worktree = tree.is_none() && source == Source::Worktree;
+        let root = worktree.then(|| repo.worktree_anchor()).transpose()?;
+        let mut modules = None;
+        for group in entries.chunk_by(|a, b| a.path == b.path) {
+            let entry = &group[0];
+            let path = [prefix, &entry.path].concat();
+            if entry.mode == GITLINK
+                && entry.stage == 0
+                && self.query.recurse_submodules
+                && self.specs.may_select_within(&path)
+            {
+                // A tree walk visits gitlinks as leaves. A pathspec rooted
+                // strictly inside the link cannot select it; wildcards that
+                // span the boundary still match the prefixed child paths.
+                if tree.is_some() {
+                    let mut includes = self
+                        .specs
+                        .items()
+                        .iter()
+                        .filter(|item| !item.magic.exclude)
+                        .peekable();
+                    if includes.peek().is_some()
+                        && includes.all(|item| {
+                            item.pattern
+                                .strip_prefix(path.as_slice())
+                                .is_some_and(|rest| rest.starts_with(b"/") && rest.len() > 1)
+                        })
+                    {
+                        continue;
+                    }
+                }
+                let modules = match &modules {
+                    Some(modules) => modules,
+                    None => {
+                        let hex;
+                        let source = if let Some(id) = tree {
+                            hex = id.to_string();
+                            GitModulesSource::Revision(hex.as_bytes().as_bstr())
+                        } else {
+                            GitModulesSource::Worktree
+                        };
+                        let data = repo.gitmodules_bytes(source)?.unwrap_or_default();
+                        modules.insert(crate::submodule::module_paths(data)?)
+                    }
+                };
+                let Some(name) = modules.get(&entry.path) else {
+                    continue;
+                };
+                if !repo.submodule_active(name, &entry.path)? {
+                    continue;
+                }
+                if let Some(child) = open_child(&repo.worktree_anchor()?, &common, &entry.path)? {
+                    self.repository(
+                        &child,
+                        source,
+                        revision,
+                        tree.map(|_| entry.id),
+                        &[path.as_slice(), b"/"].concat(),
+                        depth + 1,
+                    )?;
+                }
+            } else if regular(entry.mode) && self.includes(&path)? {
+                if let Some(root) = &root {
+                    self.worktree_file(root, &entry.path, path)?;
+                } else if entry.stage == 0 {
+                    self.file(revision, path, blob(&mut objects, entry.id)?)?;
+                }
             }
-            match root.lstat(&path) {
-                Ok(Some(meta)) if matches!(meta.kind, Kind::File { .. }) => {}
-                Ok(_) => continue,
-                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            }
-            let mut bytes = Vec::new();
-            root.open_read(&path)?
-                .0
-                .take(FILE_LIMIT as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            self.file(&[], path, bytes)?;
         }
         Ok(())
+    }
+
+    fn worktree(&mut self, root: &Anchor, paths: BTreeSet<Vec<u8>>) -> Result<(), Error> {
+        for path in paths {
+            if self.includes(&path)? {
+                self.worktree_file(root, &path, path.clone())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn worktree_file(&mut self, root: &Anchor, path: &[u8], display: Vec<u8>) -> Result<(), Error> {
+        match root.lstat(path) {
+            Ok(Some(meta)) if matches!(meta.kind, Kind::File { .. }) => {}
+            Ok(_) => return Ok(()),
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        let mut bytes = Vec::new();
+        root.open_read(path)?
+            .0
+            .take(FILE_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        self.file(&[], display, bytes)
     }
 
     fn file(&mut self, revision: &[u8], path: Vec<u8>, data: Vec<u8>) -> Result<(), Error> {

@@ -144,6 +144,8 @@ pub(crate) struct LsTreeArgs {
 pub(crate) struct AddArgs {
     #[arg(short = 'N', long, conflicts_with_all = ["patch", "renormalize"])]
     pub intent_to_add: bool,
+    #[arg(long)]
+    pub no_warn_embedded_repo: bool,
     #[arg(short, long, conflicts_with_all = ["update", "all", "force"])]
     pub patch: bool,
     #[arg(short = 'u', long, overrides_with = "all")]

@@ -191,6 +191,21 @@ branches before retrying. Recursive on-demand push publishes required
 child branches before sending the parent updates. Completed child writes
 are independent and survive failure of a later repository transaction.
 
+Set-url and set-branch edit the worktree copy of `.gitmodules` through
+the configuration writer's lock and byte preimage checks. The index stays
+unchanged. A URL edit precedes the parent and child config transactions.
+Retry sync after interruption to finish propagating a published URL.
+
+Absorption preflights selected standalone Git directories. It prepares
+a relative gitfile under a lock, holds the child config lock and moves
+the identified directory using an exclusive rename. The new
+`core.worktree` setting is published before the gitfile. A failed move
+before config publication can roll back to an unoccupied original name.
+After a crash between the move and gitfile publication, preserve the
+directory under `modules/<name>`. Verify its identity and config before
+restoring the relative gitfile. Never overwrite another writer's marker.
+An already published module is skipped on retry.
+
 Deinit checks indexed and on-disk content before removing a checkout unless
 forced. It moves the checkout aside before clearing its local configuration.
 The stored Git directory remains available across interruption. Retry after
@@ -198,6 +213,9 @@ clearing only locks owned by the interrupted process.
 
 | Failpoint | Observable boundary |
 | --- | --- |
+| `submodule.absorb-before-move` | Embedded repository in place and both locks held |
+| `submodule.absorb-after-move` | Repository moved exclusively, config publication pending |
+| `submodule.absorb-published` | Config and relative gitfile published |
 | `submodule.before-gitdir` | Clone and checkout prepared, both destination directories still private |
 | `submodule.before-worktree` | Module Git directory published, worktree still private |
 | `submodule.add-before-publication` | Module checkout published, superproject index and metadata preimages visible |

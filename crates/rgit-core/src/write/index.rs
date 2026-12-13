@@ -38,6 +38,8 @@ use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 /// were deleted from the worktree, or replaced by a directory/file conflict.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AddOutcome {
+    /// Newly added repositories without a prior gitlink.
+    pub embedded: Vec<Vec<u8>>,
     pub staged: Vec<Vec<u8>>,
     pub removed: Vec<Vec<u8>>,
     pub warnings: Vec<(Vec<u8>, &'static str)>,
@@ -70,6 +72,7 @@ pub enum AddRefusal {
     BeyondSymlink(Vec<u8>),
     NestedRepository(Vec<u8>),
     Submodule(Vec<u8>),
+    InsideSubmodule(Vec<u8>, Vec<u8>),
     SpecialFile(Vec<u8>),
     SkipWorktree(Vec<u8>),
     AssumeUnchanged(Vec<u8>),
@@ -111,6 +114,12 @@ impl std::fmt::Display for AddRefusal {
                 f,
                 "'{}' is inside or is a nested repository; staging gitlinks is unsupported",
                 show(path)
+            ),
+            Self::InsideSubmodule(path, module) => write!(
+                f,
+                "Pathspec '{}' is in submodule '{}'",
+                BStr::new(path),
+                BStr::new(module)
             ),
             Self::Submodule(path) => write!(
                 f,
@@ -613,6 +622,20 @@ impl Repository {
         }
         // Snapshot every metadata file a lookup can consult before use.
         let mut metadata = MetadataSnapshot::new(config.ignorecase, info_exclude, info_attributes);
+        for path in pathspecs {
+            for ancestor in super::branch::parents(path) {
+                if tracked
+                    .get(ancestor)
+                    .and_then(|slot| slot.stage0)
+                    .is_some_and(|i| state.entries[i].mode == crate::submodule::GITLINK)
+                {
+                    return Err(refuse(AddRefusal::InsideSubmodule(
+                        path.clone(),
+                        ancestor.to_vec(),
+                    )));
+                }
+            }
+        }
         metadata.prescan(wt, pathspecs, &tracked, config.tracked_only)?;
 
         // Expand pathspecs into tracked paths to refresh and new paths.
@@ -673,6 +696,51 @@ impl Repository {
         for path in selected.iter().chain(fresh.iter()) {
             let is_tracked = selected.contains(path);
             if config.intent_to_add && is_tracked {
+                continue;
+            }
+            let gitlink = tracked
+                .get(path)
+                .and_then(|slot| slot.stage0)
+                .is_some_and(|i| state.entries[i].mode == crate::submodule::GITLINK);
+            if gitlink
+                || (!is_tracked && lstat_absent(wt, path)?.is_some_and(|m| m.kind == Kind::Dir))
+            {
+                if config.intent_to_add {
+                    return Err(Error::UnsupportedCapability("intent-to-add gitlink"));
+                }
+                let Some(child) = crate::submodule::open_child(wt, anchors.common, path)? else {
+                    if gitlink && wt.lstat(path)?.is_some() {
+                        // An unpopulated directory has no HEAD to refresh.
+                        continue;
+                    }
+                    return Err(refuse(AddRefusal::Submodule(path.clone())));
+                };
+                let id = child
+                    .inner
+                    .head_id()?
+                    .map(ObjectId::from)
+                    .ok_or_else(|| refuse(AddRefusal::NestedRepository(path.clone())))?;
+                if child.object_hash() != state.hash {
+                    return Err(Error::UnsupportedCapability(
+                        "gitlink object format mismatch",
+                    ));
+                }
+                if !gitlink {
+                    outcome.embedded.push(path.clone());
+                }
+                changes.insert(
+                    path.clone(),
+                    Change::Stage {
+                        mode: crate::submodule::GITLINK,
+                        id,
+                        stat: Stat::default(),
+                        symlink: false,
+                        conversion: Conversion::IDENTITY,
+                        keep_crlf: false,
+                        filtered: None,
+                        stream: false,
+                    },
+                );
                 continue;
             }
             let probe = probe_path(wt, path, is_tracked)?;
@@ -899,6 +967,11 @@ impl Repository {
         let blobs = changes
             .into_iter()
             .filter_map(|(path, change)| match change {
+                // Gitlink commits are owned by the child, never parent blobs.
+                Change::Stage {
+                    mode: crate::submodule::GITLINK,
+                    ..
+                } => None,
                 Change::Stage {
                     id,
                     symlink,
@@ -957,9 +1030,6 @@ fn check_replaceable(
     }
     if let Some(position) = slot.stage0 {
         let entry = &state.entries[position];
-        if entry.mode == 0o160000 {
-            return Err(refuse(AddRefusal::Submodule(path.to_vec())));
-        }
         if entry.skip_worktree {
             return Err(refuse(AddRefusal::SkipWorktree(path.to_vec())));
         }
@@ -1313,7 +1383,18 @@ impl Expander<'_> {
             }
             Located::Entry(DiskKind::Directory) => {
                 if !spec.is_empty() && has_git_marker(self.wt, spec)? {
-                    return Err(refuse(AddRefusal::NestedRepository(spec.to_vec())));
+                    if !self.tracked.contains_key(spec) && self.selects(spec)? {
+                        self.fresh.insert(spec.to_vec());
+                    }
+                    return Ok(());
+                }
+                if self
+                    .tracked
+                    .get(spec)
+                    .and_then(|slot| slot.stage0)
+                    .is_some_and(|i| self.state.entries[i].mode == crate::submodule::GITLINK)
+                {
+                    return Ok(());
                 }
                 self.walk(spec)?;
             }
@@ -1359,7 +1440,7 @@ impl Expander<'_> {
                 && let Some(position) = slot.stage0
                 && self.state.entries[position].mode == 0o160000
             {
-                return Err(refuse(AddRefusal::Submodule(prefix)));
+                return Err(refuse(AddRefusal::InsideSubmodule(spec.to_vec(), prefix)));
             }
             if has_git_marker(self.wt, &prefix)? {
                 return Err(refuse(AddRefusal::NestedRepository(prefix)));
@@ -1414,7 +1495,7 @@ impl Expander<'_> {
                             && let Some(position) = slot.stage0
                             && self.state.entries[position].mode == 0o160000
                         {
-                            // Gitlinks below a pathspec were refused already.
+                            // Never descend into a gitlink.
                             continue;
                         }
                         // A tracked file replaced by a directory is removed by
@@ -1442,7 +1523,10 @@ impl Expander<'_> {
                         }
                         crate::inspection::validate_path(&path)?;
                         if has_git_marker(self.wt, &path)? {
-                            return Err(refuse(AddRefusal::NestedRepository(path)));
+                            if self.selects(&path)? {
+                                self.fresh.insert(path);
+                            }
+                            continue;
                         }
                         pending.push(path);
                     }
@@ -1832,6 +1916,9 @@ impl MetadataSnapshot {
                 || !spec.is_empty()
                     && !matches!(lstat_absent(wt, spec)?, Some(meta) if meta.kind == Kind::Dir)
             {
+                continue;
+            }
+            if !spec.is_empty() && has_git_marker(wt, spec)? {
                 continue;
             }
             let mut pending = vec![spec.clone()];
