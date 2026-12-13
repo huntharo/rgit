@@ -221,6 +221,19 @@ def continuationValue (digit value : Nat) : Val :=
   let next := 128 * (value + digit + 1)
   word (if digit < 128 ∧ next < 2^64 then next else 0)
 
+/-- A chunk must start at the cursor. Its width must reconstruct the
+following offset exactly and fit in the body. All ones is reserved. -/
+def chunkSpan (cursor start stop limit : Nat) : Val :=
+  let width := stop - cursor
+  word (if start = cursor ∧ cursor + width = stop ∧ cursor + width ≤ limit ∧ width < 2^64 - 1
+        then width else 2^64 - 1)
+
+/-- Least representable date satisfying both the commit timestamp floor
+and strict parent ordering. Zero denotes an impossible successor. -/
+def correctedDate (parent time : Nat) : Val :=
+  let date := max time (parent + 1)
+  word (if date < 2^64 then date else 0)
+
 noncomputable def returnsFourWords (p : Program) (identity : String)
     (result : Nat → Nat → Nat → Nat → Val) : Prop :=
   ∃ (id : Nat) (body : Body),
@@ -245,6 +258,8 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::bundle::capability_delimiter" bundleDelimiter ∧
     returnsByteFunction p "rust-path-v1::bundle::capability_key_byte" bundleKeyByte ∧
     returnsByteFunction p "rust-path-v1::bundle::capability_value_byte" bundleValueByte ∧
+    returnsFourWords p "rust-path-v1::commit_graph::checked_chunk_span" chunkSpan ∧
+    returnsWords p "rust-path-v1::commit_graph::checked_corrected_date" correctedDate ∧
     returnsByteFunction p "rust-path-v1::commit_graph::last_edge" terminalEdge ∧
     returnsByteFunction p "rust-path-v1::commit_graph::time_high" timeHigh ∧
     returnsByteFunction p "rust-path-v1::config::key_first_byte" configKeyFirstByte ∧

@@ -67,15 +67,17 @@ of path validation, DAG best bases, stage insertion and reftable behavior.
 
 ## Tier 2. Verify the Rust kernel with Anneal
 
-The [selected unit](../formal/anneal/README.md) contains 54 byte functions
-checked on all 256 inputs and seven arithmetic routines over unrestricted
+The [selected unit](../formal/anneal/README.md) contains 63 roots, with 54 byte functions
+checked on all 256 inputs and nine arithmetic routines over unrestricted
 u64 words. The two-word routines cover the pack delta base, biased offset
 digit, size digit placement, index entry alignment, reftable varint
-continuation and reftable restart trailer size. The four-word
-routine assembles and checks decoded pkt-line digits. The obligations
+continuation, reftable restart trailer size and corrected commit date
+(REQ-ANNEAL-731). The four-word routines check decoded pkt-line digits
+and commit-graph chunk spans (REQ-ANNEAL-730). REQ-ANNEAL-732 through
+734 cover chunk decoding and date evaluation in Rust. The obligations
 include exact return and unchanged caller memory. Typed adapters, decoder
 loops, publication planning and I/O remain outside this unit. The four
-mutation shards cover 78 changes, including at least three algorithmic
+mutation shards cover 86 changes, including at least three algorithmic
 mutations for each arithmetic routine. A dry run
 checks coverage and sites. Only Linux verification establishes acceptance or
 rejection for captured MIR.
@@ -124,7 +126,7 @@ rejection for captured MIR.
    cargo anneal inspect target/anneal-receipts/kernel.json \
      --verify-artifacts target/anneal-artifacts --require-exact-artifacts \
      --unknown-fields deny --require-untainted --require-containment \
-     --require-kernel-replay 1 --allowed-axioms Classical.choice,Quot.sound,propext
+     --require-kernel-replay 1 --allowed-axioms Quot.sound,propext
    python3 formal/anneal/check_receipt.py target/anneal-receipts/kernel.json
    ```
 
@@ -135,8 +137,8 @@ rejection for captured MIR.
    artifact digests, toolchain provenance, exclusions, assumptions, and
    deferred obligations against the ledger and PR. Require empty taints
    and no unexpected exclusions, axiom or feature admissions. Inspection requires
-   containment, at least one replay kernel and only the standard Lean axioms
-   `Classical.choice`, `Quot.sound` and `propext` in the audit. A separate check compares selected
+   containment and at least one replay kernel. Only `Quot.sound` and
+   `propext` are permitted in the MIR audit. A separate check compares selected
    body IDs, capture settings and Rust file digests to the checkout. CI must refuse
    `--allow-sorry-in-proof`, unpinned Lean, unsandboxed elaboration, assumed
    stubs and other verification relaxations. Keep baseline receipts and

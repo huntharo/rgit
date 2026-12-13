@@ -45,7 +45,7 @@ fn time_high(low: u8) -> u8 {
 
 pub fn encode(hash: HashKind, commits: &[Commit]) -> Result<Vec<u8>, KernelError> {
     let parents = positions(hash, commits)?;
-    let generations = levels(&parents, |_, level| level.min(u64::from(MAX_GENERATION)))?;
+    let generations = generation_levels(&parents)?;
     let oids: Vec<_> = commits
         .iter()
         .flat_map(|c| c.id.as_bytes().iter().copied())
@@ -186,7 +186,7 @@ pub fn decode(hash: HashKind, body: &[u8]) -> Result<Graph, KernelError> {
     if used_edges.contains(&false) {
         return Err(KernelError::InvalidGraph);
     }
-    let expected = levels(&parents, |_, n| n.min(u64::from(MAX_GENERATION)))?;
+    let expected = generation_levels(&parents)?;
     if generations
         .iter()
         .zip(expected)
@@ -262,14 +262,32 @@ fn verify_bloom(chunks: &BTreeMap<[u8; 4], &[u8]>, count: usize) -> Result<(), K
     Ok(())
 }
 
+/// The least date at least as late as the commit and strictly later than
+/// every parent. Roots have a virtual parent at zero. Zero signals overflow.
+fn checked_corrected_date(parent: u64, time: u64) -> u64 {
+    if parent < u64::MAX {
+        let next = parent + 1;
+        if time > next { time } else { next }
+    } else {
+        0
+    }
+}
+
+/// Advance from the maximum corrected parent date, or zero for a root.
+pub fn corrected_date(parent: u64, time: u64) -> Result<u64, KernelError> {
+    match checked_corrected_date(parent, time) {
+        0 => Err(KernelError::Overflow),
+        date => Ok(date),
+    }
+}
+
+fn generation_levels(parents: &[Vec<u32>]) -> Result<Vec<u64>, KernelError> {
+    // Generation v1 uses the same recurrence with no timestamp floor.
+    levels(parents, |_| 0, u64::from(MAX_GENERATION))
+}
+
 fn corrected_levels(parents: &[Vec<u32>], commits: &[Commit]) -> Result<Vec<u64>, KernelError> {
-    levels(parents, |i, level| {
-        if parents[i].is_empty() {
-            commits[i].time.max(1)
-        } else {
-            commits[i].time.max(level)
-        }
-    })
+    levels(parents, |i| commits[i].time, u64::MAX)
 }
 
 fn positions(hash: HashKind, commits: &[Commit]) -> Result<Vec<Vec<u32>>, KernelError> {
@@ -301,7 +319,8 @@ fn positions(hash: HashKind, commits: &[Commit]) -> Result<Vec<Vec<u32>>, Kernel
 /// Postorder evaluation over parent positions, independent of commit times.
 fn levels(
     parents: &[Vec<u32>],
-    level: impl Fn(usize, u64) -> u64,
+    time: impl Fn(usize) -> u64,
+    ceiling: u64,
 ) -> Result<Vec<u64>, KernelError> {
     let mut active = vec![false; parents.len()];
     let mut result = vec![0u64; parents.len()];
@@ -328,10 +347,7 @@ fn levels(
                     stack.push((p, parents[p].iter(), 0));
                 }
             } else {
-                result[*row] = level(
-                    *row,
-                    max_parent.checked_add(1).ok_or(KernelError::Overflow)?,
-                );
+                result[*row] = corrected_date(*max_parent, time(*row))?.min(ceiling);
                 active[*row] = false;
                 stack.pop();
             }
@@ -379,6 +395,29 @@ pub fn append_chunks(out: &mut Vec<u8>, chunks: &[([u8; 4], &[u8])]) {
     }
 }
 
+/// Adjacent table offsets delimit a possibly empty chunk. A real chunk
+/// starts after the table, so its length can never be the all-ones sentinel.
+fn checked_chunk_span(cursor: u64, offset: u64, end: u64, limit: u64) -> u64 {
+    if offset == cursor && offset <= end && end <= limit {
+        end - offset
+    } else {
+        u64::MAX
+    }
+}
+
+/// Validate one chunk against the previous end and checksum-free body.
+pub fn chunk_range(
+    cursor: usize,
+    offset: usize,
+    end: usize,
+    limit: usize,
+) -> Result<core::ops::Range<usize>, KernelError> {
+    match checked_chunk_span(cursor as u64, offset as u64, end as u64, limit as u64) {
+        u64::MAX => Err(KernelError::InvalidGraph),
+        _ => Ok(cursor..end),
+    }
+}
+
 fn read_chunks(
     body: &[u8],
     header: usize,
@@ -391,8 +430,9 @@ fn read_chunks(
         let id = word(body, at)?.to_be_bytes();
         let offset = usize::try_from(wide(body, at + 4)?).map_err(|_| KernelError::Overflow)?;
         let end = usize::try_from(wide(body, at + 16)?).map_err(|_| KernelError::Overflow)?;
-        let data = body.get(start..end).ok_or(KernelError::InvalidGraph)?;
-        if offset != start || id == [0; 4] || chunks.insert(id, data).is_some() {
+        let range = chunk_range(start, offset, end, body.len())?;
+        let data = body.get(range).ok_or(KernelError::InvalidGraph)?;
+        if id == [0; 4] || chunks.insert(id, data).is_some() {
             return Err(KernelError::InvalidGraph);
         }
         start = end;
@@ -432,4 +472,62 @@ fn generation_bits_do_not_change_time() {
     for byte in 0..=255 {
         assert_eq!(time_high(byte), byte % 4);
     }
+}
+
+#[test]
+fn chunk_spans_match_bounded_ranges() {
+    let edges = [0, 1, 2, 44, 45, u64::MAX - 1, u64::MAX];
+    for cursor in edges {
+        for offset in edges {
+            for end in edges {
+                for limit in edges {
+                    let expected = end
+                        .checked_sub(cursor)
+                        .filter(|_| cursor == offset && limit >= end)
+                        .unwrap_or(u64::MAX);
+                    assert_eq!(checked_chunk_span(cursor, offset, end, limit), expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn chunk_table_accepts_empty_and_rejects_bad_offsets() -> Result<(), KernelError> {
+    let mut body = vec![0; 8];
+    append_chunks(&mut body, &[(*b"OIDL", &[]), (*b"CDAT", &[1, 2])]);
+    let chunks = read_chunks(&body, 8, 2)?;
+    assert!(chunks[b"OIDL"].is_empty());
+    assert_eq!(chunks[b"CDAT"], [1, 2]);
+    for (at, offset) in [(12, 43u64), (12, 45), (24, 43), (36, 47), (36, 45)] {
+        let mut bad = body.clone();
+        bad[at..at + 8].copy_from_slice(&offset.to_be_bytes());
+        assert_eq!(read_chunks(&bad, 8, 2), Err(KernelError::InvalidGraph));
+    }
+    Ok(())
+}
+
+#[test]
+fn corrected_dates_match_wide_successors() {
+    let edges = [0, 1, 2, 1 << 34, u64::MAX - 2, u64::MAX - 1, u64::MAX];
+    for parent in edges {
+        for time in edges {
+            let expected = u128::from(time).max(u128::from(parent) + 1);
+            assert_eq!(
+                corrected_date(parent, time),
+                u64::try_from(expected).map_err(|_| KernelError::Overflow)
+            );
+        }
+    }
+    let parents = [vec![], vec![0], vec![], vec![1, 2], vec![3]];
+    let times = [0, 0, 7, 1, 12];
+    assert_eq!(generation_levels(&parents), Ok(vec![1, 2, 1, 3, 4]));
+    assert_eq!(
+        levels(&parents, |i| times[i], u64::MAX),
+        Ok(vec![1, 2, 7, 8, 12])
+    );
+    assert_eq!(
+        levels(&parents, |_| u64::MAX, u64::MAX),
+        Err(KernelError::Overflow)
+    );
 }
