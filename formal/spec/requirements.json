@@ -2157,6 +2157,24 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/signing_worktree.rs::ssh_signing_round_trips_with_git_across_object_and_reference_formats"
     },
+    "REQ-WRITE-700": {
+      "statement": "On Unix an encrypted OpenSSH key, public key file or literal selects the matching agent identity for commits and tags verifiable by rgit, Git and OpenSSH.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ssh_agent_signing.rs::agent_signs_commits_and_tags_verified_by_git_and_openssh"
+    },
+    "REQ-WRITE-701": {
+      "statement": "An unavailable agent or absent encrypted signing identity leaves the index, object count, branch and tag unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ssh_agent_signing.rs::unavailable_encrypted_identity_refuses_before_writes"
+    },
+    "REQ-WRITE-702": {
+      "statement": "The SSH agent exchange rejects every truncated prefix of the reference identity and signature replies and reproduces the complete OpenSSH signature.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/signing/agent.rs::agent_exchange_matches_openssh_and_rejects_every_truncation"
+    },
     "REQ-OBJ-376": {
       "statement": "Only the low byte one is accepted in a zero-extended SSHSIG version field.",
       "tier": "anneal_mir",

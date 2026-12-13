@@ -2351,7 +2351,7 @@ lines and normalizes whitespace. `--cleanup=whitespace` keeps comments.
 final newline on an unsigned annotation. A stopped merge retains its
 prepared message.
 
-## Object signatures and linked worktree lifecycle (PWR-375, PWR-447)
+## Object signatures and linked worktree lifecycle (PWR-375, PWR-447, PWR-655)
 
 `commit -S[<key>]` and `--gpg-sign[=<key>]` sign the commit or amended
 commit when `gpg.format=ssh`. `commit.gpgSign` enables the same behavior
@@ -2359,11 +2359,28 @@ without a flag. `--no-gpg-sign` overrides the setting. Pass `-a` with
 the signing flag to stage tracked changes and sign the resulting commit.
 `tag -s`, `--sign` and `-u <keyid>` sign an annotation. `tag.gpgSign` and
 `tag.forceSignAnnotated` apply to configured tag creation. `--no-sign`
-disables signing. A requested signature needs an unencrypted OpenSSH private
-key. Relative key and trust-file paths start at the worktree root or the bare
-Git directory. Literal public keys, agents, encrypted keys, certificate
-authorities and a configured SSH revocation file are refused at the
-applicable SSH signing or verification boundary.
+disables signing.
+
+With `gpg.format=ssh`, set `user.signingKey` or pass an explicit key.
+An unencrypted OpenSSH private key signs locally on all platforms.
+Relative key and trust-file paths start at the worktree root or the bare
+Git directory. On Unix, rgit can also select an identity from the
+agent at `SSH_AUTH_SOCK` using any of these key forms.
+
+- An OpenSSH public key file such as `~/.ssh/id_ed25519.pub`.
+- A literal public key such as `key::ssh-ed25519 <base64>`.
+- An encrypted OpenSSH private key file such as `~/.ssh/id_ed25519`.
+  rgit reads the public key from the `openssh-key-v1` header without
+  decrypting the file or looking for a sibling `.pub` file.
+
+The agent must already list the exact key. If necessary, check
+`SSH_AUTH_SOCK` and run `ssh-add ~/.ssh/id_ed25519` with your private key.
+rgit does not prompt for a passphrase, load keys from Keychain, or run
+external SSH programs for signing. It requests RSA-SHA2-512 for RSA keys,
+accepts RSA-SHA2-512 and RSA-SHA2-256 signatures, and verifies each
+agent response before using it. Agent signing is
+unsupported on non-Unix platforms. SSH verification is independent of the
+agent and refuses certificate authorities and a configured revocation file.
 
 `gpg.format=openpgp` uses `gpg` by default, with `gpg.program` and
 `gpg.openpgp.program` as aliases. `gpg.format=x509` uses `gpgsm` or
