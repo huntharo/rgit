@@ -21,6 +21,16 @@ use super::{
     switch::{Checkout, IndexSnapshot, Leaf, Tree, encode_index_with, entry, validate_names},
 };
 
+#[derive(Default)]
+pub struct ReadTreeOptions<'a> {
+    pub update_worktree: bool,
+    pub dry_run: bool,
+    pub recursive: bool,
+    pub no_sparse_checkout: bool,
+    /// A worktree-relative alternate index, or an index directly inside .git.
+    pub index_file: Option<&'a [u8]>,
+}
+
 pub enum ReadTreeMode<'a> {
     Replace,
     Empty,
@@ -62,6 +72,14 @@ pub struct UpdateIndexOptions {
     pub version: Option<u8>,
     pub split: crate::SplitRequest,
     pub untracked: crate::UntrackedRequest,
+}
+
+#[derive(Default)]
+pub struct RefreshOptions {
+    pub really: bool,
+    pub ignore_missing: bool,
+    pub ignore_submodules: bool,
+    pub unmerged: bool,
 }
 
 pub enum RefreshIssue {
@@ -144,9 +162,35 @@ impl Repository {
         dry_run: bool,
         recursive: bool,
     ) -> Result<(), Error> {
+        self.read_tree_with_options(
+            mode,
+            revisions,
+            ReadTreeOptions {
+                update_worktree,
+                dry_run,
+                recursive,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn read_tree_with_options(
+        &self,
+        mode: ReadTreeMode<'_>,
+        revisions: &[Vec<u8>],
+        options: ReadTreeOptions<'_>,
+    ) -> Result<(), Error> {
+        let ReadTreeOptions {
+            update_worktree,
+            dry_run,
+            recursive,
+            no_sparse_checkout,
+            index_file,
+        } = options;
         let valid_count = match mode {
+            ReadTreeMode::Replace => !revisions.is_empty(),
             ReadTreeMode::Empty => revisions.is_empty(),
-            ReadTreeMode::Merge => (1..=3).contains(&revisions.len()),
+            ReadTreeMode::Merge => (1..=8).contains(&revisions.len()),
             _ => revisions.len() == 1,
         };
         if !valid_count
@@ -156,7 +200,33 @@ impl Repository {
         }
         let anchors = RefAnchors::open(self)?;
         let local = local(self, &anchors)?;
-        let (snapshot, state) = snapshot(self, &anchors.git)?;
+        let (index_root, index_name) = match index_file {
+            None | Some(b".git/index") => (&anchors.git, b"index".as_slice()),
+            Some(path) => {
+                if update_worktree || !matches!(mode, ReadTreeMode::Replace | ReadTreeMode::Empty) {
+                    return Err(Error::UnsupportedCapability(
+                        "alternate index merge or checkout",
+                    ));
+                }
+                if let Some(name) = path.strip_prefix(b".git/") {
+                    validate_path(name)?;
+                    if name.contains(&b'/') || name.ends_with(b".lock") {
+                        return Err(Error::InvalidPath(path.to_vec()));
+                    }
+                    (&anchors.git, name)
+                } else {
+                    validate_path(path)?;
+                    (local.workdir()?, path)
+                }
+            }
+        };
+        let snapshot = IndexSnapshot::read_at(index_root, index_name)?;
+        let sparse = super::sparse_checkout::SparseWorking::open(self, &anchors.git)?;
+        let state = decode_snapshot(
+            self,
+            &snapshot,
+            matches!(mode, ReadTreeMode::Replace | ReadTreeMode::Empty),
+        )?;
         if matches!(mode, ReadTreeMode::Merge | ReadTreeMode::Prefix(_))
             && state.entries.iter().any(|row| row.stage != 0)
         {
@@ -206,7 +276,42 @@ impl Repository {
                 .filter(|row| row.stage == 0)
                 .map(|row| row.path.as_slice()),
         )?;
+        // An index-only merge still checks tracked content before discarding
+        // the index version. A missing file may be carried through the merge.
+        if matches!(mode, ReadTreeMode::Merge) && !update_worktree && self.work_dir().is_some() {
+            let tracked = entries(&state);
+            let mut reader =
+                WorktreeRead::new(self, local.workdir()?, &anchors.common, &tracked, [])?;
+            for row in &tracked {
+                if next
+                    .get(&(row.path.clone(), 0))
+                    .is_none_or(|new| new.id != row.id || new.mode != row.mode)
+                    && let Some((code, _)) = reader.change(row)?
+                    && code != b'D'
+                {
+                    return Err(WorkflowError::ChangedPath(row.path.clone()).into());
+                }
+            }
+        }
+        if update_worktree && let Some(sparse) = &sparse {
+            let mut rules = sparse.rules()?;
+            if !no_sparse_checkout {
+                for row in next.values_mut() {
+                    row.skip_worktree = row.stage == 0 && !rules.includes(&row.path)?;
+                }
+            }
+            for row in &state.entries {
+                if row.skip_worktree {
+                    before.remove(&row.path);
+                }
+            }
+        }
         let mut verified = BTreeSet::new();
+        objects.prefetch(
+            next.values()
+                .filter(|row| row.mode != 0o160000 && !row.intent_to_add)
+                .map(|row| row.id),
+        )?;
         for row in next.values() {
             if row.mode != 0o160000 && !row.intent_to_add && verified.insert(row.id) {
                 self.require_kind(&anchors, row.id, ObjectKind::Blob)?;
@@ -218,7 +323,7 @@ impl Repository {
         let checkout = if update_worktree {
             self.inspection_execution_policy()?;
             let wt = local.workdir()?;
-            let mut after = stage_zero(next.values());
+            let mut after = stage_zero(next.values().filter(|row| !row.skip_worktree));
             for row in next.values().filter(|row| row.stage != 0) {
                 if let Some(ours) = before.get(&row.path) {
                     after.insert(row.path.clone(), *ours);
@@ -236,7 +341,9 @@ impl Repository {
             }
             if state.entries.iter().any(|row| {
                 affected.contains(&row.path)
-                    && (row.assume_valid || row.skip_worktree || row.intent_to_add)
+                    && (row.assume_valid
+                        || (row.skip_worktree && sparse.is_none())
+                        || row.intent_to_add)
             }) {
                 return Err(Error::UnsupportedCapability(
                     "checkout of special index entries",
@@ -267,15 +374,15 @@ impl Repository {
             crate::UntrackedRequest::Config,
         )?;
         failpoint("read-tree.before-lock")?;
-        let lock = prepare(&anchors.git, &snapshot, &bytes)?;
+        let lock = prepare(index_root, &snapshot, &bytes)?;
         failpoint("read-tree.before-worktree")?;
-        confirm(&anchors.git, &snapshot, &lock)?;
+        confirm(index_root, &snapshot, &lock)?;
         if let Some((wt, checkout, donors, children, reset)) = checkout {
             super::submodule::project_children(&children, reset)?;
             checkout.apply(wt, donors.as_ref())?;
             let finish = || {
                 failpoint("read-tree.after-worktree")?;
-                confirm(&anchors.git, &snapshot, &lock)?;
+                confirm(index_root, &snapshot, &lock)?;
                 lock.publish_synced()
             };
             finish().map_err(|source| WorkflowError::Interrupted {
@@ -295,6 +402,16 @@ impl Repository {
     /// With --really-refresh also check assume-unchanged paths and revoke
     /// that promise if the worktree no longer matches the index.
     pub fn refresh_index_with_assumed(&self, really: bool) -> Result<Vec<RefreshIssue>, Error> {
+        self.refresh_index_with_options(RefreshOptions {
+            really,
+            ..Default::default()
+        })
+    }
+
+    pub fn refresh_index_with_options(
+        &self,
+        options: RefreshOptions,
+    ) -> Result<Vec<RefreshIssue>, Error> {
         let anchors = RefAnchors::open(self)?;
         let local = local(self, &anchors)?;
         let (snapshot, mut state) = snapshot(self, &anchors.git)?;
@@ -308,17 +425,37 @@ impl Repository {
         let mut changed = false;
         for (row, tracked) in state.entries.iter_mut().zip(&tracked) {
             if row.stage != 0 {
-                if !matches!(issues.last(), Some(RefreshIssue::NeedsMerge(path)) if *path == row.path)
+                if !options.unmerged
+                    && !matches!(issues.last(), Some(RefreshIssue::NeedsMerge(path)) if *path == row.path)
                 {
                     issues.push(RefreshIssue::NeedsMerge(row.path.clone()));
                 }
                 continue;
             }
-            if row.skip_worktree || (row.assume_valid && !really) {
+            if row.skip_worktree
+                || (row.assume_valid && !options.really)
+                || (row.mode == 0o160000 && options.ignore_submodules)
+            {
                 continue;
             }
             if row.mode == 0o160000 {
-                return Err(Error::UnsupportedCapability("refresh of a gitlink"));
+                let wt = local.workdir()?;
+                let clean = match wt.lstat(&row.path)?.map(|meta| meta.kind) {
+                    None => options.ignore_missing,
+                    Some(crate::fsx::Kind::Dir) => {
+                        match crate::submodule::open_child(wt, &anchors.common, &row.path)? {
+                            None => true,
+                            Some(child) => {
+                                child.inner.head_id()?.is_none_or(|id| id == row.id.oid())
+                            }
+                        }
+                    }
+                    Some(_) => false,
+                };
+                if !clean {
+                    issues.push(RefreshIssue::NeedsUpdate(row.path.clone()));
+                }
+                continue;
             }
             match reader.version_with_stat(tracked, true)? {
                 Some((version, stat))
@@ -327,6 +464,7 @@ impl Repository {
                     changed |= row.stat != stat;
                     row.stat = stat;
                 }
+                None if options.ignore_missing => continue,
                 _ => {
                     changed |= row.assume_valid;
                     row.assume_valid = false;
@@ -689,7 +827,19 @@ pub(super) fn snapshot(
         }
     }
     let snapshot = IndexSnapshot::read(git)?;
-    let mut state = match snapshot.bytes() {
+    let state = decode_snapshot(repo, &snapshot, false)?;
+    Ok((snapshot, state))
+}
+
+fn decode_snapshot(
+    repo: &Repository,
+    snapshot: &IndexSnapshot,
+    allow_empty: bool,
+) -> Result<IndexState, Error> {
+    let bytes = snapshot
+        .bytes()
+        .filter(|data| !allow_empty || !data.is_empty());
+    let mut state = match bytes {
         Some(bytes) => repo.decode_index(bytes, snapshot.modified())?,
         None => IndexState {
             fsmonitor: None,
@@ -701,8 +851,8 @@ pub(super) fn snapshot(
             modified: SystemTime::UNIX_EPOCH,
         },
     };
-    state.version = repo.index_write_version(snapshot.bytes())?;
-    Ok((snapshot, state))
+    state.version = repo.index_write_version(bytes)?;
+    Ok(state)
 }
 
 fn tree_prefix(prefix: &[u8]) -> Result<&[u8], Error> {
@@ -759,7 +909,11 @@ fn read_rows(
     match (mode, trees) {
         (ReadTreeMode::Empty, []) => {}
         (ReadTreeMode::Prefix(prefix), [tree]) => {
-            let prefix = tree_prefix(prefix)?;
+            let prefix = if prefix.is_empty() {
+                *prefix
+            } else {
+                tree_prefix(prefix)?
+            };
             for (path, &leaf) in before {
                 add_stage(&mut rows, path, leaf, 0);
             }
@@ -787,28 +941,35 @@ fn read_rows(
                 }
             }
         }
-        (ReadTreeMode::Merge, [base, ours, theirs]) => {
-            let paths: BTreeSet<_> = before
-                .keys()
-                .chain(base.keys())
-                .chain(ours.keys())
-                .chain(theirs.keys())
-                .collect();
-            // A file can look trivially deleted when the opposite tree
-            // actually replaced it with a directory. Detect these prefixes
-            // before reducing the three stages to individual leaf changes.
-            let clashes = file_directory_conflicts(
-                base.keys()
-                    .chain(ours.keys())
-                    .chain(theirs.keys())
-                    .map(Vec::as_slice),
-            );
+        (ReadTreeMode::Merge, [bases @ .., ours, theirs]) if !bases.is_empty() => {
+            let tree_paths = || trees.iter().flat_map(|tree| tree.keys());
+            let paths: BTreeSet<_> = before.keys().chain(tree_paths()).collect();
+            // Detect directory replacements before reducing paths to leaves.
+            let clashes = file_directory_conflicts(tree_paths().map(Vec::as_slice));
             for path in paths {
-                let stages = Stages {
-                    base: base.get(path).copied(),
-                    ours: ours.get(path).copied(),
-                    theirs: theirs.get(path).copied(),
+                let ours = ours.get(path).copied();
+                let theirs = theirs.get(path).copied();
+                let matches = |side| bases.iter().any(|base| base.get(path).copied() == side);
+                let (our_match, their_match) = (matches(ours), matches(theirs));
+                // Either side can match any common ancestor. If both match
+                // distinct ancestors, there is no unique stage-one version.
+                let base = match (our_match, their_match) {
+                    (true, false) => ours,
+                    (false, true) => theirs,
+                    (true, true) => None,
+                    (false, false) => bases.iter().find_map(|tree| tree.get(path).copied()),
                 };
+                let stages = Stages { base, ours, theirs };
+                // A staged copy of the incoming side already incorporates
+                // the only change when our side still matches the base.
+                if our_match
+                    && !their_match
+                    && let Some(leaf) = theirs
+                    && before.get(path) == Some(&leaf)
+                {
+                    add_stage(&mut rows, path, leaf, 0);
+                    continue;
+                }
                 if before
                     .get(path)
                     .is_some_and(|leaf| Some(*leaf) != stages.ours)
@@ -817,13 +978,14 @@ fn read_rows(
                 }
                 let blocked = clashes.contains(path.as_slice())
                     || super::branch::parents(path).any(|parent| clashes.contains(parent));
-                let trivial = if blocked {
-                    stages.ours.is_some() && stages.ours == stages.theirs
-                } else {
-                    stages.ours == stages.theirs
-                        || stages.base == stages.ours
-                        || stages.base == stages.theirs
-                };
+                let trivial = (ours.is_some() && ours == theirs)
+                    || (!blocked
+                        && our_match != their_match
+                        && if our_match {
+                            theirs.is_some()
+                        } else {
+                            ours.is_some()
+                        });
                 if trivial && let EntryPlan::Resolved(leaf) = resolve_entry(stages) {
                     if let Some(leaf) = leaf {
                         add_stage(&mut rows, path, leaf, 0);
@@ -834,6 +996,13 @@ fn read_rows(
                             add_stage(&mut rows, path, leaf, stage);
                         }
                     }
+                }
+            }
+        }
+        (ReadTreeMode::Replace, trees) => {
+            for tree in trees {
+                for (path, &leaf) in tree {
+                    add_stage(&mut rows, path, leaf, 0);
                 }
             }
         }
@@ -866,7 +1035,7 @@ fn prepare<'a>(
     snapshot: &IndexSnapshot,
     bytes: &[u8],
 ) -> Result<LockFile<'a>, Error> {
-    let mut lock = LockFile::acquire_at(git, b"index")?;
+    let mut lock = LockFile::acquire_at(git, &snapshot.name)?;
     snapshot.confirm(git)?;
     lock.write_all(bytes)?;
     lock.sync_content()?;
@@ -930,6 +1099,7 @@ pub struct CheckoutIndexOptions<'a> {
     pub force: bool,
     pub refresh: bool,
     pub no_create: bool,
+    pub ignore_skip_worktree_bits: bool,
     pub temporary: bool,
     pub stage: CheckoutIndexStage,
     pub prefix: &'a [u8],
@@ -963,9 +1133,15 @@ impl Repository {
         check_object_store(&anchors.common)?;
         let local = local(self, &anchors)?;
         let wt = local.workdir()?;
-        let (snapshot, mut state) = snapshot(self, &anchors.git)?;
+        let snapshot = IndexSnapshot::read(&anchors.git)?;
+        let mut state = snapshot.decode_for_projection(&local, true)?;
         let temporary = options.temporary || matches!(options.stage, CheckoutIndexStage::All);
         let refresh = options.refresh && options.prefix.is_empty() && !temporary;
+        if refresh && self.config_bool("index.sparse")? == Some(true) {
+            return Err(Error::UnsupportedCapability(
+                "checkout-index refresh of sparse index",
+            ));
+        }
         let index_policy = refresh
             .then(|| crate::index_ext::policy::IndexPolicy::read(&self.inner))
             .transpose()?;
@@ -1246,7 +1422,7 @@ fn checkout_index_rows<'a>(
                 group
                     .iter()
                     .filter(stage)
-                    .filter(|row| !row.skip_worktree)
+                    .filter(|row| options.ignore_skip_worktree_bits || !row.skip_worktree)
                     .collect()
             })
             .collect();
@@ -1256,7 +1432,7 @@ fn checkout_index_rows<'a>(
         let first = rows.partition_point(|row| row.path < *path);
         let group = &rows[first..];
         let group = &group[..group.partition_point(|row| row.path == *path)];
-        let selected: Vec<_> = group.iter().filter(stage).filter(|row| !row.skip_worktree).collect();
+        let selected: Vec<_> = group.iter().filter(stage).filter(|row| options.ignore_skip_worktree_bits || !row.skip_worktree).collect();
         let shown = BStr::new(checkout_relative(path, options.cwd));
         if group.is_empty() {
             outcome.issues.push(format!("git checkout-index: {shown} is not in the cache"));

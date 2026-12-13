@@ -31,7 +31,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit -C <directory> merge-base --is-ancestor <left> <right>` | No stdout; exits 0 if left is an ancestor of right, 1 otherwise. Errors exit 128. |
 | `rgit -C <directory> rev-list [--count] <revisions>...` | List or count selected reachable commits. See [history search](#history-search-and-patch-equivalence). |
 | `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
-| `rgit add [-n] [-u\|-A] [-f] [--renormalize] [--pathspec-from-file=<file> [--pathspec-file-nul]] [--] [<pathspec>...]` | Stage files or directories selected by [pathspecs](#pathspecs) relative to `-C`. With no path arguments, `-u` stages tracked changes and `-A` also stages untracked paths throughout the repository. `-f` includes ignored paths. Explicit ignored paths exit 1. `--renormalize` restages tracked paths through the current clean conversion, including CRLF text that `-u` would keep; like C Git it needs a pathspec unless `-u` is given. `--pathspec-from-file` reads one pathspec per line (C-quoted lines are decoded, a CR before LF is dropped; `-` is standard input) or NUL-separated names with `--pathspec-file-nul`, and refuses pathspec arguments, `-p` and empty entries as C Git does. |
+| `rgit add [-n] [-N] [-u\|-A] [-f] [--renormalize] [--pathspec-from-file=<file> [--pathspec-file-nul]] [--] [<pathspec>...]` | Stage files or directories selected by [pathspecs](#pathspecs) relative to `-C`. `-N` records new paths as intent-to-add without staging their contents. With no path arguments, `-u` stages tracked changes and `-A` also stages untracked paths throughout the repository. `-f` includes ignored paths. Explicit ignored paths exit 1. `--renormalize` restages tracked paths through the current clean conversion, including CRLF text that `-u` would keep; like C Git it needs a pathspec unless `-u` is given. `--pathspec-from-file` reads one pathspec per line (C-quoted lines are decoded, a CR before LF is dropped; `-` is standard input) or NUL-separated names with `--pathspec-file-nul`, and refuses pathspec arguments, `-p` and empty entries as C Git does. |
 | `rgit commit [-q] [-a/--all] [-m <message>...] [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. `-a` also stages tracked modifications and deletions. Without a message, use the configured editor. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
 | `rgit -C <directory> merge [--ff\|--no-ff\|--ff-only] [-s ours] [-X <option>]... [--squash] [--no-commit] [--allow-unrelated-histories] [--log[=<n>]] [-m <message>\|-F <file>] <revision>...` | Integrate commits. The default fast-forwards when possible and otherwise creates a merge. See [merge strategies](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483). |
 | `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` / `merge --quit` | Commit the resolved index, restore the original checkout, or forget a stopped rgit merge while preserving the index and worktree. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
@@ -482,14 +482,14 @@ plumbing commands use raw object bytes and bypass checkout conversion.
 | `merge-tree --write-tree [--merge-base=<commit>] [--allow-unrelated-histories] [--name-only] [--[no-]messages] [-z] <branch1> <branch2>` | Merge two commit trees in memory. Print the resulting tree ID and exit 0 for a clean merge or emit conflict stages or names and exit 1 for conflicts. Conflicted text is stored with markers. Paths added under a directory the other side renamed follow `merge.directoryRenames` as `merge` does. Loose blobs and trees are the only writes, including in bare repositories. |
 | `range-diff (<base> <rev1> <rev2>\|<range1> <range2>\|<rev1>...<rev2>)` | Compare non-merge commits as two patch series. Print corresponding, changed, removed and added commits and byte-preserving inner diffs. |
 | `write-tree [--missing-ok] [--prefix=<subpath>/]` | Store the staged tree or subtree and print its ID. Refuse unmerged entries. Validate referenced blobs unless missing objects were explicitly allowed. |
-| `read-tree [--recurse-submodules] [-n\|--dry-run] [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and three-tree conflict stages. `-u` projects a merge, prefix or reset into the worktree. Dry runs validate obstructions without publishing an index or worktree changes. |
-| `update-index [--add] [--remove] [--force-remove] [--cacheinfo <mode>,<oid>,<path>] [--chmod=+x\|-x] [--[no-]skip-worktree] [--[no-]assume-unchanged] [--] [<path>...]` | Batch literal path edits, cache entries and per-path flags in one index publication. Cache entries require present blob objects except for gitlinks. A nested repository with a directory or a gitfile pointing into the common modules directory stages its HEAD as mode 160000. |
+| `read-tree [--recurse-submodules] [--no-sparse-checkout] [-n\|--dry-run] [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and conflict stages with up to six merge bases. `-u` projects a merge, prefix or reset into the worktree. Dry runs validate obstructions without publishing an index or worktree changes. |
+| `update-index [--verbose] [--add] [--remove] [--force-remove] [--cacheinfo <mode>,<oid>,<path>] [--chmod=+x\|-x] [--[no-]skip-worktree] [--[no-]assume-unchanged] [--] [<path>...]` | Batch literal path edits, cache entries and per-path flags in one index publication. Cache entries require present blob objects except for gitlinks. A nested repository with a directory or a gitfile pointing into the common modules directory stages its HEAD as mode 160000. |
 | `update-index [-z] --index-info` | Apply a stream of cache records, removals and numbered conflict stages in one index publication. New staged blobs must exist. Newline-delimited input accepts C-quoted paths. NUL-delimited input uses literal path bytes. |
 | `update-index [--[no-]split-index] [--untracked-cache\|--no-untracked-cache\|--force-untracked-cache]` | Write the index as a split index with a fresh shared base, as a complete index, or with an empty or no untracked cache. The last cache option wins. A request against `core.splitIndex` or `core.untrackedCache` prints Git's warning. |
 | `update-index --test-untracked-cache` | Probe that directory modification times change on create, delete and rmdir inside the worktree, print Git's `Testing mtime in '<worktree>' ...... OK` report, and exit 1 when a check fails. The index is not written. |
 | `update-index --show-index-version` | Print the stored format version, or zero for an absent index. |
 | `rev-parse --shared-index-path` | Print the verified split-index base path, or nothing for a complete index. |
-| `update-index --refresh\|--really-refresh` | Recheck tracked bytes before refreshing clean entries' cached stat data. Reports dirty or unmerged paths and exits 1 when those paths remain. The staged object IDs and modes are preserved. A dirty entry with a racy timestamp gets a zero cached size when rewriting the index. `--really-refresh` checks assume-unchanged paths and clears the flag for dirty paths. |
+| `update-index [--ignore-missing] [--unmerged] [--ignore-submodules] --refresh\|--really-refresh` | Recheck tracked bytes before refreshing clean entries' cached stat data. Reports dirty or unmerged paths and exits 1 when those paths remain. The staged object IDs and modes are preserved. A dirty entry with a racy timestamp gets a zero cached size when rewriting the index. `--really-refresh` checks assume-unchanged paths and clears the flag for dirty paths. |
 | `diff-tree [-r] [--root] [--no-commit-id] [--raw\|--name-only\|--name-status] [--numstat] [--stat] [-z] [--quiet\|--exit-code] [-M[<n>]] [--stdin] [<tree-ish> [<tree-ish>]] [-- <paths>...]` | Compare trees or a commit and its single parent. With `--stdin`, accept commit IDs, a commit ID with a replacement parent, or pairs of tree IDs. |
 | `diff-index [--cached] [--raw\|--name-only\|--name-status] [--numstat] [--stat] [-z] [--quiet\|--exit-code] <tree-ish> [-- <paths>...]` | Compare a tree with the index or tracked worktree files. |
 | `diff-files [--raw\|--name-only\|--name-status] [--numstat] [--stat] [-z] [--quiet\|--exit-code] [-- <paths>...]` | Compare the index with tracked worktree files. |
@@ -545,9 +545,25 @@ files. Reset permits an already materialized target with matching content.
 At process interruption the index is wholly old or new, and some worktree
 leaves may already be updated. Clear only a lock known to belong to the
 interrupted process and repeat `read-tree --reset -u <tree-ish>` against the
-desired tree. Sparse indexes and unsupported checkout conversions are
-refused here. Split indexes are read and written as described in [split
+desired tree. With sparse checkout enabled, a worktree update applies
+the active patterns to stage-zero entries. `--no-sparse-checkout` bypasses
+that recomputation and can leave unchanged skipped paths absent. A read-tree rewrite can expand a sparse
+index to full entries. `checkout-index --ignore-skip-worktree-bits` can
+materialize excluded paths. Refreshing a compressed sparse index through
+checkout-index and unsupported checkout conversions remain unavailable. Split indexes are read and written as described in [split
 index and untracked cache](#split-index-and-untracked-cache).
+
+A hard reset keeps the assume-unchanged flag for an unchanged staged
+object. When the target changes that object, rgit verifies the worktree
+preimage before replacing it and clears the flag on the new entry.
+
+For replacement and empty reads, `read-tree` accepts a missing or empty
+`GIT_INDEX_FILE` under the worktree or directly in its Git directory. It
+locks and compares that file independently. Alternate-index merges and
+worktree updates are refused. This support is specific to read-tree.
+Repositories using `extensions.compatObjectFormat` remain unsupported.
+Index writers require valid object IDs even when Git's test-only null-ID
+override is set.
 
 ## Split index and untracked cache
 
@@ -835,8 +851,10 @@ unchanged). This follows the objects-before-names rule.
   rgit refuses the whole call), symlinked parents, explicitly named special
   files (FIFOs/sockets found while walking a directory are skipped), nested
   repositories and gitlinks, skip-worktree and assume-unchanged entries,
-  conflicted entries, and case-fold or Unicode-normalization spelling
+  and case-fold or Unicode-normalization spelling
   collisions when `core.ignorecase`/`core.precomposeunicode` is set.
+  CLI `add` with an explicit pathspec can resolve plumbing-created conflict
+  stages. The library's default `AddOptions` still refuses them.
 - Content: unsupported or malformed encodings, irreversible line-ending
   conversion with `core.safecrlf=true`, and executable filters outside the CLI
   launch policy.
@@ -2189,6 +2207,8 @@ boundaries are `update-index.before-publish`,
 
 | Invocation | Contract |
 | --- | --- |
+| `ls-files [--deduplicate] [--error-unmatch] [--with-tree=<tree-ish>] [--exclude-per-directory=<name>]` | Collapse repeated plain names, report unmatched includes after printing matches, add historical names without replacing current rows, or read a per-directory exclusion file. Tree overlays cannot be combined with stage, unmerged or recursive submodule output. |
+| `ls-files [--format=<format>] [--debug] [--resolve-undo]` | Format object mode, name, type, size (including padded size), stage, path, EOL data and attributes. Debug adds stat fields. Resolve-undo lists saved conflict stages separately and cannot be combined with format. |
 | `ls-files [-c] [-o] [-i] [-m] [-d] [-u] [-k] [-s] [-t\|-v] [--exclude-standard] [-x <pattern>]... [-X <file>]... [--directory [--no-empty-directory]] [--full-name] [--abbrev[=<n>]] [-z] [--eol] [<pathspec>...]` | Others, then killed paths, then index rows (cached, deleted, modified). `-t` tags rows `?`, `K`, `H`, `M` (unmerged), `S` (skip-worktree), `R` (deleted) and `C` (modified); `-v` lowercases tags of assume-unchanged entries. Paths display relative to the `-C` directory unless `--full-name`. `-i` needs `-o` or `-c` and an exclude source, with C Git's diagnostics. |
 | `cherry-pick\|revert [-n\|--no-commit] [-m\|--mainline <n>] <commit>...` | A merge needs `-m`; `-m <n>` diffs against parent `n`. A non-merge or root commit accepts only `-m 1`. A missing `-m` or parent reports C Git's `error:`/`fatal: <command> failed` lines and exits 128. `revert -m` of a merge adds C Git's "reversing changes made to <parent>" text. Without `--empty`, a pick whose result equals `HEAD` is dropped without a commit and exits 0, as rebase does; C Git stops with "The previous cherry-pick is now empty" and exits 1. `cherry-pick --empty=drop\|keep\|stop` matches C Git (see [empty replays](#empty-replays-pwr-599)); an unknown value exits 129, and `revert` has no `--empty`. |
 | `merge-base [-a] <commit> <commit>...` | Best common ancestors of the first commit and a hypothetical merge of the others. |

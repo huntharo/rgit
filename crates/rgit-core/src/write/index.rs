@@ -45,6 +45,10 @@ pub struct AddOutcome {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AddOptions {
+    /// Stage only an empty-blob placeholder for each new path.
+    pub intent_to_add: bool,
+    /// Permit explicit resolution of conflicts created by plumbing commands.
+    pub resolve_unmerged: bool,
     pub update: bool,
     pub all: bool,
     pub force: bool,
@@ -154,6 +158,7 @@ fn refuse(refusal: AddRefusal) -> Error {
 
 #[derive(Clone, Copy)]
 struct AddConfig {
+    intent_to_add: bool,
     /// `core.symlinks=false` (the C Git default on Windows) only matters for
     /// tracked links represented by plain files containing the target text.
     symlinks: bool,
@@ -327,6 +332,7 @@ impl Repository {
         }
         config.tracked_only = update;
         config.force = options.force;
+        config.intent_to_add = options.intent_to_add;
         config.renormalize = options.renormalize;
         // Every root is opened before the first mutation; all worktree, Git
         // directory and object access below is relative to these handles.
@@ -340,7 +346,8 @@ impl Repository {
         };
         super::object::check_object_store(anchors.common)?;
         config.resolve_conflicts = super::am::resolving(self, anchors.git)?
-            || super::merge::can_stage_resolution(self, anchors.git)?;
+            || super::merge::can_stage_resolution(self, anchors.git)?
+            || options.resolve_unmerged;
         let sparse = super::sparse_checkout::SparseWorking::open(self, &git)?;
         let selection = AddSelection {
             paths: &pathspecs,
@@ -432,6 +439,7 @@ impl Repository {
             ignorecase: flag("core.ignoreCase", false)?,
             precompose: flag("core.precomposeUnicode", false)?,
             conversion: ConversionConfig::read(&self.inner)?,
+            intent_to_add: false,
             resolve_conflicts: false,
             tracked_only: false,
             force: false,
@@ -508,7 +516,11 @@ impl Repository {
                     if self.object_is_durable(anchors.common, &id)? {
                         continue;
                     }
-                    let data = blob.read(anchors.worktree, hash)?;
+                    let data = if config.intent_to_add {
+                        std::borrow::Cow::Borrowed(&[][..])
+                    } else {
+                        blob.read(anchors.worktree, hash)?
+                    };
                     if super::hash_object(hash, ObjectKind::Blob, &data)? != id {
                         return Err(refuse(AddRefusal::ChangedWhileReading(blob.path.clone())));
                     }
@@ -660,6 +672,9 @@ impl Repository {
         let mut filter_bytes = 0usize;
         for path in selected.iter().chain(fresh.iter()) {
             let is_tracked = selected.contains(path);
+            if config.intent_to_add && is_tracked {
+                continue;
+            }
             let probe = probe_path(wt, path, is_tracked)?;
             let Some(kind) = probe else {
                 changes.insert(path.clone(), Change::Remove);
@@ -680,6 +695,25 @@ impl Repository {
                     file_mode(config, existing, executable)
                 }
             };
+            if config.intent_to_add {
+                let executable = wt
+                    .lstat(path)?
+                    .is_some_and(|meta| matches!(meta.kind, Kind::File { executable: true }));
+                changes.insert(
+                    path.clone(),
+                    Change::Stage {
+                        mode: index_mode(executable),
+                        id: super::hash_object(state.hash, ObjectKind::Blob, &[])?,
+                        stat: Stat::default(),
+                        symlink,
+                        conversion: Conversion::IDENTITY,
+                        keep_crlf: false,
+                        filtered: None,
+                        stream: false,
+                    },
+                );
+                continue;
+            }
             let mut attributes = BTreeMap::new();
             let conversion = if link_mode {
                 Conversion::IDENTITY
@@ -855,7 +889,12 @@ impl Repository {
                 version != Some(state.version) && (version == Some(4) || state.version != 2)
             });
         if changed {
-            apply_changes(&mut state, &changes, snapshot.is_some());
+            apply_changes(
+                &mut state,
+                &changes,
+                snapshot.is_some(),
+                config.intent_to_add,
+            );
         }
         let blobs = changes
             .into_iter()
@@ -996,7 +1035,12 @@ impl Repository {
     }
 }
 
-fn apply_changes(state: &mut IndexState, changes: &BTreeMap<Vec<u8>, Change>, had_index: bool) {
+fn apply_changes(
+    state: &mut IndexState,
+    changes: &BTreeMap<Vec<u8>, Change>,
+    had_index: bool,
+    intent_to_add: bool,
+) {
     smudge_racy_entries(state, had_index);
     state
         .entries
@@ -1011,7 +1055,7 @@ fn apply_changes(state: &mut IndexState, changes: &BTreeMap<Vec<u8>, Change>, ha
                 stage: 0,
                 assume_valid: false,
                 skip_worktree: false,
-                intent_to_add: false,
+                intent_to_add,
             });
         }
     }

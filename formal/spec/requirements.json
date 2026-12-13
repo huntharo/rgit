@@ -4539,6 +4539,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::long_status_unmerged_kinds_and_hints_match_git"
     },
+    "REQ-IDX-700": {
+      "statement": "Three-tree read-tree retains numbered stages for a deletion and accepts a staged copy of the incoming change.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p1_matrix.rs::three_way_delete_preserves_stages_and_incoming_match"
+    },
+    "REQ-IDX-701": {
+      "statement": "An index-only two-tree merge rejects a dirty replacement and preserves unrelated staged changes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p1_matrix.rs::two_way_index_merge_checks_dirty_and_carries_staged"
+    },
+    "REQ-IDX-702": {
+      "statement": "A missing or zero-length alternate index can be populated without touching the default index or another writer's lock.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p1_matrix.rs::alternate_index_missing_empty_and_locked"
+    },
+    "REQ-IDX-703": {
+      "statement": "A sparse worktree projection honors non-cone patterns and an explicit override without applying a dry run.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p1_matrix.rs::sparse_read_tree_applies_and_overrides_patterns"
+    },
+    "REQ-IDX-704": {
+      "statement": "Reset clears conflict stages and a resolved path can be unmerged from its recorded stages.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p1_matrix.rs::unmerged_reset_and_resolve_undo_round_trip"
+    },
+    "REQ-IDX-705": {
+      "statement": "Refresh distinguishes absent, modified and unmerged entries when instructed to ignore selected classes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p1_matrix.rs::refresh_missing_dirty_and_conflict_are_distinct"
+    },
+    "REQ-IDX-706": {
+      "statement": "Formatted index listings match Git for object size, stage, line endings and path output in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p1_matrix.rs::format_atoms_eol_sizes_debug_and_conflicts"
+    },
+    "REQ-IDX-707": {
+      "statement": "A tree overlay supplies historical paths to ls-files without publishing a changed index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p1_matrix.rs::with_tree_adds_only_historical_paths_and_rejects_stage"
+    },
     "REQ-IDX-900": {
       "statement": "Dry-run and actual read-tree merges detect dirty paths and untracked obstructions, project file-directory replacements and leave C Git-compatible conflict stages.",
       "tier": "os_oracle",

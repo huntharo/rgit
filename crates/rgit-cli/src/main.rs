@@ -997,6 +997,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     let mut global_value = false;
     let mut flags = true;
     let mut ls_remote_short_help = None;
+    let mut refreshed = false;
     for (position, mut arg) in input.into_iter().enumerate() {
         if position == 0 || !flags {
             args.push(arg);
@@ -1051,6 +1052,15 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             }
             match command {
                 None if !text.starts_with('-') => command = Some(text.to_owned()),
+                // Git executes refresh when the option is encountered. Later
+                // modifiers do not retroactively suppress its diagnostics.
+                Some(ref name) if name == "update-index" => match text {
+                    "--refresh" | "--really-refresh" => refreshed = true,
+                    "--ignore-missing" | "--ignore-submodules" | "--unmerged" if refreshed => {
+                        continue;
+                    }
+                    _ => {}
+                },
                 Some(ref name) if name == "ls-remote" && text == "-h" => {
                     // As the sole argument -h requests help, otherwise it means --heads.
                     if args.last().is_some_and(|last| last == "ls-remote") {
@@ -1152,10 +1162,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     args
 }
 
-/// Git's `format-patch -<n>` limits the series to `n` commits. rgit's
-/// earlier `-n <n>` count spelling is kept; a bare `-n` means `--numbered`.
-fn normalize_format_patch(args: Vec<OsString>) -> Vec<OsString> {
-    let mut start = None;
+fn subcommand_index(args: &[OsString]) -> Option<usize> {
     let mut index = 1;
     while index < args.len() {
         let arg = &args[index];
@@ -1167,12 +1174,15 @@ fn normalize_format_patch(args: Vec<OsString>) -> Vec<OsString> {
             index += 1;
             continue;
         }
-        if arg == "format-patch" {
-            start = Some(index);
-        }
-        break;
+        return Some(index);
     }
-    let Some(start) = start else {
+    None
+}
+
+/// Git's `format-patch -<n>` limits the series to `n` commits. rgit's
+/// earlier `-n <n>` count spelling is kept; a bare `-n` means `--numbered`.
+fn normalize_format_patch(args: Vec<OsString>) -> Vec<OsString> {
+    let Some(start) = subcommand_index(&args).filter(|&i| args[i] == "format-patch") else {
         return args;
     };
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
@@ -1295,7 +1305,18 @@ fn dispatch() -> Result<u8> {
     let mut argv = normalize_format_patch(normalize_args(std::env::args_os()));
     let mut visited = std::collections::HashSet::new();
     loop {
-        let mut matches = Cli::command().get_matches_from(&argv);
+        let mut matches = match Cli::command().try_get_matches_from(&argv) {
+            Ok(matches) => matches,
+            Err(error)
+                if error.use_stderr()
+                    && subcommand_index(&argv)
+                        .is_some_and(|i| argv[i] == "ls-files" || argv[i] == "update-index") =>
+            {
+                error.print()?;
+                return Ok(129);
+            }
+            Err(error) => error.exit(),
+        };
         let subcommand = matches.subcommand_name().unwrap_or_default().to_owned();
         let mut cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
         if !matches!(subcommand.as_str(), "init" | "clone" | "version")
@@ -2209,6 +2230,7 @@ fn run_command(
         }
         Command::Workflow(WorkflowCommand::Add(args)) => {
             let ergonomics_cli::AddArgs {
+                intent_to_add,
                 paths,
                 update,
                 all,
@@ -2254,6 +2276,8 @@ fn run_command(
                 let preview = repo.preview_add(
                     &specs,
                     rgit_core::write::AddOptions {
+                        intent_to_add,
+                        resolve_unmerged: !paths.is_empty(),
                         update,
                         all,
                         force,
@@ -2274,6 +2298,8 @@ fn run_command(
                 let result = repo.add_with_options(
                     &specs,
                     rgit_core::write::AddOptions {
+                        intent_to_add,
+                        resolve_unmerged: !paths.is_empty(),
                         update,
                         all,
                         force,
@@ -2342,6 +2368,8 @@ fn run_command(
             let result = repo.add_with_options(
                 &paths,
                 rgit_core::write::AddOptions {
+                    intent_to_add,
+                    resolve_unmerged: !paths.is_empty(),
                     update,
                     all,
                     force,
@@ -2912,6 +2940,18 @@ fn run_local(
                 ResetMode::Mixed
             };
             repo.reset(mode, os_bytes(revision)?)?;
+            if *hard && !args.quiet {
+                let repo = Repository::discover_history(directory)?;
+                let head = repo.hook_head()?;
+                if !head.is_null() {
+                    let raw = repo
+                        .object_data(BStr::new(&head.to_string()), rgit_core::ObjectKind::Commit)?;
+                    let commit = rgit_core::log_show::Commit::parse(&raw, repo.object_hash())?;
+                    write!(out, "HEAD is now at {} ", repo.abbreviate(head)?)?;
+                    out.write_all(&rgit_core::log_show::commit_subject(commit.message))?;
+                    writeln!(out)?;
+                }
+            }
         }
         _ => return Ok(None),
     }

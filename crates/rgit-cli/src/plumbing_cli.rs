@@ -111,6 +111,8 @@ pub struct CommitTree {
 
 #[derive(Args)]
 pub struct CheckoutIndex {
+    #[arg(long)]
+    ignore_skip_worktree_bits: bool,
     #[arg(short, long, conflicts_with_all = ["stdin", "paths"])]
     all: bool,
     #[arg(short, long)]
@@ -513,6 +515,7 @@ fn checkout_index(
     let result = repo.checkout_index(
         &paths,
         CheckoutIndexOptions {
+            ignore_skip_worktree_bits: args.ignore_skip_worktree_bits,
             all: args.all,
             force: args.force,
             refresh: args.index,

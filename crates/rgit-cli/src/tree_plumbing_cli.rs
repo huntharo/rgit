@@ -72,6 +72,8 @@ pub struct WriteTreeArgs {
 
 #[derive(Args)]
 pub struct ReadTreeArgs {
+    #[arg(long)]
+    no_sparse_checkout: bool,
     #[command(flatten)]
     recursion: crate::submodule_cli::Recursion,
     #[arg(short = 'n', long)]
@@ -86,12 +88,20 @@ pub struct ReadTreeArgs {
     update: bool,
     #[arg(long)]
     prefix: Option<OsString>,
-    #[arg(num_args = 0..=3)]
+    #[arg(num_args = 0..=8)]
     revisions: Vec<OsString>,
 }
 
 #[derive(Args)]
 pub struct UpdateIndexArgs {
+    #[arg(long)]
+    verbose: bool,
+    #[arg(long)]
+    ignore_missing: bool,
+    #[arg(long)]
+    ignore_submodules: bool,
+    #[arg(long)]
+    unmerged: bool,
     #[arg(long, overrides_with = "index_version")]
     show_index_version: bool,
     #[arg(long, conflicts_with_all = [
@@ -107,7 +117,7 @@ pub struct UpdateIndexArgs {
     ])]
     refresh: bool,
     #[arg(long, conflicts_with_all = [
-        "add", "remove", "force_remove", "cacheinfo", "chmod", "skip_worktree",
+        "remove", "force_remove", "cacheinfo", "chmod", "skip_worktree",
         "no_skip_worktree", "assume_unchanged", "no_assume_unchanged", "paths"
     ])]
     index_info: bool,
@@ -316,12 +326,38 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             } else {
                 ReadTreeMode::Replace
             };
-            repo()?.read_tree_with_submodules(
+            let repo = repo()?;
+            let alternate = std::env::var_os("GIT_INDEX_FILE")
+                .map(|name| -> Result<Vec<u8>> {
+                    let full = directory.join(name);
+                    let root =
+                        dunce::canonicalize(repo.work_dir().unwrap_or_else(|| repo.git_dir()))?;
+                    let parent = full.parent().ok_or("missing alternate index parent")?;
+                    let full = dunce::canonicalize(parent)?
+                        .join(full.file_name().ok_or("missing alternate index name")?);
+                    let rel = full
+                        .strip_prefix(&root)?
+                        .components()
+                        .collect::<std::path::PathBuf>();
+                    let bytes = os_bytes(rel.as_os_str())?.to_vec();
+                    #[cfg(windows)]
+                    let bytes = bytes
+                        .into_iter()
+                        .map(|b| if b == b'\\' { b'/' } else { b })
+                        .collect();
+                    Ok(bytes)
+                })
+                .transpose()?;
+            repo.read_tree_with_options(
                 mode,
                 &bytes(&args.revisions)?,
-                args.update,
-                args.dry_run,
-                args.recursion.recurse_submodules,
+                rgit_core::write::ReadTreeOptions {
+                    update_worktree: args.update,
+                    dry_run: args.dry_run,
+                    recursive: args.recursion.recurse_submodules,
+                    no_sparse_checkout: args.no_sparse_checkout,
+                    index_file: alternate.as_deref(),
+                },
             )?;
             0
         }
@@ -343,7 +379,12 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                 io::stderr().write_all(&message)?;
                 u8::from(!probe.ok)
             } else if args.refresh || args.really_refresh {
-                let issues = repo.refresh_index_with_assumed(args.really_refresh)?;
+                let issues = repo.refresh_index_with_options(rgit_core::write::RefreshOptions {
+                    really: args.really_refresh,
+                    unmerged: args.unmerged,
+                    ignore_submodules: args.ignore_submodules,
+                    ignore_missing: args.ignore_missing,
+                })?;
                 for issue in &issues {
                     let (path, message) = match issue {
                         RefreshIssue::NeedsUpdate(path) => (path, b": needs update\n".as_slice()),
@@ -354,7 +395,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                 }
                 u8::from(!issues.is_empty())
             } else {
-                update_index(&repo, directory, args)?;
+                update_index(&repo, directory, args, out)?;
                 0
             }
         }
@@ -450,7 +491,12 @@ fn range_label(
     Ok(())
 }
 
-fn update_index(repo: &Repository, directory: &Path, args: &UpdateIndexArgs) -> Result<()> {
+fn update_index(
+    repo: &Repository,
+    directory: &Path,
+    args: &UpdateIndexArgs,
+    out: &mut impl Write,
+) -> Result<()> {
     if args.index_info {
         const INPUT_LIMIT: usize = 64 * 1024 * 1024;
         let mut input = Vec::new();
@@ -463,8 +509,37 @@ fn update_index(repo: &Repository, directory: &Path, args: &UpdateIndexArgs) -> 
         }
         return Ok(repo.update_index_info(&input, args.nul)?);
     }
-    let paths = investigation::paths(repo, directory, &args.paths)?;
-    let cache = bytes(&args.cacheinfo)?;
+    let mut operands = args.paths.as_slice();
+    let mut cache = bytes(&args.cacheinfo)?;
+    // The original spelling consumes mode, object and path as separate arguments.
+    if let Some(mode) = cache.last_mut()
+        && !mode.contains(&b',')
+        && operands.len() >= 2
+    {
+        mode.push(b',');
+        mode.extend_from_slice(os_bytes(&args.paths[0])?);
+        mode.push(b',');
+        mode.extend_from_slice(os_bytes(&args.paths[1])?);
+        operands = &operands[2..];
+    }
+    let mut paths = Vec::new();
+    for path in investigation::paths(repo, directory, operands)? {
+        if path == b"."
+            || path.ends_with(b"/")
+            || path
+                .split(|b| *b == b'/')
+                .any(|part| part.eq_ignore_ascii_case(b".git"))
+        {
+            let mut err = io::stderr().lock();
+            err.write_all(b"Ignoring path ")?;
+            if path != b"." {
+                err.write_all(&path)?;
+            }
+            writeln!(err)?;
+        } else {
+            paths.push(path);
+        }
+    }
     let mut edits = Vec::new();
     for descriptor in &cache {
         let mut fields = descriptor.splitn(3, |&byte| byte == b',');
@@ -544,6 +619,23 @@ fn update_index(repo: &Repository, directory: &Path, args: &UpdateIndexArgs) -> 
             untracked,
         },
     )?;
+    if args.verbose {
+        for edit in edits {
+            let (verb, path) = match edit {
+                IndexEdit::Cache { path, .. } | IndexEdit::Worktree { path, .. } => ("add", path),
+                IndexEdit::Remove(path) => ("remove", path),
+                _ => continue,
+            };
+            write!(out, "{verb} '")?;
+            out.write_all(path)?;
+            writeln!(out, "'")?;
+            if let Some(mode) = &args.chmod {
+                write!(out, "chmod {mode} '")?;
+                out.write_all(path)?;
+                writeln!(out, "'")?;
+            }
+        }
+    }
     Ok(())
 }
 

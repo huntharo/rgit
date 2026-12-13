@@ -236,16 +236,22 @@ pub(super) use rgit_kernel::merge::Entry as Leaf;
 pub(super) type Tree = BTreeMap<Vec<u8>, Leaf>;
 
 pub(super) struct IndexSnapshot {
+    pub(super) name: Vec<u8>,
     bytes: Option<Vec<u8>>,
     modified: std::time::SystemTime,
 }
 
 impl IndexSnapshot {
     pub(super) fn read(git: &Anchor) -> Result<Self, Error> {
-        let (file, meta) = match git.open_read(b"index") {
+        Self::read_at(git, b"index")
+    }
+
+    pub(super) fn read_at(git: &Anchor, name: &[u8]) -> Result<Self, Error> {
+        let (file, meta) = match git.open_read(name) {
             Ok(opened) => opened,
             Err(error) if missing(&error) => {
                 return Ok(Self {
+                    name: name.to_vec(),
                     bytes: None,
                     modified: std::time::UNIX_EPOCH,
                 });
@@ -262,14 +268,15 @@ impl IndexSnapshot {
             return Err(WorkflowError::Limit("repository metadata").into());
         }
         Ok(Self {
+            name: name.to_vec(),
             bytes: Some(bytes),
             modified,
         })
     }
 
     pub(super) fn confirm(&self, git: &Anchor) -> Result<(), Error> {
-        if Self::read(git)?.bytes != self.bytes {
-            return Err(WorkflowError::Conflict(b"index".to_vec()).into());
+        if Self::read_at(git, &self.name)?.bytes != self.bytes {
+            return Err(WorkflowError::Conflict(self.name.clone()).into());
         }
         Ok(())
     }
@@ -1097,6 +1104,17 @@ impl Checkout {
             .filter(|path| source[*path].mode != 0o160000 && !self.clean.contains_key(*path))
             .cloned()
             .collect();
+        self.require_clean_paths(repo, wt, source, db, paths)
+    }
+
+    pub(super) fn require_clean_paths(
+        &mut self,
+        repo: &LocalRepository,
+        wt: &Anchor,
+        source: &Tree,
+        db: &ObjectDatabase,
+        paths: BTreeSet<Vec<u8>>,
+    ) -> Result<(), Error> {
         let (attributes, _) = checkout_attributes(
             repo,
             Some(wt),
