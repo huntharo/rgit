@@ -58,6 +58,12 @@ pub(crate) fn interactive(
 pub struct Apply {
     #[arg(long)]
     summary: bool,
+    /// Permit hunks without surrounding context.
+    #[arg(long)]
+    unidiff_zero: bool,
+    /// Write the patch's preimage index instead of applying the diff.
+    #[arg(long, value_name = "FILE")]
+    build_fake_ancestor: Option<PathBuf>,
     #[arg(long)]
     apply: bool,
     #[arg(long)]
@@ -1179,11 +1185,16 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString]) -> Result<()> {
             &[Hook::ApplypatchMsg, Hook::PreApplypatch],
         )?)
     };
-    repo.am_with_options(
+    repo.am_with_flowed_warning(
         action,
         &committer,
         hooks.as_ref().map(|runner| runner as &dyn HookRunner),
         options,
+        || {
+            eprintln!(
+                "warning: Patch sent with format=flowed; space at the end of lines might be lost."
+            )
+        },
     )?;
     Ok(())
 }

@@ -366,6 +366,13 @@ struct PullArgs {
 #[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort","quit"])))]
 #[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff", "ff"])))]
 struct MergeArgs {
+    /// Progress output is already disabled.
+    #[arg(long)]
+    no_progress: bool,
+    #[arg(long, requires = "target", overrides_with = "no_signoff")]
+    signoff: bool,
+    #[arg(long, requires = "target", overrides_with = "signoff")]
+    no_signoff: bool,
     /// Use the generated message. This is already the noninteractive default.
     #[arg(long)]
     no_edit: bool,
@@ -2144,6 +2151,7 @@ fn run_command(
             let settings = external_git::settings(&directory, Some(&repo), overrides)?;
             let (policy, rename_threshold) = merge_cli::configure(&repo, &settings, &mut args)?;
             let MergeArgs {
+                signoff,
                 quit,
                 no_commit,
                 allow_unrelated_histories,
@@ -2194,6 +2202,7 @@ fn run_command(
                 }
             }
             let mut merge_settings = rgit_core::write::MergeSettings {
+                signoff,
                 subtree,
                 strategy: strategy
                     .name
@@ -5435,6 +5444,20 @@ mod tests {
                 &["rgit", "rebase", "--no-verify", "trunk"],
                 &["rgit", "refs", "exists", "refs/heads/main"],
                 &["rgit", "submodule--helper", "get-default-remote", "lib"],
+                &[
+                    "rgit",
+                    "apply",
+                    "--unidiff-zero",
+                    "--build-fake-ancestor=tmp",
+                ],
+                &[
+                    "rgit",
+                    "merge",
+                    "--signoff",
+                    "--no-signoff",
+                    "--no-progress",
+                    "topic",
+                ],
                 &["rgit", "mergetool", "--no-prompt", "file"],
                 &["rgit", "backfill", "--no-sparse", "HEAD"],
                 &[

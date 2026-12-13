@@ -190,6 +190,17 @@ input with no patches. `--recount` derives hunk sizes from the body.
 `--binary` and `--allow-binary-replacement` are accepted for compatibility.
 The input and decoded binary payload limits remain 128 MiB.
 
+PWR-713 adds `--unidiff-zero` for hunks without surrounding context.
+A bare newline can stand for an empty context line. With `--whitespace=fix`,
+trailing whitespace differences can match after repair when `blank-at-eol`
+is enabled. Exact matches retain the original context.
+
+`--build-fake-ancestor=<file>` writes a separate stage-zero index through
+the interchange file lock. It resolves abbreviated preimage blob IDs, uses
+the current index for pure mode changes and renames without IDs, and skips
+creations. Missing preimages fail before publication. It does not apply the
+patch unless combined with `--apply`.
+
 `--ignore-whitespace` and `--ignore-space-change` match runs of whitespace
 while preserving context bytes. `apply.ignoreWhitespace=change` enables the
 same behavior. `--no-ignore-whitespace` disables it. `--inaccurate-eof` handles
@@ -2679,8 +2690,9 @@ opens the message for editing. `--edit-todo` edits remaining
 steps. At an `edit` stop, stage the desired changes and use `commit --amend`
 before `--continue`. The private journal records step progress, labels,
 and rewrites. `--abort` restores the original checkout, and `--skip` skips
-stopped conflict steps. A failed or interrupted `exec` can be continued or
-skipped. See [ADR-0007](decisions/0007-hardened-external-execution.md).
+stopped conflict steps. The command-line `rebase --exec` accepts direct
+commands. Shell syntax such as output redirection is refused before replay
+starts. A failed or interrupted `exec` can be continued or skipped. See [ADR-0007](decisions/0007-hardened-external-execution.md).
 An `update-ref` todo line naming a branch that does not exist yet is
 refused with exit 128 before any ref or rebase state changes; C Git creates
 the branch. A todo with an unknown command is likewise refused with exit 128
@@ -3380,7 +3392,20 @@ input for `-`. The input limit is 16 MiB.
 Fast-forwards still advance HEAD. `merge --quit` forgets a stopped rgit
 merge without restoring the checkout or discarding index stages.
 `mergetool`, including `--tool-help`, explicitly refuses external tools
-without probing or launching configured commands.
+without probing or launching configured commands. An unknown strategy in
+`merge -s <name>` is refused before checkout. rgit does not look for an
+external `git-merge-<name>` helper. Both refusals exit 128.
+
+`merge --signoff` adds the committer's trailer to an automatic merge commit.
+The last of `--signoff` and `--no-signoff` wins. A fast-forward creates no
+commit and `--no-commit` leaves the message unsigned. `--no-progress` is
+accepted and progress remains disabled.
+
+With `core.ignoreCase`, a merge can change the ASCII case of a tracked
+regular filename in place. On a case-insensitive filesystem the two
+spellings must identify one directory entry. A separate occupied destination
+still blocks checkout. Sparse partial clones can fetch missing merge blobs
+through the configured promisor.
 
 `merge -s ours` records every named head as a parent and keeps the current
 tree. It never fast-forwards. `-s ort`, `recursive` and `octopus` select the
@@ -3715,6 +3740,11 @@ replace it. The legacy `-n <count>` spelling remains a count.
 produces a commit. `error` and `error-all` stop replay with a single diagnostic
 for the offending patch. `nowarn` preserves the added bytes. The session
 retains the selected action across stops.
+
+For single-part `text/plain; format=flowed` mail, `am` warns about possible
+whitespace loss. After transfer decoding it removes one stuffing space and
+joins soft-wrapped lines in the message and diff, retaining the joining space
+unless `delsp=yes` is set. The signature separator stays on its own line.
 
 `am` drops each CR before LF while splitting the mailbox unless `--keep-cr`
 or `am.keepcr` is set, cleans messages like Git's `stripspace`, and applies

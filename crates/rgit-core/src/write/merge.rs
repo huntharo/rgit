@@ -268,6 +268,7 @@ impl MergeStrategy {
 /// Options for `merge` beyond the fast-forward policy.
 #[derive(Clone, Debug, Default)]
 pub struct MergeSettings {
+    pub signoff: bool,
     /// An empty prefix requests automatic subtree alignment.
     pub subtree: Option<Vec<u8>>,
     pub strategy: MergeStrategy,
@@ -468,6 +469,7 @@ impl Repository {
         }
         let mut history = History::open_projected(self, request)?;
         history.hooks = hooks;
+        history.merge_signoff = settings.signoff;
         history.stop_before_commit = settings.no_commit && settings.squash.is_none();
         history.allow_unrelated = settings.allow_unrelated_histories;
         history.rename_threshold = settings.rename_threshold;
@@ -1363,6 +1365,7 @@ struct History<'a> {
     sequence: Option<&'a dyn Runner>,
     // These choices apply only to initial planning. A stopped merge already
     // records the merged tree and can resume through normal conflict recovery.
+    merge_signoff: bool,
     stop_before_commit: bool,
     allow_unrelated: bool,
     rename_threshold: Option<u8>,
@@ -1714,7 +1717,12 @@ impl<'a> History<'a> {
             return Err(WorkflowError::Malformed("integration message").into());
         }
         let local = Self::open_local(repo)?;
-        let db = ObjectDatabase::open(&local.common, local.hash()).map_err(boxed)?;
+        // Keep the configured promisor so checkout can batch missing blobs.
+        // Integration always reads the actual history without replacements.
+        if local.store.shared().id()? != local.common.id()? {
+            return Err(WorkflowError::Conflict(b"repository roots".to_vec()).into());
+        }
+        let db = local.store.raw_object_database().map_err(boxed)?;
         Ok(Self {
             repo,
             local,
@@ -1725,6 +1733,7 @@ impl<'a> History<'a> {
             signer: None,
             trailer_config: None,
             sequence: None,
+            merge_signoff: false,
             stop_before_commit: false,
             allow_unrelated: false,
             rename_threshold: None,
@@ -2481,13 +2490,20 @@ impl<'a> History<'a> {
             bytes,
             plan,
             target,
-            request,
+            mut request,
             second,
         } = prepared;
         let conflict = !plan.stages.is_empty();
         let squash = state.squash;
         let deferred = self.stop_before_commit && second.is_some();
-        let merge_hooks = if !conflict && !squash && !deferred && second.is_some() {
+        let automatic = !conflict && !squash && !deferred && second.is_some();
+        if automatic
+            && self.merge_signoff
+            && let Some(commit) = &mut request
+        {
+            commit.message = crate::trailers::signoff(&commit.message, &commit.committer);
+        }
+        let merge_hooks = if automatic {
             self.hooks.as_ref().filter(|options| {
                 options.runner.enabled(Hook::PrepareCommitMsg)
                     || (!options.no_verify

@@ -178,6 +178,18 @@ impl Repository {
         hooks: Option<&dyn HookRunner>,
         options: AmOptions,
     ) -> Result<(), Error> {
+        self.am_with_flowed_warning(action, committer, hooks, options, || {})
+    }
+
+    /// Notify the frontend when a flowed message reaches replay.
+    pub fn am_with_flowed_warning(
+        &self,
+        action: AmAction<'_>,
+        committer: &Signature,
+        hooks: Option<&dyn HookRunner>,
+        options: AmOptions,
+        mut warn: impl FnMut(),
+    ) -> Result<(), Error> {
         let local = self.patch_repository()?;
         local.workdir()?;
         self.refuse_unsupported_commit_config()?;
@@ -259,6 +271,9 @@ impl Repository {
         }
         let total = mail.len();
         while let Some(message) = mail.get_mut(session.state.position) {
+            if message.flowed && session.state.phase == Phase::Ready {
+                warn();
+            }
             session.apply(total, message)?;
         }
         session.finish()

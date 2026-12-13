@@ -11,8 +11,8 @@ pub(super) fn run_apply(
         return Err("options '--reject' and '--3way' cannot be used together".into());
     }
     let report = args.stat || args.numstat || args.summary;
-    let write = args.apply || (!args.check && !report);
-    let repo = if write || args.check {
+    let write = args.apply || (!args.check && !report && args.build_fake_ancestor.is_none());
+    let repo = if write || args.check || args.build_fake_ancestor.is_some() {
         Some(Repository::discover_scripting(directory)?)
     } else {
         crate::external_git::discover(directory)?
@@ -65,7 +65,7 @@ pub(super) fn run_apply(
                 allow_empty: args.allow_empty,
                 recount: args.recount,
                 inaccurate_eof: args.inaccurate_eof,
-                anchor: true,
+                anchor: !args.unidiff_zero,
             },
         )?);
     }
@@ -113,6 +113,13 @@ pub(super) fn run_apply(
             }
         }
     }
+    let ancestor = if let (Some(path), Some(repo)) = (&args.build_fake_ancestor, &repo)
+        && (!error || issues == 0)
+    {
+        Some((directory.join(path), repo.patch_ancestor_index(&patches)?))
+    } else {
+        None
+    };
     if (write || args.check)
         && (!error || issues == 0)
         && let Some(repo) = &repo
@@ -122,6 +129,9 @@ pub(super) fn run_apply(
         if code != 0 {
             return Ok(code);
         }
+    }
+    if let Some((path, index)) = ancestor {
+        publish_interchange_file(&path, &index)?;
     }
     if args.stat {
         stat(out, &patches)?;

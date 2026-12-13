@@ -56,6 +56,7 @@ pub struct FilePatch {
     /// used to reconstruct a base tree for a three-way fallback.
     pub(crate) ids: Option<(Vec<u8>, Vec<u8>)>,
     options: ParseOptions,
+    fix_eol: Option<bool>,
     pub similarity: Option<u8>,
     hunks: Vec<Hunk>,
     binary: Option<binary::BinaryPatch>,
@@ -105,6 +106,10 @@ impl FilePatch {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn metadata_only(&self) -> bool {
+        self.hunks.is_empty() && self.binary.is_none()
     }
 
     pub fn stat(&self) -> PatchStat<'_> {
@@ -174,7 +179,9 @@ impl FilePatch {
         let mut offset = 0;
         let limit = 64 * 1024 * 1024usize;
         let mut budget = limit;
-        let fuzzy = self.options.ignore_space.then(|| normalized(&source));
+        let normalize = |lines: &[&[u8]]| normalized(lines, self.fix_eol);
+        let fuzzy =
+            (self.options.ignore_space || self.fix_eol.is_some()).then(|| normalize(&source));
         let keys = fuzzy
             .as_ref()
             .map(|lines| lines.iter().map(Vec::as_slice).collect::<Vec<_>>());
@@ -186,7 +193,7 @@ impl FilePatch {
                 .map(|line| line.content.as_slice())
                 .collect();
             let expected = hunk.old.saturating_add_signed(offset);
-            let normalized_old = keys.as_ref().map(|_| normalized(&old));
+            let normalized_old = keys.as_ref().map(|_| normalize(&old));
             let pattern = normalized_old
                 .as_ref()
                 .map(|lines| lines.iter().map(Vec::as_slice).collect::<Vec<_>>());
@@ -226,10 +233,14 @@ impl FilePatch {
             for line in &source[cursor..position] {
                 output.extend_from_slice(line);
             }
+            // Git keeps an exact preimage unchanged. When matching required
+            // whitespace repair, emit the corrected context from the match.
+            let corrected = self.fix_eol.is_some() && source[position..position + old.len()] != old;
             let mut index = position;
             for line in &hunk.lines {
                 match line.kind {
                     b'+' => output.extend_from_slice(&line.content),
+                    b' ' if corrected => output.extend_from_slice(haystack[index]),
                     b' ' => output.extend_from_slice(source[index]),
                     _ => {}
                 }
@@ -268,10 +279,21 @@ impl FilePatch {
 }
 
 // Keep the prefix matcher linear even for long runs of repeated whitespace.
-fn normalized(lines: &[&[u8]]) -> Vec<Vec<u8>> {
+fn normalized(lines: &[&[u8]], fix_eol: Option<bool>) -> Vec<Vec<u8>> {
     lines
         .iter()
         .map(|line| {
+            if let Some(cr_at_eol) = fix_eol {
+                let body = line.strip_suffix(b"\n").unwrap_or(line);
+                let body = if cr_at_eol {
+                    body.strip_suffix(b"\r").unwrap_or(body)
+                } else {
+                    body
+                };
+                let mut key = body.trim_ascii_end().to_vec();
+                key.extend_from_slice(&line[body.len()..]);
+                return key;
+            }
             let mut key = Vec::new();
             for &byte in line.strip_suffix(b"\n").unwrap_or(line) {
                 if matches!(byte, b' ' | b'\t' | b'\r') {
@@ -411,6 +433,10 @@ pub fn parse_with(
             }
             continue;
         }
+        // A separator in a cover letter is not a traditional diff header.
+        if git.is_none() && !lines.peek().is_some_and(|next| next.starts_with(b"+++ ")) {
+            continue;
+        }
         let mut old = None;
         let mut new = None;
         let mut old_mode = None;
@@ -541,7 +567,7 @@ pub fn parse_with(
                         break;
                     }
                     match raw.first() {
-                        Some(b' ') => {
+                        Some(b' ' | b'\n') => {
                             old_count += 1;
                             new_count += 1;
                         }
@@ -561,10 +587,13 @@ pub fn parse_with(
             );
             let (mut before, mut after) = (old_count, new_count);
             while before != 0 || after != 0 {
-                let (&kind, data) = lines
-                    .next()
-                    .and_then(<[u8]>::split_first)
-                    .ok_or_else(invalid)?;
+                // Some diff producers omit the prefix on blank context lines.
+                let raw = lines.next().ok_or_else(invalid)?;
+                let (kind, data) = if raw == b"\n" {
+                    (b' ', raw)
+                } else {
+                    (raw[0], &raw[1..])
+                };
                 if !matches!(kind, b' ' | b'+' | b'-') || !data.ends_with(b"\n") {
                     return Err(invalid());
                 }
@@ -621,6 +650,7 @@ pub fn parse_with(
             new_mode,
             ids: index_ids,
             options,
+            fix_eol: None,
             similarity,
             hunks,
             binary,

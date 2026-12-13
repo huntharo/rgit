@@ -17,6 +17,8 @@ impl FilePatch {
         rules: WhitespaceRules,
         fix: bool,
     ) -> Result<Vec<WhitespaceIssue>, Error> {
+        self.fix_eol =
+            (fix && rules.blank_at_eol && !self.options.ignore_space).then_some(rules.cr_at_eol);
         let mut issues = Vec::new();
         let mut remaining = PATCH_LIMIT;
         let count = self.hunks.len();

@@ -5259,6 +5259,56 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::stopped_merge_controls"
     },
+    "REQ-MERGE-750": {
+      "statement": "Applying and reversing a rename with edits produces Git’s stdin reports and stage-zero entries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_merge_rebase_stash_p3_matrix.rs::rename_reports_stdin_and_reverse_index",
+      "notes": "scan_multifragment_and_blank_context also checks scanning, traditional diffs and zero-context application."
+    },
+    "REQ-MERGE-751": {
+      "statement": "Whitespace repair matches trailing-space differences and keeps local spacing when ignoring whitespace changes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_merge_rebase_stash_p3_matrix.rs::whitespace_fuzz_preserves_context_and_fixes_additions"
+    },
+    "REQ-MERGE-752": {
+      "statement": "The fake ancestor index contains original blobs and modes, skips creations and survives missing information and held locks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_merge_rebase_stash_p3_matrix.rs::fake_ancestor_uses_preimage_and_mode_only_index"
+    },
+    "REQ-MERGE-753": {
+      "statement": "Mail replay removes space stuffing and joins flowed lines according to delsp before parsing patches.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_merge_rebase_stash_p3_matrix.rs::flowed_mail_decodes_message_and_patch"
+    },
+    "REQ-MERGE-754": {
+      "statement": "The last signoff switch controls automatic merge trailers and a deferred merge leaves the message unsigned.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_merge_rebase_stash_p3_matrix.rs::merge_signoff_last_flag_and_deferred_message",
+      "notes": "case_only_rename_carries_local_edits and partial_merge_fetches_missing_topic_blob cover case-insensitive and promisor merges."
+    },
+    "REQ-MERGE-755": {
+      "statement": "External merge strategies, mergetool and shell syntax in rebase exec are refused without changing HEAD or the index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_merge_rebase_stash_p3_matrix.rs::external_merge_and_shell_exec_refuse_before_writes"
+    },
+    "REQ-MERGE-756": {
+      "statement": "Replaying a multiline commit across an executable-bit change retains the upstream mode and the complete message.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_merge_rebase_stash_p3_matrix.rs::multiline_rebase_preserves_upstream_mode"
+    },
+    "REQ-MERGE-757": {
+      "statement": "A linked worktree shares the stash reference and restores staged and unstaged edits independently of the main checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_merge_rebase_stash_p3_matrix.rs::linked_stash_shares_stack_but_isolates_checkout"
+    },
     "REQ-MERGE-916": {
       "statement": "Mergetool explicitly refuses external tool execution and preserves conflicted files and stages.",
       "tier": "os_oracle",
