@@ -1,7 +1,7 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-It selects 54 byte functions and one two-word arithmetic routine.
+It selects 54 byte functions and three two-word pack arithmetic routines.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
@@ -29,6 +29,8 @@ Each call returns the specified value with caller memory unchanged.
 | `oid::hex_byte` | The byte's base-16 digits select its two lowercase ASCII characters. |
 | `oid::hex_digit` | Decimal digits and lowercase a–f decode to 0–15. Other bytes return 255. |
 | `pack::checked_delta_base` | Given two u64 inputs, return the earlier position whose sum with the positive distance equals the current offset and which lies at or after byte 12. Return zero if none exists. |
+| `pack::checked_offset_digit` | Return the incremented prefix times 128 plus the low seven bits, or zero if the mathematical result exceeds u64. |
+| `pack::checked_size_digit` | Return the exact shifted seven-bit contribution, or all ones for an invalid shift or loss of high bits. |
 | `pack::entry_type` | Bits 4–6 give the packed object type. |
 | `pack::size_nibble` | The low four bits give the first packed size digit. |
 | `pack::valid_size_shift` | Only shifts below 64 can place a digit in a 64-bit size. |
@@ -79,11 +81,35 @@ path, including temporary copies, and requires a non-underflowing subtraction
 for both `Sub` and `SubUnchecked`. Comparison operands can be reversed and
 all six integer comparisons are supported on the three pairs.
 
-The scalar Rust routine uses expression branches to avoid intermediate unit
+The three arithmetic proofs use `checkRegion` to follow the symbolic
+tree for each combination of comparison outcomes. Each `WordModel`
+identifies intermediate words, comparison ranks and the expected return.
+`Models` requires a proof that these agree with concrete evaluation,
+including width bounds. `checkRegion_sound` and `wordFunction` connect
+the checks to the same return and memory claim as the byte proofs.
+
+For `pack::checked_offset_digit` (REQ-ANNEAL-701), `checkOffsetTree`
+compares the prefix with 2^57 − 1. All 128 payloads fit below this
+threshold. Even a zero payload overflows at or above it. Zero is outside
+the range of successful results, which starts at 128.
+
+For `pack::checked_size_digit` (REQ-ANNEAL-700), `checkSizeTree` covers
+nine combinations of the shift comparison with 64 and the payload
+comparison with the shifted maximum. The machine masks shift counts.
+The proof requires rejection at 64 and above, including for a zero
+payload. Below 64 it proves the comparison equivalent to the mathematical
+product fitting in a word. A shifted seven-bit digit cannot equal the
+all-ones sentinel. Both digit proofs quantify over two unrestricted u64
+inputs and derive the payload by reduction modulo 128.
+
+The scalar Rust routines use expression branches to avoid intermediate unit
 assignments and enum discriminants. The pinned V2 symbolic executor rejects
-`Rvalue.discriminant`, so the typed `delta_base` adapter remains a separate
-Rust test obligation. Unsupported expressions, calls and cuts cannot produce
-a passing certificate. The symbolic proof uses the standard axioms
+`Rvalue.discriminant`, so the typed adapters remain separate Rust test
+obligations. These include the OR with the prior size accumulator and the
+translation of each sentinel to its pack error. The existing byte shift
+predicate cross-checks accepted shifts in debug builds. Unsupported
+expressions, calls and cuts cannot produce a passing certificate.
+The symbolic proof uses the standard axioms
 `Classical.choice`, `propext` and `Quot.sound`.
 
 The full validators, codecs, DAG traversal, write planner and I/O
@@ -112,13 +138,16 @@ python3 formal/anneal/check_mutations.py \
   --receipt-out target/anneal-receipts/dag-mutant.json
 ```
 
-The mutation gate includes 57 mutations, at least one per root across all 19 kernel modules.
+The mutation gate includes 63 mutations, at least one per root across all 19 kernel modules.
 Each mutant changes one selected routine in a separate temporary copy. The
 verifier runs each copy against the same Lean specification and proof. The gate
 requires exit 1 with an untainted Receipt v3 audit failure at the exact
 certificate line and with the expected root diagnostic. The delta mutations
 exclude byte 12, admit self-reference or allow a wrapping subtraction.
-The boundary check requires successful symbolic execution and checks all
-three outcomes independently of branch layout. The command `python3 formal/anneal/check_mutations.py
---dry-run` checks root order, proof structure and mutation sites locally.
+The offset mutations change the bias, radix or first overflowing prefix.
+The size mutations accept shift 64, reject the last fitting payload or
+reverse the shift. Each boundary check requires successful symbolic
+execution and tests concrete witnesses independently of branch layout.
+Run `python3 formal/anneal/check_mutations.py --dry-run` to check root
+order, proof structure and mutation sites locally.
 Use `--shard 1/4` through `--shard 4/4` to select the same partitions as CI.

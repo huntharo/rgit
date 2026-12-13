@@ -49,6 +49,18 @@ MUTATIONS = (
      "oid-hex-digit-mutant.json"),
     ("src/oid.rs", "39 * (low >= 10)", "40 * (low >= 10)",
      "oid-hex-byte-mutant.json"),
+    ("src/pack.rs", "distance < MAX_PREFIX", "distance <= MAX_PREFIX",
+     "pack-offset-overflow-mutant.json"),
+    ("src/pack.rs", "(distance + 1)", "(distance + 2)",
+     "pack-offset-bias-mutant.json"),
+    ("src/pack.rs", "* 128 + (raw & 127)", "* 64 + (raw & 127)",
+     "pack-offset-radix-mutant.json"),
+    ("src/pack.rs", "shift < 64 && digit", "shift <= 64 && digit",
+     "pack-size-width-mutant.json"),
+    ("src/pack.rs", "digit <= u64::MAX >> shift", "digit < u64::MAX >> shift",
+     "pack-size-overflow-mutant.json"),
+    ("src/pack.rs", "digit << shift", "digit >> shift",
+     "pack-size-direction-mutant.json"),
     ("src/pack.rs", "if base >= HEADER_LEN", "if base > HEADER_LEN",
      "pack-delta-base-mutant.json"),
     ("src/pack.rs", "distance > 0 && ", "",
@@ -279,16 +291,21 @@ def check_structure(here, request):
     if missing := sorted(root_sources - mutation_sources):
         raise SystemExit(f"Anneal root modules without a mutant: {', '.join(missing)}")
     spec = (here / "Specs.lean").read_text()
-    identities = re.findall(r'(returnsByteFunction|returnsDeltaBase) p "rust-path-v1::([^"]+)"(?: (\w+))?', spec)
+    identities = re.findall(r'(returnsByteFunction|returnsWords) p "rust-path-v1::([^"]+)"(?: (\w+))?', spec)
     if [identity for _, identity, _ in identities] != roots:
         raise SystemExit("Anneal request and specification root orders differ")
     proof = (here / "Proof.lean").read_text()
+    certificates = {
+        ("pack::checked_delta_base", "deltaBase"): "checkDeltaBoundary",
+        ("pack::checked_offset_digit", "offsetDigit"): "checkOffsetBoundary",
+        ("pack::checked_size_digit", "sizeDigit"): "checkSizeBoundary",
+    }
     diagnostics = {}
     for index, (kind, root, value) in enumerate(identities):
-        if kind == "returnsDeltaBase":
-            if root != "pack::checked_delta_base":
-                raise SystemExit("Unexpected delta-base root")
-            diagnostic = f"checkDeltaBoundary Captured.body_{index}"
+        if kind == "returnsWords":
+            if (root, value) not in certificates:
+                raise SystemExit(f"Unexpected arithmetic root or specification: {root} {value}")
+            diagnostic = f"{certificates[root, value]} Captured.body_{index}"
             pattern = rf"{re.escape(diagnostic)} rfl = true := by rfl"
         else:
             diagnostic = f"checkBytes Specs.{value}"

@@ -55,6 +55,8 @@
       "oid::hex_byte",
       "oid::hex_digit",
       "pack::checked_delta_base",
+      "pack::checked_offset_digit",
+      "pack::checked_size_digit",
       "pack::entry_type",
       "pack::size_nibble",
       "pack::valid_size_shift",

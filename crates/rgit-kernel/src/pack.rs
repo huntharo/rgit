@@ -28,21 +28,43 @@ fn valid_size_shift(shift: u8) -> bool {
     shift < 64
 }
 
+/// Place one seven-bit payload without losing high bits. No placement of
+/// seven bits can equal the all-ones error sentinel, even at shift 63.
+fn checked_size_digit(shift: u64, raw: u64) -> u64 {
+    let digit = raw & 127;
+    if shift < 64 && digit <= u64::MAX >> shift {
+        digit << shift
+    } else {
+        u64::MAX
+    }
+}
+
 pub fn append_size_digit(value: u64, byte: u8, shift: u32) -> Result<u64, KernelError> {
-    let digit = u64::from(varint_digit(byte));
-    if !u8::try_from(shift).is_ok_and(valid_size_shift) || digit > u64::MAX >> shift {
+    let placed = checked_size_digit(u64::from(shift), u64::from(byte));
+    if placed == u64::MAX {
         return Err(KernelError::InvalidPackVarint);
     }
-    Ok(value | (digit << shift))
+    debug_assert!(u8::try_from(shift).is_ok_and(valid_size_shift));
+    Ok(value | placed)
+}
+
+/// The incremented prefix must fit in 57 bits. The seven low bits then
+/// have room for any digit. Every successful step is at least 128.
+fn checked_offset_digit(distance: u64, raw: u64) -> u64 {
+    const MAX_PREFIX: u64 = u64::MAX >> 7;
+    if distance < MAX_PREFIX {
+        (distance + 1) * 128 + (raw & 127)
+    } else {
+        0
+    }
 }
 
 /// OFS_DELTA uses a big-endian, biased base-128 encoding.
 pub fn append_offset_digit(distance: u64, byte: u8) -> Result<u64, KernelError> {
-    distance
-        .checked_add(1)
-        .and_then(|n| n.checked_mul(128))
-        .and_then(|n| n.checked_add(u64::from(varint_digit(byte))))
-        .ok_or(KernelError::InvalidPackOffset)
+    match checked_offset_digit(distance, u64::from(byte)) {
+        0 => Err(KernelError::InvalidPackOffset),
+        next => Ok(next),
+    }
 }
 
 /// Resolve an OFS_DELTA distance. Zero is outside the record area and
@@ -73,10 +95,68 @@ mod tests {
         for shift in (0..=256).chain([u32::MAX]) {
             for byte in 0..=255 {
                 let wide = u128::from(byte % 128).checked_shl(shift);
-                let fits = shift < 64 && wide.is_some_and(|value| value <= u128::from(u64::MAX));
-                assert_eq!(append_size_digit(0, byte, shift).is_ok(), fits);
+                let placed = wide
+                    .filter(|_| shift < 64)
+                    .and_then(|n| u64::try_from(n).ok());
+                for value in [0, 15, 0xaaaa_5555_aaaa_5555, u64::MAX] {
+                    let expected = placed
+                        .map(|n| value | n)
+                        .ok_or(KernelError::InvalidPackVarint);
+                    assert_eq!(append_size_digit(value, byte, shift), expected);
+                }
             }
         }
+    }
+
+    #[test]
+    fn offset_digits_match_wide_arithmetic() {
+        let boundary = 1u64 << 57;
+        for distance in [
+            0,
+            1,
+            127,
+            128,
+            boundary - 2,
+            boundary - 1,
+            boundary,
+            u64::MAX,
+        ] {
+            for byte in 0..=255 {
+                let wide = u128::from(distance) * 128 + 128 + u128::from(byte % 128);
+                let expected = u64::try_from(wide).map_err(|_| KernelError::InvalidPackOffset);
+                assert_eq!(append_offset_digit(distance, byte), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn pack_digits_round_trip_at_every_bit_boundary() -> Result<(), KernelError> {
+        for bit in 0..64 {
+            for n in [(1u64 << bit) - 1, 1u64 << bit, u64::MAX >> bit] {
+                let mut size = n % 16;
+                let mut rest = n / 16;
+                let mut shift = 4;
+                while rest != 0 {
+                    size = append_size_digit(size, (rest % 128) as u8, shift)?;
+                    rest /= 128;
+                    shift += 7;
+                }
+                assert_eq!(size, n);
+
+                // Encode from the least significant end by inverse division.
+                let mut rest = n;
+                let mut digits = alloc::vec::Vec::new();
+                while rest >= 128 {
+                    digits.push((rest % 128) as u8);
+                    rest = rest / 128 - 1;
+                }
+                for digit in digits.into_iter().rev() {
+                    rest = append_offset_digit(rest, digit)?;
+                }
+                assert_eq!(rest, n);
+            }
+        }
+        Ok(())
     }
 
     #[test]

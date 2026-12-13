@@ -6201,6 +6201,44 @@
       ],
       "notes": "Only the per-byte decomposition is selected. The variable-length decoder remains outside the unit."
     },
+    "REQ-ANNEAL-700": {
+      "statement": "For every u64 shift and raw word, return the low seven bits times two to the shift if the shift is below 64 and the product fits in u64. Otherwise return all ones.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "pack::checked_size_digit"
+      ],
+      "rust_symbol": "crates/rgit-kernel/src/pack.rs::checked_size_digit",
+      "notes": "Linux CI must inspect the v3 receipt and reject all three mutations of this root. Adapter oracle size_shifts_never_wrap_or_discard_bits is tracked by REQ-ANNEAL-702."
+    },
+    "REQ-ANNEAL-701": {
+      "statement": "For every u64 prefix and raw word, return 128 times the incremented prefix plus the low seven bits if the mathematical sum fits in u64, or zero on overflow.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "pack::checked_offset_digit"
+      ],
+      "rust_symbol": "crates/rgit-kernel/src/pack.rs::checked_offset_digit",
+      "notes": "Linux CI must inspect the v3 receipt and reject all three mutations of this root. Adapter oracle offset_digits_match_wide_arithmetic is tracked by REQ-ANNEAL-703."
+    },
+    "REQ-ANNEAL-702": {
+      "statement": "Appending a pack size byte preserves prior bits and rejects shifts or contributions outside the 64-bit accumulator.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pack.rs::size_shifts_never_wrap_or_discard_bits"
+    },
+    "REQ-ANNEAL-703": {
+      "statement": "Appending an OFS_DELTA byte agrees with wide arithmetic and reports InvalidPackOffset on overflow.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pack.rs::offset_digits_match_wide_arithmetic"
+    },
+    "REQ-ANNEAL-704": {
+      "statement": "Pack size and biased offset digits reconstruct values at each power-of-two boundary through u64::MAX.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pack.rs::pack_digits_round_trip_at_every_bit_boundary"
+    },
     "REQ-ANNEAL-976": {
       "statement": "For every pair of u64 inputs, return the earlier pack record position at or beyond byte 12 whose sum with the distance equals the current offset, or zero if no such position exists.",
       "tier": "anneal_mir",
