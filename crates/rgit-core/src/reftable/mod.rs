@@ -212,7 +212,7 @@ impl Stack {
                 Record::Ref { value, .. } if entry.key == name && value != RefValue::Deletion => {
                     Some(value)
                 }
-                _ => None,
+                Record::Ref { .. } | Record::Log(_) | Record::Object(_) | Record::Index(_) => None,
             })
         }))
     }
@@ -696,12 +696,17 @@ fn current_refs(layers: &[Layer]) -> CurrentRefs<'_> {
         for entry in &layer.table.refs {
             #[cfg(test)]
             REF_PROBES.set(REF_PROBES.get() + 1);
-            if let Record::Ref { value, .. } = &entry.record {
-                if *value == RefValue::Deletion {
+            match &entry.record {
+                Record::Ref {
+                    value: RefValue::Deletion,
+                    ..
+                } => {
                     current.remove(entry.key.as_slice());
-                } else {
+                }
+                Record::Ref { value, .. } => {
                     current.insert(entry.key.as_slice(), value);
                 }
+                Record::Log(_) | Record::Object(_) | Record::Index(_) => {}
             }
         }
     }

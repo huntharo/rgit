@@ -113,6 +113,15 @@ pub(super) fn verify_index(kind: HashKind, raw: &[u8]) -> Result<&[u8], Error> {
 /// A reverse index is optional. When present its permutation must be the
 /// exact offset order derived independently from the forward index.
 pub(crate) fn verify_reverse(dir: &Anchor, name: &[u8], kind: HashKind) -> Result<(), Error> {
+    verify_reverse_with_index(dir, name, kind, None)
+}
+
+pub(super) fn verify_reverse_with_index(
+    dir: &Anchor,
+    name: &[u8],
+    kind: HashKind,
+    forward: Option<&Index>,
+) -> Result<(), Error> {
     let stem = name
         .strip_suffix(b".idx")
         .ok_or(Error::Malformed("index name"))?;
@@ -122,11 +131,16 @@ pub(crate) fn verify_reverse(dir: &Anchor, name: &[u8], kind: HashKind) -> Resul
         return Ok(());
     };
     let data = verify_index(kind, &raw)?;
-    let index = Index::parse(
-        kind,
-        super::read_optional(dir, name, super::odb::PACK_INDEX_LIMIT)?
-            .ok_or(Error::Malformed("missing forward index"))?,
-    )?;
+    let disk;
+    let index = match forward {
+        Some(index) => index,
+        None => {
+            let bytes = super::read_optional(dir, name, super::odb::PACK_INDEX_LIMIT)?
+                .ok_or(Error::Malformed("missing forward index"))?;
+            disk = Index::parse(kind, bytes)?;
+            &disk
+        }
+    };
     let end = 12 + index.by_offset.len() * 4;
     if data.len() != end + kind.byte_len()
         || &data[..8] != b"RIDX\0\0\0\x01"

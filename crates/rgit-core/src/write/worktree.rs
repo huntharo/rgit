@@ -168,7 +168,7 @@ impl LocalRepository {
         let id = self.head_oid(&head)?;
         let branch = match head {
             Head::Branch(name) if !bare => Some(name),
-            _ => None,
+            Head::Branch(_) | Head::Detached(_) => None,
         };
         Ok(Worktree {
             path,

@@ -381,7 +381,7 @@ fn snapshot(local: &LocalRepository, format: RefFormat) -> Result<(Refs, Logs), 
             Record::Ref { value, .. } => {
                 refs.insert(entry.key, value);
             }
-            _ => return Err(invalid_snapshot()),
+            Record::Log(_) | Record::Object(_) | Record::Index(_) => return Err(invalid_snapshot()),
         }
     }
     for entry in table.logs.into_iter().rev() {
@@ -389,7 +389,9 @@ fn snapshot(local: &LocalRepository, format: RefFormat) -> Result<(Refs, Logs), 
         match entry.record {
             Record::Log(Some(log)) => logs.entry(name.to_vec()).or_default().push(log),
             Record::Log(None) => {}
-            _ => return Err(invalid_snapshot()),
+            Record::Ref { .. } | Record::Object(_) | Record::Index(_) => {
+                return Err(invalid_snapshot());
+            }
         }
     }
     Ok((refs, logs))
@@ -457,7 +459,7 @@ fn validate_snapshot(
         .chain(logs.keys())
         .chain(refs.values().filter_map(|value| match value {
             RefValue::Symbolic(target) => Some(target),
-            _ => None,
+            RefValue::Deletion | RefValue::Direct(_) | RefValue::Peeled(..) => None,
         }))
     {
         if !valid_name(name) {

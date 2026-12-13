@@ -870,6 +870,26 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if !matches!(meta.kind, Kind::File { .. }) {
                 return Err(Error::Malformed("missing or non-regular indexed pack").into());
             }
+            // A MIDX can omit duplicate objects and carries neither CRCs nor
+            // exact record ends. Rebuild a complete forward index from the
+            // bounded stream before validating MIDX locations against it.
+            if !catalog.slots[slot].has_index && catalog.slots[slot].index.is_none() {
+                let (file, _) = catalog
+                    .pack_dir
+                    .open_read(&pack_name)
+                    .map_err(Error::from)?;
+                let rebuilt = pack::index_stream(file, db.kind, || Ok(()))?;
+                if rebuilt.hash
+                    != oid_from_hex(db.kind, &name[b"pack-".len()..name.len() - b".idx".len()])?
+                {
+                    return Err(Error::Checksum("pack name").into());
+                }
+                catalog.index_budget = catalog
+                    .index_budget
+                    .checked_sub(rebuilt.index.len())
+                    .ok_or(Error::Limit("pack index budget"))?;
+                catalog.slots[slot].index = Some(Arc::new(Index::parse(db.kind, rebuilt.index)?));
+            }
             let index = catalog
                 .index(slot)?
                 .ok_or(Error::Malformed("MIDX pack has no index"))?;
@@ -1030,6 +1050,32 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Ok(reused.into_keys().collect())
     }
 
+    /// Inventory has already parsed or reconstructed each forward index.
+    /// Reuse those exact rows to check reverse order without a second read.
+    pub(crate) fn verify_reverse_indexes(&self, mut report: impl FnMut(Error)) {
+        if let Some(Some(catalog)) = &self.catalog {
+            for slot in &catalog.slots {
+                if let Err(error) = pack::verify_reverse_with_index(
+                    &catalog.pack_dir,
+                    &slot.idx_name,
+                    catalog.hash,
+                    slot.index.as_deref(),
+                ) {
+                    report(error);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn rebuilt_indexes(&self) -> impl Iterator<Item = &[u8]> {
+        self.catalog
+            .iter()
+            .flatten()
+            .flat_map(|catalog| &catalog.slots)
+            .filter(|slot| !slot.has_index && slot.index.is_some())
+            .map(|slot| slot.idx_name.as_slice())
+    }
+
     /// A pack and its index can retain their names when the verified pack
     /// already contains exactly the requested objects.
     pub(crate) fn verified_single_pack(&self, name: &[u8]) -> Option<(Oid, &[u8])> {
@@ -1043,7 +1089,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         let index = slot.index.as_ref()?;
         let hash = index.pack_hash();
         let canonical = format!("pack-{}.idx", crate::ObjectId::from(hash));
-        (slot.idx_name == name && canonical.as_bytes() == name).then_some((hash, index.as_bytes()))
+        (slot.has_index && slot.idx_name == name && canonical.as_bytes() == name)
+            .then_some((hash, index.as_bytes()))
     }
 
     /// Visit staged physical records without constructing a second inventory

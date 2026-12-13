@@ -135,7 +135,7 @@ impl Filter {
     fn sparse(&self) -> Option<&[u8]> {
         match self {
             Self::Extended(filter) => filter.sparse.as_deref(),
-            _ => None,
+            Self::BlobNone | Self::TreeZero | Self::BlobLimit(_) => None,
         }
     }
 

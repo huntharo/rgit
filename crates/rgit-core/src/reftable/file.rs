@@ -28,7 +28,7 @@ impl Section {
             Self::RefIndex => Self::Ref,
             Self::ObjectIndex => Self::Object,
             Self::LogIndex => Self::Log,
-            _ => self,
+            Self::Ref | Self::Object | Self::Log => self,
         }
     }
 
@@ -47,9 +47,11 @@ impl Section {
                 Ref | RefIndex if sections.ref_index != 0 => RefIndex,
                 Object | ObjectIndex if sections.object_index != 0 => ObjectIndex,
                 Log | LogIndex if sections.log_index != 0 => LogIndex,
-                _ => return Err(FormatError::Position),
+                Ref | RefIndex | Object | ObjectIndex | Log | LogIndex => {
+                    return Err(FormatError::Position);
+                }
             },
-            _ => return Err(FormatError::Position),
+            BlockKind::Log | BlockKind::Object => return Err(FormatError::Position),
         };
         Ok(section)
     }
@@ -133,7 +135,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Table, Error> {
                 }
                 last_object_key.clone_from(&last_key);
             }
-            index => {
+            index @ (Section::RefIndex | Section::ObjectIndex | Section::LogIndex) => {
                 let mut previous = None;
                 for Entry { key, record } in entries {
                     let Record::Index(child) = record else {

@@ -470,7 +470,9 @@ pub(super) fn select_boundaries(
             cut,
             excluded_commits(repo, &mut reader, cut.exclude, &source, cancel)?,
         ),
-        _ => (shallow::ShallowCut::default(), BTreeSet::new()),
+        Depth::Keep | Depth::Limit(_) | Depth::Relative(_) | Depth::Complete => {
+            (shallow::ShallowCut::default(), BTreeSet::new())
+        }
     };
     if matches!(depth, Depth::Cut(_)) {
         for &(tip, _) in &pending {

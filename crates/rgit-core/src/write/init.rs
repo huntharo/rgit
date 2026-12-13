@@ -588,22 +588,26 @@ fn config_bytes(
     format: RefFormat,
     bare: bool,
 ) -> Result<Vec<u8>, Error> {
-    let sha256 = options.object_format == ObjectFormat::Sha256;
+    let object_extension = match options.object_format {
+        ObjectFormat::Sha1 => "",
+        ObjectFormat::Sha256 => "\tobjectformat = sha256\n",
+    };
+    let ref_extension = match format {
+        RefFormat::Files => "",
+        RefFormat::Reftable => "\trefStorage = reftable\n",
+    };
     // C Git writes the extension section first for SHA-256 repositories.
     let mut config = String::new();
-    if sha256 || format == RefFormat::Reftable {
+    let extended = !object_extension.is_empty() || !ref_extension.is_empty();
+    if extended {
         config.push_str("[extensions]\n");
-        if sha256 {
-            config.push_str("\tobjectformat = sha256\n");
-        }
-        if format == RefFormat::Reftable {
-            config.push_str("\trefStorage = reftable\n");
-        }
+        config.push_str(object_extension);
+        config.push_str(ref_extension);
     }
     config.push_str("[core]\n");
     config.push_str(&format!(
         "\trepositoryformatversion = {}\n",
-        u8::from(sha256 || format == RefFormat::Reftable)
+        u8::from(extended)
     ));
     config.push_str(&format!("\tfilemode = {}\n", probe_filemode(root)?));
     config.push_str(&format!("\tbare = {bare}\n"));

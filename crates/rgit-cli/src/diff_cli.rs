@@ -7,7 +7,7 @@ use std::{
 use clap::Args;
 use rgit_core::{
     BStr, DiffRange, DiffRangeEndpoints, DiffReport, DiffRequest, DiffSource, ObjectId, Repository,
-    SimilarityOptions, diff_no_index,
+    SimilarityOptions, diff_no_index_with_hash,
     diff_options::{
         ContentDiff, DiffAlgorithm, DiffFilter, Whitespace, WhitespaceError, WhitespaceRules,
         moved::ColorMoved,
@@ -594,13 +594,16 @@ impl DiffArgs {
             } else {
                 (left, right)
             };
+            let hash = repo
+                .as_ref()
+                .map_or(HashKind::Sha1, Repository::object_hash);
             let compare = |req: &DiffRequest<'_>| {
-                diff_no_index(directory, Path::new(left), Path::new(right), req)
+                diff_no_index_with_hash(directory, Path::new(left), Path::new(right), req, hash)
             };
             match compare(&request) {
                 Ok(report) => (
                     report,
-                    HashKind::Sha1,
+                    hash,
                     also_patch
                         .then(|| {
                             compare(&DiffRequest {
