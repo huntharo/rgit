@@ -344,6 +344,9 @@ signature contract.
 | `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] [--worktree-attributes] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees, omitting `export-ignore` paths and expanding `export-subst` placeholders. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
 | `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
 
+Numeric `blame -L` ranges also accept `start,+count` and `start,-count`.
+Both count the starting line. The latter walks toward the start of the file.
+
 `blame --reverse A..B -- path` starts with the file at A, follows lines
 through children reachable from B and reports the last revision retaining
 each line. A single A implies B is HEAD. The starting revision must be an
@@ -464,6 +467,13 @@ past it. Its state is private to rgit under `rebase-apply`. Patch mail exchange
 covers C Git's Git-style mbox output. Multipart messages, copy patches, merge
 commits and empty commits are outside this slice. Reports and patch rendering
 can differ in whitespace and hunk selection.
+
+`grep -I` skips binary files and `-a` searches them as text. `--threads`
+and `grep.threads` select up to four workers for large files. Zero asks
+for automatic sizing. Workers split at line boundaries and combine matches
+in input order before constructing context. `-L` stays serial for early
+termination. With redirected output, bare `-O` prints matches. Requests
+that require an external file pager are refused.
 
 Basic grep expressions support literals, dot, brackets and ASCII classes,
 anchors, and repetition with `*`. Extended expressions add grouping,
@@ -819,11 +829,6 @@ three-dot range with multiple bases warns and uses the first base in the
 same traversal order as C Git, including commit-graph priority. Unrelated
 histories fail. Pathspecs after `--` and diff output options apply to the
 selected comparison. `--cached` refuses ranges.
-
-Known diff differences, recorded by `crates/rgit-cli/tests/real_world_parity.rs`:
-- Revision diffs detect renames only with `-M`. C Git detects them by default.
-- `--stat` neither shortens long names with `.../` to fit 80 columns nor
-  scales the graph bars as C Git does.
 
 Before reading worktree content or attribute/ignore metadata, inspection rejects
 symlinked tracked parents, special tracked leaves and symlink/special metadata
@@ -3121,8 +3126,8 @@ or `--name-status`. Combined merge diffs remain outside this surface.
 `--ignore-blank-lines`, `--diff-filter`, `--summary`, `--dirstat`,
 `--word-diff` and `-p` (see
 [PWR-483](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483)).
-Rename detection uses the existing explicit `-M` or `--find-renames`
-options. `diff`, `log`, and `show` also accept `-C`,
+Porcelain diff detects renames by default. `diff.renames`, `--no-renames`,
+`-M` and `--find-renames` control pairing. `diff`, `log`, and `show` also accept `-C`,
 `--find-copies[=<n>]`, `--find-copies-harder` and
 `--break-rewrites[=<n>[/<m>]]` (`-B`). Similarity candidate work is bounded,
 so ambiguous or low-overlap pairs can differ from C Git.
@@ -3158,6 +3163,25 @@ compares regular files, symlink targets and directory trees. Traversal never
 follows symlink entries. Files larger than 64 MiB and special files are
 refused. Empty directories have no diff entries. Unix path and content bytes
 are preserved, and standalone patch IDs use SHA-1.
+
+### Diff, blame and grep parity (PWR-704)
+
+Two blob operands compare their contents directly. A `revision:path` operand
+supplies the patch label and a bare ID uses its spelling on the command line.
+A complete `-B` rewrite appears in `--summary`. Reusing its previous contents
+at another path can produce a copy while the source remains a rewrite.
+
+Ordinary repository diffs accept `--relative[=<prefix>]`, `--no-relative`
+and `diff.relative`. `-S` compares non-overlapping occurrence counts,
+`--pickaxe-regex` uses extended expressions, and `-G` searches changed text
+lines. `--pickaxe-all` keeps the entire change set after a match.
+
+Two-sided patches honor `diff.context`, `diff.interHunkContext` and
+`--inter-hunk-context`. `-W` or `--function-context` extends hunks to
+function boundaries using the same heading rules as patch headers.
+A working repository patch that selects a configured textconv driver
+refuses the external program. `--no-textconv` compares the raw bytes and
+leaves the textconv cache untouched.
 
 ### Diff selection and rendering (PWR-679)
 
@@ -3469,7 +3493,8 @@ deleted worktree file prints its `deleted file mode` header. `diff <merge>
 parents and show only paths that differ from every parent. `--cc` omits each
 run of changes (separated by fewer than the context length of unchanged
 lines) in which the result matches one parent; `-c` shows them. A binary
-unmerged path prints its header, index line and `Binary files differ`.
+conflict or binary merge result prints its header, index line and
+`Binary files differ`.
 Combined hunks end an unterminated line without Git's two-way
 `\ No newline at end of file` marker, as C Git does. `diff --check` checks
 an unmerged path's "ours" stage against its worktree file and exits 2 on

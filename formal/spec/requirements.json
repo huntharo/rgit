@@ -6607,6 +6607,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/misc_workflows_p1_matrix.rs::stash_keep_index_restore_and_branch"
     },
+    "REQ-PARITY-740": {
+      "statement": "Staged rename records, raw index IDs and plain and porcelain word changes match Git for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::index_formats_rename_and_word_changes"
+    },
+    "REQ-PARITY-741": {
+      "statement": "A complete rewrite retains its dissimilarity score and can supply a copy without losing its original path.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::rewrite_and_reuse_source"
+    },
+    "REQ-PARITY-742": {
+      "statement": "The diff context and inter-hunk limits merge neighboring hunks at the configured gap and accept explicit overrides.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::adjacent_hunks_and_configured_context"
+    },
+    "REQ-PARITY-743": {
+      "statement": "Function context joins edits within a function and respects a path-specific heading expression.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::whole_function_with_two_edits"
+    },
+    "REQ-PARITY-744": {
+      "statement": "Relative diff output removes the selected prefix and pickaxe selects changes by occurrence counts or changed lines.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::relative_paths_and_pickaxe"
+    },
+    "REQ-PARITY-745": {
+      "statement": "Combined diffs report binary conflicts and recorded binary merge resolutions with parent IDs and no textual hunks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::binary_combined_diff"
+    },
+    "REQ-PARITY-746": {
+      "statement": "Blame preserves an unterminated last line, treats a positive relative end as a count and emits no records for an empty blob.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::blame_partial_last_line_and_empty_file"
+    },
+    "REQ-PARITY-747": {
+      "statement": "Binary grep honors text and exclusion modes, preserves context order across workers and rejects negative thread counts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::binary_grep_patterns_and_threads"
+    },
     "REQ-PARITY-900": {
       "statement": "Range-diff pairs a reworded change and identifies a new commit in both range and common-base forms.",
       "tier": "os_oracle",

@@ -78,15 +78,7 @@ const CASES: &[Case] = &[
         &["diff", "--name-only", "--no-renames", "HEAD~5...HEAD"],
         Some("HEAD~5"),
     ),
-    Case {
-        // KNOWN DIFF: (1) rgit `diff` does not detect renames by default
-        // (C Git's `diff.renames` defaults to true; `rgit diff -M` matches);
-        // (2) rgit neither abbreviates long names with `.../` nor scales the
-        // `--stat` graph to C Git's 80-column budget. Recorded under "Known
-        // diff differences" in docs/compatibility.md.
-        known_diff: Some("default rename detection; --stat name and graph width"),
-        ..case(&["diff", "--stat", "HEAD~5", "HEAD"], Some("HEAD~5"))
-    },
+    case(&["diff", "--stat", "HEAD~5", "HEAD"], Some("HEAD~5")),
     Case {
         // C Git reports dangling objects in an unspecified internal order;
         // rgit sorts them by object ID. docs/compatibility.md records that

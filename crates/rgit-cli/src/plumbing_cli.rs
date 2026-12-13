@@ -238,7 +238,22 @@ pub struct CatFile {
 }
 
 #[derive(Args)]
+#[group(skip)]
+struct GrepScan {
+    #[arg(short = 'a', long, overrides_with = "ignore_binary")]
+    text: bool,
+    #[arg(short = 'I', overrides_with = "text")]
+    ignore_binary: bool,
+    #[arg(long, allow_negative_numbers = true)]
+    threads: Option<i32>,
+    #[arg(short='O',long,num_args=0..=1,require_equals=true,default_missing_value="")]
+    open_files_in_pager: Option<OsString>,
+}
+
+#[derive(Args)]
 pub struct Grep {
+    #[command(flatten)]
+    scan: GrepScan,
     #[arg(long, overrides_with = "no_recurse_submodules")]
     recurse_submodules: bool,
     #[arg(long, overrides_with = "recurse_submodules")]
@@ -1381,6 +1396,24 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     let setting = |section, name| {
         crate::external_git::setting(&settings, section, None, name).map(|s| &s.entry)
     };
+    if let Some(pager) = &args.scan.open_files_in_pager
+        && (!pager.is_empty() || crate::terminal::is_terminal())
+    {
+        if args.cached || !revisions.is_empty() {
+            return Err("--open-files-in-pager only works on the worktree".into());
+        }
+        return Err("unsupported capability: opening grep results in an external pager".into());
+    }
+    let threads = match args.scan.threads {
+        Some(n) => i64::from(n),
+        None => setting(b"grep", b"threads")
+            .and_then(|e| e.value.as_deref())
+            .map(rgit_core::store::config_query::parse_integer)
+            .transpose()?
+            .unwrap_or(0),
+    };
+    let threads = usize::try_from(threads)
+        .map_err(|_| format!("invalid number of threads specified ({threads})"))?;
     let recurse_submodules = !args.no_index
         && !args.no_recurse_submodules
         && (args.recurse_submodules
@@ -1413,6 +1446,14 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
         return Err("--untracked not supported with --recurse-submodules".into());
     }
     let query = Query {
+        threads,
+        binary: if args.scan.text {
+            rgit_core::grep::Binary::Text
+        } else if args.scan.ignore_binary {
+            rgit_core::grep::Binary::Skip
+        } else {
+            rgit_core::grep::Binary::Report
+        },
         recurse_submodules,
         patterns: &patterns,
         fixed,
