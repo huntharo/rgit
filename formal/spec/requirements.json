@@ -5319,6 +5319,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/config_cli_discovery_p1_matrix.rs::repo_info_formats_paths_and_extensions"
     },
+    "REQ-AUDIT-740": {
+      "statement": "Identity dates discard fractional seconds, preserve explicit offsets and accept whitespace before the zone. Invalid dates fail. Log dates use the stored author and committer offsets.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_config_policy_p2_matrix.rs::date_offsets_and_fractional_seconds"
+    },
+    "REQ-AUDIT-741": {
+      "statement": "Column output follows row, column, dense, plain and disabled modes, with configured command styles, width, padding, indentation, line endings and usage errors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_config_policy_p2_matrix.rs::column_layout_and_usage"
+    },
+    "REQ-AUDIT-742": {
+      "statement": "Early aliases, XDG and home files, includes, local and command configuration preserve precedence. Explicit submodule files retain subsection case, quoting and value boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_config_policy_p2_matrix.rs::config_layers_and_early_selection"
+    },
+    "REQ-AUDIT-743": {
+      "statement": "Config URL matching chooses by host, path and user after normalization and rejects missing hosts, invalid ports, malformed escapes and paths above the URL root.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_config_policy_p2_matrix.rs::url_specificity_and_malformed_targets"
+    },
+    "REQ-AUDIT-744": {
+      "statement": "Hook paths honor repository and command overrides for rebase, receive, checkout, push and commit. Explicit hook run without an extension is refused.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_config_policy_p2_matrix.rs::hook_paths_and_explicit_dispatch_boundary"
+    },
+    "REQ-AUDIT-745": {
+      "statement": "Statistics reports exclude repository config. Trace2 performance events identify the built-in and exit status, omit private arguments and honor environment overrides.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_config_policy_p2_matrix.rs::diagnostic_modes_and_trace_performance_events"
+    },
+    "REQ-AUDIT-746": {
+      "statement": "C and POSIX locale output preserves UTF-8 messages, date names and quoted or raw index paths. Latin-1 log messages can be recoded to UTF-8 or read in their stored encoding.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_config_policy_p2_matrix.rs::c_locale_and_utf8_round_trips"
+    },
+    "REQ-AUDIT-747": {
+      "statement": "All three object-format query modes match the selected storage hash across files and reftable. Unsupported modes, future versions and unknown mandatory extensions fail.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_config_policy_p2_matrix.rs::format_modes_and_version_gates"
+    },
     "REQ-AUDIT-950": {
       "statement": "The default merge conflict style splits conflicts at lines both sides share and joins conflicts separated by at most three shared lines and no clean change, so merge and cherry-pick write C Git's conflict text and rerere conflict IDs across both hashes and reference backends.",
       "tier": "os_oracle",

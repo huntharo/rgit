@@ -22,6 +22,7 @@ use rgit_core::write::{
 use rgit_core::{BStr, GraphLimits, Repository};
 
 mod blame_cli;
+mod column;
 mod commit_cli;
 mod config_cli;
 mod credential_cli;
@@ -566,6 +567,8 @@ struct HistoryEditArgs {
 #[derive(Args)]
 #[command(group(ArgGroup::new("rebase_recovery").args(["resume", "skip", "abort", "quit", "edit_todo"])))]
 struct RebaseArgs {
+    #[arg(long)]
+    no_verify: bool,
     #[command(flatten)]
     recovery: RecoveryArgs,
     #[command(flatten)]
@@ -1489,6 +1492,7 @@ fn dispatch_args(mut argv: Vec<OsString>) -> Result<u8> {
                                         | "bugreport"
                                         | "diagnose"
                                         | "for-each-repo"
+                                        | "column"
                                         | "config"
                                         | "stripspace"
                                 )
@@ -2423,12 +2427,17 @@ fn run_command(
             let runner = if matches!(action, Some(HistoryAction::Abort)) {
                 None
             } else {
-                Some(external_git::Hooks::new(
-                    &repo,
-                    &directory,
-                    overrides,
-                    &[rgit_core::write::Hook::PostRewrite],
-                )?)
+                use rgit_core::write::{Hook, HookRunner};
+                let names: &[Hook] = if action.is_none() && !args.no_verify {
+                    &[Hook::PreRebase, Hook::PostRewrite]
+                } else {
+                    &[Hook::PostRewrite]
+                };
+                let runner = external_git::Hooks::new(&repo, &directory, overrides, names)?;
+                if runner.enabled(Hook::PreRebase) {
+                    return Err("unsupported pre-rebase hook".into());
+                }
+                Some(runner)
             };
             let hooks = runner.as_ref().filter(|runner| runner.any()).map(|runner| {
                 rgit_core::write::CommitHooks {
@@ -5269,6 +5278,8 @@ mod tests {
             ));
             for args in [
                 &["rgit", "status", "--porcelain=v2", "-z"][..],
+                &["rgit", "column", "--mode=row,dense", "--width=48"],
+                &["rgit", "rebase", "--no-verify", "trunk"],
                 &["rgit", "refs", "exists", "refs/heads/main"],
                 &["rgit", "submodule--helper", "get-default-remote", "lib"],
                 &["rgit", "mergetool", "--no-prompt", "file"],

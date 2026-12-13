@@ -9,7 +9,7 @@ use std::{
     ffi::OsString,
     io::Write,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Args)]
@@ -121,6 +121,8 @@ pub fn run(
 pub(super) struct Trace {
     normal: Option<Box<dyn Write>>,
     event: Option<Box<dyn Write>>,
+    perf: Option<Box<dyn Write>>,
+    start: Instant,
 }
 
 fn trace_target(key: &str, option: &[u8], settings: &[Setting]) -> (Option<Box<dyn Write>>, bool) {
@@ -167,8 +169,14 @@ impl Trace {
         settings.retain(|s| s.protected() && matches!(s.scope, Scope::System | Scope::Global));
         let (normal, normal_full) = trace_target("GIT_TRACE2", b"normaltarget", &settings);
         let (event, event_full) = trace_target("GIT_TRACE2_EVENT", b"eventtarget", &settings);
-        let mut trace = Self { normal, event };
-        if trace.normal.is_none() && trace.event.is_none() {
+        let (perf, perf_full) = trace_target("GIT_TRACE2_PERF", b"perftarget", &settings);
+        let mut trace = Self {
+            normal,
+            event,
+            perf,
+            start: Instant::now(),
+        };
+        if trace.normal.is_none() && trace.event.is_none() && trace.perf.is_none() {
             return trace;
         }
         let name = crate::subcommand_index(argv)
@@ -195,12 +203,32 @@ impl Trace {
                 &format!(r#""name":"{name}","hierarchy":"{name}""#),
             );
         }
+        if trace.perf.is_some() {
+            trace.performance("version", version);
+            if perf_full {
+                trace.performance("too_many_files", "directory");
+            }
+            trace.performance("start", &format!("rgit {name}"));
+            trace.performance("cmd_name", &format!("{name} ({name})"));
+        }
         trace
+    }
+
+    // Trace2 perf fields: depth, thread, event, repository, elapsed,
+    // relative time, category, and detail. Omit user-provided arguments.
+    fn performance(&mut self, kind: &str, detail: &str) {
+        if let Some(out) = &mut self.perf {
+            let elapsed = self.start.elapsed().as_secs_f64();
+            let _ = writeln!(out, "d0 | main | {kind} | | {elapsed:.6} | | | {detail}");
+        }
     }
 
     pub(super) fn finish(mut self, result: &Result<u8>) {
         let code = result.as_ref().copied().unwrap_or(128);
         for kind in ["exit", "atexit"] {
+            if self.perf.is_some() {
+                self.performance(kind, &format!("code:{code}"));
+            }
             if let Some(out) = &mut self.normal {
                 let _ = writeln!(out, "{kind} code:{code}");
             }

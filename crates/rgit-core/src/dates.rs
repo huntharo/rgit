@@ -1,5 +1,5 @@
 /// Accept Git's internal `[@]<seconds> <±hhmm>` and ISO 8601
-/// `YYYY-MM-DD[T ]HH:MM:SS` with `Z`, `±HH:MM` or `±HHMM`.
+/// `YYYY-MM-DD[T ]HH:MM:SS[.fraction]` with `Z`, `±HH:MM` or `±HHMM`.
 pub fn parse_date(date: &str) -> Option<(i64, i32)> {
     let date = date.trim();
     let offset = |zone: &str| -> Option<i32> {
@@ -52,7 +52,19 @@ pub fn parse_date(date: &str) -> Option<(i64, i32)> {
     {
         return None;
     }
-    let zone = offset(&date[19..])?;
+    // Git identities record whole seconds. Discard a decimal fraction
+    // before parsing the optional whitespace and mandatory numeric zone.
+    let suffix = &date[19..];
+    let suffix = if let Some(fraction) = suffix.strip_prefix('.') {
+        let rest = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.len() == fraction.len() {
+            return None;
+        }
+        rest
+    } else {
+        suffix
+    };
+    let zone = offset(suffix.trim_start())?;
     // Days since the Unix epoch for a proleptic Gregorian date.
     let (y, m) = if month <= 2 {
         (year - 1, month + 9)
@@ -127,5 +139,28 @@ fn iso_seconds(value: &str) -> Option<i64> {
         parse_date(value).map(|(seconds, _)| seconds)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_date;
+    #[test]
+    fn explicit_zones_follow_whole_or_fractional_seconds() {
+        assert_eq!(
+            parse_date("2024-02-29 23:59:59 +0545"),
+            Some((1709230499, 345))
+        );
+        assert_eq!(
+            parse_date("2024-02-29T23:59:59.999-03:30"),
+            Some((1709263799, -210))
+        );
+        for invalid in [
+            "2024-02-29T23:59:59.Z",
+            "2024-02-29T23:59:59.1xZ",
+            "2024-02-29T23:59:59.1",
+        ] {
+            assert_eq!(parse_date(invalid), None);
+        }
     }
 }
