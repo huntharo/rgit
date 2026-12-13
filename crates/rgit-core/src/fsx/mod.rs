@@ -96,10 +96,10 @@ pub(crate) struct Meta {
     pub(crate) ctime: (i64, u32),
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) use unix::purge_extended_attributes;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use unix::{cow_details, current_owner};
+pub(crate) use unix::{cow_details, current_owner, has_user_attributes, shares_blocks};
+#[cfg(target_os = "macos")]
+pub(crate) use unix::{purge_extended_attributes, set_checkout_metadata};
 
 /// An open directory within one policy root.
 #[derive(Clone)]

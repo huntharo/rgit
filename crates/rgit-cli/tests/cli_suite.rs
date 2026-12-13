@@ -44,6 +44,8 @@ mod cow_lfs_filter_sharing;
 mod cow_multivolume_donors;
 #[cfg(unix)]
 mod cow_reflink_worktree;
+#[cfg(unix)]
+mod cow_sampled_repair;
 mod daily_workflows;
 mod diff;
 mod diff_cli;

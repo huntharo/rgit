@@ -5829,6 +5829,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::reshare_rejects_identical_dirty_payloads_and_skips_external_clean"
     },
+    "REQ-APFS-720": {
+      "statement": "Even sampling covers both endpoints without repeats and visits at most 50 rows for all index lengths through 500.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/cow/sample.rs::even_sample_includes_both_ends_without_duplicates"
+    },
+    "REQ-APFS-721": {
+      "statement": "Four private stat matches leave the checkout alone. Five trigger verified repair beyond the sample and a subsequent shared checkout stops at one probe.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_sampled_repair.rs::four_private_matches_wait_five_repair_unsampled_files"
+    },
+    "REQ-APFS-722": {
+      "statement": "A donor clone in the fiftieth slot suppresses repair despite five earlier private matches.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_sampled_repair.rs::sharing_in_slot_fifty_vetoes_repair"
+    },
+    "REQ-APFS-723": {
+      "statement": "Both rgit.cowCheckout=never and checkout.reflink=false bypass automatic sampling.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_sampled_repair.rs::both_opt_outs_skip_the_probe"
+    },
+    "REQ-APFS-724": {
+      "statement": "Automatic repair reloads the exact locked index after checkout, preserving concurrent staging and foreign locks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_sampled_repair.rs::post_checkout_lock_contention_and_concurrent_add_preserve_the_exact_index"
+    },
+    "REQ-APFS-725": {
+      "statement": "An injected reshare failure leaves the completed switch successful and permits a later retry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_sampled_repair.rs::repair_io_failure_leaves_checkout_committed_and_retryable"
+    },
+    "REQ-APFS-726": {
+      "statement": "Automatic APFS repair preserves mapped edits and their inode both live and after final unmap while repairing an independent duplicate.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_sampled_repair.rs::apfs_live_and_final_unmap_edits_survive_automatic_repair"
+    },
+    "REQ-APFS-727": {
+      "statement": "APFS checkout clones receive ordinary creation permissions and matching fresh birth and modification times, and discard user attributes including provenance lookalikes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_sampled_repair.rs::apfs_clone_batches_checkout_metadata_and_only_exempts_provenance"
+    },
     "REQ-FS-980": {
       "statement": "Checkout, switch, reset --hard and worktree add materialize a regular file as a copy-on-write clone of the same path in another worktree only when the donor index records the same blob and mode, the published bytes and executable bit equal ordinary materialization in both hash formats and both reference formats, and writing the clone never changes the donor.",
       "tier": "os_oracle",

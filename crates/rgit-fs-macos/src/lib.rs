@@ -1,16 +1,30 @@
-//! Darwin filesystem observations over held descriptors.
-#![cfg(target_os = "macos")]
+//! Filesystem observations over held descriptors. Keep the Linux FIEMAP
+//! counterpart here alongside Darwin's extent probe so core stays safe Rust.
+#[cfg(target_os = "linux")]
+mod fiemap;
+#[cfg(target_os = "linux")]
+pub use fiemap::shares_blocks;
 
+#[cfg(target_os = "macos")]
 mod bulk;
+#[cfg(target_os = "macos")]
+mod clone;
+#[cfg(target_os = "macos")]
 pub use bulk::{DirectoryEntry, read_directory};
+#[cfg(target_os = "macos")]
+pub use clone::{set_checkout_metadata, shares_blocks};
 
-use std::io;
-use std::mem::MaybeUninit;
-use std::num::NonZeroU32;
-use std::os::fd::{AsRawFd, BorrowedFd};
-use std::ptr;
+#[cfg(target_os = "macos")]
+use std::{
+    io,
+    mem::MaybeUninit,
+    num::NonZeroU32,
+    os::fd::{AsRawFd, BorrowedFd},
+    ptr,
+};
 
 /// Whether the held descriptor belongs to an APFS volume.
+#[cfg(target_os = "macos")]
 pub fn is_apfs(file: BorrowedFd<'_>) -> io::Result<bool> {
     let mut info = MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: The fd stays borrowed and the output pointer is aligned and
@@ -35,6 +49,7 @@ pub fn is_apfs(file: BorrowedFd<'_>) -> io::Result<bool> {
 /// An absent attribute, zero, or a different filesystem yields `None`. An I/O
 /// error is reported separately. The token is only comparable with a prior
 /// token for the same filesystem object, taken when its bytes were verified.
+#[cfg(target_os = "macos")]
 pub fn write_generation(file: BorrowedFd<'_>) -> io::Result<Option<NonZeroU32>> {
     if !is_apfs(file)? {
         return Ok(None);
@@ -68,6 +83,7 @@ pub fn write_generation(file: BorrowedFd<'_>) -> io::Result<Option<NonZeroU32>> 
     Ok(decode_generation(result))
 }
 
+#[cfg(target_os = "macos")]
 fn decode_generation(result: [u32; 7]) -> Option<NonZeroU32> {
     let [length, common, volume, directory, file, fork, generation] = result;
     if length as usize != size_of_val(&result)
@@ -79,7 +95,7 @@ fn decode_generation(result: [u32; 7]) -> Option<NonZeroU32> {
     NonZeroU32::new(generation)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

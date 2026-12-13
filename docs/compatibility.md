@@ -2677,6 +2677,16 @@ rgit-only behavior; C Git has no equivalent. See
   administrative ID for later checkouts. This option overrides
   `checkout.reflinkSource`, which overrides the recipient's `reflink-source`
   marker. Off-volume or unverified pins yield ordinary writes.
+- PWR-669 samples up to 50 evenly spaced index entries after successful
+  `switch` or branch `checkout` on macOS and Linux. One shared extent or
+  fresh shared lineage stops the probe. Five private stat-clean matches
+  with same-volume donors and no shared sample trigger verified repair of
+  the current checkout, including unsampled files. This heuristic can miss
+  private copies. Repair reloads the index under lock and leaves its bytes
+  intact. A busy lock or repair failure leaves checkout successful.
+  `rgit.cowCheckout=never` or its `checkout.reflink=false` alias disables
+  the probe. APFS checkout batches clone mode and timestamps in one call
+  and exempts only the exact `com.apple.provenance` xattr from cleanup.
 - `rgit worktree reshare [-n|--dry-run] [-v|--verbose]` replaces clean
   tracked files that are byte-identical across worktrees on one volume with
   clones of one canonical copy. Each replacement uses an atomic name exchange
