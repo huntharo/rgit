@@ -102,6 +102,7 @@ struct CliOptions {
     icase_pathspecs: bool,
 }
 
+const COMMAND_SIZE_BUDGET: usize = if cfg!(windows) { 32 } else { 24 };
 const CLI_SIZE_BUDGET: usize = if cfg!(windows) { 112 } else { 104 };
 
 // Split clap’s generated builders by command family. Defer the top-level
@@ -520,6 +521,20 @@ struct ResetArgs {
 
 #[derive(Args)]
 struct CommitArgs {
+    // Build the selection and message arguments in separate clap frames.
+    #[command(flatten)]
+    options: Box<CommitOptions>,
+    #[command(flatten)]
+    input: Box<commit_cli::Input>,
+    #[arg(long)]
+    allow_empty: bool,
+    #[arg(short = 'q', long)]
+    quiet: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CommitOptions {
     #[command(flatten)]
     file: PathspecFile,
     #[arg(short = 'i', long, conflicts_with = "only")]
@@ -545,12 +560,6 @@ struct CommitArgs {
     messages: Vec<OsString>,
     #[arg(long)]
     amend: bool,
-    #[command(flatten)]
-    input: commit_cli::Input,
-    #[arg(long)]
-    allow_empty: bool,
-    #[arg(short = 'q', long)]
-    quiet: bool,
 }
 
 #[derive(Args)]
@@ -1349,6 +1358,7 @@ fn normalize_format_patch(args: Vec<OsString>) -> Vec<OsString> {
 }
 
 fn main() -> ExitCode {
+    const { assert!(std::mem::size_of::<Command>() <= COMMAND_SIZE_BUDGET) }
     const { assert!(std::mem::size_of::<Cli>() <= CLI_SIZE_BUDGET) }
     let result = dispatch();
     if std::env::var_os("RGIT_TRANSPORT_TELEMETRY").is_some() {
@@ -2542,23 +2552,29 @@ fn run_command(
         }
         Command::Workflow(WorkflowCommand::Add(args)) => {
             let ergonomics_cli::AddArgs {
+                mode,
+                options,
+                file,
+                dry_run,
+                paths,
+            } = *args;
+            let ergonomics_cli::AddMode {
                 intent_to_add,
                 no_warn_embedded_repo,
-                chmod,
-                resolved,
-                ignore_errors,
-                no_ignore_errors,
-                verbose,
-                paths,
+                patch,
+                interactive,
                 update,
                 all,
                 force,
+            } = mode;
+            let ergonomics_cli::AddOptions {
                 renormalize,
-                patch,
-                interactive,
-                file,
-                dry_run,
-            } = *args;
+                chmod,
+                resolved,
+                verbose,
+                ignore_errors,
+                no_ignore_errors,
+            } = *options;
             let paths = file.read(
                 &directory,
                 &paths,
@@ -2701,6 +2717,12 @@ fn run_command(
         }
         Command::Workflow(WorkflowCommand::Commit(args)) => {
             let CommitArgs {
+                options,
+                input,
+                allow_empty,
+                quiet,
+            } = *args;
+            let CommitOptions {
                 file,
                 paths,
                 include,
@@ -2714,10 +2736,7 @@ fn run_command(
                 squash,
                 messages,
                 amend,
-                input,
-                allow_empty,
-                quiet,
-            } = *args;
+            } = *options;
             let conflict = if all {
                 Some("-a")
             } else if patch || interactive {
@@ -5134,7 +5153,7 @@ mod tests {
     fn parsed_commands_fit_their_size_budgets() {
         for (name, bytes, limit) in [
             ("Cli", size_of::<Cli>(), CLI_SIZE_BUDGET),
-            ("Command", size_of::<Command>(), 32),
+            ("Command", size_of::<Command>(), COMMAND_SIZE_BUDGET),
             ("RevList", size_of::<history_cli::RevList>(), 224),
             ("RevList arguments", size_of::<query_cli::RevList>(), 112),
             (
@@ -5236,6 +5255,10 @@ mod tests {
             ));
             for args in [
                 &["rgit", "status", "--porcelain=v2", "-z"][..],
+                &["rgit", "status", "--find-renames=75%", "--ignored=matching"],
+                &["rgit", "commit", "-vv", "--cleanup=strip", "-c", "HEAD"],
+                &["rgit", "add", "-i", "--", "tracked"],
+                &["rgit", "clean", "-id", "-e", "keep"],
                 &["rgit", "refs", "exists", "refs/heads/main"],
                 &["rgit", "submodule--helper", "get-default-remote", "lib"],
                 &["rgit", "mergetool", "--no-prompt", "file"],

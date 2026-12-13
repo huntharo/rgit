@@ -16,7 +16,7 @@ use std::{
 #[group(skip)]
 pub(crate) struct Input {
     #[command(flatten)]
-    source: Source,
+    source: Box<Source>,
     #[arg(long, conflicts_with = "reset_author")]
     author: Option<OsString>,
     #[arg(long)]
