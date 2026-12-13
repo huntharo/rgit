@@ -57,9 +57,13 @@ pub enum Whitespace {
 #[derive(Clone, Copy)]
 pub struct ContentDiff<'a> {
     pub anchors: &'a [Vec<u8>],
+    /// Named drivers that would need an external text conversion.
+    pub textconv_drivers: &'a [&'a [u8]],
     pub indent_heuristic: Option<bool>,
     pub reverse_prefixes: bool,
     pub context: usize,
+    pub inter_hunk_context: usize,
+    pub function_context: bool,
     pub whitespace: Whitespace,
     pub ignore_blank_lines: bool,
     pub binary: bool,
@@ -75,9 +79,12 @@ impl Default for ContentDiff<'_> {
     fn default() -> Self {
         Self {
             anchors: &[],
+            textconv_drivers: &[],
             indent_heuristic: None,
             reverse_prefixes: false,
             context: 3,
+            inter_hunk_context: 0,
+            function_context: false,
             whitespace: Whitespace::Exact,
             ignore_blank_lines: false,
             binary: false,
@@ -407,16 +414,113 @@ impl<'a> TextChanges<'a> {
         }
     }
 
+    /// Extend hunk edges only for display. Keep the original edits for
+    /// statistics, whitespace checks and changed-line searches.
+    fn expanded_hunks(
+        &self,
+        options: &ContentDiff,
+        pattern: Option<&heading::Heading>,
+    ) -> Result<Vec<Vec<DiffOp>>, Error> {
+        let mut sections = Vec::new();
+        if options.function_context {
+            let mut states = Vec::new();
+            let mut budget = 512 * 1024 * 1024;
+            // Associate a contiguous comment block with the following
+            // heading. Trailing blank lines separate adjacent functions.
+            let mut start = 0;
+            let mut end = 0;
+            for (index, &line) in self.old.iter().enumerate() {
+                if title(line, pattern, &mut states, &mut budget)?.is_some() {
+                    sections.push((index, start, end));
+                    start = index + 1;
+                } else if line.trim_ascii().is_empty() {
+                    start = index + 1;
+                    continue;
+                }
+                end = index + 1;
+            }
+            sections.push((self.old.len(), self.old.len(), end));
+        }
+        let mut groups: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+        for (i, hunk) in self.hunks.iter().enumerate() {
+            let Some((first, last)) = hunk.first().zip(hunk.last()) else {
+                continue;
+            };
+            let mut range = first.old_range().start..last.old_range().end;
+            if options.function_context {
+                let mut changes = edits(hunk.iter());
+                if let Some(first) = changes.next() {
+                    let last = changes.last().unwrap_or(first);
+                    let begin = first.old_range().start;
+                    let end = last.old_range().end;
+                    let left =
+                        sections[..sections.len() - 1].partition_point(|&(at, _, _)| at <= begin);
+                    let right = sections.partition_point(|&(at, _, _)| at < end);
+                    range.start = range
+                        .start
+                        .min(if left == 0 { 0 } else { sections[left - 1].1 });
+                    range.end = range.end.max(sections[right].2);
+                }
+            }
+            if let Some((prev, idx)) = groups.last_mut()
+                && range.start <= prev.end.saturating_add(options.inter_hunk_context)
+            {
+                prev.end = prev.end.max(range.end);
+                idx.end = i + 1;
+            } else {
+                groups.push((range, i..i + 1));
+            }
+        }
+        let mut result = Vec::new();
+        for (range, indices) in groups {
+            let mut ops = Vec::new();
+            let mut old = range.start;
+            let mut new = 0;
+            for op in edits(self.hunks[indices].iter().flatten()) {
+                let len =
+                    (op.old_range().start - old).min(op.new_range().start.saturating_sub(new));
+                if len > 0 {
+                    ops.push(DiffOp::Equal {
+                        old_index: op.old_range().start - len,
+                        new_index: op.new_range().start - len,
+                        len,
+                    });
+                }
+                ops.push(*op);
+                old = op.old_range().end;
+                new = op.new_range().end;
+            }
+            let len = (range.end - old).min(self.new.len() - new);
+            if len > 0 {
+                ops.push(DiffOp::Equal {
+                    old_index: old,
+                    new_index: new,
+                    len,
+                });
+            }
+            result.push(ops);
+        }
+        Ok(result)
+    }
+
     pub(crate) fn write_patch(
         &self,
         out: &mut Vec<u8>,
         pattern: Option<&heading::Heading>,
+        options: &ContentDiff,
     ) -> Result<(), Error> {
+        let expanded;
+        let hunks = if options.function_context || options.inter_hunk_context > 0 {
+            expanded = self.expanded_hunks(options, pattern)?;
+            &expanded
+        } else {
+            &self.hunks
+        };
         let mut states = Vec::new();
         let mut budget = 512 * 1024 * 1024;
         let mut scanned = 0;
         let mut heading = None;
-        for hunk in &self.hunks {
+        for hunk in hunks {
             let Some((first, last)) = hunk.first().zip(hunk.last()) else {
                 continue;
             };
@@ -431,13 +535,7 @@ impl<'a> TextChanges<'a> {
             // Reuse the last identifier-like line across hunks so a
             // long file with no section headings is scanned only once.
             for &line in &self.old[scanned..old.start] {
-                let matches = match pattern {
-                    Some(pattern) => pattern.select(line, &mut states, &mut budget)?,
-                    None => line
-                        .first()
-                        .is_some_and(|byte| byte.is_ascii_alphabetic() || b"_$".contains(byte))
-                        .then_some(line),
-                };
+                let matches = title(line, pattern, &mut states, &mut budget)?;
                 if let Some(title) = matches {
                     heading = Some(title.trim_ascii_end());
                 }
@@ -643,6 +741,21 @@ pub fn word_segments(old: &[u8], new: &[u8], algorithm: Option<DiffAlgorithm>) -
     }
     push(&mut segments, WordSegment::Common(new[position..].to_vec()));
     segments
+}
+
+fn title<'a>(
+    line: &'a [u8],
+    pattern: Option<&heading::Heading>,
+    states: &mut Vec<bool>,
+    budget: &mut usize,
+) -> Result<Option<&'a [u8]>, Error> {
+    match pattern {
+        Some(pattern) => pattern.select(line, states, budget),
+        None => Ok(line
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || b"_$".contains(byte))
+            .then_some(line)),
+    }
 }
 
 fn edits<'a>(ops: impl Iterator<Item = &'a DiffOp>) -> impl Iterator<Item = &'a DiffOp> {

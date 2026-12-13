@@ -51,6 +51,8 @@ mod cow_sampled_repair;
 mod daily_workflows;
 mod diff;
 mod diff_cli;
+
+mod diff_blame_grep_p2_matrix;
 mod diff_p1_batch1;
 mod diff_p1_batch2;
 mod diff_ranges_and_filter_transport;

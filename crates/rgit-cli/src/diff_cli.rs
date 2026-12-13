@@ -71,6 +71,8 @@ pub(crate) struct DiffArgs {
     #[command(flatten)]
     output: DiffOutput,
     #[command(flatten)]
+    search: DiffSearch,
+    #[command(flatten)]
     summaries: DiffSummaries,
     #[command(flatten)]
     content: DiffContent,
@@ -86,6 +88,27 @@ pub(crate) struct DiffArgs {
     merges: CombinedArgs,
     #[arg(skip)]
     pub(crate) path_separator: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct DiffSearch {
+    #[arg(short = 'S', conflicts_with = "pickaxe_lines")]
+    pickaxe: Option<OsString>,
+    #[arg(short = 'G')]
+    pickaxe_lines: Option<OsString>,
+    #[arg(long, requires = "pickaxe")]
+    pickaxe_regex: bool,
+    #[arg(long)]
+    pickaxe_all: bool,
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="", overrides_with="no_relative")]
+    relative: Option<OsString>,
+    #[arg(long, overrides_with = "relative")]
+    no_relative: bool,
+    #[arg(long)]
+    inter_hunk_context: Option<usize>,
+    #[arg(short = 'W', long)]
+    function_context: bool,
 }
 
 #[derive(Args)]
@@ -147,7 +170,9 @@ struct DiffSelection {
 struct DiffDrivers {
     #[arg(long)]
     no_ext_diff: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with = "no_textconv")]
+    textconv: bool,
+    #[arg(long, overrides_with = "textconv")]
     no_textconv: bool,
     #[arg(long, num_args = 0..=1, default_missing_value = "log", require_equals = true)]
     submodule: Option<String>,
@@ -328,6 +353,25 @@ impl DiffArgs {
             .map(os_bytes)
             .transpose()?;
         let mut request = DiffRequest {
+            relative: b"",
+            pickaxe: rgit_core::history_filter::PickaxeOptions {
+                needle: self
+                    .search
+                    .pickaxe
+                    .as_deref()
+                    .map(os_bytes)
+                    .transpose()?
+                    .map(AsRef::as_ref),
+                lines: self
+                    .search
+                    .pickaxe_lines
+                    .as_deref()
+                    .map(os_bytes)
+                    .transpose()?
+                    .map(AsRef::as_ref),
+                regex: self.search.pickaxe_regex,
+                all: self.search.pickaxe_all,
+            },
             order: rgit_core::diff_options::DiffOrder {
                 patterns: &[],
                 start: start.map(AsRef::as_ref),
@@ -359,10 +403,13 @@ impl DiffArgs {
             },
             content: ContentDiff {
                 anchors: &anchors,
+                textconv_drivers: &[],
                 indent_heuristic: (self.extra.indent_heuristic || self.extra.no_indent_heuristic)
                     .then_some(self.extra.indent_heuristic),
                 reverse_prefixes: self.extra.reverse,
                 context: self.content.unified.unwrap_or(3),
+                inter_hunk_context: self.search.inter_hunk_context.unwrap_or(0),
+                function_context: self.search.function_context,
                 whitespace,
                 ignore_blank_lines: self.content.ignore_blank_lines,
                 binary: self.content.binary,
@@ -404,6 +451,70 @@ impl DiffArgs {
             Some(Repository::discover_history(directory)?)
         };
         let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
+        let textconv_drivers: Vec<_> = settings
+            .iter()
+            .map(|s| &s.entry)
+            .filter(|e| {
+                !self.drivers.no_textconv && e.section.as_ref() == b"diff" && e.name == b"textconv"
+            })
+            .filter_map(|e| e.subsection.as_deref())
+            .collect();
+        request.content.textconv_drivers = &textconv_drivers;
+        let setting = |key: &[u8]| {
+            crate::external_git::setting(&settings, b"diff", None, key).map(|s| &s.entry)
+        };
+        let context = |key: &[u8], default| -> Result<usize> {
+            let Some(value) = setting(key).and_then(|e| e.value.as_deref()) else {
+                return Ok(default);
+            };
+            Ok(usize::try_from(
+                rgit_core::store::config_query::parse_integer(value)?,
+            )?)
+        };
+        if self.content.unified.is_none() {
+            request.content.context = context(b"context", 3)?;
+        }
+        if self.search.inter_hunk_context.is_none() {
+            request.content.inter_hunk_context = context(b"interhunkcontext", 0)?;
+        }
+        if !self.selection.no_renames
+            && self.selection.find_renames.is_none()
+            && !self.selection.no_index
+        {
+            match setting(b"renames") {
+                Some(entry)
+                    if entry
+                        .value
+                        .as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(b"copies")) =>
+                {
+                    request.similarity.copies.get_or_insert(50);
+                }
+                Some(entry) if !entry.boolean()? => {}
+                _ => request.renames = Some(50),
+            }
+        }
+        let relative;
+        if !self.search.no_relative
+            && (self.search.relative.is_some()
+                || setting(b"relative")
+                    .map(|e| e.boolean())
+                    .transpose()?
+                    .unwrap_or(false))
+        {
+            relative = match (&self.search.relative, &repo) {
+                (Some(value), _) if !value.is_empty() => os_bytes(value)?.to_vec(),
+                (_, Some(repo)) if repo.work_dir().is_some() => {
+                    let mut prefix = crate::worktree_prefix(repo, directory)?;
+                    if !prefix.is_empty() {
+                        prefix.push(b'/');
+                    }
+                    prefix
+                }
+                _ => Vec::new(),
+            };
+            request.relative = &relative;
+        }
         let configured = crate::external_git::setting(&settings, b"diff", None, b"orderfile")
             .and_then(|s| s.entry.value.as_deref())
             .map(crate::native_path)
@@ -1159,6 +1270,13 @@ pub(crate) fn write_summary(out: &mut impl Write, rows: &[RawDiff]) -> Result<()
                 }
             }
             _ => {
+                if row.status == b'M'
+                    && let Some(score) = row.similarity
+                {
+                    out.write_all(b" rewrite ")?;
+                    write_quoted_path(out, &row.path, false, false)?;
+                    writeln!(out, " ({score}%)")?;
+                }
                 if let (Some(old), Some(new)) = (old_mode, new_mode)
                     && old != new
                 {

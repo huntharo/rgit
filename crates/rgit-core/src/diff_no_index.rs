@@ -61,6 +61,8 @@ pub fn diff_no_index(
         .collect();
     let mut report = DiffReport::default();
     let mut selected = false;
+    let mut search = crate::history_filter::ChangeFilter::new(request.pickaxe, false)?;
+    let mut found = false;
     for path in paths {
         let rename = renames.get(path);
         let (a, b) = (
@@ -77,6 +79,19 @@ pub fn diff_no_index(
             (None, Some(_)) => b'A',
             (None, None) => continue,
         };
+        if let Some(search) = &mut search
+            && !(request.pickaxe.all && found)
+        {
+            let matched = search.matches_bytes(
+                before.as_ref().map_or(&[], |v| &v.data),
+                after.as_ref().map_or(&[], |v| &v.data),
+                &request.content,
+            )?;
+            found |= matched;
+            if !matched && !request.pickaxe.all {
+                continue;
+            }
+        }
         let matches = request.filter.matches(status);
         if !matches && !request.filter.all_or_none() {
             continue;
@@ -133,7 +148,7 @@ pub fn diff_no_index(
             });
         }
     }
-    if request.filter.all_or_none() && !selected {
+    if (request.filter.all_or_none() && !selected) || (search.is_some() && !found) {
         return Ok(DiffReport::default());
     }
     Ok(report)
