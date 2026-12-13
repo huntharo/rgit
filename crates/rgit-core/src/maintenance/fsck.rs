@@ -158,19 +158,13 @@ impl Repository {
                 BTreeMap::new()
             }
         };
+        if inventory_complete && !options.connectivity_only {
+            reader.verify_reverse_indexes(|error| report.error(1, error.into()));
+        }
         // Objects in a pack with a `.promisor` marker came from a promisor
         // remote; the objects they name may be absent by design.
         let mut promisor = BTreeSet::new();
         for (name, rows) in &packs {
-            if !options.connectivity_only
-                && let Err(error) = store::pack::verify_reverse(
-                    &storage.objects,
-                    &[b"pack/".as_slice(), name].concat(),
-                    self.object_hash(),
-                )
-            {
-                report.error(1, error.into());
-            }
             if let Some(stem) = name.strip_suffix(b".idx")
                 && storage
                     .objects

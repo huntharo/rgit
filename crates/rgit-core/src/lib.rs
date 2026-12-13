@@ -180,7 +180,7 @@ pub use diff::{
     Combined, DiffChange, DiffEntry, DiffRange, DiffRangeEndpoints, DiffReport, DiffRequest,
     DiffSource, SimilarityOptions, rename_stat_path,
 };
-pub use diff_no_index::diff_no_index;
+pub use diff_no_index::{diff_no_index, diff_no_index_with_hash};
 pub use replace::without_objects as without_replace_objects;
 
 mod graph;

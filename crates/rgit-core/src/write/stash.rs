@@ -163,7 +163,9 @@ impl Stack {
                         value: RefValue::Deletion,
                         ..
                     } => Ok(None),
-                    _ => Err(WorkflowError::Malformed("stash ref").into()),
+                    Record::Ref { .. } | Record::Log(_) | Record::Object(_) | Record::Index(_) => {
+                        Err(WorkflowError::Malformed("stash ref").into())
+                    }
                 }
             })
             .transpose()?
@@ -1203,7 +1205,10 @@ impl LocalRepository {
                         let removed = indices[selected];
                         let replace_old = match &table.logs[removed].record {
                             Record::Log(Some(log)) => log.old.clone(),
-                            _ => return Err(crate::reftable::Error::InvalidBatch),
+                            Record::Ref { .. }
+                            | Record::Log(_)
+                            | Record::Object(_)
+                            | Record::Index(_) => return Err(crate::reftable::Error::InvalidBatch),
                         };
                         if let Some(&next) = indices.get(selected + 1)
                             && let Record::Log(Some(log)) = &mut table.logs[next].record

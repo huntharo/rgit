@@ -2046,7 +2046,14 @@ another worktree's private refs; rgit retains them.
   same type and caps depth at 50.
   Entries use a delta when it saves at least 12 bytes in the encoded pack.
   Non-aggressive repack can retain a verified pack that already covers the
-  selection. When combining packs, it can reuse verified compressed records
+  selection. If a pack named in the MIDX lacks a per-pack index, inventory
+  reconstructs the index in memory from the bounded pack stream, including
+  duplicate objects hidden by the MIDX. It checks the pack checksum, MIDX
+  offsets and object names. Full fsck also checks any reverse index against
+  that reconstructed order. This costs a pack scan and leaves the repository
+  unchanged. A full repack publishes a physical index for its output so
+  C Git can read it. A corrupt physical index still fails verification.
+  When combining packs, repack can reuse verified compressed records
   with full contents or a previously emitted delta base. [Git pack format](https://git-scm.com/docs/gitformat-pack)
   `-a -d` preserves packs marked `.keep` and
   existing cruft packs. If an index already exists at `multi-pack-index`,
@@ -3368,7 +3375,8 @@ explicit paths relative to `-C`, holds directory anchors for traversal and
 compares regular files, symlink targets and directory trees. Traversal never
 follows symlink entries. Files larger than 64 MiB and special files are
 refused. Empty directories have no diff entries. Unix path and content bytes
-are preserved, and standalone patch IDs use SHA-1.
+are preserved. Inside a repository, blob IDs and rename candidates use its
+object format. Outside a repository they use SHA-1.
 
 ### Diff and history selection (PWR-712)
 

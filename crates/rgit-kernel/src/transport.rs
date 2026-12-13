@@ -102,7 +102,7 @@ pub fn protocol_policy(value: &[u8]) -> Option<ProtocolPolicy> {
 /// local repositories (`file`, represented by `None`) follow the user policy.
 pub fn default_protocol_policy(scheme: Option<Scheme>) -> ProtocolPolicy {
     match scheme {
-        Some(_) => ProtocolPolicy::Always,
+        Some(Scheme::Http | Scheme::Https | Scheme::Ssh | Scheme::Git) => ProtocolPolicy::Always,
         None => ProtocolPolicy::User,
     }
 }

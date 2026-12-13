@@ -1069,7 +1069,9 @@ impl Bisect<'_> {
                         terms.validate_mark(self.local.hash(), &entry.key, id)?;
                         result.insert(entry.key, id);
                     }
-                    _ => return Err(malformed()),
+                    Record::Ref { .. } | Record::Log(_) | Record::Object(_) | Record::Index(_) => {
+                        return Err(malformed());
+                    }
                 }
             }
             return Ok(result);
@@ -1256,7 +1258,7 @@ impl Bisect<'_> {
                             ..
                         } => None,
                         Record::Ref { value, .. } => Some(value),
-                        _ => None,
+                        Record::Log(_) | Record::Object(_) | Record::Index(_) => None,
                     }
                 };
                 let value = |head: &Head| match head {

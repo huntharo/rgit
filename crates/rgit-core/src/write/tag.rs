@@ -209,7 +209,9 @@ impl LocalRepository {
                 raw_value(&stack, &name)?.ok_or_else(|| WorkflowError::Conflict(name.clone()))?;
             let id = match &expected {
                 RefValue::Direct(id) | RefValue::Peeled(id, _) => Oid::from_bytes(self.hash(), id)?,
-                _ => return Err(WorkflowError::Malformed("tag reference").into()),
+                RefValue::Deletion | RefValue::Symbolic(_) => {
+                    return Err(WorkflowError::Malformed("tag reference").into());
+                }
             };
             stack
                 .update(
@@ -268,7 +270,7 @@ fn raw_value(stack: &crate::reftable::Stack, name: &[u8]) -> Result<Option<RefVa
             Record::Ref { value, .. } if entry.key == name && value != RefValue::Deletion => {
                 Some(value)
             }
-            _ => None,
+            Record::Ref { .. } | Record::Log(_) | Record::Object(_) | Record::Index(_) => None,
         })
     });
     if matches!(value, Some(RefValue::Symbolic(_))) {

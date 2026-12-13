@@ -205,7 +205,7 @@ fn exchange(
             wire::Packet::Data([3, ..]) => {
                 return Err(Error::Protocol("remote archive generation failed"));
             }
-            _ => {
+            wire::Packet::Delimiter | wire::Packet::End | wire::Packet::Data(_) => {
                 return Err(Error::Protocol(
                     "invalid or oversized remote archive response",
                 ));

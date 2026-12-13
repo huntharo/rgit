@@ -1086,7 +1086,9 @@ fn depth_request<'a>(
         {
             Err(Error::Protocol("invalid shallow revision or time limit"))
         }
-        _ => Ok(depth),
+        Depth::Keep | Depth::Limit(_) | Depth::Relative(_) | Depth::Cut(_) | Depth::Complete => {
+            Ok(depth)
+        }
     }
 }
 

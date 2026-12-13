@@ -512,7 +512,10 @@ impl Repository {
                 }
                 return Ok((output, Vec::new()));
             }
-            _ => {}
+            RerereAction::Run
+            | RerereAction::Clear
+            | RerereAction::Forget(_)
+            | RerereAction::Gc => {}
         }
 
         if cache.is_none() && matches!(action, RerereAction::Clear | RerereAction::Gc) {

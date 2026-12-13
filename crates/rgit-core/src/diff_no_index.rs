@@ -18,11 +18,23 @@ use crate::{
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Compare standalone paths with the default object format.
 pub fn diff_no_index(
     directory: &Path,
     left: &Path,
     right: &Path,
     request: &DiffRequest<'_>,
+) -> Result<DiffReport, Error> {
+    diff_no_index_with_hash(directory, left, right, request, HashKind::Sha1)
+}
+
+/// Use the discovered repository's hash for blob IDs and rename candidates.
+pub fn diff_no_index_with_hash(
+    directory: &Path,
+    left: &Path,
+    right: &Path,
+    request: &DiffRequest<'_>,
+    hash: HashKind,
 ) -> Result<DiffReport, Error> {
     if crate::fsx::HARDENING != Hardening::Anchored {
         return Err(Error::UnsupportedCapability("anchored standalone diff"));
@@ -49,7 +61,12 @@ pub fn diff_no_index(
         .collect::<Vec<_>>();
     let detect = request.renames.is_some() && !removed.is_empty() && !added.is_empty();
     let renames = if let Some(threshold) = request.renames.filter(|_| detect) {
-        find_renames((&left, &old, &removed), (&right, &new, &added), threshold)?
+        find_renames(
+            (&left, &old, &removed),
+            (&right, &new, &added),
+            threshold,
+            hash,
+        )?
     } else {
         BTreeMap::new()
     };
@@ -69,7 +86,7 @@ pub fn diff_no_index(
             old.get(rename.map_or(path, |rename| &rename.from)),
             new.get(path),
         );
-        let (before, after) = (left.version(a)?, right.version(b)?);
+        let (before, after) = (left.version(a, hash)?, right.version(b, hash)?);
         let status = match (&before, &after) {
             (Some(_), Some(_)) if rename.is_some() => b'R',
             (Some(a), Some(b)) if a.mode == b.mode && a.data == b.data => continue,
@@ -165,13 +182,14 @@ fn find_renames(
     (left, old, removed): Candidates<'_>,
     (right, new, added): Candidates<'_>,
     threshold: u8,
+    hash: HashKind,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
     let candidates = |endpoint: &Endpoint, files: &BTreeMap<Vec<u8>, Leaf>, paths: &[&Vec<u8>]| {
         paths
             .iter()
             .map(|&path| {
                 let version = endpoint
-                    .version(files.get(path))?
+                    .version(files.get(path), hash)?
                     .ok_or_else(|| missing(&endpoint.path))?;
                 Ok(IndexEntry {
                     path: path.to_vec(),
@@ -201,7 +219,7 @@ fn find_renames(
                 )
             };
             endpoint
-                .version(Some(leaf))?
+                .version(Some(leaf), hash)?
                 .filter(|version| version.id == entry.id)
                 .map(|version| version.data)
                 .ok_or(Error::UnsupportedCapability(
@@ -318,7 +336,7 @@ impl Endpoint {
         path
     }
 
-    fn version(&self, leaf: Option<&Leaf>) -> Result<Option<Version>, Error> {
+    fn version(&self, leaf: Option<&Leaf>, hash: HashKind) -> Result<Option<Version>, Error> {
         let Some(Leaf { relative, kind }) = leaf else {
             return Ok(None);
         };
@@ -348,7 +366,7 @@ impl Endpoint {
         };
         Ok(Some(Version {
             mode,
-            id: hash_object(HashKind::Sha1, ObjectKind::Blob, &data)?,
+            id: hash_object(hash, ObjectKind::Blob, &data)?,
             data,
         }))
     }

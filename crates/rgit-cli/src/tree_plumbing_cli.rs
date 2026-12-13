@@ -1136,14 +1136,7 @@ fn diff_tree(
             let first = words
                 .next()
                 .and_then(|word| ObjectId::from_hex(word).ok())
-                .filter(|id| {
-                    id.as_bytes().len() * 2
-                        == if repo.object_format_name() == "sha256" {
-                            64
-                        } else {
-                            40
-                        }
-                });
+                .filter(|id| id.kind() == repo.object_hash());
             let Some(first) = first else {
                 out.write_all(&line)?;
                 out.flush()?;
@@ -1321,11 +1314,7 @@ fn print_diff(
     output: &DiffOutput,
     out: &mut impl Write,
 ) -> Result<()> {
-    let hash = if repo.object_format_name() == "sha256" {
-        rgit_core::store::HashKind::Sha256
-    } else {
-        rgit_core::store::HashKind::Sha1
-    };
+    let hash = repo.object_hash();
     let null = ObjectId::null(hash);
     let mut ids = output
         .abbrev

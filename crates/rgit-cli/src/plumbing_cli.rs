@@ -1944,33 +1944,40 @@ fn ref_message(message: Option<&OsString>) -> Result<Vec<u8>> {
 pub(crate) fn change_ref(directory: &Path, action: &crate::RefsCommand) -> Result<u8> {
     use crate::RefsCommand;
     let repo = Repository::discover_scripting(directory)?;
-    let (fields, reason, no_deref, create_reflog) =
-        match action {
-            RefsCommand::Create(args) => (
-                vec![
-                    b"create".to_vec(),
-                    os_bytes(&args.name)?.to_vec(),
-                    os_bytes(&args.new)?.to_vec(),
-                ],
-                &args.message,
-                args.no_deref,
-                args.create_reflog,
-            ),
-            RefsCommand::Delete(args) => {
-                let mut fields = vec![b"delete".to_vec(), os_bytes(&args.name)?.to_vec()];
-                if let Some(old) = &args.old {
-                    fields.push(os_bytes(old)?.to_vec());
-                }
-                (fields, &args.message, args.no_deref, false)
+    let (fields, reason, no_deref, create_reflog) = match action {
+        RefsCommand::Create(args) => (
+            vec![
+                b"create".to_vec(),
+                os_bytes(&args.name)?.to_vec(),
+                os_bytes(&args.new)?.to_vec(),
+            ],
+            &args.message,
+            args.no_deref,
+            args.create_reflog,
+        ),
+        RefsCommand::Delete(args) => {
+            let mut fields = vec![b"delete".to_vec(), os_bytes(&args.name)?.to_vec()];
+            if let Some(old) = &args.old {
+                fields.push(os_bytes(old)?.to_vec());
             }
-            RefsCommand::Rename(args) => {
-                let message = ref_message(args.message.as_ref())?;
-                rgit_core::write::LocalRepository::discover_ergonomics(directory)?
-                    .rename_reference(os_bytes(&args.old)?, os_bytes(&args.new)?, &message)?;
-                return Ok(0);
-            }
-            _ => unreachable!("only called for create, delete and rename"),
-        };
+            (fields, &args.message, args.no_deref, false)
+        }
+        RefsCommand::Rename(args) => {
+            let message = ref_message(args.message.as_ref())?;
+            rgit_core::write::LocalRepository::discover_ergonomics(directory)?.rename_reference(
+                os_bytes(&args.old)?,
+                os_bytes(&args.new)?,
+                &message,
+            )?;
+            return Ok(0);
+        }
+        RefsCommand::Optimize(_)
+        | RefsCommand::Verify { .. }
+        | RefsCommand::List(_)
+        | RefsCommand::Exists(_)
+        | RefsCommand::Update(_)
+        | RefsCommand::Migrate { .. } => unreachable!("only called for create, delete and rename"),
+    };
     let log = RefLog {
         committer: ref_committer(&repo)?,
         message: ref_message(reason.as_ref())?,

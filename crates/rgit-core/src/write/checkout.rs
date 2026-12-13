@@ -404,7 +404,11 @@ impl LocalRepository {
                     // Without a start point the index and worktree stay as
                     // they are: project HEAD onto itself.
                     SwitchTarget::Orphan { start: None, .. } => self.head_oid(&self.head()?)?,
-                    _ => None,
+                    SwitchTarget::Existing(_)
+                    | SwitchTarget::New { .. }
+                    | SwitchTarget::Reset { .. }
+                    | SwitchTarget::Detached(_)
+                    | SwitchTarget::OrphanEmpty(_) => None,
                 };
                 return Ok(Destination {
                     shared: false,
@@ -815,7 +819,7 @@ impl LocalRepository {
             Head::Branch(name) if *old != new.head && old_id.is_some() => {
                 Some(self.lock_branch(name, old_id)?)
             }
-            _ => None,
+            Head::Branch(_) | Head::Detached(_) => None,
         };
         let packed_lock = self.store.lock_ref(&self.common, b"packed-refs")?;
         head_lock.write_all(&new.head.encode()?)?;

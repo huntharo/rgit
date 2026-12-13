@@ -451,7 +451,12 @@ impl Repository {
         verifier: Option<&mut crate::signing::Verifier<'_>>,
         settings: &MergeSettings,
     ) -> Result<HistoryOutcome, Error> {
-        if settings.squash.is_some() && policy == MergePolicy::NoFastForward {
+        let (no_ff, ff_only) = match policy {
+            MergePolicy::FastForward => (false, false),
+            MergePolicy::NoFastForward => (true, false),
+            MergePolicy::FastForwardOnly => (false, true),
+        };
+        if settings.squash.is_some() && no_ff {
             return Err(Error::UnsupportedCapability("merge --squash with --no-ff"));
         }
         if settings
@@ -537,11 +542,9 @@ impl Repository {
                 "strategy requires a single merge head",
             ));
         }
-        let fast_forward = remaining.len() == 1
-            && policy != MergePolicy::NoFastForward
-            && !ours_strategy
-            && history.is_ancestor(old, first)?;
-        if !fast_forward && policy == MergePolicy::FastForwardOnly {
+        let fast_forward =
+            remaining.len() == 1 && !no_ff && !ours_strategy && history.is_ancestor(old, first)?;
+        if !fast_forward && ff_only {
             return Err(Error::UnsupportedHistory("merge is not a fast-forward"));
         }
         let mut state = State::new(
@@ -551,7 +554,7 @@ impl Repository {
             remaining.iter().map(|&(id, _)| id).collect(),
         );
         state.fast_forward = fast_forward;
-        state.no_fast_forward = policy == MergePolicy::NoFastForward || ours_strategy;
+        state.no_fast_forward = no_ff || ours_strategy;
         state.label = label.to_vec();
         state.strategy = settings.options;
         state.ours_strategy = ours_strategy;
@@ -2123,7 +2126,7 @@ impl<'a> History<'a> {
     fn result_head(&self, state: &State, result: Oid) -> Head {
         match state.head() {
             Head::Branch(name) if state.kind != HistoryKind::Rebase => Head::Branch(name),
-            _ => Head::Detached(result),
+            Head::Branch(_) | Head::Detached(_) => Head::Detached(result),
         }
     }
 
@@ -2147,7 +2150,8 @@ impl<'a> History<'a> {
         }
         let target = match state.control() {
             Some(Control::Reset(label) | Control::Merge { label, .. }) => state.label_id(label)?,
-            _ => state.todo[state.position],
+            Some(Control::Break | Control::Exec(_) | Control::Label(_) | Control::UpdateRef(_))
+            | None => state.todo[state.position],
         };
         let reuse_pick = state.kind == HistoryKind::Rebase
             && !state.no_fast_forward
@@ -2528,7 +2532,7 @@ impl<'a> History<'a> {
                 create_ref_dirs(&self.local.common, name)?;
                 Some(self.local.lock_branch(name, Some(state.current))?)
             }
-            _ => None,
+            Head::Branch(_) | Head::Detached(_) => None,
         };
         snapshot.confirm(&self.local.git)?;
         checkout.confirm(wt)?;
@@ -2737,7 +2741,7 @@ impl<'a> History<'a> {
         let check = match state.kind {
             HistoryKind::CherryPick => state.empty != Some(EmptyMode::Keep),
             HistoryKind::Rebase => matches!(state.empty, Some(EmptyMode::Drop | EmptyMode::Stop)),
-            _ => false,
+            HistoryKind::Merge | HistoryKind::Revert => false,
         };
         if !check
             || state.no_commit
@@ -3655,7 +3659,7 @@ impl<'a> History<'a> {
             Phase::Publishing { result, .. } => {
                 head == self.result_head(state, result) && id == result
             }
-            _ => false,
+            Phase::Ready | Phase::Applying(_) | Phase::Stopped(_) | Phase::Paused(_) => false,
         };
         let restored = head == state.original_head && id == state.original;
         if !(restored || publishing || (head == expected && id == state.current)) {

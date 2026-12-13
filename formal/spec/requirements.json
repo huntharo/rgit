@@ -7089,6 +7089,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::crlf_rename_mail_and_archive"
     },
+    "REQ-PARITY-760": {
+      "statement": "Inside a repository, diff --no-index uses its object format for full blob IDs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/multi_axis_parity_audit.rs::standalone_diff_uses_repository_blob_ids"
+    },
+    "REQ-PARITY-761": {
+      "statement": "Loose, indexed and MIDX-only packs give the same object, status, diff, history and merge-base answers. Strict verification and repack preserve Git-readable objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/multi_axis_parity_audit.rs::object_access_and_maintenance"
+    },
+    "REQ-PARITY-762": {
+      "statement": "Branch, switch, tag, fast-forward merge, reset and rebase preserve Git-visible tips and readable reflogs with either ref store and hash.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/multi_axis_parity_audit.rs::branch_history_and_reflogs"
+    },
+    "REQ-PARITY-763": {
+      "statement": "Notes and stashed edits survive garbage collection and remain readable with either ref store and hash.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/multi_axis_parity_audit.rs::stash_notes_and_gc"
+    },
+    "REQ-PARITY-764": {
+      "statement": "Linked checkout and removal preserve the main worktree and uninitialized submodule status matches Git across ref and hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/multi_axis_parity_audit.rs::worktree_and_gitlink"
+    },
+    "REQ-PARITY-765": {
+      "statement": "Local push and fetch publish the expected peer and tracking refs across both hashes and ref stores.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/multi_axis_parity_audit.rs::fetch_and_push"
+    },
+    "REQ-PARITY-766": {
+      "statement": "HTTP, HTTPS and SSH reject ls-remote when the protocol policy denies access.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/multi_axis_parity_audit.rs::network_schemes_obey_protocol_policy"
+    },
+    "REQ-PARITY-767": {
+      "statement": "Foreign branch or reftable locks prevent publication, remain byte-identical and allow a retry once removed by the owner.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/multi_axis_parity_audit.rs::foreign_ref_locks_survive_failed_publication"
+    },
     "REQ-PARITY-900": {
       "statement": "Range-diff pairs a reworded change and identifies a new commit in both range and common-base forms.",
       "tier": "os_oracle",

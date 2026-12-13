@@ -739,12 +739,25 @@ fn approve_all(
                         Refusal::NetworkOverride
                             if entry.section.as_ref() == b"protocol" && setting.protected() => {}
                         Refusal::ExternalSsh if entry.subsection.is_none() => {}
-                        _ if matches!(
-                            setting.scope,
-                            crate::store::config_stack::Scope::System
-                                | crate::store::config_stack::Scope::Global
-                        ) => {}
-                        _ => return Err(reason.into()),
+                        Refusal::RemoteHelper
+                        | Refusal::UnsupportedScheme
+                        | Refusal::InvalidUrl
+                        | Refusal::Filter
+                        | Refusal::FsMonitor
+                        | Refusal::Signing
+                        | Refusal::ExternalSsh
+                        | Refusal::UntrustedRepository
+                        | Refusal::NetworkOverride
+                        | Refusal::Allocation
+                        | Refusal::ProtocolPolicy => {
+                            use crate::store::config_stack::Scope;
+                            match setting.scope {
+                                Scope::System | Scope::Global => {}
+                                Scope::Local | Scope::Worktree | Scope::Command => {
+                                    return Err(reason.into());
+                                }
+                            }
+                        }
                     }
                 }
             } else if let Some(repo) = repo {

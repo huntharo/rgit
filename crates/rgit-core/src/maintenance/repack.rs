@@ -255,6 +255,7 @@ impl<'a> Inputs<'a> {
         if storage.objects.lstat(b"pack")?.is_some() {
             let pack = storage.objects.sub(b"pack")?;
             midx = crate::store::read_optional(&pack, MIDX, MAX_METADATA)?;
+            let rebuilt: BTreeSet<_> = reader.rebuilt_indexes().collect();
             for index in packs.keys() {
                 for ext in [
                     b".idx".as_slice(),
@@ -270,7 +271,9 @@ impl<'a> Inputs<'a> {
                             return Err(store_corrupt("non-regular pack or pack sidecar"));
                         }
                         pack_files.insert(name, meta);
-                    } else if matches!(ext, b".idx" | b".pack") {
+                    } else if ext == b".pack"
+                        || (ext == b".idx" && !rebuilt.contains(index.as_slice()))
+                    {
                         return Err(changed("pack inventory"));
                     }
                 }
@@ -629,6 +632,9 @@ impl<'a> Inputs<'a> {
     }
 
     fn confirm_packs(&self, pack: &Anchor) -> Result<(), Error> {
+        for name in self.reader.rebuilt_indexes() {
+            check_file(pack, name, None)?;
+        }
         for (name, &meta) in &self.pack_files {
             check_file(pack, name, Some(meta))?;
         }
@@ -646,9 +652,11 @@ impl<'a> Inputs<'a> {
         check_file(pack, &data, self.pack_files.get(&data).copied())?;
         check_file(pack, name, self.pack_files.get(name).copied())?;
         lock.confirm_ownership()?;
-        pack.unlink(name)?;
-        pack.sync()?;
-        failpoint("maintenance.old-index-removed")?;
+        if self.pack_files.contains_key(name) {
+            pack.unlink(name)?;
+            pack.sync()?;
+            failpoint("maintenance.old-index-removed")?;
+        }
         check_file(pack, &data, self.pack_files.get(&data).copied())?;
         pack.unlink(&data)?;
         for ext in [b".rev".as_slice(), b".bitmap"] {

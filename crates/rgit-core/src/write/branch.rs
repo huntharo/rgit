@@ -1064,7 +1064,7 @@ impl<'a> ReftableBranches<'a> {
                     ..
                 } => None,
                 Record::Ref { value, .. } => Some((entry.key, value)),
-                _ => None,
+                Record::Log(_) | Record::Object(_) | Record::Index(_) => None,
             })
             .collect())
     }
@@ -1209,7 +1209,10 @@ impl<'a> ReftableBranches<'a> {
                         {
                             Some(value.clone())
                         }
-                        _ => None,
+                        Record::Ref { .. }
+                        | Record::Log(_)
+                        | Record::Object(_)
+                        | Record::Index(_) => None,
                     })
                 };
                 if live(table, &old).as_ref() != Some(&value) {

@@ -503,8 +503,8 @@ fn check_key(key: &[u8], kind: BlockKind, header: Header) -> Result<(), Error> {
         BlockKind::Object if !(2..=31.min(header.hash.width())).contains(&key.len()) => {
             Err(Error::Key)
         }
-        _ if key.is_empty() => Err(Error::Key),
-        _ => Ok(()),
+        BlockKind::Index if key.is_empty() => Err(Error::Key),
+        BlockKind::Object | BlockKind::Index => Ok(()),
     }
 }
 

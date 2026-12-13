@@ -212,7 +212,7 @@ impl Stack {
                 Record::Ref { value, .. } if entry.key == name && value != RefValue::Deletion => {
                     Some(value)
                 }
-                _ => None,
+                Record::Ref { .. } | Record::Log(_) | Record::Object(_) | Record::Index(_) => None,
             })
         }))
     }
@@ -700,7 +700,7 @@ fn current<'a>(layers: &'a [Layer], name: &[u8]) -> Option<&'a RefValue> {
                     ..
                 } => None,
                 Record::Ref { value, .. } => Some(value),
-                _ => None,
+                Record::Log(_) | Record::Object(_) | Record::Index(_) => None,
             };
         }
     }

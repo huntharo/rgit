@@ -552,7 +552,7 @@ fn join_near_conflicts<'a>(pieces: Vec<Piece<'a>>) -> Vec<Piece<'a>> {
                     base.extend(next_base);
                 }
             }
-            piece => {
+            piece @ (Piece::Shared(_) | Piece::Resolved(_) | Piece::Conflict { .. }) => {
                 result.extend(held.drain(..).map(Piece::Shared));
                 result.push(piece);
             }

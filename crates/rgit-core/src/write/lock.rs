@@ -1018,7 +1018,9 @@ impl RenameOutcomeUncertainError {
     pub fn observed_content(&self) -> Option<&[u8]> {
         match &self.observed {
             ObservedTarget::File { content, .. } => Some(content),
-            _ => None,
+            ObservedTarget::Absent
+            | ObservedTarget::NotRegular { .. }
+            | ObservedTarget::Unavailable { .. } => None,
         }
     }
 
@@ -1026,7 +1028,9 @@ impl RenameOutcomeUncertainError {
     pub fn observed_len(&self) -> Option<u64> {
         match &self.observed {
             ObservedTarget::File { len, .. } => Some(*len),
-            _ => None,
+            ObservedTarget::Absent
+            | ObservedTarget::NotRegular { .. }
+            | ObservedTarget::Unavailable { .. } => None,
         }
     }
 }
@@ -1040,7 +1044,10 @@ impl std::fmt::Display for RenameOutcomeUncertainError {
             ObservedTarget::Unavailable { id: None, .. } => {
                 "could not confirm that the target still has our identity"
             }
-            _ => "the target no longer has our identity",
+            ObservedTarget::Absent
+            | ObservedTarget::NotRegular { .. }
+            | ObservedTarget::File { .. }
+            | ObservedTarget::Unavailable { .. } => "the target no longer has our identity",
         };
         write!(
             f,

@@ -652,7 +652,7 @@ impl Planner<'_> {
             .iter()
             .filter_map(|entry| match &entry.record {
                 Record::Ref { value, .. } => Some((entry.key.as_slice(), value)),
-                _ => None,
+                Record::Log(_) | Record::Object(_) | Record::Index(_) => None,
             })
             .collect();
         let head_roots = refs
@@ -672,7 +672,9 @@ impl Planner<'_> {
                 .iter()
                 .map(|&index| match &table.logs[index].record {
                     Record::Log(Some(log)) => Ok(log.clone()),
-                    _ => Err(store_corrupt("Invalid reftable log record")),
+                    Record::Ref { .. } | Record::Log(_) | Record::Object(_) | Record::Index(_) => {
+                        Err(store_corrupt("Invalid reftable log record"))
+                    }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let tip = self.table_tip(&refs, &name)?;

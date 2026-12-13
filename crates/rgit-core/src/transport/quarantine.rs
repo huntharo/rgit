@@ -336,7 +336,7 @@ pub(crate) fn links(hash: HashKind, object: &Object) -> Result<Vec<(Oid, ObjectK
                 let kind = match entry.mode {
                     TreeMode::Tree => ObjectKind::Tree,
                     TreeMode::Gitlink => return None,
-                    _ => ObjectKind::Blob,
+                    TreeMode::File | TreeMode::Executable | TreeMode::Symlink => ObjectKind::Blob,
                 };
                 Some((entry.oid, kind))
             })

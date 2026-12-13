@@ -121,7 +121,7 @@ impl ReftableCommit {
                     ..
                 } => None,
                 Record::Ref { value, .. } => Some(value.clone()),
-                _ => None,
+                Record::Log(_) | Record::Object(_) | Record::Index(_) => None,
             }
         };
         let head = lookup(b"HEAD").ok_or_else(|| super::refs::corrupt("HEAD is missing"))?;
@@ -135,7 +135,7 @@ impl ReftableCommit {
                 }
                 (branch.clone(), lookup(branch))
             }
-            _ => {
+            RefValue::Deletion | RefValue::Peeled(..) | RefValue::Symbolic(_) => {
                 return Err(Error::UnsupportedCapability(
                     "unexpected reftable HEAD value",
                 ));
