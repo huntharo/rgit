@@ -177,6 +177,9 @@ pub(crate) fn run(
     let paths = crate::pathspec_arguments(repo, &prefix, &args.pathspec)?;
     let report = repo.status_report_paths(
         rgit_core::StatusOptions {
+            ignore_case: crate::external_git::setting(&settings, b"core", None, b"ignorecase")
+                .map(|setting| setting.entry.boolean())
+                .transpose()?,
             untracked,
             ignored,
             branch: branch || format == Format::Long,

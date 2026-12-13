@@ -160,6 +160,52 @@ fn trace_target(key: &str, option: &[u8], settings: &[Setting]) -> (Option<Box<d
     }
 }
 
+// Read only process names and parent IDs. Never expose the command line
+// or environment. A short bound also handles PID reuse during traversal.
+fn ancestry() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut names = Vec::new();
+        let mut pid = std::process::id();
+        for depth in 0..=16 {
+            let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+                break;
+            };
+            if depth > 0 {
+                let Some(name) = status
+                    .lines()
+                    .next()
+                    .and_then(|line| line.strip_prefix("Name:"))
+                else {
+                    break;
+                };
+                let name = name.trim();
+                if name.is_empty()
+                    || name.contains(['"', '\\'])
+                    || name.chars().any(char::is_control)
+                {
+                    break;
+                }
+                names.push(name.to_owned());
+            }
+            let Some(parent) = status
+                .lines()
+                .find_map(|s| s.strip_prefix("PPid:"))
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            else {
+                break;
+            };
+            if parent == 0 || parent == pid {
+                break;
+            }
+            pid = parent;
+        }
+        names
+    }
+    #[cfg(not(target_os = "linux"))]
+    Vec::new()
+}
+
 impl Trace {
     pub(super) fn start(argv: &[OsString], directory: &Path) -> Self {
         use clap::CommandFactory;
@@ -183,13 +229,16 @@ impl Trace {
             .and_then(|i| argv[i].to_str())
             .filter(|name| crate::Cli::command().find_subcommand(name).is_some())
             .unwrap_or("unknown");
+        let parents = ancestry();
         let version = env!("CARGO_PKG_VERSION");
         if let Some(out) = &mut trace.normal {
             let _ = writeln!(out, "version {version}");
             if normal_full {
                 let _ = writeln!(out, "too_many_files");
             }
-            let _ = writeln!(out, "start rgit {name}\ncmd_name {name} ({name})");
+            let _ = writeln!(out, "start rgit {name}");
+            let _ = writeln!(out, "cmd_ancestry {}", parents.join(" <- "));
+            let _ = writeln!(out, "cmd_name {name} ({name})");
         }
         if let Some(out) = &mut trace.event {
             trace_event(out, "version", &format!(r#""evt":"4","exe":"{version}""#));
@@ -197,6 +246,12 @@ impl Trace {
                 trace_event(out, "too_many_files", r#""target":"directory""#);
             }
             trace_event(out, "start", &format!(r#""argv":["rgit","{name}"]"#));
+            let names = parents
+                .iter()
+                .map(|name| format!(r#""{name}""#))
+                .collect::<Vec<_>>()
+                .join(",");
+            trace_event(out, "cmd_ancestry", &format!(r#""ancestry":[{names}]"#));
             trace_event(
                 out,
                 "cmd_name",
@@ -209,6 +264,7 @@ impl Trace {
                 trace.performance("too_many_files", "directory");
             }
             trace.performance("start", &format!("rgit {name}"));
+            trace.performance("cmd_ancestry", &format!("ancestry:[{}]", parents.join(" ")));
             trace.performance("cmd_name", &format!("{name} ({name})"));
         }
         trace

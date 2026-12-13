@@ -481,7 +481,16 @@ pub(crate) fn compress_object(
     header: &[u8],
     data: &[u8],
 ) -> Result<(), Error> {
-    let mut deflate = Deflate::new(1, true, 15);
+    compress_at(file, header, data, 1)
+}
+
+pub(crate) fn compress_at(
+    file: &mut impl Write,
+    header: &[u8],
+    data: &[u8],
+    level: u8,
+) -> Result<(), Error> {
+    let mut deflate = Deflate::new(level.into(), true, 15);
     let mut output = vec![0; 64 * 1024];
     for (mut input, flush) in [
         (header, DeflateFlush::NoFlush),

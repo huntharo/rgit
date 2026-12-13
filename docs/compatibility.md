@@ -758,10 +758,23 @@ and control bytes. NUL output always preserves the original bytes.
   A selection confined to skipped paths exits 1 unless `--ignore-unmatch`
   is set. Sparse removal supports full indexes and cone sparse indexes.
 - Standalone `replay` explicitly refuses before external command dispatch.
-  Interactive commit selection remains unsupported. Stash patch selection
+  `commit -p` uses the same hunk prompts as `add -p`. A pathspec limits
+  the offered changes. The commit includes existing staged changes and the
+  accepted hunks. Staging and committing are separate operations, so a
+  later commit failure can leave accepted hunks staged. The interactive
+  menu and combining patch mode with other selection modes are unsupported.
+  Non-quiet commits report the shortstat and mode summary of the published
+  tree relative to the first parent or the empty tree.
+- Branch checkout and switch record the projected file size after checkout
+  conversion. The journal plans the index before installing files, so new
+  entries leave inode and timestamps unset until refresh.
+- Stash patch selection
   uses the tracked-file capture and publication lifecycle described below.
 
 ## Index, status and diffs
+
+Status applies `core.ignoreCase` from the full configuration stack, including
+`-c`, to both untracked path comparisons and the untracked cache.
 
 Index reads verify present checksums and structural ordering; Git's all-zero
 checksum omission is accepted. Symlink and special index files are refused.
@@ -1839,6 +1852,11 @@ redirects, crash visibility, and pack and ref limits.
 | `pack-objects (--stdout \| <base-name>) [--revs] [--all] [--stdin-packs] [--incremental] [--include-tag] [--delta-islands] [--filter=<spec>] [--missing=<action>] [--index-version=2[,<offset>]] [--thin] [--delta-base-offset] [--no-reuse-delta] [--no-reuse-object] [-q]` | Read object IDs or revision lines from stdin. Revision mode selects the reachable objects, with `--all` including refs. Write a pack v2 stream or a named pack and index v2 pair. `--delta-base-offset` enables bounded OFS_DELTA selection. `--thin` (with `--stdout --revs`) may emit REF_DELTA records against blobs and trees of each excluded `^` commit without sending those bases. |
 | `multi-pack-index write [--[no-]bitmap] [--preferred-pack=<pack>]\|verify` | Write a standalone MIDX from physical pack indexes or check its mappings against the packs and indexes. Without a bitmap or preferred pack the MIDX is v2, which Git 2.54 or later can verify. `--bitmap` writes a v1 MIDX with an embedded reverse index (RIDX) and a `multi-pack-index-<checksum>.bitmap` that C Git reads. |
 | `cat-file (--batch \| --batch-check)[=<format>] --batch-all-objects [--unordered] [--buffer] [-Z]` | Enumerate all distinct loose and packed objects, including unreachable objects. OID order is guaranteed without `--unordered`. |
+
+`pack-objects --compression=<n>` accepts -1 (zlib default) and 0 through 9.
+The command line overrides `pack.compression`, then `core.compression`.
+This applies to newly encoded objects and deltas. Use `--no-reuse-object`
+to recompress existing packed records. Cyclic REF_DELTA lookups fail.
 
 The PWR-692 fixtures exercise both hash formats. The following limits apply.
 
@@ -3026,7 +3044,13 @@ pack creation and some later writes lack this permission handling.
 
 Help and completion list native commands and a selection of configuration
 keys. There is no manual viewer. `--no-advice` suppresses long status
-hints and the empty pathspec advice from `add`. Autocorrection can execute a unique
+hints and the empty pathspec advice from `add`. Explicitly enabling
+`advice.addEmptyPathspec` omits the extra hint about disabling it.
+On Windows, `core.unsetenvvars` lists comma-separated inherited environment
+variables to remove for shell aliases, `bisect run` and `rebase --exec`.
+The default is `PERL5LIB`. External subcommands inherit these variables
+on all platforms, including Windows.
+Autocorrection can execute a unique
 built-in one edit away. `for-each-repo --config=<key> [--keep-going]`
 dispatches non-recursive built-ins in configuration order.
 
@@ -3037,8 +3061,10 @@ UTC by default and existing files are never replaced. Explicit
 including config, hooks and logs. Check the archive before sharing it.
 Links and lock files are excluded.
 
-Trace2 normal, event and performance output covers command start, name
-and exit. Performance output uses the brief pipe-delimited form and
+Trace2 normal, event and performance output covers command start, parent
+process names, command name and exit. Linux reads at most 16 ancestors
+from procfs. If unavailable, including on macOS and Windows, the ancestry
+list is empty. No parent arguments are read. Performance output uses the brief pipe-delimited form and
 elapsed time since trace setup. It omits source locations, nested
 regions and per-thread timings.
 System or global configuration can select stderr, an absolute file or a
@@ -3121,15 +3147,22 @@ check. Local push refuses receiver-side `update`, `post-update` and
 The matrix checks path selection, refusal of direct dispatch and of
 missing `core.hooksPath` values. It adds no hook execution support.
 
+For PWR-715, merge refuses an executable `post-merge` before publishing,
+including with `--no-verify`. The CLI also refuses `post-index-change`
+before add, commit, checkout, switch, reset, read-tree, update-index,
+restore, rm, mv, merge, rebase, cherry-pick and revert. These checks use
+`core.hooksPath` or the common hooks directory and recognize executable
+files on Unix and either extensionless scripts or native `.exe` files on
+Windows. Neither hook runs.
+
 Unknown commands can use ordinary and shell aliases, or external
 `rgit-*` and `git-*` programs. The CLI supports commit message hooks,
-post-commit, pre-push, post-checkout, post-merge, post-rewrite,
+post-commit, pre-push, post-checkout, post-rewrite,
 applypatch-msg, and pre-applypatch. Commit, merge, push, and am bypass their
 verifiable hooks with `--no-verify`. For push, `-n` selects a dry run. Commit,
 merge, and am accept `-n` for `--no-verify`. An automatic merge commit runs pre-merge-commit and the
 message hooks against the staged merge. A rejected hook leaves a stopped
-merge with the original HEAD. A successful fast-forward or automatic merge
-runs post-merge. Finishing a stopped merge runs the commit hooks and
+merge with the original HEAD. Finishing a stopped merge runs the commit hooks and
 post-commit. Rebase sends the old and new commit IDs to post-rewrite
 once it has published its branch and cleared the journal. Hooks
 that replace the temporary index during `commit -a` are refused.

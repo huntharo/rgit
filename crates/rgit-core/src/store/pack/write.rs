@@ -7,7 +7,7 @@ use std::{
 
 use rgit_kernel::oid::{ObjectKind, Oid};
 
-use crate::{Error, store::odb::Object, write::object::compress_object};
+use crate::{Error, store::odb::Object, write::object::compress_at};
 
 use super::{
     CompressedRecord, Kind,
@@ -29,6 +29,7 @@ pub(crate) struct PackWriter<W> {
     entries: Entries,
     offset: u64,
     limit: u64,
+    compression: u8,
     delta: bool,
     window: usize,
     max_depth: u8,
@@ -91,6 +92,7 @@ impl<W: Write> PackWriter<W> {
             entries: BTreeMap::new(),
             offset: 12,
             limit,
+            compression: 1,
             delta: true,
             window: WINDOW,
             max_depth: MAX_DEPTH,
@@ -101,6 +103,11 @@ impl<W: Write> PackWriter<W> {
             #[cfg(test)]
             candidates: 0,
         }
+    }
+
+    pub(crate) fn with_compression(mut self, level: u8) -> Self {
+        self.compression = level;
+        self
     }
 
     pub(crate) fn with_aggressive_window(mut self, aggressive: bool) -> Self {
@@ -243,7 +250,7 @@ impl<W: Write> PackWriter<W> {
     fn record(&mut self, id: Oid, object: Object) -> Result<(), Error> {
         let mut record = Vec::new();
         full_object_header(&mut record, object.kind, object.data.len());
-        compress_object(&mut record, b"", &object.data)?;
+        compress_at(&mut record, b"", &object.data, self.compression)?;
         let mut depth = 0;
         let bases = &mut self.bases[kind_order(object.kind)];
         if self.delta && (BLOCK * 2..=MAX_DELTA_INPUT).contains(&object.data.len()) {
@@ -262,7 +269,7 @@ impl<W: Write> PackWriter<W> {
                 candidate.clear();
                 object_header(&mut candidate, 7, delta.len());
                 candidate.extend_from_slice(base_id.as_bytes());
-                compress_object(&mut candidate, b"", &delta)?;
+                compress_at(&mut candidate, b"", &delta, self.compression)?;
                 if candidate.len() + MIN_SAVING <= record.len() {
                     std::mem::swap(&mut record, &mut candidate);
                     depth = 1;
@@ -286,7 +293,7 @@ impl<W: Write> PackWriter<W> {
                 candidate.clear();
                 object_header(&mut candidate, 6, delta.len());
                 offset_bytes(&mut candidate, self.offset - base.offset);
-                compress_object(&mut candidate, b"", &delta)?;
+                compress_at(&mut candidate, b"", &delta, self.compression)?;
                 if candidate.len() + MIN_SAVING <= record.len() {
                     std::mem::swap(&mut record, &mut candidate);
                     depth = base.depth + 1;

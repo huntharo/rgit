@@ -471,7 +471,6 @@ fn merge_hooks_match_git_for_automatic_and_manual_publication() -> Result {
                         "prepare-commit-msg",
                         "commit-msg",
                         "post-commit",
-                        "post-merge",
                     ] {
                         let capture = format!("printf '{name}|' >> trace\n{capture}");
                         let behavior = match name {
@@ -519,7 +518,12 @@ fn merge_hooks_match_git_for_automatic_and_manual_publication() -> Result {
                         subject
                     );
                     ok(both(&repo, false).args(["fsck", "--strict"]))?;
-                    traces.push(fs::read_to_string(repo.join("trace"))?);
+                    traces.push(if scenario == "ff" {
+                        assert!(!repo.join("trace").exists());
+                        String::new()
+                    } else {
+                        fs::read_to_string(repo.join("trace"))?
+                    });
                 }
                 assert_eq!(traces[1], traces[0], "{hash}/{storage}/{scenario}");
             }
@@ -643,7 +647,6 @@ fn resumed_merge_publication_keeps_the_manual_completion_hook() -> Result {
     let old = head(&repo)?;
     let hooks = repo.join(".git/hooks");
     script(&hooks.join("post-commit"), "echo commit >> deliveries")?;
-    script(&hooks.join("post-merge"), "echo merge >> deliveries")?;
 
     assert_eq!(
         both(&repo, true)

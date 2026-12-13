@@ -48,6 +48,8 @@ pub struct StatusEntry {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StatusOptions {
+    /// Effective core.ignoreCase from the caller's config stack.
+    pub ignore_case: Option<bool>,
     pub untracked: UntrackedMode,
     pub ignored: IgnoredMode,
     pub branch: bool,
@@ -187,7 +189,10 @@ impl Repository {
         let verification = Verification::read(self)?;
         // Index-only work runs beside the checksum; the untracked cache is
         // prepared only when it can answer this query.
-        let ignorecase = self.config_bool("core.ignorecase")?.unwrap_or(false);
+        let ignorecase = match options.ignore_case {
+            Some(value) => value,
+            None => self.config_bool("core.ignorecase")?.unwrap_or(false),
+        };
         let untracked_cache = matches!(verification, Verification::StatCache)
             && matches!(options.untracked, UntrackedMode::Normal)
             && options.ignored == IgnoredMode::No;
@@ -262,10 +267,11 @@ impl Repository {
             .filter(|(path, _)| !hidden(path))
             .map(diff_entry)
             .collect::<Vec<_>>();
-        let mut worktree = WorktreeRead::new_lazy(
+        let mut worktree = WorktreeRead::new_lazy_with_case(
             self,
             &wt,
             &common,
+            ignorecase,
             index
                 .iter()
                 .filter(|entry| entry.path.ends_with(b".gitattributes"))

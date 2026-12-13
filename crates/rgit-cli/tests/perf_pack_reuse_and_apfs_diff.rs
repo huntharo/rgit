@@ -177,6 +177,8 @@ fn partial_selection_and_reuse_controls() -> Result {
         let (id, base, _) = delta(root, &pack)?;
         let pair = format!("{id}\n{base}\n");
         let mut results = Vec::new();
+        // The source pack uses pack.compression=0. Compress new records
+        // so a copied full blob stays distinguishable from a re-encoded one.
         for flag in [
             "--delta-base-offset",
             "--no-reuse-delta",
@@ -184,7 +186,7 @@ fn partial_selection_and_reuse_controls() -> Result {
         ] {
             let bytes = input(
                 native(root),
-                &["pack-objects", "--stdout", flag],
+                &["pack-objects", "--stdout", "--compression=6", flag],
                 pair.as_bytes(),
             )?;
             strict(hash, &bytes)?;

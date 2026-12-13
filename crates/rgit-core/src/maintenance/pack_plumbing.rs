@@ -67,6 +67,8 @@ pub struct VerifiedRecord {
 
 #[derive(Default)]
 pub struct PackOptions {
+    /// Zlib compression for newly encoded records. -1 selects the default.
+    pub compression: Option<i32>,
     pub cruft: bool,
     pub depth: Option<u32>,
     pub window: Option<usize>,
@@ -431,6 +433,15 @@ impl Repository {
         input: impl Read,
         options: PackOptions,
     ) -> Result<EncodedPack, Error> {
+        let compression = match options.compression.unwrap_or(-1) {
+            -1 => 6,
+            level @ 0..=9 => level as u8,
+            level => {
+                return Err(Error::Other(
+                    format!("bad pack compression level {level}").into(),
+                ));
+            }
+        };
         let mut args = Vec::new();
         const INPUT_LIMIT: u64 = 32 * 1024 * 1024;
         if input.take(INPUT_LIMIT + 1).read_to_end(&mut args)? as u64 > INPUT_LIMIT {
@@ -503,7 +514,7 @@ impl Repository {
         }
         let mut data = HEADER.to_vec();
         data.extend_from_slice(&(ids.len() as u32).to_be_bytes());
-        let mut writer = PackWriter::new(data, MAX_BUFFERED_PACK);
+        let mut writer = PackWriter::new(data, MAX_BUFFERED_PACK).with_compression(compression);
         if options.delta_islands {
             // A full record is independent of every other island. Do not
             // introduce or reuse dependencies across ref groups.
