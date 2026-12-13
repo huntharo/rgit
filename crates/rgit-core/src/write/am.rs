@@ -696,6 +696,7 @@ impl Session<'_> {
         self.state.phase = Phase::Ready;
         self.state.position = self.state.position.checked_add(1).ok_or_else(invalid)?;
         self.save()?;
+        super::failpoint("am.position-saved")?;
         if self.directory.lstat(MESSAGE)?.is_some() {
             self.directory.unlink(MESSAGE)?;
         }

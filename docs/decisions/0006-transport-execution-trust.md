@@ -117,7 +117,10 @@ rename per ref. Abrupt termination cannot clean up files or locks left by its
 process. Recovery follows the existing lock ownership rules in ADR-0003 and
 [ADR-0004](0004-anchored-filesystem-access.md). Cancellation is checked during
 reads, validation and before the first public effect. A cancelled push whose
-request reached the server may already have changed remote state. Only
+request reached the server may already have changed remote state. The client
+requires one status for each transmitted update before applying any local
+tracking changes. An incomplete report is a protocol failure even if it ends
+with a flush. A complete report can mix accepted and rejected updates. Only
 acknowledged local tracking updates are eligible for publication.
 
 ## Verification scope

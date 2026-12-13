@@ -728,6 +728,7 @@ impl<'a> StagedPack<'a> {
         let hash = loose::checksum(storage.hash, reader)?;
         file.write_all(hash.as_bytes())?;
         file.sync_all()?;
+        failpoint("maintenance.temp-pack-synced")?;
         let index = encode_index(hash, &entries)?;
         if index.len() > 32 * 1024 * 1024 {
             return Err(crate::store::Error::Limit("pack index size").into());

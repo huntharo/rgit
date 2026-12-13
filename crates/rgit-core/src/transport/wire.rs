@@ -1221,6 +1221,11 @@ fn receive_status(
             ));
         }
     }
+    // A flush terminates the whole report. Never apply a prefix of a
+    // malformed response to local tracking refs or upstream configuration.
+    if report.refs.len() != expected.len() {
+        return Err(Error::Protocol("incomplete remote ref acknowledgments"));
+    }
     Ok(report)
 }
 

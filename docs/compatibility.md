@@ -1789,8 +1789,12 @@ explicit expectation requires an absent destination. For tracking leases,
 remote tip is reachable from a source branch reflog entry. The additional
 check has no effect with an explicit expected ID or without a lease.
 The receiver still
-checks the advertised old value during publication. Successful acknowledgments
-can advance or delete a named remote's local tracking ref. A local tracking
+checks the advertised old value during publication. A network push
+requires a complete report with one status per requested update before any
+local tracking change. An early flush or truncated status leaves local
+tracking refs unchanged, even after an earlier success line. In a complete
+report, successful acknowledgments can advance or delete a named remote's
+local tracking ref. A local tracking
 failure is reported separately. Network interruption after a push begins can
 leave the server outcome indeterminate.
 
