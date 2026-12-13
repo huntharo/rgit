@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    io::{self, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -237,7 +237,7 @@ pub(crate) fn run(
                     None => index,
                 };
                 let id = repository()?.index_pack_stream_with_limit(
-                    io::stdin().lock(),
+                    crate::runner::stdin(),
                     pack.as_deref(),
                     index.as_deref(),
                     args.strict,
@@ -292,7 +292,7 @@ pub(crate) fn run(
         }
         PackPlumbing::UnpackObjects(args) => {
             repository()?.unpack_objects_with(
-                io::stdin().lock(),
+                crate::runner::stdin(),
                 args.dry_run,
                 args.strict,
                 args.recover,
@@ -318,7 +318,7 @@ pub(crate) fn run(
                     .transpose()?,
             };
             let pack = repo.pack_objects(
-                io::stdin().lock(),
+                crate::runner::stdin(),
                 PackOptions {
                     compression,
                     cruft: args.cruft,
@@ -371,7 +371,7 @@ pub(crate) fn run(
                     preferred_pack,
                 })?;
                 if args.bitmap && !written {
-                    eprintln!(
+                    diagnostic!(
                         "warning: no reachability bitmap written; the packs do not contain \
                          every object reachable from the refs"
                     );
@@ -416,7 +416,7 @@ fn count_objects(repo: &Repository, args: &CountObjects, out: &mut impl Write) -
             "size-garbage: {}",
             size(result.garbage_bytes, args.human_readable)
         )?;
-        let mut err = io::stderr().lock();
+        let mut err = crate::runner::Stderr;
         for path in result.garbage_paths {
             err.write_all(b"warning: garbage found: ")?;
             err.write_all(repo.common_dir().as_os_str().as_encoded_bytes())?;
@@ -472,7 +472,7 @@ fn verify_pack(
         let records = match verify_pack_file(&directory.join(path), hash) {
             Ok(records) => records,
             Err(error) => {
-                let mut err = io::stderr().lock();
+                let mut err = crate::runner::Stderr;
                 writeln!(err, "error: {error}")?;
                 if args.verbose || args.stat_only {
                     out.write_all(shown.as_os_str().as_encoded_bytes())?;

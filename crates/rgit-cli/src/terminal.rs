@@ -33,15 +33,26 @@ impl ColorArgs {
         repo: Option<&Repository>,
         overrides: &[OsString],
     ) -> Result<Color> {
+        if self.no_color || self.color.is_some() {
+            return self.mode_from_settings(command, &[]);
+        }
+        let settings = external_git::settings(directory, repo, overrides)?;
+        self.mode_from_settings(command, &settings)
+    }
+
+    pub(crate) fn mode_from_settings(
+        &self,
+        command: &[u8],
+        settings: &[rgit_core::store::config_stack::Setting],
+    ) -> Result<Color> {
         if self.no_color {
             return Ok(Color::Never);
         }
         if let Some(color) = self.color {
             return Ok(color);
         }
-        let settings = external_git::settings(directory, repo, overrides)?;
-        let configured = external_git::setting(&settings, b"color", None, command)
-            .or_else(|| external_git::setting(&settings, b"color", None, b"ui"));
+        let configured = external_git::setting(settings, b"color", None, command)
+            .or_else(|| external_git::setting(settings, b"color", None, b"ui"));
         Ok(match configured {
             None => Color::Auto,
             Some(setting) => match setting
@@ -72,7 +83,9 @@ impl Color {
 }
 
 pub(crate) fn is_terminal() -> bool {
-    io::stdout().is_terminal() && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+    !crate::runner::captured()
+        && io::stdout().is_terminal()
+        && rgit_core::environment::var_os("TERM").is_none_or(|term| term != "dumb")
 }
 
 pub(crate) fn paint(out: &mut impl Write, style: Option<&[u8]>, bytes: &[u8]) -> io::Result<()> {

@@ -87,6 +87,7 @@ pub(crate) fn run(
     out: &mut impl Write,
 ) -> Result<()> {
     let settings = crate::external_git::settings(directory, Some(repo), overrides)?;
+    crate::configure_quoting(&settings)?;
     let config_value = |key: &str| -> Option<Vec<u8>> {
         let (section, name) = key.split_once('.')?;
         crate::external_git::setting(&settings, section.as_bytes(), None, name.as_bytes()).map(
@@ -195,7 +196,7 @@ pub(crate) fn run(
     let color = matches!(format, Format::Long | Format::Short)
         && args
             .color
-            .mode(b"status", directory, Some(repo), overrides)?
+            .mode_from_settings(b"status", &settings)?
             .enabled();
     let relative = config_bool("status.relativepaths").unwrap_or(true);
     let display_prefix = if relative { prefix.as_slice() } else { b"" };

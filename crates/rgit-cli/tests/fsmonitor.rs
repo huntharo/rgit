@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use support::{Result, git, rgit};
+use support::{Result, git, rgit_subprocess as rgit};
 
 fn fixture() -> Result<tempfile::TempDir> {
     let fixture = tempfile::Builder::new().prefix("rfs-").tempdir_in("/tmp")?;

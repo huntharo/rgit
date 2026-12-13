@@ -210,7 +210,7 @@ impl PrettyArgs {
             date_selected: self.date.is_some(),
             abbreviate_header: self.oneline && !self.no_abbrev_commit,
             abbreviation: self.abbrev,
-            color: self.color.mode(b"ui", directory, Some(repo), overrides)?,
+            color: self.color.mode_from_settings(b"ui", &settings)?,
             children: HashMap::new(),
             moved: crate::external_git::setting(&settings, b"diff", None, b"colormoved")
                 .map(|s| {
@@ -220,10 +220,7 @@ impl PrettyArgs {
                 })
                 .transpose()?
                 .unwrap_or_default(),
-            patch_color: self
-                .color
-                .mode(b"diff", directory, Some(repo), overrides)?
-                .enabled(),
+            patch_color: self.color.mode_from_settings(b"diff", &settings)?.enabled(),
             terminal: terminal::is_terminal(),
             repo,
             short_ids: RefCell::new(HashMap::new()),
@@ -266,7 +263,7 @@ impl<'a> Format<'a> {
             refs.push(crate::plumbing_cli::selected_notes_ref(
                 self.repo, None, &settings,
             )?);
-            if let Some(configured) = std::env::var_os("GIT_NOTES_DISPLAY_REF") {
+            if let Some(configured) = rgit_core::environment::var_os("GIT_NOTES_DISPLAY_REF") {
                 self.repo.add_notes_display_refs(
                     &mut refs,
                     configured.as_encoded_bytes().split(|&byte| byte == b':'),

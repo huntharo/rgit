@@ -124,7 +124,7 @@ pub(crate) fn add(
     args: &[OsString],
     out: &mut impl Write,
 ) -> Result<u8> {
-    let mut input = io::stdin().lock();
+    let mut input = crate::runner::stdin();
     let specs = pathspec_arguments(repo, &worktree_prefix(repo, directory)?, args)?;
     let mut show = true;
     loop {
@@ -241,7 +241,7 @@ pub(crate) fn clean(
     prefix: &[u8],
     out: &mut impl Write,
 ) -> std::result::Result<Vec<bool>, Error> {
-    let mut input = io::stdin().lock();
+    let mut input = crate::runner::stdin();
     let mut keep = vec![true; paths.len()];
     let start = prefix.len() + usize::from(!prefix.is_empty());
     loop {

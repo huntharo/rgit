@@ -899,17 +899,17 @@ pub fn run(
             if let Err(rgit_core::Error::Other(inner)) = &result
                 && let Some(issue) = inner.downcast_ref::<rgit_core::write::RemovalRefusal>()
             {
-                eprintln!("error: {issue}");
+                diagnostic!("error: {issue}");
                 return Ok(Some(1));
             }
             let removed =
                 result.map_err(|error| crate::pathspec_no_match(error, &paths, &raw, true))?;
             if !removed.outside.is_empty() {
-                eprintln!(
+                diagnostic!(
                     "The following paths and/or pathspecs matched paths that exist\noutside of your sparse-checkout definition, so will not be\nupdated in the index:"
                 );
                 for path in &removed.outside {
-                    eprintln!("{}", rgit_core::BStr::new(path));
+                    diagnostic!("{}", rgit_core::BStr::new(path));
                 }
                 if removed.paths.is_empty() {
                     return Ok(Some(1));
@@ -990,7 +990,7 @@ fn remote(args: &Remote, local: &LocalRepository, out: &mut impl Write) -> Resul
         Some(RemoteCommand::GetUrl { name, push, all }) => {
             let remotes = local.remotes()?;
             let Some(remote) = remotes.get(bytes(name)?) else {
-                eprintln!("error: No such remote '{}'", bytes(name)?.escape_ascii());
+                diagnostic!("error: No such remote '{}'", bytes(name)?.escape_ascii());
                 return Ok(Some(2));
             };
             let urls = if *push && !remote.push.is_empty() {
@@ -1016,7 +1016,7 @@ fn remote(args: &Remote, local: &LocalRepository, out: &mut impl Write) -> Resul
         }) => {
             let name = bytes(name)?;
             if !local.remotes()?.contains_key(name) {
-                eprintln!("error: No such remote '{}'", name.escape_ascii());
+                diagnostic!("error: No such remote '{}'", name.escape_ascii());
                 return Ok(Some(2));
             }
             let branches = branches.iter().map(bytes).collect::<Result<Vec<_>>>()?;
@@ -1093,7 +1093,7 @@ fn stash(
                 !options.no_keep_index,
                 (&author, &committer),
                 &specs,
-                &mut std::io::stdin().lock(),
+                &mut crate::runner::stdin(),
                 out,
             )
         } else {
@@ -1247,7 +1247,7 @@ fn stash(
             let repo = Repository::discover_history(directory)?;
             let hook = crate::CheckoutHook::new(&repo, directory, overrides)?;
             let entry = local.stash_branch(name, number)?;
-            eprintln!("Switched to a new branch '{}'", branch.to_string_lossy());
+            diagnostic!("Switched to a new branch '{}'", branch.to_string_lossy());
             dropped(out, stash.as_deref(), number, &entry.id)?;
             return hook.finish(&repo, true);
         }

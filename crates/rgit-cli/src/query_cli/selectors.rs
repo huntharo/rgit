@@ -79,7 +79,7 @@ impl Selectors {
             _ => return Ok(Expansion::Operand),
         };
         if !namespace.is_empty() && self.pending.has_hidden() {
-            eprintln!(
+            diagnostic!(
                 "error: options '--exclude-hidden' and '{}' cannot be used together",
                 String::from_utf8_lossy(flag)
             );
@@ -121,10 +121,12 @@ pub(super) fn roots(
             continue;
         }
         if arg == b"--stdin" {
-            use std::io::{self, Read};
+            use std::io::Read;
             let mut bytes = Vec::new();
             const LIMIT: u64 = 16 * 1024 * 1024;
-            io::stdin().lock().take(LIMIT + 1).read_to_end(&mut bytes)?;
+            crate::runner::stdin()
+                .take(LIMIT + 1)
+                .read_to_end(&mut bytes)?;
             if bytes.len() as u64 > LIMIT {
                 return Err("revision input too large".into());
             }

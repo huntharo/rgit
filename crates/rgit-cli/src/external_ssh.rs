@@ -57,7 +57,7 @@ fn open_session(
         .map_err(io::Error::other)?;
     let (program, options) = executable(settings)?;
     let program = find_program(&program)?;
-    let variant = match env::var_os("GIT_SSH_VARIANT") {
+    let variant = match rgit_core::environment::var_os("GIT_SSH_VARIANT") {
         Some(value) => SshVariant::parse(bytes(&value)?),
         None => settings.variant(),
     }
@@ -75,6 +75,7 @@ fn open_session(
         variant
     };
     let protocol = target.protocol_parameter(service);
+    crate::runner::require_process()?;
     let mut command = Command::new(ssh_program(&program)?);
     command
         .args(options)
@@ -119,17 +120,17 @@ fn open_session(
 }
 
 fn executable(settings: &SshSettings) -> io::Result<(OsString, Vec<OsString>)> {
-    if let Some(program) = env::var_os("RGIT_SSH") {
+    if let Some(program) = rgit_core::environment::var_os("RGIT_SSH") {
         return Ok((program, Vec::new()));
     }
-    if let Some(command) = env::var_os("GIT_SSH_COMMAND") {
+    if let Some(command) = rgit_core::environment::var_os("GIT_SSH_COMMAND") {
         return words(bytes(&command)?);
     }
     if let Some(command) = &settings.command {
         return words(command);
     }
     Ok((
-        env::var_os("GIT_SSH").unwrap_or_else(|| OsString::from("ssh")),
+        rgit_core::environment::var_os("GIT_SSH").unwrap_or_else(|| OsString::from("ssh")),
         Vec::new(),
     ))
 }
@@ -210,7 +211,8 @@ fn find_program(program: &OsStr) -> io::Result<PathBuf> {
         }
         return std::path::absolute(path);
     }
-    let search = env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+    let search =
+        rgit_core::environment::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
     for entry in env::split_paths(&search).filter(|entry| entry.is_absolute()) {
         let candidate = entry.join(program);
         #[cfg(windows)]

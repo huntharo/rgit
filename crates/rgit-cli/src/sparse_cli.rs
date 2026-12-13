@@ -1,7 +1,7 @@
 use std::{
     ffi::OsString,
     fs::File,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -184,7 +184,7 @@ pub fn run(
 
 fn operands(args: &[OsString], stdin: bool, nul: bool, quote: bool) -> Result<Vec<Vec<u8>>> {
     if stdin {
-        read_rows(io::stdin().lock(), nul, quote)
+        read_rows(crate::runner::stdin(), nul, quote)
     } else {
         args.iter()
             .map(|arg| os_bytes(arg).map(|bytes| bytes.to_vec()))

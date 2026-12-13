@@ -2,7 +2,6 @@
 
 use std::{
     collections::VecDeque,
-    env,
     fs::{self, DirBuilder, Permissions},
     io::{self, Read, Write},
     net::Shutdown,
@@ -32,7 +31,7 @@ pub fn default_socket() -> Result<PathBuf, Error> {
     if let Some(legacy) = legacy.filter(|dir| dir.is_dir()) {
         return Ok(legacy.join("socket"));
     }
-    env::var_os("XDG_CACHE_HOME")
+    crate::environment::var_os("XDG_CACHE_HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .or_else(|| home.map(|home| home.join(".cache")))

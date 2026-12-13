@@ -35,8 +35,15 @@ fn command(root: &Path, oracle: bool) -> Command {
     cmd
 }
 
-fn run(cmd: Command, args: &[&str], input: &[u8], code: i32) -> Result<Output> {
-    let out = stream(cmd, args, input)?;
+fn run(mut cmd: Command, args: &[&str], input: &[u8], code: i32) -> Result<Output> {
+    let out = if cmd.get_program() == env!("CARGO_BIN_EXE_rgit")
+        && !args.contains(&"--exec")
+        && !cmd.get_envs().any(|(k, v)| k == "GIT_DIR" && v.is_some())
+    {
+        crate::support::in_process(cmd.args(args), input)?
+    } else {
+        stream(cmd, args, input)?
+    };
     assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
     Ok(out)
 }

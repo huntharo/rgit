@@ -1,7 +1,7 @@
 //! Arguments and byte-oriented output for tree/index plumbing.
 
 use std::ffi::OsString;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::Path;
 
 use clap::{Args, Subcommand};
@@ -337,7 +337,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             let repo = repo()?;
             let paths = bytes(&args.paths)?;
             if let Some(missing) = repo.merge_index_missing_path(&paths)? {
-                eprintln!(
+                diagnostic!(
                     "fatal: git merge-index: {} not in the cache",
                     rgit_core::BStr::new(missing)
                 );
@@ -358,7 +358,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
         TreePlumbingCommand::RangeDiff(args) => {
             let pairs = match repo()?.range_diff(&bytes(&args.ranges)?) {
                 Err(rgit_core::Error::InvalidRangeDiff) => {
-                    eprintln!("fatal: need two commit ranges");
+                    diagnostic!("fatal: need two commit ranges");
                     return Ok(Some(129));
                 }
                 pairs => pairs?,
@@ -416,7 +416,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                 ReadTreeMode::Replace
             };
             let repo = repo()?;
-            let alternate = std::env::var_os("GIT_INDEX_FILE")
+            let alternate = rgit_core::environment::var_os("GIT_INDEX_FILE")
                 .map(|name| -> Result<Vec<u8>> {
                     let full = directory.join(name);
                     let root =
@@ -465,7 +465,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                     if probe.ok { 3 } else { probe.passed },
                 ));
                 message.extend_from_slice(if probe.ok { b" OK\n" } else { b" FAILED\n" });
-                io::stderr().write_all(&message)?;
+                crate::runner::Stderr.write_all(&message)?;
                 u8::from(!probe.ok)
             } else if args.refresh || args.really_refresh {
                 let issues = repo.refresh_index_with_options(rgit_core::write::RefreshOptions {
@@ -657,8 +657,7 @@ fn update_index(
     if args.index_info {
         const INPUT_LIMIT: usize = 64 * 1024 * 1024;
         let mut input = Vec::new();
-        io::stdin()
-            .lock()
+        crate::runner::stdin()
             .take(INPUT_LIMIT as u64 + 1)
             .read_to_end(&mut input)?;
         if input.len() > INPUT_LIMIT {
@@ -695,7 +694,7 @@ fn update_index(
                 .split(|b| *b == b'/')
                 .any(|part| part.eq_ignore_ascii_case(b".git"))
         {
-            let mut err = io::stderr().lock();
+            let mut err = crate::runner::Stderr;
             err.write_all(b"Ignoring path ")?;
             if path != b"." {
                 err.write_all(&path)?;
@@ -751,7 +750,7 @@ fn update_index(
         rgit_core::UntrackedRequest::Config
     };
     let (split_config, untracked_config) = repo.index_extension_config()?;
-    let mut stderr = io::stderr();
+    let mut stderr = crate::runner::Stderr;
     match (split, split_config) {
         (rgit_core::SplitRequest::Enable, Some(false)) => writeln!(
             stderr,
@@ -828,10 +827,10 @@ pub(crate) fn depth_limit(depth: i32, paths: &[Vec<u8>]) -> Result<Option<usize>
 fn diff_pairs(repo: &Repository, args: &DiffOutput, out: &mut impl Write) -> Result<u8> {
     use rgit_core::diff_plumbing::DiffEndpoint;
     if !args.nul {
-        eprintln!("usage: working without -z is not supported");
+        diagnostic!("usage: working without -z is not supported");
         return Ok(129);
     }
-    let mut input = io::stdin().lock();
+    let mut input = crate::runner::stdin();
     let mut rows = Vec::new();
     let mut field = || -> Result<Option<Vec<u8>>> {
         let mut bytes = Vec::new();
@@ -1120,7 +1119,7 @@ fn diff_tree(
         _ => return Err("diff-tree takes at most two revisions".into()),
     };
     if args.stdin {
-        let mut input = io::stdin().lock();
+        let mut input = crate::runner::stdin();
         let mut line = Vec::new();
         loop {
             line.clear();
@@ -1383,7 +1382,7 @@ fn check_ref(directory: &Path, args: &CheckRefFormatArgs, out: &mut impl Write) 
     let raw = os_bytes(&args.name)?;
     if args.branch {
         let Some(name) = branch_name(directory, raw.as_ref())? else {
-            eprintln!("fatal: '{}' is not a valid branch name", raw);
+            diagnostic!("fatal: '{}' is not a valid branch name", raw);
             return Ok(128);
         };
         out.write_all(&name)?;
@@ -1393,7 +1392,7 @@ fn check_ref(directory: &Path, args: &CheckRefFormatArgs, out: &mut impl Write) 
 
     let raw_bytes: &[u8] = raw.as_ref();
     if raw_bytes.starts_with(b"-") {
-        eprintln!(
+        diagnostic!(
             "usage: rgit check-ref-format [--normalize] [--allow-onelevel] [--refspec-pattern] <refname>"
         );
         return Ok(129);

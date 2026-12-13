@@ -2,7 +2,6 @@
 use crate::{Result, external_git};
 use clap::Args;
 use std::{
-    env,
     ffi::OsString,
     io::{self, BufRead, IsTerminal, Write},
     path::Path,
@@ -48,7 +47,7 @@ impl Style {
             match token {
                 "always" => enabled = Some(true),
                 "never" => enabled = Some(false),
-                "auto" => enabled = Some(io::stdout().is_terminal()),
+                "auto" => enabled = Some(!crate::runner::captured() && io::stdout().is_terminal()),
                 "column" => self.layout = Layout::Column,
                 "row" => self.layout = Layout::Row,
                 "plain" => self.layout = Layout::Plain,
@@ -94,7 +93,7 @@ impl Column {
             writeln!(err, "error: {error}")?;
             return Ok(129);
         }
-        let input = io::stdin().lock().split(b'\n');
+        let input = crate::runner::stdin().split(b'\n');
         if self.no_mode || !style.enabled || style.layout == Layout::Plain {
             for line in input {
                 let line = line?;
@@ -114,7 +113,7 @@ impl Column {
             return Ok(0);
         }
         let width = self.width.filter(|&n| n != 0).unwrap_or_else(|| {
-            env::var("COLUMNS")
+            rgit_core::environment::var("COLUMNS")
                 .ok()
                 .and_then(|s| s.parse::<u32>().ok())
                 .filter(|&n| n > 0)

@@ -98,7 +98,7 @@ pub struct Config {
 }
 
 fn usage(message: &str) -> Result<u8> {
-    eprintln!("error: {message}");
+    diagnostic!("error: {message}");
     Ok(129)
 }
 
@@ -330,7 +330,7 @@ pub(crate) fn run<W: Write>(
         Some(raw) => match Pattern::value(os_bytes(raw)?.as_ref()) {
             Ok(pattern) => Some(pattern),
             Err(error) => {
-                eprintln!("error: {error}");
+                diagnostic!("error: {error}");
                 return Ok(6);
             }
         },
@@ -364,7 +364,7 @@ pub(crate) fn run<W: Write>(
             Err(rgit_core::transport::Error::Store(error))
                 if !args.list && matches!(*error, rgit_core::store::Error::ConfigSyntax(1)) =>
             {
-                eprintln!(
+                diagnostic!(
                     "error: bad config line 1 in blob {}",
                     blob.to_string_lossy()
                 );
@@ -437,7 +437,7 @@ pub(crate) fn run<W: Write>(
         let pattern = match Pattern::key(key) {
             Ok(pattern) => pattern,
             Err(error) => {
-                eprintln!("error: {error}");
+                diagnostic!("error: {error}");
                 return Ok(6);
             }
         };
@@ -467,7 +467,7 @@ pub(crate) fn run<W: Write>(
         match Pattern::key(key) {
             Ok(pattern) => Some(pattern),
             Err(error) => {
-                eprintln!("error: {error}");
+                diagnostic!("error: {error}");
                 return Ok(6);
             }
         }
@@ -587,7 +587,7 @@ fn write(
     };
     let changed = match result {
         Err(error @ rgit_core::Error::MultipleConfigValues(_)) => {
-            eprintln!("error: {error}");
+            diagnostic!("error: {error}");
             return Ok(5);
         }
         result => result?,
@@ -615,7 +615,7 @@ pub(super) fn normalize(args: &mut Vec<OsString>, command: usize) {
     if !replacement.is_empty() {
         args.splice(index..=index, replacement.iter().map(OsString::from));
     }
-    if let Some(file) = std::env::var_os("GIT_CONFIG")
+    if let Some(file) = rgit_core::environment::var_os("GIT_CONFIG")
         && !args[index..].iter().any(|s| {
             s == "--file"
                 || s.as_encoded_bytes().starts_with(b"--file=")

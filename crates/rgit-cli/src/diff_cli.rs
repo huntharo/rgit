@@ -463,6 +463,9 @@ impl DiffArgs {
             );
         }
         let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
+        if repo.is_some() {
+            crate::configure_quoting(&settings)?;
+        }
         let textconv_drivers: Vec<_> = settings
             .iter()
             .map(|s| &s.entry)
@@ -554,7 +557,7 @@ impl DiffArgs {
         let external = !self.drivers.no_ext_diff && (style == HistoryDiff::Patch || also_patch);
         if external || request.check {
             if external
-                && (std::env::var_os("GIT_EXTERNAL_DIFF").is_some()
+                && (rgit_core::environment::var_os("GIT_EXTERNAL_DIFF").is_some()
                     || crate::external_git::setting(&settings, b"diff", None, b"external")
                         .is_some())
             {
@@ -608,7 +611,7 @@ impl DiffArgs {
                         .transpose()?,
                 ),
                 Err(rgit_core::Error::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
-                    eprintln!("error: {err}");
+                    diagnostic!("error: {err}");
                     return Ok(1);
                 }
                 Err(error) => return Err(error.into()),
@@ -661,7 +664,7 @@ impl DiffArgs {
                     }
                     DiffRangeEndpoints::InvalidSymmetric(objects) => {
                         for (id, kind) in objects {
-                            eprintln!("error: object {id} is a {kind}, not a commit");
+                            diagnostic!("error: object {id} is a {kind}, not a commit");
                         }
                         return Err(
                             format!("Invalid symmetric difference expression {operand}").into()
@@ -676,16 +679,16 @@ impl DiffArgs {
                         multiple_bases,
                     } => {
                         if self.selection.cached || self.selection.revisions.len() != 1 {
-                            eprintln!(
+                            diagnostic!(
                                 "usage: rgit diff [<options>] <commit>..<commit> [--] [<path>...]"
                             );
-                            eprintln!(
+                            diagnostic!(
                                 "   or: rgit diff [<options>] <commit>...<commit> [--] [<path>...]"
                             );
                             return Ok(129);
                         }
                         if multiple_bases {
-                            eprintln!("warning: {operand}: multiple merge bases, using {left}");
+                            diagnostic!("warning: {operand}: multiple merge bases, using {left}");
                         }
                         DiffSource::TreesById(left, right)
                     }
@@ -760,7 +763,7 @@ impl DiffArgs {
                 b"old" => mask |= 2,
                 b"context" => mask |= 4,
                 _ => {
-                    eprintln!("error: unknown value after ws-error-highlight=");
+                    diagnostic!("error: unknown value after ws-error-highlight=");
                     return Ok(129);
                 }
             }
@@ -768,7 +771,7 @@ impl DiffArgs {
         let moved = match self.color_moved(&settings) {
             Ok(moved) => moved,
             Err(error) => {
-                eprintln!("error: {error}");
+                diagnostic!("error: {error}");
                 return Ok(129);
             }
         };
@@ -784,7 +787,7 @@ impl DiffArgs {
                 && self
                     .output
                     .color
-                    .mode(b"diff", directory, repo.as_ref(), overrides)?
+                    .mode_from_settings(b"diff", &settings)?
                     .enabled();
             let color = color && word_diff.is_none();
             let moved = PatchColor {

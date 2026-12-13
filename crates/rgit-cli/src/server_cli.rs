@@ -54,6 +54,16 @@ pub fn run(
     overrides: &[OsString],
     output: &mut impl Write,
 ) -> Result<Option<u8>> {
+    if matches!(
+        command,
+        Command::Transfer(
+            TransferCommand::UploadArchive(_)
+                | TransferCommand::UploadPack(_)
+                | TransferCommand::ReceivePack(_)
+        )
+    ) {
+        crate::runner::require_process()?;
+    }
     match command {
         Command::Transfer(TransferCommand::UploadArchive(args)) => {
             reject_namespace()?;
@@ -104,12 +114,12 @@ pub fn run(
 }
 
 fn protocol() -> Protocol {
-    let extra = std::env::var_os("GIT_PROTOCOL").unwrap_or_default();
+    let extra = rgit_core::environment::var_os("GIT_PROTOCOL").unwrap_or_default();
     Protocol::negotiate(extra.as_encoded_bytes())
 }
 
 fn reject_namespace() -> Result<()> {
-    if std::env::var_os("GIT_NAMESPACE").is_some_and(|value| !value.is_empty()) {
+    if rgit_core::environment::var_os("GIT_NAMESPACE").is_some_and(|value| !value.is_empty()) {
         return Err("server namespaces are unsupported".into());
     }
     Ok(())

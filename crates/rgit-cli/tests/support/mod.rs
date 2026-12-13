@@ -38,16 +38,82 @@ pub fn git_command(root: &Path) -> Command {
     command
 }
 
-pub fn rgit(root: &Path, args: &[&str]) -> Result<Output> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_rgit"))
-        .arg("-C")
+fn rgit_command(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgit"));
+    cmd.arg("-C")
         .arg(root)
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
         .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .output()?)
+        .env_remove("GIT_CONFIG_PARAMETERS");
+    cmd
+}
+
+/// Preserve the real process boundary for launchers, transports, environment
+/// probes and tests of the executable itself. Choose before dispatch, never
+/// retry a failed in-process command that could already have written data.
+pub fn rgit_subprocess(root: &Path, args: &[&str]) -> Result<Output> {
+    Ok(rgit_command(root, args).output()?)
+}
+
+pub fn rgit(root: &Path, args: &[&str]) -> Result<Output> {
+    if args.windows(2).any(|pair| pair == ["submodule", "foreach"]) {
+        return rgit_subprocess(root, args);
+    }
+    if args.iter().any(|arg| {
+        matches!(
+            *arg,
+            "clone"
+                | "fetch"
+                | "push"
+                | "pull"
+                | "ls-remote"
+                | "upload-pack"
+                | "receive-pack"
+                | "upload-archive"
+                | "credential"
+                | "--paginate"
+                | "--filters"
+                | "--exec"
+                | "--edit"
+                | "--git-dir"
+                | "--work-tree"
+        ) || arg.starts_with("--git-dir=")
+            || arg.starts_with("--work-tree=")
+    }) {
+        return rgit_subprocess(root, args);
+    }
+    in_process(&rgit_command(root, args), &[])
+}
+
+/// Adapt existing fixture builders with explicit env/env_remove entries.
+/// Command does not expose env_clear or custom stdio, so those builders must
+/// continue to spawn the binary.
+pub fn in_process(command: &Command, stdin: &[u8]) -> Result<Output> {
+    assert_eq!(command.get_program(), env!("CARGO_BIN_EXE_rgit"));
+    let result = rgit_cli::run_in_process(rgit_cli::RunRequest {
+        cwd: command
+            .get_current_dir()
+            .unwrap_or(Path::new("."))
+            .to_owned(),
+        args: command.get_args().map(ToOwned::to_owned).collect(),
+        env: command
+            .get_envs()
+            .map(|(key, value)| (key.to_owned(), value.map(ToOwned::to_owned)))
+            .collect(),
+        stdin: stdin.to_vec(),
+    });
+    #[cfg(unix)]
+    let status =
+        std::os::unix::process::ExitStatusExt::from_raw(i32::from(result.status_code) << 8);
+    #[cfg(windows)]
+    let status = std::os::windows::process::ExitStatusExt::from_raw(u32::from(result.status_code));
+    Ok(Output {
+        status,
+        stdout: result.stdout,
+        stderr: result.stderr,
+    })
 }
 
 pub fn fixture(hash: &str) -> Result<TempDir> {
@@ -65,8 +131,16 @@ pub fn fixture(hash: &str) -> Result<TempDir> {
 }
 
 pub fn same(root: &Path, args: &[&str]) -> Result {
+    compare(root, args, rgit)
+}
+
+pub fn same_subprocess(root: &Path, args: &[&str]) -> Result {
+    compare(root, args, rgit_subprocess)
+}
+
+fn compare(root: &Path, args: &[&str], runner: fn(&Path, &[&str]) -> Result<Output>) -> Result {
     let expected = git_command(root).args(args).output()?;
-    let actual = rgit(root, args)?;
+    let actual = runner(root, args)?;
     assert_eq!(
         actual.status.code(),
         expected.status.code(),

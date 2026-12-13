@@ -195,7 +195,7 @@ fn load_excludes(repo: &Repository, command: Option<&Command>) -> Result<Option<
             // Git appends a literal suffix to the environment spelling.
             // PathBuf::join would insert a native separator on Windows.
             let mut path = if let Some(xdg) =
-                std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
+                crate::environment::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
             {
                 xdg
             } else if let Some(home) = config_stack::home() {

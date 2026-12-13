@@ -235,7 +235,7 @@ pub(crate) fn run(command: &WorktreeRoot, directory: &Path, out: &mut impl Write
         WorktreeCommand::Prune(args) => {
             let cutoff = args.expire.as_deref().map(worktree_cutoff).transpose()?;
             // Like C Git, prune reports removals on standard error.
-            let mut err = std::io::stderr().lock();
+            let mut err = crate::runner::Stderr;
             for item in repo.prune_worktrees(cutoff, args.dry_run)? {
                 if args.verbose || args.dry_run {
                     err.write_all(b"Removing worktrees/")?;

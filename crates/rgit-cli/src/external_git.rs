@@ -185,22 +185,25 @@ pub(crate) fn edit(
         Ok(Some(value.into_os_string()))
     };
     let normal = || -> Result<OsString> {
-        if let Some(editor) = env::var_os("GIT_EDITOR") {
+        if let Some(editor) = rgit_core::environment::var_os("GIT_EDITOR") {
             return Ok(editor);
         }
         if let Some(editor) = configured(b"core", b"editor")? {
             return Ok(editor);
         }
-        let terminal = env::var_os("TERM").is_some_and(|term| term != "dumb");
-        if terminal && let Some(editor) = env::var_os("VISUAL") {
+        let terminal = rgit_core::environment::var_os("TERM").is_some_and(|term| term != "dumb");
+        if terminal && let Some(editor) = rgit_core::environment::var_os("VISUAL") {
             return Ok(editor);
         }
-        env::var_os("EDITOR")
-            .or_else(|| (terminal && io::stdin().is_terminal()).then(|| OsString::from("vi")))
+        rgit_core::environment::var_os("EDITOR")
+            .or_else(|| {
+                (terminal && !crate::runner::captured() && io::stdin().is_terminal())
+                    .then(|| OsString::from("vi"))
+            })
             .ok_or_else(|| "set GIT_EDITOR or core.editor to edit this message".into())
     };
     let editor = if sequence {
-        match env::var_os("GIT_SEQUENCE_EDITOR") {
+        match rgit_core::environment::var_os("GIT_SEQUENCE_EDITOR") {
             Some(editor) => editor,
             None => match configured(b"sequence", b"editor")? {
                 Some(editor) => editor,
@@ -213,6 +216,7 @@ pub(crate) fn edit(
     if editor == ":" {
         return Ok(initial.to_vec());
     }
+    crate::runner::require_process()?;
     let (program, args) = crate::external_ssh::words(crate::os_bytes(&editor)?.as_ref())?;
     let root = repo.work_dir().unwrap_or_else(|| repo.git_dir());
     let dir = tempfile::Builder::new().prefix("rgit-editor-").tempdir()?;
@@ -270,7 +274,7 @@ pub(crate) fn pager(
     if !enabled && !force {
         return Ok(None);
     }
-    let command = if let Some(command) = env::var_os("GIT_PAGER") {
+    let command = if let Some(command) = rgit_core::environment::var_os("GIT_PAGER") {
         command
     } else if let Some(config) = specific.or_else(|| setting(&settings, b"core", None, b"pager")) {
         if !config.protected()
@@ -280,14 +284,14 @@ pub(crate) fn pager(
         }
         native_path(config.entry.value.as_deref().unwrap_or_default())?.into_os_string()
     } else {
-        env::var_os("PAGER").unwrap_or_else(|| OsString::from("less"))
+        rgit_core::environment::var_os("PAGER").unwrap_or_else(|| OsString::from("less"))
     };
     if command.is_empty() || command == "cat" {
         return Ok(None);
     }
     let (program, args) = crate::external_ssh::words(crate::os_bytes(&command)?.as_ref())?;
     let mut pager = literal_command(&program, directory)?;
-    if env::var_os("LESS").is_none() {
+    if rgit_core::environment::var_os("LESS").is_none() {
         pager.env("LESS", "FRX");
     }
     Ok(Some(pager.args(args).stdin(Stdio::piped()).spawn()?))
@@ -408,7 +412,11 @@ pub fn discover(directory: &Path) -> Result<Option<Repository>> {
 /// `.git/modules/`, belongs to a worktree or submodule and stays admitted.
 pub fn admit_repository(directory: &Path, overrides: &[OsString]) -> Result<()> {
     let settings = config_stack::load(directory, None, None, true, overrides)?;
-    let mut safe = config_stack::safe_directories(&settings)?;
+    admit_with_settings(directory, &settings)
+}
+
+pub(super) fn admit_with_settings(directory: &Path, settings: &[Setting]) -> Result<()> {
+    let mut safe = config_stack::safe_directories(settings)?;
     for entry in &mut safe {
         // Only the literal dot is relative to the invocation directory.
         if entry.as_os_str() == "." {
@@ -417,7 +425,7 @@ pub fn admit_repository(directory: &Path, overrides: &[OsString]) -> Result<()> 
     }
     store::Repository::check_ownership(directory, &safe)?;
     let mut explicit = false;
-    for setting in &settings {
+    for setting in settings {
         if setting.protected() && config_stack::matches_key(&setting.entry, b"safe.bareRepository")?
         {
             explicit = setting
@@ -572,7 +580,7 @@ pub fn submodule_command(
     if !search.is_empty() {
         child.env("PATH", env::join_paths(&search)?);
     }
-    if env::var_os("GIT_EXEC_PATH").is_none()
+    if rgit_core::environment::var_os("GIT_EXEC_PATH").is_none()
         && let Some(dir) = env::current_exe()?.parent()
     {
         child.env("GIT_EXEC_PATH", dir);
@@ -609,6 +617,7 @@ fn shell(directory: &Path, script: &[u8], args: &[OsString]) -> Result<Command> 
 }
 
 fn command(program: &Path, directory: &Path) -> io::Result<Command> {
+    crate::runner::require_process()?;
     let mut child = Command::new(checked_program(program)?);
     child.current_dir(directory);
     Ok(child)
@@ -658,11 +667,11 @@ fn executable(path: &Path) -> bool {
 }
 
 fn search_path(directory: &Path) -> Vec<PathBuf> {
-    env::var_os("GIT_EXEC_PATH")
+    rgit_core::environment::var_os("GIT_EXEC_PATH")
         .into_iter()
         .map(PathBuf::from)
         .chain(
-            env::var_os("PATH")
+            rgit_core::environment::var_os("PATH")
                 .iter()
                 .flat_map(env::split_paths)
                 .collect::<Vec<_>>(),
@@ -720,7 +729,7 @@ fn repository_env(
     if !search.is_empty() {
         child.env("PATH", env::join_paths(&search)?);
     }
-    if let Some(exec) = env::var_os("GIT_EXEC_PATH") {
+    if let Some(exec) = rgit_core::environment::var_os("GIT_EXEC_PATH") {
         child.env("GIT_EXEC_PATH", directory.join(exec));
     } else if let Some(dir) = env::current_exe()?.parent() {
         child.env("GIT_EXEC_PATH", dir);
@@ -730,7 +739,7 @@ fn repository_env(
             child.current_dir(repo.work_dir().unwrap_or_else(|| repo.git_dir()));
         }
         child.env("GIT_DIR", repo.git_dir());
-        let index = env::var_os("GIT_INDEX_FILE").map_or_else(
+        let index = rgit_core::environment::var_os("GIT_INDEX_FILE").map_or_else(
             || repo.git_dir().join("index"),
             |index| directory.join(index),
         );
@@ -752,7 +761,7 @@ fn repository_env(
 }
 
 fn export_parameters(overrides: &[OsString]) -> Vec<u8> {
-    let mut parameters = env::var_os("GIT_CONFIG_PARAMETERS")
+    let mut parameters = rgit_core::environment::var_os("GIT_CONFIG_PARAMETERS")
         .map_or_else(Vec::new, |value| value.as_encoded_bytes().to_vec());
     for arg in overrides {
         if !parameters.is_empty() {
@@ -1033,7 +1042,7 @@ impl Hooks {
                     self.gitdir.join("index")
                 },
             );
-        } else if let Some(index) = env::var_os("GIT_INDEX_FILE") {
+        } else if let Some(index) = rgit_core::environment::var_os("GIT_INDEX_FILE") {
             child.env("GIT_INDEX_FILE", self.directory.join(index));
         }
         if call.no_editor {
@@ -1352,7 +1361,7 @@ fn literal_command(program: &OsStr, root: &Path) -> io::Result<Command> {
         ) {
         root.join(explicit)
     } else {
-        let absolute_path = env::var_os("PATH").unwrap_or_default();
+        let absolute_path = rgit_core::environment::var_os("PATH").unwrap_or_default();
         env::split_paths(&absolute_path)
             .filter(|dir| dir.is_absolute())
             .find_map(|dir| {
