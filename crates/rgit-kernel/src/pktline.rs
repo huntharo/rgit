@@ -42,8 +42,13 @@ fn checked_length(a: u64, b: u64, c: u64, d: u64) -> u64 {
 }
 
 pub fn header(raw: [u8; 4]) -> Result<Header, Error> {
-    let [a, b, c, d] = raw.map(|byte| u64::from(hex_digit(byte)));
-    match checked_length(a, b, c, d) {
+    // Keep generic array mapping out of Anneal's MIR capture.
+    match checked_length(
+        u64::from(hex_digit(raw[0])),
+        u64::from(hex_digit(raw[1])),
+        u64::from(hex_digit(raw[2])),
+        u64::from(hex_digit(raw[3])),
+    ) {
         0 => Ok(Header::Flush),
         1 => Ok(Header::Delimiter),
         2 => Ok(Header::ResponseEnd),
