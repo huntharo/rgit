@@ -12,6 +12,16 @@ import sys
 import tempfile
 
 
+# Each arithmetic root has concrete witnesses independent of the symbolic model.
+# Bind the arity and specification as well as the exact expected rfl diagnostic.
+WORD_CERTIFICATES = {
+    "pack::checked_delta_base": ("returnsWords", "deltaBase", "checkDeltaBoundary"),
+    "pack::checked_offset_digit": ("returnsWords", "offsetDigit", "checkOffsetBoundary"),
+    "pack::checked_size_digit": ("returnsWords", "sizeDigit", "checkSizeBoundary"),
+    "pktline::checked_length": ("returnsFourWords", "packetLength", "checkPacketBoundary"),
+    "reftable::checked_restart_bytes": ("returnsWords", "restartBytes", "checkRestartBoundary"),
+}
+
 # (kernel source, original, replacement, receipt file name). The DAG mutant
 # writes to --receipt-out itself (receipt None); every other receipt sits beside it.
 MUTATIONS = (
@@ -89,6 +99,14 @@ MUTATIONS = (
      "refname-leading-dot-mutant.json"),
     ("src/refname.rs", "(byte == b'~')", "(byte == b'`')",
      "refname-forbidden-byte-mutant.json"),
+    ("src/reftable.rs", "count > 0 && ", "",
+     "restart-empty-mutant.json"),
+    ("src/reftable.rs", "count <= 65_535", "count < 65_535",
+     "restart-max-count-mutant.json"),
+    ("src/reftable.rs", "count * 3 + 2", "count * 4 + 2",
+     "restart-offset-width-mutant.json"),
+    ("src/reftable.rs", "trailer < available", "trailer <= available",
+     "restart-no-record-mutant.json"),
     ("src/reftable.rs", "byte >= 128", "byte > 128",
      "reftable-varint-continues-mutant.json"),
     ("src/reftable.rs", "low & 7", "low & 3",
@@ -99,6 +117,12 @@ MUTATIONS = (
      "resolve-undo-field-terminator-mutant.json"),
     ("src/resolve_undo.rs", "byte & 0xf8 == b'0'", "byte & 0xf0 == b'0'",
      "resolve-undo-mode-digit-mutant.json"),
+    ("src/pktline.rs", "a | b | c | d", "a | b | c",
+     "pktline-last-digit-mutant.json"),
+    ("src/pktline.rs", "b * 256", "b * 16",
+     "pktline-place-mutant.json"),
+    ("src/pktline.rs", "length > LIMIT", "length >= LIMIT",
+     "pktline-max-mutant.json"),
     ("src/pktline.rs", "(byte & 31) + 9", "(byte & 31) + 8",
      "pktline-mutant.json"),
     ("src/sshsig.rs", "byte & 15 == 0", "byte & 7 == 0",
@@ -271,6 +295,8 @@ def check_mutation_coverage(here, request, diagnostics):
         sites = [(path, site) for path, site, _, _ in MUTATIONS if path == source and site in body[0]]
         if not sites or any(rust.count(site) != 1 for _, site in sites):
             raise SystemExit(f"Expected unambiguous mutation sites for {root}")
+        if root in WORD_CERTIFICATES and len(sites) < 3:
+            raise SystemExit(f"Expected at least three arithmetic mutations for {root}")
         for site in sites:
             if site in obligations:
                 raise SystemExit(f"Ambiguous root for {site}")
@@ -291,21 +317,18 @@ def check_structure(here, request):
     if missing := sorted(root_sources - mutation_sources):
         raise SystemExit(f"Anneal root modules without a mutant: {', '.join(missing)}")
     spec = (here / "Specs.lean").read_text()
-    identities = re.findall(r'(returnsByteFunction|returnsWords) p "rust-path-v1::([^"]+)"(?: (\w+))?', spec)
+    identities = re.findall(
+        r'(returnsByteFunction|returnsWords|returnsFourWords) p "rust-path-v1::([^"]+)" (\w+)', spec)
     if [identity for _, identity, _ in identities] != roots:
         raise SystemExit("Anneal request and specification root orders differ")
     proof = (here / "Proof.lean").read_text()
-    certificates = {
-        ("pack::checked_delta_base", "deltaBase"): "checkDeltaBoundary",
-        ("pack::checked_offset_digit", "offsetDigit"): "checkOffsetBoundary",
-        ("pack::checked_size_digit", "sizeDigit"): "checkSizeBoundary",
-    }
     diagnostics = {}
     for index, (kind, root, value) in enumerate(identities):
-        if kind == "returnsWords":
-            if (root, value) not in certificates:
+        if kind != "returnsByteFunction" or root in WORD_CERTIFICATES:
+            certificate = WORD_CERTIFICATES.get(root)
+            if not certificate or certificate[:2] != (kind, value):
                 raise SystemExit(f"Unexpected arithmetic root or specification: {root} {value}")
-            diagnostic = f"{certificates[root, value]} Captured.body_{index}"
+            diagnostic = f"{certificate[2]} Captured.body_{index}"
             pattern = rf"{re.escape(diagnostic)} rfl = true := by rfl"
         else:
             diagnostic = f"checkBytes Specs.{value}"

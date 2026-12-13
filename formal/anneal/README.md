@@ -1,7 +1,7 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-It selects 54 byte functions and three two-word pack arithmetic routines.
+It selects 54 byte functions and five arithmetic routines over unrestricted u64 inputs.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
@@ -36,6 +36,7 @@ Each call returns the specified value with caller memory unchanged.
 | `pack::valid_size_shift` | Only shifts below 64 can place a digit in a 64-bit size. |
 | `pack::varint_continues` | The high bit marks another size or offset byte. |
 | `pack::varint_digit` | Each size or OFS_DELTA offset byte contributes its low seven bits. |
+| `pktline::checked_length` | Assemble four decoded digits in wire order. Preserve control codes and data lengths through 65520. Return 3 for invalid lengths and all ones for invalid digits. |
 | `pktline::hex_digit` | ASCII hexadecimal digits decode to their numerical value. All other bytes return the invalid sentinel. |
 | `sshsig::double_padding_bits` | A sextet before two base64 padding characters has four zero low bits. |
 | `sshsig::padding_bits` | A sextet before one base64 padding character has its two low bits clear. |
@@ -53,6 +54,7 @@ Each call returns the specified value with caller memory unchanged.
 | `path::forbidden_component_byte` | NUL, slash, colon and backslash are forbidden anywhere in a component. |
 | `refname::forbidden_byte` | The result identifies exactly ASCII controls, space, and the punctuation forbidden anywhere in a Git ref. |
 | `refname::leading_dot` | A dot at the start of a ref component is forbidden. |
+| `reftable::checked_restart_bytes` | A nonzero u16 restart count needs three bytes per offset and two count bytes. Return the trailer width only if space remains for a record, otherwise zero. |
 | `reftable::value_tag` | The low three bits of the encoded key suffix carry the record value tag. |
 | `reftable::varint_continues` | The upper half of the byte alphabet carries the continuation flag. |
 | `reftable::varint_digit` | Each byte contributes its residue modulo 128 to the decoded digit. |
@@ -81,12 +83,14 @@ path, including temporary copies, and requires a non-underflowing subtraction
 for both `Sub` and `SubUnchecked`. Comparison operands can be reversed and
 all six integer comparisons are supported on the three pairs.
 
-The three arithmetic proofs use `checkRegion` to follow the symbolic
+The five arithmetic proofs use `checkRegion` to follow the symbolic
 tree for each combination of comparison outcomes. Each `WordModel`
 identifies intermediate words, comparison ranks and the expected return.
 `Models` requires a proof that these agree with concrete evaluation,
-including width bounds. `checkRegion_sound` and `wordFunction` connect
-the checks to the same return and memory claim as the byte proofs.
+including width bounds. `checkRegion_sound` accepts an argument list.
+`wordFunction` and `fourWordFunction` connect the checks to the same
+return and memory claim as the byte proofs. The digit and field models
+share `readArithmetic`, which checks symbolic operands recursively.
 
 For `pack::checked_offset_digit` (REQ-ANNEAL-701), `checkOffsetTree`
 compares the prefix with 2^57 − 1. All 128 payloads fit below this
@@ -101,6 +105,20 @@ payload. Below 64 it proves the comparison equivalent to the mathematical
 product fitting in a word. A shifted seven-bit digit cannot equal the
 all-ones sentinel. Both digit proofs quantify over two unrestricted u64
 inputs and derive the payload by reduction modulo 128.
+
+For `pktline::checked_length` (REQ-ANNEAL-710), the bitwise union of
+four digits is below 16 exactly when every digit is below 16. Only in
+that case can a weighted sum represent a packet. The proof relates this
+sum to repeated base-16 accumulation, including the reserved code 3.
+Nine regions cover the digit and frame bounds. The existing `hex_digit`
+proof covers ASCII conversion. Rust oracles check the composition,
+including invalid hex precedence and conversion to typed controls.
+
+For `reftable::checked_restart_bytes` (REQ-ANNEAL-711), 27 regions
+cover count positivity, count width and remaining space. A valid count
+keeps the multiplication and addition exact. The available region starts
+after the optional file header and the four-byte block header. Rust tests
+cover the caller's slicing, record decoding and restart positions.
 
 The scalar Rust routines use expression branches to avoid intermediate unit
 assignments and enum discriminants. The pinned V2 symbolic executor rejects
@@ -138,7 +156,7 @@ python3 formal/anneal/check_mutations.py \
   --receipt-out target/anneal-receipts/dag-mutant.json
 ```
 
-The mutation gate includes 63 mutations, at least one per root across all 19 kernel modules.
+The mutation gate includes 70 mutations, at least one per root across all 19 kernel modules.
 Each mutant changes one selected routine in a separate temporary copy. The
 verifier runs each copy against the same Lean specification and proof. The gate
 requires exit 1 with an untainted Receipt v3 audit failure at the exact
@@ -146,7 +164,10 @@ certificate line and with the expected root diagnostic. The delta mutations
 exclude byte 12, admit self-reference or allow a wrapping subtraction.
 The offset mutations change the bias, radix or first overflowing prefix.
 The size mutations accept shift 64, reject the last fitting payload or
-reverse the shift. Each boundary check requires successful symbolic
+reverse the shift. Packet mutations omit the last digit check, change a
+place value or reject the maximum. Restart mutations admit an empty
+table, reject the maximum count, widen offsets or consume all record
+space. Each boundary check requires successful symbolic
 execution and tests concrete witnesses independently of branch layout.
 Run `python3 formal/anneal/check_mutations.py --dry-run` to check root
 order, proof structure and mutation sites locally.
