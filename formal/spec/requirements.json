@@ -4143,6 +4143,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::ssh_policy_applies_to_urls_and_scp_spelling"
     },
+    "REQ-TRANSPORT-740": {
+      "statement": "Fetch and remote update expand configured groups in order and respect default selection and skip settings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_p2_matrix.rs::remote_groups_expand_in_order_and_default_update_honors_selection"
+    },
+    "REQ-TRANSPORT-741": {
+      "statement": "Multiple fetch validates member names before publication and preserves FETCH_HEAD on dry runs and suppressed writes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_p2_matrix.rs::multiple_fetch_preflights_names_and_appends_only_requested_heads"
+    },
+    "REQ-TRANSPORT-742": {
+      "statement": "Mirror push replaces diverging refs and deletes stale shared refs while retaining the receiver HEAD and honoring dry runs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_p2_matrix.rs::mirror_forces_updates_prunes_stale_names_and_preserves_head"
+    },
+    "REQ-TRANSPORT-743": {
+      "statement": "Push with upstream registration maps HEAD and named local branches to their successful remote destinations, including up-to-date refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_p2_matrix.rs::push_tracks_only_successful_branch_sources_including_head_and_up_to_date"
+    },
+    "REQ-TRANSPORT-744": {
+      "statement": "Clone derives distinct destination names from a bundle file, a repository with a bundle suffix and a trailing .git component.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_p2_matrix.rs::implicit_directory_distinguishes_dot_git_bundles_and_repositories"
+    },
+    "REQ-TRANSPORT-745": {
+      "statement": "Single-branch clone persists the exact branch or tag mapping and fetching a moved tag preserves the detached checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_p2_matrix.rs::single_selection_keeps_exact_branch_or_tag_refspec_across_fetch"
+    },
+    "REQ-TRANSPORT-746": {
+      "statement": "Remote recursive clone checks out the selected module branch with the source object format and leaves the superproject gitlink unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_p2_matrix.rs::recursive_clone_follows_remote_branch_without_rewriting_the_pin"
+    },
+    "REQ-TRANSPORT-747": {
+      "statement": "Absorbed modules support quiet and cached status, preserve dirty contents on ordinary deinit and can be reactivated after forced deinit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_p2_matrix.rs::quiet_cached_status_and_absorption_survive_deinit_and_reactivation"
+    },
     "REQ-TRANSPORT-900": {
       "statement": "Fetch follows ordinary object links and skips gitlinks. Incomplete history cannot replace tracking refs or FETCH_HEAD.",
       "tier": "os_oracle",
