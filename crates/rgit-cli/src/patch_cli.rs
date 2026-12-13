@@ -1,7 +1,7 @@
 use std::{
     ffi::OsString,
     fs,
-    io::{self, Read, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -48,7 +48,7 @@ pub(crate) fn interactive(
         &paths,
         target,
         reverse,
-        &mut io::stdin().lock(),
+        &mut crate::runner::stdin(),
         out,
     )?;
     Ok(())
@@ -310,7 +310,7 @@ fn sources(directory: &Path, files: &[PathBuf]) -> Result<Vec<Vec<u8>>> {
         let mut data = Vec::new();
         let limit = LIMIT - total + 1;
         if file == Path::new("-") {
-            io::stdin().lock().take(limit).read_to_end(&mut data)?;
+            crate::runner::stdin().take(limit).read_to_end(&mut data)?;
         } else {
             fs::File::open(directory.join(file))?
                 .take(limit)
@@ -1223,7 +1223,7 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
             }
         },
         || {
-            eprintln!(
+            diagnostic!(
                 "warning: Patch sent with format=flowed; space at the end of lines might be lost."
             )
         },

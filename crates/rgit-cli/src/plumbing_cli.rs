@@ -417,8 +417,7 @@ impl ForEachRef {
         err: &mut impl Write,
     ) -> Result<u8> {
         let patterns = if self.stdin {
-            io::stdin()
-                .lock()
+            crate::runner::stdin()
                 .split(b'\n')
                 .collect::<io::Result<Vec<_>>>()?
         } else {
@@ -472,7 +471,7 @@ pub fn run(
             let repo = Repository::discover_scripting(directory)?;
             let mut tree = Vec::new();
             let separator = if args.nul { 0 } else { b'\n' };
-            let mut input = io::stdin().lock();
+            let mut input = crate::runner::stdin();
             loop {
                 let before = tree.len();
                 let count = input.read_until(separator, &mut tree)?;
@@ -519,7 +518,8 @@ pub fn run(
         }
         ObjectCommand::CatFile(args) => {
             let mut repo = Repository::discover_scripting(directory)?;
-            if let Some(paths) = std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES") {
+            if let Some(paths) = rgit_core::environment::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            {
                 repo = repo.with_read_alternates(directory, &paths)?;
             }
             let batch =
@@ -642,7 +642,7 @@ fn checkout_index(
     let mut paths = bytes(&args.paths)?;
     if args.stdin {
         let delimiter = if args.nul { 0 } else { b'\n' };
-        let mut input = io::stdin().lock();
+        let mut input = crate::runner::stdin();
         loop {
             let mut line = Vec::new();
             if input.read_until(delimiter, &mut line)? == 0 {
@@ -723,7 +723,7 @@ fn merge_file(directory: &Path, args: &MergeFile, out: &mut impl Write) -> Resul
         ConflictStyle, Favor, FileOptions, merge_text, read_merge_input, replace_merged_file,
     };
     if args.labels.len() > 3 {
-        eprintln!("error: too many labels on the command line");
+        diagnostic!("error: too many labels on the command line");
         return Ok(129);
     }
     let paths = [&args.current, &args.base, &args.other];
@@ -741,7 +741,7 @@ fn merge_file(directory: &Path, args: &MergeFile, out: &mut impl Write) -> Resul
             let name = os_bytes(path.as_os_str())?;
             let Some(object) = reader.get(name)? else {
                 if !args.quiet {
-                    eprintln!("error: object '{}' does not exist", path.display());
+                    diagnostic!("error: object '{}' does not exist", path.display());
                 }
                 return Ok(255);
             };
@@ -758,7 +758,7 @@ fn merge_file(directory: &Path, args: &MergeFile, out: &mut impl Write) -> Resul
                 Ok(input) => input,
                 Err(error) => {
                     if !args.quiet {
-                        eprintln!("error: Could not read {}: {error}", path.display());
+                        diagnostic!("error: Could not read {}: {error}", path.display());
                     }
                     return Ok(255);
                 }
@@ -771,7 +771,7 @@ fn merge_file(directory: &Path, args: &MergeFile, out: &mut impl Write) -> Resul
         };
         if data[..data.len().min(8000)].contains(&0) {
             if !args.quiet {
-                eprintln!("error: Cannot merge binary files: {}", path.display());
+                diagnostic!("error: Cannot merge binary files: {}", path.display());
             }
             return Ok(255);
         }
@@ -793,7 +793,7 @@ fn merge_file(directory: &Path, args: &MergeFile, out: &mut impl Write) -> Resul
         Some(b"diff3") => ConflictStyle::Diff3,
         Some(b"zdiff3") => ConflictStyle::Zdiff3,
         Some(value) => {
-            eprintln!(
+            diagnostic!(
                 "error: unknown style '{}' given for 'merge.conflictstyle'",
                 String::from_utf8_lossy(value)
             );
@@ -825,7 +825,7 @@ fn merge_file(directory: &Path, args: &MergeFile, out: &mut impl Write) -> Resul
         Ok(merged) => merged,
         Err(error) => {
             if !args.quiet {
-                eprintln!("error: {error}: {}", args.current.display());
+                diagnostic!("error: {error}: {}", args.current.display());
             }
             return Ok(255);
         }
@@ -842,7 +842,7 @@ fn merge_file(directory: &Path, args: &MergeFile, out: &mut impl Write) -> Resul
 
 pub(crate) fn stdin_bytes() -> Result<Vec<u8>> {
     let mut input = Vec::new();
-    io::stdin().lock().read_to_end(&mut input)?;
+    crate::runner::stdin().read_to_end(&mut input)?;
     Ok(input)
 }
 
@@ -912,7 +912,7 @@ fn hash_object(directory: &Path, args: &HashObject, out: &mut impl Write) -> Res
         hash(fs::read(directory.join(name))?, Some(name), out)?;
     }
     if args.stdin_paths {
-        for line in io::stdin().lock().split(b'\n') {
+        for line in crate::runner::stdin().split(b'\n') {
             let line = line?;
             let name = if line.starts_with(b"\"") {
                 let (name, tail) = rgit_core::plumbing::quoted_path(&line)?;
@@ -1223,7 +1223,7 @@ fn cat_file(
             return Ok(());
         }
         let delimiter = if args.nul_input { 0 } else { batch.delimiter };
-        let mut stdin = io::stdin().lock();
+        let mut stdin = crate::runner::stdin();
         let mut pending = Vec::new();
         let mut chunk = vec![0; 8192];
         loop {
@@ -1570,7 +1570,7 @@ pub(crate) fn selected_notes_ref(
     explicit: Option<&OsString>,
     settings: &[rgit_core::store::config_stack::Setting],
 ) -> Result<Vec<u8>> {
-    let env_ref = std::env::var_os("GIT_NOTES_REF");
+    let env_ref = rgit_core::environment::var_os("GIT_NOTES_REF");
     let name = explicit
         .map(OsString::as_os_str)
         .or(env_ref.as_deref())
@@ -1651,7 +1651,7 @@ fn notes(
             let id = target(Some(object))?;
             let notes = repo.notes_list(&name)?;
             let Some(note) = notes.get(&id) else {
-                eprintln!("error: no note found for object {id}.");
+                diagnostic!("error: no note found for object {id}.");
                 return Ok(1);
             };
             writeln!(out, "{note}")?;
@@ -1659,7 +1659,7 @@ fn notes(
         Some(NotesCommand::Show { object }) => {
             let id = target(object.as_ref())?;
             let Some(note) = repo.note_content(&name, id)? else {
-                eprintln!("error: no note found for object {id}.");
+                diagnostic!("error: no note found for object {id}.");
                 return Ok(1);
             };
             out.write_all(&note)?;
@@ -1824,7 +1824,7 @@ fn notes(
                     Ok(())
                 })?;
             if conflict {
-                eprintln!(
+                diagnostic!(
                     "Automatic notes merge failed. Fix conflicts in NOTES_MERGE_WORKTREE and commit the result with 'git notes merge --commit', or abort the merge with 'git notes merge --abort'."
                 );
                 return Ok(1);
@@ -1986,7 +1986,7 @@ pub(crate) fn change_ref(directory: &Path, action: &crate::RefsCommand) -> Resul
     }
     edit.create_reflog = create_reflog;
     if let Err(error) = repo.edit_single_ref(edit, &log) {
-        eprintln!("error: {error}");
+        diagnostic!("error: {error}");
         return Ok(1);
     }
     Ok(0)
@@ -1999,7 +1999,7 @@ pub(crate) fn ref_committer(repo: &Repository) -> Result<rgit_core::write::Signa
         .try_into()?;
     Ok(
         if repo.config_bytes("user.name").is_none()
-            && std::env::var_os("GIT_COMMITTER_NAME").is_none()
+            && rgit_core::environment::var_os("GIT_COMMITTER_NAME").is_none()
         {
             rgit_core::write::Signature {
                 name: b"rgit".to_vec(),
@@ -2025,7 +2025,7 @@ pub(crate) fn update_ref(
         message: ref_message(args.reason.as_ref())?,
     };
     if args.stdin {
-        update_stream(repo, &log, args, io::stdin().lock(), out)
+        update_stream(repo, &log, args, crate::runner::stdin(), out)
     } else {
         let mut fields = bytes(&args.operands)?;
         if args.delete {

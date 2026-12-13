@@ -28,7 +28,7 @@ pub fn without_objects<T>(run: impl FnOnce() -> T) -> T {
 }
 
 pub(crate) fn base() -> Result<Vec<u8>, Error> {
-    let base = std::env::var_os("GIT_REPLACE_REF_BASE").map_or_else(
+    let base = crate::environment::var_os("GIT_REPLACE_REF_BASE").map_or_else(
         || DEFAULT_BASE.to_vec(),
         |base| base.as_encoded_bytes().to_vec(),
     );
@@ -66,7 +66,7 @@ pub(crate) fn snapshot(repo: &store::Repository, base: &[u8]) -> Result<BTreeMap
 
 pub(crate) fn for_reads(repo: &store::Repository) -> Result<BTreeMap<Oid, Oid>, Error> {
     if DISABLED.get()
-        || std::env::var_os("GIT_NO_REPLACE_OBJECTS").is_some()
+        || crate::environment::var_os("GIT_NO_REPLACE_OBJECTS").is_some()
         || repo.config().boolean(b"core", b"usereplacerefs")? == Some(false)
     {
         return Ok(BTreeMap::new());

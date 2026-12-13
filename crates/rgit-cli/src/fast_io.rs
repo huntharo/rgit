@@ -1,6 +1,6 @@
 use std::{
     ffi::OsString,
-    io::{self, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -98,7 +98,7 @@ pub fn run(
         Command::Transfer(TransferCommand::FastImport(args)) => {
             let repo = Repository::discover_scripting(directory)?;
             let stats = repo.fast_import(
-                io::stdin().lock(),
+                crate::runner::stdin(),
                 &ImportOptions {
                     force: args.force,
                     import_marks_if_exists: relative(&args.import_marks_if_exists).as_deref(),

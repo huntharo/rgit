@@ -204,7 +204,7 @@ impl LocalRepository {
 
     pub(super) fn log_identity(&self) -> Result<Signature, Error> {
         let identity = |env, key, default: &[u8]| {
-            let value = std::env::var_os(env)
+            let value = crate::environment::var_os(env)
                 .map(|bytes| native_bytes(&bytes))
                 .transpose()?
                 .or_else(|| {

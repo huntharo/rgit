@@ -1,11 +1,6 @@
 //! Shared history options and the patch-equivalence commands.
 
-use std::{
-    ffi::OsString,
-    io::{self, Write},
-    ops::Deref,
-    path::Path,
-};
+use std::{ffi::OsString, io::Write, ops::Deref, path::Path};
 
 use clap::{Args, Subcommand};
 use rgit_core::{
@@ -358,7 +353,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             } else {
                 configured
             };
-            patch_id::read(io::stdin().lock(), hash, mode, |entry| {
+            patch_id::read(crate::runner::stdin(), hash, mode, |entry| {
                 writeln!(out, "{} {}", entry.patch, entry.commit)
             })
             .map_err(|err| match err {

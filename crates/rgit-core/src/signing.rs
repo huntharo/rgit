@@ -356,7 +356,7 @@ fn native_path(value: &[u8]) -> Result<&Path, Error> {
 
 fn credential(repo: &crate::store::Repository, value: &[u8], limit: u64) -> Result<Vec<u8>, Error> {
     let path = if let Some(relative) = value.strip_prefix(b"~/") {
-        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        let home = crate::environment::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .ok_or_else(|| input("SSH path requires a home directory"))?;
         PathBuf::from(home).join(native_path(relative)?)
     } else {
@@ -743,7 +743,7 @@ fn namespace_matches(value: &str) -> Result<bool, Error> {
 fn validity(value: &str) -> Result<i64, Error> {
     let value = if let Some(utc) = value.strip_suffix('Z') {
         utc
-    } else if std::env::var_os("TZ")
+    } else if crate::environment::var_os("TZ")
         .is_some_and(|tz| tz == "UTC" || tz == "UTC0" || tz == "Etc/UTC")
     {
         value

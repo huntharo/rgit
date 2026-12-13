@@ -223,12 +223,13 @@ impl Repository {
             if protected_directory(root, safe) {
                 return Ok(());
             }
-            let simulated = std::env::var_os("GIT_TEST_ASSUME_DIFFERENT_OWNER").is_some_and(|v| {
-                !matches!(
-                    v.to_ascii_lowercase().as_encoded_bytes(),
-                    b"" | b"0" | b"false" | b"off" | b"no"
-                )
-            });
+            let simulated = crate::environment::var_os("GIT_TEST_ASSUME_DIFFERENT_OWNER")
+                .is_some_and(|v| {
+                    !matches!(
+                        v.to_ascii_lowercase().as_encoded_bytes(),
+                        b"" | b"0" | b"false" | b"off" | b"no"
+                    )
+                });
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let uid = fsx::current_owner()?;
             #[cfg(any(target_os = "linux", target_os = "macos"))]

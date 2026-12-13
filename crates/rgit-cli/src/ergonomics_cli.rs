@@ -351,7 +351,7 @@ fn ls_tree(
         out.write_all(&[if args.nul { 0 } else { b'\n' }])?;
     }
     if walk.depth_exceeded {
-        eprintln!("error: exceeded maximum allowed tree depth");
+        diagnostic!("error: exceeded maximum allowed tree depth");
         return Ok(1);
     }
     Ok(0)
@@ -391,7 +391,7 @@ fn ls_files(
             || args.deduplicate
             || args.output.eol)
     {
-        eprintln!("error: incompatible ls-files output options with --format");
+        diagnostic!("error: incompatible ls-files output options with --format");
         return Ok(129);
     }
     let format = args
@@ -562,7 +562,7 @@ fn ls_files(
         }
     }
     if !rows.unmatched.is_empty() {
-        let mut err = std::io::stderr().lock();
+        let mut err = crate::runner::Stderr;
         for i in rows.unmatched {
             err.write_all(b"error: pathspec '")?;
             err.write_all(os_bytes(&args.paths[i])?)?;
@@ -655,11 +655,11 @@ pub(crate) fn ref_exists(repo: &Repository, name: &OsString) -> Result<u8> {
     match repo.reference_exists(os_bytes(name)?) {
         Ok(true) => Ok(0),
         Ok(false) => {
-            eprintln!("error: reference does not exist");
+            diagnostic!("error: reference does not exist");
             Ok(2)
         }
         Err(error) => {
-            eprintln!("error: failed to look up reference: {error}");
+            diagnostic!("error: failed to look up reference: {error}");
             Ok(1)
         }
     }
@@ -677,7 +677,7 @@ fn show_ref(repo: &Repository, args: &ShowRefArgs, out: &mut impl Write) -> Resu
             .into_iter()
             .map(|reference| reference.name)
             .collect();
-        for line in std::io::stdin().lock().split(b'\n') {
+        for line in crate::runner::stdin().split(b'\n') {
             let line = line?;
             let line = line.strip_suffix(b"^{}").unwrap_or(&line);
             let name = line
@@ -688,7 +688,7 @@ fn show_ref(repo: &Repository, args: &ShowRefArgs, out: &mut impl Write) -> Resu
                 continue;
             }
             if rgit_core::ref_validation::ref_name(name, false, false, false).is_none() {
-                eprintln!("warning: ref '{}' ignored", rgit_core::BStr::new(name));
+                diagnostic!("warning: ref '{}' ignored", rgit_core::BStr::new(name));
             } else if !names.contains(name) {
                 out.write_all(line)?;
                 writeln!(out)?;
@@ -1451,7 +1451,7 @@ pub(crate) fn checkout(
             .checkout_paths_with_overlay(&paths, target, stage, args.force, !args.no_overlay)
             .map_err(|error| crate::pathspec_no_match(error, &paths, original, false))?;
         if recreated > 0 {
-            eprintln!(
+            diagnostic!(
                 "Recreated {recreated} merge conflict{}",
                 if recreated == 1 { "" } else { "s" }
             );
@@ -1490,7 +1490,7 @@ pub(crate) fn checkout(
         };
         if local.checkout_requested(request, options)? {
             if let Some(name) = &args.orphan {
-                eprintln!("Switched to a new branch '{}'", name.to_string_lossy());
+                diagnostic!("Switched to a new branch '{}'", name.to_string_lossy());
             } else if !args.force {
                 crate::write_carried_changes(repo, out)?;
             }

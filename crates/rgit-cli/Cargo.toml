@@ -11,7 +11,7 @@ autotests = false
 
 [[bin]]
 name = "rgit"
-path = "src/main.rs"
+path = "src/bin/rgit.rs"
 
 [dependencies]
 rgit-core = { path = "../rgit-core" }

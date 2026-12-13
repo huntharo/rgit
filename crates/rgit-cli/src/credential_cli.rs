@@ -74,7 +74,7 @@ pub fn run(
 ) -> Result<Option<u8>> {
     let response = match command {
         Command::Transfer(TransferCommand::Credential(args)) => {
-            let request = Credential::read(io::stdin().lock())?;
+            let request = Credential::read(crate::runner::stdin())?;
             let repo = external_git::discover(directory)?;
             let settings = external_git::settings(directory, repo.as_ref(), overrides)?;
             if let Some(repo) = &repo
@@ -102,7 +102,7 @@ pub fn run(
                 .map(|path| directory.join(path))
                 .as_deref(),
             args.operation.into(),
-            &Credential::read(io::stdin().lock())?,
+            &Credential::read(crate::runner::stdin())?,
         )?,
         Command::Transfer(TransferCommand::CredentialCache(args)) => {
             let mut input = Vec::new();
@@ -110,8 +110,7 @@ pub fn run(
                 args.operation,
                 CacheAction::Get | CacheAction::Store | CacheAction::Erase
             ) {
-                io::stdin()
-                    .lock()
+                crate::runner::stdin()
                     .take(CREDENTIAL_LIMIT as u64 + 1)
                     .read_to_end(&mut input)?;
             }

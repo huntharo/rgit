@@ -78,7 +78,7 @@ impl PackRefs {
                 Some(rgit_core::reftable::Error::EntryTooLarge)
             )
         {
-            eprintln!("error: {cause}");
+            diagnostic!("error: {cause}");
             return Ok(255);
         }
         result?;
@@ -288,7 +288,7 @@ fn fsck(repo: &Repository, args: &Fsck, out: &mut impl Write) -> Result<u8> {
             .unwrap_or_default()
     };
     if args.verbose {
-        let mut err = std::io::stderr().lock();
+        let mut err = crate::runner::Stderr;
         writeln!(err, "Checking object directory")?;
         for (kind, id) in &report.checked {
             writeln!(err, "Checking {kind} {id}")?;
@@ -303,14 +303,14 @@ fn fsck(repo: &Repository, args: &Fsck, out: &mut impl Write) -> Result<u8> {
         )?;
     }
     for (kind, id, problem) in &report.gitmodules {
-        let mut err = std::io::stderr().lock();
+        let mut err = crate::runner::Stderr;
         let severity = if problem.error { "error" } else { "warning" };
         write!(err, "{severity} in {kind} {id}: {}: ", problem.id)?;
         err.write_all(&problem.message)?;
         writeln!(err)?;
     }
     for error in &report.errors {
-        eprintln!("error: {error}");
+        diagnostic!("error: {error}");
     }
     for tagged in &report.tagged {
         write!(out, "tagged {} {} (", tagged.kind, tagged.target)?;
@@ -456,7 +456,7 @@ pub(crate) fn run(
         } {
             Ok(()) => 0,
             Err(error) => {
-                eprintln!("error: {error}");
+                diagnostic!("error: {error}");
                 1
             }
         },

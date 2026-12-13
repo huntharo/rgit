@@ -115,7 +115,7 @@ impl Context<'_> {
         let mut data = Vec::new();
         let limit = trailers::INPUT_LIMIT as u64 + 1;
         if path == Path::new("-") {
-            std::io::stdin().lock().take(limit).read_to_end(&mut data)?;
+            crate::runner::stdin().take(limit).read_to_end(&mut data)?;
         } else {
             std::fs::File::open(self.directory.join(path))?
                 .take(limit)
@@ -334,11 +334,11 @@ impl Context<'_> {
                     .all(|line| line.trim_ascii().is_empty() || line.starts_with(b"Signed-off-by:"))
             };
             if empty {
-                eprintln!("Aborting commit due to empty commit message.");
+                diagnostic!("Aborting commit due to empty commit message.");
                 return Ok(None);
             }
             if template.is_some_and(|text| clean(&text) == message) {
-                eprintln!("Aborting commit; you did not edit the message.");
+                diagnostic!("Aborting commit; you did not edit the message.");
                 return Ok(None);
             }
         }

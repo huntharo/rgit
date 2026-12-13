@@ -34,12 +34,15 @@ fn run(root: &Path, args: &[&str], rust: bool) -> Result<Output> {
     } else {
         git_command(root)
     };
-    Ok(cmd
-        .env("LC_ALL", "C")
+    cmd.env("LC_ALL", "C")
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat")
-        .args(args)
-        .output()?)
+        .args(args);
+    if rust {
+        crate::support::in_process(&cmd, &[])
+    } else {
+        Ok(cmd.output()?)
+    }
 }
 fn compare(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let expected = run(root, args, false)?;
