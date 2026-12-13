@@ -44,12 +44,15 @@ pub(crate) enum ObjectCommand {
     /// Run a three-way file merge, inside or outside a repository.
     MergeFile(Box<MergeFile>),
     /// External merge tools are disabled.
-    Mergetool {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        arguments: Vec<OsString>,
-    },
+    Mergetool(Box<MergetoolArgs>),
     /// Clean up message text, optionally stripping or adding comments.
     Stripspace(Box<Stripspace>),
+}
+
+#[derive(Args)]
+pub(crate) struct MergetoolArgs {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    arguments: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -555,7 +558,7 @@ pub fn run(
             replace(&Repository::discover_scripting(directory)?, args, out)?
         }
         ObjectCommand::Grep(args) => return grep(directory, args, overrides, out).map(Some),
-        ObjectCommand::Mergetool { .. } => return Err("external merge tools are disabled".into()),
+        ObjectCommand::Mergetool(_) => return Err("external merge tools are disabled".into()),
         ObjectCommand::MergeFile(args) => return merge_file(directory, args, out).map(Some),
         ObjectCommand::Stripspace(args) => {
             let repo = crate::metadata_cli::optional_repo(directory)?;

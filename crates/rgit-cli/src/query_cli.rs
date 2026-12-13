@@ -50,7 +50,7 @@ pub(crate) enum MetadataCommand {
     #[command(name = "submodule--helper", hide = true)]
     SubmoduleHelper {
         #[command(subcommand)]
-        action: crate::submodule_cli::Helper,
+        action: Box<crate::submodule_cli::Helper>,
     },
 }
 
