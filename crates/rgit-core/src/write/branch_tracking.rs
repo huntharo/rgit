@@ -36,6 +36,42 @@ enum TrackingResolution {
     SelfTracking,
 }
 
+impl crate::Repository {
+    /// Fetch records the advertised source even when the named remote
+    /// has no tracking destination for it.
+    pub(crate) fn record_fetch_upstream(
+        &self,
+        head: &[u8],
+        remote: &[u8],
+        source: &[u8],
+    ) -> Result<(), Error> {
+        let Some(branch) = head.strip_prefix(b"refs/heads/") else {
+            return Ok(());
+        };
+        let tracking = Tracking {
+            remote: remote.to_vec(),
+            source: source.to_vec(),
+            display: Vec::new(),
+        };
+        let _lock = if self.inner.format().reftable {
+            None
+        } else {
+            Some(self.inner.lock_ref(self.inner.git_anchor(), HEAD)?)
+        };
+        super::config::edit_at(
+            self.inner.shared(),
+            |config| Ok((tracking_edits(config, branch, Some(&tracking))?, ())),
+            |()| {
+                if self.inner.head_reference()?.0.as_deref() != Some(head) {
+                    return Err(WorkflowError::Conflict(HEAD.to_vec()).into());
+                }
+                Ok(())
+            },
+        )?;
+        Ok(())
+    }
+}
+
 impl LocalRepository {
     pub fn discover_ergonomics(path: &std::path::Path) -> Result<Self, Error> {
         Self::from_store(crate::store::Repository::discover_transport(path)?)

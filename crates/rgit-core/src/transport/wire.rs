@@ -1077,11 +1077,11 @@ fn receive_advertisement(
 pub(super) fn push<T>(
     connection: &mut Connection<'_>,
     boundaries: &Boundaries,
+    options: &[Vec<u8>],
     atomic: bool,
     prepare: impl FnOnce(&ReceiveAdvertisement) -> Result<(Vec<ReceiveUpdate>, Vec<u8>, T), Error>,
 ) -> Result<(Acknowledgments, T), Error> {
     let mut reader = Reader::new(connection.cancel());
-    let options = connection.server_options();
     match connection {
         Connection::Http(http) => {
             let mut discovery = http.request(Service::Receive, None)?;

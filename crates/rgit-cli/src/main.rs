@@ -330,6 +330,8 @@ enum TransportCommand {
 #[derive(Args)]
 #[command(group(ArgGroup::new("pull_policy").required(true).args(["ff_only", "no_rebase", "rebase"])))]
 struct PullArgs {
+    #[arg(long)]
+    set_upstream: bool,
     #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="20")]
     log: Option<usize>,
     #[command(flatten)]
@@ -813,6 +815,14 @@ struct CloneArgs {
 
 #[derive(Args)]
 struct FetchArgs {
+    #[arg(long)]
+    set_upstream: bool,
+    #[arg(long, overrides_with = "no_porcelain")]
+    porcelain: bool,
+    #[arg(long, overrides_with = "porcelain")]
+    no_porcelain: bool,
+    #[arg(long)]
+    dry_run: bool,
     /// Keep the downloaded pack (rgit always stores incoming packs).
     #[arg(short = 'k', long)]
     keep: bool,
@@ -830,7 +840,7 @@ struct FetchArgs {
     no_prune: bool,
     #[arg(short = 't', long, overrides_with = "no_tags")]
     tags: bool,
-    #[arg(long, overrides_with = "tags")]
+    #[arg(short = 'n', long, overrides_with = "tags")]
     no_tags: bool,
     #[arg(long, conflicts_with = "unshallow")]
     depth: Option<NonZeroU32>,
@@ -857,8 +867,10 @@ struct FetchArgs {
 struct PushArgs {
     #[arg(long, requires = "remote")]
     stdin: bool,
-    #[arg(long, conflicts_with_all=["tags","delete","refspecs"])]
+    #[arg(long, visible_alias = "branches")]
     all: bool,
+    #[arg(long)]
+    mirror: bool,
     #[arg(long, overrides_with = "no_force_if_includes")]
     force_if_includes: bool,
     #[arg(long, overrides_with = "force_if_includes")]
@@ -1335,6 +1347,18 @@ fn dispatch() -> Result<u8> {
             return Err("git replay is not supported".into());
         }
         let key = os_bytes(name)?;
+        if [
+            b"remote-http".as_slice(),
+            b"remote-https",
+            b"http-backend",
+            b"http-push",
+            b"http-fetch",
+        ]
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name))
+        {
+            return Err("external HTTP transport commands are unsupported".into());
+        }
         if key.eq_ignore_ascii_case(b"filter-branch") {
             return Err("filter-branch is unsupported: shell filters are disabled".into());
         }
@@ -3674,6 +3698,10 @@ fn run_transport(
         Command::Transport(TransportCommand::Fetch(args)) => {
             let FetchArgs {
                 keep: _,
+                set_upstream,
+                porcelain,
+                no_porcelain: _,
+                dry_run,
                 refspecs,
                 force,
                 recursion,
@@ -3698,6 +3726,7 @@ fn run_transport(
             let mut options = server.apply(transport_options(dir, Some(overrides))?)?;
             options.recurse_submodules = recursion.recurse_submodules;
             options.reflog_action = reflog_action("fetch");
+            options.set_upstream = *set_upstream;
             let refspecs = refspecs
                 .iter()
                 .map(|arg| os_bytes(arg).map(AsRef::as_ref))
@@ -3725,10 +3754,25 @@ fn run_transport(
                         .transpose()?
                         .map(AsRef::as_ref),
                     no_write_fetch_head: *no_write_fetch_head,
+                    dry_run: *dry_run,
                 },
                 &options,
             )?;
-            if !*quiet {
+            if *porcelain {
+                for change in result.changes {
+                    use transport::FetchChangeKind;
+                    let flag = match change.kind {
+                        FetchChangeKind::Created => '*',
+                        FetchChangeKind::Pruned => '-',
+                        FetchChangeKind::FastForward => ' ',
+                        FetchChangeKind::Forced => '+',
+                        FetchChangeKind::TagUpdate => 't',
+                    };
+                    write!(out, "{flag} {} {} ", change.old, change.new)?;
+                    out.write_all(&change.name)?;
+                    writeln!(out)?;
+                }
+            } else if !*quiet {
                 print_fetch(out, result)?;
             }
             0
@@ -3927,6 +3971,7 @@ fn run_transport(
                 &{
                     let mut options = transport_options(dir, Some(overrides))?;
                     options.pull_log = args.log;
+                    options.set_upstream = args.set_upstream;
                     options.recurse_submodules = args.recursion.recurse_submodules;
                     options.reflog_action = reflog_action("pull");
                     options
@@ -3949,6 +3994,7 @@ fn run_transport(
             let PushArgs {
                 stdin,
                 all,
+                mirror,
                 force_if_includes,
                 no_force_if_includes,
                 signed,
@@ -3969,6 +4015,12 @@ fn run_transport(
                 atomic,
             } = args.as_ref();
             let repo = transport::TransportRepository::discover(dir)?;
+            if *mirror {
+                return Err("mirror pushes are unsupported".into());
+            }
+            if *all && (*delete || *tags || !refspecs.is_empty()) {
+                return Err("--all/--branches conflicts with --delete, --tags and refspecs".into());
+            }
             if *delete && (remote.is_none() || refspecs.is_empty()) {
                 return Err("push --delete requires a remote and at least one ref".into());
             }
@@ -4051,65 +4103,85 @@ fn run_transport(
                     overrides: overrides.to_vec(),
                 }) as Box<dyn transport::PrePush>
             });
-            let result = transport::push_with(
-                &repo,
-                remote
-                    .as_deref()
-                    .map(os_bytes)
-                    .transpose()?
-                    .map(AsRef::as_ref),
-                &mappings,
-                PushOptions {
-                    all: *all,
-                    send_pack,
-                    force_if_includes: (*force_if_includes || *no_force_if_includes)
-                        .then_some(*force_if_includes),
-                    signed: if *no_signed {
-                        Some("false")
-                    } else {
-                        signed.as_deref()
-                    },
-                    recurse: match recurse_submodules.as_deref() {
-                        Some("check") => transport::PushSubmodules::Check,
-                        Some("on-demand") => transport::PushSubmodules::OnDemand,
-                        _ => transport::PushSubmodules::No,
-                    },
-                    force: *force,
-                    tags: *tags,
-                    leases: &leases,
-                    atomic: *atomic,
-                    dry_run: *dry_run,
-                    porcelain: *porcelain,
+            let remote = remote
+                .as_deref()
+                .map(os_bytes)
+                .transpose()?
+                .map(AsRef::as_ref);
+            let group = match remote {
+                Some(name) if !send_pack => transport::push_group(&repo, name, &options)?,
+                _ => Vec::new(),
+            };
+            if group.len() > 1 && *atomic {
+                return Err("--atomic requires a single remote".into());
+            }
+            let push = PushOptions {
+                all: *all,
+                send_pack,
+                force_if_includes: (*force_if_includes || *no_force_if_includes)
+                    .then_some(*force_if_includes),
+                signed: if *no_signed {
+                    Some("false")
+                } else {
+                    signed.as_deref()
                 },
-                &options,
-            )?;
+                recurse: match recurse_submodules.as_deref() {
+                    Some("check") => transport::PushSubmodules::Check,
+                    Some("on-demand") => transport::PushSubmodules::OnDemand,
+                    _ => transport::PushSubmodules::No,
+                },
+                force: *force,
+                tags: *tags,
+                leases: &leases,
+                atomic: *atomic,
+                dry_run: *dry_run,
+                porcelain: *porcelain,
+            };
             let mut failed = false;
-            if *porcelain {
-                failed = write_push_porcelain(out, &result)?;
-            } else {
-                for (name, status) in result.refs {
-                    match status {
-                        PushStatus::UpToDate => {
-                            write_transport_line(out, b"up to date ", &name, b"")?
-                        }
-                        PushStatus::Accepted => write_transport_line(out, b"ok ", &name, b"")?,
-                        PushStatus::Rejected(reason) => {
-                            failed = true;
-                            write_transport_line(out, b"rejected ", &name, &reason)?;
-                        }
-                        PushStatus::Unacknowledged => {
-                            failed = true;
-                            write_transport_line(out, b"unacknowledged ", &name, b"")?;
+            let targets = group
+                .iter()
+                .map(|name| Some(name.as_slice()))
+                .chain(group.is_empty().then_some(remote));
+            for target in targets {
+                let result = match transport::push_with(&repo, target, &mappings, push, &options) {
+                    Ok(result) => result,
+                    Err(error) if !group.is_empty() => {
+                        eprintln!(
+                            "error: could not push to {}: {error}",
+                            String::from_utf8_lossy(target.unwrap_or_default())
+                        );
+                        failed = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                if *porcelain {
+                    failed |= write_push_porcelain(out, &result)?;
+                } else {
+                    for (name, status) in result.refs {
+                        match status {
+                            PushStatus::UpToDate => {
+                                write_transport_line(out, b"up to date ", &name, b"")?
+                            }
+                            PushStatus::Accepted => write_transport_line(out, b"ok ", &name, b"")?,
+                            PushStatus::Rejected(reason) => {
+                                failed = true;
+                                write_transport_line(out, b"rejected ", &name, &reason)?;
+                            }
+                            PushStatus::Unacknowledged => {
+                                failed = true;
+                                write_transport_line(out, b"unacknowledged ", &name, b"")?;
+                            }
                         }
                     }
+                    write_tag_differences(out, &result.tags)?;
                 }
-                write_tag_differences(out, &result.tags)?;
-            }
-            if let Some(error) = result.tracking_error {
-                failed = true;
-                eprintln!(
-                    "error: remote status received, but local tracking update failed: {error}"
-                );
+                if let Some(error) = result.tracking_error {
+                    failed = true;
+                    eprintln!(
+                        "error: remote status received, but local tracking update failed: {error}"
+                    );
+                }
             }
             u8::from(failed)
         }

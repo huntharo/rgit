@@ -1285,6 +1285,13 @@ the entry still listed. Before application, finish with `stash pop
 | `git://` daemon | Git v2 `ls-refs`, or the v0/v1 advertisement when the daemon ignores `version=2` | Git v2 or complete-history v0/v1 fetch | Refused (read-only) |
 | Remote helpers and dumb HTTP | Refused | Refused | Refused |
 
+The pack services accept `--http-backend-info-refs` as an alias for
+`--advertise-refs`. The standalone CGI backend, HTTP remote helpers and
+WebDAV publishing are unsupported. They cannot fall through to Git plugins.
+Smart HTTP uses native requests without curl verbose traces or external
+one-time scripts. A 429 response ends the exchange immediately. Configurable
+HTTP retries and proxy routing are outside the supported transport policy.
+
 `update-server-info [-f]` writes the static `info/refs` advertisement,
 including peeled tags, and the local pack list in `objects/info/packs`.
 This is a publishing command for repositories served to other clients.
@@ -1357,7 +1364,9 @@ refuses repository pointer files and configured execution capabilities. A
 source with alternates is read through them, and its pack is never copied
 verbatim. Local push also refuses receive hooks, receive or
 transfer configuration, linked worktrees, updates to a checked-out branch,
-and deletion of the branch named by remote HEAD.
+and deletion of the branch named by remote HEAD. The exception for
+`receive.advertisePushOptions` allows a local receiver to accept options
+without running receiver hooks.
 
 Clone uses the advertised default branch unless `--branch` names a branch or
 tag. Tag selection detaches HEAD. Depth implies single-branch selection
@@ -1375,6 +1384,24 @@ A literal URL can fetch objects without updating tracking refs. Fetch
 already retains incoming packs, so `-k` needs no extra storage step.
 A complete local object closure can satisfy a new tracking ref without
 downloading the same pack again.
+
+With explicit fetch refspecs, `--prune` removes stale mapped destinations
+after applying negative source patterns, including for literal URLs.
+`fetch --porcelain` reports changed refs with a status flag, full old and new
+object IDs and destination. `--dry-run` validates the transfer in temporary
+storage and leaves packs, shallow boundaries, refs and `FETCH_HEAD` unpublished.
+It skips bundle seeding and submodule updates. Human-readable fetch output
+retains rgit's own format.
+
+`fetch --set-upstream` and `pull --set-upstream` record the remote and a
+single explicit branch for the checked-out branch. A detached HEAD or
+multiple source branches leave tracking unchanged. The config update uses
+the branch config lock after fetch publication. If it fails, fetched refs
+remain visible and the command can be retried.
+
+`fetch.negotiationAlgorithm=noop` omits previous tracking tips. With
+`skipping`, network fetch offers prior tracking tips. The client does
+not reproduce Git's adaptive history walk or packet scheduling.
 
 `--prune` and `remote prune` remove stale destinations covered by a
 named remote's tracking refspecs. `remote prune -n` or `--dry-run` reports
@@ -1500,7 +1527,7 @@ remote.
 With no refspec, push uses the selected remote’s configured push mappings,
 then `push.default` (`current`, `simple`, `upstream`, `matching` or `nothing`).
 Without either setting rgit retains its current-branch default. Git defaults
-to `simple`. `--all` selects local branches. `send-pack` uses the same
+to `simple`. `--all` and `--branches` select local branches. `send-pack` uses the same
 transport and publication checks and accepts newline-delimited refspecs
 through `--stdin` in addition to positional refspecs. Without a selection
 it sends matching branches. `send-pack --mirror` and signing push
@@ -1508,6 +1535,13 @@ certificates are unsupported. `--signed` refuses before sending updates. `--sign
 can send an unsigned push only when the receiver does not request a certificate.
 `--no-signed` selects unsigned operation. Repository execution restrictions
 still apply.
+
+Push reads ordered `push.pushOption` values. An empty value clears earlier
+ones and command-line options replace the list. `push <group>` expands
+`remotes.<group>` to named remotes and pushes independently in order.
+An error on one receiver cannot undo earlier updates. Multi-remote
+`--atomic` and mirror pushes are refused. HTTP push uses a self-contained
+pack even when `push.negotiate` is set.
 
 Push prefers the configured push remote.
 `--porcelain` prints the destination URL and tab-separated per-ref results on
