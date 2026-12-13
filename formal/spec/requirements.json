@@ -6431,6 +6431,62 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-kernel/src/pack.rs::pack_digits_round_trip_at_every_bit_boundary"
     },
+    "REQ-ANNEAL-710": {
+      "statement": "For four unrestricted u64 digits, return all ones if any digit exceeds 15. Otherwise return the big-endian hexadecimal length for controls 0 through 2 and frames 4 through 65520, or code 3 for an invalid length.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "pktline::checked_length"
+      ],
+      "rust_symbol": "crates/rgit-kernel/src/pktline.rs::checked_length",
+      "notes": "The existing hex_digit root handles ASCII. REQ-ANNEAL-712 through 714 cover the typed composition. Linux CI checks the v3 receipt and three mutations."
+    },
+    "REQ-ANNEAL-711": {
+      "statement": "For every available byte count and restart count in u64, return two plus three times the count if the count fits a nonzero u16 and at least one byte remains. Otherwise return zero.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "reftable::checked_restart_bytes"
+      ],
+      "rust_symbol": "crates/rgit-kernel/src/reftable.rs::checked_restart_bytes",
+      "notes": "The caller removes the file and block headers before sizing the trailer. REQ-ANNEAL-715 through 717 cover arithmetic and block decoding. Linux CI checks the v3 receipt and four mutations."
+    },
+    "REQ-ANNEAL-712": {
+      "statement": "Both uppercase and lowercase hexadecimal encodings of every 16-bit length decode to the required frame class and payload size or InvalidLength.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pktline.rs::all_hex_lengths_match_frame_classes"
+    },
+    "REQ-ANNEAL-713": {
+      "statement": "Invalid hex in any position takes precedence over frame size errors, and out-of-range scalar digits are rejected before assembly.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pktline.rs::invalid_digits_take_priority_in_every_position"
+    },
+    "REQ-ANNEAL-714": {
+      "statement": "Encoded pkt-line payloads round trip across each hexadecimal carry and at the maximum length.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pktline.rs::packet_payloads_round_trip_across_hex_carries"
+    },
+    "REQ-ANNEAL-715": {
+      "statement": "Restart trailer sizes agree with u128 arithmetic at exact and adjacent capacities for all u16 counts and oversized inputs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/reftable.rs::restart_sizes_match_wide_arithmetic"
+    },
+    "REQ-ANNEAL-716": {
+      "statement": "Block decoding rejects empty, overlapping and mispositioned restart tables with or without a file header.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/reftable.rs::restart_trailer_cannot_consume_records"
+    },
+    "REQ-ANNEAL-717": {
+      "statement": "Reftable blocks preserve entries and restart positions through encoding and decoding at restart interval boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/reftable.rs::restart_tables_round_trip_across_intervals"
+    },
     "REQ-ANNEAL-976": {
       "statement": "For every pair of u64 inputs, return the earlier pack record position at or beyond byte 12 whose sum with the distance equals the current offset, or zero if no such position exists.",
       "tier": "anneal_mir",

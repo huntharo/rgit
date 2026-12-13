@@ -195,6 +195,30 @@ all-ones sentinel. Even a zero payload requires an in-range position. -/
 def sizeDigit (shift raw : Nat) : Val :=
   word (if shift < 64 ∧ raw % 128 * 2^shift < 2^64 then raw % 128 * 2^shift else 2^64 - 1)
 
+/-- Four decoded digits, most significant first. Invalid hex has priority.
+Controls keep their wire codes. Three denotes any invalid frame length. -/
+def packetLength (a b c d : Nat) : Val :=
+  let n := ((a * 16 + b) * 16 + c) * 16 + d
+  word (if a < 16 ∧ b < 16 ∧ c < 16 ∧ d < 16 then
+          if n ≤ 2 ∨ (4 ≤ n ∧ n ≤ 65520) then n else 3
+        else 2^64 - 1)
+
+/-- The two-byte count must describe at least one 24-bit offset and
+leave space for a record in the region following the block header. -/
+def restartBytes (available count : Nat) : Val :=
+  word (if 1 ≤ count ∧ count < 2^16 ∧ 3 * count + 3 ≤ available
+        then 2 + 3 * count else 0)
+
+noncomputable def returnsFourWords (p : Program) (identity : String)
+    (result : Nat → Nat → Nat → Nat → Val) : Prop :=
+  ∃ (id : Nat) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies id = some body ∧
+    body.identity = identity ∧
+    ∀ q : Query, ValidEntryArgsV2 body q →
+      ∃ a b c d : Nat, a < 2^64 ∧ b < 2^64 ∧ c < 2^64 ∧ d < 2^64 ∧
+        q.args = [word a, word b, word c, word d] ∧
+        returns (entryProgForBody p id) q (result a b c d)
+
 noncomputable def returnsWords (p : Program) (identity : String) (result : Nat → Nat → Val) : Prop :=
   ∃ (id : Nat) (body : Body),
     Trusted.MirSemantics.getElem? p.bodies id = some body ∧
@@ -238,9 +262,11 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::pack::varint_digit" packDigit ∧
     returnsByteFunction p "rust-path-v1::path::fold_ascii" lower ∧
     returnsByteFunction p "rust-path-v1::path::forbidden_component_byte" forbiddenComponent ∧
+    returnsFourWords p "rust-path-v1::pktline::checked_length" packetLength ∧
     returnsByteFunction p "rust-path-v1::pktline::hex_digit" packetDigit ∧
     returnsByteFunction p "rust-path-v1::refname::forbidden_byte" forbidden ∧
     returnsByteFunction p "rust-path-v1::refname::leading_dot" leadingDot ∧
+    returnsWords p "rust-path-v1::reftable::checked_restart_bytes" restartBytes ∧
     returnsByteFunction p "rust-path-v1::reftable::value_tag" valueTag ∧
     returnsByteFunction p "rust-path-v1::reftable::varint_continues" continuation ∧
     returnsByteFunction p "rust-path-v1::reftable::varint_digit" base128Digit ∧
