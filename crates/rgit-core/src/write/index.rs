@@ -38,6 +38,8 @@ use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 /// were deleted from the worktree, or replaced by a directory/file conflict.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AddOutcome {
+    /// Worktree files skipped under --ignore-errors.
+    pub skipped: Vec<(Vec<u8>, String)>,
     pub staged: Vec<Vec<u8>>,
     pub removed: Vec<Vec<u8>>,
     pub warnings: Vec<(Vec<u8>, &'static str)>,
@@ -56,6 +58,9 @@ pub struct AddOptions {
     /// where the staged blob keeps CRLF line endings (`add --renormalize`,
     /// which implies `update`).
     pub renormalize: bool,
+    pub chmod: Option<bool>,
+    pub resolved: bool,
+    pub ignore_errors: bool,
 }
 
 /// Why `add` refused; carried as the source of [`Error::Other`].
@@ -71,6 +76,7 @@ pub enum AddRefusal {
     NestedRepository(Vec<u8>),
     Submodule(Vec<u8>),
     SpecialFile(Vec<u8>),
+    Unresolved(Vec<u8>),
     SkipWorktree(Vec<u8>),
     AssumeUnchanged(Vec<u8>),
     /// Attributes or config require a conversion rgit does not perform.
@@ -91,6 +97,7 @@ impl std::fmt::Display for AddRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let show = |path: &Vec<u8>| BStr::new(path).to_string();
         match self {
+            Self::Unresolved(path) => write!(f, "still has conflict markers: {}", show(path)),
             Self::PathspecNoMatch(path) => {
                 write!(f, "pathspec '{}' did not match any files", show(path))
             }
@@ -170,6 +177,9 @@ struct AddConfig {
     tracked_only: bool,
     force: bool,
     renormalize: bool,
+    chmod: Option<bool>,
+    resolved: bool,
+    ignore_errors: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -321,9 +331,9 @@ impl Repository {
                 lenient.push(false);
             }
         }
-        let update = options.update || options.renormalize;
+        let update = options.update || options.renormalize || options.resolved;
         if pathspecs.is_empty() {
-            if options.all || options.update {
+            if options.all || options.update || options.resolved {
                 pathspecs.push(Vec::new());
                 lenient.push(false);
             } else {
@@ -334,6 +344,9 @@ impl Repository {
         config.force = options.force;
         config.intent_to_add = options.intent_to_add;
         config.renormalize = options.renormalize;
+        config.chmod = options.chmod;
+        config.resolved = options.resolved;
+        config.ignore_errors = options.ignore_errors;
         // Every root is opened before the first mutation; all worktree, Git
         // directory and object access below is relative to these handles.
         let worktree = self.worktree_anchor()?;
@@ -347,7 +360,8 @@ impl Repository {
         super::object::check_object_store(anchors.common)?;
         config.resolve_conflicts = super::am::resolving(self, anchors.git)?
             || super::merge::can_stage_resolution(self, anchors.git)?
-            || options.resolve_unmerged;
+            || options.resolve_unmerged
+            || options.resolved;
         let sparse = super::sparse_checkout::SparseWorking::open(self, &git)?;
         let selection = AddSelection {
             paths: &pathspecs,
@@ -444,6 +458,9 @@ impl Repository {
             tracked_only: false,
             force: false,
             renormalize: false,
+            chmod: None,
+            resolved: false,
+            ignore_errors: false,
         })
     }
 
@@ -692,7 +709,11 @@ impl Repository {
                 if link_mode {
                     0o120000
                 } else {
-                    file_mode(config, existing, executable)
+                    match config.chmod {
+                        Some(true) => 0o100755,
+                        Some(false) => 0o100644,
+                        None => file_mode(config, existing, executable),
+                    }
                 }
             };
             if config.intent_to_add {
@@ -731,6 +752,7 @@ impl Repository {
                 Conversion::new(config.conversion, &attributes)?
             };
             if !symlink
+                && !config.resolved
                 && !conversion.active()
                 && !attributes.contains_key(b"filter".as_slice())
                 && let Some(before) = wt.lstat(path)?
@@ -752,7 +774,29 @@ impl Repository {
                 );
                 continue;
             }
-            let (data, stat, executable) = read_worktree(wt, path, symlink)?;
+            let (data, stat, executable) = match read_worktree(wt, path, symlink) {
+                Err(Error::Io(error))
+                    if config.ignore_errors
+                        && error.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    outcome.skipped.push((path.clone(), error.to_string()));
+                    continue;
+                }
+                result => result?,
+            };
+            if config.resolved && !link_mode {
+                let width = match attributes.get(b"conflict-marker-size".as_slice()) {
+                    Some(Attribute::Value(value)) => std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .filter(|n| (1..=1024).contains(n))
+                        .unwrap_or(7),
+                    _ => 7,
+                };
+                if super::rerere::has_marker(&data, width) {
+                    return Err(refuse(AddRefusal::Unresolved(path.clone())));
+                }
+            }
             let mode = index_mode(executable);
             let output = crate::filter::clean(
                 &self.inner,
@@ -1247,6 +1291,9 @@ impl Expander<'_> {
                 continue;
             }
             any_tracked = true;
+            if self.config.resolved && !slot.conflicted {
+                continue;
+            }
             check_replaceable(self.state, &path, slot, self.config.resolve_conflicts)?;
             self.selected.insert(path);
         }

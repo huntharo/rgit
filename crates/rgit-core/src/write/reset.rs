@@ -38,6 +38,8 @@ use super::{
 pub enum ResetMode {
     Soft,
     Mixed,
+    MixedIntent,
+    Merge,
     Hard,
     Keep,
 }
@@ -82,8 +84,57 @@ impl ResetCheckout {
 impl LocalRepository {
     /// Reset HEAD; a finished `merge --squash` leaves no message behind.
     pub fn reset(&self, mode: ResetMode, revision: &[u8]) -> Result<(), Error> {
-        self.reset_published(mode, revision)?;
+        if matches!(mode, ResetMode::Soft | ResetMode::Keep) {
+            self.preflight()?;
+            if mode == ResetMode::Soft
+                && IndexSnapshot::read(&self.git)?
+                    .decode(self)?
+                    .entries
+                    .iter()
+                    .any(|e| e.stage != 0)
+            {
+                return Err(Error::UnmergedIndex);
+            }
+            self.reset_published(mode, revision)?;
+        } else {
+            super::merge::reset_stopped(self, || self.reset_published(mode, revision))?;
+        }
         super::merge::clear_squash_messages(&self.git)
+    }
+
+    pub(super) fn add_reset_intents<'a>(
+        &self,
+        rows: &mut Vec<rgit_kernel::index::Entry<'a>>,
+        source: &'a Tree,
+        target: &Tree,
+    ) -> Result<(), Error> {
+        let empty = super::hash_object(self.hash(), crate::ObjectKind::Blob, &[])?.oid();
+        for (path, leaf) in source {
+            if !target.contains_key(path) {
+                let mut row = entry(
+                    path,
+                    Leaf {
+                        mode: leaf.mode,
+                        oid: empty,
+                    },
+                );
+                row.intent_to_add = true;
+                rows.push(row);
+            }
+        }
+        rows.sort_by_key(|row| row.path);
+        validate_names(self, rows.iter().map(|row| row.path))
+    }
+
+    pub(super) fn ensure_intent_blob(
+        &self,
+        rows: &[rgit_kernel::index::Entry<'_>],
+    ) -> Result<(), Error> {
+        if rows.iter().any(|row| row.intent_to_add) {
+            super::object::check_object_store(&self.common)?;
+            super::object::install_object(&self.common, self.hash(), crate::ObjectKind::Blob, &[])?;
+        }
+        Ok(())
     }
 
     // Retain gitlink OIDs while syncing the superproject trees before publication.
@@ -207,7 +258,6 @@ impl LocalRepository {
     }
 
     fn reset_published(&self, mode: ResetMode, revision: &[u8]) -> Result<(), Error> {
-        self.preflight()?;
         let head = self.head()?;
         let old = self.head_oid(&head)?;
         // Like Git, resetting an unborn HEAD targets the empty tree and
@@ -234,6 +284,8 @@ impl LocalRepository {
             Some(self.workdir()?)
         };
         let keep = mode == ResetMode::Keep;
+        let merge = mode == ResetMode::Merge;
+        let mixed = matches!(mode, ResetMode::Mixed | ResetMode::MixedIntent);
         if keep {
             for config in [Some(self.store.config()), self.store.worktree_config()]
                 .into_iter()
@@ -255,7 +307,7 @@ impl LocalRepository {
         let checkout = if let (Some(snapshot), Some(wt)) = (&snapshot, wt) {
             let db = self.store.object_database().map_err(boxed)?;
             let target = match (mode, id) {
-                (ResetMode::Hard | ResetMode::Keep, Some(commit)) => {
+                (ResetMode::Hard | ResetMode::Keep | ResetMode::Merge, Some(commit)) => {
                     self.reset_tree(&db, commit)?
                 }
                 _ => self.tree(id)?,
@@ -264,13 +316,17 @@ impl LocalRepository {
             let entries = input.entries;
             let mut source = std::collections::BTreeMap::new();
             let mut assumed = BTreeSet::new();
+            let mut unmerged = BTreeSet::new();
             for entry in entries {
                 if (entry.skip_worktree && sparse.is_none())
                     || (entry.assume_valid && (mode != ResetMode::Hard || entry.mode == GITLINK))
-                    || (entry.mode == GITLINK && mode == ResetMode::Mixed)
+                    || (entry.mode == GITLINK && mixed)
                     || (keep && (entry.stage != 0 || entry.intent_to_add))
                 {
                     return Err(Error::UnsupportedCapability("special index entries"));
+                }
+                if entry.stage != 0 {
+                    unmerged.insert(entry.path.clone());
                 }
                 if entry.assume_valid {
                     assumed.insert(entry.path.clone());
@@ -290,15 +346,25 @@ impl LocalRepository {
                     .transpose()?
                     .unwrap_or_default();
                 paths.extend(head_tree.keys().cloned());
-                paths.retain(|path| head_tree.get(path) != target.get(path));
+                // A staged change already matching the destination needs
+                // no checkout and can carry an additional unstaged edit.
+                paths.retain(|path| {
+                    head_tree.get(path) != target.get(path) && source.get(path) != target.get(path)
+                });
                 for path in &paths {
                     if source.get(path) != head_tree.get(path) {
                         return Err(WorkflowError::ChangedPath(path.clone()).into());
                     }
                 }
             }
+            if merge {
+                // Unlike --keep, compare the destination with the index.
+                // A conflict has no stage zero and must always be replaced.
+                paths
+                    .retain(|path| unmerged.contains(path) || source.get(path) != target.get(path));
+            }
             let visibility = SparsePaths::classify(sparse.as_ref(), wt, &paths)?;
-            let rows: Vec<_> = target
+            let mut rows: Vec<_> = target
                 .iter()
                 .map(|(path, &leaf)| {
                     let mut row = entry(path, leaf);
@@ -307,25 +373,41 @@ impl LocalRepository {
                     row
                 })
                 .collect();
+            if mode == ResetMode::MixedIntent {
+                self.add_reset_intents(&mut rows, &source, &target)?;
+            }
             // Like Git, a mixed reset keeps resolve-undo records and records
             // the conflict stages it drops; a hard reset discards them
             // (PWR-504).
-            let records = if matches!(mode, ResetMode::Hard | ResetMode::Keep) {
+            let records = if !mixed {
                 Vec::new()
             } else {
                 input.resolve_undo.after_entries(&rows)
             };
             // Finish can publish a split-index base. Validate every
             // overlapping local edit and obstruction before that first write.
-            let plan = if matches!(mode, ResetMode::Hard | ResetMode::Keep) {
+            let plan = if !mixed {
                 paths.retain(|path| !visibility.outside.contains(path));
-                assumed.retain(|path| paths.contains(path) && source.get(path) != target.get(path));
+                let mut require_clean = assumed;
+                require_clean
+                    .retain(|path| paths.contains(path) && source.get(path) != target.get(path));
+                if merge {
+                    require_clean.extend(
+                        paths
+                            .iter()
+                            .filter(|path| {
+                                !unmerged.contains(*path)
+                                    && source.get(*path).is_some_and(|leaf| leaf.mode != GITLINK)
+                            })
+                            .cloned(),
+                    );
+                }
                 let mut plan = self.reset_checkout(wt, &db, &source, &target, paths, keep)?;
-                if !assumed.is_empty() {
+                if !require_clean.is_empty() {
                     // An assume-unchanged promise must not authorize overwriting
                     // local edits when the target changes the staged object.
                     plan.files
-                        .require_clean_paths(self, wt, &source, &db, assumed)?;
+                        .require_clean_paths(self, wt, &source, &db, require_clean)?;
                 }
                 Some(plan)
             } else {
@@ -338,6 +420,7 @@ impl LocalRepository {
                 }
                 None
             };
+            self.ensure_intent_blob(&rows)?;
             let bytes = crate::index_ext::policy::finish_with(
                 &self.store,
                 &self.git,
