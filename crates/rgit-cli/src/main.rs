@@ -5125,7 +5125,11 @@ mod tests {
     fn parsed_commands_fit_their_size_budgets() {
         for (name, bytes, limit) in [
             ("Cli", size_of::<Cli>(), CLI_SIZE_BUDGET),
-            ("Command", size_of::<Command>(), 32),
+            (
+                "Command",
+                size_of::<Command>(),
+                if cfg!(windows) { 32 } else { 24 },
+            ),
             ("RevList", size_of::<history_cli::RevList>(), 224),
             ("RevList arguments", size_of::<query_cli::RevList>(), 112),
             (
@@ -5510,6 +5514,7 @@ mod tests {
                 &["rgit", "cherry", "-v", "main"],
                 &["rgit", "commit", "--fixup=HEAD"],
                 &["rgit", "rebase", "--autosquash", "base"],
+                &["rgit", "merge-index", "unused", "-a"][..],
                 &["rgit", "merge-tree", "--write-tree", "left", "right"][..],
                 &["rgit", "range-diff", "old...new"],
                 &["rgit", "write-tree", "--missing-ok"],

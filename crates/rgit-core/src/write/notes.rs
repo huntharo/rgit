@@ -235,7 +235,12 @@ impl Repository {
                     .map(|id| read_blob(&mut reader, id))
                     .transpose()?
                     .unwrap_or_default();
-                append_message(&mut content, message);
+                // Append inserts one separator byte. A verbatim note may
+                // lack a final LF, which must not be supplied implicitly.
+                if !content.is_empty() && !message.is_empty() {
+                    content.push(b'\n');
+                }
+                content.extend_from_slice(message);
                 (
                     content,
                     previous.is_some(),

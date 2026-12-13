@@ -11,8 +11,8 @@ use rgit_core::{
     ObjectId, ObjectKind, Repository,
     date_format::Date,
     log_show::{
-        Abbreviations, Commit, CommitDiff, Decorate, Encoding, FileStat, HistoryEntry, Person,
-        ShowObject, split_message,
+        Abbreviations, Commit, CommitDiff, Decorate, DecorationKind, Encoding, FileStat,
+        HistoryEntry, Person, ShowObject, split_message,
     },
     mailmap::Mailmap,
     plumbing::ObjectReader,
@@ -76,6 +76,7 @@ pub(crate) struct Format<'a> {
     abbreviation: Option<usize>,
     color: Color,
     patch_color: bool,
+    decoration_colors: DecorationColors,
     terminal: bool,
     repo: &'a Repository,
     mailmap: Mailmap,
@@ -178,8 +179,21 @@ impl PrettyArgs {
                 },
             ) as usize
         };
+        let slot = |name: &[u8], default: &[u8]| {
+            crate::external_git::setting(&settings, b"color", Some(b"decorate"), name)
+                .and_then(|setting| setting.entry.value.as_deref())
+                .and_then(rgit_core::store::config_query::color)
+                .unwrap_or_else(|| default.to_vec())
+        };
         Ok(Format {
             layout,
+            decoration_colors: DecorationColors {
+                head: slot(b"head", b"\x1b[1;36m"),
+                branch: slot(b"branch", b"\x1b[1;32m"),
+                remote: slot(b"remotebranch", b"\x1b[1;31m"),
+                tag: slot(b"tag", b"\x1b[1;33m"),
+                stash: slot(b"stash", b"\x1b[1;35m"),
+            },
             encoding,
             tab_width,
             mailmap,
@@ -526,6 +540,9 @@ fn metadata(
     let subject = subject(commit.message);
     match format.layout {
         Layout::Oneline => {
+            if format.color.enabled() {
+                out.write_all(b"\x1b[33m")?;
+            }
             if let Some(mark) = entry.mark {
                 out.write_all(&[mark, b' '])?;
             }
@@ -534,7 +551,7 @@ fn metadata(
             } else {
                 write!(out, "{}", entry.id)?;
             }
-            decorate(out, entry, true)?;
+            finish_header(out, entry, format)?;
             out.write_all(b" ")?;
             if let Some(selector) = selector {
                 out.write_all(&selector.full)?;
@@ -570,12 +587,15 @@ fn metadata(
             }
         }
         other => {
+            if format.color.enabled() {
+                out.write_all(b"\x1b[33m")?;
+            }
             out.write_all(b"commit ")?;
             if let Some(mark) = entry.mark {
                 out.write_all(&[mark, b' '])?;
             }
             write!(out, "{}", entry.id)?;
-            decorate(out, entry, true)?;
+            finish_header(out, entry, format)?;
             out.write_all(b"\n")?;
             signing_cli::show(out, verifier, ObjectKind::Commit, &entry.data)?;
             if let Some(selector) = selector {
@@ -749,7 +769,7 @@ fn template(
             }
             [token @ (b'd' | b'D'), ..] => {
                 if automatic {
-                    decorate_colored(out, entry, *token == b'd')?;
+                    decorate_colored(out, entry, *token == b'd', &format.decoration_colors)?;
                 } else {
                     decorate(out, entry, *token == b'd')?;
                 }
@@ -1105,30 +1125,57 @@ fn person(out: &mut impl Write, label: &[u8], person: &Person<'_>) -> Result<()>
 
 pub(crate) use rgit_core::log_show::commit_subject as subject;
 
-fn decorate_colored(out: &mut impl Write, entry: &HistoryEntry, wrapped: bool) -> Result<()> {
+struct DecorationColors {
+    head: Vec<u8>,
+    branch: Vec<u8>,
+    remote: Vec<u8>,
+    tag: Vec<u8>,
+    stash: Vec<u8>,
+}
+
+fn finish_header(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> Result<()> {
+    if format.color.enabled() {
+        out.write_all(b"\x1b[m")?;
+        decorate_colored(out, entry, true, &format.decoration_colors)
+    } else {
+        decorate(out, entry, true)
+    }
+}
+
+fn decorate_colored(
+    out: &mut impl Write,
+    entry: &HistoryEntry,
+    wrapped: bool,
+    colors: &DecorationColors,
+) -> Result<()> {
     if entry.decorations.is_empty() {
         return Ok(());
     }
     if wrapped {
         out.write_all(b"\x1b[33m (\x1b[m")?;
     }
-    for (index, name) in entry.decorations.iter().enumerate() {
+    for (index, decoration) in entry.decorations.iter().enumerate() {
         if index != 0 {
             out.write_all(b"\x1b[33m, \x1b[m")?;
         }
+        let style = match decoration.kind {
+            DecorationKind::Head => &colors.head,
+            DecorationKind::Branch => &colors.branch,
+            DecorationKind::Tag => &colors.tag,
+            DecorationKind::Remote => &colors.remote,
+            DecorationKind::Stash => &colors.stash,
+        };
+        let name = &decoration.label;
         if let Some(branch) = name.strip_prefix(b"HEAD -> ") {
-            out.write_all(b"\x1b[1;36mHEAD\x1b[m\x1b[33m -> \x1b[m\x1b[1;32m")?;
-            out.write_all(branch)?;
-        } else if name == b"HEAD" {
-            out.write_all(b"\x1b[1;36mHEAD")?;
+            terminal::paint(out, Some(style), b"HEAD")?;
+            out.write_all(b"\x1b[33m -> \x1b[m")?;
+            terminal::paint(out, Some(&colors.branch), branch)?;
         } else if let Some(tag) = name.strip_prefix(b"tag: ") {
-            out.write_all(b"\x1b[1;33mtag: \x1b[m\x1b[1;33m")?;
-            out.write_all(tag)?;
+            terminal::paint(out, Some(style), b"tag: ")?;
+            terminal::paint(out, Some(style), tag)?;
         } else {
-            out.write_all(b"\x1b[1;32m")?;
-            out.write_all(name)?;
+            terminal::paint(out, Some(style), name)?;
         }
-        out.write_all(b"\x1b[m")?;
     }
     if wrapped {
         out.write_all(b"\x1b[33m)\x1b[m")?;
@@ -1145,7 +1192,7 @@ fn decorate(out: &mut impl Write, entry: &HistoryEntry, wrapped: bool) -> Result
             if i != 0 {
                 out.write_all(b", ")?;
             }
-            out.write_all(name)?;
+            out.write_all(&name.label)?;
         }
         if wrapped {
             out.write_all(b")")?;
