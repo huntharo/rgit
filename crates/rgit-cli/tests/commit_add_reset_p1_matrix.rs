@@ -313,8 +313,14 @@ fn author_name_trimming_and_empty_refusal() -> Result {
 #[test]
 fn inactive_hook_does_not_block_commit() -> Result {
     compare(|p| {
-        p.write(".git/hooks/pre-commit", "not executable\n")?;
-        p.seed(&["config", "advice.ignoredHook", "false"])?;
+        p.write(".git/hooks/pre-commit.sample", "exit 1\n")?;
+        // Git for Windows attempts to run an extensionless pre-commit
+        // file. Only Unix can mark it inactive via the executable bit.
+        #[cfg(unix)]
+        {
+            p.write(".git/hooks/pre-commit", "not executable\n")?;
+            p.seed(&["config", "advice.ignoredHook", "false"])?;
+        }
         p.run(&["commit", "--allow-empty", "-m", "inactive"])
     })
 }
