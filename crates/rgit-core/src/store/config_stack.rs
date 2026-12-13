@@ -543,7 +543,7 @@ fn command_entries(overrides: &[OsString]) -> Result<Vec<Entry>, Error> {
     Ok(entries)
 }
 
-fn pair(bytes: &[u8]) -> Result<Entry, Error> {
+pub(crate) fn pair(bytes: &[u8]) -> Result<Entry, Error> {
     let (key, value) = bytes
         .iter()
         .position(|&b| b == b'=')

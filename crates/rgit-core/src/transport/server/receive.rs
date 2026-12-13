@@ -87,7 +87,7 @@ impl Policy {
             super::super::check_hooks(repo, &[b"pre-receive", b"update", b"post-receive"])?;
         }
         for entry in configuration(repo) {
-            if entry.section.as_ref() == b"transfer"
+            if (entry.section.as_ref() == b"transfer" && entry.name != b"advertisesid")
                 || (entry.section.as_ref() == b"receive"
                     && !matches!(
                         entry.name.as_slice(),
@@ -215,6 +215,10 @@ fn advertise(
     let refs = local::list(repo, cancel)?;
     let mut caps =
         b"report-status report-status-v2 delete-refs side-band-64k ofs-delta atomic".to_vec();
+    if let Some(sid) = super::session_id(repo)? {
+        caps.push(b' ');
+        caps.extend_from_slice(sid.as_bytes());
+    }
     if policy.push_options {
         caps.extend_from_slice(b" push-options");
     }
@@ -293,6 +297,7 @@ fn commands(
                     b"atomic" => caps.atomic = true,
                     b"push-options" if policy.push_options => caps.push_options = true,
                     b"ofs-delta" | b"delete-refs" => {}
+                    cap if super::valid_sid(cap) => {}
                     cap if cap.strip_prefix(b"object-format=") == Some(wire::format_name(hash)) => {
                     }
                     cap if cap.strip_prefix(b"agent=").is_some_and(|value| {

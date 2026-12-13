@@ -11,6 +11,19 @@ use super::{
     switch::{Checkout, IndexSnapshot, Tree, indexed, tree_index_with, validate_names},
 };
 
+impl crate::Repository {
+    /// Disambiguate a path from an unknown revision before path reset.
+    pub fn matches_index_path(&self, specs: &[Vec<u8>]) -> Result<bool, Error> {
+        let filter = Pathspecs::with_attributes(&self.inner, specs)?;
+        for entry in self.index_entries()? {
+            if filter.is_match(&entry.path)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 impl LocalRepository {
     pub fn restore(
         &self,
@@ -19,13 +32,45 @@ impl LocalRepository {
         worktree: bool,
         revision: Option<&[u8]>,
     ) -> Result<(), Error> {
-        self.restore_selected(paths, staged, worktree, revision, false)
+        self.restore_selected(paths, staged, worktree, revision, None)
     }
 
     /// A path reset only replaces matching index rows. HEAD, ORIG_HEAD
     /// and the worktree stay untouched, including on an unmatched item.
     pub fn reset_paths(&self, paths: &[Vec<u8>], revision: &[u8]) -> Result<(), Error> {
-        self.restore_selected(paths, true, false, Some(revision), true)
+        self.reset_paths_with_intent(paths, revision, false)
+    }
+
+    pub fn reset_paths_with_intent(
+        &self,
+        paths: &[Vec<u8>],
+        revision: &[u8],
+        intent: bool,
+    ) -> Result<(), Error> {
+        self.restore_selected(paths, true, false, Some(revision), Some(intent))
+    }
+
+    fn publish_reset_rows(
+        &self,
+        snapshot: &IndexSnapshot,
+        state: &crate::inspection::IndexState,
+        rows: &[rgit_kernel::index::Entry<'_>],
+    ) -> Result<(), Error> {
+        let records = state.resolve_undo.after_entries(rows);
+        let bytes = crate::index_ext::policy::finish_with(
+            &self.store,
+            &self.git,
+            snapshot.bytes(),
+            super::switch::encode_index_with(self.hash(), state.version, rows, &records)?,
+            crate::SplitRequest::Config,
+            crate::UntrackedRequest::Config,
+        )?;
+        let lock = prepare_index_bytes(self, snapshot, Some(&bytes))?;
+        failpoint("restore.before-worktree")?;
+        snapshot.confirm(&self.git)?;
+        lock.confirm_ownership()?;
+        failpoint("restore.after-worktree")?;
+        lock.publish_synced()
     }
 
     fn restore_selected(
@@ -34,16 +79,35 @@ impl LocalRepository {
         staged: bool,
         worktree: bool,
         revision: Option<&[u8]>,
-        reset: bool,
+        reset: Option<bool>,
     ) -> Result<(), Error> {
         self.preflight()?;
         let worktree = worktree || !staged;
         let wt = self.workdir()?;
         let snapshot = IndexSnapshot::read(&self.git)?;
         let state = snapshot.decode(self)?;
-        let source = indexed(&state.entries)?;
+        let source = if reset.is_some() {
+            state
+                .entries
+                .iter()
+                .map(|row| {
+                    (
+                        row.path.clone(),
+                        super::switch::Leaf {
+                            oid: row.id.oid(),
+                            mode: row.mode,
+                        },
+                    )
+                })
+                .collect()
+        } else {
+            indexed(&state.entries)?
+        };
         let db = self.store.object_database()?;
         let target = match revision {
+            Some(b"HEAD") if reset.is_some() && self.head_oid(&self.head()?)?.is_none() => {
+                Tree::new()
+            }
             Some(revision) => {
                 let id = self.store.resolve(revision)?;
                 let (tree, _) = db.peel(id, rgit_kernel::oid::ObjectKind::Tree)?;
@@ -52,7 +116,33 @@ impl LocalRepository {
             None if staged => self.tree(Some(self.resolve_commit(b"HEAD")?))?,
             None => source.clone(),
         };
-        let paths = select_paths_inner(self, paths, &source, &target, reset)?;
+        let paths = select_paths_inner(self, paths, &source, &target, reset.is_some())?;
+        if let Some(intent) = reset {
+            // Keep unrelated stages, extended flags and stat data intact.
+            let mut rows: Vec<_> = state
+                .entries
+                .iter()
+                .filter(|row| !paths.contains(&row.path))
+                .map(|row| row.kernel_entry())
+                .collect();
+            for path in &paths {
+                if let Some(&leaf) = target.get(path) {
+                    self.sync_object(leaf.oid)?;
+                    rows.push(super::switch::entry(path, leaf));
+                }
+            }
+            if intent {
+                let selected = source
+                    .into_iter()
+                    .filter(|(path, _)| paths.contains(path))
+                    .collect();
+                self.add_reset_intents(&mut rows, &selected, &target)?;
+                self.ensure_intent_blob(&rows)?;
+                return self.publish_reset_rows(&snapshot, &state, &rows);
+            }
+            rows.sort_by_key(|row| row.path);
+            return self.publish_reset_rows(&snapshot, &state, &rows);
+        }
         let mut new_index = source.clone();
         for path in &paths {
             match target.get(path) {

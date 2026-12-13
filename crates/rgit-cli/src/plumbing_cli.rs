@@ -482,7 +482,10 @@ pub fn run(
             writeln!(out, "{}", repo.commit_tree(tree, &parents, &request)?)?;
         }
         ObjectCommand::CatFile(args) => {
-            let repo = Repository::discover_scripting(directory)?;
+            let mut repo = Repository::discover_scripting(directory)?;
+            if let Some(paths) = std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES") {
+                repo = repo.with_read_alternates(directory, &paths)?;
+            }
             let batch =
                 args.batch.is_some() || args.batch_check.is_some() || args.batch_command.is_some();
             if (!batch

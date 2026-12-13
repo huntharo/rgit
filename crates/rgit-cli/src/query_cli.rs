@@ -101,6 +101,8 @@ pub struct Describe {
 #[group(skip)]
 pub(crate) struct RefSelectors {
     #[arg(long, num_args = 0, default_missing_value = "")]
+    alternate_refs: Vec<OsString>,
+    #[arg(long, num_args = 0, default_missing_value = "")]
     all: Vec<OsString>,
     #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="")]
     branches: Vec<OsString>,
@@ -431,14 +433,22 @@ pub fn run(
             }
             0
         }
-        Command::RevList(args) => rev_list(
-            &discover()?,
-            directory,
-            overrides,
-            out,
-            args,
-            args.filters()?.as_ref(),
-        )?,
+        Command::RevList(args) => {
+            let mut repo = discover()?;
+            if args.inputs.iter().any(|arg| arg == b"--alternate-refs")
+                && let Some(paths) = std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            {
+                repo = repo.with_read_alternates(directory, &paths)?;
+            }
+            rev_list(
+                &repo,
+                directory,
+                overrides,
+                out,
+                args,
+                args.filters()?.as_ref(),
+            )?
+        }
         Command::Metadata(MetadataCommand::RevParse(args)) => match args.args.split_first() {
             Some((flag, operands)) if flag == "--parseopt" => parseopt::run(out, operands)?,
             Some((flag, [path])) if flag == "--resolve-git-dir" => {

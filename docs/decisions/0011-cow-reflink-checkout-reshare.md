@@ -62,9 +62,13 @@ independent copy, so later donor edits cannot reach it.
 
 On macOS the clone inherits its donor's metadata. rgit removes inherited
 extended attributes. It keeps the kernel-managed `com.apple.provenance`
-attribute, which every new file gets anyway. It then sets the permission
-bits that an ordinary `0o666`/`0o777` creation gets in that directory,
-found with one private probe file, and sets both timestamps to now. Linux
+attribute when present. PWR-669 lists names on the private clone only,
+using one small buffer first and a bounded size query on overflow. It
+rechecks after removals. Even names beginning with `com.apple.provenance.`
+must go. A single descriptor `fsetattrlist` sets creation, modification
+and access times to now and applies the mode an ordinary `0o666`/`0o777`
+creation would get, derived from one private probe per session. A failed
+repair discards the private clone before fallback. Linux
 `FICLONE` shares data only, so the file keeps the mode from its own creation.
 Publication does not change: the temporary entry goes through the existing
 lock-then-rename checkout lifecycle (decision 0003).
@@ -103,6 +107,42 @@ supply verified bytes, checkout writes the file normally.
 
 Any other value is refused before any write. When this key is unset,
 `checkout.reflink=true|auto` selects automatic mode and `false` disables it.
+
+### Sampled repair after branch checkout (PWR-669)
+
+An up-to-date file normally survives branch projection untouched. It may
+still be a private copy from an older checkout. After successful `switch`
+or branch `checkout`, including an already detached HEAD, use the same
+bounded donor search to decide whether verified repair is worthwhile.
+The opt-outs above bypass this work. Path checkout, receive-side updates
+and other users of the projection engine do not initiate a scan.
+
+For an index of size N, inspect K = min(N, 50) slots. Skip the probe if
+K < 5 or no donor is available. Slot i uses floor(i × (N − 1) / (K − 1)),
+including both endpoints. Ineligible entries consume their slot. Compare
+regular files with same-path donors matching the blob, mode, volume and
+byte count. A shared block or two fresh records with the same lineage end
+the probe immediately, even if the target stat cache is cold. Darwin uses
+`F_LOG2PHYS_EXT` and Linux uses `FIEMAP`, bounded to eight extents per
+file per comparison. Both descriptor probes live in the existing audited
+`rgit-fs-macos` crate. An incomplete comparison cannot establish privacy.
+
+A distinct file counts once when its size, inode, device, mtime and ctime
+match the index. Continue looking for sharing through the last slot even
+after five matches. Five or more votes and no shared sample trigger the
+full pass. This is a heuristic. A single shared sample can leave other
+private files alone, and a stat match can hide an active mapped writer.
+
+The pass takes a new destination index lock, reloads that index, and
+holds the lock without publishing any index bytes. A concurrent `add`
+that finished before the lock remains authoritative. Only this checkout
+is eligible for replacement. The existing donor limits and pin still
+apply to every path, including paths outside the sample. The pass holds
+the common ledger lock, probes clone and exchange support, and uses the
+same target verification and atomic exchange as explicit reshare below.
+Each private donor clone has to hash to the verified target image. A
+failure, including a busy lock, cannot fail the completed checkout.
+Explicit reshare remains responsible for interrupted-entry recovery.
 
 ### `worktree reshare [--dry-run] [--verbose]`
 
@@ -228,6 +268,12 @@ single-shot and delayed process filters and, when installed, Git LFS.
 The tests check launch logs, content and extent sharing independently.
 The APFS helper also pins the mapped, edited LFS file as a checkout donor
 and verifies rejection in both mapping phases.
+
+`cow_sampled_repair.rs` and the core sampling property test
+(REQ-APFS-720..727) cover the threshold, last-slot veto, one-probe return,
+opt-outs, exact index preservation, retry after failure, clone metadata
+and both native mapping phases. The automatic mapping test also requires
+an unsampled clean file to be replaced during the same switch.
 
 ### Native APFS mapping gates (PWR-174)
 

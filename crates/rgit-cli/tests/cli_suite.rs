@@ -35,6 +35,7 @@ mod bisect_filters_branch_base;
 mod cgit_disk_lock_interop;
 mod checkout_index_refs_geometric;
 mod checkout_p1_matrix;
+mod commit_add_reset_p1_matrix;
 mod config_branch_worktree_diff;
 mod config_cli_discovery_p1_matrix;
 mod config_execution;
@@ -45,6 +46,8 @@ mod cow_lfs_filter_sharing;
 mod cow_multivolume_donors;
 #[cfg(unix)]
 mod cow_reflink_worktree;
+#[cfg(unix)]
+mod cow_sampled_repair;
 mod daily_workflows;
 mod diff;
 mod diff_cli;
@@ -135,6 +138,7 @@ mod transport_http;
 mod transport_local;
 mod transport_p1_batch1;
 mod transport_p1_batch2;
+mod transport_p1_batch3;
 mod transport_remote_fetch_head;
 mod transport_ssh;
 mod tree_plumbing;

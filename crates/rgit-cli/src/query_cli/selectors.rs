@@ -11,6 +11,7 @@ pub(crate) fn ordered_inputs(matches: &clap::ArgMatches) -> Result<Vec<Vec<u8>>>
         "branches",
         "tags",
         "remotes",
+        "alternate_refs",
         "glob",
         "exclude",
         "exclude_hidden",
@@ -107,6 +108,17 @@ pub(super) fn roots(
     let mut selectors = Selectors::default();
     let mut roots = Vec::new();
     for arg in &args.inputs {
+        if arg == b"--alternate-refs" {
+            for tip in repo.alternate_ref_tips(directory, overrides)? {
+                let value = tip.to_string().into_bytes();
+                roots.push(if selectors.negative {
+                    invert(&value)
+                } else {
+                    value
+                });
+            }
+            continue;
+        }
         if arg == b"--stdin" {
             use std::io::{self, Read};
             let mut bytes = Vec::new();

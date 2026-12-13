@@ -100,6 +100,7 @@ impl SshSettings {
 }
 
 pub struct SshTarget {
+    protocol: Option<&'static str>,
     host: String,
     user: Option<String>,
     port: Option<u16>,
@@ -108,6 +109,14 @@ pub struct SshTarget {
 }
 
 impl SshTarget {
+    pub fn protocol_parameter(&self, service: SshService) -> Option<&'static str> {
+        match service {
+            SshService::Upload => self.protocol,
+            SshService::Receive if self.protocol == Some("version=1") => self.protocol,
+            SshService::Receive | SshService::Archive => None,
+        }
+    }
+
     pub fn destination(&self) -> String {
         match &self.user {
             Some(user) => format!("{user}@{}", self.host),
@@ -196,8 +205,13 @@ impl SshTarget {
 
     pub(super) fn parse(url: &[u8]) -> Result<Self, Error> {
         let invalid = Refusal::InvalidUrl;
-        let (authority, path, explicit) = if let Some(rest) = url.strip_prefix(b"ssh://") {
-            scheme(url)?;
+        let (authority, path, explicit) = if let Some(rest) = ssh_url(url) {
+            // Apply the same kernel URL validation to both SSH aliases.
+            if url.starts_with(b"ssh://") {
+                scheme(url)?;
+            } else {
+                scheme(&[b"ssh://", rest].concat())?;
+            }
             let slash = rest.iter().position(|&b| b == b'/').ok_or(invalid)?;
             let (authority, path) = rest.split_at(slash);
             (authority, path, true)
@@ -255,6 +269,7 @@ impl SshTarget {
             user,
             path,
             executable: None,
+            protocol: Some("version=2"),
         })
     }
 }
@@ -285,8 +300,14 @@ pub(super) fn scp_colon(input: &[u8]) -> Option<usize> {
     None
 }
 
+fn ssh_url(url: &[u8]) -> Option<&[u8]> {
+    url.strip_prefix(b"ssh://")
+        .or_else(|| url.strip_prefix(b"git+ssh://"))
+        .or_else(|| url.strip_prefix(b"ssh+git://"))
+}
+
 pub(super) fn is_ssh(url: &[u8]) -> bool {
-    url.starts_with(b"ssh://")
+    ssh_url(url).is_some()
         || scp_colon(url).is_some_and(|i| {
             let tail = &url[i + 1..];
             !tail.starts_with(b"//") && !tail.starts_with(b":")
@@ -335,6 +356,7 @@ impl<'a> Ssh<'a> {
         }
         let mut target = SshTarget::parse(url)?;
         target.executable = executable;
+        target.protocol = super::protocol_parameter(repo, options)?;
         let settings = match &options.ssh_runner {
             Some(runner) => match super::config_stack(repo, options)? {
                 Some(stack) => stack_settings(repo, &stack)?,
@@ -448,8 +470,8 @@ impl<'a> Ssh<'a> {
         };
         let mut client = Client::connect_via(Box::new(transport), &self.target.host, port, config)?;
         client.authenticate_publickey(user, key.into_host_key()?)?;
-        if matches!(service, SshService::Upload) {
-            client.set_session_env(vec![("GIT_PROTOCOL".into(), "version=2".into())]);
+        if let Some(version) = self.target.protocol_parameter(service) {
+            client.set_session_env(vec![("GIT_PROTOCOL".into(), version.into())]);
         }
         let bytes = self.target.command(service)?;
         let command = std::str::from_utf8(&bytes)

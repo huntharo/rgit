@@ -110,6 +110,38 @@ struct Attributes {
     token: Option<u64>,
 }
 
+/// The local reader and wire server expose the same configured records.
+/// The client validates URLs independently before opening any connection.
+pub(super) fn advertised(repo: &Repository) -> Result<Option<Vec<Vec<u8>>>, Error> {
+    if !repo
+        .config_bool("uploadpack.advertisebundleuris")?
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
+    let mut records = Vec::new();
+    for entry in super::configuration(repo).filter(|e| e.section.as_ref() == b"bundle") {
+        let mut record = b"bundle.".to_vec();
+        if let Some(id) = &entry.subsection {
+            if id.is_empty() || !id.iter().copied().all(safe_segment_byte) {
+                return Err(Error::Protocol("invalid bundle identifier"));
+            }
+            record.extend_from_slice(id);
+            record.push(b'.');
+        }
+        record.extend_from_slice(&entry.name);
+        record.push(b'=');
+        record.extend_from_slice(entry.value.as_deref().unwrap_or_default());
+        if record.iter().any(u8::is_ascii_control)
+            || record.len() > rgit_kernel::pktline::MAX_PACKET - 4
+        {
+            return Err(Error::Protocol("invalid bundle advertisement"));
+        }
+        records.push(record);
+    }
+    Ok(Some(records))
+}
+
 pub(super) fn plan(
     peer: &mut Peer<'_>,
     explicit: Option<Uri>,

@@ -264,6 +264,25 @@ fn config_stack(
     )?))
 }
 
+fn protocol_parameter(
+    repo: Option<&Repository>,
+    options: &Options,
+) -> Result<Option<&'static str>, Error> {
+    let stack = config_stack(repo, options)?;
+    let entry = match &stack {
+        Some(entries) => entries.iter().rev().map(|s| &s.entry).find(|e| {
+            e.section.as_ref() == b"protocol" && e.subsection.is_none() && e.name == b"version"
+        }),
+        None => repo.and_then(|repo| repo.config_entry("protocol.version").map(|(_, e)| e)),
+    };
+    match entry.map(|e| e.value.as_deref().unwrap_or_default()) {
+        None | Some(b"2") => Ok(Some("version=2")),
+        Some(b"1") => Ok(Some("version=1")),
+        Some(b"0") => Ok(None),
+        _ => Err(Error::Protocol("unsupported protocol.version")),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct RemoteRef {
     pub name: Vec<u8>,
@@ -294,6 +313,38 @@ impl Options {
 }
 
 impl TransportRepository {
+    /// Fetch and ls-remote follow the current branch, then a sole remote,
+    /// falling back to origin if no unique preference exists.
+    pub fn default_remote(&self, options: &Options) -> Result<Vec<u8>, Error> {
+        let (head, _) = self.0.inner.head_reference()?;
+        let branch = head
+            .as_deref()
+            .and_then(|name| name.strip_prefix(b"refs/heads/"));
+        let settings = config_stack(Some(&self.0), options)?;
+        let entries: Vec<_> = match &settings {
+            Some(stack) => stack.iter().map(|s| &s.entry).collect(),
+            None => configuration(&self.0).collect(),
+        };
+        let mut selected = None;
+        let mut remotes = std::collections::BTreeSet::new();
+        for entry in entries {
+            let Some(name) = entry.subsection.as_deref() else {
+                continue;
+            };
+            match (entry.section.as_ref(), entry.name.as_slice()) {
+                (b"branch", b"remote") if Some(name) == branch => selected = entry.value.as_deref(),
+                (b"remote", b"url") => {
+                    remotes.insert(name);
+                }
+                _ => {}
+            }
+        }
+        if selected.is_none() && remotes.len() == 1 {
+            selected = remotes.pop_first();
+        }
+        Ok(selected.unwrap_or(b"origin").to_vec())
+    }
+
     pub fn discover(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
         let inner = crate::store::Repository::discover_transport(path.as_ref())?;
         Ok(Self(Repository { inner }))

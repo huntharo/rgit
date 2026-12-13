@@ -790,13 +790,17 @@ fn mainline_sequences_continue_skip_and_abort_like_c_git() -> Result {
                         }
                     }
                     let output = rgit(a, &["cherry-pick", recovery])?;
-                    assert!(output.status.success(), "{recovery}: {output:?}");
                     let oracle = git_command(b).args(["cherry-pick", recovery]).output()?;
+                    assert_eq!(
+                        output.status.code(),
+                        oracle.status.code(),
+                        "{recovery}: {output:?}"
+                    );
                     if no_commit && recovery == "--continue" {
                         // C Git refuses to continue a -n sequence because the
-                        // staged earlier steps look like local changes. rgit
-                        // accepts the resolution; the resolved index is the
-                        // final state either way (see docs/compatibility.md).
+                        // staged earlier steps look like local changes.
+                        assert!(a.join(".git/rgit-integration").exists());
+                        assert!(rgit(a, &["cherry-pick", "--quit"])?.status.success());
                         assert_eq!(oracle.status.code(), Some(128), "{oracle:?}");
                         assert!(
                             String::from_utf8_lossy(&oracle.stderr)
@@ -847,6 +851,10 @@ fn no_commit_sequences_stage_without_moving_head() -> Result {
                 assert!(oracle.status.success(), "{args:?}: {oracle:?}");
                 assert_eq!(rev(a, "HEAD")?, head);
                 same_state(a, b, &format!("{hash}/{backend} {args:?}"))?;
+                if args[0] == "revert" {
+                    assert_eq!(rev(a, "REVERT_HEAD")?, rev(b, "REVERT_HEAD")?);
+                    assert!(rgit(a, &["revert", "--quit"])?.status.success());
+                }
                 no_sequence(a)?;
             }
         }
@@ -944,12 +952,13 @@ fn crashed_no_commit_resolution_keeps_its_lock_and_resumes() -> Result {
                 }
             }
             let resumed = rgit(a, &["cherry-pick", "--continue"])?;
-            assert!(resumed.status.success(), "{resumed:?}");
-            // C Git refuses -n --continue; its resolved index is the oracle.
+            // Recovery must still refuse to overwrite the staged resolution.
             let oracle = git_command(b)
                 .args(["cherry-pick", "--continue"])
                 .output()?;
             assert_eq!(oracle.status.code(), Some(128), "{oracle:?}");
+            assert_eq!(resumed.status.code(), oracle.status.code(), "{resumed:?}");
+            assert!(rgit(a, &["cherry-pick", "--quit"])?.status.success());
             assert_eq!(rev(a, "HEAD")?, head);
             same_state(a, b, &format!("{hash}/{backend} crashed -n continue"))?;
             no_sequence(a)?;

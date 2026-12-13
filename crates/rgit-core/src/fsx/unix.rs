@@ -667,9 +667,6 @@ pub(crate) struct CowDetails {
     pub(crate) permissions: u32,
     /// BSD file flags (`st_flags`); always zero on Linux.
     pub(crate) flags: u32,
-    /// Extended attributes a clone or replacement would copy or drop, other
-    /// than [system-managed](system_attribute) ones.
-    pub(crate) extended_attributes: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -680,15 +677,11 @@ pub(crate) fn cow_details(file: &File) -> Result<CowDetails, Error> {
     let flags = stat.st_flags;
     #[cfg(not(target_os = "macos"))]
     let flags = 0;
-    let extended_attributes = attribute_names(file)?
-        .iter()
-        .any(|name| !system_attribute(name));
     Ok(CowDetails {
         uid: stat.st_uid,
         links: stat.st_nlink as u64,
         permissions: (stat.st_mode as u32) & 0o7777,
         flags,
-        extended_attributes,
     })
 }
 
@@ -705,31 +698,41 @@ fn system_attribute(name: &[u8]) -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn has_user_attributes(file: &File) -> Result<bool, Error> {
+    Ok(attribute_names(file)?
+        .iter()
+        .any(|name| !system_attribute(name)))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn attribute_names(file: &File) -> Result<Vec<Vec<u8>>, Error> {
+    // Most lists fit in one read, including the Darwin provenance tag.
+    let mut small = [0; 256];
+    let mut large = Vec::new();
     for _ in 0..4 {
-        let size = match rustix::fs::flistxattr_query(file) {
-            Ok(0) => return Ok(Vec::new()),
-            Ok(size) => size,
-            Err(error) if [Errno::NOTSUP, Errno::OPNOTSUPP].contains(&error) => {
-                return Ok(Vec::new());
-            }
-            Err(error) => return Err(io(error)),
+        let buffer = if large.is_empty() {
+            &mut small[..]
+        } else {
+            &mut large[..]
         };
-        if size > 1024 * 1024 {
-            return Err(Error::UnsupportedCapability("extended attribute list size"));
-        }
-        let mut buffer = vec![0_u8; size];
-        match rustix::fs::flistxattr(file, &mut buffer[..]) {
+        match rustix::fs::flistxattr(file, &mut *buffer) {
             Ok(len) => {
-                buffer.truncate(len);
-                return Ok(buffer
+                return Ok(buffer[..len]
                     .split(|&byte| byte == 0)
                     .filter(|name| !name.is_empty())
                     .map(<[u8]>::to_vec)
                     .collect());
             }
-            // The list grew between the size query and the read.
-            Err(Errno::RANGE) => {}
+            Err(Errno::RANGE) => {
+                let size = rustix::fs::flistxattr_query(file).map_err(io)?;
+                if size > 1024 * 1024 {
+                    return Err(Error::UnsupportedCapability("extended attribute list size"));
+                }
+                large.resize(size, 0);
+            }
+            Err(error) if [Errno::NOTSUP, Errno::OPNOTSUPP].contains(&error) => {
+                return Ok(Vec::new());
+            }
             Err(error) => return Err(io(error)),
         }
     }
@@ -742,19 +745,18 @@ fn attribute_names(file: &File) -> Result<Vec<Vec<u8>>, Error> {
 /// the private clone carries no metadata an ordinary checkout would not.
 #[cfg(target_os = "macos")]
 pub(crate) fn purge_extended_attributes(file: &File) -> Result<(), Error> {
+    let mut removed = false;
     for name in attribute_names(file)? {
         if system_attribute(&name) {
             continue;
         }
+        removed = true;
         match rustix::fs::fremovexattr(file, name.as_slice()) {
             Ok(()) | Err(Errno::NOATTR) => {}
             Err(error) => return Err(io(error)),
         }
     }
-    if attribute_names(file)?
-        .iter()
-        .all(|name| system_attribute(name))
-    {
+    if !removed || !has_user_attributes(file)? {
         Ok(())
     } else {
         Err(Error::UnsupportedCapability(
@@ -794,6 +796,23 @@ pub(crate) fn try_clone_file_data(source: &File, destination: &File) -> Result<b
         Err(error) if clone_unavailable(error) => Ok(false),
         Err(error) => Err(io(error)),
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn set_checkout_metadata(file: &File, bits: u32) -> Result<(), Error> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| Error::UnsupportedCapability("pre-epoch checkout time"))?;
+    Ok(rgit_fs_macos::set_checkout_metadata(
+        file.as_fd(),
+        bits,
+        now,
+    )?)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn shares_blocks(a: &File, b: &File, len: u64) -> Result<Option<bool>, Error> {
+    Ok(rgit_fs_macos::shares_blocks(a.as_fd(), b.as_fd(), len)?)
 }
 
 #[cfg(test)]

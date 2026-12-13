@@ -4047,6 +4047,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch2.rs::zero_retries_stops_after_first_rate_limit"
     },
+    "REQ-TRANSPORT-710": {
+      "statement": "A shared clone lists each borrowed object store once and dissociation leaves a self-contained repository.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::shared_and_reference_deduplicate_then_dissociate"
+    },
+    "REQ-TRANSPORT-711": {
+      "statement": "A custom clone origin determines the tracking namespace, branch configuration and subsequent fetch destination.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::custom_clone_origin_overrides_config_and_drives_fetch"
+    },
+    "REQ-TRANSPORT-712": {
+      "statement": "Local bundles supply clone and incremental fetch objects. A corrupt pack cannot publish a clone.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::bundle_clone_discovery_incremental_fetch_and_corrupt_pack"
+    },
+    "REQ-TRANSPORT-713": {
+      "statement": "Clone preserves repeated configuration assignments, applies additional fetch mappings and honors explicit shallow policy over configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::clone_config_multivars_fetch_mapping_and_shallow_precedence"
+    },
+    "REQ-TRANSPORT-714": {
+      "statement": "A revision clone detaches HEAD at the selected commit without creating tracking refs or a default fetch mapping.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::revision_clone_detaches_without_tracking_refs_or_fetch_mapping"
+    },
+    "REQ-TRANSPORT-715": {
+      "statement": "Git v2 upload-pack limits ref discovery by prefix and requires opt-in for object-info.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::serve_v2_scopes_prefixes_and_object_info"
+    },
+    "REQ-TRANSPORT-716": {
+      "statement": "A daemon clone requests bundle records after v2 discovery and refuses a prohibited advertised URI before publishing the destination.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::daemon_bundle_discovery_uses_a_fresh_v2_exchange"
+    },
+    "REQ-TRANSPORT-717": {
+      "statement": "SSH protocol denial covers URL aliases and scp syntax for clone, fetch and push.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::ssh_policy_applies_to_urls_and_scp_spelling"
+    },
     "REQ-TRANSPORT-900": {
       "statement": "Fetch follows ordinary object links and skips gitlinks. Incomplete history cannot replace tracking refs or FETCH_HEAD.",
       "tier": "os_oracle",
@@ -5877,6 +5925,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::reshare_rejects_identical_dirty_payloads_and_skips_external_clean"
     },
+    "REQ-APFS-720": {
+      "statement": "Even sampling covers both endpoints without repeats and visits at most 50 rows for all index lengths through 500.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/cow/sample.rs::even_sample_includes_both_ends_without_duplicates"
+    },
+    "REQ-APFS-721": {
+      "statement": "Four private stat matches leave the checkout alone. Five trigger verified repair beyond the sample and a subsequent shared checkout stops at one probe.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_sampled_repair.rs::four_private_matches_wait_five_repair_unsampled_files"
+    },
+    "REQ-APFS-722": {
+      "statement": "A donor clone in the fiftieth slot suppresses repair despite five earlier private matches.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_sampled_repair.rs::sharing_in_slot_fifty_vetoes_repair"
+    },
+    "REQ-APFS-723": {
+      "statement": "Both rgit.cowCheckout=never and checkout.reflink=false bypass automatic sampling.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_sampled_repair.rs::both_opt_outs_skip_the_probe"
+    },
+    "REQ-APFS-724": {
+      "statement": "Automatic repair reloads the exact locked index after checkout, preserving concurrent staging and foreign locks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_sampled_repair.rs::post_checkout_lock_contention_and_concurrent_add_preserve_the_exact_index"
+    },
+    "REQ-APFS-725": {
+      "statement": "An injected reshare failure leaves the completed switch successful and permits a later retry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_sampled_repair.rs::repair_io_failure_leaves_checkout_committed_and_retryable"
+    },
+    "REQ-APFS-726": {
+      "statement": "Automatic APFS repair preserves mapped edits and their inode both live and after final unmap while repairing an independent duplicate.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_sampled_repair.rs::apfs_live_and_final_unmap_edits_survive_automatic_repair"
+    },
+    "REQ-APFS-727": {
+      "statement": "APFS checkout clones receive ordinary creation permissions and matching fresh birth and modification times, and discard user attributes including provenance lookalikes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_sampled_repair.rs::apfs_clone_batches_checkout_metadata_and_only_exempts_provenance"
+    },
     "REQ-FS-980": {
       "statement": "Checkout, switch, reset --hard and worktree add materialize a regular file as a copy-on-write clone of the same path in another worktree only when the donor index records the same blob and mode, the published bytes and executable bit equal ordinary materialization in both hash formats and both reference formats, and writing the clone never changes the donor.",
       "tier": "os_oracle",
@@ -6776,6 +6872,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-kernel/tests/model_bridge.rs::delta_base_matches_widened_arithmetic"
+    },
+    "REQ-WRITE-720": {
+      "statement": "Partial and include commits, message reuse, and amend identity overrides match Git commit objects and the surviving index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::partial_commit_keeps_unrelated_index_and_reuses_identity"
+    },
+    "REQ-WRITE-721": {
+      "statement": "Commit cleanup respects the configured comment prefix, preserves verbatim file bytes and refuses an invalid date.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::cleanup_respects_comment_prefix_status_and_file_bytes"
+    },
+    "REQ-WRITE-722": {
+      "statement": "Commit signoff and configured trailer replacement produce the same commit bytes as Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::configured_trailer_alias_and_duplicate_policy"
+    },
+    "REQ-WRITE-723": {
+      "statement": "A conflicted multi-commit cherry-pick preserves origin annotations on resume and matches Git index stages and HEAD on continue, skip, abort and quit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::sequence_skip_continue_abort_quit"
+    },
+    "REQ-WRITE-724": {
+      "statement": "NUL-delimited add with executable overrides and text renormalization selects the same index entries and blobs as Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::chmod_pathspec_file_and_renormalization"
+    },
+    "REQ-WRITE-725": {
+      "statement": "Soft and mixed reset update ORIG_HEAD while path-limited reset preserves it and intent-to-add retains removed paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::reset_orig_head_intent_and_path_selection"
+    },
+    "REQ-WRITE-726": {
+      "statement": "Hard reset of a stopped merge replaces conflict stages and clears merge state after publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::hard_reset_removes_conflicts_and_merge_markers"
+    },
+    "REQ-WRITE-727": {
+      "statement": "Merge reset refuses overlapping unstaged edits and preserves unrelated worktree changes when replacing staged content.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::merge_reset_preserves_unrelated_edits_and_refuses_overlap"
     }
   }
 }

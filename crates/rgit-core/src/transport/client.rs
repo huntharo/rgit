@@ -45,7 +45,9 @@ impl<'a> Connection<'a> {
         }
         let mode = scheme(url)?;
         if mode == Scheme::Git {
-            return Ok(Self::Daemon(super::daemon::Daemon::new(url, options)?));
+            let mut daemon = super::daemon::Daemon::new(url, options)?;
+            daemon.protocol = super::protocol_parameter(repo, options)?;
+            return Ok(Self::Daemon(daemon));
         }
         let text = std::str::from_utf8(url).map_err(|_| Refusal::InvalidUrl)?;
         let uri: Uri = text.parse().map_err(|_| Refusal::InvalidUrl)?;
@@ -71,6 +73,7 @@ impl<'a> Connection<'a> {
                     return Err(Refusal::InvalidUrl.into());
                 }
                 let mut http = Http::new(uri.clone(), options, mode)?;
+                http.protocol = super::protocol_parameter(repo, options)?;
                 if options.credential_runner.is_some()
                     && options.http_credential.is_none()
                     && let Some(config) = super::config_stack(repo, options)?
@@ -116,6 +119,7 @@ pub(super) struct Http<'a> {
     helper: Option<super::credential::Exchange>,
     tried_helper: bool,
     pending_helper: bool,
+    protocol: Option<&'static str>,
 }
 
 impl<'a> Http<'a> {
@@ -161,6 +165,7 @@ impl<'a> Http<'a> {
             helper: None,
             tried_helper: false,
             pending_helper: false,
+            protocol: Some("version=2"),
         })
     }
 
@@ -189,11 +194,10 @@ impl<'a> Http<'a> {
             if let Some(auth) = &self.authorization {
                 headers.insert(header::AUTHORIZATION, auth.clone());
             }
-            if matches!(service, Service::Upload) {
-                headers.insert(
-                    "git-protocol",
-                    header::HeaderValue::from_static("version=2"),
-                );
+            if let Some(version) = self.protocol
+                && (matches!(service, Service::Upload) || version == "version=1")
+            {
+                headers.insert("git-protocol", header::HeaderValue::from_static(version));
             }
             let agent = self.agent.get();
             let response = if let Some(data) = request {

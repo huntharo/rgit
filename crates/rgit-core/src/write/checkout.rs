@@ -450,6 +450,16 @@ impl LocalRepository {
             (Head::Detached(old), Head::Detached(new)) if old == new
         );
         if detached_same && !force {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if receive.is_none()
+                && let Ok(Some(donors)) = super::cow::Donors::discover(self, wt, true)
+                && donors.has_donor()
+                && let Ok(state) = IndexSnapshot::read(&self.git).and_then(|s| s.decode(self))
+            {
+                let _ = donors.sampled_repair(self, state.entries.len(), |i| {
+                    state.entries[i].kernel_entry()
+                });
+            }
             return Ok(());
         }
         if let Head::Branch(name) = &destination.head {
@@ -643,6 +653,21 @@ impl LocalRepository {
         }
         if journaled {
             journal::clear(self)?;
+        }
+        // Projection is committed. Optional maintenance cannot change its result.
+        drop(guard);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if receive.is_none() {
+            let session = if options.merge {
+                // Merge projection does not use donors. Only the completed,
+                // stage-zero paths are eligible for optional maintenance.
+                super::cow::Donors::discover(self, wt, true).ok().flatten()
+            } else {
+                donors
+            };
+            if let Some(session) = session {
+                let _ = session.sampled_repair(self, next.len(), |i| next[i]);
+            }
         }
         Ok(())
     }
