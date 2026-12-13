@@ -235,15 +235,15 @@ def select_shard(selected, index, total):
     return selected[index - 1::total]
 
 
-def check_shard_partition():
-    shards = [select_shard(MUTATIONS, index, 4) for index in range(1, 5)]
+def check_shard_partition(total):
+    shards = [select_shard(MUTATIONS, index, total) for index in range(1, total + 1)]
     assigned = [mutation for shard in shards for mutation in shard]
     if len(assigned) != len(set(assigned)) or set(assigned) != set(MUTATIONS):
-        raise SystemExit("Anneal shards 1/4 through 4/4 must cover every mutant exactly once")
+        raise SystemExit(f"Anneal shards 1/{total} through {total}/{total} must cover every mutant exactly once")
     sizes = [len(shard) for shard in shards]
     if max(sizes) - min(sizes) > 1:
         raise SystemExit("Anneal shard sizes must differ by at most one mutant")
-    print(f"Shards 1/4 through 4/4 partition all {len(assigned)} kernel mutants exactly once.")
+    print(f"Shards 1/{total} through {total}/{total} partition all {len(assigned)} kernel mutants exactly once.")
 
 
 def main():
@@ -272,7 +272,7 @@ def main():
         parser.error(str(error))
     index, total = args.shard
     shard = select_shard(selected, index, total)
-    check_shard_partition()
+    check_shard_partition(total)
     if not shard:
         print(f"No kernel mutants assigned to shard {index}/{total}.")
         return

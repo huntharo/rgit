@@ -78,7 +78,7 @@ cover the arithmetic and Rust callers. The four-word routines check decoded pkt-
 and commit-graph chunk spans (REQ-ANNEAL-730). REQ-ANNEAL-732 through
 734 cover chunk decoding and date evaluation in Rust. The obligations
 include exact return and unchanged caller memory. Typed adapters, decoder
-loops, publication planning and I/O remain outside this unit. The four
+loops, publication planning and I/O remain outside this unit. The eight
 mutation shards cover 94 changes, including at least three algorithmic
 mutations for each arithmetic routine. A dry run
 checks coverage and sites. Only Linux verification establishes acceptance or

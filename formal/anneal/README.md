@@ -228,4 +228,4 @@ Each boundary check requires successful symbolic
 execution and tests concrete witnesses independently of branch layout.
 Run `python3 formal/anneal/check_mutations.py --dry-run` to check root
 order, proof structure and mutation sites locally.
-Use `--shard 1/4` through `--shard 4/4` to select the same partitions as CI.
+Use `--shard 1/8` through `--shard 8/8` to select the same partitions as CI.
