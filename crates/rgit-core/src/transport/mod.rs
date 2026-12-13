@@ -16,8 +16,8 @@ mod push;
 mod remote;
 mod server_info;
 pub use remote::{
-    BranchState, PullLine, PushLine, PushState, RemoteHead, RemoteShow, SetHead, SetHeadError,
-    SetHeadOutcome, remote_show, set_remote_head,
+    BranchState, FetchSelection, FetchTargets, PullLine, PushLine, PushState, RemoteHead,
+    RemoteShow, SetHead, SetHeadError, SetHeadOutcome, fetch_targets, remote_show, set_remote_head,
 };
 pub use server_info::update_server_info;
 pub(crate) mod quarantine;
@@ -313,6 +313,11 @@ impl Options {
 }
 
 impl TransportRepository {
+    /// Fast-forward-only integration writes a reflog but never creates a commit.
+    pub fn reflog_identity(&self) -> Result<crate::write::Signature, Error> {
+        transfer::log_identity(&self.0)
+    }
+
     /// Fetch and ls-remote follow the current branch, then a sole remote,
     /// falling back to origin if no unique preference exists.
     pub fn default_remote(&self, options: &Options) -> Result<Vec<u8>, Error> {
@@ -353,7 +358,32 @@ impl TransportRepository {
 
 /// Infer a destination name from a local path or an approved network URL.
 pub fn clone_name(remote: &[u8], bare: bool) -> Result<std::ffi::OsString, Error> {
+    clone_name_at(std::path::Path::new("."), remote, bare)
+}
+
+/// Resolve relative bundle names against the same directory as the transport.
+pub fn clone_name_at(
+    directory: &std::path::Path,
+    remote: &[u8],
+    bare: bool,
+) -> Result<std::ffi::OsString, Error> {
+    let mut bundle = false;
     let name = if let Some(path) = local::path(remote)? {
+        let path = if path.file_name() == Some(std::ffi::OsStr::new(".git")) {
+            path.parent().unwrap_or(&path)
+        } else {
+            &path
+        };
+        if !remote.starts_with(b"file:") && path.extension() == Some(std::ffi::OsStr::new("bundle"))
+        {
+            use crate::fsx::{Anchor, Kind, Root};
+            let full = std::path::absolute(directory.join(path))?;
+            if let (Some(parent), Some(leaf)) = (full.parent(), full.file_name()) {
+                bundle = Anchor::open(parent, Root::Worktree)?
+                    .lstat(leaf.as_encoded_bytes())?
+                    .is_some_and(|meta| matches!(meta.kind, Kind::File { .. }));
+            }
+        }
         path.file_name()
             .ok_or(Error::Protocol(
                 "clone requires a destination for this path",
@@ -370,7 +400,12 @@ pub fn clone_name(remote: &[u8], bare: bool) -> Result<std::ffi::OsString, Error
             .unwrap_or_default()
             .to_vec()
     };
-    let stem = name.strip_suffix(b".git").unwrap_or(&name);
+    let suffix = if bundle {
+        b".bundle".as_slice()
+    } else {
+        b".git"
+    };
+    let stem = name.strip_suffix(suffix).unwrap_or(&name);
     if stem.is_empty() || matches!(stem, b"." | b"..") {
         return Err(Error::Protocol("clone requires an explicit destination"));
     }

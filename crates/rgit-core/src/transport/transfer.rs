@@ -82,6 +82,8 @@ pub struct FetchOptions<'a> {
     pub update_shallow: bool,
     /// Leave `FETCH_HEAD` unchanged (`--no-write-fetch-head`).
     pub no_write_fetch_head: bool,
+    /// Append under the FETCH_HEAD lock, including later group members.
+    pub append: bool,
     /// Validate the transfer but leave packs, refs and FETCH_HEAD unpublished.
     pub dry_run: bool,
 }
@@ -469,7 +471,14 @@ fn fetch_with_heads(
                 listed.push(reference);
             }
         } else if !prefetch && reference.name.starts_with(b"refs/tags/") {
-            if fetch.tags {
+            if requested.is_empty()
+                && specs
+                    .iter()
+                    .any(|spec| spec.destination(&reference.name).is_some())
+            {
+                targets.insert(reference.name.clone(), true);
+                listed.push(reference);
+            } else if fetch.tags {
                 fetch_ref = true;
                 if !chosen {
                     listed.push(reference);
@@ -691,7 +700,7 @@ fn fetch_with_heads(
         }
         fetch_head.extend(later);
         if !fetch.dry_run && !fetch.no_write_fetch_head {
-            write_fetch_head(repo, &fetch_head, &url)?;
+            write_fetch_head(repo, &fetch_head, &url, fetch.append)?;
         }
     }
     if rejected_tag {
@@ -841,9 +850,19 @@ fn write_fetch_head(
     repo: &Repository,
     entries: &[FetchHeadEntry],
     url: &[u8],
+    append: bool,
 ) -> Result<(), Error> {
     let bytes = format_fetch_head(entries, url);
     let mut lock = LockFile::acquire_at(repo.inner.git_anchor(), b"FETCH_HEAD")?;
+    if append
+        && let Some(previous) = crate::store::read_optional(
+            repo.inner.git_anchor(),
+            b"FETCH_HEAD",
+            crate::store::METADATA_LIMIT,
+        )?
+    {
+        lock.write_all(&previous)?;
+    }
     lock.write_all(&bytes)?;
     lock.sync_content()?;
     write::failpoint("transport.fetch-head-before-rename")?;
@@ -1071,6 +1090,7 @@ impl<'a> FetchSpec<'a> {
                 !t.is_empty()
                     && (!(t.starts_with(b"refs/remotes/")
                         || t.starts_with(b"refs/tags/")
+                        || t.starts_with(b"refs/namespaces/")
                         || t.starts_with(b"refs/heads/"))
                         || validate_refname(&substitute(t, b"sample")).is_err())
             })
@@ -1152,7 +1172,11 @@ pub(super) fn tracking_specs<'a>(
             entry.value.as_deref().unwrap_or_default(),
             repo.object_hash(),
         )?;
-        if !spec.source.starts_with(b"refs/heads/") {
+        let tag = spec.source.starts_with(b"refs/tags/")
+            && !spec.source.contains(&b'*')
+            && spec.target == Some(spec.source)
+            && spec.force;
+        if !tag && !spec.source.starts_with(b"refs/heads/") {
             return Err(Error::Protocol("unsupported remote tracking refspec"));
         }
         if spec.negative {
@@ -1160,7 +1184,7 @@ pub(super) fn tracking_specs<'a>(
         } else {
             let target = spec
                 .target
-                .filter(|t| t.starts_with(b"refs/remotes/"))
+                .filter(|t| tag || t.starts_with(b"refs/remotes/"))
                 .ok_or(Error::Protocol("unsupported remote tracking refspec"))?;
             positive.push((spec.source, target));
         }
@@ -1940,6 +1964,12 @@ pub fn clone_with_mode(
                 &mut config_append,
                 b"fetch",
                 &[b"+", branch, b":", &tracking, initial].concat(),
+            )?;
+        } else if let Some(tag) = selected.filter(|r| r.name.starts_with(b"refs/tags/")) {
+            append(
+                &mut config_append,
+                b"fetch",
+                &[b"+".as_slice(), &tag.name, b":", &tag.name].concat(),
             )?;
         }
         if let Some(branch) = branch {

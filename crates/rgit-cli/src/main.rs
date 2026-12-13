@@ -338,7 +338,7 @@ enum TransportCommand {
 
 // Keep argument construction out of the top-level parser frame.
 #[derive(Args)]
-#[command(group(ArgGroup::new("pull_policy").required(true).args(["ff_only", "no_rebase", "rebase"])))]
+#[command(group(ArgGroup::new("pull_policy").required(true).multiple(true).args(["ff_only", "no_rebase", "rebase"])))]
 struct PullArgs {
     #[arg(long)]
     set_upstream: bool,
@@ -348,9 +348,9 @@ struct PullArgs {
     recursion: submodule_cli::Recursion,
     #[arg(long)]
     ff_only: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with = "rebase")]
     no_rebase: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with = "no_rebase")]
     rebase: bool,
     #[arg(long, overrides_with = "no_verify_signatures")]
     verify_signatures: bool,
@@ -869,6 +869,11 @@ struct CloneArgs {
     recurse_submodules: bool,
     #[arg(long, overrides_with = "no_shallow_submodules")]
     shallow_submodules: bool,
+    /// Follow remote module branches instead of the recorded gitlinks.
+    #[arg(long, overrides_with = "no_remote_submodules")]
+    remote_submodules: bool,
+    #[arg(long, overrides_with = "remote_submodules")]
+    no_remote_submodules: bool,
     #[arg(long, overrides_with = "shallow_submodules")]
     no_shallow_submodules: bool,
     /// Borrow objects from a local repository through alternates.
@@ -886,6 +891,15 @@ struct CloneArgs {
 
 #[derive(Args)]
 struct FetchArgs {
+    /// Fetch the configured remotes that participate in default updates.
+    #[arg(long, conflicts_with = "multiple")]
+    all: bool,
+    /// Treat every argument as a remote or remote group.
+    #[arg(long)]
+    multiple: bool,
+    /// Keep existing FETCH_HEAD entries.
+    #[arg(short = 'a', long)]
+    append: bool,
     #[arg(long)]
     set_upstream: bool,
     #[arg(long, overrides_with = "no_porcelain")]
@@ -935,6 +949,9 @@ struct FetchArgs {
 
 #[derive(Args)]
 struct PushArgs {
+    /// Configure tracking for successfully pushed branches.
+    #[arg(short = 'u', long)]
+    set_upstream: bool,
     #[arg(long, requires = "remote")]
     stdin: bool,
     #[arg(long, visible_alias = "branches")]
@@ -4087,6 +4104,8 @@ fn run_transport(
                 ref_format,
                 recurse_submodules,
                 shallow_submodules,
+                remote_submodules,
+                no_remote_submodules: _,
                 no_shallow_submodules: _,
                 reference,
                 reference_if_able,
@@ -4109,7 +4128,7 @@ fn run_transport(
             let raw = os_bytes(remote)?;
             let target = dir.join(match target {
                 Some(path) => path.clone(),
-                None => PathBuf::from(transport::clone_name(raw, bare)?),
+                None => PathBuf::from(transport::clone_name_at(dir, raw, bare)?),
             });
             transport::clone_with_mode(
                 raw,
@@ -4171,6 +4190,7 @@ fn run_transport(
                 let request = integration_request(&repo, &[]).ok();
                 for row in repo.submodule_clone_recursive(
                     rgit_core::write::SubmoduleUpdate {
+                        remote: *remote_submodules,
                         depth: if *shallow_submodules {
                             NonZeroU32::new(1)
                         } else {
@@ -4193,6 +4213,9 @@ fn run_transport(
         }
         Command::Transport(TransportCommand::Fetch(args)) => {
             let FetchArgs {
+                all,
+                multiple,
+                append,
                 keep: _,
                 set_upstream,
                 porcelain,
@@ -4227,59 +4250,54 @@ fn run_transport(
                 .iter()
                 .map(|arg| os_bytes(arg).map(AsRef::as_ref))
                 .collect::<Result<Vec<&[u8]>>>()?;
+            use transport::FetchSelection;
+            let remote: Option<&[u8]> = remote
+                .as_deref()
+                .map(os_bytes)
+                .transpose()?
+                .map(AsRef::as_ref);
+            let mut names = Vec::new();
             let selected;
-            let remote = match remote {
-                Some(name) => os_bytes(name)?.as_ref(),
-                None => {
-                    selected = repo.default_remote(&options)?;
-                    selected.as_slice()
+            let selection = if *all {
+                if remote.is_some() {
+                    return Err("fetch --all does not take a repository argument".into());
                 }
+                FetchSelection::All
+            } else if *multiple {
+                names.extend(remote);
+                names.extend_from_slice(&refspecs);
+                FetchSelection::Multiple(&names)
+            } else {
+                selected = match remote {
+                    Some(name) => name.to_vec(),
+                    None => repo.default_remote(&options)?,
+                };
+                FetchSelection::Single(&selected)
             };
-            let result = transport::fetch_with(
-                &repo,
-                remote,
-                FetchOptions {
-                    refspecs: &refspecs,
-                    force: *force,
-                    prune: *prune,
-                    tags: *tags,
-                    no_tags: *no_tags,
-                    depth: *depth,
-                    cut: transport::ShallowCut {
-                        since: cut.since()?,
-                        exclude: &exclude,
-                    },
-                    unshallow: *unshallow,
-                    deepen: deepen.and_then(NonZeroU32::new),
-                    update_shallow: *update_shallow,
-                    filter: filter
-                        .as_deref()
-                        .map(os_bytes)
-                        .transpose()?
-                        .map(AsRef::as_ref),
-                    no_write_fetch_head: *no_write_fetch_head,
-                    dry_run: *dry_run,
+            let fetch = FetchOptions {
+                append: *append,
+                refspecs: if *multiple { &[] } else { &refspecs },
+                force: *force,
+                prune: *prune,
+                tags: *tags,
+                no_tags: *no_tags,
+                depth: *depth,
+                cut: transport::ShallowCut {
+                    since: cut.since()?,
+                    exclude: &exclude,
                 },
-                &options,
-            )?;
-            if *porcelain {
-                for change in result.changes {
-                    use transport::FetchChangeKind;
-                    let flag = match change.kind {
-                        FetchChangeKind::Created => '*',
-                        FetchChangeKind::Pruned => '-',
-                        FetchChangeKind::FastForward => ' ',
-                        FetchChangeKind::Forced => '+',
-                        FetchChangeKind::TagUpdate => 't',
-                    };
-                    write!(out, "{flag} {} {} ", change.old, change.new)?;
-                    out.write_all(&change.name)?;
-                    writeln!(out)?;
-                }
-            } else if !*quiet {
-                print_fetch(out, result)?;
-            }
-            0
+                unshallow: *unshallow,
+                deepen: deepen.and_then(NonZeroU32::new),
+                update_shallow: *update_shallow,
+                filter: filter
+                    .as_deref()
+                    .map(os_bytes)
+                    .transpose()?
+                    .map(AsRef::as_ref),
+                no_write_fetch_head: *no_write_fetch_head,
+                dry_run: *dry_run,
+            };
+            fetch_selected(&repo, selection, fetch, &options, *porcelain, *quiet, out)?
         }
         Command::Daily(daily::DailyCommand::Remote(args)) => match &args.command {
             Some(daily::RemoteCommand::Prune { name, dry_run }) => {
@@ -4384,29 +4402,27 @@ fn run_transport(
             Some(daily::RemoteCommand::Update { prune, names }) => {
                 let repo = transport::TransportRepository::discover(dir)?;
                 let options = transport_options(dir, Some(overrides))?;
-                let names = if names.is_empty() {
-                    transport::remote_names(&repo)
+                let names = names
+                    .iter()
+                    .map(|name| os_bytes(name).map(AsRef::as_ref))
+                    .collect::<Result<Vec<_>>>()?;
+                let selection = if names.is_empty() {
+                    transport::FetchSelection::UpdateDefault
                 } else {
-                    names
-                        .iter()
-                        .map(|name| os_bytes(name).map(|bytes| bytes.to_vec()))
-                        .collect::<Result<Vec<_>>>()?
+                    transport::FetchSelection::Multiple(&names)
                 };
-                for name in names {
-                    print_fetch(
-                        out,
-                        transport::fetch_with(
-                            &repo,
-                            &name,
-                            FetchOptions {
-                                prune: *prune,
-                                ..FetchOptions::default()
-                            },
-                            &options,
-                        )?,
-                    )?;
-                }
-                0
+                fetch_selected(
+                    &repo,
+                    selection,
+                    FetchOptions {
+                        prune: *prune,
+                        ..Default::default()
+                    },
+                    &options,
+                    false,
+                    false,
+                    out,
+                )?
             }
             _ => return Ok(None),
         },
@@ -4419,8 +4435,24 @@ fn run_transport(
                 ..
             } = args.as_ref();
             let integration = Repository::discover_integration(dir)?;
-            let request = integration_request(&integration, &[])?;
             let repo = transport::TransportRepository::discover(dir)?;
+            let request = if *ff_only {
+                let identity = repo.reflog_identity()?;
+                let committer = identity_from_values(
+                    "COMMITTER",
+                    identity.seconds,
+                    Some(identity.name),
+                    Some(identity.email),
+                )?;
+                CommitRequest {
+                    message: Vec::new(),
+                    author: committer.clone(),
+                    committer,
+                    allow_empty: false,
+                }
+            } else {
+                integration_request(&integration, &[])?
+            };
             let policy = if *ff_only {
                 PullPolicy::FastForwardOnly
             } else if *rebase {
@@ -4428,7 +4460,7 @@ fn run_transport(
             } else {
                 PullPolicy::Merge
             };
-            let names: &[rgit_core::write::Hook] = if *rebase {
+            let names: &[rgit_core::write::Hook] = if *rebase && !*ff_only {
                 &[rgit_core::write::Hook::PostRewrite]
             } else {
                 &MERGE_HOOKS
@@ -4496,6 +4528,7 @@ fn run_transport(
         ) => {
             let send_pack = matches!(kind, TransportCommand::SendPack(_));
             let PushArgs {
+                set_upstream,
                 stdin,
                 all,
                 mirror,
@@ -4519,8 +4552,8 @@ fn run_transport(
                 atomic,
             } = args.as_ref();
             let repo = transport::TransportRepository::discover(dir)?;
-            if *mirror {
-                return Err("mirror pushes are unsupported".into());
+            if send_pack && (*mirror || *set_upstream) {
+                return Err("send-pack does not support --mirror or --set-upstream".into());
             }
             if *all && (*delete || *tags || !refspecs.is_empty()) {
                 return Err("--all/--branches conflicts with --delete, --tags and refspecs".into());
@@ -4620,6 +4653,8 @@ fn run_transport(
                 return Err("--atomic requires a single remote".into());
             }
             let push = PushOptions {
+                mirror: *mirror,
+                set_upstream: *set_upstream,
                 all: *all,
                 send_pack,
                 force_if_includes: (*force_if_includes || *no_force_if_includes)
@@ -5080,6 +5115,65 @@ fn reflog_action(command: &str) -> Option<Vec<u8>> {
         action.extend_from_slice(arg.to_string_lossy().as_bytes());
     }
     Some(action)
+}
+
+fn fetch_selected(
+    repo: &transport::TransportRepository,
+    selection: transport::FetchSelection<'_>,
+    mut fetch: transport::FetchOptions<'_>,
+    options: &transport::Options,
+    porcelain: bool,
+    quiet: bool,
+    out: &mut impl Write,
+) -> Result<u8> {
+    let mut display = |result: transport::FetchOutcome| -> Result<()> {
+        if porcelain {
+            for change in result.changes {
+                use transport::FetchChangeKind;
+                let flag = match change.kind {
+                    FetchChangeKind::Created => '*',
+                    FetchChangeKind::Pruned => '-',
+                    FetchChangeKind::FastForward => ' ',
+                    FetchChangeKind::Forced => '+',
+                    FetchChangeKind::TagUpdate => 't',
+                };
+                write!(out, "{flag} {} {} ", change.old, change.new)?;
+                out.write_all(&change.name)?;
+                writeln!(out)?;
+            }
+        } else if !quiet {
+            print_fetch(out, result)?;
+        }
+        Ok(())
+    };
+    match transport::fetch_targets(repo, selection, options)? {
+        transport::FetchTargets::Single(name) => {
+            display(transport::fetch_with(repo, name, fetch, options)?)?;
+            Ok(0)
+        }
+        transport::FetchTargets::Batch(names) => {
+            if !fetch.refspecs.is_empty() || options.set_upstream {
+                return Err("group fetch cannot take refspecs or --set-upstream".into());
+            }
+            let mut failed = false;
+            for name in names {
+                match transport::fetch_with(repo, &name, fetch, options) {
+                    Ok(result) => {
+                        display(result)?;
+                        fetch.append = true;
+                    }
+                    Err(error) => {
+                        failed = true;
+                        eprintln!(
+                            "error: could not fetch {}: {error}",
+                            String::from_utf8_lossy(&name)
+                        );
+                    }
+                }
+            }
+            Ok(u8::from(failed))
+        }
+    }
 }
 
 fn print_fetch(out: &mut impl Write, result: transport::FetchOutcome) -> Result<()> {

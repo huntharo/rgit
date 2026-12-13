@@ -50,8 +50,8 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
 | `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|branch\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. `stash push [-u\|-a] [-k] [-m <msg>] -- <pathspec>...` stashes only the selected paths (see [pathspecs](#pathspecs)). |
 | `rgit ls-remote [-o <option>] [-b\|-h\|--branches\|--heads] [-t\|--tags] [--refs] [--symref] [--get-url] [--exit-code] [-q] [--sort=<key>] [<remote-or-url> [<pattern>...]]` | Advertised object IDs and ref names, followed by peeled tag IDs. An unborn HEAD has no object ID and produces no row even with `--symref`. Patterns match trailing path components with glob bytes. Sort keys are `refname`, `version:refname`/`v:refname` and `objectname`, optionally negated; the last key is primary. `--exit-code` exits 2 when nothing matches. `--get-url` prints the configured URL after one `insteadOf` rewrite without connecting. |
-| `rgit clone [-q] [--[no-]local] [-o <name>] [--server-option <option>] [--revision <rev>] [--[no-]reject-shallow] [-c <key=value>] [--shared] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--[no-]single-branch] [-b/--branch <name>] [--bare\|--mirror] [--no-checkout] [--no-hardlinks] [--reference <repo>]... [--reference-if-able <repo>]... [--dissociate] [--recurse-submodules\|--recursive] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. A mirror is bare and maps all advertised shared refs to their original names with the mirror fetch refspec. The parent directory must already exist. See [object alternates](#object-alternates-reference-clones-and-atomic-push). `--recurse-submodules` sets `submodule.active=.` and then runs `submodule update --init --recursive`; a pathspec value is not accepted. A tree with gitlinks is checked out with empty module directories. |
-| `rgit fetch [-q] [-k] [-f] [--[no-]prune] [-t\|--[no-]tags] [--[no-]write-fetch-head] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url> [<refspec>...]]` | Refresh tracking refs, import objects, write `FETCH_HEAD` and record fetch reflogs. Depth can change even when the remote tip is unchanged. |
+| `rgit clone [-q] [--[no-]local] [-o <name>] [--server-option <option>] [--revision <rev>] [--[no-]reject-shallow] [-c <key=value>] [--shared] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--[no-]single-branch] [-b/--branch <name>] [--bare\|--mirror] [--no-checkout] [--no-hardlinks] [--reference <repo>]... [--reference-if-able <repo>]... [--dissociate] [--recurse-submodules\|--recursive] [--[no-]remote-submodules] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. A mirror is bare and maps all advertised shared refs to their original names with the mirror fetch refspec. The parent directory must already exist. See [object alternates](#object-alternates-reference-clones-and-atomic-push). `--recurse-submodules` sets `submodule.active=.` and then runs `submodule update --init --recursive`; a pathspec value is not accepted. A tree with gitlinks is checked out with empty module directories. |
+| `rgit fetch [--all\|--multiple] [-a\|--append] [-q] [-k] [-f] [--[no-]prune] [-t\|--[no-]tags] [--[no-]write-fetch-head] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url> [<refspec>...]]` | Refresh tracking refs, import objects, write `FETCH_HEAD` and record fetch reflogs. Depth can change even when the remote tip is unchanged. |
 | `rgit repack [-a\|--geometric=<factor>] [-d] [-l\|--local] [-b\|--write-bitmap-index] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. With alternates, `-a` also copies reachable borrowed objects unless `-l` is given. Geometric mode folds the smallest overlapping packs and unpacked loose objects into one pack. It retains kept packs and cruft packs. Factors start at 2. Bitmap output in geometric mode requires `--write-midx`. |
 | `rgit gc [--auto] [--aggressive] [--prune=<date>\|--no-prune] [--keep-largest-pack] [-q\|--quiet] [--no-detach]` | Consolidate packs, refresh MIDX and reachability bitmaps, expire reflogs, pack refs, and update the commit-graph. |
 | `pack-refs` and `refs optimize` | Files pack tags and previously packed names by default. Support `--all`, `--[no-]prune`, `--auto`, `--[no-]include` and `--[no-]exclude`. Excluded loose overrides retain the previous packed value. Reftable compacts whole layers, with geometric suffix selection in automatic mode. Compaction honors explicit block capacity and validates restart interval bounds. The kernel encoder retains its fixed restart spacing of 16 records. |
@@ -61,7 +61,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit commit-graph verify [--shallow]` | Check every graph file's checksum, layout, generation numbers, corrected commit dates and commit metadata. `--shallow` checks only the tip layer of a chain. |
 | `rgit fsck [--[no-]dangling] [--unreachable] [--lost-found] [--name-objects] [--cache] [--no-reflogs] [--connectivity-only] [--[no-]full] [--strict] [--verbose] [--tags] [--root]` | Report corrupt, missing, unreachable and dangling objects and validate repository metadata, the commit-graph, the MIDX and reachability bitmaps. Full scans are the default. As in C Git, an absent object is missing only when reachable and not promised by an object in a `.promisor` pack; a ref naming an absent object reports `<ref>: invalid sha1 pointer`; an unreadable loose ref (`badRefContent`, status 10) or invalid loose name (`badRefName`, status 8) is reported without dropping the roots of the other refs. Blobs that a tree names `.gitmodules` (in any ASCII case) are checked as described in [upstream matrix batch 2](#upstream-matrix-batch-2-pwr-598). |
 | `rgit clean (-n\|--dry-run\|-f) [-d] [-x\|-X] [-e <pattern>...]` | Preview or remove untracked entries with explicit intent. Command-line exclusions take precedence and remain active with `-x`. Scope starts at the `-C` directory. |
-| `rgit push [--all] [--force] [--force-with-lease[=<ref>[:<expect>]]] [--[no-]force-if-includes] [--delete] [--tags] [--atomic] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. A leading `+` on a refspec forces that destination alone. Rejected or unacknowledged updates exit 1. `--atomic` updates every ref or none. |
+| `rgit push [-u\|--set-upstream] [--all\|--mirror] [--force] [--force-with-lease[=<ref>[:<expect>]]] [--[no-]force-if-includes] [--delete] [--tags] [--atomic] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. A leading `+` on a refspec forces that destination alone. Rejected or unacknowledged updates exit 1. `--atomic` updates every ref or none. |
 
 `-C` accepts one directory. A rev-parse invocation can combine queries. Other
 commands/options fail explicitly. JSON output and full Git
@@ -1493,6 +1493,26 @@ and deletion of the branch named by remote HEAD. The exception for
 `receive.advertisePushOptions` allows a local receiver to accept options
 without running receiver hooks.
 
+### Remote groups, clone selection and tracking (PWR-705)
+
+A group name selects the configured members of `remotes.<group>` in order.
+`fetch --multiple` and `remote update` accept a list of remotes and groups.
+Without names, `remote update` uses `remotes.default` when configured,
+otherwise the same remotes as `fetch --all`. Default selection honors
+`remote.<name>.skipDefaultUpdate` and `skipFetchAll`. Explicit groups and
+lists are limited to 256 members. rgit checks names and protocol policy
+before the first transfer. Remotes then publish independently. The first
+successful fetch replaces `FETCH_HEAD`, later successes append under its
+lock. `--append` retains existing entries from the start. A group cannot
+take refspecs or `--set-upstream`.
+
+`clone` infers the parent name for paths ending in `/.git` and drops
+`.bundle` on plain bundle files. Selecting one tag with `--single-branch`
+sets a forced tag-to-tag fetch mapping and leaves HEAD detached.
+With `--recurse-submodules`, `--remote-submodules` selects child remote
+tips using the same rules as `submodule update --remote`. The gitlinks in
+the parent index retain their recorded values.
+
 ### Clone selection and transport policy (PWR-693)
 
 `clone -o <name>` or `--origin=<name>` overrides `clone.defaultRemoteName`
@@ -1695,8 +1715,16 @@ Push reads ordered `push.pushOption` values. An empty value clears earlier
 ones and command-line options replace the list. `push <group>` expands
 `remotes.<group>` to named remotes and pushes independently in order.
 An error on one receiver cannot undo earlier updates. Multi-remote
-`--atomic` and mirror pushes are refused. HTTP push uses a self-contained
-pack even when `push.negotiate` is set.
+`--atomic` is refused. HTTP push uses a self-contained pack even when
+`push.negotiate` is set.
+
+`push --mirror` and `remote.<name>.mirror=true` force the sender's shared
+refs and delete advertised shared refs absent locally. Receiver HEAD
+protections still apply. Explicit mappings can target `refs/namespaces/`.
+`push -u` records branch tracking for accepted and up-to-date branch
+mappings in a single local config update after acknowledgement. A local
+config failure leaves the remote result in place. Fast-forward-only pull
+accepts `--no-rebase` and needs only a reflog identity.
 
 Push prefers the configured push remote.
 `--porcelain` prints the destination URL and tab-separated per-ref results on
@@ -2202,7 +2230,7 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `symbolic-ref [-q] [--short] [--no-recurse] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains or report only the immediate target with `--no-recurse`. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. Like Git, switching HEAD without `-m` logs an entry with an empty message when `core.logAllRefUpdates` is `always` or true, unset in a non-bare repository, or when HEAD already has a log. Without a configured identity that entry uses `rgit <rgit@localhost>`, as `switch` does. |
 | `check-ignore [-q] [-v] [-n] [--no-index] [-z] [--stdin] [--] <path>...` | Read index tracking and anchored ignore rules. Verbose output includes source, line and rule, including negated matches. |
 | `check-attr [-a] [-z] [--stdin] [--cached] [--source=<tree-ish>] [<attr>...] [--] <path>...` | Read anchored attributes with index fallback for missing files. `--cached` reads `.gitattributes` only from the index, also in bare repositories. Named attributes include unspecified values. |
-| `submodule [status] [--cached] [--recursive] [--] [<path>...]` | Report indexed gitlinks as uninitialized, clean, different or unmerged, with paths relative to the current directory. `--cached` reports and describes the recorded commit. Initialized gitdirs must live inside the nested checkout or the parent repository's anchored modules directory. |
+| `submodule [--quiet] [status] [--cached] [--recursive] [--] [<path>...]` | Report indexed gitlinks as uninitialized, clean, different or unmerged, with paths relative to the current directory. `--cached` reports and describes the recorded commit. Initialized gitdirs must live inside the nested checkout or the parent repository's anchored modules directory. |
 | `submodule init [--] [<path>...]` | Register indexed modules with `active=true` (unless a `submodule.active` pattern selects them), the resolved URL and a copied `update` strategy. Preserve existing repository-local values. |
 | `submodule sync [--recursive] [--] [<path>...]` | Refresh active module URLs and each populated child's default remote. |
 | `submodule set-url <path> <url>` | Edit the named module's URL in the worktree copy of `.gitmodules` and synchronize it if active. |

@@ -3,9 +3,8 @@
 use crate::support::Result;
 use std::{
     fs,
-    io::Write,
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
 };
 use tempfile::{TempDir, tempdir};
 
@@ -53,17 +52,13 @@ fn fixture() -> Result<TempDir> {
 
 fn compare(dir: &Path, args: &[&str], env: &[(&str, &str)], input: &[u8]) -> Result<Output> {
     let run = |program| -> Result<Output> {
-        let mut child = command(program, dir)
-            .args(args)
-            .envs(env.iter().copied())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(mut pipe) = child.stdin.take() {
-            pipe.write_all(input)?;
+        let mut cmd = command(program, dir);
+        cmd.args(args).envs(env.iter().copied());
+        if input.is_empty() {
+            return Ok(cmd.output()?);
         }
-        Ok(child.wait_with_output()?)
+        // Invalid configuration can make either CLI exit before reading stdin.
+        crate::wave6_support::pipe(&mut cmd, input)
     };
     let want = run("git")?;
     let got = run(NATIVE)?;

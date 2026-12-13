@@ -400,3 +400,114 @@ pub fn set_remote_head(
         current: Some(branch),
     })
 }
+
+pub(super) fn group_members(
+    entries: &[&crate::store::config::Entry],
+    name: &[u8],
+) -> Result<Vec<Vec<u8>>, Error> {
+    let mut members = Vec::new();
+    for entry in entries.iter().filter(|e| {
+        e.section.as_ref() == b"remotes"
+            && e.subsection.is_none()
+            && e.name.eq_ignore_ascii_case(name)
+    }) {
+        let value = entry.value.as_deref().unwrap_or_default();
+        for member in value
+            .split(u8::is_ascii_whitespace)
+            .filter(|v| !v.is_empty())
+        {
+            if members.len() >= 256 {
+                return Err(Error::Protocol("too many remote group members"));
+            }
+            members.push(member.to_vec());
+        }
+    }
+    Ok(members)
+}
+
+/// A plain fetch also accepts a literal URL. Multi-remote invocations require
+/// named remotes so a typo cannot become a filesystem path.
+pub enum FetchSelection<'a> {
+    Single(&'a [u8]),
+    Multiple(&'a [&'a [u8]]),
+    All,
+    UpdateDefault,
+}
+
+pub enum FetchTargets<'a> {
+    Single(&'a [u8]),
+    Batch(Vec<Vec<u8>>),
+}
+
+/// Expand all groups and check protocol policy before the first transfer.
+/// Only a plain single remote retains its refspec arguments.
+pub fn fetch_targets<'a>(
+    repo: &TransportRepository,
+    selection: FetchSelection<'a>,
+    options: &Options,
+) -> Result<FetchTargets<'a>, Error> {
+    let stack = super::config_stack(Some(&repo.0), options)?;
+    let entries: Vec<_> = match &stack {
+        Some(stack) => stack.iter().map(|s| &s.entry).collect(),
+        None => super::configuration(&repo.0).collect(),
+    };
+    let mut targets = Vec::new();
+    match selection {
+        FetchSelection::Single(name) => {
+            targets = group_members(&entries, name)?;
+            if targets.is_empty() {
+                return Ok(FetchTargets::Single(name));
+            }
+        }
+        FetchSelection::Multiple(names) => {
+            for name in names {
+                let group = group_members(&entries, name)?;
+                if group.is_empty() {
+                    targets.push(name.to_vec());
+                } else {
+                    targets.extend(group);
+                }
+                if targets.len() > 256 {
+                    return Err(Error::Protocol("too many fetch targets"));
+                }
+            }
+        }
+        FetchSelection::UpdateDefault | FetchSelection::All => {
+            if matches!(selection, FetchSelection::UpdateDefault) {
+                targets = group_members(&entries, b"default")?;
+            }
+            if targets.is_empty() {
+                let mut seen = BTreeSet::new();
+                let mut skipped = BTreeMap::new();
+                for &entry in &entries {
+                    let Some(name) = entry.subsection.as_deref() else {
+                        continue;
+                    };
+                    if entry.section.as_ref() != b"remote" {
+                        continue;
+                    }
+                    match entry.name.as_slice() {
+                        b"url" if seen.insert(name) => targets.push(name.to_vec()),
+                        b"skipdefaultupdate" | b"skipfetchall" => {
+                            skipped.insert(name, crate::store::config::boolean(entry)?);
+                        }
+                        _ => {}
+                    }
+                }
+                targets.retain(|name| skipped.get(name.as_slice()) != Some(&true));
+            }
+        }
+    }
+    for name in &targets {
+        if !entries.iter().any(|e| {
+            e.section.as_ref() == b"remote"
+                && e.name == b"url"
+                && e.subsection.as_deref() == Some(name)
+        }) {
+            return Err(Error::Protocol("no such remote or remote group"));
+        }
+        super::approve(Some(&repo.0), name, super::SshService::Upload, options)?;
+        tracking_specs(&repo.0, name)?;
+    }
+    Ok(FetchTargets::Batch(targets))
+}

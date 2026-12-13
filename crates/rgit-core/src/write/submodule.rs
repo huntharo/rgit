@@ -561,7 +561,7 @@ impl Repository {
                 let existing = absorbed_child(&roots, &module)?;
                 let id = match existing {
                     Some(repo) => {
-                        if origin(&repo) != Some(module.url.as_slice()) {
+                        if !same_module_origin(&repo, &module.url, roots.wt.display_path())? {
                             return Err(changed(path));
                         }
                         repo.inner.head_id()?.ok_or_else(|| changed(path))?.into()
@@ -1117,6 +1117,33 @@ fn origin(repo: &Repository) -> Option<&[u8]> {
         .as_deref()
 }
 
+// A standalone clone made from the superproject can retain the absolute
+// spelling "<worktree>/../child". Registration resolves the same relative
+// URL against the parent. Only collapse leading parents of the known root:
+// a later "dir/.." could cross a symlink and name a different repository.
+fn same_module_origin(repo: &Repository, expected: &[u8], worktree: &Path) -> Result<bool, Error> {
+    let Some(stored) = origin(repo) else {
+        return Ok(false);
+    };
+    if stored == expected {
+        return Ok(true);
+    }
+    let path = bytes_path(stored)?;
+    let Ok(relative) = path.strip_prefix(worktree) else {
+        return Ok(false);
+    };
+    use std::path::Component;
+    if !worktree.is_absolute()
+        || relative
+            .components()
+            .skip_while(|part| matches!(part, Component::ParentDir))
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Ok(false);
+    }
+    Ok(lexical_absolute(path)? == bytes_path(expected)?)
+}
+
 fn resolve_url(repo: &Repository, raw: &[u8], relative_to_origin: bool) -> Result<Vec<u8>, Error> {
     validate_url(raw)?;
     let wt = repo
@@ -1422,7 +1449,7 @@ fn materialize(
             inner: store::Repository::open_submodule(git, wt.clone())?,
         };
         if repo.object_hash() != parent.object_hash()
-            || origin(&repo) != Some(module.url.as_slice())
+            || !same_module_origin(&repo, &module.url, roots.wt.display_path())?
         {
             return Err(changed(&module.name));
         }

@@ -37,6 +37,40 @@ enum TrackingResolution {
 }
 
 impl crate::Repository {
+    /// A push can track several branches, including ones other than HEAD.
+    /// Commit the successful mappings together under one config lock.
+    pub(crate) fn record_push_upstreams(
+        &self,
+        remote: &[u8],
+        branches: &std::collections::BTreeMap<&[u8], &[u8]>,
+    ) -> Result<(), Error> {
+        super::config::edit_at(
+            self.inner.shared(),
+            |config| {
+                let mut edits = Vec::new();
+                for (entry, range) in config.entries().iter().zip(&config.variables) {
+                    if entry.section.as_ref() == b"branch"
+                        && entry
+                            .subsection
+                            .as_deref()
+                            .is_some_and(|name| branches.contains_key(name))
+                        && matches!(entry.name.as_slice(), b"remote" | b"merge")
+                    {
+                        edits.push((range.clone(), Vec::new()));
+                    }
+                }
+                let mut sections = Vec::new();
+                for (&branch, &source) in branches {
+                    sections.extend(tracking_section(branch, remote, source)?);
+                }
+                edits.push(append(config, sections));
+                Ok((edits, ()))
+            },
+            |()| Ok(()),
+        )?;
+        Ok(())
+    }
+
     /// Fetch records the advertised source even when the named remote
     /// has no tracking destination for it.
     pub(crate) fn record_fetch_upstream(
@@ -346,6 +380,17 @@ impl LocalRepository {
     }
 }
 
+fn tracking_section(branch: &[u8], remote: &[u8], source: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut section = header(b"branch", Some(branch))?;
+    for (key, value) in [(b"remote".as_slice(), remote), (b"merge", source)] {
+        section.push(b'\n');
+        section.push(b'\t');
+        section.extend_from_slice(&assignment(key, value)?);
+    }
+    section.push(b'\n');
+    Ok(section)
+}
+
 pub(super) fn tracking_edits(
     config: &Config,
     branch: &[u8],
@@ -361,16 +406,7 @@ pub(super) fn tracking_edits(
         }
     }
     if let Some(tracking) = tracking {
-        let mut section = header(b"branch", Some(branch))?;
-        for (key, value) in [
-            (b"remote".as_slice(), &tracking.remote),
-            (b"merge", &tracking.source),
-        ] {
-            section.push(b'\n');
-            section.push(b'\t');
-            section.extend_from_slice(&assignment(key, value)?);
-        }
-        section.push(b'\n');
+        let section = tracking_section(branch, &tracking.remote, &tracking.source)?;
         edits.push(append(config, section));
     }
     Ok(edits)

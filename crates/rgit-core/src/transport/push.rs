@@ -56,6 +56,8 @@ pub enum PushSubmodules {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PushOptions<'a> {
     pub all: bool,
+    pub mirror: bool,
+    pub set_upstream: bool,
     pub send_pack: bool,
     pub force_if_includes: Option<bool>,
     pub signed: Option<&'a str>,
@@ -129,23 +131,7 @@ pub fn push_group(
         Some(stack) => stack.iter().map(|s| &s.entry).collect(),
         None => super::configuration(&repo.0).collect(),
     };
-    let mut members = Vec::new();
-    for entry in entries.iter().filter(|e| {
-        e.section.as_ref() == b"remotes"
-            && e.subsection.is_none()
-            && e.name.eq_ignore_ascii_case(name)
-    }) {
-        let value = entry.value.as_deref().unwrap_or_default();
-        for member in value
-            .split(u8::is_ascii_whitespace)
-            .filter(|v| !v.is_empty())
-        {
-            if members.len() >= 256 {
-                return Err(Error::Protocol("too many push group members"));
-            }
-            members.push(member.to_vec());
-        }
-    }
+    let members = super::remote::group_members(&entries, name)?;
     for member in &members {
         if approve(Some(&repo.0), member, super::SshService::Receive, options)?
             .named
@@ -245,13 +231,17 @@ fn push_raw(
         .or_else(|| config(b"remote", None, b"pushdefault"))
         .or_else(|| short.and_then(|name| config(b"branch", Some(name), b"remote")))
         .unwrap_or(b"origin");
-    if !push.send_pack
-        && setting(b"remote", Some(remote), b"mirror")
-            .map(crate::store::config::boolean)
-            .transpose()?
-            .unwrap_or(false)
-    {
-        return Err(Error::Protocol("mirror pushes are unsupported"));
+    let mirror = push.mirror
+        || (!push.send_pack
+            && depth == 0
+            && setting(b"remote", Some(remote), b"mirror")
+                .map(crate::store::config::boolean)
+                .transpose()?
+                .unwrap_or(false));
+    if mirror && (push.all || push.tags || !refspecs.is_empty() || push.send_pack) {
+        return Err(Error::Protocol(
+            "mirror conflicts with explicit push selections",
+        ));
     }
     let remote_name = remote;
     let super::Approved {
@@ -268,6 +258,11 @@ fn push_raw(
     super::quarantine::check_store(repo)?;
     let tracking = named
         .as_deref()
+        // A mirror clone maps every ref to itself. A regular repository
+        // using --mirror still updates its usual remote-tracking branches.
+        .filter(|name| {
+            !(mirror && config(b"remote", Some(name), b"fetch") == Some(b"+refs/*:refs/*"))
+        })
         .map(|name| tracking_specs(repo, name))
         .transpose()?
         .unwrap_or_default();
@@ -284,6 +279,7 @@ fn push_raw(
     let mut reader = ReadSession::new(&db);
     let mut mappings = refspecs.to_vec();
     if mappings.is_empty()
+        && !mirror
         && !push.all
         && !push.tags
         && !push.send_pack
@@ -318,7 +314,13 @@ fn push_raw(
             "--all cannot be combined with refspecs or tags",
         ));
     }
-    if mappings.is_empty() && !push.tags {
+    if mirror {
+        for (name, &id) in &local {
+            if name.starts_with(b"refs/") && !crate::store::refs::is_per_worktree(name) {
+                specs.insert(name.clone(), id);
+            }
+        }
+    } else if mappings.is_empty() && !push.tags {
         let mode = if push.send_pack {
             b"matching".as_slice()
         } else {
@@ -443,7 +445,9 @@ fn push_raw(
             }
             id
         };
-        if (options.pre_push.is_some() || push.porcelain || includes) && !spec.source.is_empty() {
+        if (options.pre_push.is_some() || push.porcelain || includes || push.set_upstream)
+            && !spec.source.is_empty()
+        {
             // Prefer a resolved source ref, but preserve revision expressions.
             let source = [b"refs/heads/".as_slice(), b"refs/tags/"]
                 .into_iter()
@@ -497,6 +501,21 @@ fn push_raw(
             return Err(rgit_kernel::transport::Refusal::Signing.into());
         }
         let mut specs = specs.clone();
+        if mirror {
+            // Only delete names observed in the same advertisement as the
+            // expected old IDs. HEAD and per-worktree refs are never mirrored.
+            for name in remote.keys() {
+                if name.starts_with(b"refs/") && !crate::store::refs::is_per_worktree(name) {
+                    if validate_refname(name).is_err() {
+                        return Err(Error::Protocol("invalid advertised mirror ref"));
+                    }
+                    specs.entry(name.clone()).or_insert(null);
+                }
+            }
+            if specs.len() > wire::MAX_REFS {
+                return Err(Error::Protocol("mirror exceeds the ref limit"));
+            }
+        }
         if matching {
             specs.retain(|name, _| remote.contains_key(name));
             if specs.is_empty() {
@@ -542,7 +561,7 @@ fn push_raw(
             advertisement,
             &specs,
             &leases,
-            push.force,
+            push.force || mirror,
             &forced,
             cancel,
         )?;
@@ -624,7 +643,7 @@ fn push_raw(
                 let old = remote.get(name).copied().unwrap_or(null);
                 let range = !new.is_null() && !old.is_null() && !statuses.contains_key(name);
                 let forced_update = range
-                    && (push.force || forced.contains(name) || leases.contains_key(name))
+                    && (mirror || push.force || forced.contains(name) || leases.contains_key(name))
                     && non_fast_forward(repo, name, old, new)?.is_some();
                 reports.push(PushReport {
                     source: if new.is_null() {
@@ -715,6 +734,7 @@ fn push_raw(
         Err(error) => return cancel.finish(Err(error)),
     };
     let mut edits = BTreeMap::new();
+    let mut upstreams = BTreeMap::new();
     for (dest, &new) in &specs {
         let status = statuses
             .remove(dest)
@@ -740,6 +760,22 @@ fn push_raw(
                 );
             }
         }
+        if push.set_upstream
+            && !push.dry_run
+            && !new.is_null()
+            && matches!(status, PushStatus::Accepted | PushStatus::UpToDate)
+            && dest.starts_with(b"refs/heads/")
+        {
+            let source = match push_sources.get(dest).map(Vec::as_slice) {
+                Some(b"HEAD") => branch.as_deref(),
+                Some(name) => Some(name),
+                None if mirror => Some(dest.as_slice()),
+                None => None,
+            };
+            if let Some(name) = source.and_then(|name| name.strip_prefix(b"refs/heads/")) {
+                upstreams.insert(name, dest.as_slice());
+            }
+        }
         statuses.insert(dest.clone(), status);
     }
     reports.sort_by_key(|report| match statuses[&report.destination] {
@@ -753,6 +789,15 @@ fn push_raw(
         repo.publish_transport_refs(&edits.into_values().collect::<Vec<_>>(), false, || Ok(()))
             .err()
     };
+    let tracking_error = tracking_error.or_else(|| {
+        if upstreams.is_empty() {
+            None
+        } else {
+            repo.record_push_upstreams(remote_name, &upstreams)
+                .err()
+                .map(Error::from)
+        }
+    });
     Ok(PushOutcome {
         url,
         reports,
@@ -842,11 +887,13 @@ fn destination(local: &BTreeMap<Vec<u8>, ObjectId>, name: &[u8]) -> Result<Vec<u
             _ => branch,
         }
     };
-    if !(full.starts_with(b"refs/heads/") || full.starts_with(b"refs/tags/"))
+    if !(full.starts_with(b"refs/heads/")
+        || full.starts_with(b"refs/tags/")
+        || full.starts_with(b"refs/namespaces/"))
         || validate_refname(&full).is_err()
     {
         return Err(Error::Protocol(
-            "push destination must name a branch or tag",
+            "push destination must name a branch, tag or namespaced ref",
         ));
     }
     Ok(full)

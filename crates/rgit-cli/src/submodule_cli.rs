@@ -45,6 +45,9 @@ pub(crate) struct SubmoduleArgs {
     /// Only print error messages.
     #[arg(short, long, global = true)]
     quiet: bool,
+    /// Show the recorded gitlinks.
+    #[arg(long)]
+    cached: bool,
     #[command(subcommand)]
     action: Option<Submodule>,
 }
@@ -190,11 +193,21 @@ pub(crate) fn run(
         }
         Ok(0)
     };
+    let mut sink = std::io::sink();
+    let status_out: &mut dyn Write = if args.quiet { &mut sink } else { out };
     match &args.action {
-        None => status(&repo, &prefix, &StatusArgs::default(), &[], out, err),
+        None => status(&repo, &prefix, false, args.cached, &[], status_out, err),
         Some(Submodule::Status(status_args)) => {
             let selected = paths(&status_args.paths)?;
-            status(&repo, &prefix, status_args, &selected, out, err)
+            status(
+                &repo,
+                &prefix,
+                status_args.recursive,
+                args.cached || status_args.cached,
+                &selected,
+                status_out,
+                err,
+            )
         }
         Some(Submodule::Summary {
             cached,
@@ -216,7 +229,7 @@ pub(crate) fn run(
             selected.extend(paths(specs)?);
             for row in repo.submodule_summary(
                 rev,
-                *cached,
+                *cached || args.cached,
                 *files,
                 &selected,
                 limit.and_then(|n| usize::try_from(n).ok()),
@@ -379,12 +392,13 @@ pub(crate) fn run(
 fn status(
     repo: &Repository,
     prefix: &[u8],
-    args: &StatusArgs,
+    recursive: bool,
+    cached: bool,
     selected: &[Vec<u8>],
-    out: &mut impl Write,
+    out: &mut dyn Write,
     err: &mut impl Write,
 ) -> Result<u8> {
-    let rows = repo.submodule_status_with(args.recursive, args.cached)?;
+    let rows = repo.submodule_status_with(recursive, cached)?;
     let chosen = |path: &[u8]| {
         selected.is_empty()
             || selected.iter().any(|spec| {
