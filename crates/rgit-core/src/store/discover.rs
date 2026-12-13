@@ -273,7 +273,9 @@ impl Repository {
                 let git = Anchor::open(&target, Root::GitDir)?;
                 return Ok(Some((git, Some(candidate))));
             }
-            Some(_) => return Err(Error::Unsupported("non-regular .git entry")),
+            Some(Kind::Symlink | Kind::Other) => {
+                return Err(Error::Unsupported("non-regular .git entry"));
+            }
             None => {}
         }
         if candidate.lstat(b"HEAD")?.is_some()
@@ -496,6 +498,12 @@ impl Repository {
         self.worktree.as_ref().map(Anchor::display_path)
     }
 
+    // Reuse one anchored fixture across the in-memory transport policy table.
+    #[cfg(test)]
+    pub(crate) fn set_test_config(&mut self, entries: Vec<super::config::Entry>) {
+        self.config = Arc::new(Config::from_entries(entries));
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -576,7 +584,7 @@ pub fn resolve_git_dir(directory: &Path, argument: &Path) -> Result<PathBuf, Err
                 (target.clone(), target)
             }
             Some(Kind::Dir) => (path.clone(), argument.to_owned()),
-            _ => return Err(invalid()),
+            Some(Kind::Symlink | Kind::Other) | None => return Err(invalid()),
         }
     } else {
         (path.clone(), argument.to_owned())
@@ -603,4 +611,77 @@ fn valid_head(git: &Anchor) -> Result<bool, Error> {
     Ok(head
         .get(..40)
         .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)))
+}
+
+#[cfg(test)]
+mod boundary_policy_matrix_audit {
+    use super::*;
+
+    #[test]
+    fn protected_directories_require_exact_roots_or_strict_descendants() -> Result<(), crate::Error>
+    {
+        let tmp = tempfile::tempdir()?;
+        let parent = tmp.path().join("repo");
+        let child = parent.join("child");
+        let sibling = tmp.path().join("repo-other");
+        std::fs::create_dir_all(&child)?;
+        std::fs::create_dir(&sibling)?;
+        for (path, exact, descendant) in [
+            (&parent, true, false),
+            (&child, false, true),
+            (&sibling, false, false),
+        ] {
+            let root = Anchor::open(path, Root::Worktree)?;
+            for (entry, allowed) in [
+                (parent.clone(), exact),
+                (parent.join("*"), descendant),
+                (PathBuf::from("*"), true),
+                (PathBuf::from("repo"), false),
+            ] {
+                assert_eq!(protected_directory(&root, &[entry]), allowed, "{path:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_transport_refuses_gitdir_pointers_before_resolution() -> Result<(), crate::Error> {
+        let tmp = tempfile::tempdir()?;
+        std::fs::write(tmp.path().join(".git"), b"gitdir: missing\n")?;
+        assert!(matches!(
+            Repository::open_transport(tmp.path()),
+            Err(Error::Unsupported("local transport repository pointer"))
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_fifo_leaves_are_never_regular_metadata() -> Result<(), crate::Error> {
+        let tmp = tempfile::tempdir()?;
+        let root = Anchor::open(tmp.path(), Root::Worktree)?;
+        let leaf = tmp.path().join(".git");
+        std::fs::write(tmp.path().join("outside"), b"sentinel")?;
+        for kind in [Kind::Symlink, Kind::Other] {
+            if kind == Kind::Symlink {
+                std::os::unix::fs::symlink("outside", &leaf)?;
+            } else {
+                assert!(
+                    std::process::Command::new("mkfifo")
+                        .arg(&leaf)
+                        .status()?
+                        .success()
+                );
+            }
+            assert_eq!(root.lstat(b".git")?.map(|meta| meta.kind), Some(kind));
+            assert!(root.open_read(b".git").is_err());
+            assert!(matches!(
+                Repository::open_transport(tmp.path()),
+                Err(Error::Unsupported("non-regular .git entry"))
+            ));
+            assert_eq!(std::fs::read(tmp.path().join("outside"))?, b"sentinel");
+            std::fs::remove_file(&leaf)?;
+        }
+        Ok(())
+    }
 }

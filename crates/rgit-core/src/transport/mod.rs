@@ -1,5 +1,7 @@
 //! Smart Git transport. Only approved endpoints reach a client.
 
+#[cfg(test)]
+mod boundary_policy_matrix_audit;
 mod bundle_uri;
 mod client;
 pub use client::tls_initializations;
@@ -119,7 +121,17 @@ impl std::error::Error for Error {
             Self::Io(error) => Some(error),
             Self::Store(error) => Some(error.as_ref()),
             Self::Repository(error) | Self::InvalidSparseFilter(error) => Some(error.as_ref()),
-            _ => None,
+            Self::Refused(_)
+            | Self::Protocol(_)
+            | Self::Rejected(_)
+            | Self::InvalidFilter
+            | Self::FilterUnsupported
+            | Self::PromisorUnavailable
+            | Self::InvalidBundleUri
+            | Self::Framing(_)
+            | Self::BundleChanged
+            | Self::HttpStatus(_)
+            | Self::Cancelled => None,
         }
     }
 }
@@ -656,8 +668,9 @@ fn approve_all(
                 rewritten = policy::rewrite(raw, &general)?;
             }
             let endpoint = rewritten.as_deref().unwrap_or(raw);
-            let external_ssh = check_endpoint(endpoint, options)?;
-            check_protocol(&entries, endpoint, push)?;
+            let class = protocol_class(endpoint)?;
+            let external_ssh = check_environment(class, options)?;
+            check_protocol(&entries, endpoint, class, push)?;
             let named = named.then(|| remote.to_vec());
             let (explicit, key): (_, &[u8]) = match service {
                 SshService::Upload => (options.upload_pack.as_ref(), b"uploadpack"),
@@ -739,12 +752,25 @@ fn approve_all(
                         Refusal::NetworkOverride
                             if entry.section.as_ref() == b"protocol" && setting.protected() => {}
                         Refusal::ExternalSsh if entry.subsection.is_none() => {}
-                        _ if matches!(
-                            setting.scope,
-                            crate::store::config_stack::Scope::System
-                                | crate::store::config_stack::Scope::Global
-                        ) => {}
-                        _ => return Err(reason.into()),
+                        Refusal::RemoteHelper
+                        | Refusal::Filter
+                        | Refusal::NetworkOverride
+                        | Refusal::ExternalSsh
+                        | Refusal::AskPass
+                        | Refusal::FsMonitor
+                        | Refusal::Signing => {
+                            use crate::store::config_stack::Scope;
+                            if !setting.protected()
+                                || !matches!(setting.scope, Scope::System | Scope::Global)
+                            {
+                                return Err(reason.into());
+                            }
+                        }
+                        Refusal::InvalidUrl
+                        | Refusal::UnsupportedScheme
+                        | Refusal::ProtocolPolicy
+                        | Refusal::Allocation
+                        | Refusal::UntrustedRepository => return Err(reason.into()),
                     }
                 }
             } else if let Some(repo) = repo {
@@ -759,20 +785,15 @@ fn approve_all(
         .collect()
 }
 
-/// The name Git's `protocol.<name>.allow` uses for an approved endpoint.
-fn protocol_name(endpoint: &[u8]) -> Result<&'static str, Error> {
+/// Local paths use the file policy. SCP spellings and SSH aliases use SSH.
+fn protocol_class(endpoint: &[u8]) -> Result<Option<policy::Scheme>, Error> {
     if local::path(endpoint)?.is_some() {
-        return Ok("file");
+        Ok(None)
+    } else if ssh::is_ssh(endpoint) {
+        Ok(Some(policy::Scheme::Ssh))
+    } else {
+        Ok(Some(policy::scheme(endpoint)?))
     }
-    if ssh::is_ssh(endpoint) {
-        return Ok("ssh");
-    }
-    Ok(match policy::scheme(endpoint)? {
-        policy::Scheme::Http => "http",
-        policy::Scheme::Https => "https",
-        policy::Scheme::Ssh => "ssh",
-        policy::Scheme::Git => "git",
-    })
 }
 
 /// Apply Git's protocol allow policy to a transport that a submodule
@@ -786,21 +807,22 @@ pub(crate) fn submodule_protocol(
     endpoint: &[u8],
     options: &Options,
 ) -> Result<(), Error> {
-    let name = protocol_name(endpoint)?;
+    let class = protocol_class(endpoint)?;
+    let name = policy::protocol_name(class);
     let denied = || {
-        Error::Protocol(match name {
-            "file" => "transport 'file' not allowed for a submodule",
-            "http" => "transport 'http' not allowed for a submodule",
-            "https" => "transport 'https' not allowed for a submodule",
-            "git" => "transport 'git' not allowed for a submodule",
-            _ => "transport 'ssh' not allowed for a submodule",
+        Error::Protocol(match class {
+            None => "transport 'file' not allowed for a submodule",
+            Some(policy::Scheme::Http) => "transport 'http' not allowed for a submodule",
+            Some(policy::Scheme::Https) => "transport 'https' not allowed for a submodule",
+            Some(policy::Scheme::Git) => "transport 'git' not allowed for a submodule",
+            Some(policy::Scheme::Ssh) => "transport 'ssh' not allowed for a submodule",
         })
     };
     if let Some(list) = crate::environment::var_os("GIT_ALLOW_PROTOCOL") {
         let allowed = list
             .as_encoded_bytes()
             .split(|&byte| byte == b':')
-            .any(|entry| entry == name.as_bytes());
+            .any(|entry| entry == name);
         return if allowed { Ok(()) } else { Err(denied()) };
     }
     let mut specific = None;
@@ -812,14 +834,14 @@ pub(crate) fn submodule_protocol(
                 continue;
             }
             match entry.subsection.as_deref() {
-                Some(scheme) if scheme == name.as_bytes() => specific = Some(entry.value.clone()),
+                Some(scheme) if scheme == name => specific = Some(entry.value.clone()),
                 None => general = Some(entry.value.clone()),
                 Some(_) => {}
             }
         }
     }
     match specific.or(general) {
-        None if name == "file" => Err(denied()),
+        None if class.is_none() => Err(denied()),
         None => Ok(()),
         Some(Some(value)) if value == b"always" => Ok(()),
         Some(Some(value)) if value == b"never" || value == b"user" => Err(denied()),
@@ -833,17 +855,22 @@ pub(crate) fn submodule_protocol(
 fn check_protocol(
     entries: &[&crate::store::config::Entry],
     endpoint: &[u8],
+    class: Option<policy::Scheme>,
     push: bool,
 ) -> Result<(), Error> {
-    let class = if local::path(endpoint)?.is_some() {
-        None
-    } else if ssh::is_ssh(endpoint) {
-        Some(policy::Scheme::Ssh)
-    } else {
-        Some(policy::scheme(endpoint)?)
-    };
     if push && class.is_some_and(|scheme| !policy::may_push(scheme)) {
         return Err(Error::Protocol("the git:// transport is read-only"));
+    }
+    // Validate the whole push list before opening even the first peer.
+    // local::path has already parsed local and SSH endpoints.
+    match class {
+        Some(policy::Scheme::Http | policy::Scheme::Https) => {
+            client::http_uri(endpoint)?;
+        }
+        Some(policy::Scheme::Git) => {
+            daemon::Target::parse(endpoint)?;
+        }
+        Some(policy::Scheme::Ssh) | None => {}
     }
     let name = policy::protocol_name(class);
     if let Some(list) = crate::environment::var_os("GIT_ALLOW_PROTOCOL") {
@@ -888,9 +915,8 @@ fn check_protocol(
     }
 }
 
-fn check_endpoint(url: &[u8], options: &Options) -> Result<bool, Error> {
-    let is_network = local::path(url)?.is_none();
-    let external_ssh = is_network && ssh::is_ssh(url) && options.ssh_runner.is_some();
+fn check_environment(class: Option<policy::Scheme>, options: &Options) -> Result<bool, Error> {
+    let external_ssh = class == Some(policy::Scheme::Ssh) && options.ssh_runner.is_some();
     if crate::environment::var_os("GIT_PROXY_COMMAND").is_some()
         || (!external_ssh
             && ["GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT"]
@@ -942,6 +968,14 @@ fn config_refusal(entry: &crate::store::config::Entry) -> Option<Refusal> {
                 .any(|v| value.eq_ignore_ascii_case(v))
     });
     if entry.section.as_ref() == b"core" && entry.name == b"gitproxy" && !disabled {
+        return Some(Refusal::NetworkOverride);
+    }
+    // Only protected configuration may grant unconditional transport access.
+    // Keep local restrictions (never/user) in check_protocol.
+    if entry.section.as_ref() == b"protocol"
+        && entry.name == b"allow"
+        && entry.value.as_deref() == Some(b"always")
+    {
         return Some(Refusal::NetworkOverride);
     }
     policy::config_refusal(&entry.section, &entry.name, disabled)
