@@ -120,3 +120,47 @@ jobs:
           path: target/anneal-receipts/*.json
           if-no-files-found: ignore
           retention-days: 7
+
+  # Stable, version-independent checkpoint covering both MIR verification and
+  # every mutation shard. `always()` is required so a failed upstream job
+  # reaches this job and cannot turn a required check into a skip.
+  anneal-result:
+    name: Anneal
+    runs-on: ubuntu-latest
+    needs: [verify, mutations]
+    if: always()
+    timeout-minutes: 5
+    steps:
+      - name: Require kernel MIR verification and every mutation shard
+        env:
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          RUN_MUTATIONS: ${{ needs.verify.outputs.run }}
+          MUTATIONS_RESULT: ${{ needs.mutations.result }}
+        run: |
+          set -euo pipefail
+
+          say() {
+            echo "$1"
+            echo "$1" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          status=0
+          say "### Anneal checkpoint"
+          if [[ "$VERIFY_RESULT" == "success" ]]; then
+            say "- PASS \`Verify kernel MIR\` ($VERIFY_RESULT)"
+          else
+            say "- FAIL \`Verify kernel MIR\` ($VERIFY_RESULT)"
+            echo "::error::Verify kernel MIR did not succeed ($VERIFY_RESULT)."
+            status=1
+          fi
+
+          if [[ "$VERIFY_RESULT" == "success" && "$RUN_MUTATIONS" != "true" && "$MUTATIONS_RESULT" == "skipped" ]]; then
+            say "- SKIP \`Reject kernel mutations\` (no Anneal inputs changed)"
+          elif [[ "$VERIFY_RESULT" == "success" && "$MUTATIONS_RESULT" == "success" ]]; then
+            say "- PASS \`Reject kernel mutations\` ($MUTATIONS_RESULT)"
+          else
+            say "- FAIL \`Reject kernel mutations\` (verify=$VERIFY_RESULT, run=$RUN_MUTATIONS, mutations=$MUTATIONS_RESULT)"
+            echo "::error::Reject kernel mutations did not succeed (verify=$VERIFY_RESULT, run=$RUN_MUTATIONS, mutations=$MUTATIONS_RESULT)."
+            status=1
+          fi
+          exit "$status"
