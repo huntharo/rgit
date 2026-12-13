@@ -6,7 +6,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap},
     ffi::OsString,
-    io::{self, Read, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -203,7 +203,7 @@ fn identity_name(
     settings: &[rgit_core::store::config_stack::Setting],
     role: &str,
 ) -> Result<Vec<u8>> {
-    if let Some(value) = std::env::var_os(format!("GIT_{role}_NAME")) {
+    if let Some(value) = rgit_core::environment::var_os(format!("GIT_{role}_NAME")) {
         return Ok(os_bytes(&value)?.to_vec());
     }
     Ok(external_git::setting(settings, b"user", None, b"name")
@@ -450,7 +450,7 @@ fn fmt_merge_msg(
     let repo = Repository::discover_history(directory)?;
     let input = match &args.file {
         Some(path) => read_bounded(std::fs::File::open(directory.join(path))?, "merge input")?,
-        None => read_bounded(io::stdin().lock(), "merge input")?,
+        None => read_bounded(crate::runner::stdin(), "merge input")?,
     };
     let settings = external_git::settings(directory, Some(&repo), overrides)?;
     let limit = merge_log_limit(&settings, args.log, args.no_log)?;
@@ -1167,12 +1167,12 @@ fn request_pull(
             .then(Vec::new),
     };
     let status = if found.is_none() {
-        eprintln!(
+        diagnostic!(
             "warn: No match for commit {end} found at {}",
             BStr::new(url)
         );
         let pushed = remote_end.as_deref().unwrap_or(b"HEAD");
-        eprintln!(
+        diagnostic!(
             "warn: Are you sure you pushed '{}' there?",
             BStr::new(pushed)
         );

@@ -157,6 +157,7 @@ pub mod bundle;
 pub mod check_meta;
 pub mod cherry;
 pub mod describe;
+pub mod environment;
 pub mod filter;
 pub mod fsmonitor;
 

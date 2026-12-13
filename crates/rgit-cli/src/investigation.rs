@@ -278,7 +278,7 @@ fn reflog(
             return Ok(0);
         }
         [verb, ..] if verb == "exists" || verb == "write" => {
-            eprintln!(
+            diagnostic!(
                 "error: wrong number of arguments for reflog {}",
                 verb.to_string_lossy()
             );
@@ -356,13 +356,13 @@ fn expire_reflogs(
             return Err("expiry policy cannot be used with reflog delete".into());
         }
         if names.is_empty() {
-            eprintln!("error: no reflog specified to delete");
+            diagnostic!("error: no reflog specified to delete");
             return Ok(255);
         }
         let mut selectors = Vec::new();
         for name in names {
             let Some((reference, ordinal)) = reflog_selector(name) else {
-                eprintln!("error: not a reflog: {name}");
+                diagnostic!("error: not a reflog: {name}");
                 return Ok(255);
             };
             selectors.push((name, reference, ordinal));
@@ -371,7 +371,7 @@ fn expire_reflogs(
             match repo.delete_reflog_entry(reference, ordinal, &options) {
                 Ok(rows) => decisions.extend(rows),
                 Err(rgit_core::Error::InvalidRefName(_)) => {
-                    eprintln!("error: no reflog for '{name}'");
+                    diagnostic!("error: no reflog for '{name}'");
                     return Ok(255);
                 }
                 Err(error) => return Err(error.into()),
@@ -599,7 +599,7 @@ fn bundle(directory: &Path, out: &mut impl Write, command: &BundleCommand) -> Re
         BundleCommand::Verify { file, quiet } => {
             let repo = Repository::discover_history(directory)?;
             let header = repo.verify_bundle(File::open(directory.join(file))?)?;
-            eprintln!("{} is okay", file.display());
+            diagnostic!("{} is okay", file.display());
             if *quiet {
                 return Ok(0);
             }
@@ -711,7 +711,7 @@ fn bisect(
         BisectCommand::Terms(args) => {
             let terms = match repo.bisect_terms() {
                 Err(rgit_core::Error::UnsupportedCapability("no bisect terms defined")) => {
-                    eprintln!("error: no terms defined");
+                    diagnostic!("error: no terms defined");
                     return Ok(1);
                 }
                 other => other?,
@@ -770,7 +770,7 @@ fn print_bisect(repo: &Repository, out: &mut impl Write, outcome: BisectOutcome)
             return Ok(2);
         }
         BisectOutcome::Stopped(code) => {
-            eprintln!("error: bisect run stopped with exit code {code}");
+            diagnostic!("error: bisect run stopped with exit code {code}");
             return Ok(if code >= 128 {
                 (code as u8).wrapping_neg()
             } else {

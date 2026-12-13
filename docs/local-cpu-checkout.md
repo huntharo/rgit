@@ -127,6 +127,28 @@ RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N \
 - Linkers briefly run outside the jobserver; leaving at least two spare CPUs on
   the host absorbs those bursts without starving the OS.
 
+## Choosing a CLI test runner
+
+Use `support::rgit` for local built-ins and `support::same` for comparisons
+with C Git. They normally run the Rust CLI in the test thread. C Git still
+runs as a separate process. For a fixture with piped input, pass its command
+builder and bytes to `support::in_process`. It reads the explicit cwd,
+arguments, and environment changes. It cannot infer `env_clear` or stdio
+redirection. The runner treats both streams as pipes and scopes configuration,
+input, diagnostics, pathspecs and quoting to the invocation.
+
+Use `support::rgit_subprocess` or a real command builder for external
+programs (including configured hooks, filters and editors), transport,
+terminal handling, failpoints, process ancestry and executable smoke tests.
+Choose the runner before invoking a command. Retrying after an error could
+repeat a write.
+
+The parser and command size tests live in the library target. With a focused
+checkout and the caps above, run
+`RUST_MIN_STACK=2097152 cargo test -p rgit-cli --lib --bin rgit --locked`.
+Use `cargo test -p rgit-cli --test cli_suite in_process_runner --locked`
+for differential and concurrency checks.
+
 ## Automatic budget enforcement in repo scripts
 
 Outside CI (`CI` unset, `"0"`, or `"false"`), `scripts/run-ci-shard.py`

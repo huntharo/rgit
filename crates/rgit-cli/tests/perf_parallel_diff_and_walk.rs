@@ -278,7 +278,7 @@ fn process_filter_runs_in_one_ordered_session() -> Result {
     let log = root.join(".git/packets");
     for args in [DIFF, STATUS] {
         fs::write(&log, "")?;
-        let out = rgit(root, args)?;
+        let out = crate::support::rgit_subprocess(root, args)?;
         assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
         let events = fs::read_to_string(&log)?;
         assert_eq!(events.matches("start:").count(), 1, "{events}");

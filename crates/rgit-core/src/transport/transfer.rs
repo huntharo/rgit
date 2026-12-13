@@ -927,7 +927,7 @@ struct LogPlan<'a> {
 /// Reflog identity: committer environment, then repository configuration.
 pub(super) fn log_identity(repo: &Repository) -> Result<write::Signature, Error> {
     let value = |env: &str, key: &str, default: &[u8]| -> Result<Vec<u8>, Error> {
-        let value = match std::env::var_os(env) {
+        let value = match crate::environment::var_os(env) {
             Some(value) => write::native_bytes(&value)?,
             None => repo
                 .config_value(key)

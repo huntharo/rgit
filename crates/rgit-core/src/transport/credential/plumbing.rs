@@ -1,5 +1,4 @@
 use std::{
-    env,
     io::{self, Read},
     path::{Path, PathBuf},
 };
@@ -246,7 +245,7 @@ pub fn credential(
 
 fn default_files() -> Vec<PathBuf> {
     let home = home();
-    let xdg = env::var_os("XDG_CONFIG_HOME")
+    let xdg = crate::environment::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|path| path.join(".config")));

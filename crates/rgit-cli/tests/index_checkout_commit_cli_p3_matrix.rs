@@ -39,6 +39,9 @@ fn command(p: &Path, bin: &str) -> Command {
 }
 
 fn pipe(p: &Path, bin: &str, args: &[&str], data: &[u8]) -> Result<Output> {
+    if bin == RGIT {
+        return crate::support::in_process(command(p, bin).args(args), data);
+    }
     // Invalid compression levels can close stdin before the first write.
     // Reap the child and check its exit status even when that write races.
     crate::wave6_support::pipe(command(p, bin).args(args), data)
@@ -50,7 +53,14 @@ fn ok(out: Output, args: &[&str]) -> Result<Vec<u8>> {
 }
 
 fn run(p: &Path, bin: &str, args: &[&str]) -> Result<Vec<u8>> {
-    ok(command(p, bin).args(args).output()?, args)
+    let mut cmd = command(p, bin);
+    cmd.args(args);
+    let out = if bin == RGIT && !args.iter().any(|arg| arg.starts_with("--git-dir")) {
+        crate::support::in_process(&cmd, &[])?
+    } else {
+        cmd.output()?
+    };
+    ok(out, args)
 }
 
 fn git(p: &Path, args: &[&str]) -> Result<Vec<u8>> {

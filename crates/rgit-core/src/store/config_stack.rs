@@ -1,6 +1,5 @@
 //! Ordered Git config sources. Every entry retains its scope and origin.
 use std::{
-    env,
     ffi::OsString,
     path::{Path, PathBuf},
 };
@@ -55,22 +54,27 @@ impl Setting {
 }
 
 pub fn home() -> Option<PathBuf> {
-    env::var_os("HOME")
-        .or_else(|| cfg!(windows).then(|| env::var_os("USERPROFILE")).flatten())
+    crate::environment::var_os("HOME")
+        .or_else(|| {
+            cfg!(windows)
+                .then(|| crate::environment::var_os("USERPROFILE"))
+                .flatten()
+        })
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
 }
 
 pub fn system_path() -> PathBuf {
-    env::var_os("GIT_CONFIG_SYSTEM").map_or_else(|| PathBuf::from("/etc/gitconfig"), PathBuf::from)
+    crate::environment::var_os("GIT_CONFIG_SYSTEM")
+        .map_or_else(|| PathBuf::from("/etc/gitconfig"), PathBuf::from)
 }
 
 pub fn global_paths() -> Vec<PathBuf> {
-    if let Some(path) = env::var_os("GIT_CONFIG_GLOBAL") {
+    if let Some(path) = crate::environment::var_os("GIT_CONFIG_GLOBAL") {
         return vec![PathBuf::from(path)];
     }
     let home = home();
-    let xdg = env::var_os("XDG_CONFIG_HOME")
+    let xdg = crate::environment::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty())
         .or_else(|| home.as_ref().map(|home| home.join(".config")));
@@ -108,7 +112,7 @@ pub fn load(
 ) -> Result<Vec<Setting>, Error> {
     let allows = |scope| selected.is_none_or(|selected| scope == selected);
     let mut sources: Vec<Source> = Vec::new();
-    let no_system = env::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|value| {
+    let no_system = crate::environment::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|value| {
         !matches!(
             value.to_ascii_lowercase().as_encoded_bytes(),
             b"" | b"false" | b"no" | b"off" | b"0"
@@ -515,16 +519,16 @@ pub fn native_path(value: &[u8]) -> Result<PathBuf, Error> {
 
 fn command_entries(overrides: &[OsString]) -> Result<Vec<Entry>, Error> {
     let mut entries = Vec::new();
-    if let Some(count) = env::var_os("GIT_CONFIG_COUNT") {
+    if let Some(count) = crate::environment::var_os("GIT_CONFIG_COUNT") {
         let count = count
             .to_str()
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|&count| count <= 1024)
             .ok_or(Error::Malformed("GIT_CONFIG_COUNT"))?;
         for index in 0..count {
-            let key = env::var_os(format!("GIT_CONFIG_KEY_{index}"))
+            let key = crate::environment::var_os(format!("GIT_CONFIG_KEY_{index}"))
                 .ok_or(Error::Malformed("GIT_CONFIG_KEY"))?;
-            let value = env::var_os(format!("GIT_CONFIG_VALUE_{index}"))
+            let value = crate::environment::var_os(format!("GIT_CONFIG_VALUE_{index}"))
                 .ok_or(Error::Malformed("GIT_CONFIG_VALUE"))?;
             entries.push(command_entry(
                 key.as_encoded_bytes(),
@@ -532,7 +536,7 @@ fn command_entries(overrides: &[OsString]) -> Result<Vec<Entry>, Error> {
             )?);
         }
     }
-    if let Some(parameters) = env::var_os("GIT_CONFIG_PARAMETERS") {
+    if let Some(parameters) = crate::environment::var_os("GIT_CONFIG_PARAMETERS") {
         for word in parameter_words(parameters.as_encoded_bytes())? {
             entries.push(pair(&word)?);
         }

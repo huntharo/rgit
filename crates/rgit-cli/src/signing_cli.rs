@@ -1,8 +1,4 @@
-use std::{
-    ffi::OsString,
-    io::{self, Write},
-    path::Path,
-};
+use std::{ffi::OsString, io::Write, path::Path};
 
 use clap::{Args, Subcommand};
 use rgit_core::{
@@ -161,7 +157,7 @@ pub(crate) fn run(
         settings: &settings,
     };
     let mut verifier = verifier(&repo, &runner, gpg::Trust::Undefined)?;
-    let mut diagnostics = io::stderr().lock();
+    let mut diagnostics = crate::runner::Stderr;
     let mut status = 0;
     for name in &args.objects {
         let result = verifier.read(os_bytes(name)?, kind);

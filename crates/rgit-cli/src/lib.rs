@@ -1,3 +1,17 @@
+#![forbid(unsafe_code)]
+
+mod runner;
+pub use runner::{RunOutput, RunRequest, run_in_process};
+
+// Some commands emit diagnostics below the handler that owns the output
+// stream. Keep these ordered with direct writes and the final exit report.
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(crate::runner::Stderr, $($arg)*);
+    }};
+}
+
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -252,7 +266,7 @@ fn rerere_autoupdate_setting(cli: &Cli) -> Result<Option<bool>> {
     if !relevant {
         return Ok(None);
     }
-    let directory = dunce::canonicalize(&cli.options.directory)?;
+    let directory = cli.options.directory.to_path_buf();
     // Commands that cannot discover a repository report that themselves.
     let Ok(repo) = Repository::discover_integration(&directory) else {
         return Ok(None);
@@ -1445,18 +1459,27 @@ fn normalize_format_patch(args: Vec<OsString>) -> Vec<OsString> {
     output
 }
 
-fn main() -> ExitCode {
+/// Run the executable with native process arguments and streams.
+pub fn run_cli() -> ExitCode {
+    ExitCode::from(execute(
+        Path::new("."),
+        std::env::args_os(),
+        &mut io::stdout().lock(),
+    ))
+}
+
+fn execute(cwd: &Path, args: impl IntoIterator<Item = OsString>, out: &mut impl Write) -> u8 {
     const { assert!(std::mem::size_of::<Command>() <= COMMAND_SIZE_BUDGET) }
     const { assert!(std::mem::size_of::<Cli>() <= CLI_SIZE_BUDGET) }
-    let result = dispatch();
-    if std::env::var_os("RGIT_TRANSPORT_TELEMETRY").is_some() {
-        eprintln!(
+    let result = dispatch(cwd, args, out);
+    if rgit_core::environment::var_os("RGIT_TRANSPORT_TELEMETRY").is_some() {
+        diagnostic!(
             "rgit-transport tls_inits={}",
             transport::tls_initializations()
         );
     }
     match result {
-        Ok(code) => ExitCode::from(code),
+        Ok(code) => code,
         Err(error) => {
             // Match Unix pipelines without turning an ordinary early reader exit
             // into a Rust panic. Other write failures remain visible.
@@ -1464,20 +1487,20 @@ fn main() -> ExitCode {
                 .downcast_ref::<io::Error>()
                 .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
             {
-                return ExitCode::SUCCESS;
+                return 0;
             }
             if let Some(report) = error.downcast_ref::<PathspecReport>() {
-                eprintln!("{}", report.message);
-                return ExitCode::from(report.code);
+                diagnostic!("{}", report.message);
+                return report.code;
             }
             if let Some(transport::Error::Rejected(reason)) =
                 error.downcast_ref::<transport::Error>()
             {
-                eprintln!("error: {reason}");
-                return ExitCode::from(1);
+                diagnostic!("error: {reason}");
+                return 1;
             }
-            eprintln!("fatal: {error}");
-            ExitCode::from(128)
+            diagnostic!("fatal: {error}");
+            128
         }
     }
 }
@@ -1530,8 +1553,12 @@ pub(crate) fn pathspec_no_match(
     error.into()
 }
 
-fn dispatch() -> Result<u8> {
-    let (mut selection, mut argv) = global::prepare(std::env::args_os())?;
+fn dispatch(
+    cwd: &Path,
+    args: impl IntoIterator<Item = OsString>,
+    out: &mut impl Write,
+) -> Result<u8> {
+    let (mut selection, mut argv) = global::prepare(cwd, args)?;
     if let Some(index) = subcommand_index(&argv) {
         let name = argv[index].to_str().unwrap_or_default();
         selection.query_layout = matches!(name, "rev-parse" | "repo");
@@ -1543,13 +1570,31 @@ fn dispatch() -> Result<u8> {
             return Err("init with an explicit Git directory or work tree is unsupported".into());
         }
     }
-    let trace = diagnostics::Trace::start(&argv, &selection.start);
-    let result = selection.run(|| dispatch_args(normalize_format_patch(normalize_args(argv))));
+    let start = selection.start.clone();
+    // Trace setup is best effort. Reuse only a successful, repository-free
+    // load for admission with identical inputs, never across alias expansion.
+    let settings = rgit_core::store::config_stack::load(&start, None, None, true, &[]).ok();
+    let trace = diagnostics::Trace::start(&argv, settings.as_deref().unwrap_or_default());
+    let result = selection.run(|| {
+        dispatch_args(
+            normalize_format_patch(normalize_args(argv)),
+            &start,
+            cwd,
+            settings,
+            out,
+        )
+    });
     trace.finish(&result);
     result
 }
 
-fn dispatch_args(mut argv: Vec<OsString>) -> Result<u8> {
+fn dispatch_args(
+    mut argv: Vec<OsString>,
+    start: &Path,
+    cwd: &Path,
+    mut settings: Option<Vec<rgit_core::store::config_stack::Setting>>,
+    out: &mut impl Write,
+) -> Result<u8> {
     let mut visited = std::collections::HashSet::new();
     loop {
         let mut matches = match Cli::command().try_get_matches_from(&argv) {
@@ -1585,11 +1630,11 @@ fn dispatch_args(mut argv: Vec<OsString>) -> Result<u8> {
                             )
                     }) =>
             {
-                error.print()?;
+                runner::print_error(&error, out)?;
                 return Ok(129);
             }
             Err(error) => {
-                error.print()?;
+                runner::print_error(&error, out)?;
                 return Ok(error.exit_code() as u8);
             }
         };
@@ -1598,7 +1643,21 @@ fn dispatch_args(mut argv: Vec<OsString>) -> Result<u8> {
             .subcommand_matches("rev-list")
             .map(query_cli::ordered_inputs)
             .transpose()?;
-        let mut cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+        let mut cli = match Cli::from_arg_matches_mut(&mut matches) {
+            Ok(cli) => cli,
+            Err(error) => {
+                runner::print_error(&error, out)?;
+                return Ok(error.exit_code() as u8);
+            }
+        };
+        // prepare already resolved the invocation directory and every leading -C.
+        // A subcommand can also supply clap's global -C.
+        if cli.options.directory.as_ref() == Path::new(".") {
+            cli.options.directory = start.into();
+        } else if cli.options.directory.as_ref() != start {
+            cli.options.directory =
+                dunce::canonicalize(cwd.join(&cli.options.directory))?.into_boxed_path();
+        }
         if let (Command::RevList(args), Some(inputs)) = (&mut cli.command, inputs) {
             args.inputs = inputs;
         }
@@ -1607,12 +1666,20 @@ fn dispatch_args(mut argv: Vec<OsString>) -> Result<u8> {
         {
             // Do not discover a repository for a standalone config command,
             // even indirectly through the pager's configuration lookup.
-            return run(cli, &mut io::stdout().lock(), &mut io::stderr().lock());
+            return run(cli, out, &mut runner::Stderr);
         }
-        if !matches!(subcommand.as_str(), "init" | "clone" | "version")
-            && let Ok(directory) = dunce::canonicalize(&cli.options.directory)
-        {
-            external_git::admit_repository(&directory, &cli.options.config_overrides)?;
+        if !matches!(subcommand.as_str(), "init" | "clone" | "version") {
+            if let Some(initial) = settings.take()
+                && cli.options.config_overrides.is_empty()
+                && cli.options.directory.as_ref() == start
+            {
+                external_git::admit_with_settings(start, &initial)?;
+            } else {
+                external_git::admit_repository(
+                    &cli.options.directory,
+                    &cli.options.config_overrides,
+                )?;
+            }
         }
         let separator = argv.iter().any(|arg| arg == "--");
         match &mut cli.command {
@@ -1624,7 +1691,7 @@ fn dispatch_args(mut argv: Vec<OsString>) -> Result<u8> {
             _ => {}
         }
         let Command::External(args) = &cli.command else {
-            return run_with_pager(cli, &subcommand);
+            return run_with_pager(cli, &subcommand, out);
         };
         let (name, rest) = args.split_first().ok_or("missing external command")?;
         if name == "replay" {
@@ -1658,7 +1725,7 @@ fn dispatch_args(mut argv: Vec<OsString>) -> Result<u8> {
         if !external_git::valid_name(key) {
             return Err("invalid external Git command name".into());
         }
-        let directory = dunce::canonicalize(&cli.options.directory)?;
+        let directory = cli.options.directory.to_path_buf();
         let repo = external_git::discover(&directory)?;
         let settings =
             external_git::settings(&directory, repo.as_ref(), &cli.options.config_overrides)?;
@@ -1692,7 +1759,7 @@ fn dispatch_args(mut argv: Vec<OsString>) -> Result<u8> {
                 argv[i] = correction.into();
                 continue;
             }
-            eprintln!(
+            diagnostic!(
                 "rgit: '{}' is not a git command. See 'rgit --help'.",
                 name.to_string_lossy()
             );
@@ -1765,7 +1832,7 @@ fn dispatch_args(mut argv: Vec<OsString>) -> Result<u8> {
     }
 }
 
-fn run_with_pager(cli: Cli, name: &str) -> Result<u8> {
+fn run_with_pager(cli: Cli, name: &str, out: &mut impl Write) -> Result<u8> {
     use daily::DailyCommand;
     use history_cli::HistoryCommand;
 
@@ -1776,12 +1843,12 @@ fn run_with_pager(cli: Cli, name: &str) -> Result<u8> {
         Command::Branch(args) => args.lists_branches(),
         _ => false,
     };
-    let mut err = io::stderr().lock();
+    let mut err = crate::runner::Stderr;
     if cli.options.no_pager || name.is_empty() && !cli.options.paginate || !terminal::is_terminal()
     {
-        return run(cli, &mut io::stdout().lock(), &mut err);
+        return run(cli, out, &mut err);
     }
-    let directory = dunce::canonicalize(&cli.options.directory)?;
+    let directory = cli.options.directory.to_path_buf();
     let Some(mut pager) = external_git::pager(
         &directory,
         name,
@@ -1790,7 +1857,7 @@ fn run_with_pager(cli: Cli, name: &str) -> Result<u8> {
         &cli.options.config_overrides,
     )?
     else {
-        return run(cli, &mut io::stdout().lock(), &mut err);
+        return run(cli, out, &mut err);
     };
     let result = if let Some(mut input) = pager.stdin.take() {
         run(cli, &mut input, &mut err)
@@ -1805,12 +1872,20 @@ fn run_with_pager(cli: Cli, name: &str) -> Result<u8> {
 }
 
 fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
-    let _ = PATH_FLAGS.set(rgit_core::pathspec::Defaults {
+    struct Restore(rgit_core::pathspec::Defaults, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PATH_FLAGS.set(self.0);
+            QUOTE_HIGH.set(self.1);
+        }
+    }
+    let previous = PATH_FLAGS.replace(rgit_core::pathspec::Defaults {
         glob: cli.options.glob_pathspecs,
         noglob: cli.options.noglob_pathspecs,
         literal: cli.options.literal_pathspecs,
         icase: cli.options.icase_pathspecs,
     });
+    let _restore = Restore(previous, QUOTE_HIGH.replace(true));
     let mut no_replace = cli.options.no_replace_objects;
     if !no_replace
         && !cli.options.config_overrides.is_empty()
@@ -1842,23 +1917,18 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
 }
 
 fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
-    // Canonicalize the explicit start directory, never process-global cwd.
-    let directory = dunce::canonicalize(&cli.options.directory)?;
+    let directory = cli.options.directory.to_path_buf();
     if matches!(
         cli.command,
         Command::Listing(_)
             | Command::Reset(_)
-            | Command::Diff(_)
-            | Command::Status(_)
             | Command::TreePlumbing(_)
             | Command::History(history_cli::HistoryCommand::Log(_))
             | Command::Daily(daily::DailyCommand::Show(_))
     ) && let Ok(repo) = Repository::discover_history(&directory)
     {
         let settings = repo.config_stack(&directory, None, true, &cli.options.config_overrides)?;
-        if let Some(value) = external_git::setting(&settings, b"core", None, b"quotepath") {
-            let _ = QUOTE_HIGH.set(value.entry.boolean()?);
-        }
+        configure_quoting(&settings)?;
     }
     if matches!(
         cli.command,
@@ -1989,8 +2059,8 @@ fn run_command(
             external_git::setting(&settings, b"init", None, key)
                 .and_then(|setting| setting.entry.value.as_deref())
         };
-        let hash_env = std::env::var_os("GIT_DEFAULT_HASH");
-        let ref_env = std::env::var_os("GIT_DEFAULT_REF_FORMAT");
+        let hash_env = rgit_core::environment::var_os("GIT_DEFAULT_HASH");
+        let ref_env = rgit_core::environment::var_os("GIT_DEFAULT_REF_FORMAT");
         let hash = object_format
             .as_deref()
             .map(str::as_bytes)
@@ -2257,7 +2327,7 @@ fn run_command(
             let mut request = integration_request(&repo, &messages)?;
             if let Some(path) = file {
                 let input = if path == Path::new("-") {
-                    power_cli::read_bounded(io::stdin().lock(), "merge message")?
+                    power_cli::read_bounded(crate::runner::stdin(), "merge message")?
                 } else {
                     power_cli::read_bounded(
                         std::fs::File::open(directory.join(path))?,
@@ -2369,12 +2439,12 @@ fn run_command(
                 };
                 let result = match result {
                     Err(rgit_core::Error::OctopusConflict) => {
-                        eprintln!("{}", rgit_core::Error::OctopusConflict);
+                        diagnostic!("{}", rgit_core::Error::OctopusConflict);
                         return Ok(1);
                     }
                     Err(error) => {
                         if let Some((path, fast_forward)) = error.untracked_merge_path() {
-                            let mut err = io::stderr().lock();
+                            let mut err = crate::runner::Stderr;
                             writeln!(
                                 err,
                                 "error: The following untracked working tree files would be overwritten by merge:"
@@ -2420,7 +2490,7 @@ fn run_command(
                 )?
             };
             if result == HistoryOutcome::Paused {
-                eprintln!("Automatic merge went well; stopped before committing as requested");
+                diagnostic!("Automatic merge went well; stopped before committing as requested");
                 return Ok(0);
             }
             return print_history(out, result, "merge");
@@ -2467,7 +2537,7 @@ fn run_command(
                     )?;
                     err.flush()?;
                     let mut answer = String::new();
-                    io::stdin().read_line(&mut answer)?;
+                    io::BufRead::read_line(&mut runner::stdin(), &mut answer)?;
                     if !matches!(answer.trim(), "y" | "Y" | "a") {
                         return Ok(255);
                     }
@@ -2527,7 +2597,7 @@ fn run_command(
                 } else {
                     "the apply rebase backend is unsupported"
                 };
-                eprintln!("fatal: {reason}");
+                diagnostic!("fatal: {reason}");
                 return Ok(128);
             }
             let action = args.recovery.action();
@@ -2608,13 +2678,13 @@ fn run_command(
                     Some(b"keep") => Some(EmptyMode::Keep),
                     Some(b"stop") => Some(EmptyMode::Stop),
                     Some(b"ask") => {
-                        eprintln!(
+                        diagnostic!(
                             "warning: --empty=ask is deprecated; use '--empty=stop' instead."
                         );
                         Some(EmptyMode::Stop)
                     }
                     Some(other) => {
-                        eprintln!(
+                        diagnostic!(
                             "fatal: unrecognized empty type '{}'; valid values are \"drop\", \"keep\", and \"stop\".",
                             String::from_utf8_lossy(other)
                         );
@@ -2825,10 +2895,10 @@ fn run_command(
                 use rgit_core::write::AddRefusal;
                 match refusal {
                     AddRefusal::Ignored(path) => {
-                        eprintln!(
+                        diagnostic!(
                             "The following paths are ignored by one of your .gitignore files:"
                         );
-                        eprintln!("{}", BStr::new(path));
+                        diagnostic!("{}", BStr::new(path));
                         return Ok(1);
                     }
                     AddRefusal::PathspecNoMatch(path) if magic => {
@@ -2857,7 +2927,7 @@ fn run_command(
             }
             if !dry_run && !no_warn_embedded_repo {
                 for path in outcome.embedded {
-                    eprintln!(
+                    diagnostic!(
                         "warning: adding embedded git repository: {}",
                         BStr::new(&path)
                     );
@@ -2868,7 +2938,7 @@ fn run_command(
             }
             if !outcome.skipped.is_empty() {
                 for (path, reason) in outcome.skipped {
-                    eprintln!("error: {}: {reason}", BStr::new(&path));
+                    diagnostic!("error: {}: {reason}", BStr::new(&path));
                 }
                 return Ok(1);
             }
@@ -3109,7 +3179,7 @@ fn run_command(
                     descendant,
                     limits,
                     |error| {
-                        eprintln!("warning: {error}; using object history");
+                        diagnostic!("warning: {error}; using object history");
                         Ok(())
                     },
                 )?;
@@ -3179,7 +3249,7 @@ fn run_replay(
         return Ok(0);
     }
     if args.ff && kind == HistoryKind::Revert {
-        eprintln!("error: unknown option `ff'");
+        diagnostic!("error: unknown option `ff'");
         return Ok(129);
     }
     if kind == HistoryKind::Revert && (args.record_origin || args.allow_empty) {
@@ -3190,7 +3260,7 @@ fn run_replay(
         // C Git's revert has no --empty, and an unknown value is a usage
         // error.
         if kind == HistoryKind::Revert {
-            eprintln!("error: unknown option `empty'");
+            diagnostic!("error: unknown option `empty'");
             return Ok(129);
         }
         let recovery = &args.recovery;
@@ -3209,7 +3279,7 @@ fn run_replay(
             b"keep" => EmptyMode::Keep,
             b"stop" => EmptyMode::Stop,
             other => {
-                eprintln!(
+                diagnostic!(
                     "error: invalid value for '--empty': '{}'",
                     String::from_utf8_lossy(other)
                 );
@@ -3252,8 +3322,8 @@ fn run_replay(
                     .downcast_ref::<rgit_core::write::MainlineError>()
                     .is_some() =>
             {
-                eprintln!("error: {error}");
-                eprintln!(
+                diagnostic!("error: {error}");
+                diagnostic!(
                     "fatal: {} failed",
                     if kind == HistoryKind::Revert {
                         "revert"
@@ -3284,7 +3354,7 @@ fn print_history(out: &mut impl Write, outcome: HistoryOutcome, command: &str) -
             1
         }
         HistoryOutcome::StoppedEmpty => {
-            eprintln!(
+            diagnostic!(
                 "The previous cherry-pick is now empty, possibly due to conflict resolution.\n\
                  If you wish to commit it anyway, use:\n\n    \
                  git commit --allow-empty\n\n\
@@ -3398,7 +3468,7 @@ fn run_local(
             let inferred;
             let request = if let Some(branch) = bytes(orphan)? {
                 if target.is_some() {
-                    eprintln!("fatal: '--orphan' cannot take <start-point>");
+                    diagnostic!("fatal: '--orphan' cannot take <start-point>");
                     return Ok(Some(128));
                 }
                 SwitchTarget::OrphanEmpty(branch)
@@ -3432,7 +3502,7 @@ fn run_local(
             let hook = CheckoutHook::new(&discovered, directory, overrides)?;
             if repo.switch_requested(request, options)? {
                 if let Some(branch) = orphan {
-                    eprintln!("Switched to a new branch '{}'", branch.to_string_lossy());
+                    diagnostic!("Switched to a new branch '{}'", branch.to_string_lossy());
                 } else if !discard_changes {
                     write_carried_changes(&discovered, out)?;
                 }
@@ -3661,12 +3731,21 @@ fn worktree_prefix(repo: &Repository, directory: &Path) -> Result<Vec<u8>> {
 
 // A CLI invocation resolves these once, after alias expansion. Never change
 // the process environment to pass defaults to pathspec consumers.
-static PATH_FLAGS: std::sync::OnceLock<rgit_core::pathspec::Defaults> = std::sync::OnceLock::new();
-static QUOTE_HIGH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+thread_local! {
+    static PATH_FLAGS: std::cell::Cell<rgit_core::pathspec::Defaults> = std::cell::Cell::default();
+    static QUOTE_HIGH: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+fn configure_quoting(settings: &[rgit_core::store::config_stack::Setting]) -> Result<()> {
+    if let Some(value) = external_git::setting(settings, b"core", None, b"quotepath") {
+        QUOTE_HIGH.set(value.entry.boolean()?);
+    }
+    Ok(())
+}
 
 fn pathspec_defaults() -> Result<rgit_core::pathspec::Defaults> {
     let flag = |name: &str| -> Result<bool> {
-        let Some(value) = std::env::var_os(name) else {
+        let Some(value) = rgit_core::environment::var_os(name) else {
             return Ok(false);
         };
         let value = value.to_string_lossy().to_ascii_lowercase();
@@ -3678,7 +3757,7 @@ fn pathspec_defaults() -> Result<rgit_core::pathspec::Defaults> {
             }),
         }
     };
-    let flags = PATH_FLAGS.get().copied().unwrap_or_default();
+    let flags = PATH_FLAGS.get();
     let defaults = rgit_core::pathspec::Defaults {
         literal: flags.literal || flag("GIT_LITERAL_PATHSPECS")?,
         glob: flags.glob || flag("GIT_GLOB_PATHSPECS")?,
@@ -3851,7 +3930,7 @@ fn identity_with_stack(
     settings: &[rgit_core::store::config_stack::Setting],
 ) -> Result<Signature> {
     let lookup = |field: &str, key: &str| -> Result<Option<Vec<u8>>> {
-        match std::env::var_os(format!("GIT_{role}_{field}")) {
+        match rgit_core::environment::var_os(format!("GIT_{role}_{field}")) {
             Some(value) => Ok(Some(os_bytes(&value)?.to_vec())),
             None => Ok(settings
                 .iter()
@@ -3888,7 +3967,7 @@ fn identity_from_values(
     if name.is_empty() {
         return Err("empty ident name not allowed".into());
     }
-    let (seconds, offset_minutes) = match std::env::var(format!("GIT_{role}_DATE")) {
+    let (seconds, offset_minutes) = match rgit_core::environment::var(format!("GIT_{role}_DATE")) {
         Ok(date) => parse_date(&date).ok_or_else(|| format!("invalid date format: {date}"))?,
         Err(std::env::VarError::NotPresent) => (now, 0),
         Err(error) => return Err(error.into()),
@@ -3977,7 +4056,7 @@ fn git_path_bytes(path: &Path) -> Result<Cow<'_, [u8]>> {
 }
 
 fn line_ending_warning(path: &[u8], reason: &str) {
-    eprintln!(
+    diagnostic!(
         "warning: in the working copy of '{}', {reason} the next time Git touches it",
         BStr::new(path)
     );
@@ -4024,7 +4103,7 @@ fn write_quoted_path(
         out.write_all(path)?;
         return Ok(());
     }
-    let quote_high = QUOTE_HIGH.get().copied().unwrap_or(true);
+    let quote_high = QUOTE_HIGH.get();
     let quote = path.iter().any(|&byte| {
         byte < 32
             || byte == 127
@@ -4110,7 +4189,9 @@ fn pathspec_file(directory: &Path, file: &std::ffi::OsStr, nul: bool) -> Result<
     const LIMIT: u64 = 64 * 1024 * 1024;
     let mut bytes = Vec::new();
     if file == "-" {
-        io::stdin().lock().take(LIMIT + 1).read_to_end(&mut bytes)?;
+        crate::runner::stdin()
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)?;
     } else {
         std::fs::File::open(directory.join(file))
             .map_err(|error| {
@@ -4535,7 +4616,7 @@ fn run_transport(
                     }
                     Err(transport::Error::Repository(error)) if matches!(error.as_ref(), rgit_core::Error::Other(inner) if inner.is::<transport::SetHeadError>()) =>
                     {
-                        eprintln!("error: {error}");
+                        diagnostic!("error: {error}");
                         1
                     }
                     Err(error) => return Err(error.into()),
@@ -4713,7 +4794,9 @@ fn run_transport(
             if *stdin {
                 use std::io::Read;
                 const LIMIT: u64 = 16 * 1024 * 1024;
-                io::stdin().lock().take(LIMIT + 1).read_to_end(&mut input)?;
+                crate::runner::stdin()
+                    .take(LIMIT + 1)
+                    .read_to_end(&mut input)?;
                 if input.len() as u64 > LIMIT || input.contains(&0) {
                     return Err("invalid or excessive refspec input".into());
                 }
@@ -4828,7 +4911,7 @@ fn run_transport(
                     match transport::push_with(&repo, target, &mappings, push, &options) {
                         Ok(result) => result,
                         Err(error) if !group.is_empty() => {
-                            eprintln!(
+                            diagnostic!(
                                 "error: could not push to {}: {error}",
                                 String::from_utf8_lossy(target.unwrap_or_default())
                             );
@@ -4864,7 +4947,7 @@ fn run_transport(
                     }
                     if let Some(error) = result.tracking_error {
                         failed = true;
-                        eprintln!(
+                        diagnostic!(
                             "error: remote status received, but local tracking update failed: {error}"
                         );
                     }
@@ -4959,7 +5042,7 @@ fn ls_remote(
     let refs = transport::ls_remote(repo, remote, &options)?;
     if args.remote.is_none() && !args.quiet {
         let url = transport::remote_url(repo, remote, &options)?;
-        let mut stderr = std::io::stderr().lock();
+        let mut stderr = crate::runner::Stderr;
         stderr.write_all(b"From ")?;
         stderr.write_all(&url)?;
         stderr.write_all(b"\n")?;
@@ -5252,10 +5335,10 @@ fn print_remote_show(out: &mut impl Write, show: &transport::RemoteShow) -> Resu
 /// Git's reflog action for a transport command: `GIT_REFLOG_ACTION`, else
 /// the subcommand followed by its own arguments (`fetch -q origin`).
 fn reflog_action(command: &str) -> Option<Vec<u8>> {
-    if let Some(value) = std::env::var_os("GIT_REFLOG_ACTION") {
+    if let Some(value) = rgit_core::environment::var_os("GIT_REFLOG_ACTION") {
         return Some(value.to_string_lossy().as_bytes().to_vec());
     }
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let args = runner::args();
     let position = args.iter().position(|arg| arg == command)?;
     let mut action = command.as_bytes().to_vec();
     for arg in &args[position + 1..] {
@@ -5312,7 +5395,7 @@ fn fetch_selected(
                     }
                     Err(error) => {
                         failed = true;
-                        eprintln!(
+                        diagnostic!(
                             "error: could not fetch {}: {error}",
                             String::from_utf8_lossy(&name)
                         );
@@ -5359,7 +5442,7 @@ fn write_tag_differences(out: &mut impl Write, tags: &[TagDifference]) -> Result
 
 fn transport_options(directory: &Path, overrides: Option<&[OsString]>) -> Result<Options> {
     fn unicode(key: &str) -> Result<Option<String>> {
-        match std::env::var(key) {
+        match rgit_core::environment::var(key) {
             Ok(value) => Ok(Some(value)),
             Err(std::env::VarError::NotPresent) => Ok(None),
             Err(error) => Err(error.into()),
@@ -5377,15 +5460,15 @@ fn transport_options(directory: &Path, overrides: Option<&[OsString]>) -> Result
         _ => return Err("supply a bearer token or both Basic credential fields".into()),
     };
     let ssh_credential = match (
-        std::env::var_os("RGIT_SSH_KEY"),
-        std::env::var_os("RGIT_SSH_KNOWN_HOSTS"),
+        rgit_core::environment::var_os("RGIT_SSH_KEY"),
+        rgit_core::environment::var_os("RGIT_SSH_KNOWN_HOSTS"),
     ) {
         (Some(key), known) => {
             let known_hosts = known
                 .map(PathBuf::from)
                 .or_else(|| {
                     let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-                    std::env::var_os(home)
+                    rgit_core::environment::var_os(home)
                         .map(|path| PathBuf::from(path).join(".ssh").join("known_hosts"))
                 })
                 .ok_or("SSH known_hosts path is required")?;
@@ -5426,7 +5509,7 @@ fn transport_options(directory: &Path, overrides: Option<&[OsString]>) -> Result
         .filter(|_| ssh_credential.is_none())
         .map(|_| Box::new(external_ssh::ExternalSsh) as Box<dyn transport::SshRunner>);
     let mut https_roots = Vec::new();
-    if let Some(ca) = std::env::var_os("RGIT_HTTP_CA_DER") {
+    if let Some(ca) = rgit_core::environment::var_os("RGIT_HTTP_CA_DER") {
         use std::io::Read;
         let mut bytes = Vec::new();
         std::fs::File::open(directory.join(ca))?
@@ -5524,7 +5607,7 @@ mod tests {
             ),
             ("CommitGraph", size_of::<maintenance::CommitGraph>(), 64),
         ] {
-            eprintln!("{name}: {bytes} bytes");
+            diagnostic!("{name}: {bytes} bytes");
             assert!(bytes <= limit, "{name} is {bytes} bytes, limit is {limit}");
         }
     }

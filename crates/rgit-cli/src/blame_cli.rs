@@ -245,7 +245,7 @@ pub fn blame(
     if let Some(source) = &args.contents {
         let data = if source == "-" {
             let mut data = Vec::new();
-            std::io::stdin().lock().read_to_end(&mut data)?;
+            crate::runner::stdin().read_to_end(&mut data)?;
             data
         } else {
             std::fs::read(directory.join(source))?

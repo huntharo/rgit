@@ -367,7 +367,7 @@ pub(super) fn fetch_missing_with(
             }
         }
         let _reset = Reset(fetching);
-        if std::env::var_os("GIT_NO_LAZY_FETCH")
+        if crate::environment::var_os("GIT_NO_LAZY_FETCH")
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         {
             return Err(Error::Protocol(

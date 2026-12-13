@@ -1,7 +1,6 @@
 use std::{
-    env,
     ffi::OsString,
-    io::{self, BufRead, Read, Write},
+    io::{BufRead, Read, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -48,7 +47,7 @@ pub fn check_mailmap(
         emit(os_bytes(contact)?.as_ref())?;
     }
     if args.stdin {
-        let mut stdin = io::stdin().lock();
+        let mut stdin = crate::runner::stdin();
         let mut line = Vec::new();
         while read_line(&mut stdin, &mut line)? {
             emit(line.strip_suffix(b"\n").unwrap_or(&line))?;
@@ -102,7 +101,7 @@ pub fn name_rev(
     };
     let names = repo.revision_names(&options)?;
     if args.stdin {
-        let mut input = io::stdin().lock();
+        let mut input = crate::runner::stdin();
         let mut line = Vec::new();
         let len = repo.object_hash().byte_len() * 2;
         while read_line(&mut input, &mut line)? {
@@ -258,7 +257,7 @@ pub fn interpret_trailers(
     let config = trailers::Config::load(repo.as_ref(), directory, overrides)?;
     if files.is_empty() {
         let mut input = Vec::new();
-        io::stdin()
+        crate::runner::stdin()
             .take((trailers::INPUT_LIMIT + 1) as u64)
             .read_to_end(&mut input)?;
         if input.len() > trailers::INPUT_LIMIT {
@@ -356,7 +355,7 @@ pub fn var(
                         config_stack::home().as_deref(),
                     )?]
                 } else {
-                    env::var_os("XDG_CONFIG_HOME")
+                    rgit_core::environment::var_os("XDG_CONFIG_HOME")
                         .filter(|s| !s.is_empty())
                         .map(PathBuf::from)
                         .or_else(|| config_stack::home().map(|home| home.join(".config")))
@@ -369,7 +368,7 @@ pub fn var(
             "GIT_CONFIG_SYSTEM" | "GIT_ATTR_SYSTEM" => return Ok(1),
             name if VARIABLES.contains(&name) => Vec::new(),
             _ => {
-                eprintln!("usage: rgit var (-l | <variable>)");
+                diagnostic!("usage: rgit var (-l | <variable>)");
                 return Ok(129);
             }
         };
@@ -403,11 +402,11 @@ fn config(settings: &[Setting], key: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn environment(key: &str) -> Option<Vec<u8>> {
-    env::var_os(key).map(|value| value.into_encoded_bytes())
+    rgit_core::environment::var_os(key).map(|value| value.into_encoded_bytes())
 }
 
 fn editor(settings: &[Setting]) -> Option<Vec<u8>> {
-    let dumb = env::var_os("TERM").is_none_or(|term| term == "dumb");
+    let dumb = rgit_core::environment::var_os("TERM").is_none_or(|term| term == "dumb");
     environment("GIT_EDITOR")
         .or_else(|| config(settings, b"core.editor"))
         .or_else(|| (!dumb).then(|| environment("VISUAL")).flatten())

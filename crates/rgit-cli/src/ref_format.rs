@@ -147,7 +147,7 @@ pub(crate) fn run(repo: &Repository, listing: &Listing<'_>, out: &mut impl Write
             RefWarning::BadName(name) => ("ref with broken name", name),
             RefWarning::Broken(name) => ("broken ref", name),
         };
-        eprintln!("warning: ignoring {kind} {}", BStr::new(&name));
+        diagnostic!("warning: ignoring {kind} {}", BStr::new(&name));
     }
     for row in rows {
         if filters.omit_empty && row.is_empty() {

@@ -6053,6 +6053,42 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::invalid_filters_and_oversize_sparse_blobs_fail_before_publication"
     },
+    "REQ-PERF-760": {
+      "statement": "Captured built-ins match the executable byte for byte on both object formats, including help, parser errors and exit status.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/in_process_runner.rs::binary_parity_includes_parser_errors_and_binary_output"
+    },
+    "REQ-PERF-761": {
+      "statement": "Piped byte input, batch output and diagnostics match the executable without reading process stdin.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/in_process_runner.rs::piped_stdin_and_diagnostics_match_the_binary"
+    },
+    "REQ-PERF-762": {
+      "statement": "Concurrent CLI calls resolve sequential directory changes, configuration and byte streams independently without changing process cwd or environment.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/in_process_runner.rs::concurrent_requests_isolate_directories_config_and_streams"
+    },
+    "REQ-PERF-763": {
+      "statement": "Invocation-local environment removals, overrides and pathspec flags do not leak to the next call.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/in_process_runner.rs::environment_removal_and_pathspec_flags_do_not_leak"
+    },
+    "REQ-PERF-764": {
+      "statement": "Status and diff use their own settings for quoting and color without a second discovery for quoting.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/in_process_runner.rs::status_and_diff_use_current_quote_and_color_settings"
+    },
+    "REQ-PERF-765": {
+      "statement": "Captured shell aliases cannot launch an external command.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/in_process_runner.rs::shell_alias_cannot_launch_from_a_captured_request"
+    },
     "REQ-PERF-950": {
       "statement": "Covered revision packs, upload-pack responses and repacks preserve the exact object selection of the ordinary walk, and a corrupt active bitmap is refused.",
       "tier": "os_oracle",

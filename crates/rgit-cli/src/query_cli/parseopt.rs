@@ -3,7 +3,7 @@
 use super::{Result, os_bytes, quote_revision_args};
 use std::{
     ffi::OsString,
-    io::{self, BufRead, Write},
+    io::{BufRead, Write},
 };
 
 struct OptionSpec {
@@ -68,7 +68,7 @@ pub(super) fn run(out: &mut impl Write, args: &[OsString]) -> Result<u8> {
             _ => return Ok(129),
         }
     }
-    let mut lines = io::stdin().lock().split(b'\n');
+    let mut lines = crate::runner::stdin().split(b'\n');
     loop {
         let line = lines.next().ok_or("premature end of input")??;
         if line.trim_ascii_end() == b"--" {
@@ -119,14 +119,14 @@ pub(super) fn run(out: &mut impl Write, args: &[OsString]) -> Result<u8> {
                             .map(|s| (s, true))
                     });
                 let Some((spec, negative)) = found else {
-                    eprintln!("error: unknown option `{}'", rgit_core::BStr::new(name));
+                    diagnostic!("error: unknown option `{}'", rgit_core::BStr::new(name));
                     return Ok(129);
                 };
                 rest = &[];
                 (spec, negative, pair.next())
             } else {
                 let Some(spec) = specs.iter().find(|s| s.short == Some(rest[0])) else {
-                    eprintln!("error: unknown switch `{}'", char::from(rest[0]));
+                    diagnostic!("error: unknown switch `{}'", char::from(rest[0]));
                     return Ok(129);
                 };
                 rest = &rest[1..];

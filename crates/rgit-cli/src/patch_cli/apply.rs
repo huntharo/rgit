@@ -165,7 +165,7 @@ pub(super) fn run_apply(
         } else {
             "add"
         };
-        eprintln!("{label}: {issues} {noun} {verb} whitespace errors.");
+        diagnostic!("{label}: {issues} {noun} {verb} whitespace errors.");
         if error {
             return Ok(128);
         }
@@ -174,7 +174,7 @@ pub(super) fn run_apply(
 }
 
 fn diagnostic(file: &str, issue: &patch_exchange::WhitespaceIssue) -> Result<()> {
-    let mut err = io::stderr().lock();
+    let mut err = crate::runner::Stderr;
     let descriptions = issue
         .errors
         .iter()
@@ -304,7 +304,7 @@ fn publish(repo: &Repository, patches: &[FilePatch], args: &Apply, check: bool) 
         match repo.apply_three_way(patches, args.target.cached, check)? {
             ThreeWayApply::Recovered => return Ok(0),
             ThreeWayApply::Merged { conflicts, modes } => {
-                let mut err = io::stderr().lock();
+                let mut err = crate::runner::Stderr;
                 for (patch, mode) in patches.iter().zip(modes) {
                     if mode == PatchMode::MissingBlob {
                         err.write_all(
@@ -338,7 +338,7 @@ fn publish(repo: &Repository, patches: &[FilePatch], args: &Apply, check: bool) 
         match repo.apply_with_rejects(patches, target, check, args.reject) {
             Ok(rejected) if !rejected.is_empty() => {
                 for path in rejected {
-                    eprintln!(
+                    diagnostic!(
                         "Rejected hunks written to {}",
                         String::from_utf8_lossy(&path)
                     );
@@ -347,7 +347,7 @@ fn publish(repo: &Repository, patches: &[FilePatch], args: &Apply, check: bool) 
             }
             Ok(_) => {}
             Err(rgit_core::Error::Other(error)) if error.is::<patch_exchange::PatchMismatch>() => {
-                eprintln!("error: {error}");
+                diagnostic!("error: {error}");
                 return Ok(1);
             }
             Err(error) => return Err(error.into()),

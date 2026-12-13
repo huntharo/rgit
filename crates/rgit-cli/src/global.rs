@@ -12,14 +12,15 @@ use std::{
 };
 
 pub(super) fn prepare(
+    cwd: &Path,
     input: impl IntoIterator<Item = OsString>,
 ) -> Result<(Selection, Vec<OsString>)> {
     let usage = |message: String| crate::PathspecReport { message, code: 129 };
     let mut args = input.into_iter();
     let mut argv = vec![args.next().ok_or("missing program name")?];
-    let mut start = dunce::canonicalize(".")?;
-    let mut git = env::var_os("GIT_DIR").map(PathBuf::from);
-    let mut tree = env::var_os("GIT_WORK_TREE").map(PathBuf::from);
+    let mut start = dunce::canonicalize(cwd)?;
+    let mut git = rgit_core::environment::var_os("GIT_DIR").map(PathBuf::from);
+    let mut tree = rgit_core::environment::var_os("GIT_WORK_TREE").map(PathBuf::from);
     let mut changed = false;
     let mut bare = false;
     while let Some(arg) = args.next() {
@@ -101,7 +102,7 @@ pub(super) fn prepare(
             }
             let mut value = OsString::from(std::str::from_utf8(&pair[..=at])?);
             value.push(
-                env::var_os(name)
+                rgit_core::environment::var_os(name)
                     .ok_or_else(|| format!("missing environment variable '{name}'"))?,
             );
             argv.extend(["-c".into(), value]);
@@ -121,7 +122,7 @@ pub(super) fn prepare(
     }
     let mut resolve = true;
     let mut ceilings = Vec::new();
-    if let Some(paths) = env::var_os("GIT_CEILING_DIRECTORIES") {
+    if let Some(paths) = rgit_core::environment::var_os("GIT_CEILING_DIRECTORIES") {
         for path in env::split_paths(&paths) {
             if path.as_os_str().is_empty() {
                 resolve = false
@@ -134,7 +135,7 @@ pub(super) fn prepare(
             }
         }
     }
-    let across_filesystems = match env::var_os("GIT_DISCOVERY_ACROSS_FILESYSTEM")
+    let across_filesystems = match rgit_core::environment::var_os("GIT_DISCOVERY_ACROSS_FILESYSTEM")
         .as_deref()
         .map(|s| s.to_ascii_lowercase())
     {
@@ -224,7 +225,7 @@ pub fn for_each(
             let cli = match Cli::try_parse_from(crate::normalize_args(argv)) {
                 Ok(cli) => cli,
                 Err(error) => {
-                    error.print()?;
+                    crate::runner::print_error(&error, out)?;
                     return Ok(if error.use_stderr() { 129 } else { 0 });
                 }
             };
@@ -367,15 +368,15 @@ pub fn correction(name: &str, settings: &[Setting]) -> Option<String> {
     ) || delay != 0
     {
         if delay > 0 {
-            eprintln!("Correcting '{name}' to '{first}' in {delay} tenths of a second.");
+            diagnostic!("Correcting '{name}' to '{first}' in {delay} tenths of a second.");
             std::thread::sleep(std::time::Duration::from_millis(delay as u64 * 100));
         }
-        eprintln!(
+        diagnostic!(
             "WARNING: '{name}' is not a Git command. Continuing under the assumption that you meant '{first}'."
         );
         Some(first.to_owned())
     } else {
-        eprintln!("The most similar command is\n\t{first}");
+        diagnostic!("The most similar command is\n\t{first}");
         None
     }
 }

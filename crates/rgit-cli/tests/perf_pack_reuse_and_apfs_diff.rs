@@ -398,7 +398,7 @@ fn clean_filter_diff_matches_git() -> Result {
     for data in [b"work:original\n".as_slice(), b"work:edited\n"] {
         fs::write(&file, data)?;
         for args in DIFFS {
-            same(root, args)?;
+            crate::support::same_subprocess(root, args)?;
         }
     }
     Ok(())

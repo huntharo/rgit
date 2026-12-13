@@ -451,7 +451,8 @@ pub fn run(
         Command::RevList(args) => {
             let mut repo = discover()?;
             if args.inputs.iter().any(|arg| arg == b"--alternate-refs")
-                && let Some(paths) = std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+                && let Some(paths) =
+                    rgit_core::environment::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             {
                 repo = repo.with_read_alternates(directory, &paths)?;
             }
@@ -744,7 +745,7 @@ fn rev_list(
         repo.rev_list(&revisions, &options, limits)?
     };
     if let Some(error) = &result.graph_warning {
-        eprintln!("warning: {error}; using object history");
+        diagnostic!("warning: {error}; using object history");
     }
     if walk.bisect_vars && result.bisect.is_none() {
         return Ok(1);
@@ -1619,7 +1620,7 @@ fn write_git_path(
     };
     let override_path = hooks_path.or_else(|| {
         override_key.and_then(|(var, suffix)| {
-            std::env::var_os(var)
+            rgit_core::environment::var_os(var)
                 .filter(|value| !value.is_empty())
                 .map(|value| (PathBuf::from(value), suffix))
         })
@@ -1773,10 +1774,10 @@ fn revision(
         && repo.ambiguous_revision_shorthand(name)?
     {
         if !quiet {
-            eprintln!("warning: refname '{}' is ambiguous.", BStr::new(name));
+            diagnostic!("warning: refname '{}' is ambiguous.", BStr::new(name));
         }
         if symbolic.is_some() && name == raw {
-            eprintln!("error: refname '{}' is ambiguous", BStr::new(name));
+            diagnostic!("error: refname '{}' is ambiguous", BStr::new(name));
             return Ok(());
         }
     }
@@ -1869,7 +1870,7 @@ fn relative_path(from: &Path, to: &Path) -> PathBuf {
 /// `rgit <rgit@localhost>` for a missing name or email.
 fn implicit_identity(repo: &Repository, now: i64) -> Result<rgit_core::write::Signature> {
     let value = |variable: &str, key: &str, default: &[u8]| -> Result<Vec<u8>> {
-        Ok(match std::env::var_os(variable) {
+        Ok(match rgit_core::environment::var_os(variable) {
             Some(value) => os_bytes(&value)?.to_vec(),
             None => repo.config_bytes(key).unwrap_or_else(|| default.to_vec()),
         })
@@ -2036,7 +2037,7 @@ fn check_attr(
     let mut cached = false;
     let mut separator = None;
     let mut positional = Vec::new();
-    let mut source = std::env::var_os("GIT_ATTR_SOURCE")
+    let mut source = rgit_core::environment::var_os("GIT_ATTR_SOURCE")
         .map(|arg| os_bytes(&arg).map(|bytes| bytes.to_vec()))
         .transpose()?;
     let mut args = args.iter();
@@ -2175,7 +2176,7 @@ fn paths(
 ) -> Result<()> {
     if stdin {
         let delimiter = if nul { 0 } else { b'\n' };
-        let mut input = io::stdin().lock();
+        let mut input = crate::runner::stdin();
         let mut line = Vec::new();
         while input.read_until(delimiter, &mut line)? != 0 {
             if line.last() == Some(&delimiter) {

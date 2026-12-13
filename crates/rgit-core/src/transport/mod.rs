@@ -818,7 +818,7 @@ pub(crate) fn submodule_protocol(
             Some(policy::Scheme::Ssh) => "transport 'ssh' not allowed for a submodule",
         })
     };
-    if let Some(list) = std::env::var_os("GIT_ALLOW_PROTOCOL") {
+    if let Some(list) = crate::environment::var_os("GIT_ALLOW_PROTOCOL") {
         let allowed = list
             .as_encoded_bytes()
             .split(|&byte| byte == b':')
@@ -873,7 +873,7 @@ fn check_protocol(
         Some(policy::Scheme::Ssh) | None => {}
     }
     let name = policy::protocol_name(class);
-    if let Some(list) = std::env::var_os("GIT_ALLOW_PROTOCOL") {
+    if let Some(list) = crate::environment::var_os("GIT_ALLOW_PROTOCOL") {
         let allowed = list
             .as_encoded_bytes()
             .split(|&byte| byte == b':')
@@ -902,7 +902,7 @@ fn check_protocol(
     let selected = specific
         .or(general)
         .unwrap_or_else(|| policy::default_protocol_policy(class));
-    let from_user = std::env::var_os("GIT_PROTOCOL_FROM_USER").is_none_or(|value| {
+    let from_user = crate::environment::var_os("GIT_PROTOCOL_FROM_USER").is_none_or(|value| {
         let value = value.as_encoded_bytes();
         ![b"0".as_slice(), b"false", b"no", b"off"]
             .iter()
@@ -917,18 +917,18 @@ fn check_protocol(
 
 fn check_environment(class: Option<policy::Scheme>, options: &Options) -> Result<bool, Error> {
     let external_ssh = class == Some(policy::Scheme::Ssh) && options.ssh_runner.is_some();
-    if std::env::var_os("GIT_PROXY_COMMAND").is_some()
+    if crate::environment::var_os("GIT_PROXY_COMMAND").is_some()
         || (!external_ssh
             && ["GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT"]
                 .iter()
-                .any(|key| std::env::var_os(key).is_some()))
+                .any(|key| crate::environment::var_os(key).is_some()))
     {
         return Err(Refusal::ExternalSsh.into());
     }
-    if std::env::var_os("GIT_SSL_NO_VERIFY").is_some()
+    if crate::environment::var_os("GIT_SSL_NO_VERIFY").is_some()
         || (options.config_overrides.is_none()
-            && (std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
-                || (!external_ssh && std::env::var_os("GIT_CONFIG_COUNT").is_some())))
+            && (crate::environment::var_os("GIT_CONFIG_PARAMETERS").is_some()
+                || (!external_ssh && crate::environment::var_os("GIT_CONFIG_COUNT").is_some())))
     {
         return Err(Refusal::NetworkOverride.into());
     }

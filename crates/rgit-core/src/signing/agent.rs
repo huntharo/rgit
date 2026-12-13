@@ -39,7 +39,7 @@ impl Agent {
             "SSH public key requires ssh-agent (check SSH_AUTH_SOCK and load the private key with ssh-add)"
         };
         let failure = |error| Failure::Agent(context, error);
-        let path = std::env::var_os("SSH_AUTH_SOCK")
+        let path = crate::environment::var_os("SSH_AUTH_SOCK")
             .filter(|path| !path.is_empty())
             .ok_or_else(|| failure(puressh::Error::Config("SSH_AUTH_SOCK is unset")))?;
         let socket = UnixStream::connect(path).map_err(|e| failure(e.into()))?;

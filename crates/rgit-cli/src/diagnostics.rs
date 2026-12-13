@@ -2,7 +2,7 @@
 //! explicit full archive includes repository config and hook files.
 use crate::{Result, external_git};
 use clap::Args;
-use rgit_core::store::config_stack::{self, Scope, Setting};
+use rgit_core::store::config_stack::{Scope, Setting};
 use rgit_core::{date_format::Date, log_show::Person};
 use std::{
     env,
@@ -126,8 +126,18 @@ pub(super) struct Trace {
 }
 
 fn trace_target(key: &str, option: &[u8], settings: &[Setting]) -> (Option<Box<dyn Write>>, bool) {
-    let value = env::var_os(key).or_else(|| {
-        let raw = external_git::setting(settings, b"trace2", None, option)?
+    let value = rgit_core::environment::var_os(key).or_else(|| {
+        // Never let repository settings or command overrides select a trace target.
+        let raw = settings
+            .iter()
+            .rev()
+            .find(|s| {
+                s.protected()
+                    && matches!(s.scope, Scope::System | Scope::Global)
+                    && s.entry.section.as_ref() == b"trace2"
+                    && s.entry.subsection.is_none()
+                    && s.entry.name == option
+            })?
             .entry
             .value
             .as_deref()?;
@@ -140,13 +150,13 @@ fn trace_target(key: &str, option: &[u8], settings: &[Setting]) -> (Option<Box<d
         value.to_ascii_lowercase().as_encoded_bytes(),
         b"1" | b"2" | b"true"
     ) {
-        return (Some(Box::new(std::io::stderr())), false);
+        return (Some(Box::new(crate::runner::Stderr)), false);
     }
     let path = Path::new(&value);
     if !path.is_absolute() {
         return (None, false);
     }
-    let max_files = env::var("GIT_TRACE2_MAX_FILES")
+    let max_files = rgit_core::environment::var("GIT_TRACE2_MAX_FILES")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
@@ -154,7 +164,7 @@ fn trace_target(key: &str, option: &[u8], settings: &[Setting]) -> (Option<Box<d
         Ok(Some((file, full))) => (Some(Box::new(file)), full),
         Ok(None) => (None, false),
         Err(error) => {
-            eprintln!("warning: cannot open {key}: {error}");
+            diagnostic!("warning: cannot open {key}: {error}");
             (None, false)
         }
     }
@@ -207,15 +217,11 @@ fn ancestry() -> Vec<String> {
 }
 
 impl Trace {
-    pub(super) fn start(argv: &[OsString], directory: &Path) -> Self {
+    pub(super) fn start(argv: &[OsString], settings: &[Setting]) -> Self {
         use clap::CommandFactory;
-        // Repository contents and command-line overrides cannot select a
-        // trace destination. Errors here cannot prevent normal dispatch.
-        let mut settings = config_stack::load(directory, None, None, true, &[]).unwrap_or_default();
-        settings.retain(|s| s.protected() && matches!(s.scope, Scope::System | Scope::Global));
-        let (normal, normal_full) = trace_target("GIT_TRACE2", b"normaltarget", &settings);
-        let (event, event_full) = trace_target("GIT_TRACE2_EVENT", b"eventtarget", &settings);
-        let (perf, perf_full) = trace_target("GIT_TRACE2_PERF", b"perftarget", &settings);
+        let (normal, normal_full) = trace_target("GIT_TRACE2", b"normaltarget", settings);
+        let (event, event_full) = trace_target("GIT_TRACE2_EVENT", b"eventtarget", settings);
+        let (perf, perf_full) = trace_target("GIT_TRACE2_PERF", b"perftarget", settings);
         let mut trace = Self {
             normal,
             event,
