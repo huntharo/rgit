@@ -36,6 +36,8 @@ pub(crate) enum MetadataCommand {
     ForEachRepo(Box<crate::global::ForEach>),
     #[command(hide = true)]
     ListCmds(Box<ListCmds>),
+    /// Arrange standard input in columns.
+    Column(Box<crate::column::Column>),
     /// Write a local bug report.
     Bugreport(Box<crate::diagnostics::Bugreport>),
     /// Save repository statistics as a ZIP archive.
@@ -358,6 +360,9 @@ pub fn run(
         }
         Command::Metadata(MetadataCommand::ListCmds(args)) => {
             crate::global::list_commands(&args.kinds, directory, overrides, out)?
+        }
+        Command::Metadata(MetadataCommand::Column(args)) => {
+            args.run(directory, overrides, out, err)?
         }
         Command::Metadata(MetadataCommand::Bugreport(args)) => {
             crate::diagnostics::run(directory, Some(args), None, out, err)?

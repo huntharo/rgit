@@ -37,6 +37,7 @@ mod bisect_filters_branch_base;
 mod cgit_disk_lock_interop;
 mod checkout_index_refs_geometric;
 mod checkout_p1_matrix;
+mod cli_config_policy_p2_matrix;
 mod commit_add_reset_p1_matrix;
 mod config_branch_worktree_diff;
 mod config_cli_discovery_p1_matrix;

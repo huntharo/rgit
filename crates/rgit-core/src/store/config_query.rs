@@ -571,6 +571,15 @@ impl UrlParts {
         }
         let scheme = scheme.to_ascii_lowercase();
         let rest = &url[colon + 3..];
+        for (i, &byte) in rest.iter().enumerate() {
+            if byte == b'%'
+                && !rest
+                    .get(i + 1..i + 3)
+                    .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+            {
+                return Err(UrlError);
+            }
+        }
         let end = rest
             .iter()
             .position(|b| b"/?#".contains(b))
@@ -588,6 +597,9 @@ impl UrlParts {
             None => (None, authority),
         };
         let (host, port) = split_port(hostport);
+        if host.is_empty() && scheme != b"file" {
+            return Err(UrlError);
+        }
         let host = host.to_ascii_lowercase();
         let default_port: Option<&[u8]> = match scheme.as_slice() {
             b"http" => Some(b"80"),
@@ -601,14 +613,14 @@ impl UrlParts {
         let port = port
             .filter(|port| !port.is_empty())
             .map(|port| {
-                let trimmed = port
-                    .iter()
-                    .position(|&b| b != b'0')
-                    .map_or(&b"0"[..], |start| &port[start..]);
-                if !trimmed.iter().all(u8::is_ascii_digit) {
+                if !port.iter().all(u8::is_ascii_digit) {
                     return Err(UrlError);
                 }
-                Ok(trimmed.to_vec())
+                let number = std::str::from_utf8(port)
+                    .map_err(|_| UrlError)?
+                    .parse::<std::num::NonZeroU16>()
+                    .map_err(|_| UrlError)?;
+                Ok(number.to_string().into_bytes())
             })
             .transpose()?
             .filter(|port| Some(port.as_slice()) != default_port);
@@ -616,7 +628,7 @@ impl UrlParts {
             .iter()
             .position(|b| b"?#".contains(b))
             .unwrap_or(tail.len());
-        let path = normalize_path(&percent_normalize(&tail[..path_end]));
+        let path = normalize_path(&percent_normalize(&tail[..path_end]))?;
         Ok(Self {
             scheme,
             user,
@@ -699,14 +711,14 @@ fn percent_normalize(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn normalize_path(path: &[u8]) -> Vec<u8> {
+fn normalize_path(path: &[u8]) -> Result<Vec<u8>, UrlError> {
     let mut segments: Vec<&[u8]> = Vec::new();
     let trailing = path.ends_with(b"/") || path.ends_with(b"/.") || path.ends_with(b"/..");
     for segment in path.split(|&b| b == b'/').filter(|s| !s.is_empty()) {
         match segment {
             b"." => {}
             b".." => {
-                segments.pop();
+                segments.pop().ok_or(UrlError)?;
             }
             segment => segments.push(segment),
         }
@@ -719,7 +731,7 @@ fn normalize_path(path: &[u8]) -> Vec<u8> {
     if out.is_empty() || trailing {
         out.push(b'/');
     }
-    out
+    Ok(out)
 }
 
 fn host_matches(pattern: &[u8], host: &[u8]) -> bool {
@@ -941,7 +953,18 @@ mod tests {
             parse("https://a.example.com"),
             parse("https://a.example.com/")
         );
-        assert!(parse("not-a-url").is_none());
+        for invalid in [
+            "not-a-url",
+            "https://",
+            "https://a:0",
+            "https://a:65536",
+            "https://a/%2e%2e/x",
+            "https://a/%a",
+        ] {
+            assert!(parse(invalid).is_none(), "{invalid}");
+        }
+        assert!(parse("https://a:65535").is_some());
+        assert!(parse("file:///work").is_some());
         let score = |config: &str, url: &str| parse(config)?.score(&parse(url)?);
         assert_eq!(
             score("https://a.example.com/foo/", "https://a.example.com/foo"),

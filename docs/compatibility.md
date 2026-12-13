@@ -3006,11 +3006,40 @@ UTC by default and existing files are never replaced. Explicit
 including config, hooks and logs. Check the archive before sharing it.
 Links and lock files are excluded.
 
-Trace2 normal and event output covers command start, name and exit.
+Trace2 normal, event and performance output covers command start, name
+and exit. Performance output uses the brief pipe-delimited form and
+elapsed time since trace setup. It omits source locations, nested
+regions and per-thread timings.
 System or global configuration can select stderr, an absolute file or a
-directory. `GIT_TRACE2` and `GIT_TRACE2_EVENT` override those settings.
+directory. `GIT_TRACE2`, `GIT_TRACE2_EVENT` and `GIT_TRACE2_PERF` override
+the corresponding targets, including `trace2.perfTarget`.
 `GIT_TRACE2_MAX_FILES` limits new files in directory sinks. Trace records
 omit user arguments, environment data, config values and performance regions.
+
+### CLI and configuration boundaries (PWR-711)
+
+`column` reads lines from standard input. Use `--mode=row` to fill across,
+`--mode=column` to fill down or `--mode=plain` to keep one item per line.
+The `dense` modifier uses per-column widths. `column.ui` and
+`column.<command>` supply styles for `--command`. Automatic mode leaves
+piped output unformatted. Explicit width, indent, padding and line endings
+are supported. The default width uses `COLUMNS` or 80, less one column.
+Display widths account for basic ANSI colors, common combining marks
+and East Asian wide characters. Other grapheme sequences can differ.
+The internal numeric `--raw-mode` option is unsupported.
+
+Identity dates accept an optional fraction after ISO seconds and a
+space before the time zone. Only whole seconds are stored. Missing values
+for leading `-c`, `-C`, `--git-dir`, `--work-tree` and `--config-env` exit 129.
+Both `--config-env key=variable` and `--config-env=key=variable` supply
+command configuration. URL queries reject missing non-file hosts, ports
+outside 1–65535, bad percent escapes and paths above the URL root.
+
+The clean-room matrix exercises C and POSIX locale output, UTF-8 index
+paths and Latin-1 log conversion. Translated message catalogs are outside
+this coverage. Repository tests cover both object hashes with files and
+reftable refs. They compare `repo info` with Git when available and check
+the native framing independently on older installations.
 
 ## Configuration and client extensions
 
@@ -3052,6 +3081,14 @@ command (exit 128). Reading `hook.*`, `maintenance.repo` or
 query `rev-parse --git-path hooks/<name>` with `core.hooksPath` or
 `symbolic-ref --short HEAD` without launching hooks or sourcing shell
 scripts. Bash and Zsh scripts are outside this project.
+
+For the PWR-711 hook families, an executable `pre-rebase` stops a new
+`rebase` before publication. Explicit `rebase --no-verify` skips this
+check. Local push refuses receiver-side `update`, `post-update` and
+`post-receive` hooks. The existing command-specific launchers for
+`post-checkout`, `pre-push` and `prepare-commit-msg` remain available.
+The matrix checks path selection, refusal of direct dispatch and of
+missing `core.hooksPath` values. It adds no hook execution support.
 
 Unknown commands can use ordinary and shell aliases, or external
 `rgit-*` and `git-*` programs. The CLI supports commit message hooks,

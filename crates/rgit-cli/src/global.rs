@@ -14,6 +14,7 @@ use std::{
 pub(super) fn prepare(
     input: impl IntoIterator<Item = OsString>,
 ) -> Result<(Selection, Vec<OsString>)> {
+    let usage = |message: String| crate::PathspecReport { message, code: 129 };
     let mut args = input.into_iter();
     let mut argv = vec![args.next().ok_or("missing program name")?];
     let mut start = dunce::canonicalize(".")?;
@@ -44,10 +45,16 @@ pub(super) fn prepare(
             git.get_or_insert_with(|| start.clone());
         } else if arg == "-c" {
             argv.push(arg);
-            argv.push(args.next().ok_or("-c requires an argument")?);
+            argv.push(
+                args.next()
+                    .ok_or_else(|| usage("-c expects a configuration string".into()))?,
+            );
         } else if let Some(path) = raw.strip_prefix(b"-C") {
             let path = if path.is_empty() {
-                PathBuf::from(args.next().ok_or("-C requires a directory")?)
+                PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| usage("no directory given for '-C' option".into()))?,
+                )
             } else {
                 native_path(path)?
             };
@@ -59,7 +66,12 @@ pub(super) fn prepare(
                 changed = true;
             }
         } else if arg == "--git-dir" || arg == "--work-tree" {
-            let path = Some(PathBuf::from(args.next().ok_or("missing repository path")?));
+            let path = Some(PathBuf::from(args.next().ok_or_else(|| {
+                usage(format!(
+                    "no directory given for '{}' option",
+                    arg.to_string_lossy()
+                ))
+            })?));
             if arg == "--git-dir" {
                 git = path
             } else {
@@ -69,7 +81,16 @@ pub(super) fn prepare(
             git = Some(native_path(path)?);
         } else if let Some(path) = raw.strip_prefix(b"--work-tree=") {
             tree = Some(native_path(path)?);
-        } else if let Some(pair) = raw.strip_prefix(b"--config-env=") {
+        } else if arg == "--config-env" || raw.starts_with(b"--config-env=") {
+            let next;
+            let pair = if let Some(pair) = raw.strip_prefix(b"--config-env=") {
+                pair
+            } else {
+                next = args
+                    .next()
+                    .ok_or_else(|| usage("no config key given for --config-env".into()))?;
+                next.as_encoded_bytes()
+            };
             let at = pair
                 .iter()
                 .position(|b| *b == b'=')
