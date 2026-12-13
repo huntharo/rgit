@@ -204,17 +204,16 @@ impl<'a> LockFile<'a> {
         #[cfg(any(unix, windows))]
         {
             // Hold the parent directory for the whole lifecycle.
-            let (dir, leaf) = match rel.iter().rposition(|&byte| byte == b'/') {
-                Some(slash) => (Held::Parent(anchor.sub(&rel[..slash])?), &rel[slash + 1..]),
-                None => (Held::Root(anchor), rel),
+            let (dir, leaf, parent) = match rel.iter().rposition(|&byte| byte == b'/') {
+                Some(slash) => {
+                    let held = anchor.sub(&rel[..slash])?;
+                    let parent = (rel[..slash].to_vec(), held.id()?);
+                    (Held::Parent(held), &rel[slash + 1..], Some(parent))
+                }
+                None => (Held::Root(anchor), rel, None),
             };
             let mut lock = leaf.to_vec();
             lock.extend_from_slice(b".lock");
-            // Resolve parent identity before creating any lock name.
-            let parent = match (&dir, rel.iter().rposition(|&byte| byte == b'/')) {
-                (Held::Parent(held), Some(slash)) => Some((rel[..slash].to_vec(), held.id()?)),
-                _ => None,
-            };
             #[cfg(unix)]
             let created = dir.get().create_new(&lock, mode).map(LockHandle::File);
             #[cfg(windows)]
@@ -512,7 +511,7 @@ impl<'a> LockFile<'a> {
             } => root.lstat(parent_rel).is_ok_and(|meta| {
                 meta.is_some_and(|meta| meta.kind == crate::fsx::Kind::Dir && meta.id == *parent_id)
             }),
-            _ => true,
+            Location::Anchored { parent: None, .. } | Location::Path { .. } => true,
         }
     }
 
@@ -1018,7 +1017,9 @@ impl RenameOutcomeUncertainError {
     pub fn observed_content(&self) -> Option<&[u8]> {
         match &self.observed {
             ObservedTarget::File { content, .. } => Some(content),
-            _ => None,
+            ObservedTarget::Absent
+            | ObservedTarget::NotRegular { .. }
+            | ObservedTarget::Unavailable { .. } => None,
         }
     }
 
@@ -1026,7 +1027,9 @@ impl RenameOutcomeUncertainError {
     pub fn observed_len(&self) -> Option<u64> {
         match &self.observed {
             ObservedTarget::File { len, .. } => Some(*len),
-            _ => None,
+            ObservedTarget::Absent
+            | ObservedTarget::NotRegular { .. }
+            | ObservedTarget::Unavailable { .. } => None,
         }
     }
 }
@@ -1040,7 +1043,12 @@ impl std::fmt::Display for RenameOutcomeUncertainError {
             ObservedTarget::Unavailable { id: None, .. } => {
                 "could not confirm that the target still has our identity"
             }
-            _ => "the target no longer has our identity",
+            ObservedTarget::Absent
+            | ObservedTarget::NotRegular { .. }
+            | ObservedTarget::File { .. }
+            | ObservedTarget::Unavailable { id: Some(_), .. } => {
+                "the target no longer has our identity"
+            }
         };
         write!(
             f,
@@ -1127,6 +1135,7 @@ mod tests {
         ours.write_all(b"ours")?;
         std::fs::remove_file(&lock_path)?;
         std::fs::write(&lock_path, b"other writer")?;
+        assert!(matches!(ours.confirm_ownership(), Err(Error::Locked(_))));
         assert!(matches!(ours.commit(), Err(Error::Locked(_))));
         assert_eq!(std::fs::read(&target)?, b"old");
         assert_eq!(std::fs::read(&lock_path)?, b"other writer");
@@ -1153,6 +1162,7 @@ mod tests {
             Err(Error::Locked(_))
         ));
         first.write_all(b"new")?;
+        first.confirm_ownership()?;
         first.commit()?;
         assert_eq!(std::fs::read(dir.join("refs/main"))?, b"new");
         assert!(!lock_path.exists());
@@ -1171,6 +1181,7 @@ mod tests {
         ours.write_all(b"ours")?;
         std::fs::remove_file(&lock_path)?;
         std::fs::write(&lock_path, b"other writer")?;
+        assert!(matches!(ours.confirm_ownership(), Err(Error::Locked(_))));
         assert!(matches!(ours.commit(), Err(Error::Locked(_))));
         assert_eq!(std::fs::read(dir.join("refs/main"))?, b"new");
         assert_eq!(std::fs::read(&lock_path)?, b"other writer");
@@ -1585,6 +1596,7 @@ mod tests {
         let mut lock = LockFile::acquire_at(&anchor, b"refs/heads/main")?;
         lock.write_all(b"new")?;
         let decoy = swap()?;
+        assert!(matches!(lock.confirm_ownership(), Err(Error::Locked(_))));
         let result = lock.commit();
         assert_eq!(tree(&heads)?, decoy, "decoy parent touched by commit");
         assert!(matches!(result, Err(Error::Locked(_))), "{result:?}");
