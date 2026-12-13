@@ -259,6 +259,33 @@ fn reflog(
     {
         return Err("reflog expiry options require reflog expire".into());
     }
+    match &args.operands[..] {
+        [verb, name] if verb == "exists" => {
+            let repo = Repository::discover_history(directory)?;
+            return Ok(u8::from(!repo.reflog_exists(os_bytes(name)?)?));
+        }
+        [verb, name, old, new, message] if verb == "write" => {
+            let repo = Repository::discover_scripting(directory)?;
+            repo.write_reflog(
+                os_bytes(name)?,
+                rgit_core::ObjectId::from_hex(os_bytes(old)?)?,
+                rgit_core::ObjectId::from_hex(os_bytes(new)?)?,
+                &rgit_core::write::RefLog {
+                    committer: crate::plumbing_cli::ref_committer(&repo)?,
+                    message: os_bytes(message)?.to_vec(),
+                },
+            )?;
+            return Ok(0);
+        }
+        [verb, ..] if verb == "exists" || verb == "write" => {
+            eprintln!(
+                "error: wrong number of arguments for reflog {}",
+                verb.to_string_lossy()
+            );
+            return Ok(129);
+        }
+        _ => {}
+    }
     let name = match &args.operands[..] {
         [] => BStr::new(b"HEAD"),
         [show] if show == "show" => BStr::new(b"HEAD"),

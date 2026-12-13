@@ -67,6 +67,18 @@ struct Linked {
 }
 
 impl LocalRepository {
+    pub(crate) fn registered_worktrees(
+        store: &crate::store::Repository,
+    ) -> Result<Vec<Worktree>, Error> {
+        Self {
+            store: store.clone(),
+            common: store.shared().clone(),
+            git: store.git_anchor().clone(),
+            wt: store.worktree_anchor().cloned(),
+        }
+        .worktrees()
+    }
+
     pub fn worktrees(&self) -> Result<Vec<Worktree>, Error> {
         let mut worktrees = vec![self.main_worktree()?];
         worktrees.extend(

@@ -1,7 +1,7 @@
 //! G1 references, shared repository preflight, and branch operations.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -342,7 +342,7 @@ impl LocalRepository {
         let head = self.head()?;
         Ok(self
             .branch_refs()?
-            .into_keys()
+            .into_iter()
             .map(|name| LocalBranch {
                 current: head == Head::Branch(name.clone()),
                 name: name[HEADS.len()..].to_vec(),
@@ -350,9 +350,13 @@ impl LocalRepository {
             .collect())
     }
 
-    fn branch_refs(&self) -> Result<BTreeMap<Vec<u8>, Oid>, Error> {
-        let mut refs = self.packed()?.refs;
-        refs.retain(|name, _| name.starts_with(HEADS));
+    fn branch_refs(&self) -> Result<BTreeSet<Vec<u8>>, Error> {
+        let mut refs: BTreeSet<_> = self
+            .packed()?
+            .refs
+            .into_keys()
+            .filter(|name| name.starts_with(HEADS))
+            .collect();
         let mut directories = vec![b"refs/heads".to_vec()];
         let mut visited = 0;
         while let Some(dir) = directories.pop() {
@@ -374,7 +378,12 @@ impl LocalRepository {
                     Kind::File { .. } => {
                         let bytes = read(&self.common, &path, REF_LIMIT)?
                             .ok_or_else(|| WorkflowError::Conflict(path.clone()))?;
-                        refs.insert(path, parse_oid(self.hash(), bytes.trim_ascii_end())?);
+                        if let Some(target) = bytes.strip_prefix(b"ref:") {
+                            validate_refname(target.trim_ascii())?;
+                        } else {
+                            parse_oid(self.hash(), bytes.trim_ascii_end())?;
+                        }
+                        refs.insert(path);
                     }
                     _ => return Err(Error::UnsupportedCapability("non-regular branch reference")),
                 }
@@ -385,7 +394,7 @@ impl LocalRepository {
 
     pub(super) fn preflight_new_branch(&self, name: &[u8]) -> Result<(), Error> {
         validate_branch_ref(name)?;
-        for existing in self.branch_refs()?.keys() {
+        for existing in &self.branch_refs()? {
             if existing.eq_ignore_ascii_case(name)
                 && (existing == name || self.store.settings().ignore_case)
                 || is_parent(existing, name)
@@ -454,7 +463,7 @@ impl LocalRepository {
         publish_logged(lock)
     }
 
-    pub fn delete_branch(&self, short: &[u8], force: bool) -> Result<(), Error> {
+    pub fn delete_branch(&self, short: &[u8], force: bool) -> Result<Oid, Error> {
         self.preflight()?;
         let name = branch_name(short)?;
         let id = self
@@ -490,11 +499,41 @@ impl LocalRepository {
         confirm(&lock)?;
         confirm(&log_guard)?;
         packed_lock.confirm_ownership()?;
-        self.remove_branch(&name, packed, packed_lock, log_guard.is_some())
+        self.remove_branch(&name, packed, packed_lock, log_guard.is_some())?;
+        Ok(id)
     }
 
     pub fn rename_branch(&self, old: Option<&[u8]>, new: &[u8]) -> Result<(), Error> {
         self.rename_files_branch(old, new, false)
+    }
+
+    /// Plumbing moves the reference and its history only. Leave even a
+    /// symbolic HEAD pointing at the original name and preserve branch config.
+    pub fn rename_reference(&self, old: &[u8], new: &[u8], message: &[u8]) -> Result<(), Error> {
+        self.preflight()?;
+        let (Some(old), Some(new)) = (old.strip_prefix(HEADS), new.strip_prefix(HEADS)) else {
+            return Err(Error::UnsupportedCapability(
+                "refs rename outside refs/heads",
+            ));
+        };
+        if old == new {
+            return Err(WorkflowError::BranchExists(new.to_vec()).into());
+        }
+        let message = super::refs::normalize_reflog_message(message);
+        if let Some(stack) = self.store.transport_reftable()? {
+            let _guard = self.worktrees_lock()?;
+            let db = self.store.object_database()?;
+            ReftableBranches::new(&stack, &db).transfer(
+                old,
+                new,
+                self.hash(),
+                self.table_log(&message)?,
+                Transfer::RenameRef,
+                false,
+            )
+        } else {
+            self.rename_files(Some(old), new, false, Some(&message))
+        }
     }
 
     /// Rename a files-backend branch, replacing an existing `new` when
@@ -504,6 +543,16 @@ impl LocalRepository {
         old: Option<&[u8]>,
         new: &[u8],
         force: bool,
+    ) -> Result<(), Error> {
+        self.rename_files(old, new, force, None)
+    }
+
+    fn rename_files(
+        &self,
+        old: Option<&[u8]>,
+        new: &[u8],
+        force: bool,
+        ref_message: Option<&[u8]>,
     ) -> Result<(), Error> {
         self.preflight()?;
         let head = self.head()?;
@@ -518,7 +567,7 @@ impl LocalRepository {
             }
         };
         let new = branch_name(new)?;
-        let current = head == Head::Branch(old.clone());
+        let current = ref_message.is_none() && head == Head::Branch(old.clone());
         let id = self
             .direct_ref(&old)?
             .ok_or_else(|| WorkflowError::MissingBranch(old.clone()))?;
@@ -544,7 +593,8 @@ impl LocalRepository {
         }
         self.sync_object(id)?;
         let signature = self.log_identity()?;
-        let message = transfer_message(b"renamed", &old, &new);
+        let message =
+            ref_message.map_or_else(|| transfer_message(b"renamed", &old, &new), <[u8]>::to_vec);
         preflight_path(&self.common, &join(b"logs", &old))?;
         if current {
             preflight_path(&self.git, b"logs/HEAD")?;
@@ -552,7 +602,9 @@ impl LocalRepository {
         let guard = self.worktrees_lock()?;
         let mut head_lock = self.store.lock_ref(&self.git, HEAD)?;
         self.check_head(&head, head_id)?;
-        self.require_unused(&old, current)?;
+        if ref_message.is_none() {
+            self.require_unused(&old, current)?;
+        }
         if replaced.is_some() {
             self.require_unused(&new, false)?;
             preflight_path(&self.common, &join(b"logs", &new))?;
@@ -1052,7 +1104,7 @@ impl<'a> ReftableBranches<'a> {
         force: bool,
         hash: HashKind,
         log: LogUpdate,
-    ) -> Result<(), Error> {
+    ) -> Result<Oid, Error> {
         let name = branch_name(short)?;
         let refs = self.snapshot()?;
         if refs.get(HEAD) == Some(&RefValue::Symbolic(name.clone())) {
@@ -1095,7 +1147,7 @@ impl<'a> ReftableBranches<'a> {
         self.stack
             .update(&changes, &[table_log(name, Some(id), None, log)])
             .map_err(boxed)?;
-        Ok(())
+        Ok(id)
     }
 
     pub fn rename(
@@ -1179,7 +1231,7 @@ impl<'a> ReftableBranches<'a> {
                         Record::Ref { value, .. } if *value != RefValue::Deletion
                     );
                     if live_ref
-                        && !(kind == Transfer::Rename && row.key == old)
+                        && !(kind != Transfer::Copy && row.key == old)
                         && (is_parent(&row.key, &new) || is_parent(&new, &row.key))
                     {
                         return Err(crate::reftable::Error::Unavailable {
@@ -1205,7 +1257,7 @@ impl<'a> ReftableBranches<'a> {
                 // update index; a rename retires the source reflog.
                 let mut keep_logs = Vec::with_capacity(table.logs.len() + history.len() + 2);
                 for row in table.logs.drain(..) {
-                    if !(kind == Transfer::Rename && split_log_key(&row.key)?.0 == old.as_slice()) {
+                    if !(kind != Transfer::Copy && split_log_key(&row.key)?.0 == old.as_slice()) {
                         keep_logs.push(row);
                     }
                 }
@@ -1262,6 +1314,7 @@ impl<'a> ReftableBranches<'a> {
 pub enum Transfer {
     Copy,
     Rename,
+    RenameRef,
 }
 
 fn table_branch(

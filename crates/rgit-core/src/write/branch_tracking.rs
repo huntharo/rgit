@@ -377,6 +377,26 @@ pub(super) fn tracking_edits(
 }
 
 impl LocalRepository {
+    /// Resolve tracking before creating the branch. For a tracked branch,
+    /// validate and lock the config update before publishing the ref.
+    pub fn create_tracking_branch(
+        &self,
+        name: &[u8],
+        start: &[u8],
+        mode: CheckoutTracking,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let full = branch_name(name)?;
+        let Some(tracking) = self.checkout_tracking(&full, start, mode)? else {
+            self.create_branch_ergonomic(name, start)?;
+            return Ok(None);
+        };
+        self.edit_config_with(
+            |config| Ok((tracking_edits(config, name, Some(&tracking))?, ())),
+            |()| self.create_branch_ergonomic(name, start),
+        )?;
+        Ok(Some(tracking.display))
+    }
+
     pub fn create_branch_ergonomic(&self, name: &[u8], start: &[u8]) -> Result<(), Error> {
         let Some(stack) = self.store.transport_reftable()? else {
             return self.create_branch(name, start);
@@ -392,7 +412,45 @@ impl LocalRepository {
         )
     }
 
-    pub fn delete_branch_ergonomic(&self, name: &[u8], force: bool) -> Result<(), Error> {
+    pub fn delete_branch_ergonomic(
+        &self,
+        name: &[u8],
+        force: bool,
+    ) -> Result<crate::ObjectId, Error> {
+        let mut deleted = None;
+        let edited = self.edit_config_with(
+            |config| {
+                let mut edits = Vec::new();
+                for ((section, subsection), range) in &config.headers {
+                    if section.eq_ignore_ascii_case(b"branch")
+                        && subsection.as_deref() == Some(name)
+                    {
+                        edits.push((range.clone(), Vec::new()));
+                    }
+                }
+                for (entry, range) in config.entries().iter().zip(&config.variables) {
+                    if entry.section.as_ref() == b"branch"
+                        && entry.subsection.as_deref() == Some(name)
+                    {
+                        edits.push((range.clone(), Vec::new()));
+                    }
+                }
+                Ok((edits, ()))
+            },
+            |()| {
+                deleted = Some(self.delete_local_branch(name, force)?);
+                Ok(())
+            },
+        )?;
+        let id = if edited {
+            deleted.ok_or(WorkflowError::Malformed("branch deletion"))?
+        } else {
+            self.delete_local_branch(name, force)?
+        };
+        Ok(id.into())
+    }
+
+    fn delete_local_branch(&self, name: &[u8], force: bool) -> Result<crate::store::Oid, Error> {
         let Some(stack) = self.store.transport_reftable()? else {
             return self.delete_branch(name, force);
         };

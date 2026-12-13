@@ -77,7 +77,10 @@ fn local_workflows_match_independent_git_state() -> Result {
             ok(&root, &["branch"])?.stdout,
             git(&root, &["branch"])?.stdout
         );
-        refused(&root, &["branch", "-D", "main"])?;
+        assert_eq!(
+            rgit(&root, &["branch", "-D", "main"])?.status.code(),
+            Some(1)
+        );
         ok(&root, &["branch", "-d", "base"])?;
         assert!(
             !git_command(&root)
@@ -92,7 +95,10 @@ fn local_workflows_match_independent_git_state() -> Result {
         ok(&root, &["switch", "topic"])?;
         assert_eq!(fs::read(root.join("mapped"))?, BASE);
         assert!(!root.join("dir/new").exists());
-        refused(&root, &["branch", "-d", "main"])?;
+        assert_eq!(
+            rgit(&root, &["branch", "-d", "main"])?.status.code(),
+            Some(1)
+        );
         ok(&root, &["branch", "-m", "renamed"])?;
         assert_eq!(
             git(&root, &["symbolic-ref", "HEAD"])?.stdout,
@@ -175,7 +181,10 @@ fn local_workflows_match_independent_git_state() -> Result {
         );
         refused(&root, &["worktree", "add", "../duplicate", "linked"])?;
         refused(&root, &["switch", "linked"])?;
-        refused(&root, &["branch", "-D", "linked"])?;
+        assert_eq!(
+            rgit(&root, &["branch", "-D", "linked"])?.status.code(),
+            Some(1)
+        );
         refused(&root, &["worktree", "remove", "--force", "."])?;
 
         ok(&linked, &["reset", "--hard", "renamed"])?;

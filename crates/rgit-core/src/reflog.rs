@@ -113,6 +113,17 @@ impl Repository {
     }
 
     /// Return newest-first entries and the name used in reflog selectors.
+    /// Look up only the literal log, with no revision or shorthand expansion.
+    pub fn reflog_exists(&self, name: &[u8]) -> Result<bool, Error> {
+        if !valid_log_name(name) {
+            return Ok(false);
+        }
+        Ok(self
+            .inner
+            .read_log_candidates(std::iter::once(name.to_vec()), 0)?
+            .is_some())
+    }
+
     pub fn reflog(&self, name: &BStr, limit: usize) -> Result<(Vec<u8>, Vec<ReflogEntry>), Error> {
         let name: &[u8] = name.as_ref();
         if let Some(entries) = self.inner.read_reflog(name, limit)? {
@@ -130,7 +141,14 @@ impl crate::store::Repository {
         name: &[u8],
         limit: usize,
     ) -> Result<Option<Vec<ReflogEntry>>, Error> {
-        let candidates = log_candidates(name);
+        self.read_log_candidates(log_candidates(name), limit)
+    }
+
+    fn read_log_candidates(
+        &self,
+        candidates: impl Iterator<Item = Vec<u8>>,
+        limit: usize,
+    ) -> Result<Option<Vec<ReflogEntry>>, Error> {
         let git = self.git_anchor();
         let common = self.shared();
         let hash = self.format().hash;
