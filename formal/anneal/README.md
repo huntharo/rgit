@@ -1,7 +1,7 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-It selects 54 byte functions and five arithmetic routines over unrestricted u64 inputs.
+It selects 54 byte functions and seven arithmetic routines over unrestricted u64 inputs.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
@@ -17,6 +17,7 @@ Each call returns the specified value with caller memory unchanged.
 | `dag::covered` | Bit 2 marks ancestors covered by a nearer common ancestor. |
 | `dag::reached_from_both` | Exactly the bytes with residue three modulo four mark reachability from both tips. |
 | `index::assume_valid_flag` | Bit 7 of the high entry flags byte marks assume-valid. |
+| `index::checked_entry_span` | Return the first multiple of eight strictly above the fixed and path lengths combined, or zero on overflow. |
 | `index::extended_flag` | Bit 6 of the high flags byte announces extended flags. |
 | `index::optional_extension` | An optional extension signature starts with an ASCII uppercase letter. |
 | `index::stage_from_flags` | Bits 5 and 4 of the high flags byte encode the stage. |
@@ -54,6 +55,7 @@ Each call returns the specified value with caller memory unchanged.
 | `path::forbidden_component_byte` | NUL, slash, colon and backslash are forbidden anywhere in a component. |
 | `refname::forbidden_byte` | The result identifies exactly ASCII controls, space, and the punctuation forbidden anywhere in a Git ref. |
 | `refname::leading_dot` | A dot at the start of a ref component is forbidden. |
+| `reftable::checked_continuation` | Add a seven-bit digit to the accumulator, increment and multiply by 128. Return zero for an invalid digit or overflow. |
 | `reftable::checked_restart_bytes` | A nonzero u16 restart count needs three bytes per offset and two count bytes. Return the trailer width only if space remains for a record, otherwise zero. |
 | `reftable::value_tag` | The low three bits of the encoded key suffix carry the record value tag. |
 | `reftable::varint_continues` | The upper half of the byte alphabet carries the continuation flag. |
@@ -83,7 +85,7 @@ path, including temporary copies, and requires a non-underflowing subtraction
 for both `Sub` and `SubUnchecked`. Comparison operands can be reversed and
 all six integer comparisons are supported on the three pairs.
 
-The five arithmetic proofs use `checkRegion` to follow the symbolic
+The seven arithmetic proofs use `checkRegion` to follow the symbolic
 tree for each combination of comparison outcomes. Each `WordModel`
 identifies intermediate words, comparison ranks and the expected return.
 `Models` requires a proof that these agree with concrete evaluation,
@@ -119,6 +121,23 @@ cover count positivity, count width and remaining space. A valid count
 keeps the multiplication and addition exact. The available region starts
 after the optional file header and the four-byte block header. Rust tests
 cover the caller's slicing, record decoding and restart positions.
+
+For `index::checked_entry_span` (REQ-ANNEAL-720) and
+`reftable::checked_continuation` (REQ-ANNEAL-721), `checkSumTree` covers
+nine combinations of two comparisons. The first bounds one operand
+before subtraction. The second checks that the other operand fits
+in the remaining space. The shared proof handles both subtraction
+forms and either comparison direction.
+
+An index entry needs a NUL even when the path ends on an eight-byte
+boundary. The largest unpadded size is 2^64 − 9. The proof equates
+rounding down and adding eight with rounding up after adding the NUL.
+Rust tests supply the fixed widths for each hash and flags layout.
+
+A reftable continuation accepts digits through 127 and sums through
+2^57 − 2. The bias and multiplication then leave seven zero bits for
+the next digit. Rust tests cover the terminal byte, consumed length
+and overflow before truncation.
 
 The scalar Rust routines use expression branches to avoid intermediate unit
 assignments and enum discriminants. The pinned V2 symbolic executor rejects
@@ -156,7 +175,7 @@ python3 formal/anneal/check_mutations.py \
   --receipt-out target/anneal-receipts/dag-mutant.json
 ```
 
-The mutation gate includes 70 mutations, at least one per root across all 19 kernel modules.
+The mutation gate includes 78 mutations, at least one per root across all 19 kernel modules.
 Each mutant changes one selected routine in a separate temporary copy. The
 verifier runs each copy against the same Lean specification and proof. The gate
 requires exit 1 with an untainted Receipt v3 audit failure at the exact
@@ -167,7 +186,10 @@ The size mutations accept shift 64, reject the last fitting payload or
 reverse the shift. Packet mutations omit the last digit check, change a
 place value or reject the maximum. Restart mutations admit an empty
 table, reject the maximum count, widen offsets or consume all record
-space. Each boundary check requires successful symbolic
+space. Index mutations remove the fixed-length guard, reject the last
+fit, change alignment or drop the terminator. Continuation mutations
+admit digit 128, reject the last fit, omit the bias or halve the radix.
+Each boundary check requires successful symbolic
 execution and tests concrete witnesses independently of branch layout.
 Run `python3 formal/anneal/check_mutations.py --dry-run` to check root
 order, proof structure and mutation sites locally.

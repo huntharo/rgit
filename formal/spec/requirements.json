@@ -6633,6 +6633,56 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-kernel/src/reftable.rs::restart_tables_round_trip_across_intervals"
     },
+    "REQ-ANNEAL-720": {
+      "statement": "For any two u64 fixed and path lengths, return the smallest multiple of eight strictly greater than their mathematical sum, or zero if it exceeds u64.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "index::checked_entry_span"
+      ],
+      "rust_symbol": "crates/rgit-kernel/src/index.rs::checked_entry_span",
+      "notes": "REQ-ANNEAL-722 and 723 cover native width conversion and v2/v3 framing. Linux CI checks the v3 receipt and four mutations."
+    },
+    "REQ-ANNEAL-721": {
+      "statement": "For any u64 digit and accumulator, return 128 times their mathematical sum plus 128 if the digit is below 128 and the result fits u64. Otherwise return zero.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "reftable::checked_continuation"
+      ],
+      "rust_symbol": "crates/rgit-kernel/src/reftable.rs::checked_continuation",
+      "notes": "REQ-ANNEAL-724 through 726 cover arithmetic, decoding and error precedence. Linux CI checks the v3 receipt and four mutations."
+    },
+    "REQ-ANNEAL-722": {
+      "statement": "Index spans match u128 alignment after a mandatory terminator at every residue and near overflow. An unrepresentable native span returns Overflow.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/index.rs::entry_spans_match_wide_arithmetic"
+    },
+    "REQ-ANNEAL-723": {
+      "statement": "SHA-1 and SHA-256 v2/v3 entries round trip across alignment and long-name boundaries. Decoding rejects nonzero padding.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/index.rs::padded_entries_round_trip"
+    },
+    "REQ-ANNEAL-724": {
+      "statement": "Continuation steps match u128 arithmetic on both sides of the last fitting accumulator for every byte and reject oversized digits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/reftable.rs::continuations_match_wide_arithmetic"
+    },
+    "REQ-ANNEAL-725": {
+      "statement": "Reftable varints round trip through all encoded length transitions with exact consumption and Truncated for incomplete prefixes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/reftable.rs::varints_round_trip_at_biased_carries"
+    },
+    "REQ-ANNEAL-726": {
+      "statement": "The first overflowing continuation returns Overflow even without a terminal byte, while the last fitting prefix can still decode u64::MAX.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/reftable.rs::overflowing_continuation_precedes_truncation"
+    },
     "REQ-ANNEAL-976": {
       "statement": "For every pair of u64 inputs, return the earlier pack record position at or beyond byte 12 whose sum with the distance equals the current offset, or zero if no such position exists.",
       "tier": "anneal_mir",

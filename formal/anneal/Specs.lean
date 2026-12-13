@@ -209,6 +209,18 @@ def restartBytes (available count : Nat) : Val :=
   word (if 1 ≤ count ∧ count < 2^16 ∧ 3 * count + 3 ≤ available
         then 2 + 3 * count else 0)
 
+/-- Include the mandatory terminator, then round up to a whole number
+of eight-byte units. Zero indicates a span outside the word range. -/
+def entrySpan (fixed path : Nat) : Val :=
+  let span := ((fixed + path + 1 + 7) / 8) * 8
+  word (if span < 2^64 then span else 0)
+
+/-- A continuation contributes one seven-bit digit and a bias of one
+before advancing by one base-128 place. Zero is reserved for failure. -/
+def continuationValue (digit value : Nat) : Val :=
+  let next := 128 * (value + digit + 1)
+  word (if digit < 128 ∧ next < 2^64 then next else 0)
+
 noncomputable def returnsFourWords (p : Program) (identity : String)
     (result : Nat → Nat → Nat → Nat → Val) : Prop :=
   ∃ (id : Nat) (body : Body),
@@ -241,6 +253,7 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::dag::covered" dagCovered ∧
     returnsByteFunction p "rust-path-v1::dag::reached_from_both" bothTips ∧
     returnsByteFunction p "rust-path-v1::index::assume_valid_flag" indexAssumeValid ∧
+    returnsWords p "rust-path-v1::index::checked_entry_span" entrySpan ∧
     returnsByteFunction p "rust-path-v1::index::extended_flag" indexExtended ∧
     returnsByteFunction p "rust-path-v1::index::optional_extension" optionalExtension ∧
     returnsByteFunction p "rust-path-v1::index::stage_from_flags" indexStage ∧
@@ -266,6 +279,7 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::pktline::hex_digit" packetDigit ∧
     returnsByteFunction p "rust-path-v1::refname::forbidden_byte" forbidden ∧
     returnsByteFunction p "rust-path-v1::refname::leading_dot" leadingDot ∧
+    returnsWords p "rust-path-v1::reftable::checked_continuation" continuationValue ∧
     returnsWords p "rust-path-v1::reftable::checked_restart_bytes" restartBytes ∧
     returnsByteFunction p "rust-path-v1::reftable::value_tag" valueTag ∧
     returnsByteFunction p "rust-path-v1::reftable::varint_continues" continuation ∧
