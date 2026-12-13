@@ -59,6 +59,7 @@ pub struct Contents {
 pub struct BlameOptions {
     /// Follow lines from the start of the range toward its tip.
     pub reverse: bool,
+    pub first_parent: bool,
     pub range: Option<RangeInclusive<usize>>,
     /// Commits whose changes are attributed to their first parent instead.
     pub ignore_revs: HashSet<ObjectId>,
@@ -536,6 +537,9 @@ impl Repository {
                 for &parent in &graph.node(child)?.parents {
                     children.entry(parent).or_default().push(child);
                     pending.push(parent);
+                    if options.first_parent {
+                        break;
+                    }
                 }
             }
             if !seen.contains(&start) {
@@ -720,7 +724,11 @@ impl Repository {
             } else if range_boundary {
                 Vec::new()
             } else {
-                revision.parents.clone()
+                if options.first_parent {
+                    revision.parents.first().copied().into_iter().collect()
+                } else {
+                    revision.parents.clone()
+                }
             };
             let mut candidates = Vec::new();
             let mut parent_trees = Vec::new();

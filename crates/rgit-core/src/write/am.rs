@@ -178,6 +178,18 @@ impl Repository {
         hooks: Option<&dyn HookRunner>,
         options: AmOptions,
     ) -> Result<(), Error> {
+        self.am_with_progress(action, committer, hooks, options, |_| {})
+    }
+
+    /// Report the subject of each message as it enters the existing replay path.
+    pub fn am_with_progress(
+        &self,
+        action: AmAction<'_>,
+        committer: &Signature,
+        hooks: Option<&dyn HookRunner>,
+        options: AmOptions,
+        mut applying: impl FnMut(&[u8]),
+    ) -> Result<(), Error> {
         let local = self.patch_repository()?;
         local.workdir()?;
         self.refuse_unsupported_commit_config()?;
@@ -259,6 +271,9 @@ impl Repository {
         }
         let total = mail.len();
         while let Some(message) = mail.get_mut(session.state.position) {
+            if let Some(subject) = message.message.split(|&b| b == b'\n').next() {
+                applying(subject);
+            }
             session.apply(total, message)?;
         }
         session.finish()

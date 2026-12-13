@@ -263,18 +263,45 @@ impl crate::Repository {
         parents: &[&crate::BStr],
         paths: &[Vec<u8>],
     ) -> Result<Vec<CombinedPath>, crate::Error> {
+        self.combined_listing(
+            result,
+            parents,
+            &crate::diff_plumbing::TreeDiffOptions {
+                recursive: true,
+                paths,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Intersect the changed paths before testing object IDs. A match on
+    /// any parent selects the whole combined record.
+    pub fn combined_listing(
+        &self,
+        result: &crate::BStr,
+        parents: &[&crate::BStr],
+        options: &crate::diff_plumbing::TreeDiffOptions<'_>,
+    ) -> Result<Vec<CombinedPath>, crate::Error> {
         use crate::diff_plumbing::{TreeDiffInput, TreeDiffOptions};
+        let mut matches = std::collections::BTreeSet::new();
         let mut common = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
         for (index, parent) in parents.iter().enumerate() {
             let diff = self.diff_tree(
                 TreeDiffInput::Trees(parent, result),
                 &TreeDiffOptions {
-                    recursive: true,
-                    paths,
+                    recursive: options.recursive,
+                    show_trees: options.show_trees,
+                    paths: options.paths,
                     ..Default::default()
                 },
             )?;
             for row in diff.rows {
+                if options
+                    .find_object
+                    .is_some_and(|id| row.old.iter().chain(&row.new).any(|e| e.id == id))
+                {
+                    matches.insert(row.path.clone());
+                }
                 if index == 0 {
                     common.insert(row.path, vec![row.status]);
                 } else if let Some(codes) = common.get_mut(&row.path) {
@@ -286,7 +313,64 @@ impl crate::Repository {
                 break;
             }
         }
+        if options.find_object.is_some() {
+            common.retain(|path, _| matches.contains(path));
+        }
         Ok(common.into_iter().collect())
+    }
+
+    /// Git displays the first-parent stat before the dense combined patch.
+    pub fn combined_history_diff(
+        &self,
+        entry: &crate::log_show::HistoryEntry,
+        paths: &[Vec<u8>],
+        style: crate::log_show::HistoryDiff,
+        abbreviation: Option<usize>,
+    ) -> Result<crate::log_show::CommitDiff, crate::Error> {
+        use crate::{
+            BStr,
+            diff_plumbing::{TreeDiffInput, TreeDiffOptions},
+            log_show::{CommitDiff, HistoryDiff},
+        };
+        let id = entry.id.to_string();
+        let result = BStr::new(id.as_bytes());
+        let ids: Vec<_> = entry
+            .display_parents
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let parents: Vec<_> = ids.iter().map(|s| BStr::new(s.as_bytes())).collect();
+        let mut diff = CommitDiff::default();
+        if matches!(style, HistoryDiff::Stat | HistoryDiff::StatPatch) {
+            let first = parents
+                .first()
+                .ok_or(crate::Error::UnsupportedCapability("missing merge parent"))?;
+            let rows = self
+                .diff_tree(
+                    TreeDiffInput::Trees(first, result),
+                    &TreeDiffOptions {
+                        recursive: true,
+                        stats: true,
+                        paths,
+                        ..Default::default()
+                    },
+                )?
+                .rows;
+            diff.stats = rows.into_iter().filter_map(|row| row.stat).collect();
+        }
+        if matches!(style, HistoryDiff::Patch | HistoryDiff::StatPatch) {
+            diff.patch = self.combined_tree_diff(
+                result,
+                &parents,
+                paths,
+                true,
+                &crate::diff_options::ContentDiff {
+                    abbreviation: Some(abbreviation.unwrap_or(7)),
+                    ..Default::default()
+                },
+            )?;
+        }
+        Ok(diff)
     }
 
     /// Combined diff of a result commit against two or more parents, as in

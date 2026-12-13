@@ -155,6 +155,7 @@ pub fn split_message(data: &[u8]) -> Result<(&[u8], &[u8]), Error> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HistoryDiff {
     None,
+    StatPatch,
     Patch,
     Stat,
     NameOnly,
@@ -178,6 +179,8 @@ pub struct HistoryOptions<'a> {
     pub graph: bool,
     pub show_pulls: bool,
     pub pickaxe: Option<&'a [u8]>,
+    pub find_object: Option<ObjectId>,
+    pub show_trees: bool,
     pub pickaxe_regex: bool,
     pub pickaxe_lines: Option<&'a [u8]>,
     pub line_trace: Option<&'a crate::history_filter::LineTrace>,
@@ -206,6 +209,8 @@ pub struct FileStat {
     pub insertions: usize,
     pub deletions: usize,
     pub binary_sizes: Option<(usize, usize)>,
+    pub unchanged_binary: bool,
+    pub from: Option<Vec<u8>>,
 }
 
 /// Retain the namespace even when short labels omit refs/remotes/.
@@ -287,6 +292,8 @@ impl Repository {
                 similarity: crate::SimilarityOptions::default(),
                 graph: topo,
                 show_pulls: false,
+                find_object: None,
+                show_trees: false,
                 pickaxe: None,
                 pickaxe_regex: false,
                 pickaxe_lines: None,
@@ -660,10 +667,9 @@ pub(crate) fn file_stat(path: Vec<u8>, old: Option<&Version>, new: Option<&Versi
         insertions: 0,
         deletions: 0,
         binary_sizes: None,
+        unchanged_binary: false,
+        from: None,
     };
-    if before == after {
-        return stat;
-    }
     if before
         .iter()
         .take(8000)
@@ -671,7 +677,8 @@ pub(crate) fn file_stat(path: Vec<u8>, old: Option<&Version>, new: Option<&Versi
         .any(|byte| *byte == 0)
     {
         stat.binary_sizes = Some((before.len(), after.len()));
-    } else {
+        stat.unchanged_binary = before == after;
+    } else if before != after {
         for line in similar::TextDiff::from_lines(before, after).iter_all_changes() {
             match line.tag() {
                 similar::ChangeTag::Insert => stat.insertions += 1,

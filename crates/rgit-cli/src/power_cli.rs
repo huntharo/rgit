@@ -145,6 +145,8 @@ fn history_options(paths: &[Vec<u8>], walk: RevListOptions) -> HistoryOptions<'_
         similarity: SimilarityOptions::default(),
         graph: false,
         show_pulls: false,
+        find_object: None,
+        show_trees: false,
         pickaxe: None,
         pickaxe_regex: false,
         pickaxe_lines: None,
@@ -750,6 +752,7 @@ fn whatchanged(
                 root: true,
                 renames: None,
                 paths: &paths,
+                ..Default::default()
             },
         )?;
         if diff.rows.is_empty() {

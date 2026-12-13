@@ -29,6 +29,8 @@ use crate::{
 pub struct BlameArgs {
     #[arg(long, conflicts_with = "contents")]
     reverse: bool,
+    #[arg(long)]
+    first_parent: bool,
     #[arg(short = 'L', value_parser = line_range)]
     range: Option<RangeInclusive<usize>>,
     #[arg(short = 'p', long, conflicts_with_all = ["line_porcelain", "incremental"])]
@@ -184,6 +186,7 @@ pub fn blame(
     let mut options = BlameOptions {
         range: args.range.clone(),
         reverse: args.reverse,
+        first_parent: args.first_parent,
         ignore_whitespace: args.ignore_whitespace,
         diff_algorithm,
         no_textconv: args.no_textconv,

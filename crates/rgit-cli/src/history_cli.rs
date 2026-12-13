@@ -47,6 +47,8 @@ pub struct FilterArgs {
     all_match: bool,
     #[arg(long, visible_alias = "after", value_name = "DATE")]
     since: Option<String>,
+    #[arg(long, value_name = "DATE", conflicts_with = "since")]
+    since_as_filter: Option<String>,
     #[arg(long, visible_alias = "before", value_name = "DATE")]
     until: Option<String>,
 }
@@ -68,6 +70,11 @@ impl FilterArgs {
             invert_grep: self.invert_grep,
             all_match: self.all_match,
             since: self.since.as_deref().map(history_date).transpose()?,
+            since_as_filter: self
+                .since_as_filter
+                .as_deref()
+                .map(history_date)
+                .transpose()?,
             until: self.until.as_deref().map(history_date).transpose()?,
         })
     }
@@ -81,6 +88,7 @@ impl FilterArgs {
             && self.committer.is_empty()
             && self.grep.is_empty()
             && self.since.is_none()
+            && self.since_as_filter.is_none()
             && self.until.is_none())
     }
 }

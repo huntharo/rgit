@@ -183,6 +183,8 @@ pub struct MailInfo {
 
 #[derive(Args)]
 pub struct Am {
+    #[arg(short = 'q', long)]
+    quiet: bool,
     #[arg(long, value_name = "fix|strip|error|error-all|nowarn")]
     whitespace: Option<String>,
     #[arg(short = 'n', long)]
@@ -233,7 +235,7 @@ pub fn run(
             return apply::run_apply(directory, args, overrides, out).map(Some);
         }
         PatchCommand::FormatPatch(args) => format_patch(directory, args, overrides, out)?,
-        PatchCommand::Am(args) => am(directory, args, overrides)?,
+        PatchCommand::Am(args) => am(directory, args, overrides, out)?,
         PatchCommand::Mailsplit(args) => {
             let mut messages = Vec::new();
             for source in sources(directory, &args.files)? {
@@ -1102,7 +1104,7 @@ fn render(
     Ok((name, bytes))
 }
 
-fn am(directory: &Path, args: &Am, overrides: &[OsString]) -> Result<()> {
+fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write) -> Result<()> {
     let repo = Repository::discover_scripting(directory)?;
     let settings = crate::external_git::settings(directory, Some(&repo), overrides)?;
     let now = std::time::SystemTime::now()
@@ -1179,11 +1181,21 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString]) -> Result<()> {
             &[Hook::ApplypatchMsg, Hook::PreApplypatch],
         )?)
     };
-    repo.am_with_options(
+    let mut progress = Vec::new();
+    let result = repo.am_with_progress(
         action,
         &committer,
         hooks.as_ref().map(|runner| runner as &dyn HookRunner),
         options,
-    )?;
+        |subject| {
+            if !args.quiet {
+                progress.extend_from_slice(b"Applying: ");
+                progress.extend_from_slice(subject);
+                progress.push(b'\n');
+            }
+        },
+    );
+    out.write_all(&progress)?;
+    result?;
     Ok(())
 }

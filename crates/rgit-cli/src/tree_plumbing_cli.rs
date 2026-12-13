@@ -204,10 +204,16 @@ pub struct DiffTreeArgs {
     no_commit_id: bool,
     #[arg(short = 'M', long = "find-renames", num_args = 0..=1, require_equals = true, default_missing_value = "50%", value_parser = similarity)]
     rename: Option<u8>,
-    #[arg(long,num_args=0..=1,default_missing_value="50%",require_equals=true,value_parser=similarity)]
-    find_copies: Vec<u8>,
+    #[command(flatten)]
+    similarity: Box<crate::diff_cli::SimilarityArgs>,
+    #[arg(short = 't')]
+    show_trees: bool,
     #[arg(long)]
-    find_copies_harder: bool,
+    find_object: Option<OsString>,
+    #[arg(short='c', conflicts_with_all=["stdin","remerge_diff"])]
+    combined: bool,
+    #[arg(long, conflicts_with = "stdin")]
+    format: Option<String>,
     #[arg(long)]
     stdin: bool,
     #[arg(num_args = 0..=2, required_unless_present = "stdin")]
@@ -224,6 +230,10 @@ pub struct DiffIndexArgs {
     status: DiffStatus,
     #[arg(long)]
     cached: bool,
+    #[arg(short = 'M', long = "find-renames", num_args = 0..=1, require_equals = true, default_missing_value = "50%", value_parser = similarity)]
+    rename: Option<u8>,
+    #[command(flatten)]
+    similarity: Box<crate::diff_cli::SimilarityArgs>,
     #[arg(long)]
     merge_base: bool,
     revision: OsString,
@@ -260,7 +270,7 @@ pub(crate) struct DiffToolArgs {
     paths: Vec<OsString>,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub(crate) struct DiffOutput {
     #[arg(short = 'p', long)]
     patch: bool,
@@ -529,14 +539,17 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                     &investigation::pathspecs(&repo, directory, &args.paths)?,
                     &args.output,
                     &args.status,
+                    (args.rename, args.similarity.options()?),
                     out,
                 )?));
             }
-            let rows = repo.diff_index_files(
+            let rows = repo.diff_index_with_similarity(
                 Some(revision),
                 &investigation::pathspecs(&repo, directory, &args.paths)?,
                 args.cached,
                 args.output.stats() && !args.status.quiet,
+                args.rename,
+                args.similarity.options()?,
             )?;
             diff_status(&repo, rows, &args.output, &args.status, out)?
         }
@@ -552,6 +565,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                     &investigation::pathspecs(&repo, directory, &args.paths)?,
                     &args.output,
                     &args.status,
+                    Default::default(),
                     out,
                 )?));
             }
@@ -923,6 +937,7 @@ fn print_patch(
     paths: &[Vec<u8>],
     output: &DiffOutput,
     status: &DiffStatus,
+    (renames, similarity): (Option<u8>, rgit_core::SimilarityOptions),
     out: &mut impl Write,
 ) -> Result<u8> {
     let filter = rgit_core::diff_options::DiffFilter::default();
@@ -930,8 +945,8 @@ fn print_patch(
         relative: b"",
         pickaxe: Default::default(),
         style: rgit_core::log_show::HistoryDiff::Patch,
-        renames: None,
-        similarity: Default::default(),
+        renames,
+        similarity,
         filter: &filter,
         order: Default::default(),
         content: rgit_core::diff_options::ContentDiff {
@@ -970,17 +985,83 @@ fn diff_tree(
             .map(|d| depth_limit(d, &paths))
             .transpose()?
             .flatten(),
-        recursive: args.recursive || args.output.max_depth.is_some() || args.output.patch,
+        recursive: args.recursive
+            || args.show_trees
+            || args.find_object.is_some()
+            || args.output.max_depth.is_some()
+            || args.output.patch,
         stats: args.output.stats() && !args.status.quiet,
         root: args.root,
         renames: args.rename,
-        similarity: rgit_core::SimilarityOptions {
-            copies: args.find_copies.last().copied(),
-            copies_harder: args.find_copies_harder || args.find_copies.len() > 1,
-            ..Default::default()
-        },
+        similarity: args.similarity.options()?,
+        show_trees: args.show_trees || args.find_object.is_some(),
+        find_object: args
+            .find_object
+            .as_deref()
+            .map(|arg| -> Result<_> { Ok(repo.resolve(os_bytes(arg)?)?) })
+            .transpose()?,
         paths: &paths,
     };
+    if args.combined || args.format.is_some() {
+        let [commit] = args.revisions.as_slice() else {
+            return Err("combined or formatted diff-tree requires one commit".into());
+        };
+        let rev = os_bytes(commit)?;
+        let parents = repo.commit_parents(rev)?;
+        let combined = args.combined && parents.len() > 1;
+        let mut listing = Vec::new();
+        let changed = if combined {
+            if !(args.output.name_status || args.output.name_only) {
+                return Err("combined diff-tree requires --name-status or --name-only".into());
+            }
+            let ids: Vec<_> = parents.iter().map(ToString::to_string).collect();
+            let names: Vec<_> = ids
+                .iter()
+                .map(|id| rgit_core::BStr::new(id.as_bytes()))
+                .collect();
+            let rows = repo.combined_listing(rev, &names, &options)?;
+            for (path, codes) in &rows {
+                if args.output.name_status {
+                    listing.extend_from_slice(codes);
+                    listing.push(if args.output.nul { 0 } else { b'\t' });
+                }
+                write_entry_path(&mut listing, path, args.output.nul, false)?;
+            }
+            !rows.is_empty()
+        } else {
+            let mut diff = repo.diff_tree(TreeDiffInput::Commit(rev), &options)?;
+            diff.header.clear();
+            print_tree(repo, diff, args, &mut listing)?
+        };
+        if !args.status.quiet && (changed || combined) {
+            if !args.no_commit_id {
+                if let Some(template) = &args.format {
+                    let pretty = crate::pretty::PrettyArgs::with_format(template.clone());
+                    let fmt = pretty.format(repo, directory, &[], false)?;
+                    let objects = repo.show_object(rev, rgit_core::log_show::HistoryDiff::None)?;
+                    let mut header = Vec::new();
+                    crate::pretty::objects(
+                        &mut header,
+                        &objects,
+                        &fmt,
+                        crate::pretty::StatFormat::Full,
+                        &mut None,
+                    )?;
+                    if !header.is_empty() {
+                        out.write_all(&header)?;
+                        out.write_all(b"\n")?;
+                    }
+                } else {
+                    write!(out, "{}", repo.resolve(rev)?)?;
+                    out.write_all(terminator(args.output.nul))?;
+                }
+            }
+            out.write_all(&listing)?;
+        }
+        return Ok(u8::from(
+            (args.status.quiet || args.status.exit_code) && changed,
+        ));
+    }
     if args.remerge_diff {
         let [commit] = args.revisions.as_slice() else {
             return Err("--remerge-diff requires one commit".into());
@@ -1132,6 +1213,62 @@ impl DiffOutput {
     }
 }
 
+pub(crate) fn show_pairs(
+    repo: &Repository,
+    revision: &rgit_core::BStr,
+    args: &crate::daily::Show,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    use rgit_core::log_show::HistoryDiff;
+    let output = DiffOutput {
+        raw: args.raw,
+        abbrev: Some(args.pretty.abbrev.unwrap_or(7)),
+        stat: args.stat,
+        numstat: args.numstat,
+        ..Default::default()
+    };
+    let rows = repo
+        .diff_tree(
+            TreeDiffInput::Commit(revision),
+            &TreeDiffOptions {
+                recursive: true,
+                root: true,
+                stats: output.stats(),
+                renames: Some(50),
+                similarity: args.similarity.options()?,
+                ..Default::default()
+            },
+        )?
+        .rows;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let patch = if args.binary {
+        repo.pair_diff(
+            &rows,
+            HistoryDiff::Patch,
+            rgit_core::diff_options::ContentDiff {
+                binary: true,
+                ..Default::default()
+            },
+        )?
+        .patch
+    } else {
+        Vec::new()
+    };
+    if !out.is_empty() {
+        out.push(b'\n');
+    }
+    if output.raw || output.stats() {
+        print_diff_output(repo, rows, &output, out)?;
+        if !patch.is_empty() {
+            out.push(b'\n');
+        }
+    }
+    out.extend_from_slice(&patch);
+    Ok(())
+}
+
 fn print_diff_output(
     repo: &Repository,
     rows: Vec<RawDiff>,
@@ -1156,7 +1293,12 @@ fn print_diff_output(
                 write_entry_path(out, from, true, false)?;
                 write_entry_path(out, &row.path, true, false)?;
             } else {
-                write_entry_path(out, &stat.path, output.nul, false)?;
+                if output.nul {
+                    write_entry_path(out, &stat.path, true, false)?;
+                } else {
+                    crate::pretty::stat_path(out, stat.from.as_deref(), &stat.path)?;
+                    out.write_all(b"\n")?;
+                }
             }
         }
     }
