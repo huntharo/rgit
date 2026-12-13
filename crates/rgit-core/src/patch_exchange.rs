@@ -41,7 +41,7 @@ pub(crate) fn mismatch(path: &[u8]) -> Error {
     Error::Other(Box::new(PatchMismatch(path.to_vec())))
 }
 
-pub use mail::{HeaderKind, encode_header, mail_header};
+pub use mail::{HeaderKind, MailInfo, encode_header, mail_header, mail_info, split_mailbox};
 pub(crate) use select::select;
 
 const PATCH_LIMIT: usize = 128 * 1024 * 1024;

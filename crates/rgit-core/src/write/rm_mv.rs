@@ -15,7 +15,7 @@ use super::{
     failpoint,
     restore::{PathspecNoMatch, prepare_index_bytes, prepare_index_with},
     switch::{
-        Checkout, IndexSnapshot, Tree, check_content, encode_index_with, indexed,
+        Checkout, IndexSnapshot, Tree, check_content, encode_index_with, indexed_gitlinks,
         indexed_projection, indexed_with_conflicts, require_identity, validate_names,
     },
 };
@@ -29,6 +29,8 @@ pub struct RemoveOptions {
     pub sparse: bool,
     pub ignore_unmatch: bool,
 }
+
+pub type MovePreview = Vec<(Vec<u8>, Vec<u8>)>;
 
 pub struct RemoveOutcome {
     pub paths: Vec<Vec<u8>>,
@@ -272,6 +274,22 @@ impl LocalRepository {
     }
 
     pub fn move_path(&self, from: &[u8], to: &[u8], force: bool) -> Result<(), Error> {
+        self.move_inner(from, to, force, None)
+    }
+
+    pub fn preview_move(&self, from: &[u8], to: &[u8], force: bool) -> Result<MovePreview, Error> {
+        let mut preview = Vec::new();
+        self.move_inner(from, to, force, Some(&mut preview))?;
+        Ok(preview)
+    }
+
+    fn move_inner(
+        &self,
+        from: &[u8],
+        to: &[u8],
+        force: bool,
+        mut preview: Option<&mut MovePreview>,
+    ) -> Result<(), Error> {
         self.preflight()?;
         validate_pathspecs(&[from.to_vec(), to.to_vec()])?;
         let wt = self.workdir()?;
@@ -281,7 +299,7 @@ impl LocalRepository {
         validate_path(from)?;
         let snapshot = IndexSnapshot::read(&self.git)?;
         let state = snapshot.decode(self)?;
-        let mut index = indexed(&state.entries)?;
+        let mut index = indexed_gitlinks(&state.entries, false)?;
         let source = wt
             .lstat(from)?
             .ok_or_else(|| WorkflowError::ChangedPath(from.to_vec()))?;
@@ -320,18 +338,44 @@ impl LocalRepository {
         if moved.is_empty() {
             return Err(WorkflowError::ChangedPath(from.to_vec()).into());
         }
+        // An empty, unconfigured gitlink has no nested gitdir or paths to
+        // rewrite. Never move a populated module or stale its .gitmodules.
+        let gitlink = moved.iter().any(|path| index[path].mode == 0o160000);
+        if gitlink
+            && (moved != [from]
+                || source.kind != Kind::Dir
+                || index.contains_key(b".gitmodules".as_slice())
+                || wt.lstat(b".gitmodules")?.is_some()
+                || !wt.read_dir(from)?.is_empty())
+        {
+            return Err(Error::UnsupportedCapability(
+                "mv configured or populated submodule",
+            ));
+        }
+        if index.get(&to).is_some_and(|leaf| leaf.mode == 0o160000) {
+            return Err(Error::UnsupportedCapability("mv over a submodule"));
+        }
         match source.kind {
+            Kind::Dir if gitlink => {}
             Kind::Dir if moved.iter().all(|path| is_parent(from, path)) => {
                 verify_directory(wt, from)?
             }
             Kind::File { .. } | Kind::Symlink if moved == [from] => {}
             _ => return Err(WorkflowError::ChangedPath(from.to_vec()).into()),
         }
+        if let Some(list) = preview.as_mut() {
+            list.push((from.to_vec(), to.clone()));
+        }
         for path in moved {
             let leaf = index
                 .remove(&path)
                 .ok_or_else(|| WorkflowError::ChangedPath(path.clone()))?;
             let dest = [to.as_slice(), &path[from.len()..]].concat();
+            if path != from
+                && let Some(list) = preview.as_mut()
+            {
+                list.push((path, dest.clone()));
+            }
             if index.insert(dest.clone(), leaf).is_some() && !force {
                 return Err(WorkflowError::ChangedPath(dest).into());
             }
@@ -345,6 +389,9 @@ impl LocalRepository {
             .next_back()
             .map(|name| wt.sub(name))
             .transpose()?;
+        if preview.is_some() {
+            return Ok(());
+        }
         let lock = prepare_index_with(self, &snapshot, Some(&index), &state.resolve_undo.records)?;
         failpoint("mv.before-worktree")?;
         snapshot.confirm(&self.git)?;

@@ -42,7 +42,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit show [--stat\|--no-patch] [--oneline\|--format=<format>] [<object>]` | Display one commit, annotated tag and its target, tree, or blob. Accepts `rev:path`. |
 | `rgit restore [-S/--staged] [-W/--worktree] [-s/--source <tree-ish>] <paths>...` | Restore selected index entries, worktree leaves, or both. |
 | `rgit rm [--cached] [-r] [-f] [-n] [-q] [--sparse] [--ignore-unmatch] <paths>...` | Remove tracked files from the index and, by default, the worktree. |
-| `rgit mv [-f] <source> <destination>` | Move one tracked file or directory and its index entries. |
+| `rgit mv [-n] [-f] <source> <destination>` | Move one tracked file or directory and its index entries. `-n` previews the resolved destination and tracked children without acquiring the index lock. |
 | `rgit commit --amend [--reset-author] [-q] (--no-edit\|-m <message>...)` | Replace HEAD using the index and the original commit's parents. |
 | `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a\|-s\|-u <keyid>] [-m <message>] <name> [<target>]` | List, delete, and write lightweight, annotated, or signed tags on files and reftable refs. Listing also accepts `-i`, `--format`, `--sort`, `--merged`, `--no-merged`, `--contains`, `--no-contains` and `--points-at`; the filters imply `-l`. See [reference formats](#reference-formats). |
 | `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url [--push] [--all]\|set-url\|prune [--dry-run] <name>\|update [--prune] [<name>...]` | Manage repository-local remote definitions and conventional tracking refs on both backends. |
@@ -60,7 +60,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit commit-graph write --reachable [--changed-paths] [--split[=no-merge\|replace]] [--size-multiple=<n>] [--max-commits=<n>]` | Publish a single commit-graph or a split chain from HEAD and refs, including annotated tags. `--changed-paths` writes version 2 first-parent Bloom filters in new layers. Graphs carry generation data v2 (GDA2/GDO2) unless `commitGraph.generationVersion=1`. |
 | `rgit commit-graph verify [--shallow]` | Check every graph file's checksum, layout, generation numbers, corrected commit dates and commit metadata. `--shallow` checks only the tip layer of a chain. |
 | `rgit fsck [--[no-]dangling] [--unreachable] [--lost-found] [--name-objects] [--cache] [--no-reflogs] [--connectivity-only] [--[no-]full] [--strict] [--verbose] [--tags] [--root]` | Report corrupt, missing, unreachable and dangling objects and validate repository metadata, the commit-graph, the MIDX and reachability bitmaps. Full scans are the default. As in C Git, an absent object is missing only when reachable and not promised by an object in a `.promisor` pack; a ref naming an absent object reports `<ref>: invalid sha1 pointer`; an unreadable loose ref (`badRefContent`, status 10) or invalid loose name (`badRefName`, status 8) is reported without dropping the roots of the other refs. Blobs that a tree names `.gitmodules` (in any ASCII case) are checked as described in [upstream matrix batch 2](#upstream-matrix-batch-2-pwr-598). |
-| `rgit clean (-n\|--dry-run\|-f) [-d] [-x\|-X]` | Preview or remove untracked entries with explicit intent. Scope starts at the `-C` directory. |
+| `rgit clean (-n\|--dry-run\|-f) [-d] [-x\|-X] [-e <pattern>...]` | Preview or remove untracked entries with explicit intent. Command-line exclusions take precedence and remain active with `-x`. Scope starts at the `-C` directory. |
 | `rgit push [--all] [--force] [--force-with-lease[=<ref>[:<expect>]]] [--[no-]force-if-includes] [--delete] [--tags] [--atomic] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. A leading `+` on a refspec forces that destination alone. Rejected or unacknowledged updates exit 1. `--atomic` updates every ref or none. |
 
 `-C` accepts one directory. A rev-parse invocation can combine queries. Other
@@ -334,7 +334,7 @@ signature contract.
 
 | Invocation | Contract |
 | --- | --- |
-| `blame [-L <first>,<last>] [-p\|--porcelain\|--line-porcelain\|--incremental] [-s] [-w] [-M[<num>]] [-C[<num>]]... [--ignore-rev <rev>]... [--ignore-revs-file <file>]... [--contents <file>] [-b] [--root] [-e] [-f] [-n] [-l] [-t] [-c] [--abbrev=<n>] [--date=<format>] [<revision>] [--] <path>` | Attribute regular text lines to reachable commits across all parents. With no revision, attribute tracked worktree changes to a synthetic uncommitted revision. `--contents` replaces the final contents with a file or standard input. Bounds are positive, inclusive line numbers. Refuse missing files, NUL-containing content, symlinks and external text conversion. |
+| `blame [--reverse] [-L <first>,<last>] [-p\|--porcelain\|--line-porcelain\|--incremental] [-s] [-w] [-M[<num>]] [-C[<num>]]... [--ignore-rev <rev>]... [--ignore-revs-file <file>]... [--contents <file>] [-b] [--root] [-e] [-f] [-n] [-l] [-t] [-c] [--abbrev=<n>] [--date=<format>] [<revision>] [--] <path>` | Attribute regular text lines to reachable commits across all parents. With no revision, attribute tracked worktree changes to a synthetic uncommitted revision. `--contents` replaces the final contents with a file or standard input. Bounds are positive, inclusive line numbers. Refuse missing files, NUL-containing content, symlinks and external text conversion. |
 | `bisect start [--no-checkout] [--first-parent] [--term-old=<old>] [--term-new=<new>] [<new-rev> [<old-rev>...]] [-- <pathspec>...]`, `bisect <term>\|skip [<revision>]`, `bisect terms`, `bisect run <command> [<args>...]`, `bisect reset [<commit>]`, `bisect log`, `bisect replay <file>` | Maintain a session with files or reftable refs under SHA-1 or SHA-256. The terms file has the new term on its first line and the old term on its second. `--term-good` and `--term-bad` are aliases for the old and new options. Start options are logged in the order given. `--no-checkout` records each candidate in `BISECT_HEAD` (a reftable pseudo-ref under reftable) and leaves HEAD, the index and the worktree alone; marks without a revision then name `BISECT_HEAD`. `--first-parent` (`BISECT_FIRST_PARENT`) follows only first parents. Pathspecs are stored shell-quoted in `BISECT_NAMES` and must be given from the top of the worktree. Checkout sessions refuse dirty worktrees and indexes; every session refuses concurrent locks. See [bisect modes and replay](#bisect-modes-and-replay-pwr-553). |
 | `reflog [show] [-n <count>] [--oneline] [--format=<format>] [<ref>]` and `log -g` / `log --walk-reflogs` | Walk one reflog newest first, defaulting to HEAD. Accept an ordinal starting selector and render `%gd`, `%gD`, `%gs`, `%gn` and `%ge` alongside commit fields. Graph selection, multiple refs and path filtering are outside this walk. |
 | `reflog delete [--dry-run] [--verbose] [--rewrite] [--updateref] <ref>@{<ordinal>}...` | Select by newest-first ordinal, independent of age. Uses the expiry publication protocol. Selectors apply sequentially. After an interruption check the retained log before repeating a selector because ordinals shift. |
@@ -343,6 +343,11 @@ signature contract.
 | `bundle create [--version=<n>] <file> <revisions>...`, `bundle verify [-q] <file>`, `bundle list-heads\|unbundle <file> [<refname>...]` | Exchange v2 SHA-1 and v3 SHA-1 or SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `A..B` and excluded commits spelled `^base`. Verification checks the declared object format, prerequisite commits, pack checksum, delta bases and object links. Unbundle installs objects through quarantine without updating refs. Ref operands filter the printed advertisements by their full names. |
 | `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] [--worktree-attributes] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees, omitting `export-ignore` paths and expanding `export-subst` placeholders. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
 | `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
+
+`blame --reverse A..B -- path` starts with the file at A, follows lines
+through children reachable from B and reports the last revision retaining
+each line. A single A implies B is HEAD. The starting revision must be an
+ancestor of B. This mode requires committed contents.
 
 Blame aligns raw byte lines using Myers diff, with deterministic ordering of
 merge parents. Among equal-cost alignments it keeps later parent lines and
@@ -428,7 +433,7 @@ from C Git. Each marking invocation accepts one revision.
 | `apply -3\|--3way [--index\|--cached] [-R] [--check] [<patch>...]` | Three-way apply. See [apply --3way](#apply---3way-pwr-599). |
 | `apply [--check] [--stat] [--numstat] [--summary] [--apply] [--index\|--cached\|-N] [-R] [-p<n>] [--directory=<dir>] [<patch>...]` | Read unified diffs from files or stdin. Handle text, Git binary literals and deltas, creation, deletion, explicit renames, executable mode, and symlink targets. See [apply options](#apply-options-pwr-658). |
 | `format-patch [-o <dir>\|--stdout] [-<n>] [-n\|-N] [--cover-letter] [-v <n>] [--subject-prefix=<p>] [--rfc] [--in-reply-to=<id>] [--thread[=shallow\|deep]\|--no-thread] [-s] [--base=<commit>] [--zero-commit] [--no-stat] [--[no-]signature[=<s>]] [<base>..<tip>\|<revision>]` | Emit UTF-8 patch mail for linear history (see [patch mail series](#patch-mail-series)). By default, a single revision is the excluded base and HEAD is the tip. With a count, a single revision is the tip. |
-| `am [-3] [--keep-cr] [--scissors] [-s] [-m] [--empty=(drop\|keep\|stop)] [--continue\|--skip\|--abort\|--allow-empty] [<mbox>...]` | Replay C Git UTF-8 text patch mail while preserving authors and messages, on files refs and reftable, SHA-1 and SHA-256, from a clean starting index and tracked worktree. A stopped patch may be resolved and staged with `add`. See [patch mail series](#patch-mail-series). |
+| `am [-3] [--whitespace=<action>] [--keep-cr] [--scissors] [-s] [-m] [--empty=(drop\|keep\|stop)] [--continue\|--skip\|--abort\|--allow-empty] [<mbox>...]` | Replay C Git UTF-8 text patch mail while preserving authors and messages, on files refs and reftable, SHA-1 and SHA-256, from a clean starting index and tracked worktree. A stopped patch may be resolved and staged with `add`. See [patch mail series](#patch-mail-series). |
 | `grep [-n] [-i] [-l\|-L\|-c] [-v] [-w] [-F\|-E] [-A <n>] [-B <n>] [-C <n>] [--heading] [--break] [--cached\|--untracked\|--no-index] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked worktree files, index blobs, or committed trees. `--untracked` includes non-ignored untracked files. `--no-index` walks regular files under the requested directory. Output supports counts, filenames, line numbers, context and binary-match notices. Exit 0 when results are selected, 1 when none are selected, and 128 on a search error. |
 | `notes [--ref <ref>] [list\|show\|add\|append\|copy\|edit\|remove\|prune\|merge]` | Read flat and hexadecimal fanout notes trees and write standard notes commits on both ref backends. Notes accept `-m` and `-F`, default to HEAD, and select the ref from `--ref`, `GIT_NOTES_REF`, `core.notesRef`, then `refs/notes/commits`. |
 | `replace [-f] <object> <replacement>`, `replace -d <object>...`, `replace -l [<pattern>]`, `replace --graft <commit> [<parent>...]` | Read and write native replacement refs on both backends. Listing accepts `--format=short\|medium\|long`. Logical object reads follow replacement chains with a depth limit and cycle detection. |
@@ -1218,6 +1223,9 @@ conflict patch exclusion.
   unless forced. Ordinary `rm` checks present tracked content and staged
   changes. `mv` moves one path at a time and preserves unstaged edits. It
   rejects special files and nested repositories in a moved directory.
+  An unpopulated gitlink can move as an empty directory if there is no
+  tracked or working `.gitmodules` file. Moving a configured or populated
+  submodule would require updating additional metadata and is refused.
   Restore applies supported clean and smudge filters and built-in conversions. Other checkout conversions,
   unmerged or special indexes, submodule entries, and descent through symlinked
   parents are unsupported.
@@ -1246,7 +1254,7 @@ conflict patch exclusion.
   tip (same content and timestamps) adds another entry, where C Git adds
   none. `list` enumerates the
   reflog newest first. `show` reports a diffstat against the first parent,
-  and `show -p` prints its patch. Entry selectors use `stash@{n}` or an
+  and `show -p` prints its patch with abbreviated blob IDs. Entry selectors use `stash@{n}` or an
   integer, where zero is newest. The saved commit has the original HEAD,
   a commit of the index, and an optional untracked commit as parents.
   Apply keeps pre-existing staged paths and stages files added by the
@@ -3266,6 +3274,15 @@ same publication order.
 
 ## Patch mail series
 
+`mailsplit -o<directory> [--keep-cr] [-b] [<mbox>...]` splits ctime-style
+mbox records into numbered files starting at 0001 in an existing directory.
+The envelope is included. Use `-b` for input without an envelope.
+Existing outputs are never overwritten. `mailinfo [--scissors] <msg> <patch>`
+reads single-part UTF-8 patch mail from stdin, prints the decoded author,
+email, subject and date, and writes the log body and patch separately.
+The same header and transfer decoding rules apply to `am`. Each output file
+is published atomically. Earlier files remain if a later publication fails.
+
 `format-patch` numbers a series automatically (`-n`/`-N` and
 `format.numbered` override), writes `v<n>-` file names and `[PATCH v<n>]`
 subjects for `-v`, honors `--subject-prefix`, `--rfc` and
@@ -3289,6 +3306,12 @@ delete, mode and rename summary lines, and index lines use unique
 abbreviations. Bodies are not `>From`-quoted. rgit's default signature is
 `rgit <version>`; `--signature`, `--no-signature` and `format.signature`
 replace it. The legacy `-n <count>` spelling remains a count.
+
+`am --whitespace=fix` (or `strip`) corrects added lines using the
+`apply` whitespace rules. A patch that becomes empty after correction still
+produces a commit. `error` and `error-all` stop replay with a single diagnostic
+for the offending patch. `nowarn` preserves the added bytes. The session
+retains the selected action across stops.
 
 `am` drops each CR before LF while splitting the mailbox unless `--keep-cr`
 or `am.keepcr` is set, cleans messages like Git's `stripspace`, and applies

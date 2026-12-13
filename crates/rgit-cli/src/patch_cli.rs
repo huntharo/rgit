@@ -21,6 +21,10 @@ pub(crate) enum PatchCommand {
     Apply(Box<Apply>),
     FormatPatch(Box<FormatPatch>),
     Am(Box<Am>),
+    /// Split mbox files into numbered messages.
+    Mailsplit(Box<MailSplit>),
+    /// Extract a commit log and patch from single-part mail.
+    Mailinfo(Box<MailInfo>),
 }
 
 const LIMIT: u64 = 128 * 1024 * 1024;
@@ -159,7 +163,28 @@ pub struct FormatPatch {
 }
 
 #[derive(Args)]
+pub struct MailSplit {
+    #[arg(short = 'o')]
+    output: PathBuf,
+    #[arg(long)]
+    keep_cr: bool,
+    #[arg(short = 'b')]
+    bare: bool,
+    files: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct MailInfo {
+    #[arg(long)]
+    scissors: bool,
+    message: PathBuf,
+    patch: PathBuf,
+}
+
+#[derive(Args)]
 pub struct Am {
+    #[arg(long, value_name = "fix|strip|error|error-all|nowarn")]
+    whitespace: Option<String>,
     #[arg(short = 'n', long)]
     no_verify: bool,
     #[arg(long = "continue", conflicts_with_all = ["skip", "abort", "files"])]
@@ -209,6 +234,40 @@ pub fn run(
         }
         PatchCommand::FormatPatch(args) => format_patch(directory, args, overrides, out)?,
         PatchCommand::Am(args) => am(directory, args, overrides)?,
+        PatchCommand::Mailsplit(args) => {
+            let mut messages = Vec::new();
+            for source in sources(directory, &args.files)? {
+                messages.extend(patch_exchange::split_mailbox(
+                    &source,
+                    args.keep_cr,
+                    args.bare,
+                )?);
+            }
+            let output = directory.join(&args.output);
+            for (index, bytes) in messages.iter().enumerate() {
+                rgit_core::write::create_interchange_file(
+                    &output.join(format!("{:04}", index + 1)),
+                    bytes,
+                )?;
+            }
+            writeln!(out, "{}", messages.len())?;
+        }
+        PatchCommand::Mailinfo(args) => {
+            let info = patch_exchange::mail_info(&sources(directory, &[])?[0], args.scissors)?;
+            publish_interchange_file(&directory.join(&args.message), &info.body)?;
+            publish_interchange_file(&directory.join(&args.patch), &info.patch)?;
+            for (key, value) in [
+                ("Author", info.author.name),
+                ("Email", info.author.email),
+                ("Subject", info.subject),
+                ("Date", info.date),
+            ] {
+                write!(out, "{key}: ")?;
+                out.write_all(&value)?;
+                writeln!(out)?;
+            }
+            writeln!(out)?;
+        }
     }
     Ok(Some(0))
 }
@@ -588,7 +647,7 @@ fn sanitized_subject(subject: &[u8]) -> String {
 }
 
 /// Git's default patch `index` lines use unique abbreviations.
-fn abbreviate_index(
+pub(crate) fn abbreviate_index(
     patch: &[u8],
     abbreviations: &mut rgit_core::log_show::Abbreviations,
 ) -> Result<Vec<u8>> {
@@ -611,11 +670,7 @@ fn abbreviate_index(
         };
         let mut short = |hex: &str| -> Result<String> {
             let id = rgit_core::ObjectId::from_hex(hex.as_bytes())?;
-            Ok(if id.is_null() {
-                "0".repeat(7)
-            } else {
-                abbreviations.abbreviate(id)?
-            })
+            Ok(abbreviations.diff_id(id)?)
         };
         out.extend_from_slice(b"index ");
         out.extend_from_slice(short(old)?.as_bytes());
@@ -1076,6 +1131,14 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString]) -> Result<()> {
         }
     };
     let options = rgit_core::write::AmOptions {
+        whitespace: match args.whitespace.as_deref() {
+            None | Some("nowarn") => rgit_core::write::AmWhitespace::Preserve,
+            Some("fix" | "strip") => rgit_core::write::AmWhitespace::Fix,
+            Some("error" | "error-all") => rgit_core::write::AmWhitespace::Reject,
+            Some(other) => {
+                return Err(format!("invalid value for '--whitespace': '{other}'").into());
+            }
+        },
         three_way: choose(args.three_way, args.no_three_way, b"threeway"),
         keep_cr: choose(args.keep_cr, args.no_keep_cr, b"keepcr"),
         scissors: args.scissors && !args.no_scissors,

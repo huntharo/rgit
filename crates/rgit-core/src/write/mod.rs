@@ -14,7 +14,7 @@
 //!   never rewritten in place. A held lock refuses the operation.
 
 mod am;
-pub use am::{AmAction, AmEmpty, AmOptions};
+pub use am::{AmAction, AmEmpty, AmOptions, AmWhitespace};
 mod apply;
 pub use apply::{ApplyTarget, PatchMode, ThreeWayApply};
 mod bisect;
@@ -131,6 +131,15 @@ pub fn filesystem_hardening() -> FilesystemHardening {
 
 /// Publish a user-selected archive or bundle file atomically.
 pub fn publish_interchange_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), crate::Error> {
+    interchange_file(path, bytes, false)
+}
+
+/// Publish a numbered mailbox message without replacing an existing file.
+pub fn create_interchange_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), crate::Error> {
+    interchange_file(path, bytes, true)
+}
+
+fn interchange_file(path: &std::path::Path, bytes: &[u8], new: bool) -> Result<(), crate::Error> {
     use crate::fsx::{Anchor, Kind, Root};
 
     let leaf = path.file_name().ok_or(crate::Error::UnsupportedCapability(
@@ -151,6 +160,9 @@ pub fn publish_interchange_file(path: &std::path::Path, bytes: &[u8]) -> Result<
         return Err(branch::WorkflowError::Conflict(name).into());
     }
     lock.write_all(bytes)?;
+    if new {
+        return lock.commit_new();
+    }
     lock.sync_content()?;
     if directory.lstat(&name)? != previous {
         return Err(branch::WorkflowError::Conflict(name).into());

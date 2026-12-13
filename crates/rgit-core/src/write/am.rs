@@ -46,10 +46,20 @@ pub enum AmEmpty {
     Keep,
 }
 
+/// Handling of whitespace errors on added lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AmWhitespace {
+    #[default]
+    Preserve,
+    Fix,
+    Reject,
+}
+
 /// `git am` choices. Start records them in the session; a resumed session
 /// uses the recorded choices, except `empty` and `allow_empty`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AmOptions {
+    pub whitespace: AmWhitespace,
     /// Fall back to a three-way merge from the blobs named on `index` lines.
     pub three_way: bool,
     pub keep_cr: bool,
@@ -76,7 +86,12 @@ impl AmOptions {
             | u8::from(self.keep_cr) << 1
             | u8::from(self.scissors) << 2
             | u8::from(self.signoff) << 3
-            | u8::from(self.message_id) << 4;
+            | u8::from(self.message_id) << 4
+            | match self.whitespace {
+                AmWhitespace::Preserve => 0,
+                AmWhitespace::Fix => 0x20,
+                AmWhitespace::Reject => 0x40,
+            };
         let empty = match self.empty {
             AmEmpty::Stop => 0,
             AmEmpty::Drop => 1,
@@ -89,15 +104,19 @@ impl AmOptions {
         let [flags, empty] = bytes else {
             return Err(invalid());
         };
-        if flags & !0x1f != 0 {
-            return Err(invalid());
-        }
+        let whitespace = match flags & !0x1f {
+            0 => AmWhitespace::Preserve,
+            0x20 => AmWhitespace::Fix,
+            0x40 => AmWhitespace::Reject,
+            _ => return Err(invalid()),
+        };
         Ok(Self {
             three_way: flags & 1 != 0,
             keep_cr: flags & 2 != 0,
             scissors: flags & 4 != 0,
             signoff: flags & 8 != 0,
             message_id: flags & 16 != 0,
+            whitespace,
             empty: match empty {
                 0 => AmEmpty::Stop,
                 1 => AmEmpty::Drop,
@@ -167,7 +186,7 @@ impl Repository {
         }
         super::commit::validate_signature(committer)?;
         let guard = LockFile::acquire_at(&local.git, GUARD)?;
-        let (directory, state, mail) = if let AmAction::Start(input) = action {
+        let (directory, state, mut mail) = if let AmAction::Start(input) = action {
             local.preflight()?;
             if recover(&local)? {
                 return Err(Error::UnsupportedCapability(
@@ -238,8 +257,9 @@ impl Repository {
         if session.state.position > mail.len() {
             return Err(store_corrupt("Invalid am patch position"));
         }
-        while let Some(message) = mail.get(session.state.position) {
-            session.apply(mail.len(), message)?;
+        let total = mail.len();
+        while let Some(message) = mail.get_mut(session.state.position) {
+            session.apply(total, message)?;
         }
         session.finish()
     }
@@ -274,7 +294,7 @@ impl Session<'_> {
         }
     }
 
-    fn apply(&mut self, total: usize, mail: &Mail) -> Result<(), Error> {
+    fn apply(&mut self, total: usize, mail: &mut Mail) -> Result<(), Error> {
         let tip = self.current()?;
         let mut request = CommitRequest {
             author: mail.author.clone(),
@@ -284,6 +304,33 @@ impl Session<'_> {
         };
         let before = self.local.tree(self.state.tip.map(ObjectId::oid))?;
         let mut stage = clean_stage(self.local)?;
+        let policy = self.state.options.whitespace;
+        if policy != AmWhitespace::Preserve
+            && (self.state.phase != Phase::Stopped || stage == before)
+        {
+            let rules = crate::diff_options::WhitespaceRules::parse(
+                self.repo
+                    .config_value("core.whitespace")
+                    .unwrap_or_default(),
+            )?;
+            for patch in &mut mail.files {
+                // A real diff may become identical to its preimage after
+                // correction. Git still records the mail as a commit.
+                if !patch
+                    .whitespace(rules, policy == AmWhitespace::Fix)?
+                    .is_empty()
+                {
+                    if policy == AmWhitespace::Reject {
+                        self.state.phase = Phase::Stopped;
+                        self.save()?;
+                        return Err(Error::Other(Box::new(std::io::Error::other(
+                            "patch adds whitespace errors",
+                        ))));
+                    }
+                    request.allow_empty = true;
+                }
+            }
+        }
         let empty_patch = mail.files.is_empty();
         if empty_patch {
             match (self.state.phase, self.state.options.empty) {

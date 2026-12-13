@@ -57,6 +57,8 @@ pub struct Contents {
 /// Attribution controls beyond the plain line-diff walk.
 #[derive(Default)]
 pub struct BlameOptions {
+    /// Follow lines from the start of the range toward its tip.
+    pub reverse: bool,
     pub range: Option<RangeInclusive<usize>>,
     /// Commits whose changes are attributed to their first parent instead.
     pub ignore_revs: HashSet<ObjectId>,
@@ -504,34 +506,71 @@ impl Repository {
         let shallow = self.history_boundaries(&common, limits)?;
         let mut objects = InspectionObjects::new(self, &common)?;
         let name: &[u8] = revision.map_or(b"HEAD".as_slice(), AsRef::as_ref);
-        let (tip, excluded, use_worktree) =
-            if let Some(at) = name.windows(2).position(|pair| pair == b"..") {
-                let endpoint = |part: &[u8]| {
-                    self.commit_id(BStr::new(if part.is_empty() {
-                        b"HEAD".as_slice()
-                    } else {
-                        part
-                    }))
-                };
-                let start = endpoint(&name[..at])?;
-                let tip = endpoint(&name[at + 2..])?;
-                // Stop on every edge entering A's ancestry, including a side
-                // branch that forked from an ancestor of A.
-                let excluded = crate::rev_list::QueryWalk::new(self, limits)?.reachable([start])?;
-                // When both ends resolve to the same commit there is no
-                // positive revision left. Git uses the normal worktree tip.
-                if start == tip {
-                    (self.commit_id(BStr::new(b"HEAD"))?, excluded, true)
-                } else {
-                    (tip, excluded, false)
-                }
+        let mut children = HashMap::<ObjectId, Vec<ObjectId>>::new();
+        let (tip, excluded, use_worktree) = if options.reverse {
+            if revision.is_none() || options.contents.is_some() {
+                return Err(Error::UnsupportedCapability(
+                    "reverse blame requires a starting revision",
+                ));
+            }
+            let (start, end) = name
+                .windows(2)
+                .position(|w| w == b"..")
+                .map_or((name, b"HEAD".as_slice()), |i| (&name[..i], &name[i + 2..]));
+            let start = self.commit_id(BStr::new(start))?;
+            let end = self.commit_id(BStr::new(if end.is_empty() {
+                b"HEAD".as_slice()
             } else {
-                (
-                    self.commit_id(BStr::new(name))?,
-                    HashSet::new(),
-                    revision.is_none(),
-                )
+                end
+            }))?;
+            // Reverse only edges reachable from the requested end. The
+            // normal claim walk then starts at A and can only visit A's
+            // descendants. Stop building the graph at A, even on merges.
+            let mut graph = crate::rev_list::QueryWalk::new(self, limits)?;
+            let mut seen = HashSet::new();
+            let mut pending = vec![end];
+            while let Some(child) = pending.pop() {
+                if !seen.insert(child) || child == start {
+                    continue;
+                }
+                for &parent in &graph.node(child)?.parents {
+                    children.entry(parent).or_default().push(child);
+                    pending.push(parent);
+                }
+            }
+            if !seen.contains(&start) {
+                return Err(Error::UnsupportedHistory(
+                    "reverse blame start is not an ancestor",
+                ));
+            }
+            (start, HashSet::new(), false)
+        } else if let Some(at) = name.windows(2).position(|pair| pair == b"..") {
+            let endpoint = |part: &[u8]| {
+                self.commit_id(BStr::new(if part.is_empty() {
+                    b"HEAD".as_slice()
+                } else {
+                    part
+                }))
             };
+            let start = endpoint(&name[..at])?;
+            let tip = endpoint(&name[at + 2..])?;
+            // Stop on every edge entering A's ancestry, including a side
+            // branch that forked from an ancestor of A.
+            let excluded = crate::rev_list::QueryWalk::new(self, limits)?.reachable([start])?;
+            // When both ends resolve to the same commit there is no
+            // positive revision left. Git uses the normal worktree tip.
+            if start == tip {
+                (self.commit_id(BStr::new(b"HEAD"))?, excluded, true)
+            } else {
+                (tip, excluded, false)
+            }
+        } else {
+            (
+                self.commit_id(BStr::new(name))?,
+                HashSet::new(),
+                revision.is_none(),
+            )
+        };
         let mut blame = Blame {
             origins: Vec::new(),
             lines: Vec::new(),
@@ -676,7 +715,9 @@ impl Repository {
             let revision = &revisions[&source.commit];
             let tree = revision.tree;
             let range_boundary = excluded.contains(&source.commit);
-            let parents = if range_boundary {
+            let parents = if options.reverse {
+                children.get(&source.commit).cloned().unwrap_or_default()
+            } else if range_boundary {
                 Vec::new()
             } else {
                 revision.parents.clone()
@@ -795,7 +836,11 @@ impl Repository {
                         id: source.commit,
                         path: source.path,
                         commit: Some(revisions[&source.commit].data.clone()),
-                        boundary: parents.is_empty(),
+                        boundary: if options.reverse {
+                            source.commit == tip
+                        } else {
+                            parents.is_empty()
+                        },
                         range_boundary,
                         previous: candidates
                             .first()

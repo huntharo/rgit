@@ -261,6 +261,8 @@ pub(crate) struct Clean {
     include_ignored: bool,
     #[arg(short = 'X')]
     only_ignored: bool,
+    #[arg(short = 'e', long)]
+    exclude: Vec<OsString>,
 }
 
 fn fsck(repo: &Repository, args: &Fsck, out: &mut impl Write) -> Result<u8> {
@@ -464,7 +466,7 @@ pub(crate) fn run(
             } else {
                 CleanMode::Remove
             };
-            let paths = repo.clean(
+            let paths = repo.clean_with_excludes(
                 &prefix,
                 CleanOptions {
                     mode,
@@ -472,6 +474,11 @@ pub(crate) fn run(
                     include_ignored: args.include_ignored,
                     only_ignored: args.only_ignored,
                 },
+                &args
+                    .exclude
+                    .iter()
+                    .map(|p| os_bytes(p).map(AsRef::as_ref))
+                    .collect::<Result<Vec<_>>>()?,
             )?;
             for path in paths {
                 out.write_all(if args.dry_run {

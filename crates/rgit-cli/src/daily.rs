@@ -243,6 +243,8 @@ pub struct Rm {
 
 #[derive(Args)]
 pub struct Mv {
+    #[arg(short = 'n', long)]
+    dry_run: bool,
     #[arg(short = 'f', long)]
     force: bool,
     source: OsString,
@@ -850,8 +852,26 @@ pub fn run(
         }
         Command::Daily(DailyCommand::Mv(args)) => {
             let paths = relative(&[args.source.clone(), args.destination.clone()])?;
-            LocalRepository::discover_tags(directory)?
-                .move_path(&paths[0], &paths[1], args.force)?;
+            let repo = LocalRepository::discover_tags(directory)?;
+            if args.dry_run {
+                let moves = repo.preview_move(&paths[0], &paths[1], args.force)?;
+                for (from, to) in &moves {
+                    out.write_all(b"Checking rename of '")?;
+                    out.write_all(from)?;
+                    out.write_all(b"' to '")?;
+                    out.write_all(to)?;
+                    out.write_all(b"'\n")?;
+                }
+                for (from, to) in moves {
+                    out.write_all(b"Renaming ")?;
+                    out.write_all(&from)?;
+                    out.write_all(b" to ")?;
+                    out.write_all(&to)?;
+                    out.write_all(b"\n")?;
+                }
+            } else {
+                repo.move_path(&paths[0], &paths[1], args.force)?;
+            }
         }
         Command::Daily(DailyCommand::Stash(args)) => {
             return stash(args, directory, overrides, out).map(Some);
@@ -1079,7 +1099,14 @@ fn stash(
             } else {
                 HistoryDiff::Stat
             };
-            let diff = Repository::discover_history(directory)?.history_diff(base, entry, style)?;
+            let repo = Repository::discover_history(directory)?;
+            let mut diff = repo.history_diff(base, entry, style)?;
+            if *patch {
+                diff.patch = crate::patch_cli::abbreviate_index(
+                    &diff.patch,
+                    &mut repo.abbreviations(None)?,
+                )?;
+            }
             pretty::diff(out, &diff)?;
         }
         Some(StashCommand::Apply { index, stash }) => {

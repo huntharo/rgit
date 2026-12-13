@@ -79,6 +79,7 @@ mod mega_repo_scale;
 mod merge_p0_matrix;
 mod merge_strategies_and_power_cmds;
 mod metadata_porcelain;
+mod misc_workflows_p1_matrix;
 mod notes_replace;
 mod odb_pack_gc_p0_matrix;
 mod odb_pack_gc_p1_matrix;
