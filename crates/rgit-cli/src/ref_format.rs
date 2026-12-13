@@ -6,15 +6,36 @@ use std::{ffi::OsString, io::Write};
 use clap::Args;
 use rgit_core::{
     BStr, Repository,
-    ref_format::{Format, RefQuery, RefSource, SortKey},
+    ref_format::{Format, Quote, RefQuery, RefSource, SortKey},
 };
 
 use crate::{Result, os_bytes};
+
+#[derive(Args, Default)]
+#[group(skip)]
+pub(crate) struct ListOptions {
+    #[arg(long)]
+    pub(crate) include_root_refs: bool,
+    #[arg(long)]
+    pub(crate) exclude: Vec<OsString>,
+    #[arg(long)]
+    pub(crate) start_after: Option<OsString>,
+    #[arg(long, short = 's', group = "quote")]
+    shell: bool,
+    #[arg(long, group = "quote")]
+    perl: bool,
+    #[arg(long, group = "quote")]
+    python: bool,
+    #[arg(long, group = "quote")]
+    tcl: bool,
+}
 
 /// Filters and ordering shared by every reference listing.
 #[derive(Args, Default)]
 #[group(skip)]
 pub(crate) struct RefFilterArgs {
+    #[arg(long)]
+    pub(crate) omit_empty: bool,
     /// Only list refs reachable from the commit (default HEAD).
     #[arg(long, num_args = 0..=1, default_missing_value = "HEAD", value_name = "COMMIT")]
     pub(crate) merged: Vec<OsString>,
@@ -53,6 +74,7 @@ fn revisions(values: &[OsString]) -> Result<Vec<&BStr>> {
 }
 
 pub(crate) struct Listing<'a> {
+    pub(crate) options: Option<&'a ListOptions>,
     pub(crate) source: RefSource,
     pub(crate) format: &'a str,
     pub(crate) filters: &'a RefFilterArgs,
@@ -71,6 +93,8 @@ pub(crate) fn run(repo: &Repository, listing: &Listing<'_>, out: &mut impl Write
         .iter()
         .map(|key| SortKey::parse(key))
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    let defaults = ListOptions::default();
+    let options = listing.options.unwrap_or(&defaults);
     let filters = listing.filters;
     let (merged, no_merged, contains, no_contains, points_at) = (
         revisions(&filters.merged)?,
@@ -84,6 +108,25 @@ pub(crate) fn run(repo: &Repository, listing: &Listing<'_>, out: &mut impl Write
         &RefQuery {
             source: listing.source,
             patterns: listing.patterns,
+            include_root: options.include_root_refs,
+            exclude: &revisions(&options.exclude)?,
+            start_after: options
+                .start_after
+                .as_deref()
+                .map(os_bytes)
+                .transpose()?
+                .map(AsRef::as_ref),
+            quote: if options.shell {
+                Some(Quote::Shell)
+            } else if options.perl {
+                Some(Quote::Perl)
+            } else if options.python {
+                Some(Quote::Python)
+            } else if options.tcl {
+                Some(Quote::Tcl)
+            } else {
+                None
+            },
             merged: &merged,
             no_merged: &no_merged,
             contains: &contains,
@@ -107,6 +150,9 @@ pub(crate) fn run(repo: &Repository, listing: &Listing<'_>, out: &mut impl Write
         eprintln!("warning: ignoring {kind} {}", BStr::new(&name));
     }
     for row in rows {
+        if filters.omit_empty && row.is_empty() {
+            continue;
+        }
         out.write_all(&row)?;
         out.write_all(b"\n")?;
     }

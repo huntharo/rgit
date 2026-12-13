@@ -89,9 +89,29 @@ impl Repository {
     /// (invalid loose names, unreadable values) reported beside them rather
     /// than failing the whole enumeration. Dangling symbolic refs are skipped.
     pub(crate) fn fsck_references(&self) -> Result<(Vec<Reference>, RefDefects), Error> {
+        self.list_references(false)
+    }
+
+    pub(crate) fn list_references(
+        &self,
+        include_root: bool,
+    ) -> Result<(Vec<Reference>, RefDefects), Error> {
         let refs = RefView::open(self)?;
         let mut names: BTreeSet<_> = refs.packed.keys().cloned().collect();
         let mut invalid = Vec::new();
+        if include_root {
+            let root =
+                |name: &[u8]| root_ref(name) && !matches!(name, b"FETCH_HEAD" | b"MERGE_HEAD");
+            if let Some(table) = &refs.table {
+                names.extend(table.keys().filter(|name| root(name)).cloned());
+            } else {
+                for (name, _) in self.git.read_dir_types(b"")? {
+                    if root(&name) {
+                        names.insert(name);
+                    }
+                }
+            }
+        }
         if let Some(table) = &refs.table {
             names.extend(
                 table

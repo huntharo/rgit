@@ -32,6 +32,7 @@ pub struct RefEdit {
 pub struct RefCommand {
     pub edit: RefEdit,
     pub no_deref: bool,
+    pub create_reflog: bool,
     pub symbolic: Option<SymbolicEdit>,
 }
 
@@ -47,6 +48,7 @@ impl From<RefEdit> for RefCommand {
         Self {
             edit,
             no_deref: false,
+            create_reflog: false,
             symbolic: None,
         }
     }
@@ -127,6 +129,57 @@ impl Repository {
         self.transact_refs(&commands, log, decide)
     }
 
+    /// A literal deletion compares the resolved OID but removes only the
+    /// symbolic name. Pin both its first link and the rest of the chain in
+    /// the same transaction, including the terminal direct reference.
+    pub fn edit_single_ref(&self, mut command: RefCommand, log: &RefLog) -> Result<(), Error> {
+        if command.no_deref
+            && command.delete()
+            && command.symbolic.is_none()
+            && let RefExpectation::MustEqual(id) = command.edit.expected
+            && let Some(target) = self.inner.symbolic_reference(&command.edit.name, false)?
+        {
+            let verify = RefEdit {
+                name: target.clone(),
+                action: RefAction::Verify,
+                expected: RefExpectation::MustEqual(id),
+            };
+            command.symbolic = Some(SymbolicEdit {
+                target: None,
+                expected_target: Some(target),
+            });
+            command.edit.expected = RefExpectation::Any;
+            self.transact_refs(&[command, verify.into()], log, || Ok(true))?;
+        } else {
+            self.transact_refs(&[command], log, || Ok(true))?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_remote_branch(&self, short: &[u8], log: &RefLog) -> Result<ObjectId, Error> {
+        let name = join(b"refs/remotes", short);
+        self.ref_location(&name)?;
+        let id = self
+            .inner
+            .exact_ref_id(&name)?
+            .ok_or_else(|| WorkflowError::MissingBranch(name.clone()))?
+            .into();
+        self.edit_single_ref(
+            RefCommand {
+                edit: RefEdit {
+                    name,
+                    action: RefAction::Delete,
+                    expected: RefExpectation::MustEqual(id),
+                },
+                no_deref: true,
+                create_reflog: false,
+                symbolic: None,
+            },
+            log,
+        )?;
+        Ok(id)
+    }
+
     pub fn transact_refs(
         &self,
         commands: &[RefCommand],
@@ -203,6 +256,58 @@ impl Repository {
         } else {
             self.edit_files(&anchors, edits, log, logging, expected_head, decide)
         }
+    }
+
+    /// Append a historical transition without modifying the named ref.
+    pub fn write_reflog(
+        &self,
+        name: &[u8],
+        old: ObjectId,
+        new: ObjectId,
+        log: &RefLog,
+    ) -> Result<(), Error> {
+        let location = self.ref_location(name)?;
+        super::commit::validate_signature(&log.committer)?;
+        if old.kind() != self.object_hash() || new.kind() != self.object_hash() {
+            return Err(Error::UnsupportedCapability(
+                "reflog object ID hash mismatch",
+            ));
+        }
+        let anchors = RefAnchors::open(self)?;
+        if let Some(stack) = self.inner.transport_reftable()? {
+            let sig = &log.committer;
+            let offset = sig.offset_minutes;
+            stack
+                .update(
+                    &[],
+                    &[LogChange {
+                        name: name.to_vec(),
+                        value: Some(LogUpdate {
+                            old: old.as_bytes().to_vec(),
+                            new: new.as_bytes().to_vec(),
+                            name: sig.name.clone(),
+                            email: sig.email.clone(),
+                            seconds: u64::try_from(sig.seconds).map_err(boxed)?,
+                            offset_hhmm: (offset / 60 * 100 + offset % 60) as i16,
+                            message: super::refs::normalize_reflog_message(&log.message),
+                        }),
+                    }],
+                )
+                .map_err(boxed)?;
+        } else {
+            let root = anchors.of(&location);
+            let path = join(b"logs", name);
+            preflight_path(root, &path)?;
+            create_ref_dirs(root, name)?;
+            let guard = self.inner.lock_ref(root, name)?;
+            create_ref_dirs(root, &path)?;
+            let log_guard = LockFile::acquire_at(root, &path)?;
+            guard.confirm_ownership()?;
+            log_guard.confirm_ownership()?;
+            failpoint("reflog-write.before-append")?;
+            append_reflog(root, &path, &reflog_line(old, new, log))?;
+        }
+        Ok(())
     }
 
     fn edit_reflog_ids(
@@ -364,7 +469,10 @@ impl Repository {
                 for log_name in std::iter::once(name.as_slice())
                     .chain((head_target.as_ref() == Some(name)).then_some(HEAD))
                 {
-                    if existing_logs.contains(log_name) || should_log(logging, log_name) {
+                    if edit.create_reflog
+                        || existing_logs.contains(log_name)
+                        || should_log(logging, log_name)
+                    {
                         let sig = &log.committer;
                         let offset = sig.offset_minutes;
                         logs.push(LogChange {
@@ -640,9 +748,9 @@ impl Repository {
                 });
             }
         }
-        for (name, _, ids, _, _, _, _, previous_log) in &staged {
+        for (name, edit, ids, _, _, _, _, previous_log) in &staged {
             if let Some((old, new)) = ids {
-                if previous_log.is_some() || should_log(logging, name) {
+                if edit.create_reflog || previous_log.is_some() || should_log(logging, name) {
                     create_ref_dirs(root(name), &join(b"logs", name))?;
                     append_reflog(
                         root(name),

@@ -169,8 +169,9 @@ impl Repository {
         heads: bool,
         tags: bool,
         dereference: bool,
+        include_head: bool,
     ) -> Result<Vec<(Reference, Option<ObjectId>)>, Error> {
-        let refs = if verify {
+        let mut refs = if verify {
             names
                 .iter()
                 .map(|name| {
@@ -201,6 +202,19 @@ impl Repository {
                 true,
             )?
         };
+        if include_head
+            && !verify
+            && let Some(oid) = self.inner.exact_ref_id(b"HEAD")?
+        {
+            refs.insert(
+                0,
+                store::refs::Reference {
+                    name: b"HEAD".to_vec(),
+                    oid,
+                    peeled: None,
+                },
+            );
+        }
         let db = self.inner.object_database()?;
         let mut reader = ReadSession::new(&db);
         refs.into_iter()

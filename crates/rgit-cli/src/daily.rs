@@ -670,6 +670,7 @@ pub fn run(
                     crate::ref_format::run(
                         &Repository::discover_history(directory)?,
                         &crate::ref_format::Listing {
+                            options: None,
                             source: rgit_core::ref_format::RefSource::Tags,
                             format: args.format.as_deref().unwrap_or("%(refname:strip=2)"),
                             filters: &args.filters,

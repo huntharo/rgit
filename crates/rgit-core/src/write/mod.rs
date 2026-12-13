@@ -40,7 +40,7 @@ mod lock;
 mod merge;
 mod merge_tree;
 mod notes;
-pub use notes::{NoteEdit, NotesMerge};
+pub use notes::{NoteConflict, NoteEdit, NotesMerge};
 pub(crate) mod object;
 mod plumbing_write;
 mod rebase;

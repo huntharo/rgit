@@ -12,6 +12,31 @@ use crate::{
     plumbing::ObjectReader, store,
 };
 
+#[derive(Debug)]
+pub enum NoteConflict {
+    Missing(ObjectId),
+    Exists(ObjectId),
+    NoMerge,
+}
+
+impl std::fmt::Display for NoteConflict {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(id) => write!(out, "object {id} has no note"),
+            Self::Exists(id) => write!(out, "object {id} already has a note"),
+            Self::NoMerge => out.write_str("no notes merge in progress"),
+        }
+    }
+}
+
+impl std::error::Error for NoteConflict {}
+
+impl From<NoteConflict> for Error {
+    fn from(error: NoteConflict) -> Self {
+        Self::Other(Box::new(error))
+    }
+}
+
 pub enum NoteEdit<'a> {
     Add { message: &'a [u8], force: bool },
     AddEmpty { force: bool },
@@ -190,7 +215,7 @@ impl Repository {
         reader.read(target.oid())?;
         let (content, allow_empty, reason) = match action {
             NoteEdit::Add { force, message } => {
-                check_overwrite(previous, force)?;
+                check_overwrite(target, previous, force)?;
                 (
                     message.to_vec(),
                     false,
@@ -198,7 +223,7 @@ impl Repository {
                 )
             }
             NoteEdit::AddEmpty { force } => {
-                check_overwrite(previous, force)?;
+                check_overwrite(target, previous, force)?;
                 (
                     Vec::new(),
                     true,
@@ -242,11 +267,9 @@ impl Repository {
         identities: &CommitRequest,
     ) -> Result<(), Error> {
         let mut tree = self.notes_tree(name)?;
-        let source = tree.id(from).ok_or(Error::UnsupportedCapability(
-            "there is no note for the source object",
-        ))?;
+        let source = tree.id(from).ok_or(NoteConflict::Missing(from))?;
         self.inner.object_database()?.read(to.oid())?;
-        check_overwrite(tree.id(to), force)?;
+        check_overwrite(to, tree.id(to), force)?;
         tree.set(to, Some(source));
         self.publish_notes(
             name,
@@ -266,9 +289,7 @@ impl Repository {
         let mut tree = self.notes_tree(name)?;
         for &target in targets {
             if tree.id(target).is_none() {
-                return Err(Error::UnsupportedCapability(
-                    "there is no note for this object",
-                ));
+                return Err(NoteConflict::Missing(target).into());
             }
             tree.set(target, None);
         }
@@ -323,6 +344,7 @@ impl Repository {
         source: &[u8],
         strategy: NotesMerge,
         identities: &CommitRequest,
+        mut report: impl FnMut(ObjectId, bool) -> Result<(), Error>,
     ) -> Result<bool, Error> {
         crate::without_replace_objects(|| {
             let anchors = RefAnchors::open(self)?;
@@ -331,7 +353,7 @@ impl Repository {
             self.ref_location(name)?;
             self.ref_location(source)?;
             let git = self.git_dir_anchor()?;
-            let _guard = super::LockFile::acquire_at(&git, merge_state::GUARD)?;
+            let _guard = super::LockFile::acquire_at(&anchors.common, merge_state::GUARD)?;
             self.require_no_notes_merge(&git)?;
             let mut local = self.notes_tree(name)?;
             let remote = self.notes_tree(source)?;
@@ -412,6 +434,7 @@ impl Repository {
                         let conflict = match plan {
                             BlobPlan::Clean(content) => {
                                 local.set_content(self.object_hash(), target, content)?;
+                                report(target, false)?;
                                 continue;
                             }
                             BlobPlan::Conflict(content) => content,
@@ -457,6 +480,7 @@ impl Repository {
                         local.set_content(self.object_hash(), target, content)?;
                     }
                 }
+                report(target, conflicts.contains_key(&target))?;
             }
             if conflicts.is_empty() {
                 self.publish_notes(
@@ -468,6 +492,7 @@ impl Repository {
                 )?;
                 return Ok(false);
             }
+            self.require_available_notes_destination(&anchors.common, name)?;
             let mut message = format!("{reason}\n\nConflicts:\n");
             for id in conflicts.keys() {
                 use std::fmt::Write;
@@ -627,9 +652,9 @@ fn target_id(entry: &IndexEntry, hash: store::HashKind) -> Result<Option<ObjectI
     Ok(Some(ObjectId::from_hex(&bytes)?))
 }
 
-fn check_overwrite(previous: Option<ObjectId>, force: bool) -> Result<(), Error> {
+fn check_overwrite(target: ObjectId, previous: Option<ObjectId>, force: bool) -> Result<(), Error> {
     if previous.is_some() && !force {
-        return Err(Error::UnsupportedCapability("note already exists"));
+        return Err(NoteConflict::Exists(target).into());
     }
     Ok(())
 }
