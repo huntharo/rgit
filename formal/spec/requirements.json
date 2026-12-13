@@ -6824,6 +6824,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-kernel/tests/model_bridge.rs::delta_base_matches_widened_arithmetic"
+    },
+    "REQ-WRITE-720": {
+      "statement": "Partial and include commits, message reuse, and amend identity overrides match Git commit objects and the surviving index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::partial_commit_keeps_unrelated_index_and_reuses_identity"
+    },
+    "REQ-WRITE-721": {
+      "statement": "Commit cleanup respects the configured comment prefix, preserves verbatim file bytes and refuses an invalid date.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::cleanup_respects_comment_prefix_status_and_file_bytes"
+    },
+    "REQ-WRITE-722": {
+      "statement": "Commit signoff and configured trailer replacement produce the same commit bytes as Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::configured_trailer_alias_and_duplicate_policy"
+    },
+    "REQ-WRITE-723": {
+      "statement": "A conflicted multi-commit cherry-pick preserves origin annotations on resume and matches Git index stages and HEAD on continue, skip, abort and quit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::sequence_skip_continue_abort_quit"
+    },
+    "REQ-WRITE-724": {
+      "statement": "NUL-delimited add with executable overrides and text renormalization selects the same index entries and blobs as Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::chmod_pathspec_file_and_renormalization"
+    },
+    "REQ-WRITE-725": {
+      "statement": "Soft and mixed reset update ORIG_HEAD while path-limited reset preserves it and intent-to-add retains removed paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::reset_orig_head_intent_and_path_selection"
+    },
+    "REQ-WRITE-726": {
+      "statement": "Hard reset of a stopped merge replaces conflict stages and clears merge state after publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::hard_reset_removes_conflicts_and_merge_markers"
+    },
+    "REQ-WRITE-727": {
+      "statement": "Merge reset refuses overlapping unstaged edits and preserves unrelated worktree changes when replacing staged content.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::merge_reset_preserves_unrelated_edits_and_refuses_overlap"
     }
   }
 }

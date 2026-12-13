@@ -131,7 +131,16 @@ impl RebaseSettings {
     }
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReplayFlags {
+    pub origin: bool,
+    pub signoff: bool,
+    pub allow_empty: bool,
+    pub signed: bool,
+}
+
 pub(super) struct State {
+    pub replay: ReplayFlags,
     pub rebase: RebaseSettings,
     pub kind: HistoryKind,
     pub original_head: Head,
@@ -223,6 +232,18 @@ impl State {
             b"rgit integration 2\n".to_vec()
         };
         let mut tokens = self.strategy.tokens();
+        if self.replay.origin {
+            tokens.push(b"record-origin");
+        }
+        if self.replay.signoff {
+            tokens.push(b"signoff");
+        }
+        if self.replay.allow_empty {
+            tokens.push(b"allow-empty");
+        }
+        if self.replay.signed {
+            tokens.push(b"signed-replay");
+        }
         if self.ours_strategy {
             tokens.push(b"strategy-ours");
         }
@@ -396,11 +417,16 @@ impl State {
         let (mut strategy, mut ours_strategy, mut squash, mut empty) =
             (StrategyOptions::default(), false, false, None);
         let mut has_settings = false;
+        let mut replay = ReplayFlags::default();
         for token in suffix
             .into_iter()
             .flat_map(|list| list.split(|&byte| byte == b','))
         {
             match token {
+                b"record-origin" if !replay.origin => replay.origin = true,
+                b"signoff" if !replay.signoff => replay.signoff = true,
+                b"allow-empty" if !replay.allow_empty => replay.allow_empty = true,
+                b"signed-replay" if !replay.signed => replay.signed = true,
                 b"rebase-settings" if !has_settings => has_settings = true,
                 b"strategy-ours" if !ours_strategy => ours_strategy = true,
                 b"squash" if !squash => squash = true,
@@ -658,7 +684,11 @@ impl State {
         }
         let label = chunks.next().ok_or_else(invalid)?.to_vec();
         let message = chunks.collect::<Vec<_>>().join(&b'\n');
-        if ((ours_strategy || squash) && kind != HistoryKind::Merge)
+        if (replay != ReplayFlags::default()
+            && !matches!(kind, HistoryKind::CherryPick | HistoryKind::Revert))
+            || ((replay.origin || replay.allow_empty) && kind != HistoryKind::CherryPick)
+            || (replay.signed && no_commit)
+            || ((ours_strategy || squash) && kind != HistoryKind::Merge)
             || (empty.is_some() && !matches!(kind, HistoryKind::CherryPick | HistoryKind::Rebase))
             || (kind == HistoryKind::Rebase) != onto.is_some()
             || (kind == HistoryKind::Rebase && (count == 0 || Some(todo[0]) != onto))
@@ -675,6 +705,7 @@ impl State {
             return Err(invalid().into());
         }
         Ok(Self {
+            replay,
             rebase,
             kind,
             original_head,
@@ -871,6 +902,7 @@ mod tests {
             root_replay: false,
             keep_empty: false,
             empty: None,
+            replay: Default::default(),
             updates: BTreeMap::new(),
             rewrites: None,
             position: 0,
@@ -968,6 +1000,7 @@ mod tests {
                 root_replay: false,
                 keep_empty: false,
                 empty: None,
+                replay: Default::default(),
                 updates: BTreeMap::new(),
                 rewrites: None,
                 label: Vec::new(),
@@ -1044,6 +1077,7 @@ mod tests {
                         root_replay: false,
                         keep_empty: false,
                         empty: None,
+                        replay: Default::default(),
                         updates: BTreeMap::new(),
                         rewrites: None,
                         label: Vec::new(),
@@ -1101,6 +1135,7 @@ mod tests {
                 root_replay: false,
                 keep_empty: false,
                 empty: None,
+                replay: Default::default(),
                 updates: BTreeMap::new(),
                 rewrites: None,
                 label: Vec::new(),

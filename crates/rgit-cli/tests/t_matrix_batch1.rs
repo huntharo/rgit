@@ -1622,8 +1622,7 @@ fn interactive_rebase_invalid_todo_and_edit_stop() -> Result {
 /// Cherry-picking a change already in `HEAD`: `--empty=drop` keeps the tip
 /// and leaves no state, `--empty=keep` records an empty commit and
 /// `--empty=stop` stops, as in C Git. A bad value is a usage error and
-/// `revert` has no `--empty`. rgit's default drops such a pick
-/// (documented); C Git stops.
+/// `revert` has no `--empty`. The default stops like `--empty=stop`.
 #[test]
 fn cherry_pick_empty_modes_match_or_refuse_before_writing() -> Result {
     let build = |root: &Path| -> Result {
@@ -1693,9 +1692,18 @@ fn cherry_pick_empty_modes_match_or_refuse_before_writing() -> Result {
         assert_eq!(b.status.code(), a.status.code(), "{args:?}: {}", text(&b));
         assert_eq!(state(actual.path())?, before, "{args:?}");
     }
-    let default = run(Tool::Rgit, actual.path(), &["cherry-pick", &pick])?;
-    assert_eq!(default.status.code(), Some(0), "{}", text(&default));
-    assert_eq!(state(actual.path())?, before);
+    let args = ["cherry-pick", &pick];
+    let oracle = run(Tool::Git, expected.path(), &args)?;
+    let default = run(Tool::Rgit, actual.path(), &args)?;
+    assert_eq!(oracle.status.code(), Some(1));
+    assert_eq!(
+        default.status.code(),
+        oracle.status.code(),
+        "{}",
+        text(&default)
+    );
+    assert_eq!(state(actual.path())?, state(expected.path())?);
+    assert!(state(actual.path())?.3);
     Ok(())
 }
 

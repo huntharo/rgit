@@ -246,6 +246,11 @@ enum Marker {
     End,
 }
 
+pub(super) fn has_marker(data: &[u8], width: usize) -> bool {
+    data.split_inclusive(|b| *b == b'\n')
+        .any(|line| marker(line, width).is_some())
+}
+
 fn marker(line: &[u8], width: usize) -> Option<Marker> {
     let byte = *line.first()?;
     let mark = match byte {

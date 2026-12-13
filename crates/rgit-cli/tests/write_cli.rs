@@ -82,10 +82,14 @@ fn whitespace_only_message_and_bad_dates_fail_before_any_write() -> Result {
     let repo = twin(root.path(), "r")?;
     let objects = || -> Result<Vec<u8>> { Ok(git(&repo, &["count-objects", "-v"])?.stdout) };
     let before = objects()?;
-    let output = rgit_command(&repo)
-        .args(["commit", "-m", " \n\t", "-m", ""])
+    let args = ["commit", "-m", " \n\t", "-m", ""];
+    let oracle = git_command(&twin(root.path(), "c")?)
+        .envs(IDENTITY)
+        .args(args)
         .output()?;
-    assert_eq!(output.status.code(), Some(128), "{output:?}");
+    assert_eq!(oracle.status.code(), Some(1), "{oracle:?}");
+    let output = rgit_command(&repo).args(args).output()?;
+    assert_eq!(output.status.code(), oracle.status.code(), "{output:?}");
     for date in ["2026-01-01T-1:00:00Z", "@@1767225600 +0000", "tomorrow"] {
         let output = rgit_command(&repo)
             .env("GIT_AUTHOR_DATE", date)

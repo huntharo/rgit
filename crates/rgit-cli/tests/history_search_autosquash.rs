@@ -664,7 +664,9 @@ fn unsupported_fixup_modes_leave_publication_untouched() -> Result {
             let head = rev(root, "HEAD")?;
             let index = fs::read(root.join(".git/index"))?;
             for fixup in ["--fixup=amend:HEAD", "--fixup=reword:HEAD"] {
-                let output = check(root, &["commit", fixup], 128)?;
+                // Both replacement modes take their body from the target.
+                // Supplying a second body must fail even with a usable editor.
+                let output = check(root, &["commit", fixup, "-m", "extra"], 128)?;
                 assert!(String::from_utf8_lossy(&output.stderr).contains("fixup"));
                 assert_eq!(rev(root, "HEAD")?, head);
                 assert_eq!(fs::read(root.join(".git/index"))?, index);
