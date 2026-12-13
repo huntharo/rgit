@@ -5733,6 +5733,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cow_multivolume_donors.rs::cli_config_and_marker_pins_are_exclusive_in_precedence_order"
     },
+    "REQ-APFS-710": {
+      "statement": "Checkout runs single-shot and delayed recipient filters and can share exact bytes despite different donor attributes and worktree configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::recipient_filters_run_despite_different_donor_attributes_and_config"
+    },
+    "REQ-APFS-711": {
+      "statement": "A local LFS driver shares matching hydrated files and matching skip-smudge pointers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::local_lfs_shares_hydrated_and_skip_smudge_bytes"
+    },
+    "REQ-APFS-712": {
+      "statement": "With Git LFS installed, checkout shares hydrated payloads and skip-smudge pointers and maintenance reshares hydrated files without launching the driver.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::real_lfs_shares_payloads_and_pointers_and_reshare_never_launches_it"
+    },
+    "REQ-APFS-713": {
+      "statement": "A same-length LFS payload cannot donate pointer bytes. Checkout writes the pointer normally or retries a matching linked donor.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::equal_length_pointer_rejects_payload_then_becomes_the_next_donor"
+    },
+    "REQ-APFS-714": {
+      "statement": "A required smudge failure prevents worktree publication even with an intact hydrated donor.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::required_smudge_failure_prevents_publication_despite_clean_donor"
+    },
+    "REQ-APFS-715": {
+      "statement": "Dry and live reshare verify hydrated LFS duplicates without invoking an external filter.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::reshare_verifies_hydrated_bytes_without_filter_launches"
+    },
+    "REQ-APFS-716": {
+      "statement": "APFS live and final-unmap edits to hydrated payloads are rejected by reshare and by pinned checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::apfs_mapped_payload_is_neither_reshared_nor_donated"
+    },
+    "REQ-APFS-717": {
+      "statement": "Reshare rejects identical modified LFS payloads, verifies built-in CRLF conversion and never invokes a custom clean command.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::reshare_rejects_identical_dirty_payloads_and_skips_external_clean"
+    },
     "REQ-FS-980": {
       "statement": "Checkout, switch, reset --hard and worktree add materialize a regular file as a copy-on-write clone of the same path in another worktree only when the donor index records the same blob and mode, the published bytes and executable bit equal ordinary materialization in both hash formats and both reference formats, and writing the clone never changes the donor.",
       "tier": "os_oracle",
@@ -5758,6 +5806,7 @@
       "rust_symbol": "crates/rgit-cli/tests/cow_reflink_worktree.rs::never_mode_and_unsupported_volumes_fall_back_to_ordinary_writes"
     },
     "REQ-FS-984": {
+      "notes": "PWR-668 (REQ-APFS-710) supersedes the original policy equality condition. The retained test verifies converted bytes, including a positive case with changed donor attributes and a negative case with equal-length dirty data.",
       "statement": "Files converted by eol, ident and clean/smudge filters share extents only with a donor whose attribute sources and conversion configuration match the target and whose clone reads back as the exact converted bytes; a differing attribute file or a dirty donor of equal length never reaches the checkout.",
       "tier": "os_oracle",
       "status": "tested",
@@ -5806,6 +5855,7 @@
       "rust_symbol": "crates/rgit-core/tests/wave26_28_mbt.rs::seeded_ref_transactions_follow_only_committed_cas_edits"
     },
     "REQ-FS-992": {
+      "notes": "PWR-668 (REQ-APFS-710) resolves conversion sources on the recipient. The seeded test now expects sharing when donor rules differ and the converted bytes still match.",
       "statement": "Checkout verifies donor bytes and conversion sources, rejects dirty, untracked and symlink donors and preserves read-only donor permissions.",
       "tier": "os_oracle",
       "status": "tested",

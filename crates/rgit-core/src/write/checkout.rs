@@ -581,7 +581,7 @@ impl LocalRepository {
         let donors = if options.merge {
             None
         } else {
-            super::cow::Donors::discover(self, wt, true, &target)?
+            super::cow::Donors::discover(self, wt, true)?
         };
         if let Some(id) = destination.tree {
             self.sync_object(id)?;

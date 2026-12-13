@@ -376,8 +376,7 @@ impl LocalRepository {
         let db = self.store.object_database().map_err(boxed)?;
         let paths = target.keys().cloned().collect::<BTreeSet<_>>();
         let plan = Checkout::new(self, None, &Default::default(), &target, &paths, false, &db)?;
-        let donors =
-            super::cow::Donors::discover_from(self, &parent, false, &target, marker.as_deref())?;
+        let donors = super::cow::Donors::discover_from(self, &parent, false, marker.as_deref())?;
         let signature = self.log_identity()?;
         let backlink = pointer_bytes(&path.join(".git"))?;
         let guard = self.worktrees_lock()?;

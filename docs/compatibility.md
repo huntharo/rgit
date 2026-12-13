@@ -2647,11 +2647,13 @@ rgit-only behavior; C Git has no equivalent. See
   `clonefile` or Linux `FICLONE` clone of the same path. The source is
   another worktree of the repository, or of the local repository named by
   `remote.origin.url`, on the same volume. A clone is used only if the donor
-  index records the same blob and mode, its attribute files and conversion
-  settings match, and the clone reads back as exactly the bytes ordinary
-  checkout would write, after EOL, `ident`, encoding and smudge or LFS
-  conversion. Otherwise rgit writes the bytes normally. File content, modes
-  and timestamps are the same as an ordinary checkout.
+  index records the same blob and mode and the private clone reads back
+  as exactly the recipient's output after EOL, `ident`, encoding and smudge
+  or LFS conversion. PWR-668 allows differing donor attributes and
+  `config.worktree` settings. Recipient filters still run, including delayed
+  retrieval, and required failures remain fatal. Both hydrated LFS files
+  and `GIT_LFS_SKIP_SMUDGE=1` pointers can share matching bytes. A mismatch
+  tries the next eligible donor before falling back to an ordinary write.
 - `rgit.cowCheckout`: `auto` (default) or `true`; `always`, which refuses
   before the first write when the destination cannot clone; `never` or
   `false`. Any other value is an error. When unset, `checkout.reflink`
@@ -2678,8 +2680,11 @@ rgit-only behavior; C Git has no equivalent. See
   Recovery requires an untracked private name and a tracked peer with
   the recorded identities and content. It retains and reports older or
   unproven entries.
-  Cleanliness and duplicate grouping hash file content, so a same-size
-  `MAP_SHARED` edit is skipped even when `lstat` is unchanged. Native APFS
+  Reshare never launches an external filter. It verifies raw blobs,
+  built-in conversions and hydrated `filter=lfs` payloads whose SHA-256
+  and length reproduce the indexed canonical v1 pointer. It skips other
+  filtered images it cannot verify. Content hashing detects a same-size
+  `MAP_SHARED` edit even when `lstat` is unchanged. Native APFS
   live and final-unmap gates cover this.
 - Differences and limits: macOS ACLs are inherited from a donor. Windows
   has no reflink path, so `always` and `reshare` are refused there. On macOS

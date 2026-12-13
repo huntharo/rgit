@@ -3,8 +3,8 @@
 //! A donor is the same path in another worktree of this repository, or of
 //! the local repository named by `remote.origin.url`, on the destination
 //! volume. A donor file is tried only when the donor index records the same
-//! blob and mode, the donor's attribute sources and conversion configuration
-//! match the target's, and the file is a plain regular file of the caller.
+//! blob and mode and the caller owns a plain regular file of the right size.
+//! Donor conversion settings cannot establish what bytes are on disk.
 //! The clone itself is the proof: the private clone is read back and compared
 //! byte for byte with the bytes ordinary materialization would write. Once
 //! that comparison passes, the clone is an independent copy that no later
@@ -18,7 +18,7 @@ use std::{
     io::Read,
 };
 
-use rgit_kernel::oid::{HashKind, Oid};
+use rgit_kernel::oid::HashKind;
 
 use crate::{
     Error,
@@ -28,15 +28,14 @@ use crate::{
 
 use super::{
     LockFile,
-    branch::{LocalRepository, WorkflowError, join, parents, read},
-    switch::{Leaf, Tree},
+    branch::{LocalRepository, WorkflowError, read},
+    switch::Leaf,
     worktree::donors as roots,
 };
 
 /// Non-authoritative record of files known to share extents (see
 /// [`ledger`]). It lives in the common Git directory.
 pub(super) const LEDGER: &[u8] = b"rgit-cow-ledger";
-const ATTRIBUTE_LIMIT: usize = 8 * 1024 * 1024;
 const DONOR_LIMIT: usize = 4;
 const INDEX_BUDGET: usize = 256 * 1024 * 1024;
 
@@ -97,93 +96,9 @@ fn mode(config: &Config) -> Result<CowMode, Error> {
     }
 }
 
-/// Configuration and attribute sources that decide converted bytes, other
-/// than per-directory `.gitattributes` files: the shared configuration of
-/// `repo`, the worktree configuration in `gitdir` and `info/attributes`.
-pub(super) fn conversion_fingerprint(
-    repo: &LocalRepository,
-    gitdir: Option<&Anchor>,
-) -> Result<Vec<u8>, Error> {
-    const CORE: &[&[u8]] = &[
-        b"autocrlf",
-        b"eol",
-        b"safecrlf",
-        b"checkroundtripencoding",
-        b"attributesfile",
-        b"symlinks",
-    ];
-    let mut out = Vec::new();
-    {
-        let config = repo.store.config();
-        for entry in config.entries() {
-            let section = entry.section.as_ref();
-            if !(section.eq_ignore_ascii_case(b"filter")
-                || (section.eq_ignore_ascii_case(b"core")
-                    && CORE
-                        .iter()
-                        .any(|name| entry.name.eq_ignore_ascii_case(name))))
-            {
-                continue;
-            }
-            out.push(b'r');
-            for part in [
-                Some(&section.to_ascii_lowercase()[..]),
-                entry.subsection.as_deref(),
-                Some(&entry.name.to_ascii_lowercase()[..]),
-                entry.value.as_deref(),
-            ] {
-                match part {
-                    Some(bytes) => {
-                        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                        out.extend_from_slice(bytes);
-                    }
-                    None => out.extend_from_slice(&u64::MAX.to_le_bytes()),
-                }
-            }
-        }
-    }
-    // Compared verbatim: any per-worktree setting difference forgoes sharing.
-    out.push(b'w');
-    if let Some(gitdir) = gitdir
-        && let Some(bytes) = read(gitdir, b"config.worktree", ATTRIBUTE_LIMIT)?
-    {
-        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        out.extend_from_slice(&bytes);
-    }
-    out.push(b'i');
-    if let Some(bytes) = read(&repo.common, b"info/attributes", ATTRIBUTE_LIMIT)? {
-        out.extend_from_slice(&bytes);
-    }
-    Ok(out)
-}
-
-/// What a `.gitattributes` location contributes to a path's attributes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Source {
-    Absent,
-    Blob(Oid),
-    /// A symlink, directory or unreadable entry: never matches.
-    Unusable,
-}
-
-pub(super) fn worktree_source(wt: &Anchor, name: &[u8], hash: HashKind) -> Source {
-    match wt.lstat(name) {
-        Ok(None) => Source::Absent,
-        Ok(Some(meta)) if matches!(meta.kind, Kind::File { .. }) => {
-            match read(wt, name, ATTRIBUTE_LIMIT) {
-                Ok(Some(bytes)) => super::hash_object(hash, crate::ObjectKind::Blob, &bytes)
-                    .map_or(Source::Unusable, |id| Source::Blob(id.oid())),
-                _ => Source::Unusable,
-            }
-        }
-        _ => Source::Unusable,
-    }
-}
-
 struct Donor {
     wt: Anchor,
     index: IndexView,
-    attributes: RefCell<BTreeMap<Vec<u8>, Source>>,
 }
 
 /// Consume each registration at most once, including failed reads. Keep the
@@ -194,7 +109,6 @@ struct Search {
     remaining: usize,
     volume: u64,
     exclude: Option<FileId>,
-    config: Option<Vec<u8>>,
     donors: Vec<Donor>,
 }
 
@@ -225,11 +139,7 @@ impl Search {
                     #[cfg(all(feature = "failpoints", debug_assertions))]
                     crate::fsx::observe_io("cow-decoded", index.heap_bytes());
                     self.remaining -= index.heap_bytes();
-                    self.donors.push(Donor {
-                        wt,
-                        index,
-                        attributes: RefCell::default(),
-                    });
+                    self.donors.push(Donor { wt, index });
                     break;
                 }
             }
@@ -238,9 +148,6 @@ impl Search {
     }
 
     fn index(&self, git: &Anchor, hash: HashKind) -> Option<IndexView> {
-        if read(git, b"config.worktree", ATTRIBUTE_LIMIT).ok()? != self.config {
-            return None;
-        }
         let (mut file, meta) = git.open_read(b"index").ok()?;
         let len = usize::try_from(meta.len)
             .ok()
@@ -256,10 +163,7 @@ impl Search {
     }
 }
 
-fn automatic(
-    repo: &LocalRepository,
-    fingerprint: Vec<u8>,
-) -> impl Iterator<Item = roots::RootPair> + use<> {
+fn automatic(repo: &LocalRepository) -> impl Iterator<Item = roots::RootPair> + use<> {
     let store = repo.store.clone();
     let hash = repo.hash();
     let common = repo.common.clone();
@@ -267,10 +171,8 @@ fn automatic(
     // Leave it and both registries untouched on a local primary hit.
     roots::main(repo).into_iter().chain(
         std::iter::once_with(move || {
-            let origin = crate::transport::local_clone::origin_repository(&store).filter(|other| {
-                other.hash() == hash
-                    && conversion_fingerprint(other, None).is_ok_and(|value| value == fingerprint)
-            });
+            let origin = crate::transport::local_clone::origin_repository(&store)
+                .filter(|other| other.hash() == hash);
             origin
                 .as_ref()
                 .and_then(roots::main)
@@ -298,11 +200,6 @@ pub(super) struct DonorFile {
 pub(super) struct Donors {
     search: RefCell<Search>,
     hash: HashKind,
-    /// `.gitattributes` blob per path in the target tree.
-    target_tree: BTreeMap<Vec<u8>, Source>,
-    /// The live target worktree, whose untracked attribute files also apply.
-    target_wt: Option<Anchor>,
-    target_cache: RefCell<BTreeMap<Vec<u8>, Source>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     uid: u32,
     #[cfg(target_os = "macos")]
@@ -313,25 +210,21 @@ pub(super) struct Donors {
 }
 
 impl Donors {
-    /// Find donors for materializing `target` below `dest`. `live` means
-    /// `dest` is the worktree being updated, so it is no donor and its
-    /// untracked attribute files take part. This runs before the caller's
-    /// first write: an invalid `rgit.cowCheckout` value, or `always` on a
-    /// volume that cannot clone, is refused here.
+    /// Find donors for writes below `dest`, excluding a live destination.
+    /// Refuse invalid settings and unsupported `always` volumes before
+    /// the caller's first write.
     pub(super) fn discover(
         repo: &LocalRepository,
         dest: &Anchor,
         live: bool,
-        target: &Tree,
     ) -> Result<Option<Self>, Error> {
-        Self::discover_from(repo, dest, live, target, None)
+        Self::discover_from(repo, dest, live, None)
     }
 
     pub(super) fn discover_from(
         repo: &LocalRepository,
         dest: &Anchor,
         live: bool,
-        target: &Tree,
         source: Option<&[u8]>,
     ) -> Result<Option<Self>, Error> {
         let config = crate::filter::checkout_config(&repo.store)?;
@@ -374,21 +267,9 @@ impl Donors {
         } else {
             None
         };
-        // Shared conversion inputs must be readable even for local donors.
-        let Ok(fingerprint) = conversion_fingerprint(repo, None) else {
-            return Ok(None);
-        };
         let roots: Box<dyn Iterator<Item = roots::RootPair>> = match pin {
             Some(marker) => Box::new(roots::pinned(repo, &marker).into_iter()),
-            None => Box::new(automatic(repo, fingerprint)),
-        };
-        let worktree_config = if live {
-            let Ok(value) = read(&repo.git, b"config.worktree", ATTRIBUTE_LIMIT) else {
-                return Ok(None);
-            };
-            value
-        } else {
-            None
+            None => Box::new(automatic(repo)),
         };
         let budget = INDEX_BUDGET;
         #[cfg(all(feature = "failpoints", debug_assertions))]
@@ -402,29 +283,11 @@ impl Donors {
             remaining: budget,
             volume: dest_id.volume,
             exclude: live.then_some(dest_id),
-            config: worktree_config,
             donors: Vec::new(),
         };
-        let target_tree = target
-            .iter()
-            .filter(|(path, _)| {
-                path.rsplit(|&byte| byte == b'/').next() == Some(b".gitattributes".as_slice())
-            })
-            .map(|(path, leaf)| {
-                let source = if leaf.mode == 0o120000 {
-                    Source::Unusable
-                } else {
-                    Source::Blob(leaf.oid)
-                };
-                (path.clone(), source)
-            })
-            .collect();
         Ok(Some(Self {
             search: RefCell::new(search),
             hash: repo.hash(),
-            target_tree,
-            target_wt: live.then(|| dest.clone()),
-            target_cache: RefCell::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             uid: crate::fsx::current_owner()?,
             #[cfg(target_os = "macos")]
@@ -433,34 +296,6 @@ impl Donors {
             records: RefCell::default(),
             ledger: OnceCell::new(),
         }))
-    }
-
-    fn target_source(&self, name: &[u8]) -> Source {
-        if let Some(source) = self.target_tree.get(name) {
-            return source.clone();
-        }
-        let Some(wt) = &self.target_wt else {
-            return Source::Absent;
-        };
-        self.target_cache
-            .borrow_mut()
-            .entry(name.to_vec())
-            .or_insert_with(|| worktree_source(wt, name, self.hash))
-            .clone()
-    }
-
-    fn attributes_match(&self, donor: &Donor, path: &[u8]) -> bool {
-        std::iter::once(&b""[..]).chain(parents(path)).all(|dir| {
-            let name = join(dir, b".gitattributes");
-            let target = self.target_source(&name);
-            let source = donor
-                .attributes
-                .borrow_mut()
-                .entry(name.clone())
-                .or_insert_with(|| worktree_source(&donor.wt, &name, self.hash))
-                .clone();
-            target != Source::Unusable && target == source
-        })
     }
 
     /// Retry only after the previous private clone has been discarded.
@@ -490,7 +325,6 @@ impl Donors {
                 || entry.intent_to_add
                 || entry.mode != leaf.mode
                 || entry.id.oid() != leaf.oid
-                || !self.attributes_match(donor, path)
             {
                 continue;
             }
@@ -648,10 +482,18 @@ impl Donors {
 
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 fn same_bytes(file: &File, expected: &[u8]) -> Result<bool, Error> {
-    let mut bytes = Vec::with_capacity(expected.len());
-    file.take(expected.len() as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes == expected)
+    // Hydrated payloads can be large. Bound scratch space and require EOF
+    // even when the donor grew between the metadata check and the clone.
+    let mut reader = file;
+    let mut buffer = [0; 32 * 1024];
+    for chunk in expected.chunks(buffer.len()) {
+        let actual = &mut buffer[..chunk.len()];
+        reader.read_exact(actual)?;
+        if actual != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(reader.read(&mut buffer[..1])? == 0)
 }
 
 /// Private probes in the destination directory. Each probe removes what it

@@ -22,9 +22,11 @@ use std::{
 use super::*;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::{
+    conversion::{Config, Conversion},
     fsx::Meta,
+    store::attributes::{Attribute, AttributeCache},
     write::{
-        cow::{self, Source, ledger},
+        cow::{self, ledger},
         switch::IndexSnapshot,
     },
 };
@@ -82,7 +84,7 @@ struct Member {
     path: Vec<u8>,
     leaf: super::super::switch::Leaf,
     meta: Meta,
-    status_clean: bool,
+    conversion: Option<Clean>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -117,19 +119,83 @@ fn split(wt: &Anchor, path: &[u8]) -> Result<(Anchor, Vec<u8>), Error> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_image(file: &std::fs::File, len: u64) -> Result<Option<Vec<u8>>, Error> {
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    file.take(len + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 == len).then_some(bytes))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn digest_of(
     file: &std::fs::File,
     len: u64,
     hash: rgit_kernel::oid::HashKind,
 ) -> Result<Option<Oid>, Error> {
-    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-    file.take(len + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != len {
-        return Ok(None);
+    read_image(file, len)?
+        .map(|bytes| Ok(super::super::hash_object(hash, crate::ObjectKind::Blob, &bytes)?.oid()))
+        .transpose()
+}
+
+/// Maintenance has no filter execution grant. Prove cleanliness from the
+/// same image used for duplicate grouping, even for a stat-invisible edit.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy)]
+enum Clean {
+    Builtin(Conversion),
+    Lfs,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Clean {
+    fn for_path(
+        repo: &crate::Repository,
+        config: Option<Config>,
+        cache: &mut AttributeCache,
+        path: &[u8],
+    ) -> Option<Self> {
+        let (attrs, _) = cache.query(&repo.inner, path, false, |_| Ok(None)).ok()?;
+        match attrs.get(b"filter".as_slice()) {
+            Some(Attribute::Value(name)) if name == b"lfs" => Some(Self::Lfs),
+            Some(Attribute::Set | Attribute::Value(_)) => None,
+            _ => {
+                let conversion = Conversion::new(config?, &attrs).ok()?;
+                conversion.active().then_some(Self::Builtin(conversion))
+            }
+        }
     }
-    Ok(Some(
-        super::super::hash_object(hash, crate::ObjectKind::Blob, &bytes)?.oid(),
-    ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Member {
+    fn matches_converted(&self, bytes: Vec<u8>) -> Result<bool, Error> {
+        let canonical = match self.conversion {
+            None => return Ok(false),
+            Some(Clean::Builtin(conversion)) => {
+                let Ok((clean, _)) = conversion
+                    .encoding
+                    .decode(bytes)
+                    .and_then(|decoded| conversion.clean(decoded, false, false))
+                else {
+                    return Ok(false);
+                };
+                clean
+            }
+            Some(Clean::Lfs) => {
+                // The payload SHA-256 is unframed, even in a SHA-1 repository.
+                // Only the exact canonical v1 pointer can match the index.
+                let oid =
+                    crate::inspection::hash_bytes(rgit_kernel::oid::HashKind::Sha256, &bytes)?;
+                format!(
+                    "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {}\n",
+                    bytes.len()
+                )
+                .into_bytes()
+            }
+        };
+        let id =
+            super::super::hash_object(self.leaf.oid.kind(), crate::ObjectKind::Blob, &canonical)?;
+        Ok(id.oid() == self.leaf.oid)
+    }
 }
 
 impl LocalRepository {
@@ -186,25 +252,12 @@ impl LocalRepository {
                         continue;
                     }
                 };
-            // Without a status report (for example a linked worktree rgit
-            // cannot open for status), only files whose raw bytes are the
-            // indexed blob count as clean.
-            let dirty: Option<BTreeSet<Vec<u8>>> = crate::Repository::discover_history(&path)
-                .and_then(|repo| repo.status(crate::UntrackedMode::None))
-                .ok()
-                .map(|entries| {
-                    entries
-                        .into_iter()
-                        .filter(|entry| entry.worktree != b' ')
-                        .map(|entry| entry.path)
-                        .collect()
-                });
-            let fingerprint = super::super::hash_object(
-                hash,
-                crate::ObjectKind::Blob,
-                &cow::conversion_fingerprint(self, Some(&gitdir))?,
-            )?
-            .oid();
+            let repo = crate::Repository::discover_history(&path).ok();
+            let config = repo
+                .as_ref()
+                .and_then(|repo| Config::read(&repo.inner).ok())
+                .map(Config::for_diff);
+            let mut attributes = AttributeCache::default();
             let tree = trees.len();
             trees.push(Tree {
                 wt: wt.clone(),
@@ -218,7 +271,6 @@ impl LocalRepository {
                 .collect();
             let mut dirs = BTreeSet::from([Vec::new()]);
             let mut tracked_private = BTreeSet::new();
-            let mut sources = BTreeMap::new();
             for entry in state.entries {
                 if entry
                     .path
@@ -250,41 +302,19 @@ impl LocalRepository {
                 {
                     continue;
                 }
-                // Attribute sources that decide this path's converted bytes.
-                let mut key = fingerprint.as_bytes().to_vec();
-                for dir in
-                    std::iter::once(&b""[..]).chain(super::super::branch::parents(&entry.path))
-                {
-                    let name = super::super::branch::join(dir, b".gitattributes");
-                    let source = sources
-                        .entry(name.clone())
-                        .or_insert_with(|| cow::worktree_source(&wt, &name, hash))
-                        .clone();
-                    match source {
-                        Source::Absent => key.push(0),
-                        Source::Blob(id) => {
-                            key.push(1);
-                            key.extend_from_slice(id.as_bytes());
-                        }
-                        Source::Unusable => key.push(2),
-                    }
-                }
-                let status_clean = dirty
+                let conversion = repo
                     .as_ref()
-                    .is_some_and(|dirty| !dirty.contains(&entry.path));
-                members.push((
-                    key,
-                    Member {
-                        tree,
-                        path: entry.path.clone(),
-                        leaf: super::super::switch::Leaf {
-                            mode: entry.mode,
-                            oid: entry.id.oid(),
-                        },
-                        meta,
-                        status_clean,
+                    .and_then(|repo| Clean::for_path(repo, config, &mut attributes, &entry.path));
+                members.push(Member {
+                    tree,
+                    path: entry.path,
+                    leaf: super::super::switch::Leaf {
+                        mode: entry.mode,
+                        oid: entry.id.oid(),
                     },
-                ));
+                    meta,
+                    conversion,
+                });
             }
             directories.push((tree, dirs, tracked_private));
         }
@@ -307,7 +337,7 @@ impl LocalRepository {
                     let peers = peers.get_or_init(|| {
                         members
                             .iter()
-                            .map(|(_, m)| ((m.tree, m.meta.id.volume, m.meta.id.index), m))
+                            .map(|m| ((m.tree, m.meta.id.volume, m.meta.id.index), m))
                             .collect::<BTreeMap<_, _>>()
                     });
                     if !tracked_private.contains(&rel)
@@ -329,14 +359,13 @@ impl LocalRepository {
         }
 
         let mut groups: BTreeMap<_, Vec<Member>> = BTreeMap::new();
-        for (key, member) in members {
+        for member in members {
             groups
                 .entry((
                     member.meta.id.volume,
                     member.leaf.oid,
                     member.leaf.mode,
                     member.meta.len,
-                    key,
                 ))
                 .or_default()
                 .push(member);
@@ -379,7 +408,7 @@ impl LocalRepository {
                     report.skipped.push(skip(reason));
                     continue;
                 }
-                let Some(digest) = digest_of(&file, member.meta.len, hash)? else {
+                let Some(bytes) = read_image(&file, member.meta.len)? else {
                     report.skipped.push(skip("changed during reshare"));
                     continue;
                 };
@@ -391,7 +420,9 @@ impl LocalRepository {
                     report.skipped.push(skip("changed during reshare"));
                     continue;
                 }
-                if !member.status_clean && digest != member.leaf.oid {
+                let digest =
+                    super::super::hash_object(hash, crate::ObjectKind::Blob, &bytes)?.oid();
+                if digest != member.leaf.oid && !member.matches_converted(bytes)? {
                     report.skipped.push(skip("modified"));
                     continue;
                 }
