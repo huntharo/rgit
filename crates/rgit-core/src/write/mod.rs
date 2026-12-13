@@ -83,7 +83,7 @@ pub use commit::{
 pub use index::{AddOptions, AddOutcome, AddRefusal};
 pub use index_plumbing::{
     CheckoutIndexOptions, CheckoutIndexOutcome, CheckoutIndexStage, IndexEdit, ReadTreeMode,
-    RefreshIssue, UpdateIndexOptions,
+    ReadTreeOptions, RefreshIssue, RefreshOptions, UpdateIndexOptions,
 };
 pub use init::{
     InitOptions, InitPublishedError, ObjectFormat, RefFormat, init, init_with_ref_format,

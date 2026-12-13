@@ -252,7 +252,7 @@ impl IgnoreCache {
         path: &[u8],
         is_directory: bool,
     ) -> Result<Option<IgnoreMatch>, Error> {
-        self.matching_with(repo, path, is_directory, true, None, &[])
+        self.matching_with(repo, path, is_directory, (true, None), None, &[])
     }
 
     /// Evaluate `ls-files` exclusions. Command-line patterns take
@@ -264,7 +264,7 @@ impl IgnoreCache {
         repo: &Repository,
         path: &[u8],
         is_directory: bool,
-        standard: bool,
+        sources: (bool, Option<&[u8]>),
         command_line: Option<&IgnoreRules>,
         files: &[IgnoreRules],
     ) -> Result<Option<IgnoreMatch>, Error> {
@@ -276,50 +276,70 @@ impl IgnoreCache {
         glob::validate_path(path)?;
         let fold = repo.settings().ignore_case;
         let mut low = Vec::new();
-        if !standard {
+        let (standard, filename) = sources;
+        if !standard && filename.is_none() {
             low.extend(
                 files
                     .iter()
                     .map(|rules| (b"--exclude-from".to_vec(), Source::Borrowed(rules))),
             );
-            return evaluate(path, is_directory, fold, low, command_line, |_| Ok(None));
+            return evaluate(
+                path,
+                is_directory,
+                fold,
+                low,
+                command_line,
+                b".gitignore",
+                |_| Ok(None),
+            );
         }
         let worktree = repo
             .worktree
             .as_ref()
             .ok_or(Error::Unsupported("ignore rules without a worktree"))?;
-        if self.excludes.is_none() {
-            self.excludes = Some(COMMAND.with_borrow(|slot| load_excludes(repo, slot.as_ref()))?);
-        }
-        if let Some(Some(excludes)) = &self.excludes {
-            low.push((excludes.name.clone(), Source::Borrowed(&excludes.rules)));
-        }
         let mut byte_budget = METADATA_LIMIT;
         let compile = |bytes: &[u8]| IgnoreRules::new(bytes, fold);
-        if let Some(rules) = self.files.read(
-            b"info/exclude",
-            &mut byte_budget,
-            |budget| read_optional(repo.shared(), b"info/exclude", budget),
-            compile,
-        )? {
-            low.push((b"info/exclude".to_vec(), Source::Shared(rules)));
+        if standard {
+            if self.excludes.is_none() {
+                self.excludes =
+                    Some(COMMAND.with_borrow(|slot| load_excludes(repo, slot.as_ref()))?);
+            }
+            if let Some(Some(excludes)) = &self.excludes {
+                low.push((excludes.name.clone(), Source::Borrowed(&excludes.rules)));
+            }
+            if let Some(rules) = self.files.read(
+                b"info/exclude",
+                &mut byte_budget,
+                |budget| read_optional(repo.shared(), b"info/exclude", budget),
+                compile,
+            )? {
+                low.push((b"info/exclude".to_vec(), Source::Shared(rules)));
+            }
         }
         low.extend(
             files
                 .iter()
                 .map(|rules| (b"--exclude-from".to_vec(), Source::Borrowed(rules))),
         );
-        evaluate(path, is_directory, fold, low, command_line, |name| {
-            Ok(self
-                .files
-                .read(
-                    name,
-                    &mut byte_budget,
-                    |budget| super::read_directory_file(worktree, name, budget),
-                    compile,
-                )?
-                .map(Source::Shared))
-        })
+        evaluate(
+            path,
+            is_directory,
+            fold,
+            low,
+            command_line,
+            filename.unwrap_or(b".gitignore"),
+            |name| {
+                Ok(self
+                    .files
+                    .read(
+                        name,
+                        &mut byte_budget,
+                        |budget| super::read_directory_file(worktree, name, budget),
+                        compile,
+                    )?
+                    .map(Source::Shared))
+            },
+        )
     }
 }
 
@@ -353,8 +373,10 @@ pub(crate) fn from_snapshot<'a>(
             low.push((b"info/exclude".to_vec(), rules));
         }
         Ok(
-            evaluate(path, is_directory, fold, low, None, |name| Ok(get(name)))?
-                .is_some_and(|rule| rule.ignored),
+            evaluate(path, is_directory, fold, low, None, b".gitignore", |name| {
+                Ok(get(name))
+            })?
+            .is_some_and(|rule| rule.ignored),
         )
     })
 }
@@ -367,6 +389,7 @@ fn evaluate<T: Borrow<IgnoreRules>>(
     fold: bool,
     low: Vec<(Vec<u8>, T)>,
     high: Option<&IgnoreRules>,
+    filename: &[u8],
     mut read: impl FnMut(&[u8]) -> Result<Option<T>, Error>,
 ) -> Result<Option<IgnoreMatch>, Error> {
     let mut sources: Vec<_> = low
@@ -378,7 +401,7 @@ fn evaluate<T: Borrow<IgnoreRules>>(
     let mut result = None;
     for end in glob::parents(path).chain(std::iter::once(path.len())) {
         let parent = &path[..start.saturating_sub(1)];
-        let name = glob::metadata_path(parent, b".gitignore");
+        let name = glob::metadata_path(parent, filename);
         if let Some(rules) = read(&name)? {
             sources.push((start, name, rules));
         }

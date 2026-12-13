@@ -44,6 +44,18 @@ pub(crate) struct ShowRefArgs {
 #[derive(Args)]
 pub(crate) struct LsFilesArgs {
     #[arg(long)]
+    with_tree: Option<OsString>,
+    #[arg(long)]
+    error_unmatch: bool,
+    #[arg(long)]
+    resolve_undo: bool,
+    #[arg(long)]
+    deduplicate: bool,
+    #[arg(long)]
+    debug: bool,
+    #[arg(long)]
+    format: Option<String>,
+    #[arg(long)]
     recurse_submodules: bool,
     #[arg(short, long)]
     cached: bool,
@@ -73,6 +85,8 @@ pub(crate) struct LsFilesArgs {
 #[derive(Args)]
 #[group(skip)]
 pub(crate) struct LsFilesExclusion {
+    #[arg(long)]
+    exclude_per_directory: Option<OsString>,
     #[arg(long)]
     exclude_standard: bool,
     #[arg(short = 'x', long = "exclude", value_name = "PATTERN")]
@@ -128,6 +142,8 @@ pub(crate) struct LsTreeArgs {
 
 #[derive(Args)]
 pub(crate) struct AddArgs {
+    #[arg(short = 'N', long, conflicts_with_all = ["patch", "renormalize"])]
+    pub intent_to_add: bool,
     #[arg(short, long, conflicts_with_all = ["update", "all", "force"])]
     pub patch: bool,
     #[arg(short = 'u', long, overrides_with = "all")]
@@ -230,8 +246,51 @@ fn ls_files(
         .iter()
         .map(|pattern| os_bytes(pattern).map(|bytes| bytes.to_vec()))
         .collect::<Result<Vec<_>>>()?;
+    let tagged = args.output.tags || args.output.lowercase_tags;
+    if args.format.is_some()
+        && (args.stage
+            || args.others
+            || args.killed
+            || tagged
+            || args.resolve_undo
+            || args.deduplicate
+            || args.output.eol)
+    {
+        eprintln!("error: incompatible ls-files output options with --format");
+        return Ok(129);
+    }
+    let format = args.format.as_deref().map(parse_file_format).transpose()?;
+    let needs_eol = format.as_ref().is_some_and(|parts| {
+        parts.iter().any(|p| {
+            matches!(
+                p,
+                FileField::IndexEol | FileField::WorktreeEol | FileField::Attributes
+            )
+        })
+    });
+    let mut reader = format
+        .as_ref()
+        .is_some_and(|parts| parts.iter().any(|p| matches!(p, FileField::Size(_))))
+        .then(|| rgit_core::plumbing::ObjectReader::new(repo))
+        .transpose()?;
     let rows = repo.list_files(
         &FileSelection {
+            error_unmatch: args.error_unmatch && !args.paths.is_empty(),
+            debug: args.debug,
+            resolve_undo: args.resolve_undo,
+            with_tree: args
+                .with_tree
+                .as_deref()
+                .map(os_bytes)
+                .transpose()?
+                .map(|b| b.to_vec()),
+            exclude_per_directory: args
+                .exclusion
+                .exclude_per_directory
+                .as_deref()
+                .map(os_bytes)
+                .transpose()?
+                .map(|b| b.to_vec()),
             recurse_submodules: args.recurse_submodules,
             cached: args.cached,
             others: args.others,
@@ -247,12 +306,11 @@ fn ls_files(
             no_empty_directory: args.exclusion.no_empty_directory,
             excludes,
             exclude_files,
-            eol: args.output.eol,
+            eol: args.output.eol || needs_eol,
         },
         &paths,
     )?;
     let shown_prefix: &[u8] = if args.output.full_name { &[] } else { &prefix };
-    let tagged = args.output.tags || args.output.lowercase_tags;
     let eol = |out: &mut dyn Write, info: Option<&rgit_core::LineEndings>| -> Result<()> {
         if let Some(info) = info {
             write!(out, "i/{:<5} w/{:<5} attr/", info.index, info.worktree)?;
@@ -276,7 +334,15 @@ fn ls_files(
         }
         write_entry_path(out, &relative(shown_prefix, path), args.output.nul, false)?;
     }
+    let deduplicate =
+        args.deduplicate && !(tagged || args.stage || args.unmerged || args.resolve_undo);
+    let mut previous = None;
     for (index, row) in rows.index.iter().enumerate() {
+        if deduplicate && previous == Some(&row.path) {
+            continue;
+        }
+        previous = Some(&row.path);
+        let path = relative(shown_prefix, &row.path);
         if tagged {
             let tag = rows.tags.get(index).copied().unwrap_or(b'H');
             let tag = if args.output.lowercase_tags && row.assume_unchanged {
@@ -286,32 +352,159 @@ fn ls_files(
             };
             out.write_all(&[tag, b' '])?;
         }
-        if args.stage || args.unmerged {
-            let id = match args.output.abbrev.as_deref() {
-                None => row.id.to_string(),
-                Some("auto") => repo.abbreviate(row.id)?,
-                Some(length) => {
-                    let length = length
-                        .parse::<usize>()
-                        .map_err(|error| rgit_core::Error::Other(Box::new(error)))?;
-                    if length == 0 || length >= row.id.to_string().len() {
-                        row.id.to_string()
-                    } else {
-                        repo.abbreviate_to(row.id, Some(length.max(4)))?
+        let undo = rows.tags.get(index) == Some(&b'U');
+        if let Some(fields) = &format {
+            for field in fields {
+                let info = || {
+                    rows.index_eol
+                        .get(index)
+                        .ok_or("missing ls-files line endings")
+                };
+                match field {
+                    FileField::Bytes(bytes) => out.write_all(bytes)?,
+                    FileField::Mode => write!(out, "{:06o}", row.mode)?,
+                    FileField::Name => write!(
+                        out,
+                        "{}",
+                        listing_id(repo, row.id, args.output.abbrev.as_deref())?
+                    )?,
+                    FileField::Stage => write!(out, "{}", row.stage)?,
+                    FileField::Type => out.write_all(match row.mode {
+                        0o160000 => b"commit",
+                        0o040000 => b"tree",
+                        _ => b"blob",
+                    })?,
+                    FileField::Size(padded) => {
+                        let size = if matches!(row.mode, 0o160000 | 0o040000) {
+                            "-".to_owned()
+                        } else {
+                            reader
+                                .as_mut()
+                                .ok_or("missing object reader")?
+                                .by_id(row.id)?
+                                .data
+                                .len()
+                                .to_string()
+                        };
+                        write!(out, "{size:>width$}", width = if *padded { 7 } else { 0 })?;
                     }
+                    FileField::Path => {
+                        crate::write_quoted_path(out, &path, args.output.nul, false)?
+                    }
+                    FileField::IndexEol => out.write_all(info()?.index.as_bytes())?,
+                    FileField::WorktreeEol => out.write_all(info()?.worktree.as_bytes())?,
+                    FileField::Attributes => out.write_all(&info()?.attributes)?,
                 }
-            };
-            write!(out, "{:06o} {} {}\t", row.mode, id, row.stage)?;
+            }
+            out.write_all(if args.output.nul { b"\0" } else { b"\n" })?;
+        } else {
+            if args.stage || args.unmerged || undo {
+                let id = listing_id(repo, row.id, args.output.abbrev.as_deref())?;
+                write!(out, "{:06o} {} {}\t", row.mode, id, row.stage)?;
+            }
+            eol(out, rows.index_eol.get(index))?;
+            write_entry_path(out, &path, args.output.nul, false)?;
         }
-        eol(out, rows.index_eol.get(index))?;
-        write_entry_path(
-            out,
-            &relative(shown_prefix, &row.path),
-            args.output.nul,
-            false,
-        )?;
+        if args.debug && !undo {
+            let [cs, cn, ms, mn, dev, ino, _, uid, gid, size] = rows
+                .stats
+                .get(&(row.path.clone(), row.stage))
+                .copied()
+                .unwrap_or_default();
+            let flags = row.stage << 12
+                | u32::from(row.assume_unchanged) << 15
+                | u32::from(row.skip_worktree || row.intent_to_add) << 14
+                | u32::from(row.skip_worktree) << 30
+                | u32::from(row.intent_to_add) << 29;
+            writeln!(
+                out,
+                "  ctime: {cs}:{cn}\n  mtime: {ms}:{mn}\n  dev: {dev}\tino: {ino}\n  uid: {uid}\tgid: {gid}\n  size: {size}\tflags: {flags:x}"
+            )?;
+        }
+    }
+    if !rows.unmatched.is_empty() {
+        let mut err = std::io::stderr().lock();
+        for i in rows.unmatched {
+            err.write_all(b"error: pathspec '")?;
+            err.write_all(os_bytes(&args.paths[i])?)?;
+            writeln!(err, "' did not match any file(s) known to git")?;
+        }
+        writeln!(err, "Did you forget to 'git add'?")?;
+        return Ok(1);
     }
     Ok(0)
+}
+
+fn listing_id(repo: &Repository, id: rgit_core::ObjectId, abbrev: Option<&str>) -> Result<String> {
+    Ok(match abbrev {
+        None => id.to_string(),
+        Some("auto") => repo.abbreviate(id)?,
+        Some(length) => {
+            let length = length
+                .parse::<usize>()
+                .map_err(|error| rgit_core::Error::Other(Box::new(error)))?;
+            if length == 0 || length >= id.to_string().len() {
+                id.to_string()
+            } else {
+                repo.abbreviate_to(id, Some(length.max(4)))?
+            }
+        }
+    })
+}
+
+enum FileField {
+    Bytes(Vec<u8>),
+    Mode,
+    Name,
+    Type,
+    Size(bool),
+    Stage,
+    Path,
+    IndexEol,
+    WorktreeEol,
+    Attributes,
+}
+
+fn parse_file_format(mut input: &str) -> Result<Vec<FileField>> {
+    let mut fields = Vec::new();
+    while !input.is_empty() {
+        if let Some(rest) = input.strip_prefix("%(") {
+            let (atom, tail) = rest.split_once(')').ok_or("unterminated ls-files format")?;
+            fields.push(match atom {
+                "objectmode" => FileField::Mode,
+                "objectname" => FileField::Name,
+                "objecttype" => FileField::Type,
+                "objectsize" => FileField::Size(false),
+                "objectsize:padded" => FileField::Size(true),
+                "stage" => FileField::Stage,
+                "path" => FileField::Path,
+                "eolinfo:index" => FileField::IndexEol,
+                "eolinfo:worktree" => FileField::WorktreeEol,
+                "eolattr" => FileField::Attributes,
+                _ => return Err(format!("bad ls-files format: %({atom})").into()),
+            });
+            input = tail;
+        } else if let Some(tail) = input.strip_prefix("%%") {
+            fields.push(FileField::Bytes(vec![b'%']));
+            input = tail;
+        } else if let Some(tail) = input.strip_prefix("%x")
+            && let Some(byte) = tail
+                .get(..2)
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        {
+            fields.push(FileField::Bytes(vec![byte]));
+            input = &tail[2..];
+        } else {
+            let end = input
+                .char_indices()
+                .skip(1)
+                .find(|(_, c)| *c == '%')
+                .map_or(input.len(), |(i, _)| i);
+            fields.push(FileField::Bytes(input.as_bytes()[..end].to_vec()));
+            input = &input[end..];
+        }
+    }
+    Ok(fields)
 }
 
 fn show_ref(repo: &Repository, args: &ShowRefArgs, out: &mut impl Write) -> Result<u8> {

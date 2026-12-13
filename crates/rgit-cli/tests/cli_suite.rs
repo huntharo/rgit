@@ -60,6 +60,7 @@ mod history;
 mod history_diff_ergonomics;
 mod history_search_autosquash;
 mod index_p0_matrix;
+mod index_p1_matrix;
 mod inspection;
 mod interactive_workflows;
 mod investigation_interchange;

@@ -15,6 +15,11 @@ use rgit_kernel::tree::TreeMode;
 #[derive(Default)]
 pub struct FileSelection {
     pub recurse_submodules: bool,
+    pub with_tree: Option<Vec<u8>>,
+    pub resolve_undo: bool,
+    pub debug: bool,
+    pub error_unmatch: bool,
+    pub exclude_per_directory: Option<Vec<u8>>,
     pub cached: bool,
     pub others: bool,
     pub ignored: bool,
@@ -40,6 +45,9 @@ pub struct FileSelection {
 
 pub struct FileListing {
     pub others: Vec<Vec<u8>>,
+    pub unmatched: Vec<usize>,
+    /// Stat words in on-disk order for --debug, keyed by path and stage.
+    pub stats: std::collections::BTreeMap<(Vec<u8>, u32), [u32; 10]>,
     /// Untracked paths in the way of the index (`-k`), sorted.
     pub killed: Vec<Vec<u8>>,
     pub index: Vec<IndexEntry>,
@@ -229,8 +237,10 @@ impl Repository {
         paths: &[Vec<u8>],
     ) -> Result<FileListing, Error> {
         let opts = selection;
-        let has_excludes =
-            opts.exclude_standard || !opts.excludes.is_empty() || !opts.exclude_files.is_empty();
+        let has_excludes = opts.exclude_standard
+            || opts.exclude_per_directory.is_some()
+            || !opts.excludes.is_empty()
+            || !opts.exclude_files.is_empty();
         if opts.ignored && !(opts.cached || opts.others) {
             return Err(Error::Other(Box::new(ListingError(
                 "ls-files -i must be used with either -o or -c",
@@ -244,10 +254,20 @@ impl Repository {
         let cached = opts.cached
             || opts.stage
             || opts.unmerged
-            || !(opts.others || opts.modified || opts.deleted || opts.killed);
+            || !(opts.others || opts.modified || opts.deleted || opts.killed || opts.resolve_undo);
         let inspect_worktree =
             opts.others || opts.modified || opts.deleted || opts.ignored || opts.killed;
-        let entries = if opts.recurse_submodules {
+        if let Some(name) = &opts.exclude_per_directory {
+            validate_path(name)?;
+            if name.contains(&b'/') {
+                return Err(Error::UnsupportedCapability(
+                    "exclude filename containing a directory",
+                ));
+            }
+        }
+        let mut stats = std::collections::BTreeMap::new();
+        let mut undo = Vec::new();
+        let mut entries = if opts.recurse_submodules {
             if inspect_worktree || opts.unmerged || opts.eol || opts.sparse {
                 return Err(Error::UnsupportedCapability(
                     "recursive ls-files requires cached or stage output",
@@ -256,12 +276,89 @@ impl Repository {
             let mut entries = Vec::new();
             self.recursive_entries(b"", 0, &mut entries)?;
             entries
-        } else if opts.sparse && !inspect_worktree && paths.is_empty() && !opts.eol {
-            crate::inspection::entries(&self.read_index_raw_anchored(&self.git_dir_anchor()?)?)
+        } else if opts.debug
+            || opts.resolve_undo
+            || (opts.sparse && !inspect_worktree && paths.is_empty() && !opts.eol)
+        {
+            let git = self.git_dir_anchor()?;
+            let state = if opts.sparse && !inspect_worktree && paths.is_empty() && !opts.eol {
+                self.read_index_raw_anchored(&git)?
+            } else {
+                self.read_index_anchored(&git)?
+            };
+            if opts.debug {
+                for row in &state.entries {
+                    stats.insert(
+                        (row.path.clone(), u32::from(row.stage)),
+                        row.kernel_entry().stat,
+                    );
+                }
+            }
+            if opts.resolve_undo {
+                for record in &state.resolve_undo.records {
+                    for (stage, value) in (1..=3).zip(record.stages) {
+                        if let Some((mode, id)) = value {
+                            undo.push(IndexEntry {
+                                path: record.path.clone(),
+                                stage,
+                                mode,
+                                id: id.into(),
+                                assume_unchanged: false,
+                                skip_worktree: false,
+                                intent_to_add: false,
+                            });
+                        }
+                    }
+                }
+            }
+            crate::inspection::entries(&state)
         } else {
             self.index_entries()?
         };
+        // A sparse checkout can contain a path materialized by checkout-index.
+        // Report that file as present without rewriting the stored skip bit.
+        if !opts.sparse
+            && entries.iter().any(|e| e.skip_worktree)
+            && self.config_bool("core.sparseCheckout")? == Some(true)
+            && self.work_dir().is_some()
+        {
+            let wt = self.worktree_anchor()?;
+            for entry in entries.iter_mut().filter(|e| e.skip_worktree) {
+                if crate::status::tracked_parents(&wt, &entry.path, |_| Ok(()))?
+                    && wt.lstat(&entry.path)?.is_some()
+                {
+                    entry.skip_worktree = false;
+                }
+            }
+        }
+        if let Some(tree) = &opts.with_tree {
+            if opts.stage || opts.unmerged || opts.recurse_submodules {
+                return Err(Error::UnsupportedCapability(
+                    "ls-files --with-tree with stage, unmerged or recursion",
+                ));
+            }
+            // Only a stage-zero row hides the historical entry. Other
+            // stages sort after the overlay, retaining their original order.
+            for row in &mut entries {
+                if row.stage != 0 {
+                    row.stage = 3;
+                }
+            }
+            let mut extra = self.tree_entries(BStr::new(tree))?;
+            extra.retain(|item| {
+                entries
+                    .binary_search_by(|row| row.path.cmp(&item.path).then(row.stage.cmp(&0)))
+                    .is_err()
+            });
+            for item in &mut extra {
+                item.stage = 1;
+            }
+            entries.extend(extra);
+            entries.sort_by(|a, b| a.path.cmp(&b.path).then(a.stage.cmp(&b.stage)));
+        }
         let mut listing = FileListing {
+            stats,
+            unmatched: Vec::new(),
             others: Vec::new(),
             killed: Vec::new(),
             index: Vec::new(),
@@ -272,16 +369,37 @@ impl Repository {
         let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
         let selector = specs.selector();
         let selected = |path: &[u8]| selector.select(path);
-        if !inspect_worktree {
-            for entry in entries {
-                if selected(&entry.path) && (!opts.unmerged || entry.stage != 0) {
-                    listing.tags.push(cached_tag(&entry));
+        let finish = |mut listing: FileListing| -> Result<FileListing, Error> {
+            for entry in undo {
+                if selected(&entry.path) {
+                    listing.tags.push(b'U');
                     listing.index.push(entry);
                 }
             }
             selector.check()?;
+            if opts.error_unmatch && !paths.is_empty() {
+                let mut hits = vec![false; specs.items().len()];
+                for path in listing
+                    .others
+                    .iter()
+                    .chain(&listing.killed)
+                    .chain(listing.index.iter().map(|e| &e.path))
+                {
+                    specs.matches_marking(path, &mut hits)?;
+                }
+                listing.unmatched = specs.unmatched_indices(&hits);
+            }
             self.fill_line_endings(opts, &mut listing)?;
-            return Ok(listing);
+            Ok(listing)
+        };
+        if !inspect_worktree {
+            for entry in entries {
+                if cached && selected(&entry.path) && (!opts.unmerged || entry.stage != 0) {
+                    listing.tags.push(cached_tag(&entry));
+                    listing.index.push(entry);
+                }
+            }
+            return finish(listing);
         }
 
         let anchor = self.worktree_anchor()?;
@@ -304,7 +422,7 @@ impl Repository {
                     &self.inner,
                     path,
                     directory,
-                    opts.exclude_standard,
+                    (opts.exclude_standard, opts.exclude_per_directory.as_deref()),
                     command_line.as_ref(),
                     &exclude_files,
                 )?
@@ -391,9 +509,7 @@ impl Repository {
                 }
             }
         }
-        selector.check()?;
-        self.fill_line_endings(opts, &mut listing)?;
-        Ok(listing)
+        finish(listing)
     }
 
     fn recursive_entries(

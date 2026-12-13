@@ -263,13 +263,17 @@ impl LocalRepository {
             let input = snapshot.decode_for_projection(self, sparse.is_some())?;
             let entries = input.entries;
             let mut source = std::collections::BTreeMap::new();
+            let mut assumed = BTreeSet::new();
             for entry in entries {
                 if (entry.skip_worktree && sparse.is_none())
-                    || entry.assume_valid
+                    || (entry.assume_valid && (mode != ResetMode::Hard || entry.mode == GITLINK))
                     || (entry.mode == GITLINK && mode == ResetMode::Mixed)
                     || (keep && (entry.stage != 0 || entry.intent_to_add))
                 {
                     return Err(Error::UnsupportedCapability("special index entries"));
+                }
+                if entry.assume_valid {
+                    assumed.insert(entry.path.clone());
                 }
                 source.insert(
                     entry.path.to_vec(),
@@ -299,6 +303,7 @@ impl LocalRepository {
                 .map(|(path, &leaf)| {
                     let mut row = entry(path, leaf);
                     row.skip_worktree = visibility.skipped.contains(path);
+                    row.assume_valid = assumed.contains(path) && source.get(path) == Some(&leaf);
                     row
                 })
                 .collect();
@@ -314,7 +319,15 @@ impl LocalRepository {
             // overlapping local edit and obstruction before that first write.
             let plan = if matches!(mode, ResetMode::Hard | ResetMode::Keep) {
                 paths.retain(|path| !visibility.outside.contains(path));
-                Some(self.reset_checkout(wt, &db, &source, &target, paths, keep)?)
+                assumed.retain(|path| paths.contains(path) && source.get(path) != target.get(path));
+                let mut plan = self.reset_checkout(wt, &db, &source, &target, paths, keep)?;
+                if !assumed.is_empty() {
+                    // An assume-unchanged promise must not authorize overwriting
+                    // local edits when the target changes the staged object.
+                    plan.files
+                        .require_clean_paths(self, wt, &source, &db, assumed)?;
+                }
+                Some(plan)
             } else {
                 for leaf in target.values() {
                     let object = db.read(leaf.oid).map_err(boxed)?;

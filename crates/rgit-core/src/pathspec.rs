@@ -841,6 +841,15 @@ impl<'r> Pathspecs<'r> {
         Ok(Some(found))
     }
 
+    pub(crate) fn unmatched_indices(&self, hits: &[bool]) -> Vec<usize> {
+        self.items
+            .iter()
+            .zip(hits)
+            .enumerate()
+            .filter_map(|(i, (item, hit))| (!item.magic.exclude && !hit).then_some(i))
+            .collect()
+    }
+
     /// The first include item no path selected, given the hits recorded by
     /// [`Pathspecs::matches_marking`].
     pub fn first_unmatched(&self, hits: &[bool]) -> Option<&Pathspec> {
