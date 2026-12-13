@@ -27,6 +27,7 @@ mod apfs_mmap_detection;
 mod apply_p1_matrix;
 
 mod apply_commit_worktree_p2_matrix;
+mod apply_merge_rebase_stash_p3_matrix;
 mod audit_dst;
 mod audit_mbt;
 mod audit_parity;

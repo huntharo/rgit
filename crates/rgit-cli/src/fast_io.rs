@@ -10,7 +10,7 @@ use rgit_core::{
     write::fast_io::{ExportOptions, ImportOptions, Reencode, SignedCommits, SignedTags},
 };
 
-use crate::{Command, Result, os_bytes};
+use crate::{Command, Result, TransferCommand, os_bytes};
 
 #[derive(Args)]
 pub struct Import {
@@ -95,7 +95,7 @@ pub fn run(
 ) -> Result<Option<u8>> {
     let relative = |path: &Option<PathBuf>| path.as_ref().map(|path| directory.join(path));
     match command {
-        Command::FastImport(args) => {
+        Command::Transfer(TransferCommand::FastImport(args)) => {
             let repo = Repository::discover_scripting(directory)?;
             let stats = repo.fast_import(
                 io::stdin().lock(),
@@ -128,7 +128,7 @@ pub fn run(
                 )?;
             }
         }
-        Command::FastExport(args) => {
+        Command::Transfer(TransferCommand::FastExport(args)) => {
             let repo = Repository::discover_scripting(directory)?;
             let revisions = args
                 .revisions

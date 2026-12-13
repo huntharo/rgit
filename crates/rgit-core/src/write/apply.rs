@@ -189,6 +189,52 @@ impl Repository {
         Ok(rejected.into_keys().collect())
     }
 
+    /// Encode an independent stage-zero index, without evaluating the hunks
+    /// against the worktree. Only metadata-only patches may borrow an index ID.
+    pub fn patch_ancestor_index(&self, patches: &[FilePatch]) -> Result<Vec<u8>, Error> {
+        let local = self.patch_repository()?;
+        let db = local.store.object_database()?;
+        let mut session = crate::store::odb::ReadSession::new(&db);
+        let mut loose = crate::store::odb::LoosePrefixes::default();
+        let mut current = None;
+        let mut verified = BTreeSet::new();
+        let mut base = Tree::new();
+        for patch in patches {
+            let Some(path) = &patch.old else { continue };
+            let mode = patch.old_mode.unwrap_or(0o100644);
+            let oid = if let Some((old, _)) = &patch.ids {
+                if !(4..=local.hash().byte_len() * 2).contains(&old.len()) {
+                    return Err(Error::UnsupportedCapability(
+                        "invalid patch preimage ID length",
+                    ));
+                }
+                session.resolve_prefix_cached(old, &mut loose)?
+            } else if patch.metadata_only() {
+                if current.is_none() {
+                    let snapshot = IndexSnapshot::read(&local.git)?;
+                    current = Some(indexed(&snapshot.decode(&local)?.entries)?);
+                }
+                current
+                    .as_ref()
+                    .and_then(|tree| tree.get(path))
+                    .map(|entry| entry.oid)
+            } else {
+                None
+            }
+            .ok_or(Error::UnsupportedCapability(
+                "missing patch preimage blob for fake ancestor",
+            ))?;
+            if verified.insert(oid) && db.read(oid)?.kind != crate::store::ObjectKind::Blob {
+                return Err(Error::UnsupportedCapability("non-blob patch preimage"));
+            }
+            if base.insert(path.clone(), Leaf { oid, mode }).is_some() {
+                return Err(crate::patch_exchange::mismatch(path));
+            }
+        }
+        validate_names(&local, base.keys().map(Vec::as_slice))?;
+        tree_index(&local, None, &base)
+    }
+
     /// `apply --3way`: rebuild each preimage from the blob its `index` line
     /// names, apply the patch to it, and merge that result into the index
     /// (`cached`) or into the index and worktree. Conflicts leave stages 1-3
@@ -1204,7 +1250,10 @@ pub(super) fn three_way(
         let preimage = match patch.ids.as_ref() {
             // C Git applies a deletion directly.
             _ if fallback && patch.new.is_none() => None,
-            Some((old, _)) if !old.iter().all(|&byte| byte == b'0') => {
+            Some((old, _))
+                if (4..=hash.byte_len() * 2).contains(&old.len())
+                    && !old.iter().all(|&byte| byte == b'0') =>
+            {
                 session.resolve_prefix_cached(old, &mut loose)?
             }
             _ => None,

@@ -6,6 +6,7 @@ use bstr::ByteSlice;
 use crate::{Error, inspection::store_corrupt, plumbing::split_once, write::Signature};
 
 pub(crate) struct Mail {
+    pub(crate) flowed: bool,
     pub(crate) author: Signature,
     pub(crate) message: Vec<u8>,
     pub(crate) files: Vec<super::FilePatch>,
@@ -116,6 +117,7 @@ pub(crate) fn read_mbox_with(input: &[u8], options: MailOptions) -> Result<Vec<M
                 Vec::new()
             };
             Ok(Mail {
+                flowed: info.flowed,
                 author: info.author,
                 message: stripspace(&message),
                 files,
@@ -261,6 +263,7 @@ pub(crate) fn stripspace(message: &[u8]) -> Vec<u8> {
 
 /// Decoded single-part patch mail, before parsing the diff or cleaning the log.
 pub struct MailInfo {
+    pub flowed: bool,
     pub author: Signature,
     pub subject: Vec<u8>,
     pub date: Vec<u8>,
@@ -268,6 +271,46 @@ pub struct MailInfo {
     pub patch: Vec<u8>,
     diff_start: usize,
     message_id: Option<Vec<u8>>,
+}
+
+// Flowing applies after transfer decoding, including the patch itself.
+// An extra leading space protects a literal diff context prefix in transit.
+fn flowed_body(body: Vec<u8>, content_type: &[u8]) -> (Vec<u8>, bool) {
+    let mut flowed = false;
+    let mut delsp = false;
+    for parameter in content_type.split(|&b| b == b';').skip(1) {
+        let Some((key, value)) = split_once(parameter, b'=') else {
+            continue;
+        };
+        let value = value.trim_ascii();
+        let value = value
+            .strip_prefix(b"\"")
+            .and_then(|v| v.strip_suffix(b"\""))
+            .unwrap_or(value);
+        if key.trim_ascii().eq_ignore_ascii_case(b"format") {
+            flowed = value.eq_ignore_ascii_case(b"flowed");
+        } else if key.trim_ascii().eq_ignore_ascii_case(b"delsp") {
+            delsp = value.eq_ignore_ascii_case(b"yes");
+        }
+    }
+    if !flowed {
+        return (body, false);
+    }
+    let mut out = Vec::with_capacity(body.len());
+    for line in body.split_inclusive(|&b| b == b'\n') {
+        let line = line.strip_prefix(b" ").unwrap_or(line);
+        if let Some(text) = line.strip_suffix(b" \n")
+            && text != b"--"
+        {
+            out.extend_from_slice(text);
+            if !delsp {
+                out.push(b' ');
+            }
+        } else {
+            out.extend_from_slice(line);
+        }
+    }
+    (out, true)
 }
 
 pub fn mail_info(raw: &[u8], scissors: bool) -> Result<MailInfo, Error> {
@@ -331,6 +374,7 @@ pub fn mail_info(raw: &[u8], scissors: bool) -> Result<MailInfo, Error> {
         )?,
         Some(_) => return Err(Error::UnsupportedCapability("patch mail transfer encoding")),
     };
+    let (body, flowed) = flowed_body(body, header(b"Content-Type").unwrap_or_default());
     let mut date = header(b"Date").ok_or_else(invalid)?.to_vec();
     let (seconds, offset_minutes) = rfc_date(&date)?;
     let sender = decode_header(header(b"From").ok_or_else(invalid)?)?;
@@ -391,6 +435,7 @@ pub fn mail_info(raw: &[u8], scissors: bool) -> Result<MailInfo, Error> {
     text = in_body_headers(text, &mut subject, &mut author, &mut date)?;
     let patch_start = separator.unwrap_or(start);
     Ok(MailInfo {
+        flowed,
         author,
         subject,
         date,

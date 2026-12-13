@@ -9,7 +9,7 @@ use rgit_core::transport::{
     CREDENTIAL_LIMIT, Credential, CredentialOperation, credential, credential_store,
 };
 
-use crate::{Command, Result, external_git};
+use crate::{Command, Result, TransferCommand, external_git};
 
 #[derive(Args)]
 pub struct PlumbingArgs {
@@ -73,7 +73,7 @@ pub fn run(
     output: &mut impl Write,
 ) -> Result<Option<u8>> {
     let response = match command {
-        Command::Credential(args) => {
+        Command::Transfer(TransferCommand::Credential(args)) => {
             let request = Credential::read(io::stdin().lock())?;
             let repo = external_git::discover(directory)?;
             let settings = external_git::settings(directory, repo.as_ref(), overrides)?;
@@ -96,7 +96,7 @@ pub fn run(
             };
             credential(request, &settings, &helper, operation)?
         }
-        Command::CredentialStore(args) => credential_store(
+        Command::Transfer(TransferCommand::CredentialStore(args)) => credential_store(
             args.file
                 .as_ref()
                 .map(|path| directory.join(path))
@@ -104,7 +104,7 @@ pub fn run(
             args.operation.into(),
             &Credential::read(io::stdin().lock())?,
         )?,
-        Command::CredentialCache(args) => {
+        Command::Transfer(TransferCommand::CredentialCache(args)) => {
             let mut input = Vec::new();
             if matches!(
                 args.operation,

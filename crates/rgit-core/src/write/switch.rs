@@ -587,6 +587,8 @@ impl Change {
 pub(super) struct Checkout {
     write: BTreeMap<Vec<u8>, Change>,
     remove: BTreeSet<Vec<u8>>,
+    // Destinations that resolve to a tracked source until its removal.
+    case_moves: BTreeSet<Vec<u8>>,
     directories: BTreeSet<Vec<u8>>,
     gitlinks: BTreeSet<Vec<u8>>,
     replaced_modules: BTreeMap<Vec<u8>, (Anchor, Oid)>,
@@ -943,6 +945,7 @@ impl Checkout {
         let mut plan = Self {
             write: BTreeMap::new(),
             remove: BTreeSet::new(),
+            case_moves: BTreeSet::new(),
             directories: empty_modules,
             replaced_modules,
             gitlinks,
@@ -1112,6 +1115,7 @@ impl Checkout {
                 source,
                 require_clean,
                 (mode == CheckoutMode::OverwriteIgnored).then_some(repo),
+                mode == CheckoutMode::Merge && require_clean && repo.store.settings().ignore_case,
             )?;
             plan.confirm(wt)?;
         }
@@ -1192,7 +1196,10 @@ impl Checkout {
         source: &Tree,
         require_clean: bool,
         overwrite_ignored: Option<&LocalRepository>,
+        allow_case_moves: bool,
     ) -> Result<(), Error> {
+        let mut removed = BTreeMap::new();
+        let mut listings = BTreeMap::<Vec<u8>, BTreeSet<Vec<u8>>>::new();
         let mut metadata = None;
         let mut ignored = |path: &[u8]| -> Result<bool, Error> {
             let Some(repo) = overwrite_ignored else {
@@ -1282,6 +1289,39 @@ impl Checkout {
                                 .any(|target| super::branch::is_parent(&path, target))) => {}
                 Some(Kind::File { .. } | Kind::Symlink) if source.contains_key(&path) => {}
                 Some(Kind::File { .. }) if ignored(&path)? => {}
+                Some(Kind::File { .. }) if allow_case_moves && self.write.contains_key(&path) => {
+                    // On a folding filesystem both spellings can name the
+                    // same leaf. Never mistake a second hard link for it.
+                    if removed.is_empty() {
+                        for old in &self.remove {
+                            removed.insert(old.to_ascii_lowercase(), old.clone());
+                        }
+                    }
+                    let conflict = || WorkflowError::ChangedPath(path.clone());
+                    let old = removed
+                        .get(&path.to_ascii_lowercase())
+                        .ok_or_else(conflict)?;
+                    let dir = parents(&path).next_back().unwrap_or_default();
+                    if parents(old).next_back().unwrap_or_default() != dir
+                        || !same_identity(meta, observe(wt, old)?)
+                    {
+                        return Err(conflict().into());
+                    }
+                    let names = match listings.entry(dir.to_vec()) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => e.insert(
+                            wt.read_dir_types(dir)?
+                                .into_iter()
+                                .map(|(name, _)| name)
+                                .collect(),
+                        ),
+                    };
+                    let offset = dir.len() + usize::from(!dir.is_empty());
+                    if !names.contains(&old[offset..]) || names.contains(&path[offset..]) {
+                        return Err(conflict().into());
+                    }
+                    self.case_moves.insert(path);
+                }
                 Some(Kind::File { .. } | Kind::Symlink)
                     if overwrite_ignored.is_none()
                         && !require_clean
@@ -1463,7 +1503,7 @@ impl Checkout {
                 .get(path)
                 .copied()
                 .flatten()
-                .filter(|meta| meta.kind != Kind::Dir);
+                .filter(|meta| meta.kind != Kind::Dir && !self.case_moves.contains(path));
             require_identity(parent, leaf, expected)?;
             self.confirm_leaf(path, parent, leaf)?;
             if let Some(donor) = publish_file(

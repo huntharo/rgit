@@ -115,6 +115,23 @@ pub(crate) struct PackObjects {
     window: Option<usize>,
     #[arg(long)]
     non_empty: bool,
+    #[command(flatten)]
+    selection: Box<PackSelection>,
+    #[arg(long, conflicts_with = "base")]
+    stdout: bool,
+    #[arg(required_unless_present = "stdout")]
+    base: Option<PathBuf>,
+    #[arg(long)]
+    revs: bool,
+    #[arg(long)]
+    all: bool,
+    #[command(flatten)]
+    encoding: PackEncoding,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct PackSelection {
     /// Sparse traversal is a selection optimization. The ordinary full
     /// walk already visits all required trees.
     #[arg(long = "sparse", overrides_with = "_no_sparse")]
@@ -137,14 +154,11 @@ pub(crate) struct PackObjects {
     filter: Vec<String>,
     #[arg(long, requires = "revs")]
     missing: Option<String>,
-    #[arg(long, conflicts_with = "base")]
-    stdout: bool,
-    #[arg(required_unless_present = "stdout")]
-    base: Option<PathBuf>,
-    #[arg(long)]
-    revs: bool,
-    #[arg(long)]
-    all: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct PackEncoding {
     #[arg(long)]
     delta_base_offset: bool,
     #[arg(long)]
@@ -311,13 +325,13 @@ pub(crate) fn run(
                     depth: args.depth.map(|depth| depth.max(0) as u32),
                     window: args.window,
                     revisions: args.revs,
-                    offset_limit: index_version(&args.index_version)?,
-                    stdin_packs: args.stdin_packs,
-                    incremental: args.incremental,
-                    include_tag: args.include_tag,
-                    delta_islands: args.delta_islands,
-                    filter: crate::query_cli::object_filter(&args.filter)?,
-                    missing: match args.missing.as_deref() {
+                    offset_limit: index_version(&args.selection.index_version)?,
+                    stdin_packs: args.selection.stdin_packs,
+                    incremental: args.selection.incremental,
+                    include_tag: args.selection.include_tag,
+                    delta_islands: args.selection.delta_islands,
+                    filter: crate::query_cli::object_filter(&args.selection.filter)?,
+                    missing: match args.selection.missing.as_deref() {
                         None | Some("error") => MissingAction::Error,
                         Some("allow-any") => MissingAction::AllowAny,
                         Some("allow-promisor") => MissingAction::AllowPromisor,
@@ -326,12 +340,12 @@ pub(crate) fn run(
                         }
                     },
                     all: args.all,
-                    delta_base_offset: args.delta_base_offset,
-                    no_reuse_delta: args.no_reuse_delta,
-                    no_reuse_object: args.no_reuse_object,
-                    thin: args.thin,
-                    no_bitmap: args.no_use_bitmap_index
-                        || (!args.use_bitmap_index
+                    delta_base_offset: args.encoding.delta_base_offset,
+                    no_reuse_delta: args.encoding.no_reuse_delta,
+                    no_reuse_object: args.encoding.no_reuse_object,
+                    thin: args.encoding.thin,
+                    no_bitmap: args.encoding.no_use_bitmap_index
+                        || (!args.encoding.use_bitmap_index
                             && repo.config_bool("pack.usebitmaps")? == Some(false)),
                 },
             )?;
