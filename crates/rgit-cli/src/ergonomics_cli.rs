@@ -1352,6 +1352,7 @@ pub(crate) fn checkout(
     directory: &Path,
     repo: &Repository,
     raw: &[OsString],
+    out: &mut impl Write,
 ) -> Result<bool> {
     use rgit_core::write::{CheckoutStage, LocalRepository, SwitchTarget};
     let local = LocalRepository::discover_ergonomics(directory)?;
@@ -1457,9 +1458,12 @@ pub(crate) fn checkout(
         } else {
             SwitchTarget::Existing(start)
         };
-        local.checkout_with_options(request, options)?;
-        if let Some(name) = &args.orphan {
-            eprintln!("Switched to a new branch '{}'", name.to_string_lossy());
+        if local.checkout_requested(request, options)? {
+            if let Some(name) = &args.orphan {
+                eprintln!("Switched to a new branch '{}'", name.to_string_lossy());
+            } else if !args.force {
+                crate::write_carried_changes(repo, out)?;
+            }
         }
     }
     Ok(paths.is_empty())

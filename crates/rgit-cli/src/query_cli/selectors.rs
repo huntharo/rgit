@@ -104,6 +104,7 @@ pub(super) fn roots(
     directory: &Path,
     overrides: &[OsString],
     args: &crate::history_cli::RevList,
+    mut revisions: usize,
 ) -> Result<Option<Vec<Vec<u8>>>> {
     let mut selectors = Selectors::default();
     let mut roots = Vec::new();
@@ -152,7 +153,12 @@ pub(super) fn roots(
                 }
                 continue;
             }
-            Expansion::Operand => {}
+            Expansion::Operand => {
+                if revisions == 0 {
+                    continue;
+                }
+                revisions -= 1;
+            }
         }
         add_operand(&mut roots, repo, arg, selectors.negative)?;
     }

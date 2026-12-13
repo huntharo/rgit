@@ -1524,8 +1524,14 @@ fn dispatch_args(mut argv: Vec<OsString>) -> Result<u8> {
         {
             external_git::admit_repository(&directory, &cli.options.config_overrides)?;
         }
-        if let Command::Diff(args) = &mut cli.command {
-            args.path_separator = argv.iter().any(|arg| arg == "--");
+        let separator = argv.iter().any(|arg| arg == "--");
+        match &mut cli.command {
+            Command::Diff(args) => args.path_separator = separator,
+            Command::RevList(args) => args.path_separator = separator,
+            Command::History(history_cli::HistoryCommand::Log(args)) => {
+                args.path_separator = separator
+            }
+            _ => {}
         }
         let Command::External(args) = &cli.command else {
             return run_with_pager(cli, &subcommand);
@@ -3188,7 +3194,7 @@ fn run_local(
                 return Ok(Some(0));
             }
             let hook = CheckoutHook::new(&repo, directory, overrides)?;
-            let branch = ergonomics_cli::checkout(args, directory, &repo, &paths)?;
+            let branch = ergonomics_cli::checkout(args, directory, &repo, &paths, out)?;
             return hook.finish(&repo, branch).map(Some);
         }
         Command::Switch(args) => {
@@ -3242,9 +3248,12 @@ fn run_local(
             };
             let discovered = Repository::discover_history(directory)?;
             let hook = CheckoutHook::new(&discovered, directory, overrides)?;
-            repo.switch_with_options(request, options)?;
-            if let Some(branch) = orphan {
-                eprintln!("Switched to a new branch '{}'", branch.to_string_lossy());
+            if repo.switch_requested(request, options)? {
+                if let Some(branch) = orphan {
+                    eprintln!("Switched to a new branch '{}'", branch.to_string_lossy());
+                } else if !discard_changes {
+                    write_carried_changes(&discovered, out)?;
+                }
             }
             return hook.finish(&discovered, true).map(Some);
         }
@@ -3376,6 +3385,28 @@ fn reset_arguments<'a>(
         }
     }
     Ok((first, rest))
+}
+
+fn write_carried_changes(repo: &Repository, out: &mut impl Write) -> Result<()> {
+    // Include tracked submodules and avoid a scan of untracked files.
+    let report = repo.status_report(rgit_core::StatusOptions {
+        untracked: rgit_core::UntrackedMode::None,
+        ..Default::default()
+    })?;
+    for change in report.tracked {
+        let status = if change.stages.is_some() {
+            b'U'
+        } else if change.entry.index == b'A' && change.entry.worktree == b'D' {
+            continue;
+        } else if change.entry.index == b'A' || change.entry.worktree == b' ' {
+            change.entry.index
+        } else {
+            change.entry.worktree
+        };
+        out.write_all(&[status, b'\t'])?;
+        write_entry_path(out, &change.entry.path, false, false)?;
+    }
+    Ok(())
 }
 
 struct CheckoutHook {

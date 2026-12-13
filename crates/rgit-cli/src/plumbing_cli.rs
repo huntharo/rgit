@@ -488,6 +488,12 @@ pub fn run(
                 .iter()
                 .map(|arg| exact_oid(&repo, arg, ObjectKind::Commit))
                 .collect::<Result<Vec<_>>>()?;
+            let mut seen = std::collections::BTreeSet::new();
+            for parent in &parents {
+                if !seen.insert(parent) {
+                    writeln!(err, "error: duplicate parent {parent} ignored")?;
+                }
+            }
             let mut request = integration_request(&repo, &args.messages)?;
             if args.messages.is_empty() {
                 request.message = stdin_bytes()?;

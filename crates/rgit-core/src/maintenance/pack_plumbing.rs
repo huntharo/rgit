@@ -73,6 +73,8 @@ pub struct PackOptions {
     pub revisions: bool,
     pub stdin_packs: bool,
     pub incremental: bool,
+    pub include_tag: bool,
+    pub delta_islands: bool,
     pub filter: Option<ObjectFilter>,
     pub missing: MissingAction,
     pub offset_limit: Option<u32>,
@@ -474,13 +476,39 @@ impl Repository {
                 ids.remove(&id);
             }
         }
+        if options.include_tag && !ids.is_empty() {
+            for reference in self.inner.references()? {
+                if !reference.name.starts_with(b"refs/tags/") || ids.contains(&reference.oid) {
+                    continue;
+                }
+                let (target, _) = read.peel(reference.oid, None)?;
+                if !ids.contains(&target) {
+                    continue;
+                }
+                // Peeling checked the chain and bounded its depth. Include
+                // intermediate tags even if they lack a ref of their own.
+                let mut tag = reference.oid;
+                while tag != target && ids.insert(tag) {
+                    let object = read.read(tag)?;
+                    tag = links(self.object_hash(), &object)
+                        .map_err(boxed)?
+                        .first()
+                        .ok_or(store::Error::Malformed("missing tag target"))?
+                        .0;
+                }
+            }
+        }
         if ids.len() > MAX_PACK_OBJECTS {
             return Err(store::Error::Limit("pack object count").into());
         }
         let mut data = HEADER.to_vec();
         data.extend_from_slice(&(ids.len() as u32).to_be_bytes());
         let mut writer = PackWriter::new(data, MAX_BUFFERED_PACK);
-        if options.thin && excluded.peek().is_some() {
+        if options.delta_islands {
+            // A full record is independent of every other island. Do not
+            // introduce or reuse dependencies across ref groups.
+            writer = writer.without_deltas();
+        } else if options.thin && excluded.peek().is_some() {
             let mut bases = Vec::new();
             let mut bytes = 0usize;
             let mut seen = BTreeSet::new();
@@ -518,9 +546,12 @@ impl Repository {
         let reused = if options.no_reuse_object {
             BTreeSet::new()
         } else {
-            read.reuse_selected(&ids, &mut writer, !options.no_reuse_delta, |_, _| {
-                Ok::<_, Error>(())
-            })?
+            read.reuse_selected(
+                &ids,
+                &mut writer,
+                !options.no_reuse_delta && !options.delta_islands,
+                |_, _| Ok::<_, Error>(()),
+            )?
         };
         for &id in ids.difference(&reused) {
             writer.add(id, read.read(id)?)?;

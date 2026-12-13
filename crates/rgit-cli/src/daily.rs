@@ -118,6 +118,8 @@ pub struct Log {
     decoration: DecorationArgs,
     #[arg(long)]
     graph: bool,
+    #[arg(skip)]
+    pub(crate) path_separator: bool,
     revisions: Vec<OsString>,
     #[arg(last = true)]
     paths: Vec<OsString>,
@@ -461,8 +463,14 @@ pub fn run(
                     .split_last()
                     .ok_or("--follow requires one file path")?;
                 (revisions, std::slice::from_ref(path))
-            } else {
+            } else if args.path_separator {
                 (args.revisions.as_slice(), args.paths.as_slice())
+            } else {
+                args.revisions.split_at(crate::query_cli::revision_count(
+                    &repo,
+                    directory,
+                    &args.revisions,
+                )?)
             };
             let paths = if path_args.is_empty() {
                 Vec::new()
