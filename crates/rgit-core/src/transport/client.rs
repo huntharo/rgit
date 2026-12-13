@@ -174,6 +174,43 @@ impl<'a> Http<'a> {
         })
     }
 
+    pub(super) fn redirect(
+        &mut self,
+        url: &str,
+        location: &str,
+        advertisement: &str,
+        post: bool,
+    ) -> Result<String, Error> {
+        let current: Uri = url.parse().map_err(|_| Refusal::InvalidUrl)?;
+        let target = if location.starts_with('/') && !location.starts_with("//") {
+            format!(
+                "{}://{}{location}",
+                current.scheme_str().ok_or(Refusal::InvalidUrl)?,
+                current.authority().ok_or(Refusal::InvalidUrl)?
+            )
+        } else {
+            location.to_owned()
+        };
+        scheme(target.as_bytes())?;
+        let parsed: Uri = target.parse().map_err(|_| Refusal::InvalidUrl)?;
+        if post
+            || target.contains(['#', '\\'])
+            || parsed.scheme() != current.scheme()
+            || parsed.authority() != current.authority()
+        {
+            return Err(Error::Protocol(
+                "redirect must preserve origin and use discovery",
+            ));
+        }
+        self.base = target
+            .strip_suffix(advertisement)
+            .ok_or(Error::Protocol(
+                "redirect changed Smart Git discovery route",
+            ))?
+            .to_owned();
+        Ok(target)
+    }
+
     pub(super) fn request(
         &mut self,
         service: Service,
@@ -262,34 +299,7 @@ impl<'a> Http<'a> {
                     .get(header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .ok_or(Error::Protocol("invalid redirect Location"))?;
-                let current: Uri = url.parse().map_err(|_| Refusal::InvalidUrl)?;
-                let target = if location.starts_with('/') && !location.starts_with("//") {
-                    format!(
-                        "{}://{}{location}",
-                        current.scheme_str().ok_or(Refusal::InvalidUrl)?,
-                        current.authority().ok_or(Refusal::InvalidUrl)?
-                    )
-                } else {
-                    location.to_owned()
-                };
-                scheme(target.as_bytes())?;
-                let parsed: Uri = target.parse().map_err(|_| Refusal::InvalidUrl)?;
-                if request.is_some()
-                    || target.contains(['#', '\\'])
-                    || parsed.scheme() != current.scheme()
-                    || parsed.authority() != current.authority()
-                {
-                    return Err(Error::Protocol(
-                        "redirect must preserve origin and use discovery",
-                    ));
-                }
-                self.base = target
-                    .strip_suffix(&advertisement)
-                    .ok_or(Error::Protocol(
-                        "redirect changed Smart Git discovery route",
-                    ))?
-                    .to_owned();
-                url = target;
+                url = self.redirect(&url, location, &advertisement, request.is_some())?;
                 continue;
             }
             if status != 200 {

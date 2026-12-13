@@ -62,6 +62,8 @@ mod diff_blame_grep_p2_matrix;
 mod diff_p1_batch1;
 mod diff_p1_batch2;
 mod diff_ranges_and_filter_transport;
+#[cfg(debug_assertions)]
+mod dst_crash_quarantine_audit;
 mod fast_io;
 mod fast_io_notes_anonymize_revlist;
 mod filter_drivers;

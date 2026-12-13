@@ -519,61 +519,7 @@ mod cow {
 #[cfg(debug_assertions)]
 mod recovery {
     use super::*;
-    use crate::lifecycle_support::crash::expect_abort;
-    use std::{collections::BTreeMap, path::PathBuf};
-
-    fn locks(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
-        let mut map = BTreeMap::new();
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                map.extend(locks(&entry.path())?);
-            } else if entry.path().extension().is_some_and(|s| s == "lock") {
-                map.insert(entry.path(), fs::read(entry.path())?);
-            }
-        }
-        Ok(map)
-    }
-
-    // Disposable single-writer fixture. Only the operator can remove a dead
-    // child's locks. Never include any pre-existing lock in that set.
-    pub(super) fn crash(root: &Path, args: &[&str], cut: &str) -> Result {
-        let dir = root.join(".git");
-        let foreign = dir.join("audit.lock");
-        fs::write(&foreign, b"another writer")?;
-        let before = locks(&dir)?;
-        expect_abort(
-            &native(root)
-                .args(args)
-                .env("RGIT_FAILPOINT", cut)
-                .output()?,
-            cut,
-        )?;
-        let after = locks(&dir)?;
-        for (path, bytes) in &before {
-            assert_eq!(after.get(path), Some(bytes), "{cut} {path:?}");
-        }
-        for path in after.keys().filter(|p| !before.contains_key(*p)) {
-            crate::checkout_index_refs_geometric::remove_fixture_file(path)?;
-        }
-        assert_eq!(locks(&dir)?, before);
-        if args.starts_with(&["worktree", "add"]) {
-            // C Git examines HEAD even in a private registration. Preserve
-            // the dead writer's unpublished stage outside the registry for
-            // manual inspection before asking Git to validate published refs.
-            let registry = dir.join("worktrees");
-            if registry.exists() {
-                for stage in fs::read_dir(registry)? {
-                    let stage = stage?;
-                    if stage.file_name().to_string_lossy().starts_with(".rgit-wt-") {
-                        fs::rename(stage.path(), dir.join(stage.file_name()))?;
-                    }
-                }
-            }
-        }
-        git(root, &["fsck", "--strict", "--no-dangling"])?;
-        Ok(())
-    }
+    pub(super) use crate::lifecycle_support::crash::crash;
 
     const MATRIX: [(&str, &str); 4] = [
         ("sha1", "files"),
