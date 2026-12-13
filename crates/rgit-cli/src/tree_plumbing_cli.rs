@@ -28,6 +28,10 @@ pub(crate) enum TreePlumbingCommand {
     UpdateIndex(Box<UpdateIndexArgs>),
     /// Compare trees or a commit and its parent.
     DiffTree(Box<DiffTreeArgs>),
+    /// Render NUL-delimited raw diff records from standard input.
+    DiffPairs(Box<DiffOutput>),
+    /// Check for differences without launching an external comparison tool.
+    Difftool(Box<DiffToolArgs>),
     /// Compare a tree with the index or working tree.
     DiffIndex(Box<DiffIndexArgs>),
     /// Compare the index with tracked worktree files.
@@ -171,11 +175,21 @@ pub struct DiffTreeArgs {
     #[arg(short = 'r')]
     recursive: bool,
     #[arg(long)]
+    merge_base: bool,
+    #[arg(short = 'R')]
+    reverse: bool,
+    #[arg(long)]
+    remerge_diff: bool,
+    #[arg(long)]
     root: bool,
     #[arg(long)]
     no_commit_id: bool,
     #[arg(short = 'M', long = "find-renames", num_args = 0..=1, require_equals = true, default_missing_value = "50%", value_parser = similarity)]
     rename: Option<u8>,
+    #[arg(long,num_args=0..=1,default_missing_value="50%",require_equals=true,value_parser=similarity)]
+    find_copies: Vec<u8>,
+    #[arg(long)]
+    find_copies_harder: bool,
     #[arg(long)]
     stdin: bool,
     #[arg(num_args = 0..=2, required_unless_present = "stdin")]
@@ -192,6 +206,8 @@ pub struct DiffIndexArgs {
     status: DiffStatus,
     #[arg(long)]
     cached: bool,
+    #[arg(long)]
+    merge_base: bool,
     revision: OsString,
     #[arg(last = true)]
     paths: Vec<OsString>,
@@ -207,7 +223,39 @@ pub struct DiffFilesArgs {
 }
 
 #[derive(Args)]
-struct DiffOutput {
+pub(crate) struct DiffToolArgs {
+    #[arg(short = 'y', long)]
+    no_prompt: bool,
+    #[arg(short = 't', long)]
+    tool: Option<OsString>,
+    #[arg(short = 'x', long)]
+    extcmd: Option<OsString>,
+    #[arg(short = 'd', long)]
+    dir_diff: bool,
+    #[arg(long)]
+    cached: bool,
+    #[arg(long)]
+    trust_exit_code: bool,
+    #[arg(num_args=0..=2)]
+    revisions: Vec<OsString>,
+    #[arg(last = true)]
+    paths: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub(crate) struct DiffOutput {
+    #[arg(short = 'p', long)]
+    patch: bool,
+    #[arg(long)]
+    max_depth: Option<i32>,
+    #[arg(long, overrides_with = "no_abbrev")]
+    abbrev: Option<usize>,
+    #[arg(long, overrides_with = "abbrev")]
+    no_abbrev: bool,
+    #[arg(long, overrides_with = "no_indent_heuristic")]
+    indent_heuristic: bool,
+    #[arg(long, overrides_with = "indent_heuristic")]
+    no_indent_heuristic: bool,
     // Raw is the default unless a narrower display format is selected.
     #[arg(long = "raw")]
     raw: bool,
@@ -399,11 +447,62 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                 0
             }
         }
+        TreePlumbingCommand::DiffPairs(args) => diff_pairs(&repo()?, args, out)?,
+        TreePlumbingCommand::Difftool(args) => {
+            use rgit_core::DiffSource;
+            let repo = repo()?;
+            let source = match (args.cached, args.revisions.as_slice()) {
+                (false, []) => DiffSource::IndexToWorktree,
+                (true, []) => DiffSource::HeadToIndex,
+                (true, [r]) => DiffSource::TreeToIndex(os_bytes(r)?),
+                (false, [r]) => DiffSource::TreeToWorktree(os_bytes(r)?),
+                (false, [a, b]) => DiffSource::Trees(os_bytes(a)?, os_bytes(b)?),
+                _ => return Err("difftool --cached accepts at most one revision".into()),
+            };
+            let paths = investigation::pathspecs(&repo, directory, &args.paths)?;
+            if !repo
+                .diff_with_options(source, &paths, rgit_core::log_show::HistoryDiff::None, None)?
+                .0
+                .is_empty()
+            {
+                return Err("unsupported capability: difftool external execution".into());
+            }
+            0
+        }
         TreePlumbingCommand::DiffTree(args) => diff_tree(&repo()?, directory, args, out)?,
         TreePlumbingCommand::DiffIndex(args) => {
             let repo = repo()?;
+            if args.output.max_depth.is_some_and(|d| d >= 0) {
+                return Err("max-depth is not supported for index diffs".into());
+            }
+            let base;
+            let revision = if args.merge_base {
+                base = crate::diff_cli::merge_base(
+                    &repo,
+                    os_bytes(&args.revision)?,
+                    rgit_core::BStr::new(b"HEAD"),
+                )?;
+                rgit_core::BStr::new(base.as_bytes())
+            } else {
+                os_bytes(&args.revision)?
+            };
+            if args.output.patch {
+                let source = if args.cached {
+                    rgit_core::DiffSource::TreeToIndex(revision)
+                } else {
+                    rgit_core::DiffSource::TreeToWorktree(revision)
+                };
+                return Ok(Some(print_patch(
+                    &repo,
+                    source,
+                    &investigation::pathspecs(&repo, directory, &args.paths)?,
+                    &args.output,
+                    &args.status,
+                    out,
+                )?));
+            }
             let rows = repo.diff_index_files(
-                Some(os_bytes(&args.revision)?),
+                Some(revision),
                 &investigation::pathspecs(&repo, directory, &args.paths)?,
                 args.cached,
                 args.output.stats() && !args.status.quiet,
@@ -412,6 +511,19 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
         }
         TreePlumbingCommand::DiffFiles(args) => {
             let repo = repo()?;
+            if args.output.max_depth.is_some_and(|d| d >= 0) {
+                return Err("max-depth is not supported for worktree diffs".into());
+            }
+            if args.output.patch {
+                return Ok(Some(print_patch(
+                    &repo,
+                    rgit_core::DiffSource::IndexToWorktree,
+                    &investigation::pathspecs(&repo, directory, &args.paths)?,
+                    &args.output,
+                    &args.status,
+                    out,
+                )?));
+            }
             let rows = repo.diff_index_files(
                 None,
                 &investigation::pathspecs(&repo, directory, &args.paths)?,
@@ -647,6 +759,161 @@ fn similarity(value: &str) -> std::result::Result<u8, String> {
     crate::rename_threshold(value).map_err(|error| error.to_string())
 }
 
+pub(crate) fn depth_limit(depth: i32, paths: &[Vec<u8>]) -> Result<Option<usize>> {
+    if depth >= 0
+        && rgit_core::pathspec::Pathspecs::new(paths)?
+            .items()
+            .iter()
+            .any(|s| s.has_wildcards())
+    {
+        return Err("max-depth cannot be used with wildcard pathspecs".into());
+    }
+    Ok(usize::try_from(depth).ok())
+}
+
+fn diff_pairs(repo: &Repository, args: &DiffOutput, out: &mut impl Write) -> Result<u8> {
+    use rgit_core::diff_plumbing::DiffEndpoint;
+    if !args.nul {
+        eprintln!("usage: working without -z is not supported");
+        return Ok(129);
+    }
+    let mut input = io::stdin().lock();
+    let mut rows = Vec::new();
+    let mut field = || -> Result<Option<Vec<u8>>> {
+        let mut bytes = Vec::new();
+        if (&mut input).take(65537).read_until(0, &mut bytes)? == 0 {
+            return Ok(None);
+        }
+        if bytes.len() > 65536 {
+            return Err("diff-pairs field limit".into());
+        }
+        if bytes.last() == Some(&0) {
+            bytes.pop();
+        }
+        Ok(Some(bytes))
+    };
+    while let Some(header) = field()? {
+        if header.is_empty() {
+            continue;
+        }
+        let fields = header
+            .strip_prefix(b":")
+            .ok_or("expected raw diff record")?
+            .split(|b| *b == b' ')
+            .collect::<Vec<_>>();
+        let [a, b, x, y, status] = fields.as_slice() else {
+            return Err("invalid raw diff header".into());
+        };
+        let endpoint = |mode: &[u8], id: &[u8]| -> Result<Option<DiffEndpoint>> {
+            let mode = u32::from_str_radix(std::str::from_utf8(mode)?, 8)?;
+            if mode == 0o040000 {
+                return Err("tree objects not supported".into());
+            }
+            let id = ObjectId::from_hex(id)?;
+            if id.kind() != repo.object_hash() {
+                return Err("incorrect object format".into());
+            }
+            Ok((mode != 0).then_some(DiffEndpoint { mode, id }))
+        };
+        let (&code, score) = status.split_first().ok_or("missing diff status")?;
+        let similarity = if score.is_empty() {
+            None
+        } else {
+            Some(std::str::from_utf8(score)?.parse()?)
+        };
+        let mut path = || -> Result<Vec<u8>> {
+            field()?
+                .filter(|p| !p.is_empty())
+                .ok_or("got EOF while reading path".into())
+        };
+        let from = matches!(code, b'R' | b'C').then(&mut path).transpose()?;
+        rows.push(RawDiff {
+            old: endpoint(a, x)?,
+            new: endpoint(b, y)?,
+            path: path()?,
+            from,
+            status: code,
+            similarity,
+            stat: None,
+        });
+        if rows.len() > 1_000_000 {
+            return Err("diff-pairs record limit".into());
+        }
+    }
+    if args.stats() {
+        let diff = repo.pair_diff(
+            &rows,
+            rgit_core::log_show::HistoryDiff::Stat,
+            Default::default(),
+        )?;
+        for (row, stat) in rows.iter_mut().zip(diff.stats) {
+            row.stat = Some(stat);
+        }
+    }
+    if args.patch || !(args.raw || args.name_only || args.name_status || args.stats()) {
+        render_pairs(repo, &rows, args, false, out)?;
+    } else {
+        print_diff_output(repo, rows, args, out)?;
+    }
+    Ok(0)
+}
+
+fn render_pairs(
+    repo: &Repository,
+    rows: &[RawDiff],
+    output: &DiffOutput,
+    reverse: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    let content = rgit_core::diff_options::ContentDiff {
+        abbreviation: Some(output.abbrev.unwrap_or(7)),
+        reverse_prefixes: reverse,
+        indent_heuristic: (output.indent_heuristic || output.no_indent_heuristic)
+            .then_some(output.indent_heuristic),
+        ..Default::default()
+    };
+    let diff = repo.pair_diff(rows, rgit_core::log_show::HistoryDiff::Patch, content)?;
+    out.write_all(&diff.patch)?;
+    Ok(())
+}
+
+fn print_patch(
+    repo: &Repository,
+    source: rgit_core::DiffSource<'_>,
+    paths: &[Vec<u8>],
+    output: &DiffOutput,
+    status: &DiffStatus,
+    out: &mut impl Write,
+) -> Result<u8> {
+    let filter = rgit_core::diff_options::DiffFilter::default();
+    let request = rgit_core::DiffRequest {
+        style: rgit_core::log_show::HistoryDiff::Patch,
+        renames: None,
+        similarity: Default::default(),
+        filter: &filter,
+        order: Default::default(),
+        content: rgit_core::diff_options::ContentDiff {
+            abbreviation: Some(output.abbrev.unwrap_or(7)),
+            indent_heuristic: (output.indent_heuristic || output.no_indent_heuristic)
+                .then_some(output.indent_heuristic),
+            ..Default::default()
+        },
+        raw: false,
+        check: false,
+        submodule: rgit_core::submodule::SubmoduleFormat::Short,
+        ignore_submodules: None,
+        whitespace: None,
+        combined: Default::default(),
+    };
+    let report = repo.diff_report(source, paths, &request)?;
+    if !status.quiet {
+        out.write_all(&report.diff.patch)?;
+    }
+    Ok(u8::from(
+        (status.quiet || status.exit_code) && report.different,
+    ))
+}
+
 fn diff_tree(
     repo: &Repository,
     directory: &Path,
@@ -655,17 +922,66 @@ fn diff_tree(
 ) -> Result<u8> {
     let paths = investigation::pathspecs(repo, directory, &args.paths)?;
     let options = TreeDiffOptions {
-        recursive: args.recursive,
+        max_depth: args
+            .output
+            .max_depth
+            .map(|d| depth_limit(d, &paths))
+            .transpose()?
+            .flatten(),
+        recursive: args.recursive || args.output.max_depth.is_some() || args.output.patch,
         stats: args.output.stats() && !args.status.quiet,
         root: args.root,
         renames: args.rename,
+        similarity: rgit_core::SimilarityOptions {
+            copies: args.find_copies.last().copied(),
+            copies_harder: args.find_copies_harder || args.find_copies.len() > 1,
+            ..Default::default()
+        },
         paths: &paths,
     };
-    let mut changed = match args.revisions.as_slice() {
+    if args.remerge_diff {
+        let [commit] = args.revisions.as_slice() else {
+            return Err("--remerge-diff requires one commit".into());
+        };
+        let id = repo.resolve(os_bytes(commit)?)?;
+        if let Some(patch) = repo.remerge_patch(id, &paths)? {
+            if !patch.is_empty() && !args.status.quiet {
+                if !args.no_commit_id {
+                    writeln!(out, "{id}")?;
+                }
+                out.write_all(&patch)?;
+            }
+            return Ok(u8::from(
+                (args.status.quiet || args.status.exit_code) && !patch.is_empty(),
+            ));
+        }
+    }
+    let base;
+    let revisions = if args.merge_base {
+        let [a, b] = args.revisions.as_slice() else {
+            return Err("--merge-base only works with two commits".into());
+        };
+        base = [
+            OsString::from(crate::diff_cli::merge_base(
+                repo,
+                os_bytes(a)?,
+                os_bytes(b)?,
+            )?),
+            b.clone(),
+        ];
+        &base[..]
+    } else {
+        args.revisions.as_slice()
+    };
+    let mut changed = match revisions {
         [old, new] => print_tree(
             repo,
             repo.diff_tree(
-                TreeDiffInput::Trees(os_bytes(old)?, os_bytes(new)?),
+                if args.reverse {
+                    TreeDiffInput::Trees(os_bytes(new)?, os_bytes(old)?)
+                } else {
+                    TreeDiffInput::Trees(os_bytes(old)?, os_bytes(new)?)
+                },
                 &options,
             )?,
             args,
@@ -745,7 +1061,11 @@ fn print_tree(
     }
     let changed = !diff.rows.is_empty();
     if !args.status.quiet {
-        print_diff_output(repo, diff.rows, &args.output, out)?;
+        if args.output.patch {
+            render_pairs(repo, &diff.rows, &args.output, args.reverse, out)?;
+        } else {
+            print_diff_output(repo, diff.rows, &args.output, out)?;
+        }
     }
     Ok(changed)
 }
@@ -823,6 +1143,10 @@ fn print_diff(
         rgit_core::store::HashKind::Sha1
     };
     let null = ObjectId::null(hash);
+    let mut ids = output
+        .abbrev
+        .map(|len| repo.abbreviations(Some(len)))
+        .transpose()?;
     for row in rows {
         if !output.name_only {
             if !output.name_status {
@@ -832,7 +1156,19 @@ fn print_diff(
                 let (new_mode, new_id) = row
                     .new
                     .map_or((0, null), |version| (version.mode, version.id));
-                write!(out, ":{old_mode:06o} {new_mode:06o} {old_id} {new_id} ")?;
+                let mut id = |oid: ObjectId| -> Result<String> {
+                    if let Some(ids) = &mut ids {
+                        Ok(ids.diff_id(oid)?)
+                    } else {
+                        Ok(oid.to_string())
+                    }
+                };
+                write!(
+                    out,
+                    ":{old_mode:06o} {new_mode:06o} {} {} ",
+                    id(old_id)?,
+                    id(new_id)?
+                )?;
             }
             write!(out, "{}", char::from(row.status))?;
             if let Some(similarity) = row.similarity {

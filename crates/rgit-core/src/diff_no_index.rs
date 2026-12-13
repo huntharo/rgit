@@ -101,7 +101,7 @@ pub fn diff_no_index(
             dissimilarity: None,
         };
         let display = rename_stat_path(&from, &to);
-        let stat = report_pair(&mut report, &pair, display, status, request, None)?;
+        let stat = report_pair(&mut report, &pair, display, status, request, None, None)?;
         selected |= matches;
         let (status_path, other_path) = match status {
             b'R' | b'A' => (&to, &from),

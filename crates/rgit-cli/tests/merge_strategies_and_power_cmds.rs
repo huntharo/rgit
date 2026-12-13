@@ -881,8 +881,12 @@ fn extended_diff_presentation_matches_c_git() -> Result {
                 None,
             )?;
             assert_eq!(fs::read(actual.path().join(".git/index"))?, index);
-            let refused = run(rgit(actual.path()), &["diff", "--word-diff=color"])?;
-            assert_eq!(refused.status.code(), Some(128));
+            same(
+                expected.path(),
+                actual.path(),
+                &["diff", "--word-diff=color"],
+                None,
+            )?;
         }
     }
     Ok(())

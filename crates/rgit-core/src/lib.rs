@@ -245,6 +245,7 @@ pub enum Error {
     UnsupportedHistory(&'static str),
     OctopusConflict,
     UnsupportedCapability(&'static str),
+    MissingDiffPath(Vec<u8>),
     InvalidPath(Vec<u8>),
     /// Another writer holds this lock file; nothing was changed.
     Locked(std::path::PathBuf),
@@ -291,6 +292,9 @@ impl std::fmt::Display for Error {
             }
             Self::GraphCycle => write!(f, "commit graph contains a cycle"),
             Self::UnsupportedCapability(feature) => write!(f, "unsupported capability: {feature}"),
+            Self::MissingDiffPath(path) => {
+                write!(f, "No such path '{}' in the diff", BStr::new(path))
+            }
             Self::InvalidPath(path) => write!(f, "unsafe repository path: {:?}", BStr::new(path)),
             Self::UnsupportedHistory(feature) => {
                 write!(f, "unsupported history feature: {feature}")

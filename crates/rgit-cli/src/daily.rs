@@ -80,6 +80,8 @@ struct LogSearch {
 
 #[derive(Args)]
 pub struct Log {
+    #[arg(long)]
+    remerge_diff: bool,
     #[arg(short = 'g', long)]
     walk_reflogs: bool,
     #[arg(long)]
@@ -124,6 +126,8 @@ pub struct Log {
 #[derive(Args)]
 pub struct Show {
     #[arg(long)]
+    remerge_diff: bool,
+    #[arg(long)]
     show_signature: bool,
     #[command(flatten)]
     pretty: pretty::PrettyArgs,
@@ -145,6 +149,8 @@ pub struct Show {
     no_patch: bool,
     #[arg(default_value = "HEAD")]
     revision: OsString,
+    #[arg(last = true, requires = "remerge_diff")]
+    paths: Vec<OsString>,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -479,7 +485,7 @@ pub fn run(
                 HistoryDiff::NameOnly
             } else if args.name_status {
                 HistoryDiff::NameStatus
-            } else if args.patch || line_trace.is_some() && !args.no_patch {
+            } else if args.patch || (args.remerge_diff || line_trace.is_some()) && !args.no_patch {
                 HistoryDiff::Patch
             } else {
                 HistoryDiff::None
@@ -511,7 +517,7 @@ pub fn run(
             } else {
                 Order::Default
             };
-            let history = repo.history_filtered_with_mailmap(
+            let mut history = repo.history_filtered_with_mailmap(
                 &revisions,
                 &HistoryOptions {
                     walk,
@@ -542,6 +548,15 @@ pub fn run(
                 },
                 Some(format.mailmap()),
             )?;
+            if args.remerge_diff && diff == HistoryDiff::Patch {
+                for entry in &mut history {
+                    if entry.display_parents.len() >= 2
+                        && let Some(patch) = repo.remerge_patch(entry.id, &paths)?
+                    {
+                        entry.diff.patch = patch;
+                    }
+                }
+            }
             let mut output = Vec::new();
             let settings = if args.show_signature {
                 external_git::settings(directory, Some(&repo), overrides)?
@@ -595,15 +610,29 @@ pub fn run(
                 .show_signature
                 .then(|| signing_cli::verifier(&repo, &launcher, gpg::Trust::Undefined))
                 .transpose()?;
+            let mut shown = repo.show_object_with_similarity(
+                os_bytes(&args.revision)?,
+                diff,
+                format.decorations(Decorate::No),
+                args.pretty.abbrev,
+                args.similarity.options()?,
+            )?;
+            if args.remerge_diff && diff == HistoryDiff::Patch {
+                let paths = crate::investigation::pathspecs(&repo, directory, &args.paths)?;
+                for object in &mut shown {
+                    if let rgit_core::log_show::ShowObject::Commit(entry) = object
+                        && let Some(patch) = repo.remerge_patch(entry.id, &paths)?
+                    {
+                        if patch.is_empty() && !paths.is_empty() {
+                            return Ok(Some(0));
+                        }
+                        entry.diff.patch = patch;
+                    }
+                }
+            }
             pretty::objects(
                 &mut output,
-                &repo.show_object_with_similarity(
-                    os_bytes(&args.revision)?,
-                    diff,
-                    format.decorations(Decorate::No),
-                    args.pretty.abbrev,
-                    args.similarity.options()?,
-                )?,
+                &shown,
                 &format,
                 if args.numstat {
                     pretty::StatFormat::Numstat

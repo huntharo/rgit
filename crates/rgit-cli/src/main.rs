@@ -1020,7 +1020,9 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
         } else if arg == "-C"
             && !matches!(
                 command.as_deref(),
-                Some("diff" | "show" | "log" | "grep" | "blame" | "branch" | "switch")
+                Some(
+                    "diff" | "diff-tree" | "show" | "log" | "grep" | "blame" | "branch" | "switch"
+                )
             )
             || command.is_none() && arg == "-c"
             || command.as_deref() == Some("grep") && (arg == "-e" || arg == "--regexp")
@@ -1048,10 +1050,12 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                 args.push("--force-copy".into());
                 continue;
             }
-            if matches!(command.as_deref(), Some("diff" | "show" | "log"))
-                && let Some((long, suffix)) = [("-B", "--break-rewrites"), ("-C", "--find-copies")]
-                    .into_iter()
-                    .find_map(|(short, long)| text.strip_prefix(short).map(|suffix| (long, suffix)))
+            if matches!(
+                command.as_deref(),
+                Some("diff" | "diff-tree" | "show" | "log")
+            ) && let Some((long, suffix)) = [("-B", "--break-rewrites"), ("-C", "--find-copies")]
+                .into_iter()
+                .find_map(|(short, long)| text.strip_prefix(short).map(|suffix| (long, suffix)))
             {
                 args.push(if suffix.is_empty() {
                     long.into()
