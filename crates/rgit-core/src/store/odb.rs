@@ -1440,13 +1440,32 @@ impl Catalog {
             return Ok(None);
         }
         let pack_dir = objects.sub(b"pack")?;
-        if pack_dir
-            .lstat(b"multi-pack-index.d/multi-pack-index-chain")?
-            .is_some()
-        {
-            return Err(Error::Unsupported("incremental multi-pack-index"));
-        }
-        let midx = if use_midx {
+        let chain = read_optional(
+            &pack_dir,
+            b"multi-pack-index.d/multi-pack-index-chain",
+            PACK_LIMIT * (hash.byte_len() * 2 + 1),
+        )?;
+        let midx = if let Some(chain) = chain {
+            // A fully compacted chain contains one self-contained layer.
+            // Validate its spelling before constructing a relative path.
+            let hex = chain.strip_suffix(b"\n").unwrap_or(&chain);
+            if !use_midx || hex.contains(&b'\n') {
+                return Err(Error::Unsupported("incremental multi-pack-index"));
+            }
+            let expected = oid_from_hex(hash, hex)?;
+            let name = [
+                b"multi-pack-index.d/multi-pack-index-".as_slice(),
+                hex,
+                b".midx",
+            ]
+            .concat();
+            let data = read_optional(&pack_dir, &name, PACK_INDEX_LIMIT)?
+                .ok_or(Error::Malformed("missing multi-pack-index layer"))?;
+            if !data.ends_with(expected.as_bytes()) {
+                return Err(Error::Checksum("multi-pack-index chain"));
+            }
+            Some(Midx::parse(hash, data, PACK_LIMIT)?)
+        } else if use_midx {
             read_optional(&pack_dir, b"multi-pack-index", PACK_INDEX_LIMIT)?
                 .map(|bytes| Midx::parse(hash, bytes, PACK_LIMIT))
                 .transpose()?

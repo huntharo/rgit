@@ -8,7 +8,8 @@ use clap::{Args, Subcommand};
 use rgit_core::{
     Error, Repository,
     maintenance::pack_plumbing::{
-        MidxWriteOptions, PackOptions, index_pack_file_with_limit, verify_pack_file,
+        MidxWriteOptions, PackOptions, VerifiedRecord, index_pack_file_with_limit,
+        verify_index_pack, verify_pack_file,
     },
     rev_list::MissingAction,
     store::{self, HashKind},
@@ -65,6 +66,14 @@ fn index_version(spec: &str) -> Result<Option<u32>> {
 
 #[derive(Args)]
 pub(crate) struct IndexPack {
+    #[arg(long, group = "verification", conflicts_with_all = ["stdin", "output", "strict"])]
+    verify: bool,
+    #[arg(long, group = "verification", conflicts_with_all = ["stdin", "output", "strict"])]
+    verify_stat_only: bool,
+    #[arg(long, requires = "verification", conflicts_with = "no_rev_index")]
+    rev_index: bool,
+    #[arg(long)]
+    no_rev_index: bool,
     #[arg(long, default_value = "2")]
     index_version: String,
     #[arg(long)]
@@ -96,6 +105,22 @@ pub(crate) struct UnpackObjects {
 
 #[derive(Args)]
 pub(crate) struct PackObjects {
+    #[arg(long, requires = "stdout", conflicts_with_all = ["revs", "all", "incremental", "stdin_packs", "filter", "missing"])]
+    cruft: bool,
+    #[arg(long, allow_negative_numbers = true)]
+    depth: Option<i32>,
+    #[arg(long)]
+    window: Option<usize>,
+    #[arg(long)]
+    non_empty: bool,
+    /// Sparse traversal is a selection optimization. The ordinary full
+    /// walk already visits all required trees.
+    #[arg(long = "sparse", overrides_with = "_no_sparse")]
+    _sparse: bool,
+    #[arg(long = "no-sparse", overrides_with = "_sparse")]
+    _no_sparse: bool,
+    #[arg(long = "no-path-walk")]
+    _no_path_walk: bool,
     #[arg(long, default_value = "2")]
     index_version: String,
     #[arg(long, alias = "stdin", conflicts_with_all = ["revs", "all", "incremental", "filter", "missing"])]
@@ -153,7 +178,12 @@ pub(crate) struct MidxWrite {
     _no_progress: bool,
 }
 
-pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+pub(crate) fn run(
+    command: &Command,
+    directory: &Path,
+    overrides: &[std::ffi::OsString],
+    out: &mut impl Write,
+) -> Result<Option<u8>> {
     let Command::PackPlumbing(command) = command else {
         return Ok(None);
     };
@@ -197,6 +227,41 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
                 writeln!(out, "pack\t{id}")?;
             } else {
                 let pack = pack.ok_or("index-pack needs a pack path")?;
+                if args.verify || args.verify_stat_only {
+                    if pack.extension().is_none_or(|ext| ext != "pack") {
+                        return Err("expected a .pack path".into());
+                    }
+                    let hash = repo
+                        .as_ref()
+                        .map_or(HashKind::Sha1, Repository::object_hash);
+                    let reverse = if args.rev_index || args.no_rev_index {
+                        args.rev_index
+                    } else {
+                        let settings = match &repo {
+                            Some(repo) => repo.config_stack(directory, None, true, overrides)?,
+                            None => {
+                                store::config_stack::load(directory, None, None, true, overrides)?
+                            }
+                        };
+                        settings
+                            .iter()
+                            .rev()
+                            .map(|setting| &setting.entry)
+                            .find(|e| {
+                                e.section.as_ref() == b"pack"
+                                    && e.subsection.is_none()
+                                    && e.name == b"writereverseindex"
+                            })
+                            .map(|e| e.boolean())
+                            .transpose()?
+                            .unwrap_or(true)
+                    };
+                    let records = verify_index_pack(&pack, hash, reverse)?;
+                    if args.verify_stat_only {
+                        report_records(records, false, out)?;
+                    }
+                    return Ok(Some(0));
+                }
                 let index = output_index(&pack, index)?;
                 writeln!(
                     out,
@@ -218,6 +283,9 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
             let pack = repo.pack_objects(
                 io::stdin().lock(),
                 PackOptions {
+                    cruft: args.cruft,
+                    depth: args.depth.map(|depth| depth.max(0) as u32),
+                    window: args.window,
                     revisions: args.revs,
                     offset_limit: index_version(&args.index_version)?,
                     stdin_packs: args.stdin_packs,
@@ -241,6 +309,9 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
                             && repo.config_bool("pack.usebitmaps")? == Some(false)),
                 },
             )?;
+            if args.non_empty && pack.is_empty() {
+                return Ok(Some(0));
+            }
             if let Some(base) = &args.base {
                 pack.publish(&directory.join(base))?;
                 writeln!(out, "{}", pack.id)?;
@@ -374,42 +445,47 @@ fn verify_pack(
         if !args.verbose && !args.stat_only {
             continue;
         }
-        let mut histogram = BTreeMap::new();
-        for row in records {
-            let depth = row.delta.map_or(0, |(_, depth)| depth);
-            *histogram.entry(depth).or_insert(0usize) += 1;
-            if args.verbose {
-                write!(
-                    out,
-                    "{} {:<6} {} {} {}",
-                    row.id,
-                    row.kind.as_str(),
-                    row.size,
-                    row.packed_size,
-                    row.offset
-                )?;
-                if let Some((base, depth)) = row.delta {
-                    write!(out, " {depth} {base}")?;
-                }
-                writeln!(out)?;
-            }
-        }
-        if let Some(full) = histogram.remove(&0) {
-            writeln!(out, "non delta: {full} object{}", plural(full))?;
-        }
-        for (depth, count) in histogram {
-            writeln!(
-                out,
-                "chain length = {depth}: {count} object{}",
-                plural(count)
-            )?;
-        }
+        report_records(records, args.verbose, out)?;
         if args.verbose {
             out.write_all(shown.as_os_str().as_encoded_bytes())?;
             writeln!(out, ": ok")?;
         }
     }
     Ok(status)
+}
+
+fn report_records(records: Vec<VerifiedRecord>, verbose: bool, out: &mut impl Write) -> Result<()> {
+    let mut histogram = BTreeMap::new();
+    for row in records {
+        let depth = row.delta.map_or(0, |(_, depth)| depth);
+        *histogram.entry(depth).or_insert(0usize) += 1;
+        if verbose {
+            write!(
+                out,
+                "{} {:<6} {} {} {}",
+                row.id,
+                row.kind.as_str(),
+                row.size,
+                row.packed_size,
+                row.offset
+            )?;
+            if let Some((base, depth)) = row.delta {
+                write!(out, " {depth} {base}")?;
+            }
+            writeln!(out)?;
+        }
+    }
+    if let Some(full) = histogram.remove(&0) {
+        writeln!(out, "non delta: {full} object{}", plural(full))?;
+    }
+    for (depth, count) in histogram {
+        writeln!(
+            out,
+            "chain length = {depth}: {count} object{}",
+            plural(count)
+        )?;
+    }
+    Ok(())
 }
 
 fn plural(count: usize) -> &'static str {

@@ -13,10 +13,10 @@ use std::{
 };
 use tempfile::{TempDir, tempdir};
 
-const PACK: &str = ".git/objects/pack";
-const HASHES: [&str; 2] = ["sha1", "sha256"];
+pub(super) const PACK: &str = ".git/objects/pack";
+pub(super) const HASHES: [&str; 2] = ["sha1", "sha256"];
 
-fn success(out: Output, args: &[&str]) -> Result<Vec<u8>> {
+pub(super) fn success(out: Output, args: &[&str]) -> Result<Vec<u8>> {
     if !out.status.success() {
         return Err(format!(
             "{args:?} {:?}: {}",
@@ -28,17 +28,17 @@ fn success(out: Output, args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-fn native(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(super) fn native(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     success(rgit(root, args)?, args)
 }
 
-fn reference(root: &Path, args: &[&str]) -> Result<String> {
+pub(super) fn reference(root: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(git(root, args)?.stdout)?
         .trim_end()
         .to_owned())
 }
 
-fn pipe(root: &Path, ours: bool, args: &[&str], input: &[u8]) -> Result<Output> {
+pub(super) fn pipe(root: &Path, ours: bool, args: &[&str], input: &[u8]) -> Result<Output> {
     let mut command = if ours {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgit"));
         cmd.current_dir(root)
@@ -66,7 +66,7 @@ fn pipe(root: &Path, ours: bool, args: &[&str], input: &[u8]) -> Result<Output> 
     })
 }
 
-fn commit(root: &Path, n: usize) -> Result {
+pub(super) fn commit(root: &Path, n: usize) -> Result {
     fs::create_dir_all(root.join("dir"))?;
     fs::write(root.join("dir/data"), vec![n as u8; n * 64])?;
     fs::write(root.join("tiny"), b"abc")?;
@@ -75,7 +75,7 @@ fn commit(root: &Path, n: usize) -> Result {
     Ok(())
 }
 
-fn repo(hash: &str, refs: &str) -> Result<TempDir> {
+pub(super) fn repo(hash: &str, refs: &str) -> Result<TempDir> {
     let dir = tempdir()?;
     let root = dir.path();
     git(
@@ -95,7 +95,7 @@ fn repo(hash: &str, refs: &str) -> Result<TempDir> {
     Ok(dir)
 }
 
-fn packs(root: &Path, ext: &str) -> Result<Vec<PathBuf>> {
+pub(super) fn packs(root: &Path, ext: &str) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(root.join(PACK))? {
         let name = Path::new(PACK).join(entry?.file_name());
@@ -107,7 +107,7 @@ fn packs(root: &Path, ext: &str) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn verify(root: &Path) -> Result {
+pub(super) fn verify(root: &Path) -> Result {
     for idx in packs(root, "idx")? {
         git(root, &["verify-pack", idx.to_str().ok_or("index name")?])?;
     }
@@ -119,7 +119,7 @@ fn verify(root: &Path) -> Result {
     Ok(())
 }
 
-fn inspect(root: &Path, bytes: &[u8]) -> Result<BTreeSet<String>> {
+pub(super) fn inspect(root: &Path, bytes: &[u8]) -> Result<BTreeSet<String>> {
     assert_eq!(&bytes[..8], b"PACK\0\0\0\x02");
     let dir = tempfile::Builder::new()
         .prefix("inspect-")
@@ -145,14 +145,14 @@ fn inspect(root: &Path, bytes: &[u8]) -> Result<BTreeSet<String>> {
     Ok(ids)
 }
 
-fn compare(root: &Path, args: &[&str], input: &[u8]) -> Result<usize> {
+pub(super) fn compare(root: &Path, args: &[&str], input: &[u8]) -> Result<usize> {
     let expected = inspect(root, &success(pipe(root, false, args, input)?, args)?)?;
     let actual = inspect(root, &success(pipe(root, true, args, input)?, args)?)?;
     assert_eq!(actual, expected, "{args:?}");
     Ok(actual.len())
 }
 
-fn reject(root: &Path, args: &[&str], input: &[u8]) -> Result {
+pub(super) fn reject(root: &Path, args: &[&str], input: &[u8]) -> Result {
     for ours in [false, true] {
         let out = pipe(root, ours, args, input)?;
         assert!(
@@ -462,7 +462,7 @@ fn preferred_pack_bitmap_round_trip() -> Result {
     Ok(())
 }
 
-fn digest(data: &[u8], width: usize) -> Vec<u8> {
+pub(super) fn digest(data: &[u8], width: usize) -> Vec<u8> {
     if width == 20 {
         sha::sha1(data).to_vec()
     } else {
@@ -470,7 +470,7 @@ fn digest(data: &[u8], width: usize) -> Vec<u8> {
     }
 }
 
-fn replace(path: &Path, data: &[u8]) -> Result {
+pub(super) fn replace(path: &Path, data: &[u8]) -> Result {
     let mut permissions = fs::metadata(path)?.permissions();
     #[allow(clippy::permissions_set_readonly_false)]
     permissions.set_readonly(false);

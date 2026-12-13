@@ -38,6 +38,44 @@ pub struct RepackOptions {
 }
 
 impl Repository {
+    /// Enumerate promisor blobs without a fetch or any mutation. Check the
+    /// whole selection against the current index before reporting any IDs.
+    pub fn preview_filtered_blobs(&self, limit: u64) -> Result<Vec<ObjectId>, Error> {
+        if !crate::transport::promisor::configured(&self.inner) {
+            return Err(Error::UnsupportedCapability(
+                "--drop-filtered requires a promisor remote",
+            ));
+        }
+        let storage = Storage::open(self)?;
+        storage.pack_policy(true)?;
+        let mut reader = ReadSession::new(&storage.db);
+        let mut candidates = BTreeSet::new();
+        for (name, rows) in reader.physical_pack_inventory(false)? {
+            let marker = [b"pack/".as_slice(), &sibling(&name, b".promisor")].concat();
+            if storage.objects.lstat(&marker)?.is_some() {
+                candidates.extend(rows.into_keys());
+            }
+        }
+        let mut roots = Vec::new();
+        storage.index_roots(&storage.git, &mut roots)?;
+        let indexed: BTreeSet<_> = roots.into_iter().map(|(id, _)| id).collect();
+        let mut result = Vec::new();
+        for id in candidates {
+            let object = reader.read_packed_local(id)?;
+            if object.kind == rgit_kernel::oid::ObjectKind::Blob
+                && object.data.len() as u64 >= limit
+            {
+                if indexed.contains(&id) {
+                    return Err(Error::UnsupportedCapability(
+                        "cannot drop a blob referenced by the current index",
+                    ));
+                }
+                result.push(id.into());
+            }
+        }
+        Ok(result)
+    }
+
     pub fn repack_geometric(&self, mut options: RepackOptions, factor: u64) -> Result<(), Error> {
         if factor < 2 || options.all {
             return Err(Error::UnsupportedCapability(

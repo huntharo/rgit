@@ -1325,8 +1325,12 @@ fn dispatch() -> Result<u8> {
             Ok(matches) => matches,
             Err(error)
                 if error.use_stderr()
-                    && subcommand_index(&argv)
-                        .is_some_and(|i| argv[i] == "ls-files" || argv[i] == "update-index") =>
+                    && subcommand_index(&argv).is_some_and(|i| {
+                        matches!(
+                            argv[i].to_str(),
+                            Some("ls-files" | "update-index" | "cat-file" | "mktag")
+                        )
+                    }) =>
             {
                 error.print()?;
                 return Ok(129);
@@ -1712,7 +1716,7 @@ fn run_command(
         out.flush()?;
         return Ok(code);
     }
-    if let Some(code) = pack_plumbing_cli::run(&cli.command, &directory, out)? {
+    if let Some(code) = pack_plumbing_cli::run(&cli.command, &directory, overrides, out)? {
         out.flush()?;
         return Ok(code);
     }
