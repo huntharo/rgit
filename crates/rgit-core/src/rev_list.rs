@@ -1225,6 +1225,7 @@ impl QueryWalk {
         pending: Vec<(ListedObject, bool)>,
         seen: &mut HashSet<ObjectId>,
         filter: Option<&CompiledFilter>,
+        paths: &crate::pathspec::Pathspecs<'_>,
         options: &RevListOptions,
         absent: &mut Vec<ObjectId>,
     ) -> Result<Vec<ListedObject>, Error> {
@@ -1331,9 +1332,13 @@ impl QueryWalk {
                             depths.insert(item.id, depth);
                         }
                         for entry in decode_tree(&data, self.hash)?.into_iter().rev() {
-                            if entry.mode == TreeMode::Gitlink {
-                                continue;
-                            }
+                            let child_kind = match entry.mode {
+                                TreeMode::Gitlink => continue,
+                                TreeMode::Tree => ObjectKind::Tree,
+                                TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
+                                    ObjectKind::Blob
+                                }
+                            };
                             let child_depth = depth + 1;
                             if max_depth.is_some_and(|limit| child_depth >= limit)
                                 || blob_limit == Some(0) && entry.mode != TreeMode::Tree
@@ -1345,13 +1350,20 @@ impl QueryWalk {
                                 name.push(b'/');
                             }
                             name.extend_from_slice(entry.name);
+                            // Commit simplification selects revisions. The
+                            // object walk must also prune unrelated siblings.
+                            let selected = paths.is_empty()
+                                || if child_kind == ObjectKind::Tree {
+                                    paths.may_select_within(&name)
+                                } else {
+                                    paths.matches_in_tree(&name)?
+                                };
+                            if !selected {
+                                continue;
+                            }
                             stack.push((
                                 ListedObject {
-                                    kind: if entry.mode == TreeMode::Tree {
-                                        ObjectKind::Tree
-                                    } else {
-                                        ObjectKind::Blob
-                                    },
+                                    kind: child_kind,
                                     id: entry.oid.into(),
                                     name,
                                 },
@@ -2121,7 +2133,8 @@ impl Repository {
                 missing: options.missing,
                 ..Default::default()
             };
-            walk.list_objects(negative, &mut seen, None, &unfiltered, &mut ignored)?;
+            let paths = crate::pathspec::Pathspecs::with_attributes(&self.inner, &options.paths)?;
+            walk.list_objects(negative, &mut seen, None, &paths, &unfiltered, &mut ignored)?;
             let mut positive: Vec<_> = objects.into_iter().map(|object| (object, true)).collect();
             for entry in &commits {
                 positive.push((
@@ -2142,6 +2155,7 @@ impl Repository {
                 positive,
                 &mut seen,
                 compiled.as_ref(),
+                &paths,
                 options,
                 &mut missing,
             )?

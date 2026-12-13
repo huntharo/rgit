@@ -1506,6 +1506,31 @@ and deletion of the branch named by remote HEAD. The exception for
 `receive.advertisePushOptions` allows a local receiver to accept options
 without running receiver hooks.
 
+### Fetch selection and multiple push URLs (PWR-714)
+
+An explicit fetch records merge candidates in refspec order. With no
+explicit refspecs, a configured upstream outside the remote’s fetch mapping
+is fetched for `FETCH_HEAD` alone. Without an upstream, a first literal
+mapping selects a merge candidate, a wildcard does not, and a remote
+without mappings defaults to HEAD. Auto-follow applies to mappings with a
+destination, including tags added later to objects already present locally.
+An explicit source alone can update an existing tracking mapping without
+enabling tag auto-follow. `--tags` and `--no-tags` override the default.
+
+Push checks protocol and helper policy for every configured `pushurl`
+before connecting. Without push URLs it uses all configured `url` values.
+Each destination publishes independently in configuration order. A later
+transfer failure can leave earlier updates in place. The limit is 256
+destinations per remote. `--atomic` and `send-pack` require a single URL.
+`ls-remote --symref` includes symbolic branch aliases and fetch resolves
+them to their advertised object IDs. Local receive
+continues to refuse writes through symbolic destination refs.
+
+Smart HTTP clients can fetch between reftable repositories using a Git
+CGI server. The standalone `http-backend` CGI program, `ext::` URLs and
+external remote helpers are explicitly refused. The reftable reader also
+has a JGit 7.2 v1 fixture for a SHA-1 tag pointing at a blob.
+
 ### Remote groups, clone selection and tracking (PWR-705)
 
 A group name selects the configured members of `remotes.<group>` in order.
@@ -2436,7 +2461,9 @@ leaves the populated checkout alone. File-to-gitlink type changes and
 recursive removal of populated modules are outside this slice.
 
 - `add` stages the checked-out commit of a populated gitlink or newly
-  embedded repository without importing its objects. New repositories
+  embedded repository without importing its objects. An explicitly named
+  tracked pin remains stageable when its checkout matches an ignore rule.
+  New repositories
   trigger a warning unless `--no-warn-embedded-repo` is given. A pathspec
   inside a gitlink is refused. Intent-to-add for a new gitlink is unsupported.
 - `bisect` moves the parent index between pins without requiring a matching
@@ -2460,6 +2487,8 @@ recursive removal of populated modules are outside this slice.
 - `branch --recurse-submodules` requires `submodule.propagateBranches=true`
   in the repository. It creates child branches at the pins in the start
   tree. It does not change the checked-out branches.
+- `rev-list --objects <tip> -- <module>` traverses the selected parent
+  trees without listing unrelated sibling blobs or following child commits.
 - `apply --index` and `am` accept gitlink updates expressed as
   `Subproject commit` lines. They verify the old pin against the index
   and leave child files and HEAD unchanged.
@@ -2734,7 +2763,9 @@ terminal paging. `log`, `show`, `diff`, and branch listings page by default.
 `GIT_PAGER`, `pager.<command>`, `core.pager`, and `PAGER` can select
 a literal command. Color accepts `--color[=auto|always|never]`,
 `--no-color`, `color.ui`, and the `color.diff`, `color.status`, and
-`color.branch` settings. Status porcelain and NUL-delimited output stay
+`color.branch` settings. Branch names and verbose upstream names use the
+`current`, `local`, `remote` and `upstream` slots under `color.branch`.
+Status porcelain and NUL-delimited output stay
 plain. `commit` and `tag -a` use the configured editor when a message is
 needed. Tag message cleanup defaults to `strip`, which removes comment
 lines and normalizes whitespace. `--cleanup=whitespace` keeps comments.

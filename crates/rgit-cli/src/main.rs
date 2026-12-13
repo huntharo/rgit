@@ -4756,44 +4756,50 @@ fn run_transport(
                 .map(|name| Some(name.as_slice()))
                 .chain(group.is_empty().then_some(remote));
             for target in targets {
-                let result = match transport::push_with(&repo, target, &mappings, push, &options) {
-                    Ok(result) => result,
-                    Err(error) if !group.is_empty() => {
-                        eprintln!(
-                            "error: could not push to {}: {error}",
-                            String::from_utf8_lossy(target.unwrap_or_default())
-                        );
-                        failed = true;
-                        continue;
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                if *porcelain {
-                    failed |= write_push_porcelain(out, &result)?;
-                } else {
-                    for (name, status) in result.refs {
-                        match status {
-                            PushStatus::UpToDate => {
-                                write_transport_line(out, b"up to date ", &name, b"")?
-                            }
-                            PushStatus::Accepted => write_transport_line(out, b"ok ", &name, b"")?,
-                            PushStatus::Rejected(reason) => {
-                                failed = true;
-                                write_transport_line(out, b"rejected ", &name, &reason)?;
-                            }
-                            PushStatus::Unacknowledged => {
-                                failed = true;
-                                write_transport_line(out, b"unacknowledged ", &name, b"")?;
+                let mut result =
+                    match transport::push_with(&repo, target, &mappings, push, &options) {
+                        Ok(result) => result,
+                        Err(error) if !group.is_empty() => {
+                            eprintln!(
+                                "error: could not push to {}: {error}",
+                                String::from_utf8_lossy(target.unwrap_or_default())
+                            );
+                            failed = true;
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                let additional = std::mem::take(&mut result.additional);
+                for result in std::iter::once(result).chain(additional) {
+                    if *porcelain {
+                        failed |= write_push_porcelain(out, &result)?;
+                    } else {
+                        for (name, status) in result.refs {
+                            match status {
+                                PushStatus::UpToDate => {
+                                    write_transport_line(out, b"up to date ", &name, b"")?
+                                }
+                                PushStatus::Accepted => {
+                                    write_transport_line(out, b"ok ", &name, b"")?
+                                }
+                                PushStatus::Rejected(reason) => {
+                                    failed = true;
+                                    write_transport_line(out, b"rejected ", &name, &reason)?;
+                                }
+                                PushStatus::Unacknowledged => {
+                                    failed = true;
+                                    write_transport_line(out, b"unacknowledged ", &name, b"")?;
+                                }
                             }
                         }
+                        write_tag_differences(out, &result.tags)?;
                     }
-                    write_tag_differences(out, &result.tags)?;
-                }
-                if let Some(error) = result.tracking_error {
-                    failed = true;
-                    eprintln!(
-                        "error: remote status received, but local tracking update failed: {error}"
-                    );
+                    if let Some(error) = result.tracking_error {
+                        failed = true;
+                        eprintln!(
+                            "error: remote status received, but local tracking update failed: {error}"
+                        );
+                    }
                 }
             }
             u8::from(failed)

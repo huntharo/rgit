@@ -412,7 +412,7 @@ pub(super) fn list(repo: &Repository, cancel: &Cancellation) -> Result<RemoteRef
         symref_target: branch,
         peeled: None,
     }];
-    for reference in repo.inner.reference_names_and_ids()? {
+    for (reference, symref_target) in repo.inner.query_refs_with_targets(|_| true, false)? {
         cancel.check()?;
         if refs.len() >= wire::MAX_REFS {
             return Err(Error::Protocol(
@@ -428,7 +428,7 @@ pub(super) fn list(repo: &Repository, cancel: &Cancellation) -> Result<RemoteRef
         refs.push(RemoteRef {
             name: reference.name,
             id: Some(reference.oid.into()),
-            symref_target: None,
+            symref_target,
             peeled,
         });
     }
