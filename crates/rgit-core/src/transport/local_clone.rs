@@ -99,7 +99,7 @@ pub(super) fn transfer(
             }
         }
     }
-    loose_ids.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    loose_ids.sort_unstable_by_key(|a| a.0);
 
     if let Some(pack) = &pack {
         let target = root.sub(b"pack")?;

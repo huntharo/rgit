@@ -53,8 +53,10 @@ pub fn read_symlink(directory: &Directory, name: &OsStr) -> io::Result<OsString>
         .filter(|_| offset.is_multiple_of(2) && len.is_multiple_of(2) && len > 0)
         .ok_or_else(malformed)?;
     let wide: Vec<_> = path
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
         .collect();
     // If there is no print name, convert the absolute NT substitute prefix
     // to its equivalent Win32 verbatim prefix (including verbatim UNC).

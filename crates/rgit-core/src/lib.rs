@@ -97,8 +97,8 @@ impl fmt::Display for ObjectId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut hex = [0; 64];
         let bytes = self.as_slice();
-        for (pair, &byte) in hex.chunks_exact_mut(2).zip(bytes) {
-            pair.copy_from_slice(&hex_byte(byte));
+        for (pair, &byte) in hex.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+            *pair = hex_byte(byte);
         }
         f.write_str(std::str::from_utf8(&hex[..bytes.len() * 2]).map_err(|_| fmt::Error)?)
     }

@@ -2692,7 +2692,7 @@ pub(crate) fn patch_path(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     let bytes: Vec<_> = prefix.iter().chain(path).copied().collect();
     if bytes
         .iter()
-        .all(|byte| (32..127).contains(byte) && ![b'"', b'\\'].contains(byte))
+        .all(|byte| (32..127).contains(byte) && !b"\"\\".contains(byte))
     {
         return bytes;
     }

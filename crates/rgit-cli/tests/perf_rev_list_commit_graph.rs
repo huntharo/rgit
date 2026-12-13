@@ -151,7 +151,9 @@ fn broken_graph_files_fall_back() -> Result {
 
 fn chunk(raw: &[u8], name: &[u8; 4]) -> Result<usize> {
     let entry = raw[8..]
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .take(raw[6] as usize)
         .find(|entry| &entry[..4] == name)
         .ok_or("missing graph chunk")?;

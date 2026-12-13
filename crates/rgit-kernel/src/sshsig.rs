@@ -198,7 +198,7 @@ pub fn unarmor(armor: &[u8]) -> Result<Vec<u8>, Error> {
         return Err(Error::Armor);
     }
     let mut output = Vec::new();
-    let mut groups = encoded.chunks_exact(4).peekable();
+    let mut groups = encoded.as_chunks::<4>().0.iter().peekable();
     while let Some(group) = groups.next() {
         let a = digit(group[0])?;
         let b = digit(group[1])?;

@@ -217,7 +217,7 @@ fn check_pseudo_merges(
     let (data, offsets) = data.split_at(data.len() - groups * 8);
     let (mut pairs, index) = data.split_at_checked(table).ok_or_else(bad)?;
     let mut starts = Vec::with_capacity(groups);
-    for offset in offsets.chunks_exact(8) {
+    for offset in offsets.as_chunks::<8>().0 {
         let start = (base + table - pairs.len()) as u64;
         if wide(offset, 0)? != start {
             return Err(bad());
@@ -231,7 +231,7 @@ fn check_pseudo_merges(
     }
     let (records, mut extended) = index.split_at_checked(rows * 12).ok_or_else(bad)?;
     let mut last = None;
-    for record in records.chunks_exact(12) {
+    for record in records.as_chunks::<12>().0 {
         let pos = word(record, 0)? as usize;
         if pos >= objects || !commits.has(pos) || last.is_some_and(|p| pos <= p) {
             return Err(bad());
@@ -251,7 +251,7 @@ fn check_pseudo_merges(
             if count < 2 || count > extended.len() / 8 {
                 return Err(bad());
             }
-            for item in take(&mut extended, count * 8)?.chunks_exact(8) {
+            for item in take(&mut extended, count * 8)?.as_chunks::<8>().0 {
                 if starts.binary_search(&wide(item, 0)?).is_err() {
                     return Err(bad());
                 }
@@ -374,7 +374,7 @@ impl<'a> Bitmap<'a> {
                 .enumerate()
                 .map(|(i, &entry)| (entry, i))
                 .collect();
-            for ((&row, &entry), record) in rows.iter().zip(lookup.chunks_exact(16)) {
+            for ((&row, &entry), record) in rows.iter().zip(lookup.as_chunks::<16>().0) {
                 let xor = entries[entry]
                     .xor
                     .map_or(u32::MAX, |base| positions[&base] as u32);

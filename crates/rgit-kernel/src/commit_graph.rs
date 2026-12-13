@@ -373,9 +373,9 @@ pub fn fanout(oids: &[u8], width: usize) -> Result<[u8; 1024], KernelError> {
     }
     let mut out = [0; 1024];
     let mut sum = 0u32;
-    for (bucket, count) in out.chunks_exact_mut(4).zip(counts) {
+    for (bucket, count) in out.as_chunks_mut::<4>().0.iter_mut().zip(counts) {
         sum = sum.checked_add(count).ok_or(KernelError::Overflow)?;
-        bucket.copy_from_slice(&sum.to_be_bytes());
+        *bucket = sum.to_be_bytes();
     }
     Ok(out)
 }

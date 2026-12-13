@@ -112,7 +112,7 @@ fn decode_line(line: &[u8], output: &mut Vec<u8>) -> Result<(), Error> {
     if digits.len() != length.div_ceil(4) * 5 {
         return Err(invalid());
     }
-    for (index, digits) in digits.chunks_exact(5).enumerate() {
+    for (index, digits) in digits.as_chunks::<5>().0.iter().enumerate() {
         let mut value = 0u32;
         for &byte in digits {
             let digit = DECODE[usize::from(byte)];

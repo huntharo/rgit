@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-CARGO = ["cargo", "+1.94.1"]
+CARGO = ["cargo", "+1.100.1"]
 SUITE = [*CARGO, "test", "-p", "rgit-cli", "--test", "cli_suite", "--locked", "--"]
 EXACT = [*SUITE, "--exact", "--nocapture"]
 # Leave headroom for Cargo replacing its prefix with the path to the test binary.

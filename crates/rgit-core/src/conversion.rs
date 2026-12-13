@@ -177,12 +177,11 @@ impl Encoding {
                     (false, None) => &bytes,
                     _ => return Err(invalid()),
                 };
-                let words = bytes.chunks_exact(2);
-                if !words.remainder().is_empty() {
+                let (words, remainder) = bytes.as_chunks::<2>();
+                if !remainder.is_empty() {
                     return Err(invalid());
                 }
-                let text = char::decode_utf16(words.map(|word| {
-                    let raw = [word[0], word[1]];
+                let text = char::decode_utf16(words.iter().map(|&raw| {
                     if little {
                         u16::from_le_bytes(raw)
                     } else {

@@ -785,8 +785,10 @@ impl Block {
         }
         let end = len - trailer as usize;
         let mut offsets = bytes[end..len - 2]
-            .chunks_exact(3)
-            .map(|b| read_u24([b[0], b[1], b[2]]))
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&b| read_u24(b))
             .peekable();
         if offsets.peek() != Some(&start) {
             return Err(Error::Restart);

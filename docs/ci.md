@@ -11,9 +11,9 @@ that never reports blocks the PR. Skip steps inside a job instead, so the job
 still reports success.
 
 - `Format and Clippy`
-- `Test (ubuntu-latest, Rust 1.94.1)`
-- `Test (macos-latest, Rust 1.94.1)`
-- `Test (windows-latest, Rust 1.94.1)`
+- `Test (ubuntu-latest, Rust 1.100.1)`
+- `Test (macos-latest, Rust 1.100.1)`
+- `Test (windows-latest, Rust 1.100.1)`
 
 ## Concurrency
 

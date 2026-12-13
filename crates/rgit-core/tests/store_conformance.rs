@@ -426,7 +426,8 @@ fn git_ignore_and_attribute_oracles() -> Result {
         for fields in expected
             .split(|&b| b == 0)
             .collect::<Vec<_>>()
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
         {
             let value = match actual.get(fields[1]) {
                 Some(Attribute::Set) => b"set".as_slice(),
@@ -909,8 +910,8 @@ fn ref_delta_cycles_are_refused_even_with_valid_trailers() -> Result {
         .ok_or(io::Error::other("missing delta in index"))?;
     let pack_trailer = pack_bytes.len() - width;
     let mut end = pack_trailer;
-    for location in idx_bytes[offsets..wide_offsets].chunks_exact(4) {
-        let word = u32::from_be_bytes(location.try_into()?);
+    for location in idx_bytes[offsets..wide_offsets].as_chunks::<4>().0 {
+        let word = u32::from_be_bytes(*location);
         let location = if word & 0x8000_0000 == 0 {
             word as usize
         } else {

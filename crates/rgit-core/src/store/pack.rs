@@ -133,9 +133,11 @@ pub(crate) fn verify_reverse(dir: &Anchor, name: &[u8], kind: HashKind) -> Resul
         || word(data, 8)? != u32::from(rgit_kernel::commit_graph::hash_version(kind))
         || &data[end..] != index.pack_hash.as_bytes()
         || data[12..end]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .zip(&index.by_offset)
-            .any(|(bytes, row)| bytes != row.to_be_bytes())
+            .any(|(bytes, row)| *bytes != row.to_be_bytes())
     {
         return Err(Error::Malformed("pack reverse index"));
     }

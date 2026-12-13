@@ -235,7 +235,7 @@ fn refused_destinations_and_rewrites_never_spawn() -> Result {
     .into_iter()
     .map(str::to_owned)
     .collect::<Vec<_>>();
-    for byte in [b' ', b'\\', b'\t', b';', b'%', b'$', b'\'', b'&'] {
+    for byte in *b" \\\t;%$'&" {
         let c = char::from(byte);
         corpus.push(format!("ssh://u{c}ser@host/project"));
         corpus.push(format!("u@ho{c}st:project"));

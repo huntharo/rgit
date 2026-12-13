@@ -129,7 +129,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        rust: ["1.94.1"]
+        rust: ["1.100.1"]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -164,7 +164,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest]
-        rust: ["1.94.1"]
+        rust: ["1.100.1"]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -217,11 +217,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.94.1 --profile minimal --component clippy
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy
       # All shards build the same CLI suite. Only one writes the shared cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: rust-1.94.1
+          key: rust-1.100.1
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       - run: git --version
       - run: python scripts/run-ci-shard.py --shard ${{ matrix.shard }}/4
@@ -230,11 +230,11 @@ jobs:
           GIT_CONFIG_GLOBAL: ${{ runner.temp }}/rgit-empty-global-config
       - name: Check Windows FFI lint rules
         if: matrix.shard == 1
-        run: cargo +1.94.1 clippy -p rgit-fs-win --all-targets --locked -- -D warnings
+        run: cargo +1.100.1 clippy -p rgit-fs-win --all-targets --locked -- -D warnings
 
   # Preserve the branch protection context even when docs skip the matrix.
   test-windows:
-    name: Test (windows-latest, Rust 1.94.1)
+    name: Test (windows-latest, Rust 1.100.1)
     runs-on: ubuntu-latest
     needs: [paths, test-windows-shard]
     if: always()

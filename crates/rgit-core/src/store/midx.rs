@@ -128,7 +128,7 @@ impl Midx {
         for start in (0..count).step_by(8192) {
             let block = &mut buffer[..(count - start).min(8192) * 8];
             read(block)?;
-            for (i, record) in block.chunks_exact(8).enumerate() {
+            for (i, record) in block.as_chunks::<8>().0.iter().enumerate() {
                 let slot = word(record, 0)? as usize;
                 let offset = u64::from(word(record, 4)?);
                 if slot >= packs || offset < PACK_HEADER {
@@ -226,7 +226,7 @@ impl Midx {
             return Err(Error::Malformed("multi-pack-index LOFF size"));
         }
         let mut used_large = vec![false; large.map_or(0, |data| data.len() / 8)];
-        for record in offsets.chunks_exact(8) {
+        for record in offsets.as_chunks::<8>().0 {
             let pack = word(record, 0)? as usize;
             let offset = word(record, 4)?;
             let offset = if let Some(large) = large.filter(|_| offset & LARGE != 0) {
@@ -304,7 +304,7 @@ impl Midx {
         let mut order = Vec::with_capacity(seen.len());
         let mut ranges = vec![(0, 0); self.names.len()];
         let mut previous = None;
-        for entry in reverse.chunks_exact(4) {
+        for entry in reverse.as_chunks::<4>().0 {
             let row = word(entry, 0)? as usize;
             let slot = seen
                 .get_mut(row)
@@ -330,7 +330,7 @@ impl Midx {
             if data.len() != ranges.len() * 8 {
                 return Err(Error::Malformed("MIDX bitmap pack ranges"));
             }
-            for ((start, count), row) in ranges.into_iter().zip(data.chunks_exact(8)) {
+            for ((start, count), row) in ranges.into_iter().zip(data.as_chunks::<8>().0) {
                 if word(row, 4)? as usize != count || count != 0 && word(row, 0)? as usize != start
                 {
                     return Err(Error::Malformed("MIDX bitmap pack ranges"));
