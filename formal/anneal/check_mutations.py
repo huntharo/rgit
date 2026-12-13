@@ -15,10 +15,12 @@ import tempfile
 # Each arithmetic root has concrete witnesses independent of the symbolic model.
 # Bind the arity and specification as well as the exact expected rfl diagnostic.
 WORD_CERTIFICATES = {
+    "index::checked_entry_span": ("returnsWords", "entrySpan", "checkEntryBoundary"),
     "pack::checked_delta_base": ("returnsWords", "deltaBase", "checkDeltaBoundary"),
     "pack::checked_offset_digit": ("returnsWords", "offsetDigit", "checkOffsetBoundary"),
     "pack::checked_size_digit": ("returnsWords", "sizeDigit", "checkSizeBoundary"),
     "pktline::checked_length": ("returnsFourWords", "packetLength", "checkPacketBoundary"),
+    "reftable::checked_continuation": ("returnsWords", "continuationValue", "checkContinuationBoundary"),
     "reftable::checked_restart_bytes": ("returnsWords", "restartBytes", "checkRestartBoundary"),
 }
 
@@ -41,6 +43,14 @@ MUTATIONS = (
      "config-key-name-mutant.json"),
     ("src/config.rs", "(byte <= b'.')", "(byte <= b'/')",
      "config-section-name-mutant.json"),
+    ("src/index.rs", "fixed <= MAX_UNPADDED && ", "",
+     "index-span-fixed-overflow-mutant.json"),
+    ("src/index.rs", "path_len <= MAX_UNPADDED", "path_len < MAX_UNPADDED",
+     "index-span-last-fit-mutant.json"),
+    ("src/index.rs", ">> 3u64", ">> 2u64",
+     "index-span-alignment-mutant.json"),
+    ("src/index.rs", "* 8 + 8", "* 8",
+     "index-span-terminator-mutant.json"),
     ("src/index.rs", "first <= b'Z'", "first < b'Z'",
      "index-optional-extension-mutant.json"),
     ("src/index.rs", "byte & ASSUME_VALID != 0", "byte & EXTENDED != 0",
@@ -99,6 +109,14 @@ MUTATIONS = (
      "refname-leading-dot-mutant.json"),
     ("src/refname.rs", "(byte == b'~')", "(byte == b'`')",
      "refname-forbidden-byte-mutant.json"),
+    ("src/reftable.rs", "digit <= 127", "digit <= 128",
+     "reftable-continuation-digit-mutant.json"),
+    ("src/reftable.rs", "value <= MAX_UNBIASED", "value < MAX_UNBIASED",
+     "reftable-continuation-last-fit-mutant.json"),
+    ("src/reftable.rs", "digit + value + 1", "digit + value",
+     "reftable-continuation-bias-mutant.json"),
+    ("src/reftable.rs", "value + 1) * 128", "value + 1) * 64",
+     "reftable-continuation-radix-mutant.json"),
     ("src/reftable.rs", "count > 0 && ", "",
      "restart-empty-mutant.json"),
     ("src/reftable.rs", "count <= 65_535", "count < 65_535",
