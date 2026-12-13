@@ -18,9 +18,12 @@ PWR-723 retains the object walk for malformed and checksum-invalid graph
 files, including missing layers of a listed chain (REQ-DAG-933). Return the
 typed error with the result and print a warning for the listing command.
 Propagate filesystem errors and failures checking physical pack coverage.
-Ancestor pruning, path Bloom lookups and three-dot diff ordering report
-graph read or decode errors directly. Explicit `core.commitGraph=false`
-bypasses these reads.
+If stored topological levels or corrected dates disagree with the values
+computed from graph edges, `merge-base --is-ancestor` warns and walks the
+same two tips through object parents. Checksum, layout and I/O errors
+still fail the command. The default library ancestor query, path Bloom
+lookups and three-dot diff ordering propagate graph errors directly.
+Explicit `core.commitGraph=false` bypasses these reads.
 Uncovered commits use the ODB and may lead back into the graph.
 
 This trusts internally valid interior metadata after entry checks. It does

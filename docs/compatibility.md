@@ -2157,8 +2157,11 @@ another worktree's private refs; rgit retains them.
   and falling back to generation v1. Parents are still read from the
   objects. An absent or disabled graph, a graph row whose parents disagree
   with the object, shallow history or replacement refs select the full parent
-  walk. Ancestor checks and ambiguous three-dot diff ordering report errors
-  opening or decoding a selected graph. For a malformed or checksum-invalid
+  walk. If stored generations disagree with the values computed from graph
+  edges, `merge-base --is-ancestor` warns and walks object parents. Other
+  graph read or decode errors remain fatal for this command. Library
+  `is_ancestor` calls and ambiguous three-dot diff ordering propagate graph
+  errors. For a malformed or checksum-invalid
   graph, `rev-list` warns on stderr and uses the object walk (REQ-DAG-933).
   The library retains the cause in `RevList::graph_warning`. Filesystem
   errors and errors checking physical index coverage propagate (PWR-723).

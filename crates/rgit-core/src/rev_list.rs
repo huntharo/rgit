@@ -1732,7 +1732,9 @@ impl Repository {
                 Ok(Some(graph)) => graph,
                 Ok(None) => return self.rev_list_walk(revisions, options, walk, filter),
                 Err(
-                    error @ (crate::store::Error::Malformed(_) | crate::store::Error::Checksum(_)),
+                    error @ (crate::store::Error::Malformed(_)
+                    | crate::store::Error::GenerationMismatch(_)
+                    | crate::store::Error::Checksum(_)),
                 ) => {
                     let mut list = self.rev_list_walk(revisions, options, walk, filter)?;
                     list.graph_warning = Some(error);

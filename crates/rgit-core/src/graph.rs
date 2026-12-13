@@ -62,8 +62,24 @@ impl Repository {
         descendant: &BStr,
         limits: GraphLimits,
     ) -> Result<bool, Error> {
+        self.is_ancestor_with_generation_fallback(ancestor, descendant, limits, |err| {
+            Err(err.into())
+        })
+    }
+
+    /// Let a read-only caller report inconsistent generations and continue
+    /// along object parents. Checksum, layout and I/O errors remain fatal.
+    pub fn is_ancestor_with_generation_fallback(
+        &self,
+        ancestor: &BStr,
+        descendant: &BStr,
+        limits: GraphLimits,
+        on_mismatch: impl FnOnce(crate::store::Error) -> Result<(), Error>,
+    ) -> Result<bool, Error> {
         let roots = [self.commit_id(ancestor)?, self.commit_id(descendant)?];
-        if let Some(answer) = self.generation_is_ancestor(roots[0], roots[1], limits)? {
+        if let Some(answer) =
+            self.generation_is_ancestor(roots[0], roots[1], limits, on_mismatch)?
+        {
             return Ok(answer);
         }
         let graph = self.commit_graph(&roots, limits)?;
@@ -82,6 +98,7 @@ impl Repository {
         ancestor: ObjectId,
         descendant: ObjectId,
         limits: GraphLimits,
+        on_mismatch: impl FnOnce(crate::store::Error) -> Result<(), Error>,
     ) -> Result<Option<bool>, Error> {
         let common = self.common_anchor()?;
         if !self.history_boundaries(&common, limits)?.is_empty()
@@ -93,10 +110,14 @@ impl Repository {
             return Ok(None);
         }
         let objects_dir = common.sub(b"objects")?;
-        let Some((generations, _)) =
-            crate::store::commit_graph::load(&objects_dir, self.object_hash())?
-        else {
-            return Ok(None);
+        let generations = match crate::store::commit_graph::load(&objects_dir, self.object_hash()) {
+            Ok(Some((graph, _))) => graph,
+            Ok(None) => return Ok(None),
+            Err(err @ crate::store::Error::GenerationMismatch(_)) => {
+                on_mismatch(err)?;
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
         };
         let Some(target) = generations.position(ancestor.oid()) else {
             return Ok(None);

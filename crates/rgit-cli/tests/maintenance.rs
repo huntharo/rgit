@@ -282,7 +282,15 @@ fn commit_graph_round_trip_preserves_octopus_parents_and_skewed_merge_bases() ->
             );
             assert_ne!(rgit(root, &["fsck", "--strict"])?.status.code(), Some(0));
             support::same(root, &["merge-base", "--all", "octopus", "side"])?;
-            support::same(root, &["rev-list", "--count", "octopus"])?;
+            // Only the deliberately damaged graph should trigger the warning.
+            let args = ["rev-list", "--count", "octopus"];
+            let expected = git(root, &args)?;
+            let actual = ok(root, &args)?;
+            assert_eq!(actual.stdout, expected.stdout);
+            assert_eq!(
+                String::from_utf8(actual.stderr)?.trim_end(),
+                "warning: commit-graph checksum mismatch; using object history"
+            );
         }
     }
     Ok(())

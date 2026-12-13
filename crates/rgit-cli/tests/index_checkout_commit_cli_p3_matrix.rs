@@ -6,9 +6,8 @@ use crate::{
 };
 use std::{
     fs,
-    io::Write,
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
 };
 use tempfile::{TempDir, tempdir};
 
@@ -40,14 +39,9 @@ fn command(p: &Path, bin: &str) -> Command {
 }
 
 fn pipe(p: &Path, bin: &str, args: &[&str], data: &[u8]) -> Result<Output> {
-    let mut child = command(p, bin)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    child.stdin.take().ok_or("no stdin")?.write_all(data)?;
-    Ok(child.wait_with_output()?)
+    // Invalid compression levels can close stdin before the first write.
+    // Reap the child and check its exit status even when that write races.
+    crate::wave6_support::pipe(command(p, bin).args(args), data)
 }
 
 fn ok(out: Output, args: &[&str]) -> Result<Vec<u8>> {
