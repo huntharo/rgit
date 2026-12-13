@@ -608,7 +608,17 @@ impl Repository {
                 Effect::SyncTargetDirectory(Target::Index) => {
                     // The lock performs directory sync as part of publication.
                 }
-                _ => return Err(invalid_plan()),
+                Effect::AcquireHeadLock
+                | Effect::ReadHeadTarget { .. }
+                | Effect::AcquireTargetLock(_)
+                | Effect::CompareUnderLock { .. }
+                | Effect::WriteAndSyncLock { .. }
+                | Effect::ConfirmLockOwnership(_)
+                | Effect::AppendAndSyncReflog { .. }
+                | Effect::AppendAndSyncHeadReflogIfMatched { .. }
+                | Effect::RenameOwnedLock(_)
+                | Effect::SyncTargetDirectory(_)
+                | Effect::ReleaseHeadLock => return Err(invalid_plan()),
             }
         }
         Ok(Some(prepared.outcome))

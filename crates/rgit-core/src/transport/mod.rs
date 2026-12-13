@@ -760,9 +760,11 @@ fn approve_all(
                         | Refusal::FsMonitor
                         | Refusal::Signing => {
                             use crate::store::config_stack::Scope;
-                            if !setting.protected()
-                                || !matches!(setting.scope, Scope::System | Scope::Global)
-                            {
+                            let allowed = match setting.scope {
+                                Scope::System | Scope::Global => setting.protected(),
+                                Scope::Local | Scope::Worktree | Scope::Command => false,
+                            };
+                            if !allowed {
                                 return Err(reason.into());
                             }
                         }

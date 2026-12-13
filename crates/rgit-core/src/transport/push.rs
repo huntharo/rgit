@@ -1565,7 +1565,9 @@ pub(super) fn build_pack(
                     let kind = match entry.mode {
                         TreeMode::Gitlink => continue,
                         TreeMode::Tree => ObjectKind::Tree,
-                        _ => ObjectKind::Blob,
+                        TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
+                            ObjectKind::Blob
+                        }
                     };
                     if !allowed(entry.oid, kind, child_depth) {
                         continue;

@@ -193,7 +193,7 @@ impl Repository {
             ReadTreeMode::Replace => !revisions.is_empty(),
             ReadTreeMode::Empty => revisions.is_empty(),
             ReadTreeMode::Merge => (1..=8).contains(&revisions.len()),
-            _ => revisions.len() == 1,
+            ReadTreeMode::Reset | ReadTreeMode::Prefix(_) => revisions.len() == 1,
         };
         if !valid_count
             || (update_worktree && matches!(mode, ReadTreeMode::Replace | ReadTreeMode::Empty))

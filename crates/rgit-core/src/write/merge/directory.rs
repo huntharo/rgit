@@ -77,10 +77,11 @@ pub(in crate::write) fn renames(
         right: detect(base, right, threshold, &mut read)?,
         moves: Vec::new(),
     };
-    let policy = repo.directory_renames()?;
-    if policy == Policy::Disabled {
-        return Ok(result);
-    }
+    let conflict = match repo.directory_renames()? {
+        Policy::Disabled => return Ok(result),
+        Policy::Move => false,
+        Policy::Conflict => true,
+    };
     let mut moves = Vec::new();
     let mut destinations = BTreeSet::new();
     let mut ambiguous = BTreeSet::new();
@@ -115,7 +116,7 @@ pub(in crate::write) fn renames(
                 from: path.clone(),
                 to,
                 ours,
-                conflict: policy == Policy::Conflict,
+                conflict,
             });
         }
     }

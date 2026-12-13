@@ -115,7 +115,7 @@ impl Repository {
         let hash = self.object_hash();
         let expected = match update.expected {
             RefExpectation::MustEqual(id) => Some(id),
-            _ => None,
+            RefExpectation::Any | RefExpectation::MustNotExist => None,
         };
         let publication = if update.name == b"HEAD" {
             Publication::DetachedHead {
@@ -1265,7 +1265,7 @@ impl Repository {
             let head = refs.get(b"HEAD".as_slice());
             protect(head.and_then(|value| match value {
                 RefValue::Symbolic(target) => Some(target.as_slice()),
-                _ => None,
+                RefValue::Deletion | RefValue::Direct(_) | RefValue::Peeled(..) => None,
             }))?;
             let checks: Vec<_> = protect_head
                 .then(|| (b"HEAD".to_vec(), head.cloned()))
@@ -1448,7 +1448,9 @@ impl Repository {
                     {
                         let old = match edit.expected {
                             RefExpectation::MustEqual(old) => old,
-                            _ => ObjectId::null(self.object_hash()),
+                            RefExpectation::Any | RefExpectation::MustNotExist => {
+                                ObjectId::null(self.object_hash())
+                            }
                         };
                         let line = reflog_line(
                             old,

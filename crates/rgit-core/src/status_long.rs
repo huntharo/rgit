@@ -160,7 +160,10 @@ impl Repository {
                     value: crate::reftable::RefValue::Deletion,
                     ..
                 } => None,
-                _ => Some(None),
+                crate::reftable::Record::Ref { .. }
+                | crate::reftable::Record::Log(_)
+                | crate::reftable::Record::Object(_)
+                | crate::reftable::Record::Index(_) => Some(None),
             });
         }
         Ok(None)

@@ -282,7 +282,9 @@ fn serve_v2(
                     }
                     count += 1;
                 }
-                _ => return Err(Error::Protocol("invalid Git v2 capability packet")),
+                wire::Packet::End | wire::Packet::Data(_) => {
+                    return Err(Error::Protocol("invalid Git v2 capability packet"));
+                }
             }
         };
         if command == b"bundle-uri" || command == b"object-info" {

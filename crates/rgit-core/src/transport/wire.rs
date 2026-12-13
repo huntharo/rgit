@@ -120,7 +120,9 @@ impl<'a> Reader<'a> {
                     lines.push(data.to_vec());
                 }
                 Packet::Flush => return Ok(lines),
-                _ => return Err(Error::Protocol("unexpected Git control packet")),
+                Packet::Delimiter | Packet::End => {
+                    return Err(Error::Protocol("unexpected Git control packet"));
+                }
             }
         }
     }
@@ -859,7 +861,9 @@ fn fetch_response(
             let data = match reader.packet(input)? {
                 Packet::Delimiter => break,
                 Packet::Data(data) => data.strip_suffix(b"\n").unwrap_or(data),
-                _ => return Err(Error::Protocol("incomplete shallow-info section")),
+                Packet::Flush | Packet::End => {
+                    return Err(Error::Protocol("incomplete shallow-info section"));
+                }
             };
             let (hex, add) = if let Some(hex) = data.strip_prefix(b"shallow ") {
                 (hex, true)
@@ -891,7 +895,9 @@ fn fetch_response(
             let data = match reader.packet(input)? {
                 Packet::Delimiter if expected.is_empty() => break,
                 Packet::Data(data) => data.strip_suffix(b"\n").unwrap_or(data),
-                _ => return Err(Error::Protocol("incomplete wanted-refs section")),
+                Packet::Flush | Packet::Delimiter | Packet::End => {
+                    return Err(Error::Protocol("incomplete wanted-refs section"));
+                }
             };
             // The update plan and connectivity checks are pinned to ls-refs.
             // Never publish a stale plan when another replica serves the pack.
@@ -939,7 +945,9 @@ fn sideband_pack(
                 }
             }
             Packet::Flush if total != 0 => return Ok(()),
-            _ => return Err(Error::Protocol("incomplete Git pack response")),
+            Packet::Flush | Packet::Delimiter | Packet::End => {
+                return Err(Error::Protocol("incomplete Git pack response"));
+            }
         }
     }
 }

@@ -525,10 +525,7 @@ fn human(
         }
         used
     };
-    let hex_len = blame
-        .origins
-        .first()
-        .map_or(40, |origin| origin.id.to_string().len());
+    let hex_len = repo.object_hash().byte_len() * 2;
     let compat = args.compat;
     // Prefix markers widen the column so the hashes stay aligned.
     let width = match abbrev {
