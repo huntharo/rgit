@@ -4413,6 +4413,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/ls_files_mainline_graph.rs::rev_list_and_log_graph_filters_match_c_git"
     },
+    "REQ-DAG-700": {
+      "statement": "Revision ref patterns consume exclusions at the next selector and respect ordered transfer and service hideRefs settings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::ordered_ref_patterns_and_hidden_namespaces"
+    },
+    "REQ-DAG-701": {
+      "statement": "Parent-set expressions expand numbered parents in order and retain the requested symbolic spelling and verification status.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::parent_sets_preserve_spelling_and_verify_cardinality"
+    },
+    "REQ-DAG-702": {
+      "statement": "Path-limited parent lists and boundary lines use the simplified edges in forward and reverse output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::rewritten_parents_and_boundary_order"
+    },
+    "REQ-DAG-703": {
+      "statement": "Merge bases and independent tips across unequal histories agree with C Git with and without a reachable commit graph.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::bases_after_one_side_runs_out"
+    },
+    "REQ-DAG-704": {
+      "statement": "Revision walks return maximal tips and preserve ancestry and ordering across commit graph generation formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::reachability_and_maximal_tips_across_graph_layers"
+    },
+    "REQ-DAG-705": {
+      "statement": "Commit-ordered object output associates paths with the first tree traversal that discovers each object.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::object_paths_and_first_discovery_in_commit_order"
+    },
+    "REQ-DAG-706": {
+      "statement": "Object filters preserve explicit tips by default and honor filter-provided-objects on packed history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::bitmap_filters_preserve_provided_objects"
+    },
+    "REQ-DAG-707": {
+      "statement": "Kept packs stop commit traversal while unpacked selection also removes packed tree and blob objects, including with a multi-pack index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::kept_packs_cut_commits_but_unpacked_also_skips_blobs"
+    },
     "REQ-DAG-900": {
       "statement": "Across both hashes and ref stores, rebase --onto selects the suffix after the upstream and parents it at the destination.",
       "tier": "os_oracle",

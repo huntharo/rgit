@@ -139,7 +139,7 @@ enum Command {
     /// Manage the sparse worktree projection.
     SparseCheckout {
         #[command(subcommand)]
-        action: sparse_cli::SparseCheckout,
+        action: Box<sparse_cli::SparseCheckout>,
     },
     #[command(flatten)]
     Object(plumbing_cli::ObjectCommand),
@@ -1141,7 +1141,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                         }
                     }
                 }
-                Some(ref name) if matches!(name.as_str(), "log" | "reflog") => {
+                Some(ref name) if matches!(name.as_str(), "log" | "reflog" | "rev-list") => {
                     if let Some(n) = text.strip_prefix('-')
                         && !n.is_empty()
                         && n.bytes().all(|b| b.is_ascii_digit())
@@ -1334,7 +1334,14 @@ fn dispatch() -> Result<u8> {
             Err(error) => error.exit(),
         };
         let subcommand = matches.subcommand_name().unwrap_or_default().to_owned();
+        let inputs = matches
+            .subcommand_matches("rev-list")
+            .map(query_cli::ordered_inputs)
+            .transpose()?;
         let mut cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+        if let (Command::RevList(args), Some(inputs)) = (&mut cli.command, inputs) {
+            args.inputs = inputs;
+        }
         if !matches!(subcommand.as_str(), "init" | "clone" | "version")
             && let Ok(directory) = dunce::canonicalize(&cli.options.directory)
         {
@@ -1492,9 +1499,26 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
         literal: cli.options.literal_pathspecs,
         icase: cli.options.icase_pathspecs,
     });
+    let mut no_replace = cli.options.no_replace_objects;
+    if !no_replace
+        && !cli.options.config_overrides.is_empty()
+        && matches!(cli.command, Command::RevList(_) | Command::Metadata(_))
+    {
+        use rgit_core::store::config_stack::{Scope, load};
+        let settings = load(
+            &cli.options.directory,
+            None,
+            Some(Scope::Command),
+            false,
+            &cli.options.config_overrides,
+        )?;
+        if let Some(setting) = external_git::setting(&settings, b"core", None, b"usereplacerefs") {
+            no_replace = !setting.entry.boolean()?;
+        }
+    }
     let autoupdate = rerere_autoupdate_setting(&cli)?;
     let (result, notices) = rgit_core::write::with_rerere_session(autoupdate, || {
-        if cli.options.no_replace_objects {
+        if no_replace {
             rgit_core::without_replace_objects(|| run_configured(cli, out, err))
         } else {
             run_configured(cli, out, err)
@@ -4718,7 +4742,14 @@ mod tests {
     fn parsed_commands_fit_their_size_budgets() {
         for (name, bytes, limit) in [
             ("Cli", size_of::<Cli>(), CLI_SIZE_BUDGET),
-            ("Command", size_of::<Command>(), 64),
+            ("Command", size_of::<Command>(), 32),
+            ("RevList", size_of::<history_cli::RevList>(), 224),
+            ("RevList arguments", size_of::<query_cli::RevList>(), 112),
+            (
+                "MaintenanceCommand",
+                size_of::<maintenance::MaintenanceCommand>(),
+                24,
+            ),
             ("WorkflowCommand", size_of::<WorkflowCommand>(), 64),
             ("TransportCommand", size_of::<TransportCommand>(), 64),
             ("DailyCommand", size_of::<daily::DailyCommand>(), 64),
@@ -4792,7 +4823,10 @@ mod tests {
     }
 
     fn check_parser_stack(bytes: usize) -> io::Result<()> {
-        let worker = std::thread::Builder::new().stack_size(bytes).spawn(|| {
+        let parser = std::thread::Builder::new()
+            .name(format!("cli-parser-{bytes}"))
+            .stack_size(bytes);
+        let worker = parser.spawn(|| {
             let clone = Cli::try_parse_from(["rgit", "clone", "--depth=2", "./source"]);
             assert!(matches!(
                 clone.map(|cli| cli.command),
@@ -5061,6 +5095,20 @@ mod tests {
                 &["rgit", "format-patch", "--base=auto", "--stdout", "HEAD~2"],
                 &["rgit", "worktree", "remove", "-f", "-f", "linked"],
                 &["rgit", "rev-list", "--author=Name", "--all"],
+                &[
+                    "rgit",
+                    "rev-list",
+                    "--exclude=private/*",
+                    "--branches=topic/*",
+                    "--exclude-hidden=fetch",
+                    "--glob=refs/tags/*",
+                    "--not",
+                    "--remotes",
+                    "--stdin",
+                    "--objects",
+                    "--missing=print-info",
+                    "--missing-only",
+                ],
                 &["rgit", "patch-id", "--stable"],
                 &["rgit", "patch-id", "--verbatim"],
                 &[

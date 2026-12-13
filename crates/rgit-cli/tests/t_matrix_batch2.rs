@@ -727,6 +727,7 @@ fn rev_list_object_filters_and_their_composition_match_c_git() -> Result {
     })?;
     for filters in [
         &["--filter=blob:none"][..],
+        &["--filter=object:type=blob"],
         &["--filter=blob:limit=100"],
         &["--filter=blob:limit=1k"],
         &["--filter=tree:0"],
@@ -757,17 +758,16 @@ fn rev_list_object_filters_and_their_composition_match_c_git() -> Result {
         );
         assert_eq!(stdout(&got), stdout(&want), "{args:?}");
     }
-    // object:type and omitted-object reporting are refused explicitly.
-    for filter in [
-        &["--filter=object:type=blob"][..],
-        &["--filter=blob:none", "--filter-print-omitted"],
-    ] {
-        let mut args = vec!["rev-list", "--objects"];
-        args.extend_from_slice(filter);
-        args.push("v1");
-        let got = run(Tool::Rgit, actual.path(), &args)?;
-        assert!(!got.status.success(), "{args:?}: {}", text(&got));
-    }
+    // Omitted-object reporting is still refused explicitly.
+    let args = [
+        "rev-list",
+        "--objects",
+        "--filter=blob:none",
+        "--filter-print-omitted",
+        "v1",
+    ];
+    let got = run(Tool::Rgit, actual.path(), &args)?;
+    assert!(!got.status.success(), "{args:?}: {}", text(&got));
     Ok(())
 }
 

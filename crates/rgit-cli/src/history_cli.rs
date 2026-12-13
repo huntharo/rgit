@@ -255,23 +255,37 @@ impl WalkArgs {
     }
 }
 
+// Keep these groups as siblings. Nesting selectors under the other revision
+// arguments puts both generated clap builders on the 256 KiB stack at once.
 #[derive(Args)]
 #[group(skip)]
 pub struct RevList {
     #[command(flatten)]
-    existing: query_cli::RevList,
+    existing: Box<query_cli::RevList>,
+    #[command(flatten)]
+    selectors: Box<query_cli::RefSelectors>,
+    #[arg(skip)]
+    pub(crate) inputs: Vec<Vec<u8>>,
     #[command(flatten)]
     pub(crate) output: query_cli::ListOutput,
     #[command(flatten)]
     pub(crate) order: query_cli::RevListOrder,
     #[command(flatten)]
-    pub(crate) object_walk: query_cli::RevListObjects,
+    pub(crate) object_walk: Box<query_cli::RevListObjects>,
     #[command(flatten)]
     pub(crate) parents: ParentArgs,
     #[command(flatten)]
-    filters: FilterArgs,
+    filters: Box<FilterArgs>,
 }
 
+impl RevList {
+    pub(crate) fn filters(&self) -> Result<Option<FilterOptions>> {
+        self.filters
+            .active()
+            .then(|| self.filters.options())
+            .transpose()
+    }
+}
 impl Deref for RevList {
     type Target = query_cli::RevList;
 
@@ -301,15 +315,6 @@ pub struct CherryArgs {
 
 pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
     match command {
-        Command::RevList(args) if args.filters.active() => {
-            query_cli::rev_list(
-                &Repository::discover_queries(directory)?,
-                directory,
-                out,
-                args,
-                Some(&args.filters.options()?),
-            )?;
-        }
         Command::History(HistoryCommand::PatchId(args)) => {
             let (hash, configured) = match Repository::discover_history(directory) {
                 Ok(repo) => {

@@ -373,3 +373,238 @@ impl Repository {
         Ok(root.lstat(&name)?.is_some())
     }
 }
+
+/// Exclusions are consumed by the next pseudo-ref option. Keep them separate
+/// from negative revision roots, which exclude the entire reachable history.
+#[derive(Default)]
+pub struct RefSelection {
+    exclude: Vec<Vec<u8>>,
+    hidden: Option<Vec<Vec<u8>>>,
+}
+
+impl RefSelection {
+    pub fn exclude(&mut self, pattern: &[u8]) {
+        self.exclude.push(pattern.to_vec());
+    }
+
+    pub fn exclude_hidden(
+        &mut self,
+        section: &[u8],
+        settings: &[store::config_stack::Setting],
+    ) -> Result<(), Error> {
+        if !matches!(section, b"fetch" | b"receive" | b"uploadpack") {
+            return Err(Error::Other(Box::new(super::RevisionError(format!(
+                "unsupported section for hidden refs: {}",
+                BStr::new(section)
+            )))));
+        }
+        if self.hidden.is_some() {
+            return Err(Error::Other(Box::new(super::RevisionError(
+                "--exclude-hidden= passed more than once".into(),
+            ))));
+        }
+        self.hidden = Some(
+            settings
+                .iter()
+                .map(|s| &s.entry)
+                .filter(|e| {
+                    e.subsection.is_none()
+                        && e.name.eq_ignore_ascii_case(b"hiderefs")
+                        && (e.section.eq_ignore_ascii_case(b"transfer")
+                            || e.section.eq_ignore_ascii_case(section))
+                })
+                .filter_map(|e| e.value.clone())
+                .collect(),
+        );
+        Ok(())
+    }
+
+    pub fn has_hidden(&self) -> bool {
+        self.hidden.is_some()
+    }
+
+    fn hidden(&self, name: &[u8]) -> bool {
+        let Some(rules) = &self.hidden else {
+            return false;
+        };
+        for rule in rules.iter().rev() {
+            let allow = rule.starts_with(b"!");
+            let rule = rule.strip_prefix(b"!").unwrap_or(rule);
+            let mut prefix = rule.strip_prefix(b"^").unwrap_or(rule);
+            while let Some(rest) = prefix.strip_suffix(b"/") {
+                prefix = rest;
+            }
+            if name
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+            {
+                return !allow;
+            }
+        }
+        false
+    }
+
+    pub fn select(
+        &mut self,
+        repo: &Repository,
+        namespace: &[u8],
+        pattern: &[u8],
+        include_head: bool,
+    ) -> Result<Vec<crate::Reference>, Error> {
+        let selection = std::mem::take(self);
+        let mut glob = pattern.to_vec();
+        if namespace.is_empty() && !glob.is_empty() && !glob.starts_with(b"refs/") {
+            glob = [b"refs/".as_slice(), &glob].concat();
+        }
+        if !glob.is_empty() && !glob.iter().any(|c| b"*?[".contains(c)) {
+            if !glob.ends_with(b"/") {
+                glob.push(b'/');
+            }
+            glob.push(b'*');
+        }
+        let mut result = Vec::new();
+        let mut budget = store::glob::budget();
+        for reference in repo
+            .inner
+            .query_refs(|name| name.starts_with(namespace), true)?
+        {
+            let name = &reference.name[namespace.len()..];
+            let mut matches = |pat: &[u8]| -> Result<bool, Error> {
+                budget = budget
+                    .checked_sub(pat.len().saturating_mul(name.len() + 1))
+                    .ok_or(store::Error::Limit("revision ref matching"))?;
+                Ok(store::glob::wild(pat, name, false, false))
+            };
+            if (!glob.is_empty() && !matches(&glob)?) || selection.hidden(&reference.name) {
+                continue;
+            }
+            let mut excluded = false;
+            for pat in &selection.exclude {
+                if matches(pat)? {
+                    excluded = true;
+                    break;
+                }
+            }
+            if !excluded {
+                result.push(crate::Reference {
+                    name: reference.name,
+                    id: reference.oid.into(),
+                });
+            }
+        }
+        if include_head
+            && !selection.hidden(b"HEAD")
+            && !selection
+                .exclude
+                .iter()
+                .any(|pat| store::glob::wild(pat, b"HEAD", false, false))
+            && let Some(id) = repo.inner.head_id()?
+        {
+            result.push(crate::Reference {
+                name: b"HEAD".to_vec(),
+                id: id.into(),
+            });
+        }
+        Ok(result)
+    }
+}
+
+/// One argument emitted by a revision-set shorthand.
+pub struct RevisionTerm {
+    pub name: Vec<u8>,
+    pub id: ObjectId,
+    pub exclude: bool,
+}
+
+impl Repository {
+    /// Expand A..B and A...B into positive revisions and excluded bases.
+    /// Paths and message search patterns can contain literal dots.
+    pub fn range_set(&self, raw: &[u8]) -> Result<Option<Vec<RevisionTerm>>, Error> {
+        let range = raw.split(|&c| c == b':').next().unwrap_or_default();
+        let Some(at) = range.windows(2).position(|p| p == b"..") else {
+            return Ok(None);
+        };
+        if raw == b".." || raw.windows(3).any(|p| p == b"^{/") {
+            return Ok(None);
+        }
+        let symmetric = raw[at..].starts_with(b"...");
+        let term = |name: &[u8], exclude| -> Result<RevisionTerm, Error> {
+            let name = if name.is_empty() { b"HEAD" } else { name };
+            let id = self.resolve(BStr::new(&self.expand_revision(name)?))?;
+            Ok(RevisionTerm {
+                name: name.to_vec(),
+                id,
+                exclude,
+            })
+        };
+        let mut terms = vec![
+            term(&raw[at + if symmetric { 3 } else { 2 }..], false)?,
+            term(&raw[..at], !symmetric)?,
+        ];
+        if symmetric {
+            for id in self.merge_bases(
+                BStr::new(&terms[1].name),
+                BStr::new(&terms[0].name),
+                GraphLimits::default(),
+            )? {
+                terms.push(RevisionTerm {
+                    name: id.to_string().into_bytes(),
+                    id,
+                    exclude: true,
+                });
+            }
+        }
+        Ok(Some(terms))
+    }
+
+    /// Expand the terminal parent-set operators. Keep both the original
+    /// spelling and the resolved ID so a wide merge only needs one decode.
+    pub fn parent_set(&self, raw: &[u8]) -> Result<Option<Vec<RevisionTerm>>, Error> {
+        let Some(pos) = raw.iter().rposition(|&c| c == b'^') else {
+            return Ok(None);
+        };
+        let (name, suffix) = raw.split_at(pos);
+        let selected = match suffix {
+            b"^!" | b"^@" => None,
+            b"^-" => Some(1),
+            _ if suffix.starts_with(b"^-") => Some(
+                std::str::from_utf8(&suffix[2..])
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .ok_or_else(|| missing(raw))?,
+            ),
+            _ => return Ok(None),
+        };
+        if name.starts_with(b"^") {
+            return Err(missing(raw));
+        }
+        let expanded = self.expand_revision(name)?;
+        let id = self.commit_id(BStr::new(&expanded))?;
+        let mut walk = QueryWalk::open(self, GraphLimits::default(), true)?;
+        let parents = &walk.node(id)?.parents;
+        if selected.is_some_and(|n| n == 0 || n > parents.len()) {
+            return Err(missing(raw));
+        }
+        let mut result = Vec::new();
+        if suffix != b"^@" {
+            result.push(RevisionTerm {
+                name: name.to_vec(),
+                id: self.resolve(BStr::new(&expanded))?,
+                exclude: false,
+            });
+        }
+        for (i, parent) in parents.iter().enumerate() {
+            if selected.is_some_and(|n| n != i + 1) {
+                continue;
+            }
+            let mut expr = name.to_vec();
+            expr.extend_from_slice(format!("^{}", i + 1).as_bytes());
+            result.push(RevisionTerm {
+                name: expr,
+                id: *parent,
+                exclude: suffix != b"^@",
+            });
+        }
+        Ok(Some(result))
+    }
+}

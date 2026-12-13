@@ -20,7 +20,7 @@ pub(crate) enum MaintenanceCommand {
     Repack(Box<Repack>),
     Gc(Box<Gc>),
     #[command(subcommand)]
-    Maintenance(Maintenance),
+    Maintenance(Box<Maintenance>),
     CommitGraph {
         #[command(subcommand)]
         action: CommitGraph,
@@ -387,7 +387,8 @@ pub(crate) fn run(
             })?;
             0
         }
-        MaintenanceCommand::Maintenance(Maintenance::Run { auto, tasks, .. }) => {
+        MaintenanceCommand::Maintenance(action) => {
+            let Maintenance::Run { auto, tasks, .. } = action.as_ref();
             let tasks = tasks.iter().copied().map(Task::from).collect::<Vec<_>>();
             let mut transport = crate::transport_options(directory, None)?;
             transport.config_overrides = Some(overrides.to_vec());
