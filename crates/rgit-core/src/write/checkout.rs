@@ -162,14 +162,20 @@ impl LocalRepository {
         request: SwitchTarget<'_>,
         options: CheckoutOptions,
     ) -> Result<(), Error> {
+        self.switch_requested(request, options).map(drop)
+    }
+
+    /// False means a pending projection was recovered in place of this request.
+    pub fn switch_requested(
+        &self,
+        request: SwitchTarget<'_>,
+        options: CheckoutOptions,
+    ) -> Result<bool, Error> {
         if !request.is_orphan() && !options.merge {
-            return self.switch_checkout(request, options, false, None);
+            self.switch_checkout(request, options, false, None)?;
+            return Ok(true);
         }
-        let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
-        if journal::recover(self)? {
-            return Ok(());
-        }
-        self.switch_checkout(request, options, false, None)
+        self.journaled_checkout(request, options, false)
     }
 
     pub fn checkout(&self, request: SwitchTarget<'_>, force: bool) -> Result<(), Error> {
@@ -214,28 +220,41 @@ impl LocalRepository {
         request: SwitchTarget<'_>,
         options: CheckoutOptions,
     ) -> Result<(), Error> {
+        self.checkout_requested(request, options).map(drop)
+    }
+
+    /// False means recovery replayed saved images. Callers must not run
+    /// conversion or report changes for the request that did not run.
+    pub fn checkout_requested(
+        &self,
+        request: SwitchTarget<'_>,
+        options: CheckoutOptions,
+    ) -> Result<bool, Error> {
+        self.journaled_checkout(request, options, true)
+    }
+
+    fn journaled_checkout(
+        &self,
+        request: SwitchTarget<'_>,
+        options: CheckoutOptions,
+        allow_revision: bool,
+    ) -> Result<bool, Error> {
         let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
         if journal::recover(self)? {
-            return Ok(());
+            return Ok(false);
         }
-        self.switch_checkout(request, options, true, None)
+        self.switch_checkout(request, options, allow_revision, None)?;
+        Ok(true)
     }
 
     /// Journaled `checkout -b <name> <start>` for `stash branch`. Returns
     /// false when it recovered an interrupted checkout instead, so the caller
     /// must not continue against the state it planned for.
     pub(super) fn checkout_new_branch(&self, name: &[u8], start: &[u8]) -> Result<bool, Error> {
-        let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
-        if journal::recover(self)? {
-            return Ok(false);
-        }
-        self.switch_checkout(
+        self.checkout_requested(
             SwitchTarget::New { name, start },
             CheckoutOptions::default(),
-            true,
-            None,
-        )?;
-        Ok(true)
+        )
     }
 
     fn can_guess(&self, guess: Option<bool>) -> Result<bool, Error> {

@@ -245,6 +245,8 @@ pub enum MergeStrategy {
     /// The built-in three-way (and octopus) merge.
     #[default]
     Default,
+    Resolve,
+    Subtree,
     /// Keep our tree and record the other heads as parents.
     Ours,
 }
@@ -254,8 +256,10 @@ impl MergeStrategy {
         match name {
             b"ort" | b"recursive" | b"octopus" => Ok(Self::Default),
             b"ours" => Ok(Self::Ours),
+            b"resolve" => Ok(Self::Resolve),
+            b"subtree" => Ok(Self::Subtree),
             _ => Err(Error::UnsupportedCapability(
-                "merge strategy (supported: ort, recursive, octopus, ours)",
+                "merge strategy (supported: ort, recursive, octopus, ours, resolve, subtree)",
             )),
         }
     }
@@ -264,6 +268,8 @@ impl MergeStrategy {
 /// Options for `merge` beyond the fast-forward policy.
 #[derive(Clone, Debug, Default)]
 pub struct MergeSettings {
+    /// An empty prefix requests automatic subtree alignment.
+    pub subtree: Option<Vec<u8>>,
     pub strategy: MergeStrategy,
     pub options: StrategyOptions,
     /// Initial rename detection. None follows repository config, zero disables it.
@@ -277,6 +283,7 @@ pub struct MergeSettings {
 /// Cherry-pick and revert options that persist across a stopped sequence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReplayOptions {
+    pub fast_forward: bool,
     /// 1-based parent number of each replayed merge commit (`-m`).
     pub mainline: Option<u32>,
     /// Update the index and worktree without committing (`-n`).
@@ -316,6 +323,10 @@ impl std::error::Error for MainlineError {}
 
 #[derive(Default)]
 pub struct RebaseOptions<'a> {
+    pub fork_point: bool,
+    pub exec: Vec<Vec<u8>>,
+    pub interactive: bool,
+    pub fix_whitespace: bool,
     pub upstream: Option<&'a [u8]>,
     pub onto: Option<&'a [u8]>,
     pub branch: Option<&'a [u8]>,
@@ -500,6 +511,30 @@ impl Repository {
             }
         }
         let ours_strategy = settings.strategy == MergeStrategy::Ours;
+        if settings.strategy == MergeStrategy::Resolve {
+            history.rename_threshold = Some(0);
+            if self.integration_bases(old.into(), first.into())?.len() > 1 {
+                return Err(Error::UnsupportedHistory(
+                    "resolve with multiple merge bases",
+                ));
+            }
+        }
+        history.subtree = settings
+            .subtree
+            .clone()
+            .or_else(|| (settings.strategy == MergeStrategy::Subtree).then(Vec::new));
+        if let Some(prefix) = &history.subtree
+            && !prefix.is_empty()
+        {
+            validate_names(&history.local, std::iter::once(prefix.as_slice()))?;
+        }
+        if remaining.len() > 1
+            && (history.subtree.is_some() || settings.strategy == MergeStrategy::Resolve)
+        {
+            return Err(Error::UnsupportedHistory(
+                "strategy requires a single merge head",
+            ));
+        }
         let fast_forward = remaining.len() == 1
             && policy != MergePolicy::NoFastForward
             && !ours_strategy
@@ -592,6 +627,16 @@ impl Repository {
         {
             return Err(Error::UnsupportedCapability("revert --empty"));
         }
+        if options.fast_forward
+            && (kind != HistoryKind::CherryPick
+                || options.record_origin
+                || options.signoff
+                || options.no_commit)
+        {
+            return Err(Error::UnsupportedCapability(
+                "cherry-pick --ff with -x, -s or -n",
+            ));
+        }
         if options.mainline == Some(0) {
             return Err(Error::UnsupportedCapability(
                 "mainline expects a number greater than zero",
@@ -619,6 +664,7 @@ impl Repository {
         state.strategy = options.strategy;
         state.empty = options.empty;
         state.replay = super::rebase::ReplayFlags {
+            fast_forward: options.fast_forward,
             origin: options.record_origin,
             signoff: options.signoff,
             allow_empty: options.allow_empty,
@@ -716,10 +762,24 @@ impl Repository {
             .transpose()?;
         let mut onto = options
             .onto
-            .map(|name| history.local.resolve_commit(name))
+            .map(|name| history.onto(name))
             .transpose()?
             .or(upstream);
-        let base = if let Some(upstream) = upstream {
+        let fork = if options.fork_point
+            && let Some(reference) = options.upstream
+        {
+            self.fork_point(
+                crate::BStr::new(reference),
+                crate::BStr::new(&old.to_hex()?),
+                crate::GraphLimits::default(),
+            )?
+            .map(|id| id.oid())
+        } else {
+            None
+        };
+        let base = if fork.is_some() {
+            fork
+        } else if let Some(upstream) = upstream {
             match self
                 .integration_bases(old.into(), upstream.into())?
                 .as_slice()
@@ -735,7 +795,12 @@ impl Repository {
         let root_replay = options.root && onto.is_none();
         let mut todo = Vec::new();
         let mut actions = Vec::new();
-        let force = options.force || !options.trailers.is_empty();
+        let force = options.force || !options.trailers.is_empty() || options.fix_whitespace;
+        if !options.exec.is_empty() && sequence.is_none() {
+            return Err(Error::UnsupportedCapability(
+                "rebase --exec requires a runner",
+            ));
+        }
         let mut up_to_date = base.is_some() && onto == base && !force;
         let mut topology = None;
         let comparable_upstream = upstream.filter(|&id| Some(id) != base && Some(old) != base);
@@ -808,6 +873,7 @@ impl Repository {
         state.no_fast_forward = force;
         state.interactive = topology;
         state.rebase.signed = history.signer.is_some();
+        state.rebase.fix_whitespace = options.fix_whitespace;
         if let Some(prefix) = options.subtree {
             validate_names(&history.local, std::iter::once(prefix.as_slice()))?;
             if prefix.contains(&b'\n') {
@@ -824,10 +890,17 @@ impl Repository {
             history.plan_update_refs(&mut state)?;
         }
         if let Some(sequence) = sequence {
-            let mut initial =
-                history.render_todo(&state, usize::from(!state.root_replay)..state.todo.len())?;
+            let mut initial = history.render_todo_with_exec(
+                &state,
+                usize::from(!state.root_replay)..state.todo.len(),
+                &options.exec,
+            )?;
             initial.extend_from_slice(b"\n# Commands: pick, reword, edit, squash, fixup [-c|-C], drop, break, exec, label, reset, merge, update-ref\n");
-            let edited = sequence.edit_todo(&initial)?;
+            let edited = if options.interactive || options.exec.is_empty() {
+                sequence.edit_todo(&initial)?
+            } else {
+                initial
+            };
             history.replace_todo(&mut state, usize::from(!root_replay), &edited)?;
             up_to_date = false;
         }
@@ -1293,6 +1366,7 @@ struct History<'a> {
     stop_before_commit: bool,
     allow_unrelated: bool,
     rename_threshold: Option<u8>,
+    subtree: Option<Vec<u8>>,
 }
 
 impl<'a> History<'a> {
@@ -1324,6 +1398,22 @@ impl<'a> History<'a> {
         state: &State,
         positions: std::ops::Range<usize>,
     ) -> Result<Vec<u8>, Error> {
+        self.render_todo_with_exec(state, positions, &[])
+    }
+
+    fn render_todo_with_exec(
+        &self,
+        state: &State,
+        positions: std::ops::Range<usize>,
+        commands: &[Vec<u8>],
+    ) -> Result<Vec<u8>, Error> {
+        for command in commands {
+            if command.trim_ascii().is_empty()
+                || command.iter().any(|b| matches!(b, 0 | b'\r' | b'\n'))
+            {
+                return Err(WorkflowError::Malformed("rebase exec command").into());
+            }
+        }
         let mut output = Vec::new();
         let mut folded_start = positions.start;
         for position in positions {
@@ -1355,6 +1445,16 @@ impl<'a> History<'a> {
                                 output.extend_from_slice(b"\n\n");
                             }
                         }
+                    }
+                }
+                if matches!(control, None | Some(Control::Merge { .. })) {
+                    for command in commands {
+                        if output.len().saturating_add(command.len() + 6) > LIMIT {
+                            return Err(WorkflowError::Limit("rebase todo").into());
+                        }
+                        output.extend_from_slice(b"exec ");
+                        output.extend_from_slice(command);
+                        output.push(b'\n');
                     }
                 }
                 folded_start = position + 1;
@@ -1628,6 +1728,7 @@ impl<'a> History<'a> {
             stop_before_commit: false,
             allow_unrelated: false,
             rename_threshold: None,
+            subtree: None,
         })
     }
 
@@ -1734,6 +1835,76 @@ impl<'a> History<'a> {
                         .collect(),
                 ))
             }
+        }
+    }
+
+    // Repair only added lines in the original change, before merging it
+    // with the new parent. Publish the corrected blobs with the normal plan.
+    fn fix_whitespace(
+        &self,
+        target: Oid,
+        base: &Tree,
+        theirs: &mut Tree,
+        pending: &mut Blobs,
+    ) -> Result<(), Error> {
+        let parent = single_parent(&self.db, target)?;
+        let diff = self.repo.compare_trees(
+            &self.local.common,
+            parent.map(Into::into),
+            target.into(),
+            &[],
+            crate::log_show::HistoryDiff::Patch,
+        )?;
+        if diff.patch.is_empty() {
+            return Ok(());
+        }
+        let rules = crate::diff_options::WhitespaceRules::parse(
+            self.repo
+                .config_value("core.whitespace")
+                .unwrap_or_default(),
+        )?;
+        for mut patch in crate::patch_exchange::parse(&diff.patch, 1, false)? {
+            if patch.whitespace(rules, true)?.is_empty() {
+                continue;
+            }
+            let Some(path) = patch.new.as_ref() else {
+                continue;
+            };
+            let leaf = theirs
+                .get_mut(path)
+                .ok_or(WorkflowError::Malformed("rebase patch path"))?;
+            if !matches!(leaf.mode, 0o100644 | 0o100755) {
+                continue;
+            }
+            let original = base
+                .get(path)
+                .map(|old| blob(&self.db, old.oid))
+                .transpose()?
+                .unwrap_or_default();
+            let fixed = patch.edit(&original, path)?;
+            leaf.oid = hash_object(self.local.hash(), ObjectKind::Blob, &fixed)?.oid();
+            pending.insert(leaf.oid, fixed);
+        }
+        Ok(())
+    }
+
+    fn onto(&self, name: &[u8]) -> Result<Oid, Error> {
+        let Some(split) = name.windows(3).position(|p| p == b"...") else {
+            return self.local.resolve_commit(name);
+        };
+        let endpoint = |name: &[u8]| {
+            self.local
+                .resolve_commit(if name.is_empty() { b"HEAD" } else { name })
+        };
+        let bases = self.repo.integration_bases(
+            endpoint(&name[..split])?.into(),
+            endpoint(&name[split + 3..])?.into(),
+        )?;
+        match bases.as_slice() {
+            [id] => Ok(id.oid()),
+            _ => Err(Error::UnsupportedHistory(
+                "rebase --onto requires exactly one merge base",
+            )),
         }
     }
 
@@ -1981,7 +2152,11 @@ impl<'a> History<'a> {
             && (state.keep_empty
                 || state.replaying_root()
                 || tree_id(&self.db, target)? != tree_id(&self.db, state.current)?);
+        let reuse_cherry = state.replay.fast_forward
+            && replay_change(&self.db, state.kind, target, state.mainline)?.base
+                == Some(state.current);
         let moving = state.fast_forward
+            || reuse_cherry
             || reuse_pick
             || (state.kind == HistoryKind::Rebase && state.position == 0)
             || matches!(state.control(), Some(Control::Reset(_)));
@@ -2054,8 +2229,13 @@ impl<'a> History<'a> {
                 };
                 (self.local.tree(base)?, label, Blobs::new())
             };
-            let theirs = self.local.tree(theirs)?;
-            let (base, theirs) = if !state.rebase.subtree.is_empty() && second.is_none() {
+            let mut theirs = self.local.tree(theirs)?;
+            if state.rebase.fix_whitespace {
+                self.fix_whitespace(target, &base, &mut theirs, &mut pending)?;
+            }
+            let (base, theirs) = if let Some(prefix) = &self.subtree {
+                align_subtree(prefix, &ours, base, theirs)
+            } else if !state.rebase.subtree.is_empty() && second.is_none() {
                 let prefix = &state.rebase.subtree;
                 let shift = |tree: Tree| -> Tree {
                     tree.into_iter()
@@ -2082,6 +2262,9 @@ impl<'a> History<'a> {
                 (!pending.is_empty()).then_some(&pending),
                 state.strategy,
             )?;
+            if state.rebase.fix_whitespace {
+                plan.blobs.append(&mut pending);
+            }
             // Only a final conflict can reference a virtual base blob.
             // The final worktree contains side entries or newly merged data.
             if !pending.is_empty() {
@@ -4071,6 +4254,69 @@ fn blob(db: &ObjectDatabase, id: Oid) -> Result<Vec<u8>, Error> {
         return Err(WorkflowError::Malformed("merge blob type").into());
     }
     Ok(object.data)
+}
+
+/// Score directory shifts by path overlap. Visit each path once in each
+/// direction instead of trying every directory against every incoming file.
+fn align_subtree(prefix: &[u8], ours: &Tree, base: Tree, theirs: Tree) -> (Tree, Tree) {
+    fn best<'a>(outer: &'a Tree, inner: &Tree) -> (usize, &'a [u8]) {
+        let mut votes = BTreeMap::new();
+        for path in outer.keys() {
+            if let Some(i) = path.iter().position(|&b| b == b'/')
+                && inner.contains_key(&path[i + 1..])
+            {
+                *votes.entry(&path[..i]).or_insert(0usize) += 1;
+            }
+        }
+        votes
+            .into_iter()
+            .map(|(dir, count)| (count, dir))
+            .max()
+            .unwrap_or_default()
+    }
+    let (dir, remove) = if prefix.is_empty() {
+        let flat = ours
+            .keys()
+            .filter(|path| theirs.contains_key(*path))
+            .count();
+        let insert = best(ours, &theirs);
+        let strip = best(&theirs, ours);
+        if flat >= insert.0.max(strip.0) {
+            return (base, theirs);
+        }
+        if strip.0 > insert.0 {
+            (strip.1.to_vec(), true)
+        } else {
+            (insert.1.to_vec(), false)
+        }
+    } else {
+        let nested = |tree: &Tree| {
+            tree.keys().any(|p| {
+                p.strip_prefix(prefix)
+                    .is_some_and(|tail| tail.starts_with(b"/"))
+            })
+        };
+        (prefix.to_vec(), !nested(ours) && nested(&theirs))
+    };
+    let shift = |tree: Tree| -> Tree {
+        if remove {
+            tree.into_iter()
+                .filter_map(|(path, leaf)| {
+                    Some((
+                        path.strip_prefix(dir.as_slice())?
+                            .strip_prefix(b"/")?
+                            .to_vec(),
+                        leaf,
+                    ))
+                })
+                .collect()
+        } else {
+            tree.into_iter()
+                .map(|(path, leaf)| (join(&dir, &path), leaf))
+                .collect()
+        }
+    };
+    (shift(base), shift(theirs))
 }
 
 fn fast_forward_index(

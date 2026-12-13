@@ -238,7 +238,22 @@ pub struct CatFile {
 }
 
 #[derive(Args)]
+#[group(skip)]
+struct GrepScan {
+    #[arg(short = 'a', long, overrides_with = "ignore_binary")]
+    text: bool,
+    #[arg(short = 'I', overrides_with = "text")]
+    ignore_binary: bool,
+    #[arg(long, allow_negative_numbers = true)]
+    threads: Option<i32>,
+    #[arg(short='O',long,num_args=0..=1,require_equals=true,default_missing_value="")]
+    open_files_in_pager: Option<OsString>,
+}
+
+#[derive(Args)]
 pub struct Grep {
+    #[command(flatten)]
+    scan: GrepScan,
     #[arg(long, overrides_with = "no_recurse_submodules")]
     recurse_submodules: bool,
     #[arg(long, overrides_with = "recurse_submodules")]
@@ -371,6 +386,10 @@ enum NotesCommand {
 
 #[derive(Args)]
 struct NoteInput {
+    #[arg(long, overrides_with = "no_stripspace")]
+    stripspace: bool,
+    #[arg(long)]
+    no_stripspace: bool,
     #[arg(short = 'm', conflicts_with = "files")]
     messages: Vec<OsString>,
     #[arg(short = 'F')]
@@ -484,6 +503,12 @@ pub fn run(
                 .iter()
                 .map(|arg| exact_oid(&repo, arg, ObjectKind::Commit))
                 .collect::<Result<Vec<_>>>()?;
+            let mut seen = std::collections::BTreeSet::new();
+            for parent in &parents {
+                if !seen.insert(parent) {
+                    writeln!(err, "error: duplicate parent {parent} ignored")?;
+                }
+            }
             let mut request = integration_request(&repo, &args.messages)?;
             if args.messages.is_empty() {
                 request.message = stdin_bytes()?;
@@ -1381,6 +1406,24 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     let setting = |section, name| {
         crate::external_git::setting(&settings, section, None, name).map(|s| &s.entry)
     };
+    if let Some(pager) = &args.scan.open_files_in_pager
+        && (!pager.is_empty() || crate::terminal::is_terminal())
+    {
+        if args.cached || !revisions.is_empty() {
+            return Err("--open-files-in-pager only works on the worktree".into());
+        }
+        return Err("unsupported capability: opening grep results in an external pager".into());
+    }
+    let threads = match args.scan.threads {
+        Some(n) => i64::from(n),
+        None => setting(b"grep", b"threads")
+            .and_then(|e| e.value.as_deref())
+            .map(rgit_core::store::config_query::parse_integer)
+            .transpose()?
+            .unwrap_or(0),
+    };
+    let threads = usize::try_from(threads)
+        .map_err(|_| format!("invalid number of threads specified ({threads})"))?;
     let recurse_submodules = !args.no_index
         && !args.no_recurse_submodules
         && (args.recurse_submodules
@@ -1413,6 +1456,14 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
         return Err("--untracked not supported with --recurse-submodules".into());
     }
     let query = Query {
+        threads,
+        binary: if args.scan.text {
+            rgit_core::grep::Binary::Text
+        } else if args.scan.ignore_binary {
+            rgit_core::grep::Binary::Skip
+        } else {
+            rgit_core::grep::Binary::Report
+        },
         recurse_submodules,
         patterns: &patterns,
         fixed,
@@ -1561,7 +1612,11 @@ fn notes(
             }
             parts.push(std::mem::take(&mut content));
         }
-        Ok(Some(stripspace(&parts.join(b"\n\n".as_slice()))))
+        Ok(Some(if input.no_stripspace {
+            parts.join(b"\n".as_slice())
+        } else {
+            stripspace(&parts.join(b"\n\n".as_slice()))
+        }))
     };
     match &args.command {
         Some(NotesCommand::GetRef) => {
@@ -1683,7 +1738,8 @@ fn notes(
                 .transpose()?;
             let pruned = repo.prune_notes(&name, request.as_ref())?;
             if *dry_run || *verbose {
-                for id in pruned {
+                // Git reports pruned targets in reverse object ID order.
+                for id in pruned.into_iter().rev() {
                     writeln!(out, "{id}")?;
                 }
             }

@@ -16,7 +16,7 @@ use std::{
 #[group(skip)]
 pub(crate) struct Input {
     #[command(flatten)]
-    source: Source,
+    source: Box<Source>,
     #[arg(long, conflicts_with = "reset_author")]
     author: Option<OsString>,
     #[arg(long)]
@@ -27,6 +27,10 @@ pub(crate) struct Input {
     signoff: bool,
     #[arg(long)]
     trailer: Vec<OsString>,
+    #[arg(short='v',long,action=clap::ArgAction::Count, overrides_with="no_verbose")]
+    verbose: u8,
+    #[arg(long, overrides_with = "verbose")]
+    no_verbose: bool,
     #[arg(long)]
     cleanup: Option<String>,
     #[arg(long)]
@@ -259,6 +263,20 @@ impl Context<'_> {
                         .map(|s| s.entry.boolean())
                         .transpose()?
                         .unwrap_or(true);
+            let verbose = if input.no_verbose || !status {
+                0
+            } else if input.verbose > 0 {
+                input.verbose
+            } else if let Some(setting) = configured(b"verbose") {
+                match value(b"verbose")
+                    .and_then(|v| std::str::from_utf8(v).ok()?.parse::<u8>().ok())
+                {
+                    Some(n) => n,
+                    None => u8::from(setting.entry.boolean()?),
+                }
+            } else {
+                0
+            };
             if status {
                 let mut report = Vec::new();
                 status_cli::run(
@@ -285,7 +303,26 @@ impl Context<'_> {
                     raw.extend_from_slice(line);
                 }
             }
+            if verbose > 0 {
+                if mode != b"scissors" {
+                    raw.extend_from_slice(&scissors);
+                    raw.push(b'\n');
+                }
+                raw.extend(self.repo.diff_patch(true)?);
+                if verbose > 1 {
+                    raw.extend(self.repo.diff_patch(false)?);
+                }
+            }
             raw = external_git::edit(self.repo, self.settings, &raw, false)?;
+            // The verbose diff is editor context even with verbatim cleanup.
+            if verbose > 0 {
+                let kept = raw
+                    .split_inclusive(|&b| b == b'\n')
+                    .take_while(|line| line.trim_ascii_end() != scissors)
+                    .map(<[u8]>::len)
+                    .sum();
+                raw.truncate(kept);
+            }
         }
         let message = clean(&raw);
         if !input.allow_empty_message {

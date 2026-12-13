@@ -8,6 +8,7 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct Headings<'a> {
     query: Option<MetadataQuery<'a>>,
+    textconv: &'a [&'a [u8]],
     drivers: BTreeMap<&'a [u8], Driver<'a>>,
 }
 
@@ -27,8 +28,11 @@ struct Rule {
 }
 
 impl<'a> Headings<'a> {
-    pub(crate) fn new(repo: &'a Repository) -> Result<Self, Error> {
-        let mut lookup = Self::default();
+    pub(crate) fn new(repo: &'a Repository, textconv: &'a [&'a [u8]]) -> Result<Self, Error> {
+        let mut lookup = Self {
+            textconv,
+            ..Self::default()
+        };
         // Avoid loading a second index on the ordinary patch path.
         if repo.work_dir().is_none() {
             return Ok(lookup);
@@ -56,7 +60,7 @@ impl<'a> Headings<'a> {
                 );
             }
         }
-        if !lookup.drivers.is_empty() {
+        if !lookup.drivers.is_empty() || !textconv.is_empty() {
             lookup.query = Some(repo.metadata_query(true)?);
         }
         Ok(lookup)
@@ -71,6 +75,11 @@ impl<'a> Headings<'a> {
         else {
             return Ok(None);
         };
+        if self.textconv.contains(&name.as_slice()) {
+            return Err(Error::UnsupportedCapability(
+                "diff text conversion (use --no-textconv)",
+            ));
+        }
         let Some(driver) = self.drivers.get_mut(name.as_slice()) else {
             return Ok(None);
         };

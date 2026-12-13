@@ -161,6 +161,17 @@ pub fn decode(mut bytes: &[u8], kind: HashKind) -> Result<Vec<TreeEntry<'_>>, Ke
     Ok(entries)
 }
 
+/// The mode and binary ID occupy `fixed` bytes. Reserve a space and a NUL
+/// around the name. Zero denotes overflow and cannot be an entry length.
+fn checked_entry_len(fixed: u64, name_len: u64) -> u64 {
+    const MAX_FIELDS: u64 = u64::MAX - 2;
+    if fixed <= MAX_FIELDS && name_len <= MAX_FIELDS - fixed {
+        fixed + name_len + 2
+    } else {
+        0
+    }
+}
+
 /// Encode entries already in canonical order. Reject duplicate or unsafe names.
 pub fn encode(entries: &[TreeEntry<'_>], kind: HashKind) -> Result<Vec<u8>, KernelError> {
     let mut size = 0usize;
@@ -171,10 +182,13 @@ pub fn encode(entries: &[TreeEntry<'_>], kind: HashKind) -> Result<Vec<u8>, Kern
         if entry.oid.kind() != kind {
             return Err(KernelError::InvalidOid);
         }
-        size = size
-            .checked_add(entry.name.len())
-            .and_then(|n| n.checked_add(entry.mode.wire().len() + 2 + kind.byte_len()))
-            .ok_or(KernelError::Overflow)?;
+        let fixed = entry.mode.wire().len() + kind.byte_len();
+        let len = checked_entry_len(fixed as u64, entry.name.len() as u64);
+        if len == 0 {
+            return Err(KernelError::Overflow);
+        }
+        let len = usize::try_from(len).map_err(|_| KernelError::Overflow)?;
+        size = size.checked_add(len).ok_or(KernelError::Overflow)?;
         offset += 1;
     }
     validate_order(entries)?;
@@ -191,6 +205,40 @@ pub fn encode(entries: &[TreeEntry<'_>], kind: HashKind) -> Result<Vec<u8>, Kern
         offset += 1;
     }
     Ok(output)
+}
+
+#[test]
+fn entry_lengths_include_both_delimiters() -> Result<(), KernelError> {
+    for fixed in [0, 25, 26, 37, 38, u64::MAX - 2, u64::MAX - 1, u64::MAX] {
+        let last = u64::MAX.saturating_sub(fixed).saturating_sub(2);
+        for name in [0, 1, last, last + 1, last + 2, u64::MAX] {
+            let wide = u128::from(fixed) + u128::from(name) + 2;
+            assert_eq!(
+                checked_entry_len(fixed, name),
+                u64::try_from(wide).unwrap_or(0)
+            );
+        }
+    }
+    for (oid, width) in [(Oid::Sha1([1; 20]), 20), (Oid::Sha256([2; 32]), 32)] {
+        let entries = [
+            TreeEntry {
+                mode: TreeMode::Tree,
+                name: b"a",
+                oid,
+            },
+            TreeEntry {
+                mode: TreeMode::File,
+                name: b"bb",
+                oid,
+            },
+        ];
+        let bytes = encode(&entries, oid.kind())?;
+        let first = b"40000 a\0".len() + width;
+        assert_eq!(bytes.len(), first + b"100644 bb\0".len() + width);
+        assert!(bytes[first..].starts_with(b"100644 bb\0"));
+        assert_eq!(decode(&bytes, oid.kind())?, entries);
+    }
+    Ok(())
 }
 
 #[test]

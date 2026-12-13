@@ -4701,6 +4701,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::kept_packs_cut_commits_but_unpacked_also_skips_blobs"
     },
+    "REQ-DAG-740": {
+      "statement": "Previous checkouts, worktree-relative prefixes and push targets selected from multiple refspecs resolve like Git across both hashes and ref stores.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::checkout_and_push_selectors"
+    },
+    "REQ-DAG-741": {
+      "statement": "Parent bounds, TREESAME paths, stdin exclusions, date bounds, ancestry boundaries and object disk usage agree with Git on a two-parent history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::history_selection_and_storage"
+    },
+    "REQ-DAG-742": {
+      "statement": "Resolved index selections need no merge program. Missing paths fail and selected conflict stages refuse external execution without changing the index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::merge_index_selects_only_unresolved_paths"
+    },
+    "REQ-DAG-743": {
+      "statement": "Following a copy reaches the retained source and reports a copy, while merge path history follows the parent that supplies the file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::follow_copies_and_merge_parents"
+    },
+    "REQ-DAG-744": {
+      "statement": "Color slots preserve decoration namespaces, and graph indentation, cherry marks, show output and encoded subjects agree with Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::decorations_graph_and_show"
+    },
+    "REQ-DAG-745": {
+      "statement": "Mixed flat and fanout notes survive copy, prune and union merge with unrelated leaves preserved and the working index untouched.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::mixed_notes_and_fanout_merge"
+    },
+    "REQ-DAG-746": {
+      "statement": "Notes cleanup and verbatim append preserve Git's message bytes, and explicit and configured display refs select the same notes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::notes_whitespace_and_display_refs"
+    },
+    "REQ-DAG-747": {
+      "statement": "Excluded loose branches survive packing and successful and rejected reference transactions preserve Git-visible refs and reflogs after detaching HEAD.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_log_refs_p2_matrix.rs::packed_exclusions_and_reflog_transactions"
+    },
     "REQ-DAG-900": {
       "statement": "Across both hashes and ref stores, rebase --onto selects the suffix after the upstream and parents it at the destination.",
       "tier": "os_oracle",
@@ -4821,6 +4869,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::seeded_combined_diffs_match_git_on_unambiguous_inputs"
     },
+    "REQ-MERGE-740": {
+      "statement": "Two-head subtree merges align the base and incoming tree under the destination directory while preserving outer files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::subtree_import_keeps_outer_files"
+    },
+    "REQ-MERGE-741": {
+      "statement": "Octopus and ours remove duplicate and reachable tips and preserve Git's parent order and strategy-specific tree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::octopus_and_ours_reduce_redundant_heads"
+    },
+    "REQ-MERGE-742": {
+      "statement": "A three-dot rebase destination selects the unique merge base with HEAD substituted for either omitted endpoint.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::onto_three_dots_selects_unique_base"
+    },
+    "REQ-MERGE-743": {
+      "statement": "Explicit fork-point replay excludes commits abandoned by a rewritten upstream while retaining the current destination.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::fork_point_excludes_abandoned_upstream"
+    },
+    "REQ-MERGE-744": {
+      "statement": "A literal rebase exec runs after each pick while update-refs publishes the intermediate branch at the rewritten commit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::exec_runs_after_each_pick_and_updates_intermediate_ref"
+    },
+    "REQ-MERGE-745": {
+      "statement": "Cherry-pick --ff preserves commit identity along a direct chain and replays a subsequent divergent change.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::pick_fast_forwards_then_replays_divergent_parent"
+    },
+    "REQ-MERGE-746": {
+      "statement": "Patch stash saves selected text hunks and leaves the complementary edits in the worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::stash_patch_selects_one_of_two_hunks"
+    },
+    "REQ-MERGE-747": {
+      "statement": "Stash display honors configured stat and patch defaults. Untracked collisions preserve local bytes and the stash for a later pop.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::stash_show_defaults_overrides_and_untracked_pop_collision"
+    },
     "REQ-MERGE-900": {
       "statement": "Clean criss-cross merges combine disjoint base edits in merge and merge-tree, matching Git's tree and index.",
       "tier": "os_oracle",
@@ -4940,6 +5036,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/index_p1_matrix.rs::with_tree_adds_only_historical_paths_and_rejects_stage"
+    },
+    "REQ-IDX-740": {
+      "statement": "Re-updating a split index stages only matching stage-zero entries changed relative to HEAD and preserves unrelated worktree changes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::reupdate_only_staged_paths_in_split_index"
+    },
+    "REQ-IDX-741": {
+      "statement": "Object lookup, enumeration and verification agree with Git across multi-pack-index layers in SHA-1 and SHA-256 stores.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::incremental_midx_reads_across_layers"
+    },
+    "REQ-IDX-742": {
+      "statement": "Formatted recursive tree listings and mktree reconstruction from unordered entries match Git in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::formatted_tree_and_unsorted_mktree_round_trip"
+    },
+    "REQ-IDX-743": {
+      "statement": "Checkout prefers an existing branch over a matching path, reports carried edits and honors explicit path selection.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::branch_beats_path_until_explicit_separator"
+    },
+    "REQ-IDX-744": {
+      "statement": "A fresh unreachable blob remains readable after age-limited GC and a Git-verifiable commit-graph update.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::fresh_unreachable_blob_survives_gc_and_graph_update"
+    },
+    "REQ-IDX-745": {
+      "statement": "Commit-tree preserves paragraph boundaries and reports duplicate parents while writing one parent header per distinct commit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::commit_tree_duplicate_parent_and_paragraphs"
+    },
+    "REQ-IDX-746": {
+      "statement": "A linked worktree configuration overrides the common value without changing the main worktree's effective configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::linked_config_shadows_common_only_in_its_worktree"
+    },
+    "REQ-IDX-747": {
+      "statement": "Log and rev-list reject an ambiguous revision and filename without a separator and honor explicit revision and path positions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::ambiguous_revision_and_filename_require_separator"
     },
     "REQ-IDX-900": {
       "statement": "Dry-run and actual read-tree merges detect dirty paths and untracked obstructions, project file-directory replacements and leave C Git-compatible conflict stages.",
@@ -6655,6 +6799,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/misc_workflows_p1_matrix.rs::stash_keep_index_restore_and_branch"
     },
+    "REQ-PARITY-740": {
+      "statement": "Staged rename records, raw index IDs and plain and porcelain word changes match Git for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::index_formats_rename_and_word_changes"
+    },
+    "REQ-PARITY-741": {
+      "statement": "A complete rewrite retains its dissimilarity score and can supply a copy without losing its original path.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::rewrite_and_reuse_source"
+    },
+    "REQ-PARITY-742": {
+      "statement": "The diff context and inter-hunk limits merge neighboring hunks at the configured gap and accept explicit overrides.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::adjacent_hunks_and_configured_context"
+    },
+    "REQ-PARITY-743": {
+      "statement": "Function context joins edits within a function and respects a path-specific heading expression.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::whole_function_with_two_edits"
+    },
+    "REQ-PARITY-744": {
+      "statement": "Relative diff output removes the selected prefix and pickaxe selects changes by occurrence counts or changed lines.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::relative_paths_and_pickaxe"
+    },
+    "REQ-PARITY-745": {
+      "statement": "Combined diffs report binary conflicts and recorded binary merge resolutions with parent IDs and no textual hunks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::binary_combined_diff"
+    },
+    "REQ-PARITY-746": {
+      "statement": "Blame preserves an unterminated last line, treats a positive relative end as a count and emits no records for an empty blob.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::blame_partial_last_line_and_empty_file"
+    },
+    "REQ-PARITY-747": {
+      "statement": "Binary grep honors text and exclusion modes, preserves context order across workers and rejects negative thread counts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::binary_grep_patterns_and_threads"
+    },
     "REQ-PARITY-900": {
       "statement": "Range-diff pairs a reworded change and identifies a new commit in both range and common-base forms.",
       "tier": "os_oracle",
@@ -7009,6 +7201,44 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-kernel/src/commit_graph.rs::corrected_dates_match_wide_successors"
     },
+    "REQ-ANNEAL-740": {
+      "statement": "For all u64 prefixes and digits, return ten times the prefix plus the digit if the digit is decimal and the result fits in u64, or zero otherwise.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "oid::checked_decimal_step"
+      ],
+      "rust_symbol": "crates/rgit-kernel/src/oid.rs::checked_decimal_step",
+      "notes": "REQ-ANNEAL-742 and 743 cover the arithmetic and parser, including valid zero. Linux CI checks the v3 receipt and four mutations."
+    },
+    "REQ-ANNEAL-741": {
+      "statement": "For all u64 fixed-field and name lengths, return their sum plus one space and one NUL if representable in u64, or zero otherwise.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "tree::checked_entry_len"
+      ],
+      "rust_symbol": "crates/rgit-kernel/src/tree.rs::checked_entry_len",
+      "notes": "REQ-ANNEAL-744 checks the arithmetic and both hash widths. Linux CI checks the v3 receipt and four mutations."
+    },
+    "REQ-ANNEAL-742": {
+      "statement": "Decimal size accumulation matches wide arithmetic at the last prefix for every digit and rejects nondecimal inputs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/oid.rs::decimal_steps_match_wide_arithmetic"
+    },
+    "REQ-ANNEAL-743": {
+      "statement": "Loose headers preserve zero and the maximum native size, reject leading zeros and report overflow before a later invalid byte.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/oid.rs::header_size_preserves_zero_and_native_limits"
+    },
+    "REQ-ANNEAL-744": {
+      "statement": "Tree entry lengths match wide arithmetic at both bounds and encoded entries use the mode, name and object ID widths for both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/tree.rs::entry_lengths_include_both_delimiters"
+    },
     "REQ-ANNEAL-976": {
       "statement": "For every pair of u64 inputs, return the earlier pack record position at or beyond byte 12 whose sum with the distance equals the current offset, or zero if no such position exists.",
       "tier": "anneal_mir",
@@ -7102,6 +7332,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::merge_reset_preserves_unrelated_edits_and_refuses_overlap"
+    },
+    "REQ-WRITE-740": {
+      "statement": "Apply swaps two occupied names from their original images and reverses the exchange in the worktree and index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::crossing_renames_read_original_images"
+    },
+    "REQ-WRITE-741": {
+      "statement": "Format-patch reproduces Git's subject numbering, custom prefix and reroll headers for a two-commit series.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::numbered_subjects_and_rerolls"
+    },
+    "REQ-WRITE-742": {
+      "statement": "Am imports numbered UTF-8 mail with the same author, message, tree and parent chain as Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::am_decodes_subject_and_preserves_author"
+    },
+    "REQ-WRITE-743": {
+      "statement": "Verbose commit excludes staged and unstaged editor diffs from the stored message and uses the requested cleanup.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::verbose_commit_excludes_diff_from_message"
+    },
+    "REQ-WRITE-744": {
+      "statement": "Interactive add updates, unstages and partially stages selected paths without staging unrelated worktree changes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::interactive_update_revert_and_patch"
+    },
+    "REQ-WRITE-745": {
+      "statement": "Soft, mixed, hard and keep reset match Git's HEAD, ORIG_HEAD, index and worktree results and keep refuses overlapping edits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::reset_modes_preserve_unrelated_edits"
+    },
+    "REQ-WRITE-746": {
+      "statement": "Porcelain v2 status honors explicit rename enablement, disablement and similarity thresholds.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::status_rename_detection_and_threshold"
+    },
+    "REQ-WRITE-747": {
+      "statement": "Clean restricts removal to the selected candidates while respecting command exclusions and ignored-only dry runs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::clean_exclusions_and_interactive_selection"
     },
     "REQ-FS-710": {
       "statement": "Recursive grep distinguishes the child worktree, child index and pinned commit and applies pathspecs to prefixed paths.",

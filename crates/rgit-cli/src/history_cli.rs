@@ -266,6 +266,8 @@ pub struct RevList {
     selectors: Box<query_cli::RefSelectors>,
     #[arg(skip)]
     pub(crate) inputs: Vec<Vec<u8>>,
+    #[arg(skip)]
+    pub(crate) path_separator: bool,
     #[command(flatten)]
     pub(crate) output: query_cli::ListOutput,
     #[command(flatten)]

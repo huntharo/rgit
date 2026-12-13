@@ -196,7 +196,7 @@ impl ObjectDatabase {
         let [slot] = catalog.slots.as_slice() else {
             return Ok(None);
         };
-        if catalog.midx.is_some() || !slot.has_index {
+        if !catalog.midx.is_empty() || !slot.has_index {
             return Ok(None);
         }
         for (name, kind) in self.objects.read_dir(b"")? {
@@ -808,17 +808,19 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     unindexed.insert(slot);
                 }
             }
-            if !unindexed.is_empty()
-                && let Some(midx) = &catalog.midx
-            {
-                for oid in midx.with_prefix(db.kind, b"", 0) {
-                    let oid = oid?;
-                    if midx
-                        .find(oid)?
-                        .is_some_and(|(slot, _)| unindexed.contains(&slot))
-                    {
-                        ids.push(oid);
+            if !unindexed.is_empty() {
+                let mut base = 0;
+                for midx in &catalog.midx {
+                    for oid in midx.with_prefix(db.kind, b"", 0) {
+                        let oid = oid?;
+                        if midx
+                            .find(oid)?
+                            .is_some_and(|(slot, _)| unindexed.contains(&(base + slot)))
+                        {
+                            ids.push(oid);
+                        }
                     }
+                    base += midx.names.len();
                 }
             }
             Ok(ids)
@@ -829,7 +831,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         self.with_catalog(|db, catalog| {
             let mut ids = BTreeSet::new();
             if let Some(catalog) = catalog {
-                if let Some(midx) = &catalog.midx {
+                for midx in &catalog.midx {
                     for id in midx.with_prefix(db.kind, b"", 0) {
                         ids.insert(id?);
                     }
@@ -891,9 +893,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             }
             result.insert(name, rows);
         }
-        if let Some(midx) = &catalog.midx {
-            midx.validate_inventory(db.kind, &result)?;
-        }
+        Midx::validate_layers(&catalog.midx, db.kind, &result)?;
         catalog.verified = verify;
         Ok(result)
     }
@@ -1291,7 +1291,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             }
         }
         if let Some(catalog) = catalog {
-            if let Some(midx) = &catalog.midx {
+            for midx in &catalog.midx {
                 for oid in midx.with_prefix(db.kind, prefix, hex.len()) {
                     record(oid?)?;
                 }
@@ -1401,7 +1401,7 @@ struct Slot {
 struct Catalog {
     pack_dir: Anchor,
     hash: HashKind,
-    midx: Option<Midx>,
+    midx: Vec<Midx>,
     slots: Vec<Slot>,
     // Keep physical slot numbers stable for MIDX, delta keys and inventory.
     probe_order: Vec<usize>,
@@ -1423,7 +1423,7 @@ impl Catalog {
         Ok(Self {
             pack_dir: anchor.clone(),
             hash,
-            midx: None,
+            midx: Vec::new(),
             slots: vec![Slot {
                 idx_name: Vec::new(),
                 has_index: true,
@@ -1457,36 +1457,49 @@ impl Catalog {
             b"multi-pack-index.d/multi-pack-index-chain",
             PACK_LIMIT * (hash.byte_len() * 2 + 1),
         )?;
-        let midx = if let Some(chain) = chain {
-            // A fully compacted chain contains one self-contained layer.
-            // Validate its spelling before constructing a relative path.
-            let hex = chain.strip_suffix(b"\n").unwrap_or(&chain);
-            if !use_midx || hex.contains(&b'\n') {
+        let mut midx = Vec::new();
+        if let Some(chain) = chain {
+            if !use_midx {
                 return Err(Error::Unsupported("incremental multi-pack-index"));
             }
-            let expected = oid_from_hex(hash, hex)?;
-            let name = [
-                b"multi-pack-index.d/multi-pack-index-".as_slice(),
-                hex,
-                b".midx",
-            ]
-            .concat();
-            let data = read_optional(&pack_dir, &name, PACK_INDEX_LIMIT)?
-                .ok_or(Error::Malformed("missing multi-pack-index layer"))?;
-            if !data.ends_with(expected.as_bytes()) {
-                return Err(Error::Checksum("multi-pack-index chain"));
+            let mut remaining = PACK_INDEX_LIMIT;
+            let mut packs = PACK_LIMIT;
+            for hex in chain
+                .strip_suffix(b"\n")
+                .unwrap_or(&chain)
+                .split(|&b| b == b'\n')
+            {
+                // Validate the exact digest spelling before constructing a path.
+                let expected = oid_from_hex(hash, hex)?;
+                let name = [
+                    b"multi-pack-index.d/multi-pack-index-".as_slice(),
+                    hex,
+                    b".midx",
+                ]
+                .concat();
+                let data = read_optional(&pack_dir, &name, remaining)?
+                    .ok_or(Error::Malformed("missing multi-pack-index layer"))?;
+                if !data.ends_with(expected.as_bytes()) {
+                    return Err(Error::Checksum("multi-pack-index chain"));
+                }
+                remaining -= data.len();
+                let layer = Midx::parse(hash, data, packs)?;
+                packs -= layer.names.len();
+                midx.push(layer);
             }
-            Some(Midx::parse(hash, data, PACK_LIMIT)?)
-        } else if use_midx {
-            read_optional(&pack_dir, b"multi-pack-index", PACK_INDEX_LIMIT)?
-                .map(|bytes| Midx::parse(hash, bytes, PACK_LIMIT))
-                .transpose()?
-        } else {
-            None
-        };
+        } else if use_midx
+            && let Some(bytes) = read_optional(&pack_dir, b"multi-pack-index", PACK_INDEX_LIMIT)?
+        {
+            midx.push(Midx::parse(hash, bytes, PACK_LIMIT)?);
+        }
         let mut names = midx
-            .as_ref()
-            .map_or_else(Vec::new, |index| index.names.clone());
+            .iter()
+            .flat_map(|layer| &layer.names)
+            .cloned()
+            .collect::<Vec<_>>();
+        if names.iter().collect::<BTreeSet<_>>().len() != names.len() {
+            return Err(Error::Malformed("duplicate multi-pack-index pack"));
+        }
         let mut on_disk = BTreeMap::new();
         for (name, kind) in pack_dir.read_dir(b"")? {
             if valid_idx(&name, hash) {
@@ -1602,10 +1615,13 @@ impl Catalog {
     }
 
     fn lookup(&mut self, oid: Oid) -> Result<Option<(usize, Entry)>, CatalogError> {
-        if let Some(midx) = &self.midx
-            && let Some((slot, offset)) = midx.find(oid)?
-        {
-            return Ok(Some((slot, self.at(slot, offset, Some(oid))?)));
+        let mut base = 0;
+        for midx in &self.midx {
+            if let Some((slot, offset)) = midx.find(oid)? {
+                let slot = base + slot;
+                return Ok(Some((slot, self.at(slot, offset, Some(oid))?)));
+            }
+            base += midx.names.len();
         }
         for i in 0..self.probe_order.len() {
             let slot = self.probe_order[i];
@@ -1616,7 +1632,7 @@ impl Catalog {
             if let Some(index) = self.index(slot)?
                 && let Some(entry) = index.find(oid)?
             {
-                if i != 0 && self.midx.is_none() {
+                if i != 0 && self.midx.is_empty() {
                     self.probe_order[..=i].rotate_right(1);
                 }
                 return Ok(Some((slot, entry)));
@@ -1742,7 +1758,7 @@ mod tests {
             }
             let db = Repository::discover(root.path())?.object_database()?;
             let mut catalog = Catalog::open(&db.objects, db.kind)?.ok_or("catalog")?;
-            assert!(catalog.midx.is_none());
+            assert!(catalog.midx.is_empty());
             assert_eq!(catalog.slots.len(), 5);
             // Each incremental pack contains a distinct commit. Pick a
             // unique ID even if an empty tree is repeated across packs.
@@ -1931,7 +1947,7 @@ mod tests {
 
             let db = Repository::discover(root)?.object_database()?;
             let catalog = Catalog::open(&db.objects, db.kind)?.ok_or("missing catalog")?;
-            let midx = catalog.midx.ok_or("missing MIDX")?;
+            let midx = catalog.midx.first().ok_or("missing MIDX")?;
             let (slot, _) = midx.find(oid)?.ok_or("commit absent from MIDX")?;
             let name = pack_name(&catalog.slots[slot].idx_name)?;
             let pack = root

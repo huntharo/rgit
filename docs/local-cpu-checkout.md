@@ -32,11 +32,15 @@ above 33% of logical CPUs and for all benchmarks.
 `rgit`'s Cargo commands do not read PwrAgent grant files automatically. You must
 pass the granted CPU count `N` in the command environment.
 
-- **Focused tests and targeted checks: 4 CPUs.** Single-crate or filtered test
-  runs and targeted `cargo check`/`cargo clippy` on an already-warm `target/`
-  directory (for example `cargo test --locked -p rgit-cli --test cli_suite diff::`). Never
+- **Focused tests and targeted checks (default for PR/feature branches): 4 CPUs.**
+  Single-crate or filtered test runs and `cargo clippy --workspace --all-targets --locked -- -D warnings`
+  (for example `cargo test --locked -p rgit-cli --test cli_suite diff::` and
+  `RUST_MIN_STACK=2097152 cargo test -p rgit-cli --bin rgit --locked`). Never
   inflate a sequence of focused commands into a heavy checkout; keep the budget
-  at 4 CPUs and run them sequentially.
+  at 4 CPUs and run them sequentially. Let GitHub Actions CI run the full
+  cross-OS `cargo test --workspace --locked` matrix on every PR rather than
+  running full workspace suites concurrently across multiple worktrees on the
+  same Mac (concurrent `cli_suite` runs saturate `syspolicyd` and `fseventsd`).
 - **Heavy builds and full test suites: up to `min(8, capacity - 2)` CPUs**
   (minimum 1, never above `sharing.capacity`). Covers full-workspace
   `cargo clippy --workspace --all-targets --locked -- -D warnings`,

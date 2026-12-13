@@ -16,6 +16,8 @@ use crate::{Command, Result, investigation, os_bytes, write_entry_path};
 #[derive(Subcommand)]
 #[command(defer = true)]
 pub(crate) enum TreePlumbingCommand {
+    /// Check selected index paths. External merge programs are unsupported.
+    MergeIndex(Box<MergeIndexArgs>),
     /// Merge two commit trees without touching the index or worktree.
     MergeTree(Box<MergeTreeArgs>),
     /// Compare two versions of a commit series.
@@ -38,6 +40,19 @@ pub(crate) enum TreePlumbingCommand {
     DiffFiles(Box<DiffFilesArgs>),
     /// Validate and optionally normalize a reference name.
     CheckRefFormat(Box<CheckRefFormatArgs>),
+}
+
+#[derive(Args)]
+pub struct MergeIndexArgs {
+    #[arg(short = 'o')]
+    one_shot: bool,
+    #[arg(short = 'q')]
+    quiet: bool,
+    program: OsString,
+    #[arg(short = 'a', conflicts_with = "paths")]
+    all: bool,
+    #[arg(required_unless_present = "all")]
+    paths: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -98,6 +113,9 @@ pub struct ReadTreeArgs {
 
 #[derive(Args)]
 pub struct UpdateIndexArgs {
+    /// Re-stage paths already changed in the index relative to HEAD.
+    #[arg(short = 'g', long, conflicts_with_all = ["index_info","cacheinfo","refresh","really_refresh","force_remove","unresolve","chmod","skip_worktree","no_skip_worktree","assume_unchanged","no_assume_unchanged"])]
+    again: bool,
     #[arg(long)]
     verbose: bool,
     #[arg(long)]
@@ -305,6 +323,19 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
     };
     let repo = || Repository::discover_scripting(directory);
     let status = match command {
+        TreePlumbingCommand::MergeIndex(args) => {
+            let repo = repo()?;
+            let paths = bytes(&args.paths)?;
+            if let Some(missing) = repo.merge_index_missing_path(&paths)? {
+                eprintln!(
+                    "fatal: git merge-index: {} not in the cache",
+                    rgit_core::BStr::new(missing)
+                );
+                128
+            } else {
+                0
+            }
+        }
         TreePlumbingCommand::MergeTree(args) => {
             let result = repo()?.merge_tree_with_policy(
                 os_bytes(&args.left)?,
@@ -621,7 +652,15 @@ fn update_index(
         }
         return Ok(repo.update_index_info(&input, args.nul)?);
     }
-    let mut operands = args.paths.as_slice();
+    let again = args
+        .again
+        .then(|| investigation::pathspecs(repo, directory, &args.paths))
+        .transpose()?;
+    let mut operands = if args.again {
+        &[][..]
+    } else {
+        args.paths.as_slice()
+    };
     let mut cache = bytes(&args.cacheinfo)?;
     // The original spelling consumes mode, object and path as separate arguments.
     if let Some(mode) = cache.last_mut()
@@ -724,6 +763,7 @@ fn update_index(
     repo.update_index(
         &edits,
         UpdateIndexOptions {
+            again,
             add: args.add,
             remove: args.remove,
             version: args.index_version,
@@ -887,6 +927,8 @@ fn print_patch(
 ) -> Result<u8> {
     let filter = rgit_core::diff_options::DiffFilter::default();
     let request = rgit_core::DiffRequest {
+        relative: b"",
+        pickaxe: Default::default(),
         style: rgit_core::log_show::HistoryDiff::Patch,
         renames: None,
         similarity: Default::default(),

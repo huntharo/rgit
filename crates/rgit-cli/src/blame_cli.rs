@@ -97,8 +97,25 @@ fn line_range(spec: &str) -> std::result::Result<RangeInclusive<usize>, &'static
     let (first, last) = spec
         .split_once(',')
         .ok_or("use a numeric start,end range")?;
-    let first = first.parse().map_err(|_| "invalid start line")?;
-    let last = last.parse().map_err(|_| "invalid end line")?;
+    let first: usize = first.parse().map_err(|_| "invalid start line")?;
+    let (first, last) = match last.as_bytes().first() {
+        Some(b'+' | b'-') => {
+            let distance = last[1..]
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .ok_or("invalid line count")?;
+            if last.starts_with('+') {
+                (
+                    first,
+                    first.checked_add(distance).ok_or("line range overflow")?,
+                )
+            } else {
+                (first.saturating_sub(distance).max(1), first)
+            }
+        }
+        _ => (first, last.parse().map_err(|_| "invalid end line")?),
+    };
     if first == 0 || first > last {
         return Err("line ranges start at 1 and end at or after the start");
     }

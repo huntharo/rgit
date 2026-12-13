@@ -475,14 +475,15 @@ impl Repository {
                 (!specs.is_empty()).then_some(&specs),
             )?;
             let mut files = if opts.ignored { ignored_paths } else { others };
-            if opts.directory && !opts.ignored {
-                // C Git still names a wholly untracked directory whose files
-                // are all excluded; empty ones obey --no-empty-directory.
-                for (directory, has_file) in untracked_directories(&entries, &walk) {
-                    let mut shown = directory;
+            if opts.directory && !opts.ignored && !opts.no_empty_directory {
+                // The filtered walk already reports nonempty directories.
+                // Only the default mode also reports empty or fully ignored ones.
+                for mut shown in untracked_directories(&entries, &walk) {
                     shown.push(b'/');
-                    if (has_file || !opts.no_empty_directory)
-                        && !files.iter().any(|path| path.starts_with(&shown))
+                    if !files
+                        .range(shown.clone()..)
+                        .next()
+                        .is_some_and(|path| path.starts_with(&shown))
                         && !is_ignored(&shown[..shown.len() - 1], true)?
                     {
                         files.insert(shown);
@@ -514,18 +515,18 @@ impl Repository {
             if opts.modified || opts.deleted {
                 let code = if let Some(reader) = &mut worktree {
                     reader.change(&entry)?.map(|(code, _)| code)
-                } else if !entry.skip_worktree
-                    && !entry.assume_unchanged
-                    && (!crate::status::tracked_parents(&anchor, &entry.path, |_| Ok(()))?
-                        || anchor.lstat(&entry.path)?.is_none_or(|meta| {
-                            meta.kind == crate::fsx::Kind::Dir && entry.mode != 0o160000
-                        }))
-                {
-                    Some(b'D')
                 } else {
                     None
                 };
-                if opts.deleted && code == Some(b'D') {
+                // A directory in place of a file is a change for diff-files,
+                // but the path still exists for ls-files --deleted.
+                if opts.deleted
+                    && !entry.skip_worktree
+                    && !entry.assume_unchanged
+                    && (worktree.is_none() || code == Some(b'D'))
+                    && (!crate::status::tracked_parents(&anchor, &entry.path, |_| Ok(()))?
+                        || anchor.lstat(&entry.path)?.is_none())
+                {
                     listing.tags.push(b'R');
                     listing.index.push(entry.clone());
                 }
@@ -789,19 +790,8 @@ fn parent_of(path: &[u8]) -> &[u8] {
         .map_or(&[][..], |end| &path[..end])
 }
 
-/// Topmost wholly untracked directories, each with whether any file
-/// exists below it at any depth.
-fn untracked_directories(entries: &[IndexEntry], walk: &[WalkEntry]) -> Vec<(Vec<u8>, bool)> {
-    use std::collections::BTreeSet;
-    let mut occupied = BTreeSet::new();
-    for item in walk {
-        if item.nested || item.kind != crate::fsx::Kind::Dir {
-            let mut parent = parent_of(&item.path);
-            while !parent.is_empty() && occupied.insert(parent.to_vec()) {
-                parent = parent_of(parent);
-            }
-        }
-    }
+/// Topmost wholly untracked directories.
+fn untracked_directories(entries: &[IndexEntry], walk: &[WalkEntry]) -> Vec<Vec<u8>> {
     let mut result = Vec::new();
     for item in walk {
         if item.kind != crate::fsx::Kind::Dir
@@ -812,7 +802,7 @@ fn untracked_directories(entries: &[IndexEntry], walk: &[WalkEntry]) -> Vec<(Vec
         }
         let parent = parent_of(&item.path);
         if parent.is_empty() || has_tracked_below(entries, parent) {
-            result.push((item.path.clone(), occupied.contains(&item.path)));
+            result.push(item.path.clone());
         }
     }
     result

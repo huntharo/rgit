@@ -31,3 +31,13 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# Match CI's dev/test debuginfo level locally: keep file:line backtraces,
+# debug assertions, and overflow checks while shrinking debug binaries, link
+# time, and macOS CodeDirectory signing/verification pages. Override with
+# `CARGO_PROFILE_DEV_DEBUG=2` whenever full DWARF variable info is needed.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"

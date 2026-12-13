@@ -91,6 +91,8 @@ pub enum DiffRangeEndpoints {
 
 #[derive(Clone, Copy)]
 pub struct DiffRequest<'a> {
+    pub relative: &'a [u8],
+    pub pickaxe: crate::history_filter::PickaxeOptions<'a>,
     pub style: HistoryDiff,
     pub renames: Option<u8>,
     pub similarity: SimilarityOptions,
@@ -380,6 +382,8 @@ impl Repository {
             source,
             paths,
             &DiffRequest {
+                relative: b"",
+                pickaxe: Default::default(),
                 style,
                 renames,
                 similarity: SimilarityOptions::default(),
@@ -426,6 +430,8 @@ impl Repository {
             source,
             paths,
             &DiffRequest {
+                relative: b"",
+                pickaxe: Default::default(),
                 style: HistoryDiff::Patch,
                 renames: None,
                 similarity: SimilarityOptions::default(),
@@ -442,6 +448,98 @@ impl Repository {
             true,
             b"",
         )
+    }
+
+    /// Two blob operands have independent labels but form a single
+    /// modified pair, even when their tree paths differ.
+    fn blob_diff(
+        &self,
+        common: &Anchor,
+        left: &crate::BStr,
+        right: &crate::BStr,
+        request: &DiffRequest,
+    ) -> Result<DiffReport, Error> {
+        fn label(rev: &[u8]) -> &[u8] {
+            rev.splitn(2, |&b| b == b':').nth(1).unwrap_or(rev)
+        }
+        let mut objects = InspectionObjects::new(self, common)?;
+        let mut read = |rev: &crate::BStr| {
+            let id = self.resolve(rev)?;
+            let (kind, data) = objects.read(id)?;
+            if kind != ObjectKind::Blob {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Blob,
+                    actual: kind,
+                });
+            }
+            Ok(Version {
+                mode: 0o100644,
+                id,
+                data,
+            })
+        };
+        let old = read(left)?;
+        let new = read(right)?;
+        let mut report = DiffReport::default();
+        if old.id == new.id || !request.filter.matches(b'M') {
+            return Ok(report);
+        }
+        if let Some(mut search) = crate::history_filter::ChangeFilter::new(request.pickaxe, false)?
+            && !search.matches_bytes(&old.data, &new.data, &request.content)?
+        {
+            return Ok(report);
+        }
+        let (from, to) = (label(left), label(right));
+        let display = if from == to {
+            to.to_vec()
+        } else {
+            rename_stat_path(from, to)
+        };
+        let pair = DiffPair {
+            from,
+            to,
+            old: Some(&old),
+            new: Some(&new),
+            rename: None,
+            copy: false,
+            dissimilarity: None,
+        };
+        let mut abbreviations = request
+            .content
+            .abbreviation
+            .map(|n| self.abbreviations(Some(n)))
+            .transpose()?;
+        let stat = report_pair(
+            &mut report,
+            &pair,
+            display,
+            b'M',
+            request,
+            None,
+            abbreviations.as_mut(),
+        )?;
+        report.entries.push(DiffChange {
+            path: to.to_vec(),
+            code: b'M',
+            rename: None,
+            dissimilarity: None,
+        });
+        let endpoint = |v: &Version| {
+            Some(DiffEndpoint {
+                id: v.id,
+                mode: v.mode,
+            })
+        };
+        report.raw.push(RawDiff {
+            path: from.to_vec(),
+            from: None,
+            old: endpoint(&old),
+            new: endpoint(&new),
+            status: b'M',
+            similarity: None,
+            stat,
+        });
+        Ok(report)
     }
 
     fn diff_report_inner(
@@ -474,12 +572,14 @@ impl Repository {
         let DiffRequest { style, renames, .. } = *request;
         let payload = style != HistoryDiff::None || request.check;
         let inspect_lines = request.check
+            || request.pickaxe.lines.is_some()
+            || request.pickaxe.needle.is_some()
             || request.content.ignore_blank_lines
             || request.content.whitespace != crate::diff_options::Whitespace::Exact;
 
         let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
         let selector = specs.selector();
-        let selected = |path: &[u8]| selector.select(path);
+        let selected = |path: &[u8]| path.starts_with(request.relative) && selector.select(path);
         let common = self.common_anchor()?;
         let git = self.git_dir_anchor()?;
         let tree = |rev: &crate::BStr| {
@@ -500,7 +600,15 @@ impl Repository {
         let mut dirty = BTreeMap::new();
         let mut probe = None;
         if let Trees(left, right) = source {
-            old = tree(left)?;
+            old = match tree(left) {
+                Err(Error::UnexpectedKind {
+                    actual: ObjectKind::Blob,
+                    ..
+                }) if paths.is_empty() => {
+                    return self.blob_diff(&common, left, right, request);
+                }
+                result => result?,
+            };
             new = tree(right)?;
         } else if let TreesById(left, right) = source {
             old = self.tree_entries_at(&common, left)?;
@@ -791,7 +899,7 @@ impl Repository {
                 None
             };
         let mut headings = if style == HistoryDiff::Patch {
-            Headings::new(self)?
+            Headings::new(self, request.content.textconv_drivers)?
         } else {
             Headings::default()
         };
@@ -824,14 +932,64 @@ impl Repository {
                 None => Ok(diff_blob(&mut objects, entry)?.data),
             },
         )?;
+        if let Some(mut search) = crate::history_filter::ChangeFilter::new(request.pickaxe, false)?
+        {
+            let mut keep = Vec::new();
+            for change in &changes {
+                let path = change.path.as_slice();
+                let from = change.rename.as_ref().map_or(path, |r| &r.from);
+                let old = before.get(from).filter(|_| change.code != b'A');
+                let new = after.get(path);
+                let matched =
+                    if old.map(|e| e.id) == new.map(|e| e.id) && !versions.contains_key(path) {
+                        false
+                    } else {
+                        let a = old.map(|e| diff_blob(&mut objects, e)).transpose()?;
+                        let stored;
+                        let b = if let Some(version) = versions.get(path) {
+                            Some(version)
+                        } else {
+                            stored = new.map(|e| diff_blob(&mut objects, e)).transpose()?;
+                            stored.as_ref()
+                        };
+                        search.matches_bytes(
+                            a.as_ref().map_or(&[], |v| &v.data),
+                            b.map_or(&[], |v| &v.data),
+                            &request.content,
+                        )?
+                    };
+                keep.push(matched);
+                if request.pickaxe.all && matched {
+                    break;
+                }
+            }
+            if request.pickaxe.all {
+                if !keep.contains(&true) {
+                    changes.clear();
+                }
+            } else {
+                changes = changes
+                    .into_iter()
+                    .zip(keep)
+                    .filter_map(|(c, yes)| yes.then_some(c))
+                    .collect();
+            }
+        }
         let all = request
             .filter
             .selects_all(changes.iter().map(|change| change.code));
         changes.retain(|change| all || request.filter.matches(change.code));
         request.order.apply(&mut changes, |c| &c.path)?;
         let worktree = matches!(source, IndexToWorktree | TreeToWorktree(_));
-        for change in changes {
-            let path = change.path.as_slice();
+        for mut change in changes {
+            let original;
+            let path = if request.relative.is_empty() {
+                change.path.as_slice()
+            } else {
+                original = std::mem::take(&mut change.path);
+                change.path = relative_name(&original, request.relative).to_vec();
+                original.as_slice()
+            };
             let from = change.rename.as_ref().map_or(path, |rename| &rename.from);
             let old_entry = before
                 .get(from)
@@ -839,6 +997,12 @@ impl Repository {
                 .filter(|entry| !entry.intent_to_add || change.code == b'D');
             let new_entry = after.get(path);
             let mut stat = None;
+            if !request.relative.is_empty()
+                && let Some(rename) = &mut change.rename
+            {
+                rename.from = relative_name(&rename.from, request.relative).to_vec();
+            }
+            let shown = change.path.as_slice();
             let gitlink_only = old_entry.is_none_or(|entry| entry.mode == GITLINK)
                 && new_entry.is_none_or(|entry| entry.mode == GITLINK)
                 && (old_entry.is_some() || new_entry.is_some());
@@ -901,10 +1065,12 @@ impl Repository {
                 }
                 let display = change.rename.as_ref().map_or_else(
                     || change.path.clone(),
-                    |rename| rename_stat_path(&rename.from, path),
+                    |rename| rename_stat_path(&rename.from, shown),
                 );
                 let display = [prefix, display.as_slice()].concat();
-                let (from_shown, to_shown) = ([prefix, from].concat(), [prefix, path].concat());
+                let from_shown =
+                    [prefix, change.rename.as_ref().map_or(shown, |r| &r.from)].concat();
+                let to_shown = [prefix, shown].concat();
                 let same_gitlink = old
                     .as_ref()
                     .zip(new.as_ref())
@@ -929,7 +1095,7 @@ impl Repository {
                     display,
                     change.code,
                     request,
-                    headings.for_path(from)?,
+                    headings.for_path(path)?,
                     abbreviations.as_mut(),
                 )?;
                 // Only the recorded commit counts towards statistics; a
@@ -947,7 +1113,7 @@ impl Repository {
                 if change.code == b'U' && unmerged_index {
                     report.diff.patch.extend_from_slice(b"* Unmerged path ");
                     report.diff.patch.extend_from_slice(prefix);
-                    report.diff.patch.extend_from_slice(path);
+                    report.diff.patch.extend_from_slice(shown);
                     report.diff.patch.push(b'\n');
                 }
                 if change.code == b'U'
@@ -957,7 +1123,7 @@ impl Repository {
                     let current = unmerged_worktree.remove(path).flatten();
                     if check_worktree && let Some(ours) = &stages[1] {
                         let old = diff_blob(&mut objects, ours)?;
-                        let shown = [prefix, path].concat();
+                        let shown = [prefix, shown].concat();
                         report.check_rules = whitespace.rules(path)?;
                         report_pair(
                             &mut report,
@@ -980,7 +1146,7 @@ impl Repository {
                     if combined_worktree {
                         render_unmerged(
                             &mut report.diff.patch,
-                            path,
+                            shown,
                             stages,
                             current,
                             &mut objects,
@@ -1003,6 +1169,11 @@ impl Repository {
         }
         Ok(report)
     }
+}
+
+fn relative_name<'a>(path: &'a [u8], prefix: &[u8]) -> &'a [u8] {
+    let path = path.strip_prefix(prefix).unwrap_or(path);
+    path.strip_prefix(b"/").unwrap_or(path)
 }
 
 fn gitlink_ignore<'r>(
@@ -1297,8 +1468,10 @@ pub(crate) fn classify_similarity(
     // A deleted source may feed several destinations under -C. Only its
     // final destination consumes the source, even if the matcher found an
     // exact rename first. Classify before filtering by status.
-    broken.retain(|path| used.contains(path.as_slice()));
+    // A rewritten file still exists at its original path. Reusing
+    // its former contents creates a copy and leaves the rewrite intact.
     let mut remaining = used;
+    remaining.retain(|path| !broken.contains(*path));
     for change in changes.iter_mut().rev() {
         if let Some(pair) = pairs.get(&change.path).or_else(|| copied.get(&change.path)) {
             change.code = if remaining.remove(pair.from.as_slice()) {
@@ -1307,9 +1480,6 @@ pub(crate) fn classify_similarity(
                 b'C'
             };
             change.rename = Some(pair.clone());
-        } else if change.code == b'M' && broken.contains(&change.path) {
-            change.code = b'A';
-            change.dissimilarity = None;
         }
     }
     Ok(())
@@ -2474,7 +2644,7 @@ pub(crate) fn render_patch(
     old: Option<&Version>,
     new: Option<&Version>,
 ) -> Result<(), Error> {
-    render_change(output, path, old, new, None)
+    render_change(output, path, old, new, None, false, None)
 }
 
 pub(crate) fn render_change(
@@ -2483,6 +2653,8 @@ pub(crate) fn render_change(
     old: Option<&Version>,
     new: Option<&Version>,
     rename: Option<&Rename>,
+    copy: bool,
+    abbreviations: Option<&mut crate::log_show::Abbreviations>,
 ) -> Result<(), Error> {
     let pair = DiffPair {
         from: rename.map_or(path, |r| &r.from),
@@ -2490,7 +2662,7 @@ pub(crate) fn render_change(
         old,
         new,
         rename,
-        copy: false,
+        copy,
         dissimilarity: None,
     };
     render_pair(
@@ -2498,7 +2670,7 @@ pub(crate) fn render_change(
         &pair,
         &ContentDiff::default(),
         PatchText::Default,
-        None,
+        abbreviations,
     )
 }
 
@@ -2567,6 +2739,8 @@ pub(crate) fn render_classified(
         display,
         change.code,
         &DiffRequest {
+            relative: b"",
+            pickaxe: Default::default(),
             style,
             renames: None,
             similarity: SimilarityOptions::default(),
@@ -2719,7 +2893,7 @@ fn render_pair(
         output.push(b'\n');
     }
     match text {
-        PatchText::Aligned(text, heading) => text.write_patch(output, heading)?,
+        PatchText::Aligned(text, heading) => text.write_patch(output, heading, options)?,
         PatchText::Traced(hunks) => output.extend_from_slice(hunks),
         PatchText::Default
             if options.abbreviation.is_none()
@@ -2734,7 +2908,7 @@ fn render_pair(
             }
         }
         PatchText::Default => {
-            TextChanges::new(old_data, new_data, options).write_patch(output, None)?
+            TextChanges::new(old_data, new_data, options).write_patch(output, None, options)?
         }
     }
     Ok(())

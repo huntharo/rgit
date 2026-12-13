@@ -89,6 +89,7 @@ pub struct SavedStash {
 enum StashError {
     BranchExists(Vec<u8>),
     IndexConflict,
+    NoSelection,
     RecoveredCheckout,
 }
 
@@ -100,6 +101,7 @@ impl std::fmt::Display for StashError {
                 "a branch named '{}' already exists",
                 String::from_utf8_lossy(name)
             ),
+            Self::NoSelection => write!(f, "No changes selected"),
             Self::IndexConflict => write!(f, "conflicts in index. Try without --index."),
             Self::RecoveredCheckout => write!(
                 f,
@@ -242,7 +244,114 @@ struct Capture {
     size: usize,
 }
 
+struct Selection<'a> {
+    input: &'a mut dyn std::io::BufRead,
+    output: &'a mut dyn std::io::Write,
+}
+
 impl Capture {
+    // Build the saved tree and its complementary worktree from the same
+    // captured bytes. Never stage the user's selection in the live index.
+    fn select(
+        &mut self,
+        repo: &LocalRepository,
+        base: &Tree,
+        paths: &BTreeSet<Vec<u8>>,
+        mut prompt: Selection<'_>,
+    ) -> Result<Tree, Error> {
+        use crate::{
+            diff::{Version, render_patch},
+            patch_exchange::{parse, select},
+        };
+        let db = repo.store.object_database()?;
+        let mut patches = Vec::new();
+        let mut budget = CONTENT_LIMIT;
+        for path in paths {
+            let old = base.get(path);
+            let current = self.tree.get(path);
+            if current == old {
+                continue;
+            }
+            let version = |leaf: &Leaf| -> Result<Version, Error> {
+                if !matches!(leaf.mode, 0o100644 | 0o100755) {
+                    return Err(Error::UnsupportedCapability(
+                        "stash patch requires regular files",
+                    ));
+                }
+                let data = match self.blobs.get(&leaf.oid) {
+                    Some(data) => data.clone(),
+                    None => db.read(leaf.oid)?.data,
+                };
+                if data.contains(&0) {
+                    return Err(Error::UnsupportedCapability("binary stash patch"));
+                }
+                Ok(Version {
+                    mode: leaf.mode,
+                    id: leaf.oid.into(),
+                    data,
+                })
+            };
+            let old = old.map(version).transpose()?;
+            let current = current.map(version).transpose()?;
+            let mut diff = Vec::new();
+            render_patch(&mut diff, path, old.as_ref(), current.as_ref())?;
+            budget = budget
+                .checked_sub(diff.len())
+                .ok_or(WorkflowError::Limit("stash patch"))?;
+            patches.extend(parse(&diff, 1, false)?);
+        }
+        let selected = select(patches, &mut prompt.input, &mut prompt.output)?;
+        if selected.is_empty() {
+            return Err(StashError::NoSelection.into());
+        }
+        let mut remaining = std::mem::replace(&mut self.tree, base.clone());
+        for mut patch in selected {
+            let path = patch
+                .old
+                .as_ref()
+                .or(patch.new.as_ref())
+                .ok_or(WorkflowError::Malformed("stash patch path"))?
+                .clone();
+            let original = base.get(&path);
+            let current = remaining.get(&path).copied();
+            match (original, current) {
+                (Some(old), Some(new)) => {
+                    let saved = patch.edit(&db.read(old.oid)?.data, &path)?;
+                    let mode = patch.new_mode.unwrap_or(old.mode);
+                    patch.reverse();
+                    let rest = patch.edit(
+                        self.blobs
+                            .get(&new.oid)
+                            .ok_or(WorkflowError::Malformed("stash working blob"))?,
+                        &path,
+                    )?;
+                    let mut capture = |data: Vec<u8>, mode| -> Result<Leaf, Error> {
+                        let oid = hash_object(repo.hash(), ObjectKind::Blob, &data)?.oid();
+                        self.size = self
+                            .size
+                            .checked_add(data.len())
+                            .filter(|n| *n <= CONTENT_LIMIT)
+                            .ok_or(WorkflowError::Limit("stash data"))?;
+                        self.blobs.entry(oid).or_insert(data);
+                        Ok(Leaf { oid, mode })
+                    };
+                    self.tree.insert(path.clone(), capture(saved, mode)?);
+                    remaining.insert(path, capture(rest, patch.new_mode.unwrap_or(new.mode))?);
+                }
+                (None, Some(leaf)) => {
+                    self.tree.insert(path.clone(), leaf);
+                    remaining.remove(&path);
+                }
+                (Some(leaf), None) => {
+                    self.tree.remove(&path);
+                    remaining.insert(path, *leaf);
+                }
+                (None, None) => return Err(WorkflowError::Malformed("stash patch path").into()),
+            }
+        }
+        Ok(remaining)
+    }
+
     fn new() -> Self {
         Self {
             tree: Tree::new(),
@@ -320,12 +429,48 @@ impl LocalRepository {
     }
 
     pub fn stash_comparison(&self, position: usize) -> Result<(ObjectId, ObjectId), Error> {
+        let (base, entry, _) = self.stash_trees(position)?;
+        Ok((base, entry))
+    }
+
+    fn stash_trees(
+        &self,
+        position: usize,
+    ) -> Result<(ObjectId, ObjectId, Option<ObjectId>), Error> {
         let stack = Stack::read(self)?;
         let id = stack.at(position)?.1.id;
         let db = self.store.object_database()?;
         let object = read_commit(&db, id)?;
-        let (base, _, _) = stash_parents(&object.data, self.hash())?;
-        Ok((base.into(), id.into()))
+        let (base, _, extra) = stash_parents(&object.data, self.hash())?;
+        Ok((base.into(), id.into(), extra.map(Into::into)))
+    }
+
+    pub fn show_stash(
+        &self,
+        repo: &Repository,
+        position: usize,
+        tracked: bool,
+        untracked: bool,
+        stat: bool,
+        patch: bool,
+    ) -> Result<crate::log_show::CommitDiff, Error> {
+        use crate::log_show::{CommitDiff, HistoryDiff};
+        let (base, entry, extra) = self.stash_trees(position)?;
+        let compare = |style| {
+            repo.stash_diff(
+                tracked.then_some((base, entry)),
+                extra.filter(|_| untracked),
+                style,
+            )
+        };
+        let mut result = CommitDiff::default();
+        if stat {
+            result.stats = compare(HistoryDiff::Stat)?.stats;
+        }
+        if patch {
+            result.patch = compare(HistoryDiff::Patch)?.patch;
+        }
+        Ok(result)
     }
 
     pub fn push_stash(
@@ -365,6 +510,27 @@ impl LocalRepository {
             .map(|(_, summary)| summary))
     }
 
+    pub fn push_stash_patch(
+        &self,
+        message: Option<&[u8]>,
+        keep_index: bool,
+        identities: (&Signature, &Signature),
+        paths: &[Vec<u8>],
+        input: &mut dyn std::io::BufRead,
+        output: &mut dyn std::io::Write,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self
+            .capture_stash(
+                message,
+                StashFiles::Tracked,
+                keep_index,
+                identities,
+                paths,
+                Some(Selection { input, output }),
+            )?
+            .map(|(_, message)| message))
+    }
+
     pub(super) fn save_stash(
         &self,
         message: Option<&[u8]>,
@@ -374,12 +540,24 @@ impl LocalRepository {
         committer: &Signature,
         paths: &[Vec<u8>],
     ) -> Result<Option<(Oid, Vec<u8>)>, Error> {
+        self.capture_stash(message, files, keep_index, (author, committer), paths, None)
+    }
+
+    fn capture_stash(
+        &self,
+        message: Option<&[u8]>,
+        files: StashFiles,
+        keep_index: bool,
+        identities: (&Signature, &Signature),
+        paths: &[Vec<u8>],
+        prompt: Option<Selection<'_>>,
+    ) -> Result<Option<(Oid, Vec<u8>)>, Error> {
+        let (author, committer) = identities;
         self.preflight()?;
         let specs = Pathspecs::with_attributes(&self.store, paths)?;
         let partial = !specs.is_empty();
         validate_signature(author)?;
         validate_signature(committer)?;
-        let identities = (author, committer);
         if message.is_some_and(|message| message.contains(&0)) {
             return Err(WorkflowError::Malformed("stash message").into());
         }
@@ -475,7 +653,28 @@ impl LocalRepository {
         source.extend(extra.tree.clone());
         // `--keep-index` cleans the worktree back to the index instead of HEAD
         // and leaves the staged entries in place.
-        let cleanup = if keep_index { &index } else { &baseline };
+        let remaining = if let Some(prompt) = prompt {
+            let mut remaining = working.select(self, &baseline, &selected, prompt)?;
+            if keep_index {
+                for path in changed_paths(&baseline, &index) {
+                    if !selected.contains(&path) {
+                        continue;
+                    }
+                    if remaining.get(&path) == baseline.get(&path) {
+                        if let Some(leaf) = index.get(&path) {
+                            remaining.insert(path, *leaf);
+                        } else {
+                            remaining.remove(&path);
+                        }
+                    }
+                }
+            }
+            Some(remaining)
+        } else {
+            None
+        };
+        let reset = if keep_index { &index } else { &baseline };
+        let cleanup = remaining.as_ref().unwrap_or(reset);
         let mut paths = changed_paths(&source, cleanup);
         paths.retain(|path| !visibility.skipped.contains(path) && selected.contains(path));
         // The index after cleanup: selected paths return to HEAD (or keep
@@ -494,7 +693,7 @@ impl LocalRepository {
             }
             next
         } else {
-            cleanup.clone()
+            reset.clone()
         };
         // Only selected paths are checked against the worktree; others keep
         // unstaged edits that are not part of this stash.
@@ -503,7 +702,15 @@ impl LocalRepository {
         } else {
             (index.clone(), source.clone())
         };
-        let plan = Checkout::new(self, Some(wt), &source, cleanup, &paths, false, &db)?;
+        let plan = Checkout::with_blobs(
+            self,
+            Some(wt),
+            &source,
+            cleanup,
+            &paths,
+            false,
+            (&db, remaining.as_ref().map(|_| &working.blobs)),
+        )?;
         plan.refuse_untracked_overwrites(&source)?;
         // Also check attributes when the index differs but cleanup needs no
         // worktree change (e.g. an unstaged edit back to HEAD).
@@ -566,7 +773,29 @@ impl LocalRepository {
         if estimated > LOG_LIMIT {
             return Err(WorkflowError::Limit("stash reflog").into());
         }
-        working.install(self)?;
+        // Patch selection can leave complete unstaged files and the
+        // complementary hunks in memory. Only persist blobs the stash uses.
+        if remaining.is_some() {
+            let saved: BTreeSet<_> = working.tree.values().map(|leaf| leaf.oid).collect();
+            for (oid, data) in &working.blobs {
+                if saved.contains(oid) {
+                    install_object(&self.common, self.hash(), ObjectKind::Blob, data)?;
+                }
+            }
+        } else {
+            working.install(self)?;
+        }
+        let confirm_capture = || {
+            validate_capture(
+                wt,
+                &db,
+                &checked_index,
+                &checked_source,
+                &visibility.skipped,
+                trust_mode,
+                remaining.as_ref().map(|_| &working.blobs),
+            )
+        };
         extra.install(self)?;
         let index_commit = self.write_stash_commit(
             &index_plan,
@@ -646,14 +875,7 @@ impl LocalRepository {
                     head_lock.confirm_ownership()?;
                     index_lock.confirm_ownership()?;
                     plan.confirm(wt)?;
-                    validate_capture(
-                        wt,
-                        &db,
-                        &checked_index,
-                        &checked_source,
-                        &visibility.skipped,
-                        trust_mode,
-                    )?;
+                    confirm_capture()?;
                     Ok(())
                 })
                 .map_err(boxed)?;
@@ -682,28 +904,14 @@ impl LocalRepository {
             packed.confirm_ownership()?;
             plan.confirm(wt)?;
             // Recheck same-size mmap edits under the publication locks.
-            validate_capture(
-                wt,
-                &db,
-                &checked_index,
-                &checked_source,
-                &visibility.skipped,
-                trust_mode,
-            )?;
+            confirm_capture()?;
             log_lock.publish_synced()?;
             super::branch::publish_logged(ref_lock)?;
             files_guards = Some((branch_lock, packed));
         }
         let finish = || {
             failpoint("stash.after-save")?;
-            validate_capture(
-                wt,
-                &db,
-                &checked_index,
-                &checked_source,
-                &visibility.skipped,
-                trust_mode,
-            )?;
+            confirm_capture()?;
             plan.apply(wt, None)?;
             prune_empty(wt, paths.iter().filter(|path| !cleanup.contains_key(*path)))?;
             failpoint("stash.after-worktree")?;
@@ -1139,13 +1347,19 @@ fn validate_capture(
     source: &Tree,
     skipped: &BTreeSet<Vec<u8>>,
     trust_mode: bool,
+    captured: Option<&BTreeMap<Oid, Vec<u8>>>,
 ) -> Result<(), Error> {
     for path in source
         .keys()
         .chain(indexed.keys().filter(|path| !source.contains_key(*path)))
     {
         let unchanged = match source.get(path).filter(|_| !skipped.contains(path)) {
-            Some(&leaf) => check_content(wt, path, leaf, db, trust_mode)?,
+            Some(&leaf) => match captured.and_then(|blobs| blobs.get(&leaf.oid)) {
+                Some(data) => {
+                    super::switch::check_captured_content(wt, path, leaf, data, trust_mode)?
+                }
+                None => check_content(wt, path, leaf, db, trust_mode)?,
+            },
             None => wt.lstat(path)?.is_none(),
         };
         if !unchanged {

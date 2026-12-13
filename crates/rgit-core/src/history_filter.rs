@@ -7,13 +7,13 @@ use std::{
 
 use crate::{
     BStr, Error, GraphLimits, IndexEntry, ObjectId, ObjectKind, Repository,
-    diff::{diff_blob, render_change, render_patch},
+    diff::{diff_blob, render_change},
     diff_options::{ContentDiff, TextChanges, is_binary},
     grep::{Pattern, extended::Regex},
     inspection::{InspectionObjects, decode_tree, store_corrupt, tree_mode_bits, validate_path},
     log_show::{
-        Commit, CommitDiff, Decorate, FileChange, HistoryDiff, HistoryEntry, HistoryOptions,
-        file_stat,
+        Commit, CommitDiff, Decorate, Decoration, DecorationKind, FileChange, HistoryDiff,
+        HistoryEntry, HistoryOptions, file_stat,
     },
     mailmap::{Contact, Mailmap},
     rename::{self, Rename},
@@ -188,6 +188,7 @@ fn any_line(
 }
 
 pub(crate) struct Change {
+    copied: bool,
     pub(crate) before: Option<IndexEntry>,
     pub(crate) after: Option<IndexEntry>,
 }
@@ -280,6 +281,7 @@ impl TreeChanges {
                     changes.insert(
                         path.clone(),
                         Change {
+                            copied: false,
                             before: old.map(entry),
                             after: new.map(entry),
                         },
@@ -297,6 +299,32 @@ impl TreeChanges {
             }
         }
         Ok(changes)
+    }
+
+    // Only a newly added path without a rename needs unchanged sources.
+    // Charge the parent scan to the same tree budget as the rest of the walk.
+    fn follow_copy(
+        &mut self,
+        parent: ObjectId,
+        added: &IndexEntry,
+        threshold: u8,
+    ) -> Result<Option<(Rename, IndexEntry)>, Error> {
+        let entries = self.between(None, parent, &[])?;
+        let sources: Vec<_> = entries
+            .values()
+            .filter_map(|row| row.after.as_ref())
+            .collect();
+        let mut copies = rename::copies(&sources, &[added], threshold, |entry| {
+            diff_blob(&mut self.objects, entry).map(|blob| blob.data)
+        })?;
+        let Some(copy) = copies.remove(&added.path) else {
+            return Ok(None);
+        };
+        let source = entries
+            .get(&copy.from)
+            .and_then(|row| row.after.clone())
+            .ok_or_else(|| store_corrupt("Missing copy source"))?;
+        Ok(Some((copy, source)))
     }
 
     pub(crate) fn renames(
@@ -338,7 +366,15 @@ enum Occurrences {
     },
 }
 
-enum ChangeFilter {
+#[derive(Clone, Copy, Default)]
+pub struct PickaxeOptions<'a> {
+    pub needle: Option<&'a [u8]>,
+    pub regex: bool,
+    pub lines: Option<&'a [u8]>,
+    pub all: bool,
+}
+
+pub(crate) enum ChangeFilter {
     Count(Pickaxe),
     Lines {
         pattern: Pattern,
@@ -418,13 +454,19 @@ impl Pickaxe {
             return Ok(count);
         }
         let data = diff_blob(objects, entry)?.data;
+        let count = self.count_bytes(&data)?;
+        self.counts.insert(entry.id, count);
+        Ok(count)
+    }
+
+    fn count_bytes(&mut self, data: &[u8]) -> Result<usize, Error> {
         track_blob_bytes(&mut self.bytes, data.len())?;
         let count = match &mut self.pattern {
             Occurrences::Regex {
                 pattern,
                 fold,
                 work,
-            } => pattern.count(&data, *fold, work)?,
+            } => pattern.count(data, *fold, work)?,
             Occurrences::Literal {
                 needle,
                 prefix,
@@ -432,7 +474,7 @@ impl Pickaxe {
             } => {
                 let mut matched = 0;
                 let mut count = 0;
-                for byte in data {
+                for &byte in data {
                     let byte = if *fold {
                         byte.to_ascii_lowercase()
                     } else {
@@ -450,15 +492,25 @@ impl Pickaxe {
                 count
             }
         };
-        self.counts.insert(entry.id, count);
         Ok(count)
     }
 }
 
 impl ChangeFilter {
     fn compile(options: &HistoryOptions<'_>) -> Result<Option<Self>, Error> {
-        let fold = options.filters.ignore_case;
-        if let Some(expression) = options.pickaxe_lines {
+        Self::new(
+            PickaxeOptions {
+                needle: options.pickaxe,
+                regex: options.pickaxe_regex,
+                lines: options.pickaxe_lines,
+                all: options.pickaxe_all,
+            },
+            options.filters.ignore_case,
+        )
+    }
+
+    pub(crate) fn new(options: PickaxeOptions<'_>, fold: bool) -> Result<Option<Self>, Error> {
+        if let Some(expression) = options.lines {
             return Ok(Some(Self::Lines {
                 pattern: Pattern::Extended(Regex::compile(expression, fold)?),
                 work: PICKAXE_WORK_LIMIT,
@@ -468,9 +520,9 @@ impl ChangeFilter {
             }));
         }
         options
-            .pickaxe
+            .needle
             .map(|needle| {
-                if options.pickaxe_regex {
+                if options.regex {
                     if needle.is_empty() {
                         return Err(Error::UnsupportedCapability(
                             "pickaxe requires a nonempty string",
@@ -520,13 +572,7 @@ impl ChangeFilter {
         let new = row.after.as_ref();
         match self {
             Self::Count(pickaxe) => pickaxe.matches(objects, old, new),
-            Self::Lines {
-                pattern,
-                work,
-                bytes,
-                states,
-                folded,
-            } => {
+            Self::Lines { .. } => {
                 if old.map(|entry| entry.id) == new.map(|entry| entry.id) {
                     return Ok(false);
                 }
@@ -538,14 +584,34 @@ impl ChangeFilter {
                         .map(Option::unwrap_or_default)
                 };
                 let (old, new) = (data(old)?, data(new)?);
+                self.matches_bytes(&old, &new, &ContentDiff::default())
+            }
+        }
+    }
+
+    pub(crate) fn matches_bytes(
+        &mut self,
+        old: &[u8],
+        new: &[u8],
+        content: &ContentDiff,
+    ) -> Result<bool, Error> {
+        match self {
+            Self::Count(pickaxe) => Ok(pickaxe.count_bytes(old)? != pickaxe.count_bytes(new)?),
+            Self::Lines {
+                pattern,
+                work,
+                bytes,
+                states,
+                folded,
+            } => {
                 track_blob_bytes(bytes, old.len().saturating_add(new.len()))?;
-                if !is_binary(&old, &new) {
+                if !is_binary(old, new) {
                     let diff = TextChanges::new(
-                        &old,
-                        &new,
+                        old,
+                        new,
                         &ContentDiff {
                             context: 0,
-                            ..ContentDiff::default()
+                            ..*content
                         },
                     );
                     for line in diff.changed_lines() {
@@ -855,14 +921,27 @@ impl Repository {
                 if show && let Some(parent) = parents.first() {
                     let old = nodes[parent].tree;
                     let local = changes.between(Some(old), tree, std::slice::from_ref(&track))?;
-                    if local
-                        .get(&track)
-                        .is_some_and(|row| row.before.is_none() && row.after.is_some())
+                    if let Some(Change {
+                        before: None,
+                        after: Some(added),
+                        ..
+                    }) = local.get(&track)
                     {
                         let all = changes.between(Some(old), tree, &[])?;
                         if let Some(rename) = changes.renames(&all)?.remove(&track) {
-                            renames.insert(id, rename.clone());
-                            track = rename.from;
+                            let source = all
+                                .get(&rename.from)
+                                .and_then(|row| row.before.clone())
+                                .ok_or_else(|| store_corrupt("Missing rename source"))?;
+                            track = rename.from.clone();
+                            renames.insert(id, (rename, source, false));
+                        } else if let Some((copy, source)) = changes.follow_copy(
+                            old,
+                            added,
+                            options.similarity.copies.unwrap_or(50),
+                        )? {
+                            track = copy.from.clone();
+                            renames.insert(id, (copy, source, true));
                         }
                     }
                 }
@@ -909,7 +988,7 @@ impl Repository {
         // during traversal use the stack to keep each branch together.
         topological.sort_by_key(|id| nodes[id].time);
         let mut skip = walk.skip;
-        let mut decorations = self.log_decorations(options.decorate)?;
+        let mut decorations = self.history_decorations(options.decorate)?;
         let mut traversed = 0;
         let mut simplified = HashMap::new();
         while let Some(id) = if topo {
@@ -975,22 +1054,19 @@ impl Repository {
                 } else {
                     BTreeMap::new()
                 };
-                if let (Some(path), Some(rename), Some(parent)) =
-                    (paths.first(), renames.get(&id), node.parents.first())
-                {
-                    let old = changes.between(
-                        Some(nodes[parent].tree),
-                        node.tree,
-                        std::slice::from_ref(&rename.from),
-                    )?;
-                    pair.extend(old);
-                    detected.insert(path.clone(), rename.clone());
-                }
                 for (path, rename) in &detected {
                     let before = pair.remove(&rename.from).and_then(|row| row.before);
                     if let Some(after) = pair.get_mut(path) {
                         after.before = before;
                     }
+                }
+                if let (Some(path), Some((rename, source, copied))) =
+                    (followed_path, renames.remove(&id))
+                    && let Some(row) = pair.get_mut(path)
+                {
+                    row.before = Some(source);
+                    row.copied = copied;
+                    detected.insert(path.clone(), rename);
                 }
                 if let Some(pickaxe) = &mut pickaxe {
                     pair = pickaxe.filter(&mut changes.objects, pair, options.pickaxe_all)?;
@@ -1023,6 +1099,7 @@ impl Repository {
                                 pair,
                                 &detected,
                                 options.diff,
+                                Some(&mut abbreviations),
                             )?
                         };
                         entries.push(HistoryEntry {
@@ -1217,7 +1294,22 @@ impl Repository {
         &self,
         style: Decorate,
     ) -> Result<HashMap<ObjectId, Vec<Vec<u8>>>, Error> {
-        let mut result = HashMap::<_, Vec<Vec<u8>>>::new();
+        self.collect_decorations(style, |label, _| label)
+    }
+
+    pub(crate) fn history_decorations(
+        &self,
+        style: Decorate,
+    ) -> Result<HashMap<ObjectId, Vec<Decoration>>, Error> {
+        self.collect_decorations(style, |label, kind| Decoration { label, kind })
+    }
+
+    fn collect_decorations<T>(
+        &self,
+        style: Decorate,
+        make: impl Fn(Vec<u8>, DecorationKind) -> T,
+    ) -> Result<HashMap<ObjectId, Vec<T>>, Error> {
+        let mut result = HashMap::<_, Vec<T>>::new();
         if style == Decorate::No {
             return Ok(result);
         }
@@ -1237,7 +1329,10 @@ impl Repository {
                 || b"HEAD".to_vec(),
                 |name| [b"HEAD -> ", shorten(name).as_slice()].concat(),
             );
-            result.entry(head.into()).or_default().push(label);
+            result
+                .entry(head.into())
+                .or_default()
+                .push(make(label, DecorationKind::Head));
         }
         let db = self.inner.object_database()?;
         let mut reader = ReadSession::new(&db);
@@ -1257,12 +1352,16 @@ impl Repository {
             let (id, object) = reader.peel(reference.oid, None)?;
             if object.kind == ObjectKind::Commit.kernel() {
                 let name = shorten(&reference.name);
-                let label = if reference.name.starts_with(b"refs/tags/") {
-                    [b"tag: ", name.as_slice()].concat()
+                let (label, kind) = if reference.name.starts_with(b"refs/tags/") {
+                    ([b"tag: ", name.as_slice()].concat(), DecorationKind::Tag)
+                } else if reference.name.starts_with(b"refs/remotes/") {
+                    (name, DecorationKind::Remote)
+                } else if reference.name == b"refs/stash" {
+                    (name, DecorationKind::Stash)
                 } else {
-                    name
+                    (name, DecorationKind::Branch)
                 };
-                result.entry(id.into()).or_default().push(label);
+                result.entry(id.into()).or_default().push(make(label, kind));
             }
         }
         Ok(result)
@@ -1382,6 +1481,7 @@ pub(crate) fn render_history_diff(
     changes: Changes,
     renames: &BTreeMap<Vec<u8>, crate::Rename>,
     style: HistoryDiff,
+    mut abbreviations: Option<&mut crate::log_show::Abbreviations>,
 ) -> Result<(CommitDiff, Vec<FileChange>), Error> {
     let mut diff = CommitDiff::default();
     let mut files = Vec::new();
@@ -1391,6 +1491,7 @@ pub(crate) fn render_history_diff(
             HistoryDiff::None => break,
             HistoryDiff::NameOnly | HistoryDiff::NameStatus => {
                 let status = match (&row.before, &row.after) {
+                    _ if row.copied => b'C',
                     _ if rename.is_some() => b'R',
                     (None, Some(_)) => b'A',
                     (Some(_), None) => b'D',
@@ -1421,10 +1522,34 @@ pub(crate) fn render_history_diff(
                         .zip(new.as_ref())
                         .is_some_and(|(a, b)| a.mode & 0o170000 != b.mode & 0o170000)
                 {
-                    render_patch(&mut diff.patch, &path, old.as_ref(), None)?;
-                    render_patch(&mut diff.patch, &path, None, new.as_ref())?;
+                    render_change(
+                        &mut diff.patch,
+                        &path,
+                        old.as_ref(),
+                        None,
+                        None,
+                        false,
+                        abbreviations.as_deref_mut(),
+                    )?;
+                    render_change(
+                        &mut diff.patch,
+                        &path,
+                        None,
+                        new.as_ref(),
+                        None,
+                        false,
+                        abbreviations.as_deref_mut(),
+                    )?;
                 } else {
-                    render_change(&mut diff.patch, &path, old.as_ref(), new.as_ref(), rename)?;
+                    render_change(
+                        &mut diff.patch,
+                        &path,
+                        old.as_ref(),
+                        new.as_ref(),
+                        rename,
+                        row.copied,
+                        abbreviations.as_deref_mut(),
+                    )?;
                 }
             }
         }

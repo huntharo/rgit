@@ -244,7 +244,7 @@ impl FilePatch {
         Ok((output, limit - budget))
     }
 
-    fn reverse(&mut self) {
+    pub(crate) fn reverse(&mut self) {
         std::mem::swap(&mut self.old, &mut self.new);
         if let Some((old, new)) = &mut self.ids {
             std::mem::swap(old, new);
