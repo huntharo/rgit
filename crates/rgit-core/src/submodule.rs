@@ -12,8 +12,9 @@ mod gitmodules;
 mod summary;
 pub(crate) mod worktree;
 
-pub use summary::SubmoduleFormat;
+pub(crate) use gitmodules::write_value;
 pub(crate) use summary::{GitlinkChange, empty_tree};
+pub use summary::{SubmoduleFormat, SubmoduleSummary};
 
 pub use gitmodules::{
     GitModules, GitModulesSource, IgnoreSubmodules, ModuleEntry, ModuleUpdate, validate_branch,
@@ -69,6 +70,36 @@ impl Repository {
                 .then(|| parent.to_path_buf()));
         }
         Ok(None)
+    }
+
+    pub fn submodule_default_remote(&self, path: &[u8]) -> Result<Vec<u8>, Error> {
+        crate::submodule::validate_path(path)?;
+        let child = open_child(&self.worktree_anchor()?, &self.common_anchor()?, path)?
+            .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
+        Ok(child.default_module_remote()?.to_vec())
+    }
+
+    pub(crate) fn default_module_remote(&self) -> Result<&[u8], Error> {
+        let config = self.inner.config();
+        if let Some(reference) = self.inner.head_reference()?.0
+            && let Some(branch) = reference.strip_prefix(b"refs/heads/")
+            && let Some(remote) = config
+                .get(b"branch", Some(branch), b"remote")
+                .and_then(|entry| entry.value.as_deref())
+        {
+            return Ok(remote);
+        }
+        let mut remotes = config
+            .entries()
+            .iter()
+            .filter(|entry| entry.section.as_ref() == b"remote" && entry.name == b"url")
+            .filter_map(|entry| entry.subsection.as_deref());
+        if let Some(only) = remotes.next()
+            && remotes.all(|name| name == only)
+        {
+            return Ok(only);
+        }
+        Ok(b"origin")
     }
 
     pub fn submodule_status(&self, recursive: bool) -> Result<Vec<SubmoduleStatus>, Error> {
@@ -217,36 +248,28 @@ impl Repository {
             .any(|config| config.get(b"submodule", Some(name), b"url").is_some()))
     }
 
-    /// Evaluate `submodule.active` literal path patterns, if any are set.
+    /// Evaluate `submodule.active` pathspecs, if any are set.
     pub(crate) fn submodule_active_pattern(&self, path: &[u8]) -> Result<Option<bool>, Error> {
         let configs = self
             .inner
             .worktree_config()
             .into_iter()
             .chain(std::iter::once(self.inner.config()));
-        let mut selected = None;
-        for entry in configs.flat_map(Config::entries).filter(|entry| {
-            entry.section.as_ref() == b"submodule"
-                && entry.subsection.is_none()
-                && entry.name == b"active"
-        }) {
-            let pattern = entry.value.as_deref().unwrap_or_default();
-            let pattern = pattern.strip_suffix(b"/").unwrap_or(pattern);
-            if !matches!(pattern, b"" | b".")
-                && (pattern.starts_with(b":")
-                    || pattern.iter().any(|byte| b"*?[]\\".contains(byte))
-                    || rgit_kernel::path::validate_path(pattern).is_err())
-            {
-                return Err(Error::UnsupportedCapability("submodule.active pathspec"));
-            }
-            let matches = matches!(pattern, b"" | b".")
-                || path == pattern
-                || path
-                    .strip_prefix(pattern)
-                    .is_some_and(|rest| rest.starts_with(b"/"));
-            selected = Some(selected.unwrap_or(false) || matches);
+        let patterns: Vec<_> = configs
+            .flat_map(Config::entries)
+            .filter(|entry| {
+                entry.section.as_ref() == b"submodule"
+                    && entry.subsection.is_none()
+                    && entry.name == b"active"
+            })
+            .map(|entry| entry.value.clone().unwrap_or_default())
+            .collect();
+        if patterns.is_empty() {
+            return Ok(None);
         }
-        Ok(selected)
+        crate::pathspec::Pathspecs::new(&patterns)?
+            .matches_directory(path)
+            .map(Some)
     }
 
     fn submodule_description(&self, id: ObjectId) -> Result<Vec<u8>, Error> {
@@ -325,16 +348,30 @@ pub(crate) fn open_child(
             let pointer = marker
                 .strip_prefix(b"gitdir: ")
                 .ok_or_else(|| store_corrupt("Invalid submodule gitdir marker"))?;
-            let pointer = bytes_path(pointer.strip_suffix(b"\n").unwrap_or(pointer))?;
-            let target = lexical_absolute(&child.display_path().join(pointer))?;
-            let modules = lexical_absolute(&common.display_path().join("modules"))?;
-            let relative = target
-                .strip_prefix(modules)
-                .ok()
-                .filter(|path| !path.as_os_str().is_empty())
-                .ok_or_else(|| store_corrupt("Submodule gitdir points outside modules"))?;
+            let pointer = pointer.strip_suffix(b"\n").unwrap_or(pointer);
+            let pointer = bytes_path(pointer.strip_suffix(b"\r").unwrap_or(pointer))?;
+            let target = gitdir_path(child.display_path().join(pointer))?;
+            let modules = gitdir_path(common.display_path().join("modules"))?;
+            // Compare whole components only. Never follow the marker through
+            // the ambient filesystem, even to canonicalize its target.
+            let mut relative = target.components();
+            let outside = || store_corrupt("Submodule gitdir points outside modules");
+            for expected in modules.components() {
+                let actual = relative.next().ok_or_else(outside)?;
+                if actual != expected
+                    && !(cfg!(windows)
+                        && actual
+                            .as_os_str()
+                            .eq_ignore_ascii_case(expected.as_os_str()))
+                {
+                    return Err(outside());
+                }
+            }
+            if relative.as_path().as_os_str().is_empty() {
+                return Err(outside());
+            }
             let mut name = b"modules".to_vec();
-            for part in relative.components() {
+            for part in relative {
                 name.push(b'/');
                 name.extend_from_slice(native_bytes(part.as_os_str())?);
             }
@@ -345,6 +382,15 @@ pub(crate) fn open_child(
     Ok(Some(Repository {
         inner: crate::store::Repository::open_submodule(git, child)?,
     }))
+}
+
+fn gitdir_path(path: PathBuf) -> Result<PathBuf, Error> {
+    #[cfg(windows)]
+    let path = {
+        let bytes = crate::fsx::git_path_spelling(path.into_os_string().into_encoded_bytes(), true);
+        bytes_path(&bytes)?.to_owned()
+    };
+    lexical_absolute(&path)
 }
 
 pub(crate) fn lexical_absolute(path: &Path) -> Result<PathBuf, Error> {

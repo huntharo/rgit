@@ -21,6 +21,25 @@ pub(crate) struct Recursion {
     no_recurse_submodules: bool,
 }
 
+#[derive(Subcommand)]
+pub(crate) enum Helper {
+    GetDefaultRemote { path: OsString },
+}
+
+pub(crate) fn helper(action: &Helper, directory: &Path, out: &mut impl Write) -> Result<u8> {
+    let repo = Repository::discover_queries(directory)?;
+    match action {
+        Helper::GetDefaultRemote { path } => {
+            let prefix = worktree_prefix(&repo, directory)?;
+            let path = repo_relative(&prefix, os_bytes(path)?)?;
+            let path = path.strip_suffix(b"/").unwrap_or(&path);
+            out.write_all(&repo.submodule_default_remote(path)?)?;
+            writeln!(out)?;
+        }
+    }
+    Ok(0)
+}
+
 #[derive(Args)]
 pub(crate) struct SubmoduleArgs {
     /// Only print error messages.
@@ -31,9 +50,22 @@ pub(crate) struct SubmoduleArgs {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub(crate) enum Submodule {
     /// List indexed gitlinks and their checked-out commits.
     Status(StatusArgs),
+    /// Summarize commits between recorded and checked-out module tips.
+    Summary {
+        #[arg(long, conflicts_with = "files")]
+        cached: bool,
+        #[arg(long)]
+        files: bool,
+        #[arg(short = 'n', long = "summary-limit", allow_negative_numbers = true)]
+        limit: Option<i32>,
+        operands: Vec<OsString>,
+        #[arg(last = true)]
+        paths: Vec<OsString>,
+    },
     /// Register indexed modules from `.gitmodules`.
     Init { paths: Vec<OsString> },
     /// Refresh registered URLs from `.gitmodules`.
@@ -42,10 +74,22 @@ pub(crate) enum Submodule {
         recursive: bool,
         paths: Vec<OsString>,
     },
+    /// Change the declared URL and synchronize active checkouts.
+    SetUrl { path: OsString, url: OsString },
+    /// Change or clear the branch followed by update --remote.
+    SetBranch {
+        #[arg(short, long, required_unless_present = "default")]
+        branch: Option<OsString>,
+        #[arg(short, long, conflicts_with = "branch")]
+        default: bool,
+        path: OsString,
+    },
     /// Clone a repository and record it as a module.
     Add(Box<AddModule>),
     /// Check out, merge or rebase the recorded commits.
     Update(Box<UpdateModules>),
+    /// Move embedded Git directories into the superproject.
+    Absorbgitdirs { paths: Vec<OsString> },
     /// Clear checkouts and unregister modules.
     Deinit {
         #[arg(short, long)]
@@ -136,11 +180,65 @@ pub(crate) fn run(
             .map(|path| module_path(&repo, directory, path))
             .collect()
     };
+    let report_sync = |synced: Vec<Vec<u8>>, out: &mut dyn Write| -> Result<u8> {
+        if !args.quiet {
+            for path in synced {
+                out.write_all(b"Synchronizing submodule url for '")?;
+                out.write_all(&display_path(&prefix, &path))?;
+                out.write_all(b"'\n")?;
+            }
+        }
+        Ok(0)
+    };
     match &args.action {
         None => status(&repo, &prefix, &StatusArgs::default(), &[], out, err),
         Some(Submodule::Status(status_args)) => {
             let selected = paths(&status_args.paths)?;
             status(&repo, &prefix, status_args, &selected, out, err)
+        }
+        Some(Submodule::Summary {
+            cached,
+            files,
+            limit,
+            operands,
+            paths: specs,
+        }) => {
+            let mut operands = operands.as_slice();
+            let mut rev = None;
+            if !files && let Some((first, rest)) = operands.split_first() {
+                let name = os_bytes(first)?;
+                if repo.resolve(name).is_ok() {
+                    rev = Some(name);
+                    operands = rest;
+                }
+            }
+            let mut selected = paths(operands)?;
+            selected.extend(paths(specs)?);
+            for row in repo.submodule_summary(
+                rev,
+                *cached,
+                *files,
+                &selected,
+                limit.and_then(|n| usize::try_from(n).ok()),
+            )? {
+                out.write_all(b"* ")?;
+                out.write_all(&display_path(&prefix, &row.path))?;
+                write!(out, " {}...{}", row.old, row.new)?;
+                if row.count != 0 {
+                    write!(out, " ({})", row.count)?;
+                }
+                writeln!(out, ":")?;
+                for (side, subject) in row.subjects {
+                    out.write_all(match side {
+                        rgit_core::rev_list::Side::Left => b"  < ",
+                        rgit_core::rev_list::Side::Right => b"  > ",
+                    })?;
+                    out.write_all(&subject)?;
+                    writeln!(out)?;
+                }
+                writeln!(out)?;
+            }
+            Ok(0)
         }
         Some(Submodule::Init { paths: selected }) => {
             for module in repo.submodule_init(&paths(selected)?)? {
@@ -159,9 +257,17 @@ pub(crate) fn run(
         Some(Submodule::Sync {
             recursive,
             paths: selected,
-        }) => {
-            repo.submodule_sync(&paths(selected)?, *recursive)?;
-            Ok(0)
+        }) => report_sync(repo.submodule_sync(&paths(selected)?, *recursive)?, out),
+        Some(Submodule::SetUrl { path, url }) => report_sync(
+            repo.submodule_set_url(&module_path(&repo, directory, path)?, os_bytes(url)?)?,
+            out,
+        ),
+        Some(Submodule::SetBranch { path, branch, .. }) => {
+            let branch = branch.as_deref().map(os_bytes).transpose()?;
+            Ok(u8::from(!repo.submodule_set_branch(
+                &module_path(&repo, directory, path)?,
+                branch.map(AsRef::as_ref),
+            )?))
         }
         Some(Submodule::Add(add)) => {
             let remote = os_bytes(&add.repository)?;
@@ -239,6 +345,10 @@ pub(crate) fn run(
                     writeln!(out, " '{}'", row.id)?;
                 }
             }
+            Ok(0)
+        }
+        Some(Submodule::Absorbgitdirs { paths: selected }) => {
+            repo.submodule_absorb_gitdirs(&paths(selected)?)?;
             Ok(0)
         }
         Some(Submodule::Deinit {
@@ -337,7 +447,7 @@ impl Foreach<'_> {
         out: &mut impl Write,
         err: &mut impl Write,
     ) -> Result<u8> {
-        for module in repo.submodule_populated()? {
+        for module in repo.submodule_foreach()? {
             let full = if parent.is_empty() {
                 module.path.clone()
             } else {

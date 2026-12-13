@@ -35,7 +35,7 @@ pub(crate) enum MetadataCommand {
     /// Run a built-in command in each configured repository.
     ForEachRepo(Box<crate::global::ForEach>),
     #[command(hide = true)]
-    ListCmds { kinds: String },
+    ListCmds(Box<ListCmds>),
     /// Write a local bug report.
     Bugreport(Box<crate::diagnostics::Bugreport>),
     /// Save repository statistics as a ZIP archive.
@@ -62,6 +62,16 @@ pub(crate) enum MetadataCommand {
     CheckAttr(Box<OrderedArgs>),
     /// Inspect and manage indexed submodules.
     Submodule(Box<crate::submodule_cli::SubmoduleArgs>),
+    #[command(name = "submodule--helper", hide = true)]
+    SubmoduleHelper {
+        #[command(subcommand)]
+        action: Box<crate::submodule_cli::Helper>,
+    },
+}
+
+#[derive(Args)]
+pub(crate) struct ListCmds {
+    kinds: String,
 }
 
 #[derive(Args)]
@@ -346,8 +356,8 @@ pub fn run(
         Command::Metadata(MetadataCommand::ForEachRepo(args)) => {
             crate::global::for_each(args, directory, overrides, out, err)?
         }
-        Command::Metadata(MetadataCommand::ListCmds { kinds }) => {
-            crate::global::list_commands(kinds, directory, overrides, out)?
+        Command::Metadata(MetadataCommand::ListCmds(args)) => {
+            crate::global::list_commands(&args.kinds, directory, overrides, out)?
         }
         Command::Metadata(MetadataCommand::Bugreport(args)) => {
             crate::diagnostics::run(directory, Some(args), None, out, err)?
@@ -480,6 +490,9 @@ pub fn run(
         }
         Command::Metadata(MetadataCommand::CheckAttr(args)) => {
             check_attr(&discover()?, directory, overrides, out, &args.args)?
+        }
+        Command::Metadata(MetadataCommand::SubmoduleHelper { action }) => {
+            crate::submodule_cli::helper(action, directory, out)?
         }
         Command::Metadata(MetadataCommand::Submodule(args)) => {
             crate::submodule_cli::run(args, directory, overrides, out, err)?

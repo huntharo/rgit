@@ -359,7 +359,7 @@ impl Config {
             );
             let v1 = matches!(
                 entry.name.as_slice(),
-                b"objectformat" | b"refstorage" | b"relativeworktrees"
+                b"objectformat" | b"refstorage" | b"relativeworktrees" | b"submodulepathconfig"
             );
             let known_v1 = v1 || entry.name == b"compatobjectformat";
             match entry.name.as_slice() {
@@ -377,6 +377,29 @@ impl Config {
                 entry.subsection.is_some() || !(historical || v1)
             } {
                 return Err(Error::UnsupportedExtension(entry.name.clone()));
+            }
+        }
+        // Only the conventional anchored layout is supported. Never treat
+        // an extension-supplied path as authority to open another directory.
+        if self.boolean(b"extensions", b"submodulepathconfig")? == Some(true) {
+            for entry in self
+                .entries
+                .iter()
+                .filter(|entry| entry.section.as_ref() == b"submodule" && entry.name == b"gitdir")
+            {
+                let name = entry
+                    .subsection
+                    .as_deref()
+                    .ok_or(Error::Malformed("module name"))?;
+                if rgit_kernel::path::validate_path(name).is_err()
+                    || entry
+                        .value
+                        .as_deref()
+                        .and_then(|v| v.strip_prefix(b".git/modules/"))
+                        != Some(name)
+                {
+                    return Err(Error::Unsupported("custom submodule gitdir"));
+                }
             }
         }
         let value = |key: &[u8]| {

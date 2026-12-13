@@ -191,6 +191,24 @@ branches before retrying. Recursive on-demand push publishes required
 child branches before sending the parent updates. Completed child writes
 are independent and survive failure of a later repository transaction.
 
+Set-url and set-branch edit the worktree copy of `.gitmodules` through
+the configuration writer's lock and byte preimage checks. The index stays
+unchanged. A URL edit precedes the parent and child config transactions.
+Retry sync after interruption to finish propagating a published URL.
+
+Absorption preflights selected standalone Git directories. It prepares a
+relative gitfile under the sibling `.git.lock`, snapshots the child config
+and refuses an existing `config.lock`. The exclusive directory rename runs
+with no child handles open so Windows can move the directory. After verifying
+the moved directory's identity, the writer compares the config with the
+pre-move bytes and rechecks it under the destination config lock. It publishes
+`core.worktree` before the gitfile. A failure before config publication can
+roll back to an unoccupied original name after closing the destination handles.
+After a crash between the move and gitfile publication, preserve the
+directory under `modules/<name>`. Verify its identity and config before
+restoring the relative gitfile. Never overwrite another writer's marker.
+An already published module is skipped on retry.
+
 Deinit checks indexed and on-disk content before removing a checkout unless
 forced. It moves the checkout aside before clearing its local configuration.
 The stored Git directory remains available across interruption. Retry after
@@ -198,6 +216,9 @@ clearing only locks owned by the interrupted process.
 
 | Failpoint | Observable boundary |
 | --- | --- |
+| `submodule.absorb-before-move` | Embedded repository in place, gitfile lock held and config bytes captured |
+| `submodule.absorb-after-move` | Moved repository identity verified, destination config lock pending |
+| `submodule.absorb-published` | Config and relative gitfile published |
 | `submodule.before-gitdir` | Clone and checkout prepared, both destination directories still private |
 | `submodule.before-worktree` | Module Git directory published, worktree still private |
 | `submodule.add-before-publication` | Module checkout published, superproject index and metadata preimages visible |
