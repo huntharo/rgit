@@ -22,8 +22,12 @@ pub(crate) struct ShowRefArgs {
     #[arg(long, visible_alias = "branches")]
     heads: bool,
     #[arg(long)]
+    head: bool,
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="")]
+    exclude_existing: Option<OsString>,
+    #[arg(long)]
     tags: bool,
-    #[arg(long, conflicts_with = "exists")]
+    #[arg(long)]
     verify: bool,
     #[arg(long, conflicts_with_all = ["heads", "tags", "hash", "abbrev", "dereference", "quiet"], num_args = 1)]
     exists: Option<OsString>,
@@ -509,22 +513,59 @@ fn parse_file_format(mut input: &str) -> Result<Vec<FileField>> {
     Ok(fields)
 }
 
+pub(crate) fn ref_exists(repo: &Repository, name: &OsString) -> Result<u8> {
+    match repo.reference_exists(os_bytes(name)?) {
+        Ok(true) => Ok(0),
+        Ok(false) => {
+            eprintln!("error: reference does not exist");
+            Ok(2)
+        }
+        Err(error) => {
+            eprintln!("error: failed to look up reference: {error}");
+            Ok(1)
+        }
+    }
+}
+
 fn show_ref(repo: &Repository, args: &ShowRefArgs, out: &mut impl Write) -> Result<u8> {
+    if let Some(prefix) = &args.exclude_existing {
+        use std::io::BufRead;
+        if args.verify || args.exists.is_some() {
+            return Err("--exclude-existing is incompatible with --exists or --verify".into());
+        }
+        let prefix: &[u8] = os_bytes(prefix)?.as_ref();
+        let names: std::collections::HashSet<_> = repo
+            .references()?
+            .into_iter()
+            .map(|reference| reference.name)
+            .collect();
+        for line in std::io::stdin().lock().split(b'\n') {
+            let line = line?;
+            let line = line.strip_suffix(b"^{}").unwrap_or(&line);
+            let name = line
+                .rsplit(u8::is_ascii_whitespace)
+                .next()
+                .unwrap_or_default();
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            if rgit_core::ref_validation::ref_name(name, false, false, false).is_none() {
+                eprintln!("warning: ref '{}' ignored", rgit_core::BStr::new(name));
+            } else if !names.contains(name) {
+                out.write_all(line)?;
+                writeln!(out)?;
+            }
+        }
+        return Ok(0);
+    }
     if let Some(name) = &args.exists {
+        if args.verify {
+            return Err("--exists is incompatible with --verify".into());
+        }
         if !args.names.is_empty() {
             return Err("show-ref --exists accepts one reference name".into());
         }
-        return match repo.reference_exists(os_bytes(name)?) {
-            Ok(true) => Ok(0),
-            Ok(false) => {
-                eprintln!("error: reference does not exist");
-                Ok(2)
-            }
-            Err(error) => {
-                eprintln!("error: failed to look up reference: {error}");
-                Ok(1)
-            }
-        };
+        return ref_exists(repo, name);
     }
     if args.verify && args.names.is_empty() {
         return Err("--verify requires a reference".into());
@@ -534,21 +575,26 @@ fn show_ref(repo: &Repository, args: &ShowRefArgs, out: &mut impl Write) -> Resu
         .iter()
         .map(|name| os_bytes(name).map(|bytes| bytes.to_vec()))
         .collect::<Result<Vec<_>>>()?;
-    let refs =
-        match repo.show_references(&names, args.verify, args.heads, args.tags, args.dereference) {
-            Err(rgit_core::Error::Store(error))
-                if args.verify
-                    && args.quiet
-                    && matches!(
-                        *error,
-                        rgit_core::store::Error::MissingRef(_)
-                            | rgit_core::store::Error::InvalidRef(_)
-                    ) =>
-            {
-                return Ok(1);
-            }
-            result => result?,
-        };
+    let refs = match repo.show_references(
+        &names,
+        args.verify,
+        args.heads,
+        args.tags,
+        args.dereference,
+        args.head,
+    ) {
+        Err(rgit_core::Error::Store(error))
+            if args.verify
+                && args.quiet
+                && matches!(
+                    *error,
+                    rgit_core::store::Error::MissingRef(_) | rgit_core::store::Error::InvalidRef(_)
+                ) =>
+        {
+            return Ok(1);
+        }
+        result => result?,
+    };
     let format_id = |id: rgit_core::ObjectId| {
         if let Some(abbrev) = args.abbrev.as_deref() {
             if abbrev == "auto" {
@@ -631,6 +677,10 @@ pub(crate) fn relative(prefix: &[u8], path: &[u8]) -> Vec<u8> {
 pub(crate) struct BranchArgs {
     #[arg(long,conflicts_with_all=["branch_action","copy","force_copy","force_move","list","edit_description"])]
     recurse_submodules: bool,
+    #[arg(short = 't', long, num_args = 0..=1, require_equals = true, default_missing_value = "direct", conflicts_with_all = ["branch_action", "no_track", "list", "copy", "recurse_submodules"])]
+    track: Option<TrackMode>,
+    #[arg(long, conflicts_with = "branch_action")]
+    no_track: bool,
     #[command(flatten)]
     color: crate::terminal::ColorArgs,
     #[arg(short = 'd', long)]
@@ -731,8 +781,13 @@ pub(crate) fn branch(
         if names.len() > 1 {
             return Err("branch upstream configuration accepts one branch".into());
         }
-        let (branch, outcome) = local()?.branch_upstream(
-            names.first().copied(),
+        let repo = local()?;
+        let branch = names
+            .first()
+            .map(|name| repo.prior_branch_name(name))
+            .transpose()?;
+        let (branch, outcome) = repo.branch_upstream(
+            branch.as_deref(),
             args.set_upstream_to
                 .as_deref()
                 .map(os_bytes)
@@ -759,12 +814,43 @@ pub(crate) fn branch(
         if names.is_empty() {
             return Err("branch deletion requires a name".into());
         }
+        if args.all {
+            return Err("cannot use -a with -d".into());
+        }
         let repo = local()?;
+        let history = read()?;
+        let mut code = 0;
         for name in names {
             let name = repo.prior_branch_name(name)?;
-            repo.delete_branch_ergonomic(&name, args.force_delete)?;
+            let deleted = if args.remotes {
+                history.delete_remote_branch(
+                    &name,
+                    &rgit_core::write::RefLog {
+                        committer: crate::plumbing_cli::ref_committer(&history)?,
+                        message: Vec::new(),
+                    },
+                )
+            } else {
+                repo.delete_branch_ergonomic(&name, args.force_delete)
+            };
+            let id = match deleted {
+                Ok(id) => id,
+                Err(error) => {
+                    writeln!(err, "error: {error}")?;
+                    code = 1;
+                    continue;
+                }
+            };
+            let short = history.abbreviate(id)?;
+            out.write_all(if args.remotes {
+                b"Deleted remote-tracking branch "
+            } else {
+                b"Deleted branch "
+            })?;
+            out.write_all(&name)?;
+            writeln!(out, " (was {short}).")?;
         }
-        0
+        code
     } else if args.move_branch || args.force_move || args.copy || args.force_copy {
         let repo = local()?;
         let force = args.force_move || args.force_copy;
@@ -824,6 +910,7 @@ pub(crate) fn branch(
             crate::ref_format::run(
                 &repo,
                 &crate::ref_format::Listing {
+                    options: None,
                     source: rgit_core::ref_format::RefSource::Branches { locals, remotes },
                     format: "%(refname)",
                     filters: &args.filters,
@@ -874,6 +961,7 @@ pub(crate) fn branch(
         crate::ref_format::run(
             &read()?,
             &crate::ref_format::Listing {
+                options: None,
                 source: rgit_core::ref_format::RefSource::Branches { locals, remotes },
                 format: args.format.as_deref().unwrap_or(default),
                 filters: &args.filters,
@@ -925,7 +1013,20 @@ pub(crate) fn branch(
         if args.recurse_submodules {
             Repository::discover_queries(directory)?.branch_with_submodules(name, start)?;
         } else {
-            local()?.create_branch_ergonomic(name, start)?;
+            use rgit_core::write::CheckoutTracking;
+            let mode = match args.track {
+                Some(TrackMode::Direct) => CheckoutTracking::Direct,
+                Some(TrackMode::Inherit) => CheckoutTracking::Inherit,
+                None if args.no_track => CheckoutTracking::Disabled,
+                None => CheckoutTracking::Auto,
+            };
+            if let Some(upstream) = local()?.create_tracking_branch(name, start, mode)? {
+                out.write_all(b"branch '")?;
+                out.write_all(name)?;
+                out.write_all(b"' set up to track '")?;
+                out.write_all(&upstream)?;
+                out.write_all(b"'.\n")?;
+            }
         }
         0
     };

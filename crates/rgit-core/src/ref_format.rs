@@ -99,6 +99,8 @@ pub enum Field {
     Upstream(Tracking),
     Push(Tracking),
     Head,
+    WorktreePath,
+    AheadBehind(String),
     ObjectName(Abbrev),
     ObjectType,
     ObjectSize {
@@ -377,6 +379,13 @@ impl Atom {
             "upstream" => Field::Upstream(parse_tracking(option, name)?),
             "push" => Field::Push(parse_tracking(option, name)?),
             "HEAD" => no_option(Field::Head)?,
+            "worktreepath" => no_option(Field::WorktreePath)?,
+            "ahead-behind" => Field::AheadBehind(
+                option
+                    .filter(|base| !base.is_empty())
+                    .ok_or_else(|| usage("ahead-behind requires a base commit"))?
+                    .to_owned(),
+            ),
             "objectname" => Field::ObjectName(parse_abbrev(option, name)?),
             "objecttype" => no_option(Field::ObjectType)?,
             "objectsize" => match option {
@@ -681,10 +690,50 @@ pub enum RefSource {
     Tags,
 }
 
+/// Quoting applies to complete top-level substitutions, including blocks.
+#[derive(Clone, Copy)]
+pub enum Quote {
+    Shell,
+    Perl,
+    Python,
+    Tcl,
+}
+
+impl Quote {
+    fn append(self, value: &[u8], output: &mut Vec<u8>) {
+        let delimiter = if matches!(self, Self::Tcl) {
+            b'"'
+        } else {
+            b'\''
+        };
+        output.push(delimiter);
+        for &byte in value {
+            match (self, byte) {
+                (Self::Shell, b'\'' | b'!') => {
+                    output.extend_from_slice(&[b'\'', b'\\', byte, b'\''])
+                }
+                (Self::Perl | Self::Python, b'\'' | b'\\')
+                | (Self::Tcl, b'"' | b'\\' | b'$' | b'[' | b']' | b'{' | b'}') => {
+                    output.extend_from_slice(&[b'\\', byte])
+                }
+                (Self::Python | Self::Tcl, b'\n') => output.extend_from_slice(b"\\n"),
+                (Self::Tcl, b'\t') => output.extend_from_slice(b"\\t"),
+                (Self::Tcl, b'\r') => output.extend_from_slice(b"\\r"),
+                _ => output.push(byte),
+            }
+        }
+        output.push(delimiter);
+    }
+}
+
 /// Selection, ordering and presentation of a reference listing.
 pub struct RefQuery<'a> {
     pub source: RefSource,
     pub patterns: &'a [Vec<u8>],
+    pub include_root: bool,
+    pub exclude: &'a [&'a BStr],
+    pub start_after: Option<&'a [u8]>,
+    pub quote: Option<Quote>,
     pub merged: &'a [&'a BStr],
     pub no_merged: &'a [&'a BStr],
     pub contains: &'a [&'a BStr],
@@ -723,6 +772,8 @@ struct Context<'r> {
     abbreviations: Option<crate::log_show::Abbreviations>,
     trailer_config: trailers::Config,
     ahead_behind: HashMap<(ObjectId, ObjectId), (usize, usize)>,
+    bases: HashMap<String, ObjectId>,
+    worktrees: Option<HashMap<Vec<u8>, Vec<u8>>>,
     /// The effective configuration, including global and override scopes.
     config: Config,
 }
@@ -931,6 +982,8 @@ impl Repository {
             abbreviations: None,
             trailer_config: trailers::Config::default(),
             ahead_behind: HashMap::new(),
+            bases: HashMap::new(),
+            worktrees: None,
             config: Config::from_entries(self.inner.config().entries().to_vec()),
         };
         let mut output = Vec::new();
@@ -967,8 +1020,20 @@ impl Repository {
                 });
             }
         }
-        for reference in references {
+        'refs: for reference in references {
             let name = &reference.name;
+            if query
+                .start_after
+                .is_some_and(|after| name.as_slice() <= after)
+            {
+                continue;
+            }
+            for pattern in query.exclude {
+                charge(name, pattern)?;
+                if matches_full(pattern, name, query.ignore_case) {
+                    continue 'refs;
+                }
+            }
             let matched = match query.source {
                 RefSource::All => {
                     let mut matched = query.patterns.is_empty();
@@ -1050,7 +1115,7 @@ impl Repository {
     ) -> Result<Vec<Vec<u8>>, Error> {
         use crate::store::{Error as StoreError, refs::RefDefect};
         let references = if matches!(query.source, RefSource::All) {
-            let (refs, defects) = self.inner.fsck_references()?;
+            let (refs, defects) = self.inner.list_references(query.include_root)?;
             for (name, defect) in defects {
                 match defect {
                     RefDefect::BadName => warnings.push(RefWarning::BadName(name)),
@@ -1213,6 +1278,8 @@ impl Repository {
             abbreviations: None,
             trailer_config,
             ahead_behind: HashMap::new(),
+            bases: HashMap::new(),
+            worktrees: None,
             config,
         };
 
@@ -1287,7 +1354,25 @@ impl Repository {
         for row in rows.into_iter().take(limit) {
             let mut loaded = RowObjects::default();
             let mut line = Vec::new();
-            context.render(&query.format.nodes, &row.candidate, &mut loaded, &mut line)?;
+            if let Some(quote) = query.quote {
+                let mut value = Vec::new();
+                for node in &query.format.nodes {
+                    if let Node::Literal(bytes) = node {
+                        line.extend_from_slice(bytes);
+                    } else {
+                        value.clear();
+                        context.render(
+                            std::slice::from_ref(node),
+                            &row.candidate,
+                            &mut loaded,
+                            &mut value,
+                        )?;
+                        quote.append(&value, &mut line);
+                    }
+                }
+            } else {
+                context.render(&query.format.nodes, &row.candidate, &mut loaded, &mut line)?;
+            }
             output.push(line);
         }
         Ok(output)
@@ -1605,6 +1690,52 @@ impl Context<'_> {
                     _ => Vec::new(),
                 });
             }
+            Field::WorktreePath => {
+                if self.worktrees.is_none() {
+                    let mut paths = HashMap::new();
+                    for worktree in
+                        crate::write::LocalRepository::registered_worktrees(&self.repo.inner)?
+                    {
+                        if let Some(branch) = worktree.branch {
+                            paths.insert(
+                                branch,
+                                crate::write::native_bytes(worktree.path.as_os_str())?,
+                            );
+                        }
+                    }
+                    self.worktrees = Some(paths);
+                }
+                return Ok(self
+                    .worktrees
+                    .as_ref()
+                    .and_then(|paths| paths.get(&candidate.name))
+                    .cloned()
+                    .unwrap_or_default());
+            }
+            Field::AheadBehind(base) => {
+                let base = match self.bases.get(base) {
+                    Some(id) => *id,
+                    None => {
+                        let id = self.repo.commit_id(BStr::new(base.as_bytes()))?;
+                        self.bases.insert(base.clone(), id);
+                        id
+                    }
+                };
+                let direct = self.direct(candidate, row)?.kind;
+                let id = match self.peeled(candidate, row)? {
+                    Some((object, id)) if object.kind == ObjectKind::Commit => id,
+                    None if direct == ObjectKind::Commit => candidate.id,
+                    _ => return Ok(Vec::new()),
+                };
+                let counts = self.ahead_behind.entry((id, base));
+                let (ahead, behind) = match counts {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        *entry.insert(self.repo.ahead_behind(id, base)?)
+                    }
+                };
+                return Ok(format!("{ahead} {behind}").into_bytes());
+            }
             Field::Head => {
                 let current = candidate.label.is_some()
                     || self.head.as_deref() == Some(candidate.name.as_slice());
@@ -1765,6 +1896,8 @@ impl Context<'_> {
             Field::RefName(_)
             | Field::Symref(_)
             | Field::Head
+            | Field::WorktreePath
+            | Field::AheadBehind(_)
             | Field::Upstream(_)
             | Field::Push(_)
             | Field::Color => Vec::new(),

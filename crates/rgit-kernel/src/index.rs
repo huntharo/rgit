@@ -153,12 +153,25 @@ fn halfword(bytes: &mut &[u8]) -> Result<u16, KernelError> {
     Ok(u16::from_be_bytes(data))
 }
 
+/// Return the next eight-byte boundary strictly after the path, or zero
+/// on overflow. Even an aligned entry needs the terminating NUL.
+fn checked_entry_span(fixed: u64, path_len: u64) -> u64 {
+    // The last representable boundary is MAX - 7. Reserve its NUL.
+    const MAX_UNPADDED: u64 = u64::MAX - 8;
+    if fixed <= MAX_UNPADDED && path_len <= MAX_UNPADDED - fixed {
+        ((fixed + path_len) >> 3u64) * 8 + 8
+    } else {
+        0
+    }
+}
+
 fn entry_size(path_len: usize, extended: bool, kind: HashKind) -> Result<usize, KernelError> {
     let fixed = STAT_WORDS * 4 + kind.byte_len() + 2 + if extended { 2 } else { 0 };
-    // Padding includes the mandatory NUL, even if the path ends on an eight-byte boundary.
-    let unpadded = path_len.checked_add(fixed).ok_or(KernelError::Overflow)?;
-    let padding = 8 - unpadded % 8;
-    unpadded.checked_add(padding).ok_or(KernelError::Overflow)
+    let span = checked_entry_span(fixed as u64, path_len as u64);
+    if span == 0 {
+        return Err(KernelError::Overflow);
+    }
+    usize::try_from(span).map_err(|_| KernelError::Overflow)
 }
 
 /// The high byte of the entry flags carries assume-valid in bit 7.
@@ -363,5 +376,76 @@ fn extension_signatures_require_an_uppercase_initial() {
                 Err(KernelError::UnsupportedIndexExtension)
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+
+    #[test]
+    fn entry_spans_match_wide_arithmetic() {
+        for fixed in [0, 1, 62, 64, 74, 76, u64::MAX - 8, u64::MAX - 7, u64::MAX] {
+            let room = u64::MAX - fixed;
+            for path in (0..=16)
+                .chain(room.saturating_sub(16)..=room)
+                .chain([u64::MAX])
+            {
+                let bytes = u128::from(fixed) + u128::from(path) + 1;
+                let expected = u64::try_from(bytes.next_multiple_of(8)).unwrap_or(0);
+                assert_eq!(
+                    checked_entry_span(fixed, path),
+                    expected,
+                    "{fixed} + {path}"
+                );
+            }
+        }
+        assert_eq!(
+            entry_size(usize::MAX, true, HashKind::Sha256),
+            Err(KernelError::Overflow)
+        );
+    }
+
+    #[test]
+    fn padded_entries_round_trip() -> Result<(), KernelError> {
+        for oid in [Oid::Sha1([1; 20]), Oid::Sha256([2; 32])] {
+            let kind = oid.kind();
+            for (version, extended) in [
+                (Version::V2, false),
+                (Version::V3, false),
+                (Version::V3, true),
+            ] {
+                let fixed = 42 + kind.byte_len() + 2 * usize::from(extended);
+                for len in (1..=8).chain(4094..=4096) {
+                    let path = alloc::vec![b'x'; len];
+                    let mut stat = [0; STAT_WORDS];
+                    stat[6] = 0o100644;
+                    let entry = Entry {
+                        stat,
+                        oid,
+                        stage: 0,
+                        assume_valid: true,
+                        skip_worktree: extended,
+                        intent_to_add: false,
+                        path: &path,
+                    };
+                    let mut bytes = encode_body(&[entry], version, kind)?;
+                    let span = (fixed + len + 1).next_multiple_of(8);
+                    assert_eq!(bytes.len(), HEADER_LEN + span);
+                    assert!(bytes[HEADER_LEN + fixed + len..].iter().all(|&b| b == 0));
+                    bytes.extend_from_slice(oid.as_bytes());
+                    assert_eq!(decode(&bytes, kind)?.entries, [entry]);
+                    // For long names changing the terminator can extend
+                    // the path. Only corrupt bytes known to be padding.
+                    let padding = fixed + len + usize::from(len >= 4095);
+                    for i in padding..span {
+                        bytes[HEADER_LEN + i] = 1;
+                        assert_eq!(decode(&bytes, kind), Err(KernelError::InvalidIndexEntry));
+                        bytes[HEADER_LEN + i] = 0;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

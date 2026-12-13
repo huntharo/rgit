@@ -22,7 +22,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit -C <directory> cat-file -t <object>` | Object type. |
 | `rgit -C <directory> cat-file -s <object>` | Uncompressed object byte length. |
 | `rgit -C <directory> cat-file <type> <object>` | Raw bytes for blob/tree/commit/tag, with bounded tag/commit peeling to the requested type. |
-| `rgit show-ref [--heads] [--tags] [--verify] [--hash[=<n>]] [--abbrev[=<n>]] [-d] [-q] [<pattern>...]` | List sorted refs matched by complete trailing components. With `--verify`, match full ref names. `--exists <ref>` tests the stored reference and exits 0 when found, 2 when absent, or 1 on lookup failure. |
+| `rgit show-ref [--head] [--heads] [--tags] [--verify] [--hash[=<n>]] [--abbrev[=<n>]] [-d] [-q] [<pattern>...]` | List sorted refs matched by complete trailing components. `--head` includes HEAD even when a pattern filters the other names. `--exclude-existing[=<prefix>]` reads candidate lines on stdin. With `--verify`, match full ref names. `--exists <ref>` tests the stored reference and exits 0 when found, 2 when absent, or 1 on lookup failure. |
 | `rgit ls-files [--recurse-submodules] [-c] [-o] [-i] [-m] [-d] [--exclude-standard] [-s] [-u] [-z] [<pathspec>...]` | Select cached, untracked, ignored, modified or deleted paths. Unmerged output includes all conflict stages. Standard excludes use the repository ignore cache. |
 | `rgit ls-tree [-r] [-d] [-t] [-l] [--name-only] [--full-name] [--full-tree] [-z] <revision> [<path>...]` | List the immediate entries by default. Optional recursion, directory rows and blob sizes. Tree and gitlink sizes are displayed as a dash. |
 | `rgit -C <directory> status [--long\|-s\|--porcelain[=v1\|v2]] [--branch] [-z] [--ignored] [-u[no\|normal\|all]] [--no-renames] [--[no-]ahead-behind] [--[no-]show-stash] [-- <pathspec>...]` | Git's long human format by default (see [status formats](#status-formats-and-pathspecs)), or short and porcelain v1/v2 output with tracked, untracked and ignored groups separately sorted. |
@@ -71,7 +71,7 @@ C Git. A closed output pipe ends without a panic.
 
 ## Reference formats
 
-`for-each-ref`, `branch --format` and `tag --format` share one engine in
+`for-each-ref`, `refs list`, `branch --format` and `tag --format` share one engine in
 `rgit-core`. A format is literal text with `%%`, `%xNN` and `%(atom)`
 placeholders. Supported atoms:
 
@@ -107,10 +107,15 @@ resolve to commits. `--points-at` matches a ref or any tag it peels through.
 `--sort` keys are atoms, optionally `-` for descending and `version:` or `v:`
 for numeric-aware comparison; the last key is primary and refname breaks
 ties. Dates, sizes and parent counts sort numerically. `--ignore-case` (`-i`
-for `branch` and `tag`) folds ASCII case for patterns and sorting. Atoms
-outside this list, `%(describe)`, `%(worktreepath)`, `%(ahead-behind:...)`,
-mailmap options and the quoting modes `--shell`, `--perl`, `--python` and
-`--tcl` are refused.
+for `branch` and `tag`) folds ASCII case for patterns and sorting. Use
+`%(ahead-behind:<base>)` for the two commit counts and `%(worktreepath)`
+for a checked-out branch. `%(describe)` and mailmap options remain unsupported.
+
+`refs list` and `for-each-ref` accept patterns from `--stdin`, repeated
+`--exclude`, and `--include-root-refs`. `--start-after=<ref>` resumes in
+refname order and conflicts with patterns, stdin and custom sorting.
+`--shell`, `--perl`, `--python` and `--tcl` quote top-level substitutions.
+`--omit-empty` skips empty rows, including in `branch --format`.
 
 ## Checkout, branch and revision aliases
 
@@ -120,6 +125,8 @@ mailmap options and the quoting modes `--shell`, `--perl`, `--python` and
 | `checkout --orphan <new-branch> [<start-point>]`, `switch --orphan <new-branch>`, `switch -f\|--discard-changes` | Point HEAD at an unborn branch. See [orphan branches](#orphan-branches-pwr-599). |
 | `checkout [<revision>] -- <paths>...`, `checkout --ours\|--theirs -- <paths>...` | Restore the selected worktree paths from the index, a conflict stage, or a tree. Explicit tree checkout stages the selected entries. Conflict-side checkout preserves the index stages. `-m` recreates the conflict. `--conflict=merge\|diff3\|zdiff3` selects its marker style. |
 | `branch [-a\|-r] [-v\|-vv] [--list] [-i] [--format=<format>] [--sort=<key>...] [--merged [<commit>]] [--no-merged [<commit>]] [--contains [<commit>]] [--no-contains [<commit>]] [--points-at <object>] [<pattern>...]` | List matching branches with optional upstream status and bounded ancestry filters. `--format`, `--sort`, `--points-at`, `--no-contains`, `-i` and combined filters use the [reference format](#reference-formats) engine; a detached HEAD row always comes first. `-v` and `-vv` combine with every filter and sort: the engine selects and orders the rows and the verbose renderer aligns them, adds `[ahead N, behind M]` or `[gone]` (with the upstream name under `-vv`) and the subject, as C Git does. Colored verbose names are padded inside the color span; the upstream name is blue. `color.branch.<slot>` overrides are not read. `--show-current` prints the attached branch name. |
+| `branch [--track[=direct\|inherit]\|--no-track] <name> [<start>]` | Resolve upstream configuration before creating the branch. The ref publishes before the config rename, so interruption can leave a branch without its tracking settings. |
+| `branch [-r] -d\|-D <name>...` | Report the deleted tip and remove local branch settings. With `-r`, delete the remote-tracking ref only. |
 | `branch -u <upstream> [<branch>]`, `branch --unset-upstream [<branch>]` | Replace or remove the repository-local tracking configuration through one `config.lock` publication. |
 | `branch -c\|-C\|--copy [<old>] <new>`, `branch -m\|-M [<old>] <new>` | Copy or rename a branch with its reflog and `branch.<old>.*` settings. See [branch copies](#config-queries-branch-copies-worktree-extensions-and-diff-checks-pwr-508). |
 | `branch --edit-description [<branch>]` | Edit `branch.<name>.description` in the configured editor. |
@@ -430,7 +437,11 @@ from C Git. Each marking invocation accepts one revision.
 | `mktree [--missing] [--batch] [-z]` and `commit-tree <tree> [-p <parent>...] [-m <message>...]` | Read C Git `ls-tree` records and sort and validate direct tree entries. In batch mode an empty record terminates each tree. Write an unsigned commit object using explicit parents and a message from arguments or stdin. |
 | `checkout-index [-a] [-f] [-u] [-q] [-n] [--prefix=<prefix>] [--stdin [-z]] [--stage=1\|2\|3\|all] [--temp\|--no-temp] [-- <path>...]` | Materialize selected index entries with working-tree conversions. Leading symlinks and special files are refused. Force can replace an empty directory at the destination. Nonempty directories are preserved. Temporary output lists native filenames and leaves the index unchanged. `--stage=all` requires temporary output. Configured filters use the same trusted launcher as checkout. Index refresh applies only to worktree output without a prefix. |
 | `refs verify [--strict] [--verbose]` | Check the reference database across files and reftable. Reports corrupt reference metadata with exit 255. Object reachability is checked by `fsck`. Loose-ref newline and whitespace diagnostics remain warnings. |
-| `update-ref [--no-deref] [-m <reason>] (-d <ref> [<old>]\|<ref> <new> [<old>]\|--stdin [-z])`, `refs update [--no-deref] (<ref> <new> [<old>]\|--stdin [-z])` | Compare-and-swap updates and deletions with files and reftable refs. Batch commands include direct and symbolic create, update, delete and verify. `start`, `prepare`, `commit`, and `abort` delimit transactions. Use `option no-deref` before an individual edit to act on the literal ref. The `refs update --stdin` spelling accepts the same stream as `update-ref --stdin`. Every name in a batch is refused when an existing ref is its leading directory or lies below it, or when two names in the batch nest. A refused single `-d` exits 1. The reference-transaction hook is unsupported. |
+| `refs exists <ref>` | Probe the stored name without following symbolic targets, with the same exit codes as `show-ref --exists`. |
+| `refs create <ref> <new>`, `refs delete <ref> [<old>]` | Accept `--message` and `--no-deref`. Creation requires absence and accepts `--create-reflog`. A rejected comparison exits 1. |
+| `refs rename [--message=<reason>] <old> <new>` | Move a direct ref and its history within `refs/heads/` without changing HEAD or branch config. Refuse symbolic sources, existing destinations and other namespaces. |
+| `reflog exists <ref>`, `reflog write <ref> <old-oid> <new-oid> <message>` | Look up an exact log or append a historical entry with full object IDs without moving the ref. |
+| `update-ref [--create-reflog] [--no-deref] [-m <reason>] (-d <ref> [<old>]\|<ref> <new> [<old>]\|--stdin [-z])`, `refs update [--no-deref] (<ref> <new> [<old>]\|--stdin [-z])` | Compare-and-swap updates and deletions with files and reftable refs. Batch commands include direct and symbolic create, update, delete and verify. `start`, `prepare`, `commit`, and `abort` delimit transactions. Use `option no-deref` before an individual edit to act on the literal ref. The `refs update --stdin` spelling accepts the same stream as `update-ref --stdin`. Every name in a batch is refused when an existing ref is its leading directory or lies below it, or when two names in the batch nest. A refused single `-d` exits 1. The reference-transaction hook is unsupported. |
 | `for-each-ref [--count=<n>] [--sort=<key>...] [--format=<format>] [--merged[=<commit>]] [--no-merged[=<commit>]] [--contains[=<commit>]] [--no-contains[=<commit>]] [--points-at=<object>] [--ignore-case] [<patterns>...]` | List refs with prefix or glob filtering. See [reference formats](#reference-formats). |
 | `cat-file (-e\|-p) <object>` and `cat-file (--batch\|--batch-check\|--batch-command)[=<format>] [--buffer] [-Z]` | Check existence silently with -e. Pretty-print a tree in `ls-tree` form and stream raw blob, commit and tag bytes. Batch mode streams one response for each newline-delimited (or, with `-Z`, NUL-delimited) request, including a `missing` response for an unresolved name. `--batch-command` reads `contents <object>`, `info <object>` and, with `--buffer`, `flush`. Formats accept `%(objectname)`, `%(objecttype)`, `%(objectsize)`, `%(objectsize:disk)` and `%(rest)`. Without `--buffer`, each response is flushed. |
 
@@ -3077,12 +3088,12 @@ its raw diff against the first parent (root commits against the empty tree).
 It accepts the log pretty options, `-n` and paths. rgit does not require
 C Git's `--i-still-use-this` acknowledgement, but accepts it.
 
-`show-branch [--all|--remotes|--list|--current|--more=<n>|--no-name|
+`show-branch [--all|--remotes|--list|--merge-base|--current|--more=<n>|--no-name|
 --sha1-name|--sparse] [<ref>...]` compares up to 25 tips. Commits appear in
 graph order and output stops after the first commit common to every tip,
 or `<n>` more. Merges reachable from one tip are hidden unless `--sparse`.
 Names follow first-parent chains (`name~<n>`) and then other parents
-(`name^<n>`).
+(`name^<n>`). `--merge-base` prints the common bases of all selected tips.
 
 `request-pull [-p] <start> <url> [<end>[:<remote-end>]]` uses the merge base
 of start and end, finds the end commit among the refs advertised by the
@@ -3124,7 +3135,13 @@ display the default notes ref and additional `notes.displayRef` refs.
 `%N` inserts note text in custom formats. Manual notes merges leave
 resolution files in `NOTES_MERGE_WORKTREE`; use `notes merge --commit`
 to publish or `notes merge --abort` to discard the pending merge.
-Other strategies are `ours`, `theirs`, `union`, and `cat_sort_uniq`.
+`notes get-ref` prints the effective ref. An explicit merge strategy takes
+precedence over `notes.<short-ref>.mergeStrategy`, then `notes.mergeStrategy`.
+The default is `manual`. Other strategies are `ours`, `theirs`, `union` and
+`cat_sort_uniq`. A pending manual merge prevents another worktree from
+starting a conflicting resolution for the same notes ref. On refusal rgit leaves
+the competing worktree clean. C Git 2.56 can leave a private conflict directory
+in that worktree.
 
 Use `--no-replace-objects` or `GIT_NO_REPLACE_OBJECTS` to read original
 objects. `GIT_REPLACE_REF_BASE` changes the prefix used for replacement

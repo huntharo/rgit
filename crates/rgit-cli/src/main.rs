@@ -980,11 +980,20 @@ enum RefsCommand {
         #[arg(long)]
         verbose: bool,
     },
+    /// List references using the for-each-ref format engine.
+    List(Box<plumbing_cli::ForEachRef>),
+    /// Test whether an exact reference exists, including dangling symrefs.
+    Exists {
+        name: OsString,
+    },
+    Create(Box<plumbing_cli::CreateRef>),
+    Delete(Box<plumbing_cli::DeleteRef>),
+    Rename(Box<plumbing_cli::RenameRef>),
     /// Update references with compare-and-swap semantics.
     Update(Box<plumbing_cli::UpdateRef>),
     /// Convert refs and reflogs to a different backend.
     Migrate {
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, alias = "ref-storage-format")]
         ref_format: RefFormatArg,
         #[arg(long)]
         dry_run: bool,
@@ -1143,6 +1152,10 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                             };
                         }
                     }
+                }
+                Some(ref name) if name == "reflog" && text == "--end-of-options" => {
+                    flags = false;
+                    arg = "--".into();
                 }
                 Some(ref name) if matches!(name.as_str(), "log" | "reflog" | "rev-list") => {
                     if let Some(n) = text.strip_prefix('-')
@@ -1331,7 +1344,17 @@ fn dispatch() -> Result<u8> {
                     && subcommand_index(&argv).is_some_and(|i| {
                         matches!(
                             argv[i].to_str(),
-                            Some("ls-files" | "update-index" | "cat-file" | "mktag")
+                            Some(
+                                "ls-files"
+                                    | "update-index"
+                                    | "cat-file"
+                                    | "mktag"
+                                    | "show-ref"
+                                    | "refs"
+                                    | "reflog"
+                                    | "notes"
+                                    | "for-each-ref"
+                            )
                         )
                     }) =>
             {
@@ -1742,6 +1765,16 @@ fn run_command(
     }
     if let Command::Workflow(WorkflowCommand::Refs { action }) = &cli.command {
         match action {
+            RefsCommand::List(args) => return args.run(directory.as_path(), overrides, out, err),
+            RefsCommand::Exists { name } => {
+                return ergonomics_cli::ref_exists(
+                    &Repository::discover_scripting(&directory)?,
+                    name,
+                );
+            }
+            RefsCommand::Create(_) | RefsCommand::Delete(_) | RefsCommand::Rename(_) => {
+                return plumbing_cli::change_ref(&directory, action);
+            }
             RefsCommand::Optimize(args) => {
                 let repo = Repository::discover_history(&directory)?;
                 return args.run(&repo, &directory, overrides);
@@ -1769,7 +1802,7 @@ fn run_command(
             }
             RefsCommand::Update(args) => {
                 let repo = Repository::discover_scripting(&directory)?;
-                plumbing_cli::update_ref(&repo, args, out)?;
+                plumbing_cli::update_ref(&repo, args, out, true)?;
                 out.flush()?;
                 return Ok(0);
             }
@@ -2628,6 +2661,19 @@ fn run_command(
                     dry_run,
                 },
         }) => {
+            if repo.ref_format_name()
+                == match ref_format {
+                    RefFormatArg::Files => "files",
+                    RefFormatArg::Reftable => "reftable",
+                }
+            {
+                writeln!(
+                    err,
+                    "error: repository already uses '{}' format",
+                    repo.ref_format_name()
+                )?;
+                return Ok(255);
+            }
             repo.migrate_refs(ref_format.into(), dry_run)?;
         }
         Command::Workflow(WorkflowCommand::Refs { .. }) => {

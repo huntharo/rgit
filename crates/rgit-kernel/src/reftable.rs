@@ -316,18 +316,29 @@ pub fn put_varint(mut value: u64, output: &mut Vec<u8>) {
     output.extend_from_slice(&bytes[i..]);
 }
 
+/// Accumulate a continuation digit, apply the bias and make room for
+/// the next digit. Zero signals a non-digit or an overflowing result.
+fn checked_continuation(digit: u64, value: u64) -> u64 {
+    const MAX_UNBIASED: u64 = (u64::MAX >> 7) - 1;
+    if digit <= 127 && value <= MAX_UNBIASED - digit {
+        (digit + value + 1) * 128
+    } else {
+        0
+    }
+}
+
 pub fn read_varint(bytes: &[u8]) -> Result<(u64, usize), Error> {
     let mut value = 0u64;
     for (i, &byte) in bytes.iter().enumerate() {
-        value |= u64::from(varint_digit(byte));
+        let digit = u64::from(varint_digit(byte));
         if !varint_continues(byte) {
-            return Ok((value, i + 1));
+            // Each continuation leaves the low seven bits clear.
+            return Ok((value | digit, i + 1));
         }
-        value = value
-            .checked_add(1)
-            .filter(|&n| n <= u64::MAX >> 7)
-            .ok_or(Error::Overflow)?
-            << 7;
+        value = checked_continuation(digit, value);
+        if value == 0 {
+            return Err(Error::Overflow);
+        }
     }
     Err(Error::Truncated)
 }
@@ -1004,5 +1015,81 @@ mod restart_tests {
             }
         }
         Ok(())
+    }
+}
+
+#[test]
+fn continuations_match_wide_arithmetic() {
+    for digit in (0..=255u64).chain([u64::MAX]) {
+        let last = (u64::MAX / 128 - 1).saturating_sub(digit);
+        for value in [0, 128, last.saturating_sub(1), last, last + 1, u64::MAX] {
+            let next = (u128::from(value) + u128::from(digit) + 1) * 128;
+            let expected = if digit < 128 {
+                u64::try_from(next).unwrap_or(0)
+            } else {
+                0
+            };
+            assert_eq!(
+                checked_continuation(digit, value),
+                expected,
+                "{digit} + {value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn varints_round_trip_at_biased_carries() {
+    let mut start = 0u64;
+    let mut width = 1;
+    loop {
+        for n in [start.saturating_sub(1), start, start + 1] {
+            let mut bytes = Vec::new();
+            put_varint(n, &mut bytes);
+            if n == start {
+                assert_eq!(bytes.len(), width);
+            }
+            for i in 0..bytes.len() {
+                assert_eq!(read_varint(&bytes[..i]), Err(Error::Truncated));
+            }
+            let consumed = bytes.len();
+            bytes.push(0xff);
+            assert_eq!(read_varint(&bytes), Ok((n, consumed)));
+        }
+        let Some(next) = (start + 1).checked_mul(128) else {
+            break;
+        };
+        start = next;
+        width += 1;
+    }
+}
+
+#[test]
+fn overflowing_continuation_precedes_truncation() {
+    // The last two prefixes differ by one. A following digit still
+    // fits in the first case, even when all seven payload bits are set.
+    for prefix in [u64::MAX / 128 - 1, u64::MAX / 128] {
+        let mut bytes = Vec::new();
+        put_varint(prefix, &mut bytes);
+        let last = bytes.len() - 1;
+        bytes[last] |= 128;
+        let fits = prefix == u64::MAX / 128 - 1;
+        assert_eq!(
+            read_varint(&bytes),
+            Err(if fits {
+                Error::Truncated
+            } else {
+                Error::Overflow
+            })
+        );
+        bytes.push(127);
+        assert_eq!(
+            read_varint(&bytes),
+            if fits {
+                Ok((u64::MAX, bytes.len()))
+            } else {
+                Err(Error::Overflow)
+            }
+        );
     }
 }

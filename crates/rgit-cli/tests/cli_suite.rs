@@ -108,6 +108,7 @@ mod rebase_p1_matrix;
 mod recursive_merge_base;
 mod ref_format_rev_list_cat_file;
 mod refs_p0_matrix;
+mod refs_p1_matrix;
 mod reftable_linked_worktrees;
 mod reftable_parity_porcelain_v2;
 mod rerere_and_blame;

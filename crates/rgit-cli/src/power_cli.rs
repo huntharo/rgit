@@ -827,7 +827,14 @@ fn show_branch(directory: &Path, args: &ShowBranchArgs, out: &mut impl Write) ->
     let repo = Repository::discover_history(directory)?;
     let current = repo.current_branch()?;
     let mut tips: Vec<(Vec<u8>, ObjectId, bool)> = Vec::new();
-    if args.refs.is_empty() {
+    for spec in &args.refs {
+        let name = os_bytes(spec)?.to_vec();
+        let id = peel_commit(&repo, &name)?;
+        let short = name.strip_prefix(b"refs/heads/").unwrap_or(&name);
+        let is_current = current.as_deref() == Some(short);
+        tips.push((name, id, is_current));
+    }
+    if args.refs.is_empty() || args.all || args.remotes {
         let mut refs: Vec<_> = repo
             .references()?
             .into_iter()
@@ -836,30 +843,24 @@ fn show_branch(directory: &Path, args: &ShowBranchArgs, out: &mut impl Write) ->
                 let remote = reference.name.strip_prefix(b"refs/remotes/");
                 let wanted = match (local, remote) {
                     (Some(name), _) if !args.remotes || args.all => Some((name.to_vec(), true)),
-                    (_, Some(name)) if (args.remotes || args.all) && !name.ends_with(b"/HEAD") => {
-                        Some((name.to_vec(), false))
-                    }
+                    (_, Some(name)) if args.remotes || args.all => Some((name.to_vec(), false)),
                     _ => None,
                 }?;
                 Some((reference.name.clone(), wanted, reference.id))
             })
             .collect();
         refs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut names: BTreeSet<_> = tips.iter().map(|tip| tip.0.clone()).collect();
         for (_, (name, local), id) in refs {
+            if !names.insert(name.clone()) {
+                continue;
+            }
             let is_current = local && current.as_deref() == Some(name.as_slice());
             tips.push((
                 name,
                 peel_commit(&repo, id.to_string().as_bytes())?,
                 is_current,
             ));
-        }
-    } else {
-        for spec in &args.refs {
-            let name = os_bytes(spec)?.to_vec();
-            let id = peel_commit(&repo, &name)?;
-            let short = name.strip_prefix(b"refs/heads/").unwrap_or(&name);
-            let is_current = current.as_deref() == Some(short);
-            tips.push((name, id, is_current));
         }
     }
     if args.current

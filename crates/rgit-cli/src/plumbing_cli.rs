@@ -154,6 +154,8 @@ pub struct CheckoutIndex {
 
 #[derive(Args)]
 pub struct UpdateRef {
+    #[arg(long)]
+    create_reflog: bool,
     #[arg(short = 'm', long = "message")]
     reason: Option<OsString>,
     #[arg(long)]
@@ -172,8 +174,12 @@ pub struct UpdateRef {
 pub struct ForEachRef {
     #[arg(long)]
     count: Option<usize>,
+    #[arg(long, conflicts_with = "patterns")]
+    stdin: bool,
     #[command(flatten)]
     filters: crate::ref_format::RefFilterArgs,
+    #[command(flatten)]
+    options: crate::ref_format::ListOptions,
     /// Sort and filter refs case-insensitively.
     #[arg(long)]
     ignore_case: bool,
@@ -309,6 +315,7 @@ pub struct Notes {
 
 #[derive(Subcommand)]
 enum NotesCommand {
+    GetRef,
     List {
         object: Option<OsString>,
     },
@@ -375,6 +382,54 @@ enum NoteStrategy {
     Union,
     #[value(name = "cat_sort_uniq")]
     CatSortUniq,
+}
+
+impl ForEachRef {
+    pub(crate) fn run(
+        &self,
+        directory: &Path,
+        overrides: &[OsString],
+        out: &mut impl Write,
+        err: &mut impl Write,
+    ) -> Result<u8> {
+        let patterns = if self.stdin {
+            io::stdin()
+                .lock()
+                .split(b'\n')
+                .collect::<io::Result<Vec<_>>>()?
+        } else {
+            bytes(&self.patterns)?
+        };
+        if self.options.start_after.is_some()
+            && (self.stdin || !patterns.is_empty() || !self.filters.sort.is_empty())
+        {
+            return Err("cannot use --start-after with patterns, --stdin or custom sorting".into());
+        }
+        if let Err(error) = crate::ref_format::run(
+            &Repository::discover_scripting(directory)?,
+            &crate::ref_format::Listing {
+                options: Some(&self.options),
+                source: rgit_core::ref_format::RefSource::All,
+                format: &self.format,
+                filters: &self.filters,
+                ignore_case: self.ignore_case,
+                count: self.count,
+                patterns: &patterns,
+                directory,
+                overrides,
+            },
+            out,
+        ) {
+            if let Some(rgit_core::Error::Other(cause)) = error.downcast_ref::<rgit_core::Error>()
+                && cause.is::<rgit_core::ref_format::MalformedFormat>()
+            {
+                writeln!(err, "error: {cause}")?;
+                return Ok(129);
+            }
+            return Err(error);
+        }
+        Ok(0)
+    }
 }
 
 pub fn run(
@@ -474,39 +529,27 @@ pub fn run(
             }
         }
         ObjectCommand::ForEachRef(args) => {
-            if let Err(error) = crate::ref_format::run(
-                &Repository::discover_scripting(directory)?,
-                &crate::ref_format::Listing {
-                    source: rgit_core::ref_format::RefSource::All,
-                    format: &args.format,
-                    filters: &args.filters,
-                    ignore_case: args.ignore_case,
-                    count: args.count,
-                    patterns: &bytes(&args.patterns)?,
-                    directory,
-                    overrides,
-                },
-                out,
-            ) {
-                if let Some(rgit_core::Error::Other(cause)) =
-                    error.downcast_ref::<rgit_core::Error>()
-                    && cause.is::<rgit_core::ref_format::MalformedFormat>()
-                {
-                    writeln!(err, "error: {cause}")?;
-                    return Ok(Some(129));
-                }
-                return Err(error);
-            }
+            return args.run(directory, overrides, out, err).map(Some);
         }
         ObjectCommand::CheckoutIndex(args) => {
             return checkout_index(directory, args, out, err).map(Some);
         }
-        ObjectCommand::UpdateRef(args) => {
-            update_ref(&Repository::discover_scripting(directory)?, args, out)?
-        }
+        ObjectCommand::UpdateRef(args) => update_ref(
+            &Repository::discover_scripting(directory)?,
+            args,
+            out,
+            false,
+        )?,
         ObjectCommand::Notes(args) => {
             let repo = Repository::discover_scripting(directory)?;
-            return notes(&repo, directory, overrides, args, out).map(Some);
+            return match notes(&repo, directory, overrides, args, out) {
+                Err(error) if matches!(error.downcast_ref::<Error>(), Some(Error::Other(cause)) if cause.is::<rgit_core::write::NoteConflict>()) =>
+                {
+                    writeln!(err, "error: {error}")?;
+                    Ok(Some(1))
+                }
+                result => result.map(Some),
+            };
         }
         ObjectCommand::Replace(args) => {
             replace(&Repository::discover_scripting(directory)?, args, out)?
@@ -1497,6 +1540,10 @@ fn notes(
         Ok(Some(stripspace(&parts.join(b"\n\n".as_slice()))))
     };
     match &args.command {
+        Some(NotesCommand::GetRef) => {
+            out.write_all(&name)?;
+            writeln!(out)?;
+        }
         None | Some(NotesCommand::List { object: None }) => {
             for (id, note) in repo.notes_list(&name)? {
                 writeln!(out, "{note} {id}")?;
@@ -1507,12 +1554,18 @@ fn notes(
         }) => {
             let id = target(Some(object))?;
             let notes = repo.notes_list(&name)?;
-            writeln!(out, "{}", notes.get(&id).ok_or("object has no note")?)?;
+            let Some(note) = notes.get(&id) else {
+                eprintln!("error: no note found for object {id}.");
+                return Ok(1);
+            };
+            writeln!(out, "{note}")?;
         }
         Some(NotesCommand::Show { object }) => {
-            let note = repo
-                .note_content(&name, target(object.as_ref())?)?
-                .ok_or("object has no note")?;
+            let id = target(object.as_ref())?;
+            let Some(note) = repo.note_content(&name, id)? else {
+                eprintln!("error: no note found for object {id}.");
+                return Ok(1);
+            };
             out.write_all(&note)?;
         }
         Some(NotesCommand::Add {
@@ -1529,7 +1582,7 @@ fn notes(
                 None => {
                     let initial = repo.note_content(&name, id)?;
                     if initial.is_some() && !force {
-                        return Err("note already exists".into());
+                        return Err(Error::from(rgit_core::write::NoteConflict::Exists(id)).into());
                     }
                     edit(initial.as_deref().unwrap_or_default())?
                 }
@@ -1631,18 +1684,52 @@ fn notes(
                     .as_deref()
                     .ok_or("notes merge requires a source ref")?,
             )?))?;
-            let strategy = match strategy.unwrap_or(NoteStrategy::Manual) {
+            let configured = || -> Result<NoteStrategy> {
+                let setting =
+                    |sub| crate::external_git::setting(&settings, b"notes", sub, b"mergestrategy");
+                let Some(entry) =
+                    setting(name.strip_prefix(b"refs/notes/")).or_else(|| setting(None))
+                else {
+                    return Ok(NoteStrategy::Manual);
+                };
+                let value = std::str::from_utf8(entry.entry.value.as_deref().unwrap_or_default())?;
+                Ok(<NoteStrategy as ValueEnum>::from_str(value, true)?)
+            };
+            let mode = match strategy {
+                Some(mode) => *mode,
+                None => configured()?,
+            };
+            let strategy = match mode {
                 NoteStrategy::Manual => NotesMerge::Manual,
                 NoteStrategy::Ours => NotesMerge::Ours,
                 NoteStrategy::Theirs => NotesMerge::Theirs,
                 NoteStrategy::Union => NotesMerge::Union,
                 NoteStrategy::CatSortUniq => NotesMerge::CatSortUniq,
             };
-            if repo.merge_notes(&name, &source, strategy, &request)? {
-                writeln!(
-                    out,
-                    "Resolve notes conflicts in NOTES_MERGE_WORKTREE, then run notes merge --commit."
-                )?;
+            let conflict =
+                repo.merge_notes(&name, &source, strategy, &request, |id, conflict| {
+                    let action = match strategy {
+                        NotesMerge::Manual => "Auto-merging notes",
+                        NotesMerge::Ours => "Using local notes",
+                        NotesMerge::Theirs => "Using remote notes",
+                        NotesMerge::Union => "Concatenating local and remote notes",
+                        NotesMerge::CatSortUniq => {
+                            "Concatenating unique lines in local and remote notes"
+                        }
+                    };
+                    writeln!(out, "{action} for {id}")?;
+                    if conflict {
+                        writeln!(
+                            out,
+                            "CONFLICT (content): Merge conflict in notes for object {id}"
+                        )?;
+                    }
+                    Ok(())
+                })?;
+            if conflict {
+                eprintln!(
+                    "Automatic notes merge failed. Fix conflicts in NOTES_MERGE_WORKTREE and commit the result with 'git notes merge --commit', or abort the merge with 'git notes merge --abort'."
+                );
                 return Ok(1);
             }
         }
@@ -1717,7 +1804,98 @@ fn replace(repo: &Repository, args: &Replace, out: &mut impl Write) -> Result<()
     Ok(())
 }
 
-fn ref_committer(repo: &Repository) -> Result<rgit_core::write::Signature> {
+#[derive(Args)]
+pub(crate) struct CreateRef {
+    #[arg(long)]
+    message: Option<OsString>,
+    #[arg(long)]
+    no_deref: bool,
+    #[arg(long)]
+    create_reflog: bool,
+    name: OsString,
+    new: OsString,
+}
+
+#[derive(Args)]
+pub(crate) struct DeleteRef {
+    #[arg(long)]
+    message: Option<OsString>,
+    #[arg(long)]
+    no_deref: bool,
+    name: OsString,
+    old: Option<OsString>,
+}
+
+#[derive(Args)]
+pub(crate) struct RenameRef {
+    #[arg(long)]
+    message: Option<OsString>,
+    old: OsString,
+    new: OsString,
+}
+
+fn ref_message(message: Option<&OsString>) -> Result<Vec<u8>> {
+    match message {
+        Some(reason) if reason.is_empty() => {
+            Err("refusing to perform update with empty message".into())
+        }
+        Some(reason) => Ok(os_bytes(reason)?.to_vec()),
+        None => Ok(Vec::new()),
+    }
+}
+
+pub(crate) fn change_ref(directory: &Path, action: &crate::RefsCommand) -> Result<u8> {
+    use crate::RefsCommand;
+    let repo = Repository::discover_scripting(directory)?;
+    let (fields, reason, no_deref, create_reflog) =
+        match action {
+            RefsCommand::Create(args) => (
+                vec![
+                    b"create".to_vec(),
+                    os_bytes(&args.name)?.to_vec(),
+                    os_bytes(&args.new)?.to_vec(),
+                ],
+                &args.message,
+                args.no_deref,
+                args.create_reflog,
+            ),
+            RefsCommand::Delete(args) => {
+                let mut fields = vec![b"delete".to_vec(), os_bytes(&args.name)?.to_vec()];
+                if let Some(old) = &args.old {
+                    fields.push(os_bytes(old)?.to_vec());
+                }
+                (fields, &args.message, args.no_deref, false)
+            }
+            RefsCommand::Rename(args) => {
+                let message = ref_message(args.message.as_ref())?;
+                rgit_core::write::LocalRepository::discover_ergonomics(directory)?
+                    .rename_reference(os_bytes(&args.old)?, os_bytes(&args.new)?, &message)?;
+                return Ok(0);
+            }
+            _ => unreachable!("only called for create, delete and rename"),
+        };
+    let log = RefLog {
+        committer: ref_committer(&repo)?,
+        message: ref_message(reason.as_ref())?,
+    };
+    let mut edit = ref_edit(&repo, &fields, false, no_deref)?;
+    if matches!(edit.edit.action, RefAction::Set(id) if id.is_null())
+        || matches!(
+            (edit.edit.action, &edit.edit.expected),
+            (RefAction::Delete, RefExpectation::MustNotExist)
+        )
+    {
+        return Err("cannot create or delete reference with null object ID".into());
+    }
+    edit.create_reflog = create_reflog;
+    if let Err(error) = repo.edit_single_ref(edit, &log) {
+        eprintln!("error: {error}");
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+pub(crate) fn ref_committer(repo: &Repository) -> Result<rgit_core::write::Signature> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs()
@@ -1738,19 +1916,19 @@ fn ref_committer(repo: &Repository) -> Result<rgit_core::write::Signature> {
     )
 }
 
-pub(crate) fn update_ref(repo: &Repository, args: &UpdateRef, out: &mut impl Write) -> Result<()> {
+pub(crate) fn update_ref(
+    repo: &Repository,
+    args: &UpdateRef,
+    out: &mut impl Write,
+    refs_command: bool,
+) -> Result<()> {
     let committer = ref_committer(repo)?;
     let log = RefLog {
         committer,
-        message: args
-            .reason
-            .as_deref()
-            .map(os_bytes)
-            .transpose()?
-            .map_or_else(Vec::new, |b| b.to_vec()),
+        message: ref_message(args.reason.as_ref())?,
     };
     if args.stdin {
-        update_stream(repo, &log, args.nul, args.no_deref, io::stdin().lock(), out)
+        update_stream(repo, &log, args, io::stdin().lock(), out)
     } else {
         let mut fields = bytes(&args.operands)?;
         if args.delete {
@@ -1758,15 +1936,21 @@ pub(crate) fn update_ref(repo: &Repository, args: &UpdateRef, out: &mut impl Wri
         } else {
             fields.insert(0, b"update".to_vec());
         }
-        let edit = ref_edit(repo, &fields, false, args.no_deref)?;
-        match repo.transact_refs(&[edit], &log, || Ok(true)) {
-            // C Git reports a refused single deletion as an error, exit 1.
-            Err(error) if args.delete => Err(crate::PathspecReport {
-                message: format!("error: {error}"),
-                code: 1,
+        let mut edit = ref_edit(repo, &fields, false, args.no_deref)?;
+        edit.create_reflog = args.create_reflog;
+        match repo.edit_single_ref(edit, &log) {
+            // Keep corrupt storage fatal. An ordinary failed comparison in
+            // refs update, like a refused single deletion, is a nonfatal error.
+            Err(error)
+                if args.delete || refs_command && matches!(error, Error::RefConflict { .. }) =>
+            {
+                Err(crate::PathspecReport {
+                    message: format!("error: {error}"),
+                    code: 1,
+                }
+                .into())
             }
-            .into()),
-            result => result.map(drop).map_err(Into::into),
+            result => result.map_err(Into::into),
         }
     }
 }
@@ -1867,6 +2051,7 @@ fn ref_edit(
             expected,
         },
         no_deref,
+        create_reflog: false,
         symbolic,
     })
 }
@@ -1960,8 +2145,7 @@ fn record(input: &mut impl BufRead, nul: bool) -> io::Result<Option<Vec<Vec<u8>>
 fn update_stream(
     repo: &Repository,
     log: &RefLog,
-    nul: bool,
-    no_deref: bool,
+    args: &UpdateRef,
     mut input: impl BufRead,
     out: &mut impl Write,
 ) -> Result<()> {
@@ -1973,6 +2157,8 @@ fn update_stream(
         Closed,
     }
     let mut state = Transaction::Implicit;
+    let nul = args.nul;
+    let no_deref = args.no_deref;
     let mut literal = no_deref;
     while let Some(fields) = record(&mut input, nul)? {
         let response = match fields.as_slice() {
@@ -2021,7 +2207,9 @@ fn update_stream(
                 "abort: ok"
             }
             _ => {
-                edits.push(ref_edit(repo, &fields, nul, literal)?);
+                let mut edit = ref_edit(repo, &fields, nul, literal)?;
+                edit.create_reflog = args.create_reflog;
+                edits.push(edit);
                 literal = no_deref;
                 continue;
             }

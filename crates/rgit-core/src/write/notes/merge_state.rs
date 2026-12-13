@@ -28,6 +28,32 @@ struct State {
 }
 
 impl Repository {
+    /// The state files are private, but two resolutions must not target
+    /// the same shared notes ref. Check registrations under the common guard.
+    pub(super) fn require_available_notes_destination(
+        &self,
+        common: &Anchor,
+        name: &[u8],
+    ) -> Result<(), Error> {
+        let check = |selector: &[u8]| -> Result<(), Error> {
+            if self.inner.symbolic_reference(selector, false)?.as_deref() == Some(name) {
+                return Err(Error::UnsupportedCapability(
+                    "a notes merge into this ref is already in progress",
+                ));
+            }
+            Ok(())
+        };
+        check(b"main-worktree/NOTES_MERGE_REF")?;
+        if common.lstat(b"worktrees")?.is_some() {
+            for (id, kind) in common.read_dir(b"worktrees")? {
+                if kind == Kind::Dir && !id.starts_with(b".rgit-wt-") {
+                    check(&[b"worktrees/".as_slice(), &id, b"/", DESTINATION].concat())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn require_no_notes_merge(&self, git: &Anchor) -> Result<(), Error> {
         let state = self.read_notes_merge(git)?;
         if state.partial.is_some()
@@ -105,10 +131,17 @@ impl Repository {
     pub fn finish_notes_merge(&self, identities: Option<&CommitRequest>) -> Result<(), Error> {
         crate::without_replace_objects(|| {
             let git = self.git_dir_anchor()?;
-            let _guard = LockFile::acquire_at(&git, GUARD)?;
+            let common = self.common_anchor()?;
+            let _guard = LockFile::acquire_at(&common, GUARD)?;
             let state = self.read_notes_merge(&git)?;
             if let Some(identities) = identities {
                 self.resolve_notes_merge(&git, &state, identities)?;
+            } else if state.partial.is_none()
+                && state.destination.is_none()
+                && git.lstat(WORKTREE)?.is_none()
+                && git.lstat(RESULT)?.is_none()
+            {
+                return Err(super::NoteConflict::NoMerge.into());
             }
             // Clean up the result marker last. A retry after the notes CAS
             // can recognize the published commit before discarding state.
