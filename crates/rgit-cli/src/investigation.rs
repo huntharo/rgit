@@ -27,7 +27,7 @@ pub(crate) enum InvestigationCommand {
     /// Search history for the first bad commit.
     Bisect {
         #[command(subcommand)]
-        command: BisectCommand,
+        command: Box<BisectCommand>,
     },
     /// Show a reference's updates, newest first.
     Reflog(Box<ReflogArgs>),

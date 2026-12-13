@@ -139,7 +139,7 @@ enum Command {
     /// Manage the sparse worktree projection.
     SparseCheckout {
         #[command(subcommand)]
-        action: sparse_cli::SparseCheckout,
+        action: Box<sparse_cli::SparseCheckout>,
     },
     #[command(flatten)]
     Object(plumbing_cli::ObjectCommand),
@@ -4626,7 +4626,14 @@ mod tests {
     fn parsed_commands_fit_their_size_budgets() {
         for (name, bytes, limit) in [
             ("Cli", size_of::<Cli>(), CLI_SIZE_BUDGET),
-            ("Command", size_of::<Command>(), 64),
+            ("Command", size_of::<Command>(), 32),
+            ("RevList", size_of::<history_cli::RevList>(), 224),
+            ("RevList arguments", size_of::<query_cli::RevList>(), 112),
+            (
+                "MaintenanceCommand",
+                size_of::<maintenance::MaintenanceCommand>(),
+                24,
+            ),
             ("WorkflowCommand", size_of::<WorkflowCommand>(), 64),
             ("TransportCommand", size_of::<TransportCommand>(), 64),
             ("DailyCommand", size_of::<daily::DailyCommand>(), 64),
@@ -4700,7 +4707,10 @@ mod tests {
     }
 
     fn check_parser_stack(bytes: usize) -> io::Result<()> {
-        let worker = std::thread::Builder::new().stack_size(bytes).spawn(|| {
+        let parser = std::thread::Builder::new()
+            .name(format!("cli-parser-{bytes}"))
+            .stack_size(bytes);
+        let worker = parser.spawn(|| {
             let clone = Cli::try_parse_from(["rgit", "clone", "--depth=2", "./source"]);
             assert!(matches!(
                 clone.map(|cli| cli.command),
@@ -4969,6 +4979,20 @@ mod tests {
                 &["rgit", "format-patch", "--base=auto", "--stdout", "HEAD~2"],
                 &["rgit", "worktree", "remove", "-f", "-f", "linked"],
                 &["rgit", "rev-list", "--author=Name", "--all"],
+                &[
+                    "rgit",
+                    "rev-list",
+                    "--exclude=private/*",
+                    "--branches=topic/*",
+                    "--exclude-hidden=fetch",
+                    "--glob=refs/tags/*",
+                    "--not",
+                    "--remotes",
+                    "--stdin",
+                    "--objects",
+                    "--missing=print-info",
+                    "--missing-only",
+                ],
                 &["rgit", "patch-id", "--stable"],
                 &["rgit", "patch-id", "--verbatim"],
                 &[

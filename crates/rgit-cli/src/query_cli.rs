@@ -80,8 +80,11 @@ pub struct Describe {
     revisions: Vec<OsString>,
 }
 
+// Keep the repeated ref selectors in their own clap builder frame. Their
+// occurrence order is captured by selectors::ordered_inputs before decoding.
 #[derive(Args)]
-pub struct RevList {
+#[group(skip)]
+pub(crate) struct RefSelectors {
     #[arg(long, num_args = 0, default_missing_value = "")]
     all: Vec<OsString>,
     #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="")]
@@ -100,16 +103,10 @@ pub struct RevList {
     not: Vec<OsString>,
     #[arg(long, num_args = 0, default_missing_value = "")]
     stdin: Vec<OsString>,
-    #[arg(long)]
-    ignore_missing: bool,
-    #[arg(long)]
-    maximal_only: bool,
-    #[arg(long)]
-    graph: bool,
-    #[arg(long)]
-    no_walk: bool,
-    #[arg(long)]
-    exclude_first_parent_only: bool,
+}
+
+#[derive(Args)]
+pub struct RevList {
     #[arg(long)]
     first_parent: bool,
     #[arg(long, overrides_with_all = ["min_parents", "no_min_parents"])]
@@ -196,6 +193,16 @@ impl ListOutput {
 #[derive(Args)]
 #[group(skip)]
 pub struct RevListOrder {
+    #[arg(long)]
+    ignore_missing: bool,
+    #[arg(long)]
+    maximal_only: bool,
+    #[arg(long)]
+    graph: bool,
+    #[arg(long)]
+    no_walk: bool,
+    #[arg(long)]
+    exclude_first_parent_only: bool,
     #[arg(long, conflicts_with = "right_only")]
     left_only: bool,
     #[arg(long)]
@@ -460,8 +467,9 @@ fn rev_list(
     args: &crate::history_cli::RevList,
     filters: Option<&FilterOptions>,
 ) -> Result<u8> {
-    if args.graph {
-        if args.no_walk {
+    let (order, walk) = (&args.order, &args.object_walk);
+    if order.graph {
+        if order.no_walk {
             return Err("options '--no-walk' and '--graph' cannot be used together".into());
         }
         return Err("rev-list --graph is unsupported".into());
@@ -472,7 +480,6 @@ fn rev_list(
     let Some(roots) = selectors::roots(repo, directory, overrides, args)? else {
         return Ok(129);
     };
-    let (order, walk) = (&args.order, &args.object_walk);
     let objects = args.objects || walk.objects_edge;
     let cherry_mark = args.cherry_mark || order.cherry;
     if args.count && (args.left_right || cherry_mark) && objects {
@@ -535,15 +542,15 @@ fn rev_list(
     let mut options = RevListOptions {
         include_parents: presentation.show_parents || pretty.is_some(),
         read_grafts: true,
-        maximal_only: args.maximal_only,
-        no_walk: args.no_walk,
-        ignore_missing: args.ignore_missing,
+        maximal_only: order.maximal_only,
+        no_walk: order.no_walk,
+        ignore_missing: order.ignore_missing,
         object_type,
         filter_provided_objects: walk.filter_provided_objects,
         no_kept_objects: walk.no_kept_objects,
         unpacked: walk.unpacked,
         in_commit_order: walk.in_commit_order,
-        exclude_first_parent_only: args.exclude_first_parent_only,
+        exclude_first_parent_only: order.exclude_first_parent_only,
         first_parent: args.first_parent,
         merges: args.merges,
         no_merges: args.no_merges || order.cherry,

@@ -255,11 +255,15 @@ impl WalkArgs {
     }
 }
 
+// Keep these groups as siblings. Nesting selectors under the other revision
+// arguments puts both generated clap builders on the 256 KiB stack at once.
 #[derive(Args)]
 #[group(skip)]
 pub struct RevList {
     #[command(flatten)]
-    existing: query_cli::RevList,
+    existing: Box<query_cli::RevList>,
+    #[command(flatten)]
+    selectors: Box<query_cli::RefSelectors>,
     #[arg(skip)]
     pub(crate) inputs: Vec<Vec<u8>>,
     #[command(flatten)]
@@ -267,11 +271,11 @@ pub struct RevList {
     #[command(flatten)]
     pub(crate) order: query_cli::RevListOrder,
     #[command(flatten)]
-    pub(crate) object_walk: query_cli::RevListObjects,
+    pub(crate) object_walk: Box<query_cli::RevListObjects>,
     #[command(flatten)]
     pub(crate) parents: ParentArgs,
     #[command(flatten)]
-    filters: FilterArgs,
+    filters: Box<FilterArgs>,
 }
 
 impl RevList {
