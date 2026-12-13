@@ -79,6 +79,11 @@ pub fn diff_no_index(
             (None, Some(_)) => b'A',
             (None, None) => continue,
         };
+        if let Some(id) = request.pickaxe.object
+            && !before.iter().chain(&after).any(|v| v.id == id)
+        {
+            continue;
+        }
         if let Some(search) = &mut search
             && !(request.pickaxe.all && found)
         {

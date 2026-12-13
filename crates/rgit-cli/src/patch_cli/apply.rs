@@ -228,6 +228,8 @@ fn stat(out: &mut impl Write, patches: &[FilePatch]) -> Result<()> {
                 insertions: stat.added,
                 deletions: stat.removed,
                 binary_sizes: None,
+                unchanged_binary: false,
+                from: None,
             })
         })
         .collect::<Result<Vec<_>>>()?;

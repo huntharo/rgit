@@ -2,9 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::diff::{
-    DiffChange, Version, WorktreeRead, classify_similarity, diff_blob, rename_stat_path,
-};
+use crate::diff::{DiffChange, Version, WorktreeRead, classify_similarity, diff_blob};
 use crate::inspection::{InspectionObjects, decode_tree, tree_mode_bits, validate_path};
 use crate::log_show::{Commit, FileStat, file_stat};
 use crate::pathspec::Pathspecs;
@@ -36,6 +34,8 @@ pub enum TreeDiffInput<'a> {
 #[derive(Default)]
 pub struct TreeDiffOptions<'a> {
     pub recursive: bool,
+    pub show_trees: bool,
+    pub find_object: Option<ObjectId>,
     pub max_depth: Option<usize>,
     pub stats: bool,
     pub root: bool,
@@ -183,8 +183,7 @@ impl Repository {
                     id,
                     recursive,
                     options.paths,
-                    options.max_depth,
-                    true,
+                    Some(options),
                 )
             })
             .transpose()?
@@ -195,8 +194,7 @@ impl Repository {
             new,
             recursive,
             options.paths,
-            options.max_depth,
-            true,
+            Some(options),
         )?;
         let before = stage_zero(&old);
         let after = stage_zero(&new);
@@ -206,54 +204,20 @@ impl Repository {
         } else {
             compare(&before, &after, &BTreeSet::new())
         };
-        if !duplicates
-            && (options.renames.is_some()
-                || options.similarity.copies.is_some()
-                || options.similarity.copies_harder)
-        {
-            let mut changes = rows
-                .iter()
-                .filter(|row| {
-                    row.old
-                        .or(row.new)
-                        .is_none_or(|endpoint| endpoint.mode != 0o040000)
-                })
-                .map(|row| DiffChange {
-                    path: row.path.clone(),
-                    code: row.status,
-                    rename: None,
-                    dissimilarity: None,
-                })
-                .collect::<Vec<_>>();
-            classify_similarity(
-                &mut changes,
+        if !duplicates {
+            pair_rows(
+                &mut rows,
                 &before,
                 &after,
                 options.renames,
                 options.similarity,
                 |entry, _| Ok(diff_blob(&mut objects, entry)?.data),
             )?;
-            let mut pairs = BTreeMap::new();
-            let mut used = BTreeSet::new();
-            for change in changes {
-                if let Some(rename) = change.rename {
-                    if change.code == b'R' {
-                        used.insert(rename.from.clone());
-                    }
-                    pairs.insert(change.path, (change.code, rename));
-                }
-            }
-            rows.retain(|row| row.status != b'D' || !used.contains(&row.path));
-            for row in &mut rows {
-                if let Some((status, pair)) = pairs.remove(&row.path) {
-                    row.old = before
-                        .get(pair.from.as_slice())
-                        .map(|entry| endpoint(entry));
-                    row.similarity = Some(pair.score);
-                    row.from = Some(pair.from);
-                    row.status = status;
-                }
-            }
+        }
+        if let Some(id) = options.find_object {
+            rows.retain(|row| {
+                row.old.is_some_and(|e| e.id == id) || row.new.is_some_and(|e| e.id == id)
+            });
         }
         rows.sort_by(|a, b| {
             order_path(&a.path, a.old, a.new).cmp(order_path(&b.path, b.old, b.new))
@@ -284,6 +248,19 @@ impl Repository {
         cached: bool,
         stats: bool,
     ) -> Result<Vec<RawDiff>, Error> {
+        self.diff_index_with_similarity(revision, paths, cached, stats, None, Default::default())
+    }
+
+    pub fn diff_index_with_similarity(
+        &self,
+        revision: Option<&BStr>,
+        paths: &[Vec<u8>],
+        cached: bool,
+        stats: bool,
+        renames: Option<u8>,
+        similarity: crate::SimilarityOptions,
+    ) -> Result<Vec<RawDiff>, Error> {
+        let pairing = renames.is_some() || similarity.active();
         let specs = validate_paths(paths)?;
         let index = self.index_entries()?;
         let common = self.common_anchor()?;
@@ -334,7 +311,7 @@ impl Repository {
                         current.id = ObjectId::null(self.object_hash());
                         current.intent_to_add = false;
                         target.push(current);
-                        if stats {
+                        if stats || pairing {
                             versions.insert(row.path.clone(), version);
                         }
                     }
@@ -349,6 +326,22 @@ impl Repository {
         let after = stage_zero(&target);
         let ignored = conflicts.keys().copied().collect();
         let mut rows = compare(&before, &after, &ignored);
+        if pairing {
+            let mut objects = InspectionObjects::new(self, &common)?;
+            pair_rows(
+                &mut rows,
+                &before,
+                &after,
+                renames,
+                similarity,
+                |entry, old| {
+                    if !old && let Some(version) = versions.get(&entry.path) {
+                        return Ok(version.data.clone());
+                    }
+                    Ok(diff_blob(&mut objects, entry)?.data)
+                },
+            )?;
+        }
         for (path, stage) in conflicts {
             let new = reader
                 .as_mut()
@@ -394,6 +387,66 @@ impl Repository {
     }
 }
 
+fn pair_rows(
+    rows: &mut Vec<RawDiff>,
+    before: &BTreeMap<&[u8], &IndexEntry>,
+    after: &BTreeMap<&[u8], &IndexEntry>,
+    renames: Option<u8>,
+    similarity: crate::SimilarityOptions,
+    read: impl FnMut(&IndexEntry, bool) -> Result<Vec<u8>, Error>,
+) -> Result<(), Error> {
+    if renames.is_none() && !similarity.active() {
+        return Ok(());
+    }
+    let mut changes = rows
+        .iter()
+        .filter(|row| {
+            row.old
+                .or(row.new)
+                .is_none_or(|endpoint| endpoint.mode != 0o040000)
+        })
+        .map(|row| DiffChange {
+            path: row.path.clone(),
+            code: row.status,
+            rename: None,
+            dissimilarity: None,
+        })
+        .collect::<Vec<_>>();
+    classify_similarity(&mut changes, before, after, renames, similarity, read)?;
+    let mut pairs = BTreeMap::new();
+    let mut used = BTreeSet::new();
+    let mut scores = BTreeMap::new();
+    for change in changes {
+        if let Some(score) = change.dissimilarity {
+            scores.insert(change.path.clone(), score);
+        }
+        if let Some(rename) = change.rename {
+            if change.code == b'R' {
+                used.insert(rename.from.clone());
+            }
+            pairs.insert(change.path, (change.code, rename));
+        }
+    }
+    rows.retain(|row| row.status != b'D' || !used.contains(&row.path));
+    for row in rows {
+        row.similarity = if row.status == b'T' && similarity.rewrites.is_some() {
+            Some(100)
+        } else {
+            scores.remove(&row.path)
+        };
+        if let Some((status, pair)) = pairs.remove(&row.path) {
+            row.old = before
+                .get(pair.from.as_slice())
+                .map(|entry| endpoint(entry));
+            row.similarity = Some(pair.score);
+            row.from = Some(pair.from);
+            row.status = status;
+        }
+    }
+
+    Ok(())
+}
+
 fn collect_stats(
     objects: &mut InspectionObjects,
     rows: &mut [RawDiff],
@@ -428,11 +481,9 @@ fn collect_stats(
             Some(endpoint) => Some(stat_blob(objects, &row.path, endpoint)?),
             None => None,
         };
-        let path = row.from.as_ref().map_or_else(
-            || row.path.clone(),
-            |from| rename_stat_path(from, &row.path),
-        );
-        row.stat = Some(file_stat(path, old.as_ref(), new.as_ref()));
+        let mut stat = file_stat(row.path.clone(), old.as_ref(), new.as_ref());
+        stat.from = row.from.clone();
+        row.stat = Some(stat);
     }
     Ok(())
 }
@@ -489,7 +540,7 @@ pub(crate) fn tree_snapshot(
     recursive: bool,
     paths: &[Vec<u8>],
 ) -> Result<Vec<IndexEntry>, Error> {
-    tree_snapshot_depth(repo, objects, root, recursive, paths, None, false)
+    tree_snapshot_depth(repo, objects, root, recursive, paths, None)
 }
 
 fn tree_snapshot_depth(
@@ -498,9 +549,10 @@ fn tree_snapshot_depth(
     root: ObjectId,
     recursive: bool,
     paths: &[Vec<u8>],
-    max_depth: Option<usize>,
-    listing: bool,
+    listing: Option<&TreeDiffOptions<'_>>,
 ) -> Result<Vec<IndexEntry>, Error> {
+    let max_depth = listing.and_then(|options| options.max_depth);
+    let show_trees = listing.is_some_and(|options| options.show_trees);
     let specs = validate_paths(paths)?;
     let mut pending = vec![(Vec::<u8>::new(), root, 0)];
     let mut rows = Vec::new();
@@ -519,7 +571,7 @@ fn tree_snapshot_depth(
         let entries = match decode_tree(&data, repo.object_hash()) {
             // Only a read-only diff-tree listing can compare duplicate file
             // rows. All consumers that build an index or a merge tree stay strict.
-            Err(Error::Kernel(rgit_kernel::KernelError::InvalidTreeOrder)) if listing => {
+            Err(Error::Kernel(rgit_kernel::KernelError::InvalidTreeOrder)) if listing.is_some() => {
                 let mut rest = &data[..];
                 let mut records = Vec::new();
                 while !rest.is_empty() {
@@ -579,10 +631,14 @@ fn tree_snapshot_depth(
                     }
                 };
                 if descend {
-                    if matches || child_selected {
-                        pending.push((path, entry.oid.into(), depth + 1));
+                    if !matches && !child_selected {
+                        continue;
                     }
-                    continue;
+                    if !show_trees || !matches {
+                        pending.push((path, entry.oid.into(), depth + 1));
+                        continue;
+                    }
+                    pending.push((path.clone(), entry.oid.into(), depth + 1));
                 }
                 path.truncate(next);
             }

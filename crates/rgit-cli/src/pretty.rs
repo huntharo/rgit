@@ -76,6 +76,8 @@ pub(crate) struct Format<'a> {
     abbreviation: Option<usize>,
     color: Color,
     patch_color: bool,
+    pub(crate) moved: rgit_core::diff_options::moved::ColorMoved,
+    children: HashMap<ObjectId, Vec<ObjectId>>,
     decoration_colors: DecorationColors,
     terminal: bool,
     repo: &'a Repository,
@@ -87,6 +89,12 @@ pub(crate) struct Format<'a> {
 }
 
 impl PrettyArgs {
+    pub(crate) fn with_format(format: String) -> Self {
+        Self {
+            format: Some(format),
+            ..Default::default()
+        }
+    }
     pub(crate) fn for_reflog(format: Option<String>) -> Self {
         Self {
             oneline: format.is_none(),
@@ -203,6 +211,15 @@ impl PrettyArgs {
             abbreviate_header: self.oneline && !self.no_abbrev_commit,
             abbreviation: self.abbrev,
             color: self.color.mode(b"ui", directory, Some(repo), overrides)?,
+            children: HashMap::new(),
+            moved: crate::external_git::setting(&settings, b"diff", None, b"colormoved")
+                .map(|s| {
+                    rgit_core::diff_options::moved::ColorMoved::parse(
+                        s.entry.value.as_deref().unwrap_or(b"true"),
+                    )
+                })
+                .transpose()?
+                .unwrap_or_default(),
             patch_color: self
                 .color
                 .mode(b"diff", directory, Some(repo), overrides)?
@@ -344,6 +361,13 @@ impl Format<'_> {
         }
     }
 
+    pub(crate) fn index_children(&mut self, entries: &[HistoryEntry]) {
+        for child in entries.iter().rev() {
+            for parent in &child.display_parents {
+                self.children.entry(*parent).or_default().push(child.id);
+            }
+        }
+    }
     fn short(&self, id: ObjectId) -> Result<String> {
         let mut known = self.short_ids.borrow_mut();
         if let Some(short) = known.get(&id) {
@@ -1010,8 +1034,16 @@ fn append_diff(
         return Ok(());
     }
     if !out.is_empty() && !matches!(format.layout, Layout::Oneline) {
-        out.write_all(b"\n")?;
-        if !out[..out.len() - 1].ends_with(b"\n") && !changes.patch.is_empty() {
+        if !changes.stats.is_empty() && !changes.patch.is_empty() && entry.display_parents.len() < 2
+        {
+            out.write_all(b"---\n")?;
+        } else {
+            out.write_all(b"\n")?;
+        }
+        if changes.stats.is_empty()
+            && !out[..out.len() - 1].ends_with(b"\n")
+            && !changes.patch.is_empty()
+        {
             out.write_all(b"\n")?;
         }
     }
@@ -1029,16 +1061,61 @@ fn append_diff(
         write_entry_path(out, &change.path, false, false)?;
     }
     match stats {
+        StatFormat::Full if !changes.patch.is_empty() => {
+            if !changes.stats.is_empty() {
+                diff_colored(
+                    out,
+                    &CommitDiff {
+                        stats: changes.stats.clone(),
+                        patch: Vec::new(),
+                    },
+                    format.patch_color,
+                )?;
+                out.push(b'\n');
+            }
+            if format.patch_color {
+                if format.moved == rgit_core::diff_options::moved::ColorMoved::No {
+                    terminal::patch(out, &changes.patch)?;
+                } else {
+                    crate::diff_cli::history_patch(out, &changes.patch, format.moved)?;
+                }
+            } else {
+                out.extend_from_slice(&changes.patch);
+            }
+            Ok(())
+        }
         StatFormat::Full => diff_colored(out, changes, format.patch_color),
         StatFormat::Short => shortstat(out, &changes.stats),
         StatFormat::Numstat => {
             for row in &changes.stats {
                 numstat_counts(out, row)?;
-                write_entry_path(out, &row.path, false, false)?;
+                stat_path(out, row.from.as_deref(), &row.path)?;
+                out.write_all(b"\n")?;
             }
             Ok(())
         }
     }
+}
+
+pub(crate) fn stat_path(out: &mut impl Write, from: Option<&[u8]>, path: &[u8]) -> Result<()> {
+    let Some(from) = from else {
+        write_quoted_path(out, path, false, false)?;
+        return Ok(());
+    };
+    // Quote each endpoint before deciding whether a shared directory can
+    // be collapsed. Quoted names must be printed in full on both sides.
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    write_quoted_path(&mut old, from, false, false)?;
+    write_quoted_path(&mut new, path, false, false)?;
+    if old != from || new != path {
+        out.write_all(&old)?;
+        out.write_all(b" => ")?;
+        out.write_all(&new)?;
+    } else {
+        out.write_all(&rgit_core::rename_stat_path(from, path))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn numstat_counts(out: &mut impl Write, row: &FileStat) -> Result<()> {
@@ -1134,6 +1211,15 @@ struct DecorationColors {
 }
 
 fn finish_header(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> Result<()> {
+    if let Some(children) = format.children.get(&entry.id) {
+        for &child in children {
+            if format.abbreviate_header {
+                write!(out, " {}", format.short(child)?)?;
+            } else {
+                write!(out, " {child}")?;
+            }
+        }
+    }
     if format.color.enabled() {
         out.write_all(b"\x1b[m")?;
         decorate_colored(out, entry, true, &format.decoration_colors)
@@ -1235,8 +1321,7 @@ pub(crate) fn diff_stat(
     let count = limits.count.filter(|&c| c != 0).unwrap_or(usize::MAX);
     for stat in changes.stats.iter().take(count) {
         let mut path = Vec::new();
-        write_entry_path(&mut path, &stat.path, false, false)?;
-        path.pop();
+        stat_path(&mut path, stat.from.as_deref(), &stat.path)?;
         paths.push(path);
     }
     let name_width = paths.iter().map(Vec::len).max().unwrap_or_default();
@@ -1307,7 +1392,9 @@ pub(crate) fn diff_stat(
             "",
             width = name_width.saturating_sub(used)
         )?;
-        if let Some((old, new)) = stat.binary_sizes {
+        if stat.unchanged_binary {
+            writeln!(out, " Bin")?;
+        } else if let Some((old, new)) = stat.binary_sizes {
             writeln!(out, " Bin {old} -> {new} bytes")?;
         } else {
             let count = stat.insertions + stat.deletions;

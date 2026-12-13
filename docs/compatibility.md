@@ -3294,6 +3294,36 @@ follows symlink entries. Files larger than 64 MiB and special files are
 refused. Empty directories have no diff entries. Unix path and content bytes
 are preserved, and standalone patch IDs use SHA-1.
 
+### Diff and history selection (PWR-712)
+
+`diff-index` and `diff-tree` share the rename, copy and rewrite thresholds
+used by `diff`. Repeating `-C` includes unchanged copy sources.
+`diff-tree -r -t` includes changed directory entries alongside their children.
+`diff.suppressBlankEmpty` removes the space prefix of empty context lines
+in `diff` patches. Added and removed empty lines retain their signs.
+A configured textconv driver is refused for binary rewrites too.
+Use `--no-textconv` to compare the stored bytes.
+
+`--find-object` selects changed pairs by either endpoint ID in `diff`,
+`diff-tree` and `log`. Tree history includes changed subtree IDs.
+`log --since-as-filter` applies its lower date bound when selecting output.
+Traversal continues across older commits to find ancestors with newer dates.
+`log --cc --stat -p` shows first-parent statistics before the dense merge
+patch. `--color-moved` classifies lines within each displayed patch.
+`blame --first-parent` follows the mainline in forward and reverse history.
+
+`grep -P` and `--perl-regexp` support literal byte patterns through the
+internal fixed-string matcher. Case folding is ASCII and preserves the
+original bytes, including ISO-8859-1 data. Patterns with Perl operators
+are explicitly unsupported. No external matcher is launched.
+
+With `core.autocrlf=true`, `am -3` retains LF blobs and checks out CRLF
+text. The replay journal precomputes its index image before checkout, so
+C Git's stat-based `diff-files` can report a modification immediately after
+rgit applies a mailbox. C Git's `update-index --refresh` repopulates the stat
+fields. rgit verifies contents directly. The archive comparison covers member
+bytes under `true` and `input`. Tar headers and compression streams can differ.
+
 ### Diff, blame and grep parity (PWR-704)
 
 Two blob operands compare their contents directly. A `revision:path` operand
