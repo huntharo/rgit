@@ -845,57 +845,72 @@ impl Repository {
             let final_git = roots.common.display_path().join(bytes_path(&destination)?);
             let setting = git_relative(&final_git, wt.display_path())?;
             let pointer = git_relative(wt.display_path(), &final_git)?;
-            moves.push((module, wt, git.clone(), destination, setting, pointer));
+            // Keep only the identity. Windows cannot rename the directory
+            // while the repository or a lock inside it holds open handles.
+            moves.push((module, wt, git.id()?, destination, setting, pointer));
         }
-        for (module, wt, git, destination, setting, pointer) in moves {
+        for (module, wt, id, destination, setting, pointer) in moves {
             let (parent, leaf) = ensure_parent(roots.common, &destination)?;
             let mut marker = LockFile::acquire_at(&wt, b".git")?;
             marker.write_all(&[b"gitdir: ".as_slice(), &pointer, b"\n"].concat())?;
             marker.sync_content()?;
-            let id = git.id()?;
-            let mut moved = false;
-            let result = config::edit_at(
-                &git,
-                |config| {
-                    if config.get(b"core", None, b"worktree").is_some() {
-                        return Err(changed(&module.path));
-                    }
-                    Ok((
-                        vec![append(
-                            config,
-                            [
-                                b"[core]\n\t".as_slice(),
-                                &assignment(b"worktree", &setting)?,
-                                b"\n",
-                            ]
-                            .concat(),
-                        )],
-                        (),
-                    ))
-                },
-                |()| {
-                    marker.confirm_ownership()?;
-                    if roots.wt.sub(&module.path)?.id()? != wt.id()? || wt.sub(b".git")?.id()? != id
-                    {
-                        return Err(changed(&module.path));
-                    }
-                    failpoint("submodule.absorb-before-move")?;
-                    wt.rename_to(b".git", &parent, &leaf)?;
-                    moved = true;
-                    if parent.sub(&leaf)?.id()? != id {
-                        return Err(changed(&module.path));
-                    }
-                    parent.sync()?;
-                    wt.sync()?;
-                    failpoint("submodule.absorb-after-move")
-                },
-            );
+            let snapshot = read(&wt, b".git/config", MODULE_LIMIT)?.unwrap_or_default();
+            failpoint("submodule.absorb-before-move")?;
+            marker.confirm_ownership()?;
+            if roots.wt.sub(&module.path)?.id()? != wt.id()? || wt.sub(b".git")?.id()? != id {
+                return Err(changed(&module.path));
+            }
+            if wt.lstat(b".git/config.lock")?.is_some() {
+                return Err(Error::Locked(wt.display_path().join(".git/config.lock")));
+            }
+            wt.rename_to(b".git", &parent, &leaf)?;
+            // Acquire config.lock only at the new location. Check the
+            // pre-move bytes as well as edit_at's under-lock preimage.
+            let result = (|| {
+                let git = parent.sub(&leaf)?;
+                if git.id()? != id {
+                    return Err(changed(&module.path));
+                }
+                parent.sync()?;
+                wt.sync()?;
+                failpoint("submodule.absorb-after-move")?;
+                config::edit_at(
+                    &git,
+                    |config| {
+                        if config.raw() != snapshot
+                            || config.get(b"core", None, b"worktree").is_some()
+                        {
+                            return Err(changed(&module.path));
+                        }
+                        Ok((
+                            vec![append(
+                                config,
+                                [
+                                    b"[core]\n\t".as_slice(),
+                                    &assignment(b"worktree", &setting)?,
+                                    b"\n",
+                                ]
+                                .concat(),
+                            )],
+                            (),
+                        ))
+                    },
+                    |()| {
+                        marker.confirm_ownership()?;
+                        if roots.common.sub(&destination)?.id()? != id
+                            || roots.wt.sub(&module.path)?.id()? != wt.id()?
+                        {
+                            return Err(changed(&module.path));
+                        }
+                        Ok(())
+                    },
+                )
+            })();
             if let Err(error) = result {
-                // Restore only our own unpublished directory, and never
-                // clobber a successor marker or roll back a published config.
-                if moved
-                    && parent.sub(&leaf)?.id()? == id
-                    && !super::lock::after_publication(&error)
+                // Drop the reopened gitdir and lock before the reverse rename.
+                // Never clobber a successor marker or roll back a published config.
+                if !super::lock::after_publication(&error)
+                    && parent.lstat(&leaf)?.is_some_and(|meta| meta.id == id)
                 {
                     parent.rename_to(&leaf, &wt, b".git")?;
                     wt.sync()?;

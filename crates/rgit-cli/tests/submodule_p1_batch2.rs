@@ -318,6 +318,19 @@ fn separate_git_directory_keeps_child_worktree() -> Result {
             &other.join("lib"),
             &["rev-parse", "--show-superproject-working-tree"],
         )?;
+        // Git for Windows writes a drive path with forward slashes, while
+        // the separate parent gitdir was canonicalized to a verbatim path.
+        let marker = other.join("lib/.git");
+        let absolute = git(&other, &["-C", "lib", "rev-parse", "--absolute-git-dir"])?.stdout;
+        fs::write(
+            &marker,
+            [b"gitdir: ".as_slice(), absolute.trim_ascii_end(), b"\r\n"].concat(),
+        )?;
+        same(&other, &["submodule", "status"])?;
+        fs::write(&marker, b"gitdir: ../../metadata/modules-other/component\n")?;
+        let refused = rgit(&other, &["submodule", "status"])?;
+        assert_eq!(refused.status.code(), Some(128));
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("outside modules"));
         Ok(())
     })
 }
@@ -694,6 +707,11 @@ fn interrupted_absorption_retries_and_metadata_lock_is_respected() -> Result {
     each(|p| {
         embed(p)?;
         let head = git(p, &["-C", "lib", "rev-parse", "HEAD"])?.stdout;
+        let child_lock = p.join("lib/.git/config.lock");
+        fs::write(&child_lock, b"other")?;
+        assert!(!rgit(p, &["submodule", "absorbgitdirs"])?.status.success());
+        assert_eq!(fs::read(&child_lock)?, b"other");
+        fs::remove_file(child_lock)?;
         for phase in ["before-move", "after-move", "published"] {
             let out = Command::new(env!("CARGO_BIN_EXE_rgit"))
                 .arg("-C")
@@ -703,7 +721,10 @@ fn interrupted_absorption_retries_and_metadata_lock_is_respected() -> Result {
                 .env("RGIT_FAILPOINT", format!("submodule.absorb-{phase}:error"))
                 .args(["submodule", "absorbgitdirs"])
                 .output()?;
-            assert_eq!(out.status.code(), Some(128), "{out:?}");
+            crate::lifecycle_support::crash::expect_injected(
+                &out,
+                &format!("submodule.absorb-{phase}"),
+            )?;
             assert_eq!(p.join("lib/.git").is_file(), phase == "published");
             assert!(!p.join("lib/.git.lock").exists());
             assert_eq!(git(p, &["-C", "lib", "rev-parse", "HEAD"])?.stdout, head);
@@ -719,6 +740,36 @@ fn interrupted_absorption_retries_and_metadata_lock_is_respected() -> Result {
         );
         assert_eq!(fs::read(lock)?, b"other");
         assert_eq!(fs::read(p.join(".gitmodules"))?, original);
+        Ok(())
+    })
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn absorption_preserves_config_changed_during_move() -> Result {
+    use crate::lifecycle_support::crash::Paused;
+    each(|p| {
+        embed(p)?;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rgit"));
+        command
+            .arg("-C")
+            .arg(p)
+            .env("GIT_CONFIG_GLOBAL", p.join("no-global"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["submodule", "absorbgitdirs"]);
+        let paused = Paused::spawn(&mut command, "submodule.absorb-after-move")?;
+        let moved = p.join(".git/modules/component");
+        assert!(!moved.join("config.lock").exists());
+        let mut changed = fs::read(moved.join("config"))?;
+        changed.extend_from_slice(b"\n# concurrent change\n");
+        fs::write(moved.join("config"), &changed)?;
+        let out = paused.release()?;
+        assert_eq!(out.status.code(), Some(128), "{out:?}");
+        assert_eq!(fs::read(p.join("lib/.git/config"))?, changed);
+        assert!(!moved.exists());
+        assert!(!p.join("lib/.git.lock").exists());
+        run(p, &["submodule", "absorbgitdirs"])?;
+        assert!(fs::read(moved.join("config"))?.starts_with(&changed));
         Ok(())
     })
 }

@@ -348,16 +348,30 @@ pub(crate) fn open_child(
             let pointer = marker
                 .strip_prefix(b"gitdir: ")
                 .ok_or_else(|| store_corrupt("Invalid submodule gitdir marker"))?;
-            let pointer = bytes_path(pointer.strip_suffix(b"\n").unwrap_or(pointer))?;
-            let target = lexical_absolute(&child.display_path().join(pointer))?;
-            let modules = lexical_absolute(&common.display_path().join("modules"))?;
-            let relative = target
-                .strip_prefix(modules)
-                .ok()
-                .filter(|path| !path.as_os_str().is_empty())
-                .ok_or_else(|| store_corrupt("Submodule gitdir points outside modules"))?;
+            let pointer = pointer.strip_suffix(b"\n").unwrap_or(pointer);
+            let pointer = bytes_path(pointer.strip_suffix(b"\r").unwrap_or(pointer))?;
+            let target = gitdir_path(child.display_path().join(pointer))?;
+            let modules = gitdir_path(common.display_path().join("modules"))?;
+            // Compare whole components only. Never follow the marker through
+            // the ambient filesystem, even to canonicalize its target.
+            let mut relative = target.components();
+            let outside = || store_corrupt("Submodule gitdir points outside modules");
+            for expected in modules.components() {
+                let actual = relative.next().ok_or_else(outside)?;
+                if actual != expected
+                    && !(cfg!(windows)
+                        && actual
+                            .as_os_str()
+                            .eq_ignore_ascii_case(expected.as_os_str()))
+                {
+                    return Err(outside());
+                }
+            }
+            if relative.as_path().as_os_str().is_empty() {
+                return Err(outside());
+            }
             let mut name = b"modules".to_vec();
-            for part in relative.components() {
+            for part in relative {
                 name.push(b'/');
                 name.extend_from_slice(native_bytes(part.as_os_str())?);
             }
@@ -368,6 +382,15 @@ pub(crate) fn open_child(
     Ok(Some(Repository {
         inner: crate::store::Repository::open_submodule(git, child)?,
     }))
+}
+
+fn gitdir_path(path: PathBuf) -> Result<PathBuf, Error> {
+    #[cfg(windows)]
+    let path = {
+        let bytes = crate::fsx::git_path_spelling(path.into_os_string().into_encoded_bytes(), true);
+        bytes_path(&bytes)?.to_owned()
+    };
+    lexical_absolute(&path)
 }
 
 pub(crate) fn lexical_absolute(path: &Path) -> Result<PathBuf, Error> {
