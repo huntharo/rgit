@@ -7,12 +7,13 @@ pub(super) fn run_apply(
     overrides: &[OsString],
     out: &mut impl Write,
 ) -> Result<u8> {
-    if args.reject && args.three_way {
+    if args.reject && args.target.three_way {
         return Err("options '--reject' and '--3way' cannot be used together".into());
     }
     let report = args.stat || args.numstat || args.summary;
-    let write = args.apply || (!args.check && !report && args.build_fake_ancestor.is_none());
-    let repo = if write || args.check || args.build_fake_ancestor.is_some() {
+    let write =
+        args.input.apply || (!args.check && !report && args.input.build_fake_ancestor.is_none());
+    let repo = if write || args.check || args.input.build_fake_ancestor.is_some() {
         Some(Repository::discover_scripting(directory)?)
     } else {
         crate::external_git::discover(directory)?
@@ -22,9 +23,9 @@ pub(super) fn run_apply(
         crate::external_git::setting(&settings, section, None, key)
             .and_then(|setting| setting.entry.value.as_deref())
     };
-    let ignore_space = if args.no_ignore_whitespace {
+    let ignore_space = if args.matching.no_ignore_whitespace {
         false
-    } else if args.ignore_whitespace {
+    } else if args.matching.ignore_whitespace {
         true
     } else {
         match config(b"apply", b"ignorewhitespace")
@@ -37,6 +38,7 @@ pub(super) fn run_apply(
         }
     };
     let mode = args
+        .matching
         .whitespace
         .as_deref()
         .map(str::as_bytes)
@@ -55,21 +57,21 @@ pub(super) fn run_apply(
         return Ok(0);
     }
     let mut patches = Vec::new();
-    for input in sources(directory, &args.files)? {
+    for input in sources(directory, &args.target.files)? {
         patches.extend(patch_exchange::parse_with(
             &input,
-            args.strip,
-            args.reverse,
+            args.target.strip,
+            args.target.reverse,
             patch_exchange::ParseOptions {
                 ignore_space,
-                allow_empty: args.allow_empty,
-                recount: args.recount,
-                inaccurate_eof: args.inaccurate_eof,
-                anchor: !args.unidiff_zero,
+                allow_empty: args.input.allow_empty,
+                recount: args.input.recount,
+                inaccurate_eof: args.input.inaccurate_eof,
+                anchor: !args.input.unidiff_zero,
             },
         )?);
     }
-    if let Some(prefix) = &args.patch_directory {
+    if let Some(prefix) = &args.matching.patch_directory {
         let prefix = os_bytes(prefix)?;
         if prefix.starts_with(b"/") {
             return Err("absolute patch directory".into());
@@ -103,6 +105,7 @@ pub(super) fn run_apply(
                 issues += 1;
                 if issues <= 5 || mode == b"error-all" {
                     let file = args
+                        .target
                         .files
                         .first()
                         .filter(|p| p.as_path() != Path::new("-"))
@@ -113,7 +116,7 @@ pub(super) fn run_apply(
             }
         }
     }
-    let ancestor = if let (Some(path), Some(repo)) = (&args.build_fake_ancestor, &repo)
+    let ancestor = if let (Some(path), Some(repo)) = (&args.input.build_fake_ancestor, &repo)
         && (!error || issues == 0)
     {
         Some((directory.join(path), repo.patch_ancestor_index(&patches)?))
@@ -288,17 +291,17 @@ fn stat(out: &mut impl Write, patches: &[FilePatch]) -> Result<()> {
 }
 
 fn publish(repo: &Repository, patches: &[FilePatch], args: &Apply, check: bool) -> Result<u8> {
-    let target = if args.cached {
+    let target = if args.target.cached {
         ApplyTarget::Index
-    } else if args.index || args.three_way {
+    } else if args.target.index || args.target.three_way {
         ApplyTarget::Both
     } else if args.intent_to_add {
         ApplyTarget::Intent
     } else {
         ApplyTarget::Worktree
     };
-    if args.three_way {
-        match repo.apply_three_way(patches, args.cached, check)? {
+    if args.target.three_way {
+        match repo.apply_three_way(patches, args.target.cached, check)? {
             ThreeWayApply::Recovered => return Ok(0),
             ThreeWayApply::Merged { conflicts, modes } => {
                 let mut err = io::stderr().lock();

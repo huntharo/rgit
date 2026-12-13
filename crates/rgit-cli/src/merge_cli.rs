@@ -61,16 +61,16 @@ pub(super) fn configure(
                 _ => return Err(format!("unsupported branch merge option: {word}").into()),
             }
         }
-        args.no_commit |= no_commit && !args.commit;
-        if !args.no_log && args.log.is_none() {
-            args.log = log;
+        args.options.no_commit |= no_commit && !args.policy.commit;
+        if !args.message.no_log && args.message.log.is_none() {
+            args.message.log = log;
         }
     }
-    if args.ff_only {
+    if args.policy.ff_only {
         policy = FastForwardOnly;
-    } else if args.no_ff {
+    } else if args.policy.no_ff {
         policy = NoFastForward;
-    } else if args.ff {
+    } else if args.policy.ff {
         policy = FastForward;
     }
     let mut threshold = None;

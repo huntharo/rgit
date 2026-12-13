@@ -135,14 +135,8 @@ enum Command {
     Worktrees(worktree_cli::WorktreeRoot),
     #[command(flatten)]
     Maintenance(maintenance::MaintenanceCommand),
-    UploadArchive(Box<server_cli::ArchiveArgs>),
-    UploadPack(Box<server_cli::UploadArgs>),
-    ReceivePack(Box<server_cli::ReceiveArgs>),
-    Credential(Box<credential_cli::PlumbingArgs>),
-    CredentialStore(Box<credential_cli::StoreArgs>),
-    CredentialCache(Box<credential_cli::CacheArgs>),
-    FastImport(Box<fast_io::Import>),
-    FastExport(Box<fast_io::Export>),
+    #[command(flatten)]
+    Transfer(TransferCommand),
     #[command(flatten)]
     Metadata(query_cli::MetadataCommand),
     /// Manage the sparse worktree projection.
@@ -174,6 +168,21 @@ enum Command {
     RevList(Box<history_cli::RevList>),
     #[command(external_subcommand)]
     External(Vec<OsString>),
+}
+
+// Register this family in a sibling of MetadataCommand. The root builder
+// stays on the stack while each flattened family's builder runs.
+#[derive(Subcommand)]
+#[command(defer = true)]
+enum TransferCommand {
+    UploadArchive(Box<server_cli::ArchiveArgs>),
+    UploadPack(Box<server_cli::UploadArgs>),
+    ReceivePack(Box<server_cli::ReceiveArgs>),
+    Credential(Box<credential_cli::PlumbingArgs>),
+    CredentialStore(Box<credential_cli::StoreArgs>),
+    CredentialCache(Box<credential_cli::CacheArgs>),
+    FastImport(Box<fast_io::Import>),
+    FastExport(Box<fast_io::Export>),
 }
 
 #[derive(Args)]
@@ -366,6 +375,29 @@ struct PullArgs {
 #[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort","quit"])))]
 #[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff", "ff"])))]
 struct MergeArgs {
+    // Sibling builders bound clap's debug stack use even as flags are added.
+    #[command(flatten)]
+    options: MergeOptions,
+    #[command(flatten)]
+    policy: MergePolicyArgs,
+    #[command(flatten)]
+    message: Box<MergeMessageArgs>,
+    #[arg(long = "continue")]
+    resume: bool,
+    #[arg(long)]
+    abort: bool,
+    #[command(flatten)]
+    autoupdate: RerereAutoupdate,
+    #[arg(long, requires = "target", conflicts_with_all = ["no_ff", "messages"])]
+    squash: bool,
+    #[command(flatten)]
+    strategy: StrategyArgs,
+    target: Vec<OsString>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct MergeOptions {
     /// Progress output is already disabled.
     #[arg(long)]
     no_progress: bool,
@@ -388,6 +420,11 @@ struct MergeArgs {
     verify_signatures: bool,
     #[arg(long, requires = "target", overrides_with = "verify_signatures")]
     no_verify_signatures: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct MergePolicyArgs {
     #[arg(long, requires = "target")]
     ff_only: bool,
     #[arg(long, requires = "target")]
@@ -396,6 +433,11 @@ struct MergeArgs {
     ff: bool,
     #[arg(long, requires = "target", overrides_with = "no_commit")]
     commit: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct MergeMessageArgs {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "20", overrides_with = "no_log")]
     log: Option<usize>,
     #[arg(long, overrides_with = "log")]
@@ -411,17 +453,6 @@ struct MergeArgs {
     file: Option<PathBuf>,
     #[arg(short = 'm', long = "message", conflicts_with = "abort")]
     messages: Vec<OsString>,
-    #[arg(long = "continue")]
-    resume: bool,
-    #[arg(long)]
-    abort: bool,
-    #[command(flatten)]
-    autoupdate: RerereAutoupdate,
-    #[arg(long, requires = "target", conflicts_with_all = ["no_ff", "messages"])]
-    squash: bool,
-    #[command(flatten)]
-    strategy: StrategyArgs,
-    target: Vec<OsString>,
 }
 
 /// `-s` and `-X` for merge; `-X` alone for the replaying commands.
@@ -874,6 +905,17 @@ struct CloneArgs {
     bundle_uri: Option<String>,
     #[arg(long, value_enum, default_value = "files")]
     ref_format: RefFormatArg,
+    #[command(flatten)]
+    submodules: CloneSubmoduleArgs,
+    #[command(flatten)]
+    references: Box<CloneReferenceArgs>,
+    remote: OsString,
+    target: Option<PathBuf>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CloneSubmoduleArgs {
     /// Initialize and check out every submodule, recursively.
     #[arg(long, visible_alias = "recursive")]
     recurse_submodules: bool,
@@ -886,6 +928,11 @@ struct CloneArgs {
     no_remote_submodules: bool,
     #[arg(long, overrides_with = "shallow_submodules")]
     no_shallow_submodules: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CloneReferenceArgs {
     /// Borrow objects from a local repository through alternates.
     #[arg(long, value_name = "repository")]
     reference: Vec<PathBuf>,
@@ -895,8 +942,6 @@ struct CloneArgs {
     /// Copy borrowed objects and stop using the reference repositories.
     #[arg(long)]
     dissociate: bool,
-    remote: OsString,
-    target: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -2103,15 +2148,7 @@ fn run_command(
         return Ok(code);
     }
     match cli.command {
-        Command::FastImport(_) | Command::FastExport(_) => {
-            unreachable!("fast interchange was handled above")
-        }
-        Command::UploadArchive(_) | Command::UploadPack(_) | Command::ReceivePack(_) => {
-            unreachable!("service was handled above")
-        }
-        Command::Credential(_) | Command::CredentialStore(_) | Command::CredentialCache(_) => {
-            unreachable!("credential command was handled above")
-        }
+        Command::Transfer(_) => unreachable!("transfer command was handled above"),
         Command::External(_) => unreachable!("external command was handled by dispatch"),
         Command::TreePlumbing(_) => unreachable!("tree plumbing command was handled above"),
         Command::Patch(_) => unreachable!("patch command was handled above"),
@@ -2157,6 +2194,16 @@ fn run_command(
             let settings = external_git::settings(&directory, Some(&repo), overrides)?;
             let (policy, rename_threshold) = merge_cli::configure(&repo, &settings, &mut args)?;
             let MergeArgs {
+                options,
+                message,
+                resume,
+                abort,
+                squash,
+                strategy,
+                target,
+                ..
+            } = args;
+            let MergeOptions {
                 signoff,
                 quit,
                 no_commit,
@@ -2164,17 +2211,15 @@ fn run_command(
                 no_verify,
                 verify_signatures,
                 no_verify_signatures,
+                ..
+            } = options;
+            let MergeMessageArgs {
                 messages,
-                resume,
-                abort,
-                squash,
-                strategy,
-                target,
                 file,
                 log,
                 no_log,
                 ..
-            } = args;
+            } = *message;
             if quit {
                 repo.quit_merge()?;
                 return Ok(0);
@@ -4126,15 +4171,20 @@ fn run_transport(
                 filter,
                 bundle_uri,
                 ref_format,
-                recurse_submodules,
-                shallow_submodules,
-                remote_submodules,
-                no_remote_submodules: _,
-                no_shallow_submodules: _,
+                submodules:
+                    CloneSubmoduleArgs {
+                        recurse_submodules,
+                        shallow_submodules,
+                        remote_submodules,
+                        ..
+                    },
+                references,
+            } = args.as_ref();
+            let CloneReferenceArgs {
                 reference,
                 reference_if_able,
                 dissociate,
-            } = args.as_ref();
+            } = references.as_ref();
             let bare = *bare || *mirror;
             if *recurse_submodules && (bare || *no_checkout) {
                 return Err("--recurse-submodules requires a checked-out worktree".into());
@@ -5355,6 +5405,7 @@ mod tests {
                 24,
             ),
             ("WorkflowCommand", size_of::<WorkflowCommand>(), 16),
+            ("TransferCommand", size_of::<TransferCommand>(), 16),
             ("TransportCommand", size_of::<TransportCommand>(), 64),
             ("DailyCommand", size_of::<daily::DailyCommand>(), 64),
             (
@@ -5446,8 +5497,9 @@ mod tests {
                 push.map(|cli| cli.command),
                 Ok(Command::Transport(TransportCommand::Push(_)))
             ));
-            for args in [
-                &["rgit", "status", "--porcelain=v2", "-z"][..],
+            // Keep the fixture table off the worker stack as coverage grows.
+            const CASES: &[&[&str]] = &[
+                &["rgit", "status", "--porcelain=v2", "-z"],
                 &["rgit", "status", "--find-renames=75%", "--ignored=matching"],
                 &["rgit", "commit", "-vv", "--cleanup=strip", "-c", "HEAD"],
                 &["rgit", "add", "-i", "--", "tracked"],
@@ -5580,6 +5632,22 @@ mod tests {
                 &["rgit", "index-pack", "--stdin", "--strict"],
                 &["rgit", "unpack-objects", "-nq", "--strict"],
                 &["rgit", "pack-objects", "--stdout", "--revs", "--all"],
+                &[
+                    "rgit",
+                    "pack-objects",
+                    "--stdout",
+                    "--revs",
+                    "--filter=blob:none",
+                    "--delta-base-offset",
+                    "--thin",
+                ],
+                &[
+                    "rgit",
+                    "clone",
+                    "--recurse-submodules",
+                    "--reference-if-able=cache",
+                    "source",
+                ],
                 &["rgit", "multi-pack-index", "verify"],
                 &["rgit", "index-pack", "--stdin", "-v", "--fix-thin"],
                 &["rgit", "unpack-objects", "-r", "-q"],
@@ -5687,7 +5755,7 @@ mod tests {
                 ],
                 &["rgit", "show", "--numstat", "--format=%s", "HEAD:dir"],
                 &["rgit", "rev-parse", "--path-format=relative", "--git-dir"],
-                &["rgit", "log", "--grep=topic", "--follow", "--", "path"][..],
+                &["rgit", "log", "--grep=topic", "--follow", "--", "path"],
                 &["rgit", "log", "-Sx+", "--pickaxe-regex"],
                 &["rgit", "log", "-Gx+"],
                 &["rgit", "log", "-L2,+3:path"],
@@ -5751,8 +5819,8 @@ mod tests {
                 &["rgit", "cherry", "-v", "main"],
                 &["rgit", "commit", "--fixup=HEAD"],
                 &["rgit", "rebase", "--autosquash", "base"],
-                &["rgit", "merge-index", "unused", "-a"][..],
-                &["rgit", "merge-tree", "--write-tree", "left", "right"][..],
+                &["rgit", "merge-index", "unused", "-a"],
+                &["rgit", "merge-tree", "--write-tree", "left", "right"],
                 &["rgit", "range-diff", "old...new"],
                 &["rgit", "write-tree", "--missing-ok"],
                 &["rgit", "show-ref", "-d", "--hash", "--abbrev=9", "main"],
@@ -5843,7 +5911,8 @@ mod tests {
                     "--normalize",
                     "refs/heads/topic",
                 ],
-            ] {
+            ];
+            for &args in CASES {
                 assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
             }
         })?;

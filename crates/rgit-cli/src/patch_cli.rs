@@ -58,6 +58,30 @@ pub(crate) fn interactive(
 pub struct Apply {
     #[arg(long)]
     summary: bool,
+    // Split the generated argument builders, keeping flag order intact.
+    #[command(flatten)]
+    input: Box<ApplyInput>,
+    #[arg(short = 'z')]
+    nul: bool,
+    #[arg(short = 'N', long)]
+    intent_to_add: bool,
+    #[arg(long)]
+    reject: bool,
+    #[command(flatten)]
+    matching: Box<ApplyMatching>,
+    #[arg(long)]
+    check: bool,
+    #[arg(long)]
+    stat: bool,
+    #[arg(long)]
+    numstat: bool,
+    #[command(flatten)]
+    target: Box<ApplyTargetArgs>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct ApplyInput {
     /// Permit hunks without surrounding context.
     #[arg(long)]
     unidiff_zero: bool,
@@ -74,12 +98,11 @@ pub struct Apply {
     inaccurate_eof: bool,
     #[arg(long, alias = "allow-binary-replacement")]
     binary: bool,
-    #[arg(short = 'z')]
-    nul: bool,
-    #[arg(short = 'N', long)]
-    intent_to_add: bool,
-    #[arg(long)]
-    reject: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct ApplyMatching {
     #[arg(long = "directory")]
     patch_directory: Option<OsString>,
     #[arg(long)]
@@ -96,12 +119,11 @@ pub struct Apply {
         overrides_with = "ignore_whitespace"
     )]
     no_ignore_whitespace: bool,
-    #[arg(long)]
-    check: bool,
-    #[arg(long)]
-    stat: bool,
-    #[arg(long)]
-    numstat: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct ApplyTargetArgs {
     #[arg(long, conflicts_with = "cached")]
     index: bool,
     #[arg(long)]

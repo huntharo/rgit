@@ -9,7 +9,7 @@ use std::{
 use clap::Args;
 use rgit_core::transport::server::{self, Protocol, ServiceMode};
 
-use crate::{Command, Result};
+use crate::{Command, Result, TransferCommand};
 
 #[derive(Args)]
 pub struct ArchiveArgs {
@@ -55,12 +55,12 @@ pub fn run(
     output: &mut impl Write,
 ) -> Result<Option<u8>> {
     match command {
-        Command::UploadArchive(args) => {
+        Command::Transfer(TransferCommand::UploadArchive(args)) => {
             reject_namespace()?;
             let repo = server::open(&base.join(&args.repository))?;
             server::upload_archive(&repo, &mut io::stdin().lock(), output)?;
         }
-        Command::UploadPack(args) => {
+        Command::Transfer(TransferCommand::UploadPack(args)) => {
             reject_namespace()?;
             let path = base.join(&args.repository);
             let repo = match server::open(&path) {
@@ -82,7 +82,7 @@ pub fn run(
                 }
             })?;
         }
-        Command::ReceivePack(args) => {
+        Command::Transfer(TransferCommand::ReceivePack(args)) => {
             reject_namespace()?;
             let repo = server::open(&base.join(&args.repository))?;
             let mode = mode(args.stateless_rpc, args.advertise_refs);
