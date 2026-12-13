@@ -241,6 +241,8 @@ fn push_line(out: &mut Vec<u8>, line: &[u8]) {
     }
 }
 
+pub type CombinedPath = (Vec<u8>, Vec<u8>);
+
 impl crate::Repository {
     /// The parents of a commit, in order.
     pub fn commit_parents(
@@ -252,6 +254,39 @@ impl crate::Repository {
         let (commit, _) = db.peel(id.oid(), crate::store::ObjectKind::Commit)?;
         let object = db.read(commit)?;
         Ok(crate::log_show::Commit::parse(&object.data, self.object_hash())?.parents)
+    }
+
+    /// Name output includes additions and deletions and needs no blob reads.
+    pub fn combined_paths(
+        &self,
+        result: &crate::BStr,
+        parents: &[&crate::BStr],
+        paths: &[Vec<u8>],
+    ) -> Result<Vec<CombinedPath>, crate::Error> {
+        use crate::diff_plumbing::{TreeDiffInput, TreeDiffOptions};
+        let mut common = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
+        for (index, parent) in parents.iter().enumerate() {
+            let diff = self.diff_tree(
+                TreeDiffInput::Trees(parent, result),
+                &TreeDiffOptions {
+                    recursive: true,
+                    paths,
+                    ..Default::default()
+                },
+            )?;
+            for row in diff.rows {
+                if index == 0 {
+                    common.insert(row.path, vec![row.status]);
+                } else if let Some(codes) = common.get_mut(&row.path) {
+                    codes.push(row.status);
+                }
+            }
+            common.retain(|_, codes| codes.len() == index + 1);
+            if common.is_empty() {
+                break;
+            }
+        }
+        Ok(common.into_iter().collect())
     }
 
     /// Combined diff of a result commit against two or more parents, as in

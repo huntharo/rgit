@@ -99,14 +99,7 @@ pub(crate) fn patch_moved(
     let moved = rgit_core::diff_options::moved::classify(bytes, mode);
     for (line, moved) in bytes.split_inclusive(|&byte| byte == b'\n').zip(moved) {
         let style: &[u8] = if let Some(moved) = moved {
-            match (moved.added, moved.alternative, moved.dimmed) {
-                (_, false, true) => b"\x1b[2m",
-                (_, true, true) => b"\x1b[2;3m",
-                (false, false, false) => b"\x1b[1;35m",
-                (false, true, false) => b"\x1b[1;34m",
-                (true, false, false) => b"\x1b[1;36m",
-                (true, true, false) => b"\x1b[1;33m",
-            }
+            moved_color(moved)
         } else if line.starts_with(b"diff ")
             || line.starts_with(b"index ")
             || line.starts_with(b"--- ")
@@ -132,4 +125,15 @@ pub(crate) fn patch_moved(
         }
     }
     Ok(())
+}
+
+pub(crate) fn moved_color(moved: rgit_core::diff_options::moved::MovedLine) -> &'static [u8] {
+    match (moved.added, moved.alternative, moved.dimmed) {
+        (_, false, true) => b"\x1b[2m",
+        (_, true, true) => b"\x1b[2;3m",
+        (false, false, false) => b"\x1b[1;35m",
+        (false, true, false) => b"\x1b[1;34m",
+        (true, false, false) => b"\x1b[1;36m",
+        (true, true, false) => b"\x1b[1;33m",
+    }
 }

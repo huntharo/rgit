@@ -558,13 +558,26 @@ pub struct Abbreviations {
 
 impl Abbreviations {
     pub fn abbreviate(&mut self, id: ObjectId) -> Result<String, Error> {
+        self.prefix(id, false)
+    }
+
+    /// A worktree blob may have no record in the object database.
+    pub fn diff_id(&mut self, id: ObjectId) -> Result<String, Error> {
+        self.prefix(id, true)
+    }
+
+    fn prefix(&mut self, id: ObjectId, allow_absent: bool) -> Result<String, Error> {
         let full = id.to_string();
         let min = self.length.clamp(4, full.len());
+        if allow_absent && id.is_null() {
+            return Ok(full[..min].to_owned());
+        }
         for len in min..full.len() {
             match self
                 .session
                 .resolve_prefix_cached(&full.as_bytes()[..len], &mut self.loose)
             {
+                Ok(None) if allow_absent => return Ok(full[..len].to_owned()),
                 Ok(Some(found)) if found == id.oid() => return Ok(full[..len].to_owned()),
                 Ok(_) | Err(crate::store::Error::Malformed("ambiguous abbreviated object ID")) => {}
                 Err(error) => return Err(error.into()),

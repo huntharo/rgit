@@ -112,6 +112,129 @@ impl Repository {
         }
     }
 
+    /// Compare a two-parent resolution with a fresh merge plan. Keep all
+    /// virtual trees and blobs in memory, even for recursive merge bases.
+    pub fn remerge_patch(&self, id: ObjectId, paths: &[Vec<u8>]) -> Result<Option<Vec<u8>>, Error> {
+        use crate::diff::{DiffChange, Version, render_classified};
+        use crate::log_show::{Commit, HistoryDiff, commit_subject};
+        let common = self.common_anchor()?;
+        let mut objects = InspectionObjects::new(self, &common)?;
+        let (kind, bytes) = objects.read(id)?;
+        if kind != ObjectKind::Commit {
+            return Err(Error::UnexpectedKind {
+                expected: ObjectKind::Commit,
+                actual: kind,
+            });
+        }
+        let commit = Commit::parse(&bytes, self.object_hash())?;
+        let [left, right] = commit.parents.as_slice() else {
+            if commit.parents.len() > 2 {
+                return Err(Error::UnsupportedCapability("octopus remerge diff"));
+            }
+            return Ok(None);
+        };
+        let mut side = |parent: ObjectId| -> Result<_, Error> {
+            let data = objects.read(parent)?.1;
+            let commit = Commit::parse(&data, self.object_hash())?;
+            let label = [
+                self.abbreviate(parent)?.as_bytes(),
+                b" (",
+                &commit_subject(commit.message),
+                b")",
+            ]
+            .concat();
+            Ok((snapshot(self, &mut objects, commit.tree)?, label))
+        };
+        let bases = self.integration_bases(*left, *right)?;
+        let (left, ours) = side(*left)?;
+        let (right, theirs) = side(*right)?;
+        let mut virtuals = VirtualBases::default();
+        let (base, label) = virtuals.fold(self, &mut objects, bases, 1)?;
+        let plan = self.plan_merge(
+            &mut objects,
+            MergeInputs {
+                base,
+                left,
+                right,
+                ours: BStr::new(&ours),
+                theirs: BStr::new(&theirs),
+                base_label: &label,
+                depth: 0,
+            },
+            virtuals.blobs,
+        )?;
+        let result = snapshot(self, &mut objects, commit.tree)?;
+        let specs = crate::pathspec::Pathspecs::new(paths)?;
+        let mut messages = BTreeMap::<_, Vec<u8>>::new();
+        for message in &plan.messages {
+            if message.kind.starts_with("CONFLICT")
+                && let Some(path) = message.paths.first()
+            {
+                let info = messages.entry(path).or_default();
+                info.extend_from_slice(b"remerge ");
+                info.extend_from_slice(&message.text);
+            }
+        }
+        let mut patch = Vec::new();
+        for path in plan
+            .tree
+            .keys()
+            .chain(result.keys())
+            .collect::<BTreeSet<_>>()
+        {
+            let (before, after) = (plan.tree.get(path), result.get(path));
+            if before == after || !specs.select(path) {
+                continue;
+            }
+            let mut version = |leaf: &Leaf| -> Result<Version, Error> {
+                let id = leaf.oid.into();
+                Ok(Version {
+                    mode: leaf.mode,
+                    id,
+                    data: pending_blob(&mut objects, &plan.blobs, id)?,
+                })
+            };
+            let old = before.map(&mut version).transpose()?;
+            let new = after.map(&mut version).transpose()?;
+            let code = if old.is_none() {
+                b'A'
+            } else if new.is_none() {
+                b'D'
+            } else {
+                b'M'
+            };
+            let mut report = crate::DiffReport::default();
+            let change = DiffChange {
+                path: path.clone(),
+                code,
+                rename: None,
+                dissimilarity: None,
+            };
+            render_classified(
+                &mut report,
+                &change,
+                old.as_ref(),
+                new.as_ref(),
+                HistoryDiff::Patch,
+                crate::diff_options::ContentDiff {
+                    abbreviation: Some(7),
+                    ..Default::default()
+                },
+            )?;
+            let bytes = report.diff.patch;
+            if let Some(info) = messages.get(path)
+                && let Some(n) = bytes.iter().position(|&b| b == b'\n')
+            {
+                patch.extend_from_slice(&bytes[..=n]);
+                patch.extend_from_slice(info);
+                patch.extend_from_slice(&bytes[n + 1..]);
+            } else {
+                patch.extend_from_slice(&bytes);
+            }
+        }
+        Ok(Some(patch))
+    }
+
     pub fn merge_tree(
         &self,
         ours: &BStr,

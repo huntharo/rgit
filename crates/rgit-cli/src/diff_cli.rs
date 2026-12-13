@@ -79,11 +79,44 @@ pub(crate) struct DiffArgs {
     #[command(flatten)]
     selection: DiffSelection,
     #[command(flatten)]
+    extra: DiffPresentation,
+    #[command(flatten)]
     drivers: DiffDrivers,
     #[command(flatten)]
     merges: CombinedArgs,
     #[arg(skip)]
     pub(crate) path_separator: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct DiffPresentation {
+    #[arg(short = 'O')]
+    order_file: Option<OsString>,
+    #[arg(long, overrides_with = "skip_to")]
+    rotate_to: Option<OsString>,
+    #[arg(long, overrides_with = "rotate_to")]
+    skip_to: Option<OsString>,
+    #[arg(long, conflicts_with = "no_index")]
+    merge_base: bool,
+    #[arg(short = 'R')]
+    reverse: bool,
+    #[arg(long)]
+    max_depth: Option<i32>,
+    #[arg(long)]
+    ws_error_highlight: Option<String>,
+    #[arg(long, overrides_with = "no_indent_heuristic")]
+    indent_heuristic: bool,
+    #[arg(long, overrides_with = "indent_heuristic")]
+    no_indent_heuristic: bool,
+}
+
+pub(crate) fn merge_base(repo: &Repository, left: &BStr, right: &BStr) -> Result<String> {
+    match repo.diff_merge_base(left, right)?.as_slice() {
+        [] => Err("no merge base found".into()),
+        [only] => Ok(only.to_string()),
+        _ => Err("multiple merge bases found".into()),
+    }
 }
 
 /// What to compare and which renames, filters and submodules apply.
@@ -137,8 +170,16 @@ struct CombinedArgs {
 #[derive(Args)]
 #[group(skip)]
 struct DiffSummaries {
-    #[arg(long, conflicts_with = "diff_exclusive")]
-    stat: bool,
+    #[arg(long, conflicts_with="diff_exclusive",num_args=0..=1,require_equals=true,default_missing_value="")]
+    stat: Option<String>,
+    #[arg(long)]
+    stat_name_width: Option<usize>,
+    #[arg(long)]
+    stat_width: Option<usize>,
+    #[arg(long)]
+    stat_graph_width: Option<usize>,
+    #[arg(long)]
+    stat_count: Option<usize>,
     #[arg(long, conflicts_with = "diff_exclusive")]
     numstat: bool,
     #[arg(long, conflicts_with = "diff_exclusive")]
@@ -191,6 +232,8 @@ struct DiffOutput {
 struct DiffContent {
     #[arg(long)]
     binary: bool,
+    #[arg(long,overrides_with_all=["patience","histogram","minimal","diff_algorithm"])]
+    anchored: Vec<OsString>,
     #[arg(long, overrides_with_all = ["patience", "histogram", "minimal"])]
     diff_algorithm: Option<String>,
     #[arg(long, overrides_with_all = ["diff_algorithm", "histogram", "minimal"])]
@@ -217,6 +260,7 @@ struct DiffContent {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WordDiff {
+    Color,
     Plain,
     Porcelain,
 }
@@ -233,7 +277,8 @@ impl DiffArgs {
             None | Some("none") => None,
             Some("plain") => Some(WordDiff::Plain),
             Some("porcelain") => Some(WordDiff::Porcelain),
-            Some(_) => return Err("unsupported capability: --word-diff=color".into()),
+            Some("color") => Some(WordDiff::Color),
+            Some(_) => return Err("unknown word diff mode".into()),
         };
         let dirstat = self
             .summaries
@@ -241,7 +286,7 @@ impl DiffArgs {
             .as_deref()
             .map(Dirstat::parse)
             .transpose()?;
-        let summaries = self.summaries.stat
+        let summaries = self.summaries.stat.is_some()
             || self.summaries.numstat
             || self.summaries.shortstat
             || self.summaries.summary
@@ -269,7 +314,25 @@ impl DiffArgs {
         } else {
             Whitespace::Exact
         };
-        let request = DiffRequest {
+        let anchors = self
+            .content
+            .anchored
+            .iter()
+            .map(|v| Ok(os_bytes(v)?.to_vec()))
+            .collect::<Result<Vec<_>>>()?;
+        let start = self
+            .extra
+            .skip_to
+            .as_deref()
+            .or(self.extra.rotate_to.as_deref())
+            .map(os_bytes)
+            .transpose()?;
+        let mut request = DiffRequest {
+            order: rgit_core::diff_options::DiffOrder {
+                patterns: &[],
+                start: start.map(AsRef::as_ref),
+                skip: self.extra.skip_to.is_some(),
+            },
             combined: if self.merges.combined && !self.merges.cc {
                 rgit_core::Combined::Full
             } else {
@@ -295,12 +358,16 @@ impl DiffArgs {
                 self.similarity.options()?
             },
             content: ContentDiff {
+                anchors: &anchors,
+                indent_heuristic: (self.extra.indent_heuristic || self.extra.no_indent_heuristic)
+                    .then_some(self.extra.indent_heuristic),
+                reverse_prefixes: self.extra.reverse,
                 context: self.content.unified.unwrap_or(3),
                 whitespace,
                 ignore_blank_lines: self.content.ignore_blank_lines,
                 binary: self.content.binary,
                 big_file_threshold: ContentDiff::default().big_file_threshold,
-                algorithm: if self.content.patience {
+                algorithm: if self.content.patience || !anchors.is_empty() {
                     Some(DiffAlgorithm::Patience)
                 } else if self.content.histogram {
                     Some(DiffAlgorithm::Histogram)
@@ -336,10 +403,30 @@ impl DiffArgs {
         } else {
             Some(Repository::discover_history(directory)?)
         };
-        let mut request = request;
+        let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
+        let configured = crate::external_git::setting(&settings, b"diff", None, b"orderfile")
+            .and_then(|s| s.entry.value.as_deref())
+            .map(crate::native_path)
+            .transpose()?
+            .map(|p| p.into_os_string());
+        let patterns = match self.extra.order_file.as_ref().or(configured.as_ref()) {
+            Some(name) if name != "/dev/null" => {
+                rgit_core::diff_options::DiffOrder::load(&directory.join(name)).map_err(|e| {
+                    format!("failed to read orderfile '{}': {e}", name.to_string_lossy())
+                })?
+            }
+            _ => Vec::new(),
+        };
+        request.order.patterns = &patterns;
+        if request.content.algorithm.is_none() {
+            request.content.algorithm =
+                crate::external_git::setting(&settings, b"diff", None, b"algorithm")
+                    .and_then(|s| s.entry.value.as_deref())
+                    .map(DiffAlgorithm::parse)
+                    .transpose()?;
+        }
         let external = !self.drivers.no_ext_diff && (style == HistoryDiff::Patch || also_patch);
         if external || request.check {
-            let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
             if external
                 && (std::env::var_os("GIT_EXTERNAL_DIFF").is_some()
                     || crate::external_git::setting(&settings, b"diff", None, b"external")
@@ -373,8 +460,27 @@ impl DiffArgs {
             let [left, right] = inputs.as_slice() else {
                 return Err("diff --no-index requires two paths".into());
             };
-            match diff_no_index(directory, Path::new(left), Path::new(right), &request) {
-                Ok(report) => (report, HashKind::Sha1, None),
+            let (left, right) = if self.extra.reverse {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            let compare = |req: &DiffRequest<'_>| {
+                diff_no_index(directory, Path::new(left), Path::new(right), req)
+            };
+            match compare(&request) {
+                Ok(report) => (
+                    report,
+                    HashKind::Sha1,
+                    also_patch
+                        .then(|| {
+                            compare(&DiffRequest {
+                                style: HistoryDiff::Patch,
+                                ..request
+                            })
+                        })
+                        .transpose()?,
+                ),
                 Err(rgit_core::Error::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
                     eprintln!("error: {err}");
                     return Ok(1);
@@ -391,7 +497,33 @@ impl DiffArgs {
                 .collect::<Result<Vec<_>>>()?
                 .into_iter()
                 .find_map(|operand| DiffRange::parse(operand).map(|range| (operand, range)));
-            let source = if let Some((operand, range)) = range {
+            let base;
+            let source = if self.extra.merge_base {
+                if range.is_some() {
+                    return Err("--merge-base does not work with ranges".into());
+                }
+                let revisions = &self.selection.revisions;
+                let [left, ..] = revisions.as_slice() else {
+                    return Ok(129);
+                };
+                if revisions.len() > 2 || self.selection.cached && revisions.len() > 1 {
+                    return Ok(129);
+                }
+                let right = revisions
+                    .get(1)
+                    .map(|s| os_bytes(s))
+                    .transpose()?
+                    .unwrap_or(BStr::new(b"HEAD"));
+                base = merge_base(repo, os_bytes(left)?, right)?;
+                let base = BStr::new(base.as_bytes());
+                if revisions.len() == 2 {
+                    DiffSource::Trees(base, right)
+                } else if self.selection.cached {
+                    DiffSource::TreeToIndex(base)
+                } else {
+                    DiffSource::TreeToWorktree(base)
+                }
+            } else if let Some((operand, range)) = range {
                 match repo.diff_range(range)? {
                     DiffRangeEndpoints::MissingRevision if self.path_separator => {
                         return Err(format!("bad revision '{operand}'").into());
@@ -446,6 +578,22 @@ impl DiffArgs {
                 }
             };
             let paths = investigation::pathspecs(repo, directory, &self.selection.paths)?;
+            if let Some(depth) = self.extra.max_depth.filter(|&d| d >= 0) {
+                return self.depth_diff(repo, source, &paths, depth, out);
+            }
+            let source = if self.extra.reverse {
+                match source {
+                    DiffSource::Trees(a, b) => DiffSource::Trees(b, a),
+                    DiffSource::TreesById(a, b) => DiffSource::TreesById(b, a),
+                    _ => {
+                        return Err(
+                            "unsupported capability: -R for index and worktree diffs".into()
+                        );
+                    }
+                }
+            } else {
+                source
+            };
             let report = repo.diff_report(source, &paths, &request)?;
             let patch_report = also_patch
                 .then(|| {
@@ -461,7 +609,32 @@ impl DiffArgs {
                 .transpose()?;
             (report, repo.object_hash(), patch_report)
         };
-        let moved = match self.color_moved(directory, repo.as_ref(), overrides) {
+        let highlight = self
+            .extra
+            .ws_error_highlight
+            .as_ref()
+            .map(|s| s.as_bytes())
+            .or_else(|| {
+                crate::external_git::setting(&settings, b"diff", None, b"wserrorhighlight")
+                    .and_then(|s| s.entry.value.as_deref())
+            })
+            .unwrap_or(b"default");
+        let mut mask = 0;
+        for kind in highlight.split(|b| *b == b',') {
+            match kind {
+                b"default" => mask = 1,
+                b"none" => mask = 0,
+                b"all" => mask = 7,
+                b"new" => mask |= 1,
+                b"old" => mask |= 2,
+                b"context" => mask |= 4,
+                _ => {
+                    eprintln!("error: unknown value after ws-error-highlight=");
+                    return Ok(129);
+                }
+            }
+        }
+        let moved = match self.color_moved(&settings) {
             Ok(moved) => moved,
             Err(error) => {
                 eprintln!("error: {error}");
@@ -483,8 +656,11 @@ impl DiffArgs {
                     .mode(b"diff", directory, repo.as_ref(), overrides)?
                     .enabled();
             let color = color && word_diff.is_none();
-            let moved = if color { moved } else { ColorMoved::No };
-            self.print(&report, hash, out, color, moved)?;
+            let moved = PatchColor {
+                mode: if color { moved } else { ColorMoved::No },
+                mask,
+            };
+            self.print(&report, hash, repo.as_ref(), out, color, moved)?;
             let patch = match &patch_report {
                 Some(patch) => Some(patch.diff.patch.as_slice()),
                 None if !summaries && report.diff.stats.is_empty() => {
@@ -515,7 +691,7 @@ impl DiffArgs {
         // Summary-only output reports metadata without setting Git's
         // change bit. Quiet, statistics and patch output do set it.
         let summary_only = self.summaries.summary
-            && !self.summaries.stat
+            && self.summaries.stat.is_none()
             && !self.summaries.shortstat
             && !self.summaries.numstat
             && !self.summaries.patch
@@ -531,6 +707,57 @@ impl DiffArgs {
         } else {
             0
         })
+    }
+
+    fn depth_diff(
+        &self,
+        repo: &Repository,
+        source: DiffSource<'_>,
+        paths: &[Vec<u8>],
+        depth: i32,
+        out: &mut impl Write,
+    ) -> Result<u8> {
+        use rgit_core::diff_plumbing::{TreeDiffInput, TreeDiffOptions};
+        let (a, b);
+        let input = match source {
+            DiffSource::Trees(l, r) => TreeDiffInput::Trees(l, r),
+            DiffSource::TreesById(l, r) => {
+                a = l.to_string();
+                b = r.to_string();
+                TreeDiffInput::Trees(BStr::new(a.as_bytes()), BStr::new(b.as_bytes()))
+            }
+            DiffSource::TreeToIndex(_)
+            | DiffSource::HeadToIndex
+            | DiffSource::TreeToWorktree(_) => {
+                return Err("max-depth is not supported for index diffs".into());
+            }
+            _ => return Err("max-depth is not supported for worktree diffs".into()),
+        };
+        if !self.output.name_only && !self.output.name_status {
+            return Err("unsupported capability: --max-depth requires name output".into());
+        }
+        let rows = repo
+            .diff_tree(
+                input,
+                &TreeDiffOptions {
+                    recursive: true,
+                    max_depth: crate::tree_plumbing_cli::depth_limit(depth, paths)?,
+                    paths,
+                    ..Default::default()
+                },
+            )?
+            .rows;
+        if !self.output.quiet {
+            for row in &rows {
+                if self.output.name_status {
+                    status(out, row.status, row.similarity, self.output.nul)?;
+                }
+                write_entry_path(out, &row.path, self.output.nul, false)?;
+            }
+        }
+        Ok(u8::from(
+            !rows.is_empty() && (self.output.quiet || self.output.exit_code),
+        ))
     }
 
     /// `diff <merge> <parent>...` and `diff <merge>^!` print a combined diff.
@@ -561,7 +788,8 @@ impl DiffArgs {
         if revisions.len() < 3 || self.selection.cached {
             return Ok(None);
         }
-        if request.style != HistoryDiff::Patch {
+        if !self.output.name_only && !self.output.name_status && request.style != HistoryDiff::Patch
+        {
             return Err("combined diffs support patch output only".into());
         }
         let paths = investigation::paths(repo, directory, &self.selection.paths)?;
@@ -569,6 +797,18 @@ impl DiffArgs {
             .iter()
             .map(|revision| BStr::new(revision.as_slice()))
             .collect::<Vec<_>>();
+        if self.output.name_only || self.output.name_status {
+            let mut rows = repo.combined_paths(BStr::new(&revisions[0]), &parents, &paths)?;
+            request.order.apply(&mut rows, |r| &r.0)?;
+            for (path, codes) in rows {
+                if self.output.name_status {
+                    out.write_all(&codes)?;
+                    out.write_all(if self.output.nul { b"\0" } else { b"\t" })?;
+                }
+                write_entry_path(out, &path, self.output.nul, false)?;
+            }
+            return Ok(Some(0));
+        }
         let patch = repo.combined_tree_diff(
             BStr::new(revisions[0].as_slice()),
             &parents,
@@ -585,9 +825,7 @@ impl DiffArgs {
 
     fn color_moved(
         &self,
-        directory: &Path,
-        repo: Option<&Repository>,
-        overrides: &[OsString],
+        settings: &[rgit_core::store::config_stack::Setting],
     ) -> Result<ColorMoved> {
         if self.output.no_color_moved {
             return Ok(ColorMoved::No);
@@ -595,9 +833,8 @@ impl DiffArgs {
         if let Some(mode) = &self.output.color_moved {
             return Ok(ColorMoved::parse(mode.as_bytes())?);
         }
-        let settings = crate::external_git::settings(directory, repo, overrides)?;
         Ok(
-            match crate::external_git::setting(&settings, b"diff", None, b"colormoved") {
+            match crate::external_git::setting(settings, b"diff", None, b"colormoved") {
                 Some(setting) => {
                     ColorMoved::parse(setting.entry.value.as_deref().unwrap_or(b"true"))?
                 }
@@ -610,9 +847,10 @@ impl DiffArgs {
         &self,
         report: &DiffReport,
         hash: HashKind,
+        repo: Option<&Repository>,
         out: &mut impl Write,
         color: bool,
-        moved: ColorMoved,
+        moved: PatchColor,
     ) -> Result<()> {
         if self.output.check {
             return print_issues(out, report);
@@ -637,6 +875,10 @@ impl DiffArgs {
                 write_entry_path(out, &entry.path, self.output.nul, false)?;
             }
         }
+        let mut ids = repo
+            .filter(|_| self.output.raw)
+            .map(|repo| repo.abbreviations(self.output.abbrev))
+            .transpose()?;
         for row in &report.raw {
             if self.output.raw {
                 let endpoint = |pair: Option<rgit_core::diff_plumbing::DiffEndpoint>| {
@@ -645,13 +887,18 @@ impl DiffArgs {
                     })
                 };
                 let ((old_mode, old), (new_mode, new)) = (endpoint(row.old), endpoint(row.new));
-                let (old, new) = (old.to_string(), new.to_string());
-                let width = self.output.abbrev.unwrap_or(7).clamp(4, old.len());
+                let mut id = |oid: ObjectId| -> Result<String> {
+                    if let Some(ids) = &mut ids {
+                        return Ok(ids.diff_id(oid)?);
+                    }
+                    let full = oid.to_string();
+                    Ok(full[..self.output.abbrev.unwrap_or(7).clamp(4, full.len())].to_owned())
+                };
                 write!(
                     out,
                     ":{old_mode:06o} {new_mode:06o} {} {} ",
-                    &old[..width],
-                    &new[..width]
+                    id(old)?,
+                    id(new)?
                 )?;
             }
             if self.output.raw || self.output.name_status && self.selection.no_index {
@@ -674,7 +921,7 @@ impl DiffArgs {
             .word_diff
             .as_deref()
             .is_some_and(|mode| mode != "none");
-        if self.summaries.stat
+        if self.summaries.stat.is_some()
             || (!self.summaries.shortstat
                 && !self.summaries.numstat
                 && !self.summaries.summary
@@ -692,7 +939,36 @@ impl DiffArgs {
                     color,
                 )?;
             } else {
-                pretty::diff_colored(out, &report.diff, color)?;
+                let params = self
+                    .summaries
+                    .stat
+                    .as_deref()
+                    .unwrap_or("")
+                    .split(',')
+                    .map(|v| {
+                        if v.is_empty() {
+                            Ok(None)
+                        } else {
+                            v.parse::<usize>().map(Some)
+                        }
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                if params.len() > 3 {
+                    return Err("invalid --stat parameters".into());
+                }
+                let limits = pretty::StatLimits {
+                    width: self.summaries.stat_width.or(params[0]),
+                    name: self
+                        .summaries
+                        .stat_name_width
+                        .or(params.get(1).copied().flatten()),
+                    graph: self.summaries.stat_graph_width,
+                    count: self
+                        .summaries
+                        .stat_count
+                        .or(params.get(2).copied().flatten()),
+                };
+                pretty::diff_stat(out, &report.diff, color, limits)?;
             }
         }
         if self.summaries.shortstat {
@@ -726,14 +1002,18 @@ impl DiffArgs {
 /// Git resets the fragment color before a function name and paints the
 /// addition sign separately from the added text. Keep metadata and moved
 /// lines on the shared renderer.
-fn colored_patch(out: &mut impl Write, patch: &[u8], moved: ColorMoved) -> Result<()> {
-    if moved != ColorMoved::No {
-        return Ok(crate::terminal::patch_moved(out, patch, moved)?);
-    }
+#[derive(Clone, Copy)]
+struct PatchColor {
+    mode: ColorMoved,
+    mask: u8,
+}
+
+fn colored_patch(out: &mut impl Write, patch: &[u8], moved: PatchColor) -> Result<()> {
+    let colors = rgit_core::diff_options::moved::classify(patch, moved.mode);
     let mut in_hunk = false;
     let mut start = 0;
     let mut end = 0;
-    for line in patch.split_inclusive(|&byte| byte == b'\n') {
+    for (line, style) in patch.split_inclusive(|&byte| byte == b'\n').zip(colors) {
         let offset = end;
         end += line.len();
         if line.starts_with(b"diff ") {
@@ -760,16 +1040,32 @@ fn colored_patch(out: &mut impl Write, patch: &[u8], moved: ColorMoved) -> Resul
                 out.write_all(title)?;
                 out.write_all(b"\x1b[m")?;
             }
-        } else if let Some(added) = content.strip_prefix(b"+") {
-            crate::terminal::paint(out, Some(b"\x1b[32m"), b"+")?;
-            if !added.is_empty() {
-                crate::terminal::paint(out, Some(b"\x1b[32m"), added)?;
+        } else if let Some((&prefix, body)) = content.split_first() {
+            let (bit, normal): (_, &[u8]) = match prefix {
+                b'+' => (1, b"\x1b[32m"),
+                b'-' => (2, b"\x1b[31m"),
+                _ => (4, b""),
+            };
+            let color = style.map_or(normal, crate::terminal::moved_color);
+            let paint = |out: &mut dyn Write, text: &[u8]| -> io::Result<()> {
+                out.write_all(color)?;
+                out.write_all(text)?;
+                out.write_all(b"\x1b[m")
+            };
+            if moved.mask & bit == 0 {
+                let text = content.strip_suffix(b"\r").unwrap_or(content);
+                paint(out, text)?;
+                out.write_all(&content[text.len()..])?;
+            } else {
+                paint(out, &[prefix])?;
+                let clean = body.trim_ascii_end();
+                if !clean.is_empty() {
+                    paint(out, clean)?;
+                }
+                if clean.len() < body.len() {
+                    crate::terminal::paint(out, Some(b"\x1b[41m"), &body[clean.len()..])?;
+                }
             }
-        } else if content.starts_with(b"-") {
-            crate::terminal::paint(out, Some(b"\x1b[31m"), content)?;
-        } else {
-            out.write_all(content)?;
-            out.write_all(b"\x1b[m")?;
         }
         out.write_all(&line[content.len()..])?;
     }
@@ -1027,13 +1323,16 @@ fn render_word_diff(
         }
         let segments = word_segments(minus, plus, algorithm);
         match mode {
-            WordDiff::Plain => {
+            WordDiff::Plain | WordDiff::Color => {
                 for segment in &segments {
                     match segment {
                         WordSegment::Common(text) => out.extend_from_slice(text),
                         // Markers close at each line break.
                         WordSegment::Removed(text) | WordSegment::Added(text) => {
-                            let (open, close) = if matches!(segment, WordSegment::Removed(_)) {
+                            let removed = matches!(segment, WordSegment::Removed(_));
+                            let (open, close): (&[u8], &[u8]) = if mode == WordDiff::Color {
+                                (if removed { b"\x1b[31m" } else { b"\x1b[32m" }, b"\x1b[m")
+                            } else if removed {
                                 (b"[-", b"-]")
                             } else {
                                 (b"{+", b"+}")
@@ -1089,22 +1388,45 @@ fn render_word_diff(
         minus.clear();
         plus.clear();
     };
+    let header = |out: &mut Vec<u8>, line: &[u8]| {
+        if mode != WordDiff::Color {
+            out.extend_from_slice(line);
+            return;
+        }
+        let content = line.strip_suffix(b"\n").unwrap_or(line);
+        if content.starts_with(b"@@") {
+            let end = content
+                .windows(3)
+                .position(|w| w == b" @@")
+                .map_or(content.len(), |i| i + 3);
+            out.extend_from_slice(b"\x1b[36m");
+            out.extend_from_slice(&content[..end]);
+            if let Some(title) = content[end..].strip_prefix(b" ") {
+                out.extend_from_slice(b"\x1b[m \x1b[m");
+                out.extend_from_slice(title);
+            }
+        } else {
+            out.extend_from_slice(b"\x1b[1m");
+            out.extend_from_slice(content);
+        }
+        out.extend_from_slice(b"\x1b[m\n");
+    };
     for line in patch.split_inclusive(|&byte| byte == b'\n') {
         if line.starts_with(b"diff --git ") {
             flush(&mut out, &mut minus, &mut plus);
             in_hunk = false;
-            out.extend_from_slice(line);
+            header(&mut out, line);
             continue;
         }
         if !in_hunk {
-            out.extend_from_slice(line);
+            header(&mut out, line);
             in_hunk = line.starts_with(b"@@");
             continue;
         }
         match line.first() {
             Some(b'@') => {
                 flush(&mut out, &mut minus, &mut plus);
-                out.extend_from_slice(line);
+                header(&mut out, line);
             }
             Some(b'-') => {
                 minus.extend_from_slice(&line[1..]);
@@ -1123,6 +1445,15 @@ fn render_word_diff(
             Some(b' ') => {
                 flush(&mut out, &mut minus, &mut plus);
                 match mode {
+                    WordDiff::Color => {
+                        let value = line[1..].strip_suffix(b"\n").unwrap_or(&line[1..]);
+                        let value = value.strip_suffix(b"\r").unwrap_or(value);
+                        if !value.is_empty() {
+                            out.extend_from_slice(value);
+                            out.extend_from_slice(b"\x1b[m");
+                        }
+                        out.extend_from_slice(&line[value.len() + 1..]);
+                    }
                     WordDiff::Plain => out.extend_from_slice(&line[1..]),
                     WordDiff::Porcelain => {
                         out.extend_from_slice(line);

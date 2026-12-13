@@ -1159,6 +1159,23 @@ pub fn diff(out: &mut impl Write, changes: &CommitDiff) -> Result<()> {
 }
 
 pub(crate) fn diff_colored(out: &mut impl Write, changes: &CommitDiff, color: bool) -> Result<()> {
+    diff_stat(out, changes, color, StatLimits::default())
+}
+
+#[derive(Default)]
+pub(crate) struct StatLimits {
+    pub width: Option<usize>,
+    pub name: Option<usize>,
+    pub graph: Option<usize>,
+    pub count: Option<usize>,
+}
+
+pub(crate) fn diff_stat(
+    out: &mut impl Write,
+    changes: &CommitDiff,
+    color: bool,
+    limits: StatLimits,
+) -> Result<()> {
     if color {
         terminal::patch(out, &changes.patch)?;
     } else {
@@ -1168,7 +1185,8 @@ pub(crate) fn diff_colored(out: &mut impl Write, changes: &CommitDiff, color: bo
         return Ok(());
     }
     let mut paths = Vec::new();
-    for stat in &changes.stats {
+    let count = limits.count.filter(|&c| c != 0).unwrap_or(usize::MAX);
+    for stat in changes.stats.iter().take(count) {
         let mut path = Vec::new();
         write_entry_path(&mut path, &stat.path, false, false)?;
         path.pop();
@@ -1178,6 +1196,7 @@ pub(crate) fn diff_colored(out: &mut impl Write, changes: &CommitDiff, color: bo
     let num_width = changes
         .stats
         .iter()
+        .take(count)
         .map(|stat| {
             if stat.binary_sizes.is_some() {
                 3
@@ -1187,31 +1206,82 @@ pub(crate) fn diff_colored(out: &mut impl Write, changes: &CommitDiff, color: bo
         })
         .max()
         .unwrap_or(1);
+    let width = limits
+        .width
+        .filter(|&n| n > 0)
+        .unwrap_or(80)
+        .max(num_width + 22);
+    let available = width - num_width - 6;
+    let largest = changes
+        .stats
+        .iter()
+        .take(count)
+        .map(|s| s.insertions + s.deletions)
+        .max()
+        .unwrap_or(0);
+    let graph_limit = limits.graph.filter(|&n| n > 0).unwrap_or(usize::MAX);
+    // Give the graph the space left by short names. For long names
+    // reserve roughly three eighths of the line for the numeric column
+    // and bars, with at least six columns when scaling is necessary.
+    let requested = name_width.min(limits.name.filter(|&n| n > 0).unwrap_or(usize::MAX));
+    let preferred = width - width.saturating_mul(3) / 8;
+    let graph = largest.min(graph_limit);
+    let name_width = if graph <= available.saturating_sub(requested.min(preferred)) {
+        requested.min(available - graph.min(available))
+    } else {
+        requested.min(preferred).min(available - 6)
+    };
+    let cap = (available - name_width).max(1).min(graph_limit);
+    let scale = |lines: usize| {
+        if largest <= cap || lines == 0 {
+            lines
+        } else {
+            1 + lines.saturating_mul(cap - 1) / largest
+        }
+    };
     for (path, stat) in paths.iter().zip(&changes.stats) {
         out.write_all(b" ")?;
-        out.write_all(path)?;
-        write!(out, "{:width$} |", "", width = name_width - path.len())?;
+        let used = if path.len() > name_width {
+            out.write_all(b"...")?;
+            let tail = &path[path.len() - name_width.saturating_sub(3)..];
+            let suffix = tail
+                .iter()
+                .position(|&b| b == b'/')
+                .map_or(tail, |i| &tail[i..]);
+            out.write_all(suffix)?;
+            3 + suffix.len()
+        } else {
+            out.write_all(path)?;
+            path.len()
+        };
+        write!(
+            out,
+            "{:width$} |",
+            "",
+            width = name_width.saturating_sub(used)
+        )?;
         if let Some((old, new)) = stat.binary_sizes {
             writeln!(out, " Bin {old} -> {new} bytes")?;
         } else {
             let count = stat.insertions + stat.deletions;
             write!(out, " {count:>num_width$}")?;
             if count != 0 {
-                let cap = 80usize.saturating_sub(name_width + num_width + 5).max(2);
-                let plus = if count <= cap {
-                    stat.insertions
+                // Round the smaller side first and preserve both signs.
+                let bars = scale(count);
+                let smaller = scale(stat.insertions.min(stat.deletions));
+                let larger = bars.saturating_sub(smaller).max(1);
+                let (plus, minus) = if stat.insertions >= stat.deletions {
+                    (larger, smaller)
                 } else {
-                    (stat.insertions * cap / count).max(usize::from(stat.insertions != 0))
-                };
-                let minus = if count <= cap {
-                    stat.deletions
-                } else {
-                    (cap - plus).max(usize::from(stat.deletions != 0))
+                    (smaller, larger)
                 };
                 write!(out, " {}{}", "+".repeat(plus), "-".repeat(minus))?;
             }
             out.write_all(b"\n")?;
         }
+    }
+    if changes.stats.len() > count {
+        writeln!(out, " ...")?;
     }
     shortstat(out, &changes.stats)
 }
