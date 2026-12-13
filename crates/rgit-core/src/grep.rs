@@ -23,7 +23,16 @@ pub enum Source {
     Untracked,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Binary {
+    Report,
+    Text,
+    Skip,
+}
+
 pub struct Query<'a> {
+    pub binary: Binary,
+    pub threads: usize,
     pub recurse_submodules: bool,
     pub patterns: &'a [Vec<u8>],
     pub fixed: bool,
@@ -311,55 +320,31 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
                 "grep input exceeds file size limit",
             ));
         }
-        let binary = data.contains(&0);
+        let binary = self.query.binary != Binary::Text && data[..data.len().min(8000)].contains(&0);
+        if binary && self.query.binary == Binary::Skip {
+            return Ok(());
+        }
         let mut spans = Vec::<(usize, usize)>::new();
-        let mut hits = Vec::new();
-        let mut count = 0;
-        let mut folded = Vec::new();
-        let mut states = Vec::new();
-        for (index, line) in lines(&data).enumerate() {
-            let line = if self.query.ignore_case {
-                folded.clear();
-                folded.extend(line.iter().map(u8::to_ascii_lowercase));
-                folded.as_slice()
+        let hits = matches_in_file(self.query, &self.patterns, &data, binary, &mut self.budget)?;
+        let count = hits.count;
+        for &index in &hits.indices {
+            let start = index.saturating_sub(self.query.before);
+            let end = index.saturating_add(self.query.after);
+            if let Some(last) = spans
+                .last_mut()
+                .filter(|last| start <= last.1.saturating_add(1))
+            {
+                last.1 = end;
             } else {
-                line
-            };
-            let mut selected = false;
-            for pattern in &self.patterns {
-                if pattern.matches_word(line, &mut states, &mut self.budget, self.query.word)? {
-                    selected = true;
-                    break;
-                }
-            }
-            if selected == self.query.invert {
-                continue;
-            }
-            count += 1;
-            if self.query.without_match {
-                return Ok(());
-            }
-            if !(self.query.summary || binary) {
-                charge(&mut self.budget, size_of::<usize>())?;
-                hits.push(index);
-                let start = index.saturating_sub(self.query.before);
-                let end = index.saturating_add(self.query.after);
-                if let Some(last) = spans
-                    .last_mut()
-                    .filter(|last| start <= last.1.saturating_add(1))
-                {
-                    last.1 = end;
-                } else {
-                    charge(&mut self.budget, size_of::<(usize, usize)>())?;
-                    spans.push((start, end));
-                }
+                charge(&mut self.budget, size_of::<(usize, usize)>())?;
+                spans.push((start, end));
             }
         }
         if (count == 0) != self.query.without_match {
             return Ok(());
         }
         let mut spans = spans.into_iter().peekable();
-        let mut hits = hits.into_iter().peekable();
+        let mut hits = hits.indices.into_iter().peekable();
         let mut selected_lines = Vec::new();
         for (index, bytes) in lines(&data).enumerate() {
             while spans.peek().is_some_and(|&(_, end)| end < index) {
@@ -390,6 +375,113 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
         self.found = true;
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct Hits {
+    indices: Vec<usize>,
+    count: usize,
+    lines: usize,
+}
+
+fn scan(
+    query: &Query,
+    patterns: &[Pattern],
+    data: &[u8],
+    binary: bool,
+    budget: &mut usize,
+) -> Result<Hits, Error> {
+    let mut hits = Hits::default();
+    let mut folded = Vec::new();
+    let mut states = Vec::new();
+    for (index, line) in lines(data).enumerate() {
+        hits.lines += 1;
+        let line = if query.ignore_case {
+            folded.clear();
+            folded.extend(line.iter().map(u8::to_ascii_lowercase));
+            folded.as_slice()
+        } else {
+            line
+        };
+        let mut selected = false;
+        for pattern in patterns {
+            if pattern.matches_word(line, &mut states, budget, query.word)? {
+                selected = true;
+                break;
+            }
+        }
+        if selected != query.invert {
+            hits.count += 1;
+            if query.without_match {
+                break;
+            }
+            if !(query.summary || binary) {
+                charge(budget, size_of::<usize>())?;
+                hits.indices.push(index);
+            }
+        }
+    }
+    Ok(hits)
+}
+
+// Split only at line boundaries. Join in file order before coalescing
+// context so a match near a worker boundary sees both neighboring lines.
+fn matches_in_file(
+    query: &Query,
+    patterns: &[Pattern],
+    data: &[u8],
+    binary: bool,
+    budget: &mut usize,
+) -> Result<Hits, Error> {
+    const BLOCK: usize = 256 * 1024;
+    if data.len() < 2 * BLOCK || query.threads == 1 || query.without_match {
+        return scan(query, patterns, data, binary, budget);
+    }
+    let threads = if query.threads == 0 {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    } else {
+        query.threads
+    };
+    let workers = threads.min(4).min(data.len() / BLOCK);
+    if workers == 1 {
+        return scan(query, patterns, data, binary, budget);
+    }
+    let width = data.len().div_ceil(workers);
+    let initial = *budget;
+    std::thread::scope(|scope| {
+        let mut pending = Vec::new();
+        let mut rest = data;
+        while rest.len() > width {
+            let Some(offset) = rest[width..].iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            let (part, tail) = rest.split_at(width + offset + 1);
+            rest = tail;
+            pending.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut remaining = initial;
+                let hits = scan(query, patterns, part, binary, &mut remaining)?;
+                Ok::<_, Error>((hits, initial - remaining))
+            })?);
+        }
+        let tail = scan(query, patterns, rest, binary, budget)?;
+        let mut result = Hits::default();
+        let mut append = |hits: Hits| {
+            result
+                .indices
+                .extend(hits.indices.into_iter().map(|i| i + result.lines));
+            result.lines += hits.lines;
+            result.count += hits.count;
+        };
+        for worker in pending {
+            let (hits, work) = worker
+                .join()
+                .map_err(|_| Error::UnsupportedCapability("grep worker failed"))??;
+            charge(budget, work)?;
+            append(hits);
+        }
+        append(tail);
+        Ok(result)
+    })
 }
 
 fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {

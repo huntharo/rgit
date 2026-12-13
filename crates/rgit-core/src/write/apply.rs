@@ -109,6 +109,10 @@ impl Repository {
                 "interactive patches require regular files",
             ));
         }
+        if report.raw.is_empty() {
+            writeln!(output, "No changes.")?;
+            return Ok(());
+        }
         let patches = crate::patch_exchange::parse(&report.diff.patch, 1, reverse)?;
         let patches = crate::patch_exchange::select(patches, input, output)?;
         if patches.is_empty() {
@@ -313,7 +317,8 @@ impl PatchPlan {
         snapshot.confirm(&local.git)?;
         let mut decoded = snapshot.decode(local)?;
         let mut intents = BTreeSet::new();
-        if matches!(target, ApplyTarget::Intent) {
+        let interactive_index = expected.is_some() && matches!(target, ApplyTarget::Index);
+        if matches!(target, ApplyTarget::Intent) || interactive_index {
             for entry in &mut decoded.entries {
                 if entry.intent_to_add {
                     intents.insert(entry.path.clone());
@@ -327,6 +332,15 @@ impl PatchPlan {
             .flat_map(|p| p.old.iter().chain(p.new.iter()))
             .cloned()
             .collect();
+        // The interactive diff treats intent-to-add as absent. Only replace
+        // placeholders for selected paths, preserving all other intent bits.
+        if interactive_index {
+            for path in &paths {
+                if intents.remove(path) {
+                    staged.remove(path);
+                }
+            }
+        }
         validate_names(local, paths.iter().map(Vec::as_slice))?;
         let db = local.store.object_database()?;
         let rules = worktree
@@ -394,19 +408,41 @@ impl PatchPlan {
         }
 
         let mut after = source.clone();
+        // Renames within one diff can form cycles. Displace an occupied
+        // destination only when a later move will consume that preimage.
+        // Ordinary edits still read the previous hunk's result.
+        let rename = |p: &FilePatch| p.old.is_some() && p.new.is_some() && p.old != p.new;
+        let mut pending: BTreeSet<_> = patches
+            .iter()
+            .filter(|p| rename(p))
+            .filter_map(|p| p.old.as_ref())
+            .collect();
+        let mut displaced = Tree::new();
         for patch in patches {
             let old = patch
                 .old
                 .as_ref()
-                .map(|path| after.get(path).copied().ok_or_else(|| changed(path)))
+                .map(|path| {
+                    if rename(patch) {
+                        pending.remove(path);
+                        if let Some(leaf) = displaced.remove(path) {
+                            return Ok(leaf);
+                        }
+                    }
+                    after.remove(path).ok_or_else(|| changed(path))
+                })
                 .transpose()?;
+            if rename(patch)
+                && let Some(to) = &patch.new
+                && let Some(leaf) = after.remove(to)
+                && (!pending.contains(to) || displaced.insert(to.clone(), leaf).is_some())
+            {
+                return Err(crate::patch_exchange::mismatch(to));
+            }
             if let Some(old) = old
                 && patch.old_mode.is_some_and(|mode| old.mode != mode)
             {
                 return Err(changed(patch.old.as_deref().unwrap_or_default()));
-            }
-            if let Some(path) = patch.old.as_ref() {
-                after.remove(path);
             }
             let name = patch
                 .new
@@ -509,6 +545,9 @@ impl PatchPlan {
                 return Err(changed(name));
             }
         }
+        if let Some((path, _)) = displaced.first_key_value() {
+            return Err(changed(path));
+        }
         let mut index_tree = staged.clone();
         for path in &paths {
             index_tree.remove(path);
@@ -523,12 +562,13 @@ impl PatchPlan {
             index_bytes
                 .as_ref()
                 .map(|bytes| (Some(bytes.clone()), bytes.clone()))
-        } else if matches!(target, ApplyTarget::Intent) {
+        } else if matches!(target, ApplyTarget::Intent) || !intents.is_empty() {
+            let intent_only = matches!(target, ApplyTarget::Intent);
             // Only creations get an empty-blob placeholder. Existing tracked
             // files retain their original index contents, even when edited.
             let empty = hash_object(hash, ObjectKind::Blob, b"")?.oid();
             for (path, leaf) in &after {
-                if !source.contains_key(path) && !staged.contains_key(path) {
+                if intent_only && !source.contains_key(path) && !staged.contains_key(path) {
                     staged.insert(
                         path.clone(),
                         Leaf {
@@ -539,9 +579,14 @@ impl PatchPlan {
                     intents.insert(path.clone());
                 }
             }
-            validate_names(local, staged.keys().map(Vec::as_slice))?;
-            put_blob(&mut blobs, &mut bytes, empty, Vec::new())?;
-            let entries = staged
+            let result = if intent_only {
+                put_blob(&mut blobs, &mut bytes, empty, Vec::new())?;
+                &staged
+            } else {
+                &index_tree
+            };
+            validate_names(local, result.keys().map(Vec::as_slice))?;
+            let entries = result
                 .iter()
                 .map(|(path, leaf)| {
                     let mut row = entry(path, *leaf);

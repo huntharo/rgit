@@ -35,6 +35,7 @@ mod external_ssh;
 mod fast_io;
 mod global;
 mod history_cli;
+mod interactive;
 mod investigation;
 mod log_graph;
 mod maintenance;
@@ -102,6 +103,7 @@ struct CliOptions {
     icase_pathspecs: bool,
 }
 
+const COMMAND_SIZE_BUDGET: usize = if cfg!(windows) { 32 } else { 24 };
 const CLI_SIZE_BUDGET: usize = if cfg!(windows) { 112 } else { 104 };
 
 // Split clap’s generated builders by command family. Defer the top-level
@@ -520,6 +522,20 @@ struct ResetArgs {
 
 #[derive(Args)]
 struct CommitArgs {
+    // Build the selection and message arguments in separate clap frames.
+    #[command(flatten)]
+    options: Box<CommitOptions>,
+    #[command(flatten)]
+    input: Box<commit_cli::Input>,
+    #[arg(long)]
+    allow_empty: bool,
+    #[arg(short = 'q', long)]
+    quiet: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CommitOptions {
     #[command(flatten)]
     file: PathspecFile,
     #[arg(short = 'i', long, conflicts_with = "only")]
@@ -545,12 +561,6 @@ struct CommitArgs {
     messages: Vec<OsString>,
     #[arg(long)]
     amend: bool,
-    #[command(flatten)]
-    input: commit_cli::Input,
-    #[arg(long)]
-    allow_empty: bool,
-    #[arg(short = 'q', long)]
-    quiet: bool,
 }
 
 #[derive(Args)]
@@ -1216,7 +1226,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                         }
                     }
                 }
-                Some(ref name) if matches!(name.as_str(), "diff" | "diff-tree") => {
+                Some(ref name) if matches!(name.as_str(), "diff" | "diff-tree" | "status") => {
                     if name == "diff"
                         && let Some(value) = text
                             .strip_prefix("-U")
@@ -1361,6 +1371,7 @@ fn normalize_format_patch(args: Vec<OsString>) -> Vec<OsString> {
 }
 
 fn main() -> ExitCode {
+    const { assert!(std::mem::size_of::<Command>() <= COMMAND_SIZE_BUDGET) }
     const { assert!(std::mem::size_of::<Cli>() <= CLI_SIZE_BUDGET) }
     let result = dispatch();
     if std::env::var_os("RGIT_TRANSPORT_TELEMETRY").is_some() {
@@ -1528,8 +1539,14 @@ fn dispatch_args(mut argv: Vec<OsString>) -> Result<u8> {
         {
             external_git::admit_repository(&directory, &cli.options.config_overrides)?;
         }
-        if let Command::Diff(args) = &mut cli.command {
-            args.path_separator = argv.iter().any(|arg| arg == "--");
+        let separator = argv.iter().any(|arg| arg == "--");
+        match &mut cli.command {
+            Command::Diff(args) => args.path_separator = separator,
+            Command::RevList(args) => args.path_separator = separator,
+            Command::History(history_cli::HistoryCommand::Log(args)) => {
+                args.path_separator = separator
+            }
+            _ => {}
         }
         let Command::External(args) = &cli.command else {
             return run_with_pager(cli, &subcommand);
@@ -2583,23 +2600,37 @@ fn run_command(
         }
         Command::Workflow(WorkflowCommand::Add(args)) => {
             let ergonomics_cli::AddArgs {
+                mode,
+                options,
+                file,
+                dry_run,
+                paths,
+            } = *args;
+            let ergonomics_cli::AddMode {
                 intent_to_add,
                 no_warn_embedded_repo,
-                chmod,
-                resolved,
-                ignore_errors,
-                no_ignore_errors,
-                verbose,
-                paths,
+                patch,
+                interactive,
                 update,
                 all,
                 force,
+            } = mode;
+            let ergonomics_cli::AddOptions {
                 renormalize,
-                patch,
-                file,
-                dry_run,
-            } = *args;
-            let paths = file.read(&directory, &paths, patch.then_some("--interactive/--patch"))?;
+                chmod,
+                resolved,
+                verbose,
+                ignore_errors,
+                no_ignore_errors,
+            } = *options;
+            let paths = file.read(
+                &directory,
+                &paths,
+                (patch || interactive).then_some("--interactive/--patch"),
+            )?;
+            if interactive && !patch {
+                return interactive::add(&repo, &directory, &paths, out);
+            }
             if !resolved && !patch && paths.is_empty() && !update && !all {
                 writeln!(err, "Nothing specified, nothing added.")?;
                 let settings = external_git::settings(&directory, Some(&repo), overrides)?;
@@ -2734,6 +2765,12 @@ fn run_command(
         }
         Command::Workflow(WorkflowCommand::Commit(args)) => {
             let CommitArgs {
+                options,
+                input,
+                allow_empty,
+                quiet,
+            } = *args;
+            let CommitOptions {
                 file,
                 paths,
                 include,
@@ -2747,10 +2784,7 @@ fn run_command(
                 squash,
                 messages,
                 amend,
-                input,
-                allow_empty,
-                quiet,
-            } = *args;
+            } = *options;
             let conflict = if all {
                 Some("-a")
             } else if patch || interactive {
@@ -3197,7 +3231,7 @@ fn run_local(
                 return Ok(Some(0));
             }
             let hook = CheckoutHook::new(&repo, directory, overrides)?;
-            let branch = ergonomics_cli::checkout(args, directory, &repo, &paths)?;
+            let branch = ergonomics_cli::checkout(args, directory, &repo, &paths, out)?;
             return hook.finish(&repo, branch).map(Some);
         }
         Command::Switch(args) => {
@@ -3251,9 +3285,12 @@ fn run_local(
             };
             let discovered = Repository::discover_history(directory)?;
             let hook = CheckoutHook::new(&discovered, directory, overrides)?;
-            repo.switch_with_options(request, options)?;
-            if let Some(branch) = orphan {
-                eprintln!("Switched to a new branch '{}'", branch.to_string_lossy());
+            if repo.switch_requested(request, options)? {
+                if let Some(branch) = orphan {
+                    eprintln!("Switched to a new branch '{}'", branch.to_string_lossy());
+                } else if !discard_changes {
+                    write_carried_changes(&discovered, out)?;
+                }
             }
             return hook.finish(&discovered, true).map(Some);
         }
@@ -3385,6 +3422,28 @@ fn reset_arguments<'a>(
         }
     }
     Ok((first, rest))
+}
+
+fn write_carried_changes(repo: &Repository, out: &mut impl Write) -> Result<()> {
+    // Include tracked submodules and avoid a scan of untracked files.
+    let report = repo.status_report(rgit_core::StatusOptions {
+        untracked: rgit_core::UntrackedMode::None,
+        ..Default::default()
+    })?;
+    for change in report.tracked {
+        let status = if change.stages.is_some() {
+            b'U'
+        } else if change.entry.index == b'A' && change.entry.worktree == b'D' {
+            continue;
+        } else if change.entry.index == b'A' || change.entry.worktree == b' ' {
+            change.entry.index
+        } else {
+            change.entry.worktree
+        };
+        out.write_all(&[status, b'\t'])?;
+        write_entry_path(out, &change.entry.path, false, false)?;
+    }
+    Ok(())
 }
 
 struct CheckoutHook {
@@ -3815,7 +3874,7 @@ fn write_quoted_path(
     path: &[u8],
     nul: bool,
     quote_space: bool,
-) -> Result<()> {
+) -> io::Result<()> {
     if nul {
         out.write_all(path)?;
         return Ok(());
@@ -5172,11 +5231,7 @@ mod tests {
     fn parsed_commands_fit_their_size_budgets() {
         for (name, bytes, limit) in [
             ("Cli", size_of::<Cli>(), CLI_SIZE_BUDGET),
-            (
-                "Command",
-                size_of::<Command>(),
-                if cfg!(windows) { 32 } else { 24 },
-            ),
+            ("Command", size_of::<Command>(), COMMAND_SIZE_BUDGET),
             ("RevList", size_of::<history_cli::RevList>(), 224),
             ("RevList arguments", size_of::<query_cli::RevList>(), 112),
             (
@@ -5278,6 +5333,10 @@ mod tests {
             ));
             for args in [
                 &["rgit", "status", "--porcelain=v2", "-z"][..],
+                &["rgit", "status", "--find-renames=75%", "--ignored=matching"],
+                &["rgit", "commit", "-vv", "--cleanup=strip", "-c", "HEAD"],
+                &["rgit", "add", "-i", "--", "tracked"],
+                &["rgit", "clean", "-id", "-e", "keep"],
                 &["rgit", "column", "--mode=row,dense", "--width=48"],
                 &["rgit", "rebase", "--no-verify", "trunk"],
                 &["rgit", "refs", "exists", "refs/heads/main"],

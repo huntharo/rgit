@@ -473,6 +473,21 @@ impl Repository {
             .map_or((bytes, None), |offset| {
                 (&bytes[..offset], Some(&bytes[offset + 1..]))
             });
+        if base.is_empty()
+            && let Some(spec) = path
+        {
+            let (stage, path) = match spec {
+                [digit @ b'0'..=b'3', b':', rest @ ..] => (*digit - b'0', rest),
+                _ => (0, spec),
+            };
+            let index = self.read_index_view(&self.git_dir_anchor()?)?;
+            let start = index.lower_bound(path);
+            return (start..start + 4)
+                .filter_map(|pos| index.get(pos))
+                .find(|row| row.path == path && row.stage == stage)
+                .map(|row| row.id)
+                .ok_or_else(|| Error::MissingDiffPath(path.to_vec()));
+        }
         let oid = self.inner.resolve(base)?;
         let Some(path) = path else {
             return Ok(oid.into());

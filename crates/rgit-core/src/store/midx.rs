@@ -383,7 +383,36 @@ impl Midx {
         hash: HashKind,
         packs: &PackInventory,
     ) -> Result<(), Error> {
+        Self::validate_layers(std::slice::from_ref(self), hash, packs)
+    }
+
+    pub(super) fn validate_layers(
+        layers: &[Self],
+        hash: HashKind,
+        packs: &PackInventory,
+    ) -> Result<(), Error> {
         let mut indexed_ids = BTreeSet::new();
+        for layer in layers {
+            layer.validate_locations(hash, packs, &mut indexed_ids)?;
+        }
+        // Later packs may repeat objects already covered by an older layer.
+        for name in layers.iter().flat_map(|layer| &layer.names) {
+            let rows = packs
+                .get(name)
+                .ok_or(Error::Malformed("MIDX pack has no index"))?;
+            if rows.keys().any(|id| !indexed_ids.contains(id)) {
+                return Err(Error::Malformed("object absent from MIDX"));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_locations(
+        &self,
+        hash: HashKind,
+        packs: &PackInventory,
+        indexed_ids: &mut BTreeSet<Oid>,
+    ) -> Result<(), Error> {
         let selected = self.raw[self.oids.clone()].chunks_exact(hash.byte_len());
         for (row, id) in selected.enumerate() {
             let (slot, offset) = self.location(row)?;
@@ -392,14 +421,6 @@ impl Midx {
                 return Err(Error::Malformed("MIDX disagrees with pack index"));
             }
             indexed_ids.insert(id);
-        }
-        for name in &self.names {
-            let rows = packs
-                .get(name)
-                .ok_or(Error::Malformed("MIDX pack has no index"))?;
-            if rows.keys().any(|id| !indexed_ids.contains(id)) {
-                return Err(Error::Malformed("object absent from MIDX"));
-            }
         }
         Ok(())
     }

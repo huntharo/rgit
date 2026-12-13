@@ -366,7 +366,15 @@ enum Occurrences {
     },
 }
 
-enum ChangeFilter {
+#[derive(Clone, Copy, Default)]
+pub struct PickaxeOptions<'a> {
+    pub needle: Option<&'a [u8]>,
+    pub regex: bool,
+    pub lines: Option<&'a [u8]>,
+    pub all: bool,
+}
+
+pub(crate) enum ChangeFilter {
     Count(Pickaxe),
     Lines {
         pattern: Pattern,
@@ -446,13 +454,19 @@ impl Pickaxe {
             return Ok(count);
         }
         let data = diff_blob(objects, entry)?.data;
+        let count = self.count_bytes(&data)?;
+        self.counts.insert(entry.id, count);
+        Ok(count)
+    }
+
+    fn count_bytes(&mut self, data: &[u8]) -> Result<usize, Error> {
         track_blob_bytes(&mut self.bytes, data.len())?;
         let count = match &mut self.pattern {
             Occurrences::Regex {
                 pattern,
                 fold,
                 work,
-            } => pattern.count(&data, *fold, work)?,
+            } => pattern.count(data, *fold, work)?,
             Occurrences::Literal {
                 needle,
                 prefix,
@@ -460,7 +474,7 @@ impl Pickaxe {
             } => {
                 let mut matched = 0;
                 let mut count = 0;
-                for byte in data {
+                for &byte in data {
                     let byte = if *fold {
                         byte.to_ascii_lowercase()
                     } else {
@@ -478,15 +492,25 @@ impl Pickaxe {
                 count
             }
         };
-        self.counts.insert(entry.id, count);
         Ok(count)
     }
 }
 
 impl ChangeFilter {
     fn compile(options: &HistoryOptions<'_>) -> Result<Option<Self>, Error> {
-        let fold = options.filters.ignore_case;
-        if let Some(expression) = options.pickaxe_lines {
+        Self::new(
+            PickaxeOptions {
+                needle: options.pickaxe,
+                regex: options.pickaxe_regex,
+                lines: options.pickaxe_lines,
+                all: options.pickaxe_all,
+            },
+            options.filters.ignore_case,
+        )
+    }
+
+    pub(crate) fn new(options: PickaxeOptions<'_>, fold: bool) -> Result<Option<Self>, Error> {
+        if let Some(expression) = options.lines {
             return Ok(Some(Self::Lines {
                 pattern: Pattern::Extended(Regex::compile(expression, fold)?),
                 work: PICKAXE_WORK_LIMIT,
@@ -496,9 +520,9 @@ impl ChangeFilter {
             }));
         }
         options
-            .pickaxe
+            .needle
             .map(|needle| {
-                if options.pickaxe_regex {
+                if options.regex {
                     if needle.is_empty() {
                         return Err(Error::UnsupportedCapability(
                             "pickaxe requires a nonempty string",
@@ -548,13 +572,7 @@ impl ChangeFilter {
         let new = row.after.as_ref();
         match self {
             Self::Count(pickaxe) => pickaxe.matches(objects, old, new),
-            Self::Lines {
-                pattern,
-                work,
-                bytes,
-                states,
-                folded,
-            } => {
+            Self::Lines { .. } => {
                 if old.map(|entry| entry.id) == new.map(|entry| entry.id) {
                     return Ok(false);
                 }
@@ -566,14 +584,34 @@ impl ChangeFilter {
                         .map(Option::unwrap_or_default)
                 };
                 let (old, new) = (data(old)?, data(new)?);
+                self.matches_bytes(&old, &new, &ContentDiff::default())
+            }
+        }
+    }
+
+    pub(crate) fn matches_bytes(
+        &mut self,
+        old: &[u8],
+        new: &[u8],
+        content: &ContentDiff,
+    ) -> Result<bool, Error> {
+        match self {
+            Self::Count(pickaxe) => Ok(pickaxe.count_bytes(old)? != pickaxe.count_bytes(new)?),
+            Self::Lines {
+                pattern,
+                work,
+                bytes,
+                states,
+                folded,
+            } => {
                 track_blob_bytes(bytes, old.len().saturating_add(new.len()))?;
-                if !is_binary(&old, &new) {
+                if !is_binary(old, new) {
                     let diff = TextChanges::new(
-                        &old,
-                        &new,
+                        old,
+                        new,
                         &ContentDiff {
                             context: 0,
-                            ..ContentDiff::default()
+                            ..*content
                         },
                     );
                     for line in diff.changed_lines() {

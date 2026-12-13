@@ -67,6 +67,8 @@ pub enum IndexEdit<'a> {
 
 #[derive(Default)]
 pub struct UpdateIndexOptions {
+    /// Re-read only stage-zero entries that differ from HEAD and match the pathspecs.
+    pub again: Option<Vec<Vec<u8>>>,
     pub add: bool,
     pub remove: bool,
     pub version: Option<u8>,
@@ -539,6 +541,7 @@ impl Repository {
         options: UpdateIndexOptions,
     ) -> Result<(), Error> {
         if edits.is_empty()
+            && options.again.is_none()
             && options.version.is_none()
             && options.split == crate::SplitRequest::Config
             && options.untracked == crate::UntrackedRequest::Config
@@ -554,6 +557,38 @@ impl Repository {
         let anchors = RefAnchors::open(self)?;
         let local = local(self, &anchors)?;
         let (snapshot, mut state) = snapshot(self, &anchors.git)?;
+        // Select from the same snapshot that publication will compare under index.lock.
+        let selected;
+        let reupdate;
+        let edits = if let Some(paths) = &options.again {
+            if !edits.is_empty() {
+                return Err(Error::UnsupportedCapability("explicit edits with --again"));
+            }
+            let head = to_tree(self.head_entries(&anchors.git, &anchors.common)?);
+            let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
+            let mut changed = Vec::new();
+            for row in &state.entries {
+                if row.stage == 0
+                    && head
+                        .get(&row.path)
+                        .is_none_or(|old| old.oid != row.id.oid() || old.mode != row.mode)
+                    && specs.is_match(&row.path)?
+                {
+                    changed.push(row.path.clone());
+                }
+            }
+            selected = changed;
+            reupdate = selected
+                .iter()
+                .map(|path| IndexEdit::Worktree {
+                    path,
+                    executable: None,
+                })
+                .collect::<Vec<_>>();
+            reupdate.as_slice()
+        } else {
+            edits
+        };
         let mut inspected = entries(&state);
         let mut working = BTreeSet::new();
         for edit in edits {
@@ -662,6 +697,9 @@ impl Repository {
                 IndexEdit::Worktree { path, executable } => {
                     let previous = rows.get(&(path.to_vec(), 0));
                     if previous.is_some_and(|row| row.skip_worktree) {
+                        if options.remove {
+                            remove_path(&mut rows, path);
+                        }
                         continue;
                     }
                     let wt = local.workdir()?;

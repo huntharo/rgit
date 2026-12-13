@@ -381,21 +381,22 @@ impl crate::Repository {
                 data.push(crate::diff::diff_blob(&mut objects, side)?.data);
             }
             let result_data = crate::diff::diff_blob(&mut objects, current)?.data;
-            if data
+            let binary = data
                 .iter()
-                .any(|side| crate::diff_options::is_binary(side, &result_data))
-            {
-                return Err(crate::Error::UnsupportedCapability("binary combined diff"));
-            }
+                .any(|side| content.is_binary(side, &result_data));
             let combined_sides: Vec<_> = data.iter().map(|data| CombinedSide { data }).collect();
-            let hunks = combined_hunks(
-                &combined_sides,
-                &result_data,
-                dense,
-                content.context,
-                algorithm,
-            );
-            if dense && hunks.is_empty() {
+            let hunks = if binary {
+                Vec::new()
+            } else {
+                combined_hunks(
+                    &combined_sides,
+                    &result_data,
+                    dense,
+                    content.context,
+                    algorithm,
+                )
+            };
+            if dense && !binary && hunks.is_empty() {
                 continue;
             }
             out.extend_from_slice(if dense {
@@ -420,6 +421,10 @@ impl crate::Repository {
                     .collect::<Vec<_>>()
                     .join(",");
                 writeln!(out, "mode {modes}..{:06o}", current.mode)?;
+            }
+            if binary {
+                out.extend_from_slice(b"Binary files differ\n");
+                continue;
             }
             out.extend_from_slice(b"--- a/");
             out.extend_from_slice(path);

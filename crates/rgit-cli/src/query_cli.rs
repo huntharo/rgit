@@ -526,6 +526,30 @@ pub(crate) fn object_filter(specs: &[String]) -> Result<Option<ObjectFilter>> {
     })
 }
 
+/// Without a separator the first existing non-revision starts the path list.
+/// Do not apply this to revisions read from stdin or expanded ref selectors.
+pub(crate) fn revision_count(
+    repo: &Repository,
+    directory: &Path,
+    args: &[OsString],
+) -> Result<usize> {
+    for (i, arg) in args.iter().enumerate() {
+        let name = os_bytes(arg)?;
+        if !repo.revision_path_exists(directory, name)? {
+            continue;
+        }
+        match repo.resolve(name) {
+            Ok(_) => return Err(format!("ambiguous argument '{name}': both revision and filename\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'").into()),
+            Err(rgit_core::Error::Store(cause))
+                if matches!(cause.as_ref(), rgit_core::store::Error::MissingRef(_) | rgit_core::store::Error::InvalidRef(_)) => {
+                    return Ok(i);
+                }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(args.len())
+}
+
 fn rev_list(
     repo: &Repository,
     directory: &Path,
@@ -544,7 +568,17 @@ fn rev_list(
     if args.inputs.is_empty() && !args.object_walk.bisect {
         return Err("rev-list needs at least one revision or ref selector".into());
     }
-    let Some(roots) = selectors::roots(repo, directory, overrides, args)? else {
+    let count = if args.path_separator {
+        args.revisions.len()
+    } else {
+        revision_count(repo, directory, &args.revisions)?
+    };
+    let paths = if args.path_separator {
+        args.paths.as_slice()
+    } else {
+        &args.revisions[count..]
+    };
+    let Some(roots) = selectors::roots(repo, directory, overrides, args, count)? else {
         return Ok(129);
     };
     let objects = args.objects || walk.objects_edge;
@@ -665,13 +699,13 @@ fn rev_list(
         ..RevListOptions::default()
     };
     args.parents.apply(&mut options);
-    if !args.paths.is_empty() {
+    if !paths.is_empty() {
         let prefix = if repo.is_bare() {
             Vec::new()
         } else {
             crate::worktree_prefix(repo, directory)?
         };
-        options.paths = crate::pathspec_arguments(repo, &prefix, &args.paths)?;
+        options.paths = crate::pathspec_arguments(repo, &prefix, paths)?;
     }
     let revisions: Vec<_> = roots.iter().map(BStr::new).collect();
     let limits = GraphLimits::default();

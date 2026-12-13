@@ -199,8 +199,11 @@ whitespace attributes and exact warning text for every combination are
 outside this matrix.
 
 Paths are decoded and checked before stripping components. `--directory`
-prefixes the stripped paths. Rgit refuses unsafe components, symlinked
-parents (also with `--index`), unsupported conversions and occupied destinations.
+prefixes the stripped paths. Reports and writes both restrict patches to the
+current worktree subdirectory. Rename cycles exchange original images, even
+when each destination is another move's source. Rgit refuses unsafe components,
+symlinked parents (also with `--index`), unsupported conversions and other
+occupied destinations.
 An unmatched text hunk or binary preimage exits 1. Some other refusals exit
 128 where Git exits 1. `-N` records new paths as intent-to-add unless
 `--index` or `--cached` selects ordinary staging.
@@ -243,11 +246,17 @@ index if the commit was published, or retries staging when HEAD still holds
 the expected old value. Recovery compares the observed images to the journal
 and refuses unrelated edits. After a process interruption, remove stale locks
 only after confirming their owner has exited. Reftable checkout covers main
-and linked worktrees. The checkout CLI uses silent success output and
-[pathspecs](#pathspecs). Explicit ignored add operands refuse the
-whole command.
+and linked worktrees. Checkout and switch report tracked edits carried to
+the destination as a status letter and path. Path checkout accepts
+[pathspecs](#pathspecs). Explicit ignored add operands refuse the whole
+command.
 
 ## Log, tag verification and status boundaries (PWR-664)
+
+Without `--`, `log` and `rev-list` treat an existing worktree path that
+does not resolve as a revision as the start of the path list. A name that
+resolves both ways requires a separator. Use `log name --` for the revision
+or `log -- name` for the path.
 
 `log` accepts `--topo-order`, `--date-order` and `--author-date-order`.
 The date orders select the newest ready commit after its children.
@@ -348,6 +357,9 @@ signature contract.
 | `bundle create [--version=<n>] <file> <revisions>...`, `bundle verify [-q] <file>`, `bundle list-heads\|unbundle <file> [<refname>...]` | Exchange v2 SHA-1 and v3 SHA-1 or SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `A..B` and excluded commits spelled `^base`. Verification checks the declared object format, prerequisite commits, pack checksum, delta bases and object links. Unbundle installs objects through quarantine without updating refs. Ref operands filter the printed advertisements by their full names. |
 | `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] [--worktree-attributes] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees, omitting `export-ignore` paths and expanding `export-subst` placeholders. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
 | `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
+
+Numeric `blame -L` ranges also accept `start,+count` and `start,-count`.
+Both count the starting line. The latter walks toward the start of the file.
 
 `blame --reverse A..B -- path` starts with the file at A, follows lines
 through children reachable from B and reports the last revision retaining
@@ -470,6 +482,13 @@ covers C Git's Git-style mbox output. Multipart messages, copy patches, merge
 commits and empty commits are outside this slice. Reports and patch rendering
 can differ in whitespace and hunk selection.
 
+`grep -I` skips binary files and `-a` searches them as text. `--threads`
+and `grep.threads` select up to four workers for large files. Zero asks
+for automatic sizing. Workers split at line boundaries and combine matches
+in input order before constructing context. `-L` stays serial for early
+termination. With redirected output, bare `-O` prints matches. Requests
+that require an external file pager are refused.
+
 Basic grep expressions support literals, dot, brackets and ASCII classes,
 anchors, and repetition with `*`. Extended expressions add grouping,
 alternation and bounded repetition. Word boundaries and case folding are
@@ -499,6 +518,12 @@ plumbing commands use raw object bytes and bypass checkout conversion.
 
 ## Tree and index plumbing (experimental)
 
+Object lookups accept `:path` for the staged object and `:0:path` through
+`:3:path` for an explicit index stage. Paths here are repository-relative.
+`ls-files --deleted` omits files replaced by directories, which still appear
+under `--modified`. With `--directory --no-empty-directory`, directories
+containing only excluded files are omitted.
+
 | Invocation | Contract |
 | --- | --- |
 | `merge-tree --write-tree [--merge-base=<commit>] [--allow-unrelated-histories] [--name-only] [--[no-]messages] [-z] <branch1> <branch2>` | Merge two commit trees in memory. Print the resulting tree ID and exit 0 for a clean merge or emit conflict stages or names and exit 1 for conflicts. Conflicted text is stored with markers. Paths added under a directory the other side renamed follow `merge.directoryRenames` as `merge` does. Loose blobs and trees are the only writes, including in bare repositories. |
@@ -506,6 +531,7 @@ plumbing commands use raw object bytes and bypass checkout conversion.
 | `write-tree [--missing-ok] [--prefix=<subpath>/]` | Store the staged tree or subtree and print its ID. Refuse unmerged entries. Validate referenced blobs unless missing objects were explicitly allowed. |
 | `read-tree [--recurse-submodules] [--no-sparse-checkout] [-n\|--dry-run] [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and conflict stages with up to six merge bases. `-u` projects a merge, prefix or reset into the worktree. Dry runs validate obstructions without publishing an index or worktree changes. |
 | `update-index [--verbose] [--add] [--remove] [--force-remove] [--cacheinfo <mode>,<oid>,<path>] [--chmod=+x\|-x] [--[no-]skip-worktree] [--[no-]assume-unchanged] [--] [<path>...]` | Batch literal path edits, cache entries and per-path flags in one index publication. Cache entries require present blob objects except for gitlinks. A nested repository with a directory or a gitfile pointing into the common modules directory stages its HEAD as mode 160000. |
+| `update-index (--again\|-g) [<pathspec>...]` | Re-stage selected stage-zero entries whose mode or object ID differs from HEAD, including new entries. An explicit `--remove` drops a skipped entry without reading its worktree contents. |
 | `update-index [-z] --index-info` | Apply a stream of cache records, removals and numbered conflict stages in one index publication. New staged blobs must exist. Newline-delimited input accepts C-quoted paths. NUL-delimited input uses literal path bytes. |
 | `update-index [--[no-]split-index] [--untracked-cache\|--no-untracked-cache\|--force-untracked-cache]` | Write the index as a split index with a fresh shared base, as a complete index, or with an empty or no untracked cache. The last cache option wins. A request against `core.splitIndex` or `core.untrackedCache` prints Git's warning. |
 | `update-index --test-untracked-cache` | Probe that directory modification times change on create, delete and rmdir inside the worktree, print Git's `Testing mtime in '<worktree>' ...... OK` report, and exit 1 when a check fails. The index is not written. |
@@ -825,11 +851,6 @@ three-dot range with multiple bases warns and uses the first base in the
 same traversal order as C Git, including commit-graph priority. Unrelated
 histories fail. Pathspecs after `--` and diff output options apply to the
 selected comparison. `--cached` refuses ranges.
-
-Known diff differences, recorded by `crates/rgit-cli/tests/real_world_parity.rs`:
-- Revision diffs detect renames only with `-M`. C Git detects them by default.
-- `--stat` neither shortens long names with `.../` to fit 80 columns nor
-  scales the graph bars as C Git does.
 
 Before reading worktree content or attribute/ignore metadata, inspection rejects
 symlinked tracked parents, special tracked leaves and symlink/special metadata
@@ -1196,8 +1217,11 @@ Rebase with verification enabled is refused before fetch.
 - `-F <file>` accepts `-` for standard input. `-t` or `commit.template`
   seeds an editor when no explicit message is supplied. `--[no-]status`
   controls the commented status report. This report describes the current
-  index before any implicit staging. Its hints and spacing can differ from
-  Git. `--cleanup` and `commit.cleanup` select `default`, `strip`,
+  index before any implicit staging. With status enabled, `-v` appends the
+  staged diff and `-vv` also appends the unstaged diff below a scissors line.
+  The editor context is removed before publication. `commit.verbose` sets
+  the default. Hints and spacing can differ from Git. `--cleanup` and
+  `commit.cleanup` select `default`, `strip`,
   `whitespace`, `scissors` or `verbatim`. `--allow-empty-message` permits a
   blank message independently of `--allow-empty`. An amend that would
   produce an empty single-parent change requires `--allow-empty`.
@@ -1759,7 +1783,7 @@ redirects, crash visibility, and pack and ref limits.
 | `verify-pack [-v \| -s] <idx-or-pack>...` | Decode pack v2 and verify its trailer, object IDs and each index v2 CRC. Verbose output includes physical record sizes and delta bases. Both report modes include a chain-depth histogram and perform full verification. |
 | `index-pack [--index-version=2[,<offset>]] [--stdin [--fix-thin]] [-v] [-o <idx>] [--strict] [<pack>]` | Validate and index a self-contained pack. Stdin is spooled to private storage. Without an explicit pack path, stdin publishes a content-addressed pack under `objects/pack`. `--fix-thin` reads missing REF_DELTA bases from the object database and appends them as full objects, so the published pack is self-contained. `-v` is accepted; no progress is printed. Standalone file indexing defaults to SHA-1. An existing read-only pack index can be atomically replaced on supported Windows filesystems. |
 | `unpack-objects [-n] [-q] [-r] [--strict]` | Check stdin and resolve both delta forms before writing loose objects. REF_DELTA bases can come from the existing object database. Dry-run validates without writing. `-r` writes every object that decodes, skipping damaged records and unresolvable deltas, then still exits 128 for a damaged pack. |
-| `pack-objects (--stdout \| <base-name>) [--revs] [--all] [--stdin-packs] [--incremental] [--filter=<spec>] [--missing=<action>] [--index-version=2[,<offset>]] [--thin] [--delta-base-offset] [--no-reuse-delta] [--no-reuse-object] [-q]` | Read object IDs or revision lines from stdin. Revision mode selects the reachable objects, with `--all` including refs. Write a pack v2 stream or a named pack and index v2 pair. `--delta-base-offset` enables bounded OFS_DELTA selection. `--thin` (with `--stdout --revs`) may emit REF_DELTA records against blobs and trees of each excluded `^` commit without sending those bases. |
+| `pack-objects (--stdout \| <base-name>) [--revs] [--all] [--stdin-packs] [--incremental] [--include-tag] [--delta-islands] [--filter=<spec>] [--missing=<action>] [--index-version=2[,<offset>]] [--thin] [--delta-base-offset] [--no-reuse-delta] [--no-reuse-object] [-q]` | Read object IDs or revision lines from stdin. Revision mode selects the reachable objects, with `--all` including refs. Write a pack v2 stream or a named pack and index v2 pair. `--delta-base-offset` enables bounded OFS_DELTA selection. `--thin` (with `--stdout --revs`) may emit REF_DELTA records against blobs and trees of each excluded `^` commit without sending those bases. |
 | `multi-pack-index write [--[no-]bitmap] [--preferred-pack=<pack>]\|verify` | Write a standalone MIDX from physical pack indexes or check its mappings against the packs and indexes. Without a bitmap or preferred pack the MIDX is v2, which Git 2.54 or later can verify. `--bitmap` writes a v1 MIDX with an embedded reverse index (RIDX) and a `multi-pack-index-<checksum>.bitmap` that C Git reads. |
 | `cat-file (--batch \| --batch-check)[=<format>] --batch-all-objects [--unordered] [--buffer] [-Z]` | Enumerate all distinct loose and packed objects, including unreachable objects. OID order is guaranteed without `--unordered`. |
 
@@ -1783,9 +1807,14 @@ The PWR-692 fixtures exercise both hash formats. The following limits apply.
   `--[no-]rev-index` flag overrides `pack.writeReverseIndex`.
   `fsck` checks reverse indexes unless restricted to connectivity. Writing
   new reverse indexes is unsupported.
-- Object reads and `multi-pack-index verify` support a fully compacted
-  single-layer chain and check its checksum against the chain file.
-  Multi-layer chains, incremental writes and native compaction are unsupported.
+- Object reads and `multi-pack-index verify` accept incremental chains.
+  Each layer must match the digest listed in the chain. Pack slots are local
+  to the layer. The existing byte and pack limits apply to the whole chain.
+  Incremental writes and native compaction remain unsupported.
+- `pack-objects --include-tag` adds annotated tags that peel to selected
+  objects, including intermediate tag objects. With `--delta-islands` the
+  writer emits independent full records to prevent cross-island dependencies.
+  This trades compression for isolation.
 - `repack -m` requests a MIDX. `repack -a --drop-filtered --dry-run
   --filter=blob:limit=<n>` lists matching promisor blobs and refuses if
   any are in the current index. Removing filtered objects is unsupported.
@@ -2063,9 +2092,11 @@ another worktree's private refs; rgit retains them.
   eligible as leaves and their targets stay outside traversal. `-d` permits
   untracked directory removal. `-x` includes ignored entries and `-X`
   selects only ignored entries. Ignore matching uses in-tree `.gitignore`
-  files and repository-local `info/exclude`. Pathspecs, interactive mode,
-  custom excludes files and double-force removal of nested clones are
-  unsupported.
+  files and repository-local `info/exclude`. Interactive clean (`-i`) supports
+  pattern filters, numbered selection, per-item confirmation and quit.
+  Selection narrows the original plan. Publication rechecks the index and
+  candidate identities after prompting. Pathspecs, custom excludes files
+  and double-force removal of nested clones are unsupported.
 
 ## Commit ancestry
 
@@ -2144,6 +2175,9 @@ edits and bisect ref batches use a reftable list rename under its own lock.
 Reflog deletions and rewrites can target a log key from an earlier table.
 During compaction, the latest published value for that key wins, including a
 deletion marker carried forward in a partial stack.
+
+`status --renames`, `--no-renames` and `--find-renames[=<score>]` (also
+`-M[<score>]`) override the repository rename setting.
 
 `status --porcelain=v2 --branch` emits full-width IDs and modes, unmerged
 stages, branch/upstream information, and exact or similarity-based rename
@@ -2629,6 +2663,13 @@ without `--onto` must start with the original root commit. A split made
 at an `edit` stop can continue when the detached
 replacement chain leads back to the edited commit's original parent.
 Shell grammar in `exec` is outside this slice.
+
+`add -i` offers status, update, revert, add untracked, patch and diff.
+The line-oriented add and clean menus support numbers, ranges, `*` and
+negative selections. Their layout, hints and status columns differ from
+Git's. Paths selected by number retain their literal native bytes.
+`add -p` can stage a pending intent-to-add entry without clearing other
+pending entries. An empty interactive diff succeeds without publication.
 
 `add -p`, `reset -p`, `checkout -p`, and `restore -p` select text hunks
 from regular tracked files with `y`, `n`, `q`, `a`, `d`, `s`, `j`,
@@ -3187,8 +3228,8 @@ or `--name-status`. Combined merge diffs remain outside this surface.
 `--ignore-blank-lines`, `--diff-filter`, `--summary`, `--dirstat`,
 `--word-diff` and `-p` (see
 [PWR-483](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483)).
-Rename detection uses the existing explicit `-M` or `--find-renames`
-options. `diff`, `log`, and `show` also accept `-C`,
+Porcelain diff detects renames by default. `diff.renames`, `--no-renames`,
+`-M` and `--find-renames` control pairing. `diff`, `log`, and `show` also accept `-C`,
 `--find-copies[=<n>]`, `--find-copies-harder` and
 `--break-rewrites[=<n>[/<m>]]` (`-B`). Similarity candidate work is bounded,
 so ambiguous or low-overlap pairs can differ from C Git.
@@ -3224,6 +3265,25 @@ compares regular files, symlink targets and directory trees. Traversal never
 follows symlink entries. Files larger than 64 MiB and special files are
 refused. Empty directories have no diff entries. Unix path and content bytes
 are preserved, and standalone patch IDs use SHA-1.
+
+### Diff, blame and grep parity (PWR-704)
+
+Two blob operands compare their contents directly. A `revision:path` operand
+supplies the patch label and a bare ID uses its spelling on the command line.
+A complete `-B` rewrite appears in `--summary`. Reusing its previous contents
+at another path can produce a copy while the source remains a rewrite.
+
+Ordinary repository diffs accept `--relative[=<prefix>]`, `--no-relative`
+and `diff.relative`. `-S` compares non-overlapping occurrence counts,
+`--pickaxe-regex` uses extended expressions, and `-G` searches changed text
+lines. `--pickaxe-all` keeps the entire change set after a match.
+
+Two-sided patches honor `diff.context`, `diff.interHunkContext` and
+`--inter-hunk-context`. `-W` or `--function-context` extends hunks to
+function boundaries using the same heading rules as patch headers.
+A working repository patch that selects a configured textconv driver
+refuses the external program. `--no-textconv` compares the raw bytes and
+leaves the textconv cache untouched.
 
 ### Diff selection and rendering (PWR-679)
 
@@ -3547,7 +3607,8 @@ deleted worktree file prints its `deleted file mode` header. `diff <merge>
 parents and show only paths that differ from every parent. `--cc` omits each
 run of changes (separated by fewer than the context length of unchanged
 lines) in which the result matches one parent; `-c` shows them. A binary
-unmerged path prints its header, index line and `Binary files differ`.
+conflict or binary merge result prints its header, index line and
+`Binary files differ`.
 Combined hunks end an unterminated line without Git's two-way
 `\ No newline at end of file` marker, as C Git does. `diff --check` checks
 an unmerged path's "ours" stage against its worktree file and exits 2 on

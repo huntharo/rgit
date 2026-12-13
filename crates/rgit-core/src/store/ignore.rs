@@ -51,6 +51,18 @@ impl IgnoreRules {
         source
     }
 
+    pub(crate) fn excluded(
+        &self,
+        path: &[u8],
+        fold: bool,
+        budget: &mut usize,
+    ) -> Result<bool, Error> {
+        let dir = path.strip_suffix(b"/");
+        Ok(self
+            .matching(dir.unwrap_or(path), dir.is_some(), fold, budget)?
+            .is_some_and(|rule| rule.ignored))
+    }
+
     fn matching(
         &self,
         path: &[u8],

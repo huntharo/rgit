@@ -133,6 +133,17 @@ pub struct ObjectHeader {
     pub size: usize,
 }
 
+/// Append a decoded decimal digit. Zero denotes an invalid digit, overflow,
+/// or the single valid zero size (distinguished by the parser).
+fn checked_decimal_step(prefix: u64, digit: u64) -> u64 {
+    const LAST_PREFIX: u64 = u64::MAX / 10;
+    if digit <= 9 && (prefix < LAST_PREFIX || (prefix == LAST_PREFIX && digit <= 5)) {
+        prefix * 10 + digit
+    } else {
+        0
+    }
+}
+
 impl ObjectHeader {
     /// Return the header and the offset of the first payload byte.
     pub fn parse(bytes: &[u8]) -> Result<(Self, usize), KernelError> {
@@ -158,10 +169,11 @@ impl ObjectHeader {
             if !header_size_digit(digit) || (end > start && bytes[start] == b'0') {
                 return Err(KernelError::InvalidObjectHeader);
             }
-            size = size
-                .checked_mul(10)
-                .and_then(|n| n.checked_add(usize::from(digit - b'0')))
-                .ok_or(KernelError::Overflow)?;
+            let next = checked_decimal_step(size as u64, u64::from(digit - b'0'));
+            if next == 0 && size != 0 {
+                return Err(KernelError::Overflow);
+            }
+            size = usize::try_from(next).map_err(|_| KernelError::Overflow)?;
             end += 1;
         }
         if end == start || end == bytes.len() {
@@ -200,6 +212,43 @@ pub fn parse_loose(bytes: &[u8]) -> Result<(ObjectHeader, &[u8]), KernelError> {
         return Err(KernelError::ObjectLengthMismatch);
     }
     Ok((header, payload))
+}
+
+#[test]
+fn decimal_steps_match_wide_arithmetic() {
+    let limit = u64::MAX / 10;
+    for prefix in [0, 1, limit - 1, limit, limit + 1, u64::MAX] {
+        for digit in (0..=10).chain([u64::MAX]) {
+            let wide = u128::from(prefix) * 10 + u128::from(digit);
+            let expected = if digit < 10 {
+                u64::try_from(wide).unwrap_or(0)
+            } else {
+                0
+            };
+            assert_eq!(checked_decimal_step(prefix, digit), expected);
+        }
+    }
+}
+
+#[test]
+fn header_size_preserves_zero_and_native_limits() -> Result<(), KernelError> {
+    for size in [0, 10, usize::MAX] {
+        let bytes = alloc::format!("blob {size}\0");
+        let (header, offset) = ObjectHeader::parse(bytes.as_bytes())?;
+        assert_eq!((header.size, offset), (size, bytes.len()));
+    }
+    for bytes in [b"blob 00\0", b"blob 01\0", b"blob 1x\0"] {
+        assert_eq!(
+            ObjectHeader::parse(bytes),
+            Err(KernelError::InvalidObjectHeader)
+        );
+    }
+    let too_large = alloc::format!("blob {}x\0", usize::MAX as u128 + 1);
+    assert_eq!(
+        ObjectHeader::parse(too_large.as_bytes()),
+        Err(KernelError::Overflow)
+    );
+    Ok(())
 }
 
 #[test]

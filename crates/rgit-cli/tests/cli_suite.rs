@@ -25,6 +25,8 @@ mod alternates_atomic_push_shallow;
 mod apfs_generation_cache;
 mod apfs_mmap_detection;
 mod apply_p1_matrix;
+
+mod apply_commit_worktree_p2_matrix;
 mod audit_dst;
 mod audit_mbt;
 mod audit_parity;
@@ -52,6 +54,8 @@ mod cow_sampled_repair;
 mod daily_workflows;
 mod diff;
 mod diff_cli;
+
+mod diff_blame_grep_p2_matrix;
 mod diff_p1_batch1;
 mod diff_p1_batch2;
 mod diff_ranges_and_filter_transport;
@@ -69,6 +73,8 @@ mod history_diff_ergonomics;
 mod history_search_autosquash;
 mod index_p0_matrix;
 mod index_p1_matrix;
+
+mod index_odb_tree_p2_matrix;
 mod inspection;
 mod interactive_workflows;
 mod investigation_interchange;

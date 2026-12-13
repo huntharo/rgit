@@ -113,6 +113,9 @@ pub struct ReadTreeArgs {
 
 #[derive(Args)]
 pub struct UpdateIndexArgs {
+    /// Re-stage paths already changed in the index relative to HEAD.
+    #[arg(short = 'g', long, conflicts_with_all = ["index_info","cacheinfo","refresh","really_refresh","force_remove","unresolve","chmod","skip_worktree","no_skip_worktree","assume_unchanged","no_assume_unchanged"])]
+    again: bool,
     #[arg(long)]
     verbose: bool,
     #[arg(long)]
@@ -649,7 +652,15 @@ fn update_index(
         }
         return Ok(repo.update_index_info(&input, args.nul)?);
     }
-    let mut operands = args.paths.as_slice();
+    let again = args
+        .again
+        .then(|| investigation::pathspecs(repo, directory, &args.paths))
+        .transpose()?;
+    let mut operands = if args.again {
+        &[][..]
+    } else {
+        args.paths.as_slice()
+    };
     let mut cache = bytes(&args.cacheinfo)?;
     // The original spelling consumes mode, object and path as separate arguments.
     if let Some(mode) = cache.last_mut()
@@ -752,6 +763,7 @@ fn update_index(
     repo.update_index(
         &edits,
         UpdateIndexOptions {
+            again,
             add: args.add,
             remove: args.remove,
             version: args.index_version,
@@ -915,6 +927,8 @@ fn print_patch(
 ) -> Result<u8> {
     let filter = rgit_core::diff_options::DiffFilter::default();
     let request = rgit_core::DiffRequest {
+        relative: b"",
+        pickaxe: Default::default(),
         style: rgit_core::log_show::HistoryDiff::Patch,
         renames: None,
         similarity: Default::default(),
