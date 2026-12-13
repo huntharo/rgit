@@ -15,7 +15,7 @@ pub(super) fn run_apply(
     let repo = if write || args.check {
         Some(Repository::discover_scripting(directory)?)
     } else {
-        None
+        crate::external_git::discover(directory)?
     };
     let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
     let config = |section: &[u8], key: &[u8]| {
@@ -113,7 +113,8 @@ pub(super) fn run_apply(
             }
         }
     }
-    if (!error || issues == 0)
+    if (write || args.check)
+        && (!error || issues == 0)
         && let Some(repo) = &repo
         && !patches.is_empty()
     {

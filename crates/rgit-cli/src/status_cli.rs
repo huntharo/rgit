@@ -14,10 +14,22 @@ use rgit_core::{
 
 use crate::{Result, porcelain_v2, worktree_prefix, write_quoted_path};
 
+// Sibling groups bound clap's generated x86_64 debug builder frames on
+// the 256 KiB parser thread. Boxing the outer subcommand alone does not.
 #[derive(Args, Default)]
 pub(crate) struct StatusArgs {
     #[command(flatten)]
     color: crate::terminal::ColorArgs,
+    #[command(flatten)]
+    output: Box<StatusOutput>,
+    #[command(flatten)]
+    changes: Box<StatusChanges>,
+    pathspec: Vec<OsString>,
+}
+
+#[derive(Args, Default)]
+#[group(skip)]
+struct StatusOutput {
     #[arg(long, num_args = 0..=1, default_missing_value = "v1", require_equals = true)]
     porcelain: Option<String>,
     #[arg(short = 's', long, overrides_with = "long")]
@@ -33,8 +45,17 @@ pub(crate) struct StatusArgs {
     ignored: Option<String>,
     #[arg(short = 'z')]
     nul: bool,
-    #[arg(long)]
+}
+
+#[derive(Args, Default)]
+#[group(skip)]
+struct StatusChanges {
+    #[arg(long, overrides_with_all=["renames", "find_renames"])]
     no_renames: bool,
+    #[arg(long, overrides_with = "no_renames")]
+    renames: bool,
+    #[arg(short='M',long,num_args=0..=1,default_missing_value="50%",require_equals=true,overrides_with="no_renames")]
+    find_renames: Option<String>,
     #[arg(short = 'u', long, num_args = 0..=1, default_missing_value = "all", require_equals = false)]
     untracked_files: Option<String>,
     #[arg(long, overrides_with = "no_ahead_behind")]
@@ -47,7 +68,6 @@ pub(crate) struct StatusArgs {
     no_show_stash: bool,
     #[arg(long, num_args = 0..=1, default_missing_value = "all", require_equals = true)]
     ignore_submodules: Option<String>,
-    pathspec: Vec<OsString>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,23 +107,25 @@ pub(crate) fn run(
             )
         })
     };
-    let mut format = match args.porcelain.as_deref() {
+    let output = &args.output;
+    let changes = &args.changes;
+    let mut format = match output.porcelain.as_deref() {
         Some("v2" | "2") => Format::PorcelainV2,
         Some("v1" | "1") => Format::PorcelainV1,
         Some(_) => return Err("unsupported status porcelain version".into()),
-        None if args.short => Format::Short,
-        None if args.long => Format::Long,
+        None if output.short => Format::Short,
+        None if output.long => Format::Long,
         None if config_bool("status.short") == Some(true) => Format::Short,
         None => Format::Long,
     };
-    if args.nul {
+    if output.nul {
         match format {
-            Format::Long if args.long => return Err("--long and -z are incompatible".into()),
+            Format::Long if output.long => return Err("--long and -z are incompatible".into()),
             Format::Long => format = Format::PorcelainV1,
             _ => {}
         }
     }
-    let untracked_setting = match &args.untracked_files {
+    let untracked_setting = match &changes.untracked_files {
         Some(value) => value.clone().into_bytes(),
         None => config_value("status.showuntrackedfiles").unwrap_or_else(|| b"normal".to_vec()),
     };
@@ -113,7 +135,7 @@ pub(crate) fn run(
         b"all" => UntrackedMode::All,
         _ => return Err("untracked-files must be no, normal or all".into()),
     };
-    let ignored = match args.ignored.as_deref() {
+    let ignored = match output.ignored.as_deref() {
         Some("traditional") => rgit_core::IgnoredMode::Traditional,
         Some("matching") if matches!(untracked, UntrackedMode::None) => {
             return Err("Unsupported combination of ignored and untracked-files arguments".into());
@@ -121,25 +143,29 @@ pub(crate) fn run(
         Some("matching") => rgit_core::IgnoredMode::Matching,
         _ => rgit_core::IgnoredMode::No,
     };
-    let branch = if args.no_branch {
+    let branch = if output.no_branch {
         false
     } else {
-        args.branch || config_bool("status.branch") == Some(true) && format == Format::Short
+        output.branch || config_bool("status.branch") == Some(true) && format == Format::Short
     };
-    let ahead_behind = if args.no_ahead_behind {
+    let ahead_behind = if changes.no_ahead_behind {
         false
-    } else if args.ahead_behind {
+    } else if changes.ahead_behind {
         true
     } else {
         config_bool("status.aheadbehind").unwrap_or(true)
     };
-    let show_stash = if args.no_show_stash {
+    let show_stash = if changes.no_show_stash {
         false
     } else {
-        args.show_stash || config_bool("status.showstash") == Some(true)
+        changes.show_stash || config_bool("status.showstash") == Some(true)
     };
-    let rename_threshold = if args.no_renames {
+    let rename_threshold = if changes.no_renames {
         None
+    } else if let Some(score) = &changes.find_renames {
+        Some(crate::rename_threshold(score)?)
+    } else if changes.renames {
+        Some(50)
     } else {
         repo.status_rename_threshold()?
     };
@@ -155,7 +181,7 @@ pub(crate) fn run(
             ignored,
             branch: branch || format == Format::Long,
             rename_threshold,
-            ignore_submodules: args
+            ignore_submodules: changes
                 .ignore_submodules
                 .as_deref()
                 .map(|value| rgit_core::submodule::IgnoreSubmodules::parse(value.as_bytes()))
@@ -191,9 +217,9 @@ pub(crate) fn run(
             report,
             porcelain_v2::Options {
                 version_two: false,
-                nul: args.nul,
+                nul: output.nul,
                 color,
-                prefix: (!args.nul).then_some(display_prefix),
+                prefix: (!output.nul).then_some(display_prefix),
                 ahead_behind,
                 short: true,
             },
@@ -203,7 +229,7 @@ pub(crate) fn run(
             report,
             porcelain_v2::Options {
                 version_two: format == Format::PorcelainV2,
-                nul: args.nul,
+                nul: output.nul,
                 color: false,
                 prefix: None,
                 ahead_behind,

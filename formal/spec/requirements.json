@@ -7285,6 +7285,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::merge_reset_preserves_unrelated_edits_and_refuses_overlap"
     },
+    "REQ-WRITE-740": {
+      "statement": "Apply swaps two occupied names from their original images and reverses the exchange in the worktree and index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::crossing_renames_read_original_images"
+    },
+    "REQ-WRITE-741": {
+      "statement": "Format-patch reproduces Git's subject numbering, custom prefix and reroll headers for a two-commit series.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::numbered_subjects_and_rerolls"
+    },
+    "REQ-WRITE-742": {
+      "statement": "Am imports numbered UTF-8 mail with the same author, message, tree and parent chain as Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::am_decodes_subject_and_preserves_author"
+    },
+    "REQ-WRITE-743": {
+      "statement": "Verbose commit excludes staged and unstaged editor diffs from the stored message and uses the requested cleanup.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::verbose_commit_excludes_diff_from_message"
+    },
+    "REQ-WRITE-744": {
+      "statement": "Interactive add updates, unstages and partially stages selected paths without staging unrelated worktree changes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::interactive_update_revert_and_patch"
+    },
+    "REQ-WRITE-745": {
+      "statement": "Soft, mixed, hard and keep reset match Git's HEAD, ORIG_HEAD, index and worktree results and keep refuses overlapping edits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::reset_modes_preserve_unrelated_edits"
+    },
+    "REQ-WRITE-746": {
+      "statement": "Porcelain v2 status honors explicit rename enablement, disablement and similarity thresholds.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::status_rename_detection_and_threshold"
+    },
+    "REQ-WRITE-747": {
+      "statement": "Clean restricts removal to the selected candidates while respecting command exclusions and ignored-only dry runs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_commit_worktree_p2_matrix.rs::clean_exclusions_and_interactive_selection"
+    },
     "REQ-FS-710": {
       "statement": "Recursive grep distinguishes the child worktree, child index and pinned commit and applies pathspecs to prefixed paths.",
       "tier": "os_oracle",

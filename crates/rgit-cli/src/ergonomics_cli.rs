@@ -154,18 +154,39 @@ pub(crate) struct LsTreeArgs {
 
 #[derive(Args)]
 pub(crate) struct AddArgs {
+    #[command(flatten)]
+    pub mode: AddMode,
+    #[command(flatten)]
+    pub options: Box<AddOptions>,
+    #[command(flatten)]
+    pub file: crate::PathspecFile,
+    #[arg(short = 'n', long)]
+    pub dry_run: bool,
+    pub paths: Vec<OsString>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+pub(crate) struct AddMode {
     #[arg(short = 'N', long, conflicts_with_all = ["patch", "renormalize"])]
     pub intent_to_add: bool,
     #[arg(long)]
     pub no_warn_embedded_repo: bool,
     #[arg(short, long, conflicts_with_all = ["update", "all", "force"])]
     pub patch: bool,
+    #[arg(short, long, conflicts_with_all=["update","all","force","intent_to_add","dry_run","renormalize","chmod","resolved"])]
+    pub interactive: bool,
     #[arg(short = 'u', long, conflicts_with = "all")]
     pub update: bool,
     #[arg(short = 'A', long)]
     pub all: bool,
     #[arg(short, long)]
     pub force: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+pub(crate) struct AddOptions {
     /// Restage tracked files through the current clean conversion (implies
     /// `-u`).
     #[arg(long, conflicts_with = "patch")]
@@ -180,11 +201,6 @@ pub(crate) struct AddArgs {
     pub ignore_errors: bool,
     #[arg(long, overrides_with = "ignore_errors")]
     pub no_ignore_errors: bool,
-    #[command(flatten)]
-    pub file: crate::PathspecFile,
-    #[arg(short = 'n', long)]
-    pub dry_run: bool,
-    pub paths: Vec<OsString>,
 }
 
 pub(crate) fn run(
