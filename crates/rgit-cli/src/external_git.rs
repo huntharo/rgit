@@ -397,13 +397,19 @@ pub fn discover(directory: &Path) -> Result<Option<Repository>> {
 /// Check repository ownership using protected settings.
 /// Refuse a bare repository found by walking from `directory` when protected
 /// configuration (system, global or command line; never the repository's
-/// own) sets `safe.bareRepository=explicit`, as C Git does. rgit has no
-/// explicit repository selection, so every bare discovery is implicit. A
+/// own) sets `safe.bareRepository=explicit`, as C Git does. A
 /// Git directory named `.git`, or one below `.git/worktrees/` or
 /// `.git/modules/`, belongs to a worktree or submodule and stays admitted.
 pub fn admit_repository(directory: &Path, overrides: &[OsString]) -> Result<()> {
     let settings = config_stack::load(directory, None, None, true, overrides)?;
-    store::Repository::check_ownership(directory, &config_stack::safe_directories(&settings)?)?;
+    let mut safe = config_stack::safe_directories(&settings)?;
+    for entry in &mut safe {
+        // Only the literal dot is relative to the invocation directory.
+        if entry.as_os_str() == "." {
+            *entry = directory.to_owned();
+        }
+    }
+    store::Repository::check_ownership(directory, &safe)?;
     let mut explicit = false;
     for setting in &settings {
         if setting.protected() && config_stack::matches_key(&setting.entry, b"safe.bareRepository")?
@@ -415,7 +421,7 @@ pub fn admit_repository(directory: &Path, overrides: &[OsString]) -> Result<()> 
                 .is_some_and(|value| value.eq_ignore_ascii_case(b"explicit"));
         }
     }
-    if !explicit {
+    if !explicit || store::discover::Selection::explicit_git_dir().is_some() {
         return Ok(());
     }
     let repo = match Repository::discover(directory) {
@@ -474,7 +480,7 @@ pub fn plugin(
     name: &OsStr,
     args: &[OsString],
     overrides: &[OsString],
-) -> Result<u8> {
+) -> Result<Option<u8>> {
     if !valid_name(name.as_encoded_bytes()) {
         return Err("invalid external Git command name".into());
     }
@@ -484,10 +490,10 @@ pub fn plugin(
         if let Some(program) = find(directory, &candidate) {
             let mut child = command(&program, directory)?;
             repository_env(&mut child, directory, repo, overrides, false)?;
-            return Ok(exit_code(child.args(args).status()?));
+            return Ok(Some(exit_code(child.args(args).status()?)));
         }
     }
-    Err(format!("unknown Git command '{}'", name.to_string_lossy()).into())
+    Ok(None)
 }
 
 pub fn shell_alias(

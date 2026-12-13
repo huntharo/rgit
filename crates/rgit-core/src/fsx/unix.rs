@@ -314,6 +314,16 @@ impl Dir {
         self.fd.as_fd()
     }
 
+    #[allow(clippy::unnecessary_cast)] // st_mode is u16 on Darwin and u32 on Linux.
+    pub(super) fn adjust_directory_mode(
+        &self,
+        adjust: impl FnOnce(u32) -> u32,
+    ) -> Result<(), Error> {
+        let old = rustix::fs::fstat(&self.fd).map_err(io)?.st_mode;
+        let mode = adjust(old as u32);
+        rustix::fs::fchmod(&self.fd, Mode::from_raw_mode(mode as rustix::fs::RawMode)).map_err(io)
+    }
+
     pub(crate) fn meta(&self) -> Result<Meta, Error> {
         Ok(meta_of(&rustix::fs::fstat(&self.fd).map_err(io)?))
     }

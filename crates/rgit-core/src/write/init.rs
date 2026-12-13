@@ -14,6 +14,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use super::sharing::Sharing;
 use crate::fsx::{Anchor, Kind, Root};
 use crate::{Error, Repository};
 
@@ -71,6 +72,32 @@ pub fn init_with_ref_format(
     options: &InitOptions,
     format: RefFormat,
 ) -> Result<Repository, Error> {
+    init_with_sharing(directory, options, format, None)
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    object_format: ObjectFormat,
+    sharing: Option<Sharing>,
+}
+
+/// Apply an explicit sharing policy while the namespace is still private.
+pub fn init_with_sharing(
+    directory: &Path,
+    options: &InitOptions,
+    format: RefFormat,
+    shared: Option<&str>,
+) -> Result<Repository, Error> {
+    let sharing = shared.map(Sharing::parse).transpose()?.flatten();
+    if sharing.is_some() && format == RefFormat::Reftable {
+        return Err(Error::UnsupportedCapability(
+            "shared reftable initialization",
+        ));
+    }
+    let layout = Layout {
+        object_format: options.object_format,
+        sharing,
+    };
     let head_ref = branch_reference(&options.initial_branch)?;
     if directory.as_os_str().is_empty() {
         return Err(Error::InvalidPath(Vec::new()));
@@ -78,9 +105,9 @@ pub fn init_with_ref_format(
     // Init publishes a new namespace without replacing an existing name.
     // The kernel plan covers updates to an existing index, HEAD, or ref.
     if options.bare {
-        init_bare(directory, options, &head_ref, format)
+        init_bare(directory, &layout, &head_ref, format)
     } else {
-        init_worktree(directory, options, &head_ref, format)
+        init_worktree(directory, &layout, &head_ref, format)
     }
 }
 
@@ -90,9 +117,8 @@ pub(crate) fn initialize_submodule(
     reftable: bool,
     branch: &[u8],
 ) -> Result<(), Error> {
-    let options = InitOptions {
-        bare: false,
-        initial_branch: branch.to_vec(),
+    let options = Layout {
+        sharing: None,
         object_format: match hash {
             crate::store::HashKind::Sha1 => ObjectFormat::Sha1,
             crate::store::HashKind::Sha256 => ObjectFormat::Sha256,
@@ -123,7 +149,7 @@ fn branch_reference(name: &[u8]) -> Result<Vec<u8>, Error> {
 
 fn init_worktree(
     directory: &Path,
-    options: &InitOptions,
+    options: &Layout,
     head_ref: &[u8],
     format: RefFormat,
 ) -> Result<Repository, Error> {
@@ -141,7 +167,7 @@ fn init_worktree(
 
 fn init_bare(
     directory: &Path,
-    options: &InitOptions,
+    options: &Layout,
     head_ref: &[u8],
     format: RefFormat,
 ) -> Result<Repository, Error> {
@@ -185,7 +211,7 @@ fn init_bare(
 /// the nearest existing ancestor is resolved by path (following symlinks, as
 /// C Git does) and opened as an anchor; the missing components below it are
 /// created through that anchor, each made durable.
-fn open_or_create(directory: &Path) -> Result<Anchor, Error> {
+pub(super) fn open_or_create(directory: &Path) -> Result<Anchor, Error> {
     let mut existing = directory.to_owned();
     let mut missing: Vec<Vec<u8>> = Vec::new();
     loop {
@@ -245,7 +271,7 @@ fn finish(directory: &Path, git_dir: &Path) -> Result<Repository, Error> {
 /// best effort, and the original error is returned.
 fn populate_in_place(
     root: &Anchor,
-    options: &InitOptions,
+    options: &Layout,
     head_ref: &[u8],
     format: RefFormat,
     bare: bool,
@@ -259,19 +285,24 @@ fn populate_in_place(
             made.push((directory.as_bytes().to_vec(), true));
         }
         let config = config_bytes(root, options, format, bare)?;
-        write_synced(root, b"config", &config)?;
+        write_synced(root, options.sharing, b"config", &config)?;
         made.push((b"config".to_vec(), false));
         if format == RefFormat::Reftable {
             mkdir_new(root, b"reftable")?;
             made.push((b"reftable".to_vec(), true));
-            write_synced(root, b"refs/heads", REFTABLE_SENTINEL)?;
+            write_synced(root, options.sharing, b"refs/heads", REFTABLE_SENTINEL)?;
             made.push((b"refs/heads".to_vec(), false));
             init_reftable(root, options.object_format, head_ref)?;
         }
-        sync_tree(root, format)?;
+        sync_tree(root, format, options.sharing)?;
         super::failpoint("init.before-head")?;
         let temporary = format!("HEAD.rgit-init-{}", super::object::unique_suffix()).into_bytes();
-        write_synced(root, &temporary, &head_bytes(head_ref, format))?;
+        write_synced(
+            root,
+            options.sharing,
+            &temporary,
+            &head_bytes(head_ref, format),
+        )?;
         head_temporary = Some(temporary.clone());
         Ok(temporary)
     })();
@@ -386,7 +417,7 @@ fn publish_git_dir(
     parent: &Anchor,
     temporary: &[u8],
     target: &[u8],
-    options: &InitOptions,
+    options: &Layout,
     head_ref: &[u8],
     format: RefFormat,
     bare: bool,
@@ -487,7 +518,7 @@ fn init_reftable(root: &Anchor, hash: ObjectFormat, head_ref: &[u8]) -> Result<(
         ObjectFormat::Sha1 => Hash::Sha1,
         ObjectFormat::Sha256 => Hash::Sha256,
     };
-    write_synced(root, b"reftable/tables.list", b"")?;
+    write_synced(root, None, b"reftable/tables.list", b"")?;
     let stack = Stack::open_at(root, hash).map_err(super::branch::boxed)?;
     stack
         .update(
@@ -504,7 +535,7 @@ fn init_reftable(root: &Anchor, hash: ObjectFormat, head_ref: &[u8]) -> Result<(
 
 fn assemble(
     root: &Anchor,
-    options: &InitOptions,
+    options: &Layout,
     head_ref: &[u8],
     format: RefFormat,
     bare: bool,
@@ -514,24 +545,38 @@ fn assemble(
     }
     if format == RefFormat::Reftable {
         mkdir_new(root, b"reftable")?;
-        write_synced(root, b"refs/heads", REFTABLE_SENTINEL)?;
+        write_synced(root, options.sharing, b"refs/heads", REFTABLE_SENTINEL)?;
         init_reftable(root, options.object_format, head_ref)?;
     }
-    write_synced(root, b"HEAD", &head_bytes(head_ref, format))?;
+    write_synced(
+        root,
+        options.sharing,
+        b"HEAD",
+        &head_bytes(head_ref, format),
+    )?;
     let config = config_bytes(root, options, format, bare)?;
-    write_synced(root, b"config", &config)?;
-    sync_tree(root, format)
+    write_synced(root, options.sharing, b"config", &config)?;
+    sync_tree(root, format, options.sharing)
 }
 
 /// Sync the created directories bottom-up, then the root itself.
-fn sync_tree(root: &Anchor, format: RefFormat) -> Result<(), Error> {
+fn sync_tree(root: &Anchor, format: RefFormat, sharing: Option<Sharing>) -> Result<(), Error> {
+    let sync = |dir: &Anchor| {
+        #[cfg(unix)]
+        if let Some(policy) = sharing {
+            dir.adjust_directory_mode(|mode| policy.mode(mode, true))?;
+        }
+        #[cfg(not(unix))]
+        let _ = sharing;
+        dir.sync()
+    };
     for directory in directories(format).iter().rev() {
-        root.sub(directory.as_bytes())?.sync()?;
+        sync(&root.sub(directory.as_bytes())?)?;
     }
     if format == RefFormat::Reftable {
         root.sub(b"reftable")?.sync()?;
     }
-    root.sync()
+    sync(root)
 }
 
 /// Mirror the `[core]` settings C Git's `init` writes, including its
@@ -539,7 +584,7 @@ fn sync_tree(root: &Anchor, format: RefFormat) -> Result<(), Error> {
 /// normalization), so C Git treats the repository identically.
 fn config_bytes(
     root: &Anchor,
-    options: &InitOptions,
+    options: &Layout,
     format: RefFormat,
     bare: bool,
 ) -> Result<Vec<u8>, Error> {
@@ -576,6 +621,12 @@ fn config_bytes(
         "\tprecomposeunicode = {}\n",
         probe_precompose(root)?
     ));
+    if let Some(policy) = options.sharing {
+        config.push_str(&format!(
+            "\tsharedrepository = {}\n[receive]\n\tdenyNonFastforwards = true\n",
+            policy.config()
+        ));
+    }
     Ok(config.into_bytes())
 }
 
@@ -634,9 +685,20 @@ fn probe_precompose(root: &Anchor) -> Result<bool, Error> {
     Ok(reachable)
 }
 
-fn write_synced(root: &Anchor, rel: &[u8], bytes: &[u8]) -> Result<(), Error> {
+fn write_synced(
+    root: &Anchor,
+    sharing: Option<Sharing>,
+    rel: &[u8],
+    bytes: &[u8],
+) -> Result<(), Error> {
     let mut file = root.create_new(rel, 0o666)?;
     file.write_all(bytes)?;
+    #[cfg(unix)]
+    if let Some(policy) = sharing {
+        policy.adjust_file(&file, false)?;
+    }
+    #[cfg(not(unix))]
+    let _ = sharing;
     file.sync_all()?;
     Ok(())
 }

@@ -20,8 +20,10 @@ pub struct PruneArgs {
     expire: Option<String>,
     #[arg(long)]
     exclude_promisor_objects: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with = "no_progress")]
     progress: bool,
+    #[arg(long)]
+    no_progress: bool,
 }
 
 pub fn prune(

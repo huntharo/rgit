@@ -345,7 +345,7 @@ impl Config {
             })
             .transpose()?
             .unwrap_or(0);
-        if !matches!(version, 0 | 1) {
+        if version > 1 {
             return Err(Error::UnsupportedFormat(version));
         }
         for entry in self
@@ -355,14 +355,23 @@ impl Config {
         {
             let historical = matches!(
                 entry.name.as_slice(),
-                b"noop" | b"preciousobjects" | b"worktreeconfig"
+                b"noop" | b"preciousobjects" | b"worktreeconfig" | b"partialclone"
             );
             let v1 = matches!(
                 entry.name.as_slice(),
-                b"objectformat" | b"refstorage" | b"relativeworktrees" | b"partialclone"
+                b"objectformat" | b"refstorage" | b"relativeworktrees"
             );
             let known_v1 = v1 || entry.name == b"compatobjectformat";
-            if if version == 0 {
+            match entry.name.as_slice() {
+                b"preciousobjects" | b"worktreeconfig" | b"relativeworktrees" => {
+                    entry.boolean()?;
+                }
+                b"partialclone" if entry.value.is_none() => {
+                    return Err(Error::Malformed("extensions.partialclone"));
+                }
+                _ => {}
+            }
+            if if version <= 0 {
                 known_v1
             } else {
                 entry.subsection.is_some() || !(historical || v1)

@@ -5079,6 +5079,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::maintainer_commands_match_c_git"
     },
+    "REQ-AUDIT-720": {
+      "statement": "Init and var honor the configured initial branch and explicit default object hash.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_cli_discovery_p1_matrix.rs::logical_variables_and_init_defaults"
+    },
+    "REQ-AUDIT-721": {
+      "statement": "Typed defaults and selected URL settings match Git. Included, local, worktree and command settings retain their order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_cli_discovery_p1_matrix.rs::typed_defaults_and_stack_precedence"
+    },
+    "REQ-AUDIT-722": {
+      "statement": "An absent optional path yields no provenance and does not mask an earlier present value.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_cli_discovery_p1_matrix.rs::optional_paths_are_filtered_before_last_value_and_scope"
+    },
+    "REQ-AUDIT-723": {
+      "statement": "Repeated -C operands compose before resolving explicit metadata and checkout paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_cli_discovery_p1_matrix.rs::repeated_directory_changes_and_top_level"
+    },
+    "REQ-AUDIT-724": {
+      "statement": "An ancestor ceiling stops discovery. Protected safe.directory values can grant and reset trust.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_cli_discovery_p1_matrix.rs::ceilings_stop_discovery_and_ownership_together"
+    },
+    "REQ-AUDIT-725": {
+      "statement": "Shared files-backend init records the selected policy and rejects owner-read-only modes before creating a target.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_cli_discovery_p1_matrix.rs::shared_init_modes_and_preflight"
+    },
+    "REQ-AUDIT-726": {
+      "statement": "Stats diagnostics produce a ZIP with object and pack summaries and a duplicate report cannot replace the original.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_cli_discovery_p1_matrix.rs::diagnostic_artifacts_and_exclusive_creation"
+    },
+    "REQ-AUDIT-727": {
+      "statement": "Repo info preserves key order, duplicates and NUL framing across both hash and reference formats. Unsupported repository versions and mandatory extensions are refused.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_cli_discovery_p1_matrix.rs::repo_info_formats_paths_and_extensions"
+    },
     "REQ-AUDIT-950": {
       "statement": "The default merge conflict style splits conflicts at lines both sides share and joins conflicts separated by at most three shared lines and no clean change, so merge and cherry-pick write C Git's conflict text and rerere conflict IDs across both hashes and reference backends.",
       "tier": "os_oracle",

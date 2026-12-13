@@ -164,9 +164,6 @@ pub(crate) struct AddArgs {
     pub file: crate::PathspecFile,
     #[arg(short = 'n', long)]
     pub dry_run: bool,
-    #[arg(required_unless_present_any = [
-        "update", "all", "patch", "renormalize", "pathspec_from_file", "pathspec_file_nul",
-    ])]
     pub paths: Vec<OsString>,
 }
 

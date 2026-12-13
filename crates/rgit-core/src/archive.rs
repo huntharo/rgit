@@ -578,6 +578,122 @@ fn deflate(mut input: &[u8], output: &mut Vec<u8>) -> Result<(), Error> {
     Ok(())
 }
 
+/// Include potentially private metadata only for an explicit full report.
+pub fn diagnostic_archive(
+    all: bool,
+    repo: Option<&Repository>,
+    seconds: i64,
+    system: &str,
+) -> Result<Vec<u8>, Error> {
+    let mut log = system.to_owned();
+    let counts = if let Some(repo) = repo {
+        log.push_str(&format!(
+            "Object format: {}\nReference format: {}\n",
+            repo.object_format_name(),
+            repo.ref_format_name()
+        ));
+        repo.count_objects(true)?
+    } else {
+        log.push_str("Not in a repository\n");
+        Default::default()
+    };
+    let mut zip = zip::Zip::new(seconds, None);
+    zip.entry(b"diagnostics.log", 0o100600, log.as_bytes())?;
+    zip.entry(
+        b"packs-local.txt",
+        0o100600,
+        format!(
+            "Packs: {}\nPacked objects: {}\nBytes: {}\n",
+            counts.packs, counts.packed, counts.pack_bytes
+        )
+        .as_bytes(),
+    )?;
+    zip.entry(
+        b"objects-local.txt",
+        0o100600,
+        format!(
+            "Loose objects: {}\nBytes: {}\n",
+            counts.loose, counts.loose_bytes
+        )
+        .as_bytes(),
+    )?;
+    if all {
+        let repo = repo.ok_or(Error::UnsupportedCapability(
+            "full diagnostics outside a repository",
+        ))?;
+        let root = repo.inner.git_anchor();
+        let mut remaining = MAX_ARCHIVE;
+        diagnostic_files(&mut zip, root, b".git", 0, &mut remaining)?;
+    }
+    Ok(zip.finish())
+}
+
+// Enumerate only the requested metadata directories, never following a
+// link or walking into objects, refs, worktrees or submodule repositories.
+// Bound both the input bytes (even if highly compressible) and nesting.
+fn diagnostic_files(
+    zip: &mut zip::Zip,
+    dir: &crate::fsx::Anchor,
+    prefix: &[u8],
+    depth: usize,
+    remaining: &mut usize,
+) -> Result<(), Error> {
+    use crate::fsx::Kind;
+    if depth > 32 {
+        return Err(store_corrupt(
+            "diagnostic metadata exceeds directory depth limit",
+        ));
+    }
+    for (name, kind) in dir.read_dir(b"")? {
+        if name.contains(&b'\\') || name.contains(&b':') || name.ends_with(b".lock") {
+            continue;
+        }
+        let path = [prefix, b"/", &name].concat();
+        match kind {
+            Kind::File { .. } if prefix != b".git/objects" => {
+                if let Some(data) = crate::store::read_optional(dir, &name, *remaining)? {
+                    *remaining -= data.len();
+                    zip.entry(&path, 0o100600, &data)?;
+                }
+            }
+            Kind::Dir
+                if matches!(
+                    path.as_slice(),
+                    b".git/hooks"
+                        | b".git/info"
+                        | b".git/objects"
+                        | b".git/objects/info"
+                        | b".git/logs"
+                ) || prefix.starts_with(b".git/logs") =>
+            {
+                diagnostic_files(zip, &dir.sub(&name)?, &path, depth + 1, remaining)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+impl Repository {
+    pub fn diagnostic_hooks(&self) -> Result<Vec<String>, Error> {
+        use crate::fsx::Kind;
+        let root = self.inner.shared();
+        if !matches!(root.lstat(b"hooks")?.map(|m| m.kind), Some(Kind::Dir)) {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::new();
+        for (name, kind) in root.read_dir(b"hooks")? {
+            if matches!(kind, Kind::File { executable: true })
+                && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            {
+                names.push(String::from_utf8_lossy(&name).into_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
