@@ -154,6 +154,7 @@ mod transport_p1_batch3;
 mod transport_remote_fetch_head;
 mod transport_ssh;
 mod transport_submodule_p2_matrix;
+mod transport_submodule_refs_p3_matrix;
 mod tree_plumbing;
 
 mod tree_attrs_policy_p1_matrix;

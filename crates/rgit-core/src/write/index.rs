@@ -1409,6 +1409,17 @@ impl Expander<'_> {
             }
             return Ok(());
         }
+        // A tracked gitlink is a single index entry, even when its
+        // checkout directory matches an ignore rule. Never descend into it.
+        if located == Located::Entry(DiskKind::Directory)
+            && self
+                .tracked
+                .get(spec)
+                .and_then(|slot| slot.stage0)
+                .is_some_and(|i| self.state.entries[i].mode == crate::submodule::GITLINK)
+        {
+            return Ok(());
+        }
         // C Git stages tracked content at or below an ignored directory but
         // then fails ("paths are ignored"); rgit refuses the whole call.
         if self.below_ignored_directory(spec)?
@@ -1445,14 +1456,6 @@ impl Expander<'_> {
                     if !self.tracked.contains_key(spec) && self.selects(spec)? {
                         self.fresh.insert(spec.to_vec());
                     }
-                    return Ok(());
-                }
-                if self
-                    .tracked
-                    .get(spec)
-                    .and_then(|slot| slot.stage0)
-                    .is_some_and(|i| self.state.entries[i].mode == crate::submodule::GITLINK)
-                {
                     return Ok(());
                 }
                 self.walk(spec)?;
