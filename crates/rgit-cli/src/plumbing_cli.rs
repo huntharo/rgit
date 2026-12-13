@@ -565,15 +565,33 @@ pub fn run(
         ObjectCommand::MergeFile(args) => return merge_file(directory, args, out).map(Some),
         ObjectCommand::Stripspace(args) => {
             let repo = crate::metadata_cli::optional_repo(directory)?;
-            let config = rgit_core::trailers::Config::load(repo.as_ref(), directory, overrides)?;
+            let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
+            let mut comment = b"#".as_slice();
+            if args.comment_lines || args.strip_comments {
+                for setting in &settings {
+                    let entry = &setting.entry;
+                    if entry.section.as_ref() == b"core"
+                        && entry.subsection.is_none()
+                        && matches!(entry.name.as_slice(), b"commentchar" | b"commentstring")
+                    {
+                        let value = entry
+                            .value
+                            .as_deref()
+                            .ok_or("comment string requires a value")?;
+                        if value.is_empty() || value.contains(&b'\n') {
+                            return Err("invalid comment string".into());
+                        }
+                        if !value.eq_ignore_ascii_case(b"auto") {
+                            comment = value;
+                        }
+                    }
+                }
+            }
             let input = stdin_bytes()?;
             let output = if args.comment_lines {
-                rgit_core::text_plumbing::comment_lines(&input, config.comment())
+                rgit_core::text_plumbing::comment_lines(&input, comment)
             } else {
-                rgit_core::text_plumbing::stripspace(
-                    &input,
-                    args.strip_comments.then(|| config.comment()),
-                )
+                rgit_core::text_plumbing::stripspace(&input, args.strip_comments.then_some(comment))
             };
             out.write_all(&output)?;
         }

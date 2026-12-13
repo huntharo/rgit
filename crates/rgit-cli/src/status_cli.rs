@@ -63,6 +63,7 @@ pub(crate) fn run(
     repo: &Repository,
     directory: &Path,
     overrides: &[OsString],
+    no_advice: bool,
     out: &mut impl Write,
 ) -> Result<()> {
     let settings = crate::external_git::settings(directory, Some(repo), overrides)?;
@@ -172,7 +173,7 @@ pub(crate) fn run(
     match format {
         Format::Long => {
             let context = repo.long_status_context(show_stash)?;
-            let hints = config_bool("advice.statushints").unwrap_or(true);
+            let hints = !no_advice && config_bool("advice.statushints").unwrap_or(true);
             Long {
                 report: &report,
                 context: &context,

@@ -358,6 +358,15 @@ impl Anchor {
         self.inner.try_clone_new_file(source, to)
     }
 
+    /// Adjust the held directory's permissions without resolving its path again.
+    #[cfg(unix)]
+    pub(crate) fn adjust_directory_mode(
+        &self,
+        adjust: impl FnOnce(u32) -> u32,
+    ) -> Result<(), Error> {
+        self.inner.adjust_directory_mode(adjust)
+    }
+
     /// Flush the anchored directory's entries (no-op where unsupported; the
     /// limitation is documented per platform).
     pub(crate) fn sync(&self) -> Result<(), Error> {

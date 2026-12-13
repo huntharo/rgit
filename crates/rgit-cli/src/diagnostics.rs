@@ -1,0 +1,222 @@
+//! User-requested local diagnostics. No editor is launched. Only the
+//! explicit full archive includes repository config and hook files.
+use crate::{Result, external_git};
+use clap::Args;
+use rgit_core::store::config_stack::{self, Scope, Setting};
+use rgit_core::{date_format::Date, log_show::Person};
+use std::{
+    env,
+    ffi::OsString,
+    io::Write,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Args)]
+pub struct Output {
+    #[arg(short = 'o', long, default_value = ".")]
+    output_directory: PathBuf,
+    #[arg(short = 's', long, conflicts_with = "no_suffix")]
+    suffix: Option<String>,
+    #[arg(long)]
+    no_suffix: bool,
+}
+#[derive(Args)]
+pub struct Bugreport {
+    #[command(flatten)]
+    output: Output,
+    #[arg(long,num_args=0..=1,require_equals=true,default_missing_value="stats",value_parser=["stats","all"])]
+    diagnose: Option<String>,
+}
+#[derive(Args)]
+pub struct Diagnose {
+    #[command(flatten)]
+    output: Output,
+    #[arg(long,default_value="stats",value_parser=["stats","all"])]
+    mode: String,
+}
+
+pub fn run(
+    directory: &Path,
+    report: Option<&Bugreport>,
+    diagnose: Option<&Diagnose>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8> {
+    let (output, mode) = match (report, diagnose) {
+        (Some(args), _) => (&args.output, args.diagnose.as_deref()),
+        (_, Some(args)) => (&args.output, Some(args.mode.as_str())),
+        _ => return Err("expected diagnostic options".into()),
+    };
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_secs()
+        .try_into()?;
+    let suffix = if output.no_suffix {
+        String::new()
+    } else {
+        let format = output.suffix.as_deref().unwrap_or("%Y-%m-%d-%H%M");
+        let value = Date::Custom(format).render(&Person {
+            seconds,
+            zone: "+0000",
+            raw: b"",
+            name: b"",
+            email: b"",
+        });
+        if value.contains(['/', '\\', ':']) || value.chars().any(char::is_control) {
+            return Err("invalid diagnostic suffix".into());
+        }
+        format!("-{value}")
+    };
+    let root = directory.join(&output.output_directory);
+    let repo = external_git::discover(directory)?;
+    let system = format!(
+        "rgit version {}\ncpu: {}\nOS: {}\n",
+        env!("CARGO_PKG_VERSION"),
+        env::consts::ARCH,
+        env::consts::OS
+    );
+    let archive = mode.map(|mode| {
+        let all = mode == "all";
+        if all {
+            writeln!(err, "warning: full diagnostics include private repository metadata, configuration and hooks")?;
+        }
+        rgit_core::archive::diagnostic_archive(all, repo.as_ref(), seconds, &system)
+    }).transpose()?;
+    if report.is_some() {
+        let mut text = format!(
+            "What did you do before the bug happened?\n\nWhat did you expect to happen?\n\nWhat happened instead?\n\n[System Info]\n{system}\n[Enabled Hooks]\n"
+        );
+        if let Some(repo) = &repo {
+            for hook in repo.diagnostic_hooks()? {
+                text.push_str(&hook);
+                text.push('\n');
+            }
+        } else {
+            text.push_str("Not in a repository\n");
+        }
+        let name = format!("git-bugreport{suffix}.txt");
+        rgit_core::write::publish_report(&root, &name, text.as_bytes())?;
+        writeln!(
+            err,
+            "Created new report at '{}'.",
+            root.join(name).display()
+        )?;
+    }
+    if let Some(data) = archive {
+        let name = format!("git-diagnostics{suffix}.zip");
+        rgit_core::write::publish_report(&root, &name, &data)?;
+        writeln!(out, "Collecting diagnostic info\n\n{system}")?;
+        writeln!(
+            err,
+            "Diagnostics complete.\nAll of the gathered info is captured in '{}'",
+            root.join(name).display()
+        )?;
+    }
+    Ok(0)
+}
+
+// Only emit known built-in command names. Raw argv and config values can
+// contain private data even for a command that fails to parse.
+pub(super) struct Trace {
+    normal: Option<Box<dyn Write>>,
+    event: Option<Box<dyn Write>>,
+}
+
+fn trace_target(key: &str, option: &[u8], settings: &[Setting]) -> (Option<Box<dyn Write>>, bool) {
+    let value = env::var_os(key).or_else(|| {
+        let raw = external_git::setting(settings, b"trace2", None, option)?
+            .entry
+            .value
+            .as_deref()?;
+        Some(crate::native_path(raw).ok()?.into_os_string())
+    });
+    let Some(value) = value else {
+        return (None, false);
+    };
+    if matches!(
+        value.to_ascii_lowercase().as_encoded_bytes(),
+        b"1" | b"2" | b"true"
+    ) {
+        return (Some(Box::new(std::io::stderr())), false);
+    }
+    let path = Path::new(&value);
+    if !path.is_absolute() {
+        return (None, false);
+    }
+    let max_files = env::var("GIT_TRACE2_MAX_FILES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    match rgit_core::write::open_trace(path, max_files) {
+        Ok(Some((file, full))) => (Some(Box::new(file)), full),
+        Ok(None) => (None, false),
+        Err(error) => {
+            eprintln!("warning: cannot open {key}: {error}");
+            (None, false)
+        }
+    }
+}
+
+impl Trace {
+    pub(super) fn start(argv: &[OsString], directory: &Path) -> Self {
+        use clap::CommandFactory;
+        // Repository contents and command-line overrides cannot select a
+        // trace destination. Errors here cannot prevent normal dispatch.
+        let mut settings = config_stack::load(directory, None, None, true, &[]).unwrap_or_default();
+        settings.retain(|s| s.protected() && matches!(s.scope, Scope::System | Scope::Global));
+        let (normal, normal_full) = trace_target("GIT_TRACE2", b"normaltarget", &settings);
+        let (event, event_full) = trace_target("GIT_TRACE2_EVENT", b"eventtarget", &settings);
+        let mut trace = Self { normal, event };
+        if trace.normal.is_none() && trace.event.is_none() {
+            return trace;
+        }
+        let name = crate::subcommand_index(argv)
+            .and_then(|i| argv[i].to_str())
+            .filter(|name| crate::Cli::command().find_subcommand(name).is_some())
+            .unwrap_or("unknown");
+        let version = env!("CARGO_PKG_VERSION");
+        if let Some(out) = &mut trace.normal {
+            let _ = writeln!(out, "version {version}");
+            if normal_full {
+                let _ = writeln!(out, "too_many_files");
+            }
+            let _ = writeln!(out, "start rgit {name}\ncmd_name {name} ({name})");
+        }
+        if let Some(out) = &mut trace.event {
+            trace_event(out, "version", &format!(r#""evt":"4","exe":"{version}""#));
+            if event_full {
+                trace_event(out, "too_many_files", r#""target":"directory""#);
+            }
+            trace_event(out, "start", &format!(r#""argv":["rgit","{name}"]"#));
+            trace_event(
+                out,
+                "cmd_name",
+                &format!(r#""name":"{name}","hierarchy":"{name}""#),
+            );
+        }
+        trace
+    }
+
+    pub(super) fn finish(mut self, result: &Result<u8>) {
+        let code = result.as_ref().copied().unwrap_or(128);
+        for kind in ["exit", "atexit"] {
+            if let Some(out) = &mut self.normal {
+                let _ = writeln!(out, "{kind} code:{code}");
+            }
+            if let Some(out) = &mut self.event {
+                trace_event(out, kind, &format!(r#""code":{code}"#));
+            }
+        }
+    }
+}
+
+// Emit each complete event in one append. A trace sink failure must never
+// change the command result, particularly after a successful publication.
+fn trace_event(out: &mut dyn Write, kind: &str, details: &str) {
+    let pid = std::process::id();
+    let line = format!(
+        "{{\"event\":\"{kind}\",\"sid\":\"rgit-P{pid:08x}\",\"thread\":\"main\",{details}}}\n"
+    );
+    let _ = out.write_all(line.as_bytes());
+}

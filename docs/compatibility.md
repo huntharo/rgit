@@ -30,7 +30,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit -C <directory> merge-base [-a/--all] <left> <right>` | Best common ancestor(s); no base exits 1 with no output. Multiple bases follow descending committer date, with ties in discovery order. Plain mode returns the first. |
 | `rgit -C <directory> merge-base --is-ancestor <left> <right>` | No stdout; exits 0 if left is an ancestor of right, 1 otherwise. Errors exit 128. |
 | `rgit -C <directory> rev-list [--count] <revisions>...` | List or count selected reachable commits. See [history search](#history-search-and-patch-equivalence). |
-| `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
+| `rgit -C <directory> init [-q] [--bare] [--shared[=<mode>]] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
 | `rgit add [-n] [-N] [-u\|-A] [-f] [--renormalize] [--pathspec-from-file=<file> [--pathspec-file-nul]] [--] [<pathspec>...]` | Stage files or directories selected by [pathspecs](#pathspecs) relative to `-C`. `-N` records new paths as intent-to-add without staging their contents. With no path arguments, `-u` stages tracked changes and `-A` also stages untracked paths throughout the repository. `-f` includes ignored paths. Explicit ignored paths exit 1. `--renormalize` restages tracked paths through the current clean conversion, including CRLF text that `-u` would keep; like C Git it needs a pathspec unless `-u` is given. `--pathspec-from-file` reads one pathspec per line (C-quoted lines are decoded, a CR before LF is dropped; `-` is standard input) or NUL-separated names with `--pathspec-file-nul`, and refuses pathspec arguments, `-p` and empty entries as C Git does. |
 | `rgit commit [-q] [-a/--all] [-m <message>...] [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. `-a` also stages tracked modifications and deletions. Without a message, use the configured editor. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
 | `rgit -C <directory> merge [--ff\|--no-ff\|--ff-only] [-s ours] [-X <option>]... [--squash] [--no-commit] [--allow-unrelated-histories] [--log[=<n>]] [-m <message>\|-F <file>] <revision>...` | Integrate commits. The default fast-forwards when possible and otherwise creates a merge. See [merge strategies](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483). |
@@ -2150,7 +2150,7 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `name-rev [--tags] [--refs=<pattern>] [--exclude=<pattern>] [--name-only] [--always] [--all\|--stdin\|<commit-ish>...]` | Name reachable commits and named objects. Prefer tag names and then distance. Prefer first-parent expressions for a chosen ref. Equidistant refs and overlapping merge paths can yield a different valid name from C Git. `--all` lists in rgit revision-walk order. Stdin annotation recognizes full hexadecimal object IDs. Unknown names print `undefined`. |
 | `check-mailmap [--stdin] [<contact>...]` | Apply repository-root `.mailmap`, `mailmap.blob`, and `mailmap.file`, in order. Bare repositories default to `HEAD:.mailmap` for the blob. |
 | `interpret-trailers [--trailer <key>[=:]<value>] [--where <position>] [--if-exists <action>] [--if-missing <action>] [--only-trailers] [--only-input] [--unfold] [--parse] [--in-place] [<file>...]` | Read or edit the final trailer block and preserve any patch after the divider. In-place edits use a lock and atomic rename. External trailer commands are refused. |
-| `var [-l\|<variable>]` | Read the author and committer identities, editor, sequence editor, pager and default branch. `-l` also prints configuration. Editor and pager values are returned as text. |
+| `var [-l\|<variable>]` | Read the author and committer identities, editor, sequence editor, pager and default branch. Direct queries also support the global and system config and attributes paths and `GIT_SHELL_PATH`. `-l` also prints configuration. Editor and pager values are returned as text. |
 | `rev-list [<revision>...]` | `--timestamp`, `--no-object-names`, `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`, `--no-merges`, `--max-count` / `-n`, `--skip`, `--reverse`, `--left-right`, `--left-only`, `--right-only`, `--cherry-mark`, `--cherry-pick`, `--cherry`, `--boundary`, `--ancestry-path`, `--full-history`, `--simplify-merges`, `--simplify-by-decoration`, `--topo-order`, `--date-order`, `--author-date-order`, `--count`, `--objects`, `--objects-edge`, `--filter=<spec>`, `--missing=<action>`, `--disk-usage[=human]`, `--[no-]use-bitmap-index`, two-dot and three-dot ranges, and exclusions with `^`. |
 | `rev-parse [<query-or-revision>...]` | Full or unique abbreviated IDs, full or abbreviated symbolic ref names, per-worktree and shared Git paths, worktree prefix, parent and superproject paths, location predicates, local environment variable names, and hash/ref formats. `--sq-quote` quotes arbitrary arguments without repository discovery. |
 | `symbolic-ref [-q] [--short] [--no-recurse] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains or report only the immediate target with `--no-recurse`. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. Like Git, switching HEAD without `-m` logs an entry with an empty message when `core.logAllRefUpdates` is `always` or true, unset in a non-bare repository, or when HEAD already has a log. Without a configured identity that entry uses `rgit <rgit@localhost>`, as `switch` does. |
@@ -2875,15 +2875,61 @@ rgit-only behavior; C Git has no equivalent. See
   configured is tested for equivalent results. The general projection engine
   publishes files serially.
 
+## Command selection and diagnostics (PWR-698)
+
+Leading `-C` options resolve in sequence, ignoring empty arguments.
+`--git-dir` and `--work-tree` override `GIT_DIR` and `GIT_WORK_TREE` and
+resolve relative to the final directory. An explicit Git directory can
+also name a gitfile. Implicit discovery and ownership checks observe
+`GIT_CEILING_DIRECTORIES` and stop at filesystem boundaries unless
+`GIT_DISCOVERY_ACROSS_FILESYSTEM` enables crossing. `repo info` reports
+repository paths and formats, including NUL-delimited output. Layout
+queries can resolve a configured `core.worktree` relative to the Git
+directory. Writes to a different checkout require an explicit work tree.
+
+`init` accepts branch, object and ref format defaults from configuration
+and the corresponding environment overrides. It refuses explicit Git
+directory and work tree selectors. `--shared` records the sharing policy
+and fast-forward restriction and applies Unix permissions during files
+backend initialization. Ordinary `add` respects the policy for the index,
+new loose objects and their fan-out directories. Shared reftable init,
+pack creation and some later writes lack this permission handling.
+
+Help and completion list native commands and a selection of configuration
+keys. There is no manual viewer. `--no-advice` suppresses long status
+hints and the empty pathspec advice from `add`. Autocorrection can execute a unique
+built-in one edit away. `for-each-repo --config=<key> [--keep-going]`
+dispatches non-recursive built-ins in configuration order.
+
+`bugreport` writes a text questionnaire without launching an editor.
+`diagnose` and `bugreport --diagnose` create a statistics ZIP. Names use
+UTC by default and existing files are never replaced. Explicit
+`--diagnose=all` or `--mode=all` also archives private Git metadata
+including config, hooks and logs. Check the archive before sharing it.
+Links and lock files are excluded.
+
+Trace2 normal and event output covers command start, name and exit.
+System or global configuration can select stderr, an absolute file or a
+directory. `GIT_TRACE2` and `GIT_TRACE2_EVENT` override those settings.
+`GIT_TRACE2_MAX_FILES` limits new files in directory sinks. Trace records
+omit user arguments, environment data, config values and performance regions.
+
 ## Configuration and client extensions
 
 The CLI checks ownership before reading repository configuration during
 implicit discovery. A foreign checkout, Git directory or shared directory
 requires a protected `safe.directory` entry from system, global or command
 configuration. An absolute path names the checkout root or bare repository.
-A trailing `/*` permits descendants, `*` permits every repository, and an
+A dot names the invocation directory. A trailing `/*` permits descendants, `*` permits every repository, and an
 empty value clears earlier allowances. The stronger checks for running
 external commands from repositories with gitfiles still apply.
+
+`rgit config` supports `get`, `list`, `set` and `unset` with the legacy
+selectors, plus `--add` and `set --append` for multiple values. A leading
+`--config-env=<key>=<variable>` supplies a command-scope value. `GIT_CONFIG`
+selects a file for the config command. Typed path reads skip missing
+`:(optional)` paths before choosing the last value. File input accepts a
+UTF-8 BOM. Blob input diagnoses it as a bad first line.
 
 `rgit config` accepts `--system`, `--global`, `--local`, and `--worktree`
 as file selectors. Reads of the hierarchy expand includes by default.
@@ -2974,15 +3020,13 @@ limits below. Unknown mandatory extensions also fail.
 
 Native discovery uses anchored local metadata to decide repository format,
 worktree layout, and ref backend. Config queries, extension dispatch, and
-the CLI transport layer use the config hierarchy. Repository selection
-environment overrides are outside native discovery. When protected
+the CLI transport layer use the config hierarchy. When protected
 configuration (system, global or `-c`) sets `safe.bareRepository=explicit`,
-every command except `init`, `clone` and `version` refuses a bare
-repository found by discovery, unless its Git directory is named `.git` or
-lies below `.git/worktrees/` or `.git/modules/`. rgit has no explicit
-repository selection, so repository-free commands such as `config --global`
-also refuse inside such a directory, where C Git runs them outside any
-repository. The runtime dependency
+implicit discovery refuses a bare repository unless its Git directory
+is named `.git` or lies below `.git/worktrees/` or `.git/modules/`.
+Explicit Git directories are allowed. Standalone config commands naming a
+system, global or specific file skip discovery unless expanding includes.
+The runtime dependency
 graph is free of Gitoxide. Pager, editor, and remote transport helper
 launchers are outside this contract. CI checks the lockfile, manifests and
 runtime source policy.
@@ -3541,7 +3585,8 @@ These behaviors were found or confirmed by the clean-room audit in
 - **Discovery inside a submodule.** A Git directory whose `core.worktree`
   resolves, relative to that directory, to the very checkout discovery
   entered through is admitted. This is how `git submodule` records a
-  submodule's checkout. Any other `core.worktree` is still refused.
+  submodule's checkout. A different `core.worktree` is permitted for
+  `rev-parse` and `repo info` layout queries.
 - **`.gitmodules` checks in fsck.** Errors exit 1 with Git's message IDs:
   `gitmodulesName` (an empty name or a `..` component under `/` or `\`),
   `gitmodulesPath` (a path starting with `-`), `gitmodulesUrl` (a URL starting

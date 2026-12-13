@@ -1,6 +1,7 @@
 //! Repository roots from the gitrepository-layout and git-worktree formats.
 
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -14,6 +15,44 @@ use super::{
 };
 
 const POINTER_LIMIT: usize = 64 * 1024;
+
+/// CLI discovery inputs. These apply only to the command's starting
+/// directory, never to independent transports or nested repositories.
+#[derive(Default)]
+pub struct Selection {
+    pub start: PathBuf,
+    pub git_dir: Option<PathBuf>,
+    pub work_tree: Option<PathBuf>,
+    pub ceilings: Vec<PathBuf>,
+    pub across_filesystems: bool,
+    pub query_layout: bool,
+}
+
+thread_local! {
+    static SELECTION: RefCell<Option<Selection>> = const { RefCell::new(None) };
+}
+
+impl Selection {
+    /// Scope discovery to one invocation without changing environment or cwd.
+    pub fn run<T>(self, operation: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Selection>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SELECTION.replace(self.0.take());
+            }
+        }
+        let _restore = Restore(SELECTION.replace(Some(self)));
+        operation()
+    }
+
+    pub fn explicit_work_tree() -> bool {
+        SELECTION.with_borrow(|s| s.as_ref().is_some_and(|s| s.work_tree.is_some()))
+    }
+
+    pub fn explicit_git_dir() -> Option<PathBuf> {
+        SELECTION.with_borrow(|s| s.as_ref()?.git_dir.clone())
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Entry {
@@ -121,12 +160,44 @@ impl Repository {
         } else {
             std::path::absolute(original)?
         };
-        for path in start.ancestors() {
-            if let Some(repo) = Self::candidate(path, transport, Entry::Standard)? {
-                return Ok(repo);
+        Self::find(&start, |_, git, worktree, selection| {
+            Self::open(git, worktree, transport, Entry::Standard, selection)
+        })?
+        .ok_or(Error::NotRepository(start))
+    }
+
+    // Admission and discovery must stop at exactly the same boundary.
+    fn find<T>(
+        start: &Path,
+        found: impl FnOnce(&Path, Anchor, Option<Anchor>, Option<&Selection>) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        SELECTION.with_borrow(|current| {
+            let selection = current.as_ref().filter(|s| s.start == start);
+            if let Some(argument) = selection.and_then(|s| s.git_dir.as_deref()) {
+                let path = resolve_git_dir(start, argument)?;
+                let git = Anchor::open(&start.join(path).canonicalize()?, Root::GitDir)?;
+                return found(start, git, None, selection).map(Some);
             }
-        }
-        Err(Error::NotRepository(start))
+            let mut volume = None;
+            for path in start.ancestors() {
+                if path != start
+                    && selection.is_some_and(|s| s.ceilings.iter().any(|ceiling| ceiling == path))
+                {
+                    break;
+                }
+                let candidate = Anchor::open(path, Root::Worktree)?;
+                if selection.is_some_and(|s| !s.across_filesystems) {
+                    let current = candidate.id()?.volume;
+                    if volume.replace(current).is_some_and(|v| v != current) {
+                        break;
+                    }
+                }
+                if let Some((git, worktree)) = Self::roots(candidate, Entry::Standard)? {
+                    return found(path, git, worktree, selection).map(Some);
+                }
+            }
+            Ok(None)
+        })
     }
 
     /// Open exactly the approved endpoint, without walking to an ancestor repository.
@@ -139,18 +210,15 @@ impl Repository {
     }
 
     fn candidate(path: &Path, transport: bool, entry: Entry) -> Result<Option<Self>, Error> {
-        Self::roots(path, entry)?
-            .map(|(git, worktree)| Self::open(git, worktree, transport, entry))
+        Self::roots(Anchor::open(path, Root::Worktree)?, entry)?
+            .map(|(git, worktree)| Self::open(git, worktree, transport, entry, None))
             .transpose()
     }
 
     /// Check CLI discovery before parsing repository configuration. The
     /// caller supplies only system, global and command-scope allowances.
     pub fn check_ownership(start: &Path, safe: &[PathBuf]) -> Result<(), Error> {
-        for path in start.ancestors() {
-            let Some((git, worktree)) = Self::roots(path, Entry::Standard)? else {
-                continue;
-            };
+        Self::find(start, |path, git, worktree, _| {
             let root = worktree.as_ref().unwrap_or(&git);
             if protected_directory(root, safe) {
                 return Ok(());
@@ -179,13 +247,13 @@ impl Repository {
             {
                 return Err(Error::DubiousOwnership(path.to_owned()));
             }
-            break;
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 
-    fn roots(path: &Path, entry: Entry) -> Result<Option<(Anchor, Option<Anchor>)>, Error> {
-        let candidate = Anchor::open(path, Root::Worktree)?;
+    fn roots(candidate: Anchor, entry: Entry) -> Result<Option<(Anchor, Option<Anchor>)>, Error> {
+        let path = candidate.display_path();
         match candidate.lstat(b".git")?.map(|meta| meta.kind) {
             Some(Kind::Dir) => {
                 let git = candidate.sub(b".git")?;
@@ -219,13 +287,13 @@ impl Repository {
     }
 
     pub(crate) fn open_submodule(git: Anchor, worktree: Anchor) -> Result<Self, Error> {
-        Self::open(git, Some(worktree), true, Entry::Submodule)
+        Self::open(git, Some(worktree), true, Entry::Submodule, None)
     }
 
     /// Open an absorbed module Git directory whose checkout is absent, for
     /// object and reference reads only.
     pub(crate) fn open_module_gitdir(git: Anchor) -> Result<Self, Error> {
-        Self::open(git, None, true, Entry::Submodule)
+        Self::open(git, None, true, Entry::Submodule, None)
     }
 
     fn common_root(git: &Anchor, entry: Entry) -> Result<Option<Anchor>, Error> {
@@ -254,6 +322,7 @@ impl Repository {
         worktree: Option<Anchor>,
         transport: bool,
         entry: Entry,
+        selection: Option<&Selection>,
     ) -> Result<Self, Error> {
         let common = Self::common_root(&git, entry)?;
         let shared = common.as_ref().unwrap_or(&git);
@@ -278,11 +347,21 @@ impl Repository {
             }
             config.boolean(b"core", key)
         };
+        // Without a declared non-negative format, Git infers the layout
+        // from the discovered roots instead of applying local redirects.
+        let declared = format.version >= 0
+            && config
+                .get(b"core", None, b"repositoryformatversion")
+                .is_some();
         let worktree_setting = worktree_config
             .as_ref()
             .and_then(|c| c.get(b"core", None, b"worktree"))
-            .or_else(|| config.get(b"core", None, b"worktree"));
-        if let Some(setting) = worktree_setting
+            .or_else(|| config.get(b"core", None, b"worktree").filter(|_| declared));
+        let explicit_tree = selection.and_then(|s| s.work_tree.as_deref());
+        let explicit_git = selection.is_some_and(|s| s.git_dir.is_some());
+        let worktree = if let Some(path) = explicit_tree {
+            Some(Anchor::open(path, Root::Worktree)?)
+        } else if let Some(setting) = worktree_setting
             && entry != Entry::Submodule
             && !names_discovered_worktree(
                 &git,
@@ -291,8 +370,22 @@ impl Repository {
                 setting.value.as_deref(),
             )?
         {
-            return Err(Error::Unsupported("core.worktree"));
-        }
+            // A local setting can describe a different checkout for layout
+            // queries. Never let it redirect a mutation or execution.
+            if !selection.is_some_and(|s| s.query_layout) {
+                return Err(Error::Unsupported("core.worktree"));
+            }
+            let value = setting
+                .value
+                .as_deref()
+                .ok_or(Error::Malformed("core.worktree"))?;
+            let path = resolve_path(git.display_path(), value)?.canonicalize()?;
+            Some(Anchor::open(&path, Root::Worktree)?)
+        } else if let Some(s) = selection.filter(|_| explicit_git) {
+            Some(Anchor::open(&s.start, Root::Worktree)?)
+        } else {
+            worktree
+        };
 
         // The backward link is the .git file of a linked checkout. Discovery
         // from that checkout already holds its root, even if it was moved.
@@ -323,7 +416,9 @@ impl Repository {
         } else {
             worktree
         };
-        let bare = if common.is_some() {
+        let bare = if explicit_tree.is_some() {
+            false
+        } else if common.is_some() {
             // A linked worktree of a bare repository inherits core.bare
             // from the common config but is itself a working checkout.
             worktree_config
@@ -333,7 +428,9 @@ impl Repository {
                 .flatten()
                 .unwrap_or(false)
         } else {
-            boolean(b"bare")?.unwrap_or(worktree.is_none())
+            boolean(b"bare")?
+                .filter(|_| declared)
+                .unwrap_or(worktree.is_none())
         };
         let settings = Settings {
             bare,
@@ -344,7 +441,9 @@ impl Repository {
 
         shared.sub(b"objects")?;
         shared.sub(b"refs")?;
-        read_optional(&git, b"HEAD", POINTER_LIMIT)?.ok_or(Error::Malformed("HEAD"))?;
+        if !valid_head(&git)? {
+            return Err(Error::Malformed("HEAD"));
+        }
         Ok(Self {
             read_alternates: Vec::new(),
             git,
@@ -482,11 +581,25 @@ pub fn resolve_git_dir(directory: &Path, argument: &Path) -> Result<PathBuf, Err
         (path.clone(), argument.to_owned())
     };
     let git = Anchor::open(&target, Root::GitDir)?;
-    if git.lstat(b"HEAD")?.is_none()
+    if !valid_head(&git)?
         || (git.lstat(b"commondir")?.is_none()
             && (git.lstat(b"objects")?.is_none() || git.lstat(b"refs")?.is_none()))
     {
         return Err(invalid());
     }
     Ok(spelling)
+}
+
+// Discovery accepts a symbolic refs/ target or a hexadecimal object name.
+// Resolving the target and checking its hash width belong to the ref reader.
+fn valid_head(git: &Anchor) -> Result<bool, Error> {
+    let Some(head) = read_optional(git, b"HEAD", POINTER_LIMIT)? else {
+        return Ok(false);
+    };
+    if let Some(target) = head.strip_prefix(b"ref:") {
+        return Ok(target.trim_ascii_start().starts_with(b"refs/"));
+    }
+    Ok(head
+        .get(..40)
+        .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)))
 }

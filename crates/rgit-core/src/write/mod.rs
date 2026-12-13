@@ -27,7 +27,7 @@ mod checkout;
 mod commit;
 mod commit_all;
 pub(crate) mod config;
-pub use config::{config_file_change, config_file_change_matching};
+pub use config::{config_file_append, config_file_change, config_file_change_matching};
 mod cow;
 mod failpoint;
 pub mod fast_io;
@@ -57,6 +57,7 @@ mod restore;
 pub use restore::PathspecNoMatch;
 pub use rm_mv::{RemovalRefusal, RemoveOptions, RemoveOutcome};
 mod rm_mv;
+mod sharing;
 mod sparse_checkout;
 mod stash;
 mod submodule;
@@ -87,6 +88,7 @@ pub use index_plumbing::{
 };
 pub use init::{
     InitOptions, InitPublishedError, ObjectFormat, RefFormat, init, init_with_ref_format,
+    init_with_sharing,
 };
 pub use lock::{
     LockPublishedUnreachableError, LockPublishedUnsyncedError, ObservedTarget,
@@ -168,4 +170,60 @@ fn interchange_file(path: &std::path::Path, bytes: &[u8], new: bool) -> Result<(
         return Err(branch::WorkflowError::Conflict(name).into());
     }
     lock.publish_synced()
+}
+
+/// Publish a diagnostic artifact only if its name is still unused.
+pub fn publish_report(
+    directory: &std::path::Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), crate::Error> {
+    if std::path::Path::new(name).file_name() != Some(std::ffi::OsStr::new(name)) {
+        return Err(crate::Error::InvalidPath(name.as_bytes().to_vec()));
+    }
+    let root = init::open_or_create(directory)?;
+    let mut lock = LockFile::acquire_with_mode(&root, name.as_bytes(), 0o600)?;
+    lock.write_all(bytes)?;
+    lock.commit_new()
+}
+
+/// An operator-selected trace sink. Never follow a symlink at the leaf
+/// or block opening a FIFO. Trace output is an append-only diagnostic stream.
+pub fn open_trace(
+    path: &std::path::Path,
+    max_files: usize,
+) -> Result<Option<(std::fs::File, bool)>, crate::Error> {
+    let parent = path
+        .parent()
+        .filter(|_| path.is_absolute())
+        .ok_or(crate::Error::UnsupportedCapability("relative trace path"))?;
+    let leaf = path.file_name().ok_or(crate::Error::UnsupportedCapability(
+        "missing trace filename",
+    ))?;
+    let root = crate::fsx::Anchor::open(parent, crate::fsx::Root::ExplicitDiff)?;
+    let leaf = branch::native_bytes(leaf)?;
+    if matches!(
+        root.lstat(&leaf)?.map(|meta| meta.kind),
+        Some(crate::fsx::Kind::Dir)
+    ) {
+        let dir = root.sub(&leaf)?;
+        const DISCARD: &[u8] = b"git-trace2-discard";
+        if dir.lstat(DISCARD)?.is_some() {
+            return Ok(None);
+        }
+        // Git counts the two dot entries toward the directory limit.
+        let full = max_files != 0 && dir.read_dir_types(b"")?.len().saturating_add(2) >= max_files;
+        let name = if full {
+            DISCARD.to_vec()
+        } else {
+            format!("rgit-{}", object::unique_suffix()).into_bytes()
+        };
+        return match dir.create_new(&name, 0o600) {
+            Ok(file) => Ok(Some((file, full))),
+            Err(crate::Error::AlreadyExists(_)) => Ok(None),
+            Err(error) => Err(error),
+        };
+    }
+    let (file, _) = root.open_append(&leaf, 0o600)?;
+    Ok(Some((file, false)))
 }

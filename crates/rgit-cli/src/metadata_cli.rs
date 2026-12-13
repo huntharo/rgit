@@ -332,6 +332,55 @@ pub fn var(
         }
         return Ok(0);
     }
+    if let Some(name) = args.variable.as_deref() {
+        let disabled = |key| {
+            environment(key).is_some_and(|v| {
+                !matches!(
+                    v.to_ascii_lowercase().as_slice(),
+                    b"" | b"false" | b"off" | b"no" | b"0"
+                )
+            })
+        };
+        let paths = match name {
+            "GIT_CONFIG_GLOBAL" => config_stack::global_paths(),
+            "GIT_CONFIG_SYSTEM" if !disabled("GIT_CONFIG_NOSYSTEM") => {
+                vec![config_stack::system_path()]
+            }
+            "GIT_ATTR_SYSTEM" if !disabled("GIT_ATTR_NOSYSTEM") => {
+                vec![PathBuf::from("/etc/gitattributes")]
+            }
+            "GIT_ATTR_GLOBAL" => {
+                if let Some(value) = config(&settings, b"core.attributesfile") {
+                    vec![config_stack::interpolate_path(
+                        &value,
+                        config_stack::home().as_deref(),
+                    )?]
+                } else {
+                    env::var_os("XDG_CONFIG_HOME")
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .or_else(|| config_stack::home().map(|home| home.join(".config")))
+                        .map(|dir| dir.join("git/attributes"))
+                        .into_iter()
+                        .collect()
+                }
+            }
+            "GIT_SHELL_PATH" => vec![PathBuf::from("/bin/sh")],
+            "GIT_CONFIG_SYSTEM" | "GIT_ATTR_SYSTEM" => return Ok(1),
+            name if VARIABLES.contains(&name) => Vec::new(),
+            _ => {
+                eprintln!("usage: rgit var (-l | <variable>)");
+                return Ok(129);
+            }
+        };
+        if !paths.is_empty() {
+            for path in paths {
+                out.write_all(&crate::git_path_bytes(&path)?)?;
+                writeln!(out)?;
+            }
+            return Ok(0);
+        }
+    }
     if let Some(value) = var_value(
         args.variable.as_deref().unwrap_or_default(),
         &settings,
@@ -392,11 +441,7 @@ fn var_value(
                     },
                 ),
         ),
-        "GIT_DEFAULT_BRANCH" => Some(
-            config(settings, b"init.defaultbranch")
-                .or_else(|| environment("GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME"))
-                .unwrap_or_else(|| b"master".to_vec()),
-        ),
+        "GIT_DEFAULT_BRANCH" => Some(default_branch(settings)),
         "GIT_AUTHOR_IDENT" | "GIT_COMMITTER_IDENT" => {
             let role = if variable == "GIT_AUTHOR_IDENT" {
                 "AUTHOR"
@@ -445,4 +490,10 @@ fn var_value(
         _ => return Ok(None),
     };
     Ok(value)
+}
+
+pub(super) fn default_branch(settings: &[Setting]) -> Vec<u8> {
+    environment("GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME")
+        .or_else(|| config(settings, b"init.defaultbranch"))
+        .unwrap_or_else(|| b"master".to_vec())
 }

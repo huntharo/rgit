@@ -679,6 +679,11 @@ impl Repository {
         includes: bool,
     ) -> Result<Vec<crate::store::config_stack::Setting>, Error> {
         let data = self.object_data(revision, crate::ObjectKind::Blob)?;
+        // The blob reader, unlike the file reader, treats a leading BOM
+        // as data on the first configuration line.
+        if data.starts_with(b"\xef\xbb\xbf") {
+            return Err(crate::store::Error::ConfigSyntax(1).into());
+        }
         let config = crate::store::config::Config::parse(data)?;
         Ok(crate::store::config_stack::load_entries(
             config.entries().to_vec(),

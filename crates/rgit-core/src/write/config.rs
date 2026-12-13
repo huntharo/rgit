@@ -40,7 +40,17 @@ impl LocalRepository {
     }
 
     pub fn config_set(&self, key: &[u8], value: &[u8]) -> Result<bool, Error> {
-        change_config_at(&self.common, CONFIG, key, Some(value), false, None)
+        self.config_change_matching(key, Some(value), false, None)
+    }
+
+    pub fn config_change_matching(
+        &self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        all: bool,
+        pattern: Option<&Pattern>,
+    ) -> Result<bool, Error> {
+        change_config_at(&self.common, CONFIG, key, value, all, pattern)
     }
 
     pub fn config_unset(&self, key: &[u8], all: bool) -> Result<bool, Error> {
@@ -55,6 +65,31 @@ impl LocalRepository {
     ) -> Result<bool, Error> {
         change_config_at(&self.common, CONFIG, key, None, all, pattern)
     }
+}
+
+fn append_value(config: &Config, key: &[u8], value: &[u8]) -> Result<Vec<Edit>, Error> {
+    let (section, subsection, name) = split_key(key)?;
+    let mut bytes = header(section, subsection)?;
+    bytes.extend_from_slice(b"\n\t");
+    bytes.extend(assignment(name, value)?);
+    bytes.push(b'\n');
+    Ok(vec![append(config, bytes)])
+}
+
+pub fn config_file_append(path: &std::path::Path, key: &[u8], value: &[u8]) -> Result<bool, Error> {
+    let parent = path
+        .parent()
+        .ok_or(WorkflowError::Malformed("config parent"))?;
+    let name = path
+        .file_name()
+        .ok_or(WorkflowError::Malformed("config file name"))?;
+    let root = crate::fsx::Anchor::open(parent, crate::fsx::Root::ExplicitDiff)?;
+    edit_named(
+        &root,
+        name.as_encoded_bytes(),
+        |config| Ok((append_value(config, key, value)?, ())),
+        |()| Ok(()),
+    )
 }
 
 fn change_config_at(
@@ -79,18 +114,24 @@ fn change_config_at(
                 if matches(entry, section, subsection, name)
                     && pattern.map_or(Ok(true), |p| p.matches_value(entry.value.as_deref()))?
                 {
-                    edits.push((range.clone(), replacement.clone()));
+                    // A replacement collapses all matching entries to one.
+                    edits.push((
+                        range.clone(),
+                        if edits.is_empty() {
+                            replacement.clone()
+                        } else {
+                            Vec::new()
+                        },
+                    ));
                 }
             }
             if edits.len() > 1 && !all {
-                return Err(WorkflowError::Conflict(key.to_vec()).into());
+                return Err(Error::MultipleConfigValues(key.to_vec()));
             }
-            if edits.is_empty() && value.is_some() {
-                let mut bytes = header(section, subsection)?;
-                bytes.extend_from_slice(b"\n\t");
-                bytes.extend_from_slice(&replacement);
-                bytes.push(b'\n');
-                edits.push(append(config, bytes));
+            if edits.is_empty()
+                && let Some(value) = value
+            {
+                edits = append_value(config, key, value)?;
             }
             Ok((edits, ()))
         },
@@ -124,6 +165,19 @@ pub(super) fn edit_at<T>(
 }
 
 impl crate::Repository {
+    pub fn config_append(&self, key: &[u8], value: &[u8], worktree: bool) -> Result<bool, Error> {
+        let plan = |config: &Config| Ok((append_value(config, key, value)?, ()));
+        if worktree && self.inner.format().worktree_config {
+            edit_named(self.inner.git_anchor(), b"config.worktree", plan, |()| {
+                Ok(())
+            })
+        } else if !worktree || self.git_dir() == self.common_dir() {
+            edit_at(self.inner.shared(), plan, |()| Ok(()))
+        } else {
+            Err(WorkflowError::Malformed("worktree config extension is disabled").into())
+        }
+    }
+
     pub fn worktree_config_change(
         &self,
         key: &[u8],

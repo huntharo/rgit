@@ -247,6 +247,7 @@ pub enum Error {
     UnsupportedCapability(&'static str),
     MissingDiffPath(Vec<u8>),
     InvalidPath(Vec<u8>),
+    MultipleConfigValues(Vec<u8>),
     /// Another writer holds this lock file; nothing was changed.
     Locked(std::path::PathBuf),
     /// The destination already exists and the operation does not overwrite it.
@@ -295,6 +296,7 @@ impl std::fmt::Display for Error {
             Self::MissingDiffPath(path) => {
                 write!(f, "No such path '{}' in the diff", BStr::new(path))
             }
+            Self::MultipleConfigValues(key) => write!(f, "{} has multiple values", BStr::new(key)),
             Self::InvalidPath(path) => write!(f, "unsafe repository path: {:?}", BStr::new(path)),
             Self::UnsupportedHistory(feature) => {
                 write!(f, "unsupported history feature: {feature}")

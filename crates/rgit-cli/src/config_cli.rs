@@ -55,6 +55,20 @@ pub struct Config {
     get_urlmatch: bool,
     #[arg(short = 'l', long)]
     list: bool,
+    #[arg(long, alias = "append", conflicts_with = "config_action")]
+    add: bool,
+    #[arg(long, hide = true)]
+    command_form: bool,
+    #[arg(long, conflicts_with = "add")]
+    all: bool,
+    #[arg(long, requires = "get")]
+    regexp: bool,
+    #[arg(long, requires = "get")]
+    show_names: bool,
+    #[arg(long, requires = "get")]
+    url: Option<OsString>,
+    #[arg(long = "value", value_name = "PATTERN", conflicts_with = "add")]
+    value_pattern: Option<OsString>,
     #[arg(long)]
     unset: bool,
     #[arg(long)]
@@ -89,6 +103,11 @@ fn usage(message: &str) -> Result<u8> {
 }
 
 impl Config {
+    /// Explicit sources only need checkout context for conditional includes.
+    pub(crate) fn standalone(&self) -> bool {
+        !self.includes && (self.global || self.system || self.file.is_some())
+    }
+
     fn value_type(&self) -> Result<Option<ValueType>> {
         Ok(Some(if let Some(name) = &self.value_type {
             ValueType::parse(name).ok_or_else(|| format!("unrecognized --type argument, {name}"))?
@@ -127,7 +146,12 @@ impl Config {
 
     /// `config <key>` without a value or action reads the key.
     fn implicit_get(&self) -> bool {
-        !self.reads() && !self.unset && !self.unset_all && self.value.is_none()
+        !self.command_form
+            && !self.reads()
+            && !self.add
+            && !self.unset
+            && !self.unset_all
+            && self.value.is_none()
     }
 }
 
@@ -183,6 +207,20 @@ impl Printer<'_> {
         {
             return Ok([b"file:".as_slice(), os_bytes(file.as_os_str())?.as_ref()].concat());
         }
+        if let Some(repo) = self.repo
+            && let Some(explicit) = rgit_core::store::discover::Selection::explicit_git_dir()
+            && let Ok(suffix) = path.strip_prefix(repo.git_dir())
+            && repo
+                .work_dir()
+                .is_none_or(|root| root == self.directory || !self.directory.starts_with(root))
+        {
+            let base = rgit_core::store::discover::resolve_git_dir(self.directory, &explicit)?;
+            return Ok([
+                b"file:".as_slice(),
+                &crate::git_path_bytes(&base.join(suffix))?,
+            ]
+            .concat());
+        }
         let root = self
             .repo
             .and_then(Repository::work_dir)
@@ -235,6 +273,21 @@ pub(crate) fn run<W: Write>(
     overrides: &[OsString],
     out: &mut W,
 ) -> Result<u8> {
+    if args.list == args.key.is_some() {
+        return usage("wrong number of config arguments");
+    }
+    if args.command_form && (args.get || args.unset) && args.value.is_some() {
+        return usage("use --value=<pattern> to filter values");
+    }
+    if args.url.is_some() && (args.regexp || args.all || args.value_pattern.is_some()) {
+        return Err("--url is incompatible with --regexp, --all or --value".into());
+    }
+    if args.default.is_some() && (args.all || args.url.is_some()) {
+        return Err("--default cannot be used with --all or --url".into());
+    }
+    if !args.command_form && (args.all || args.url.is_some() || args.value_pattern.is_some()) {
+        return usage("expected a config subcommand");
+    }
     let kind = args.value_type()?;
     let get = args.get || args.implicit_get();
     if args.default.is_some() && !get {
@@ -246,13 +299,17 @@ pub(crate) fn run<W: Write>(
     if (args.show_origin || args.show_scope) && !args.reads() && !get {
         return usage("--show-origin and --show-scope are only applicable to reads");
     }
-    if (args.show_origin || args.show_scope) && args.get_urlmatch {
+    if args.show_origin && args.get_urlmatch {
         return usage(
             "--show-origin is only applicable to --get, --get-all, --get-regexp, and --list",
         );
     }
     let scope = args.scope();
-    let repo = crate::external_git::discover(directory)?;
+    let repo = if args.standalone() {
+        None
+    } else {
+        crate::external_git::discover(directory)?
+    };
     let home = config_stack::home();
     let printer = Printer {
         args,
@@ -265,11 +322,11 @@ pub(crate) fn run<W: Write>(
             now: now()?,
         },
     };
-    let value_pattern = match args
+    let legacy_pattern = args
         .value
         .as_ref()
-        .filter(|_| args.get || args.get_all || args.get_regexp || args.unset || args.unset_all)
-    {
+        .filter(|_| args.get || args.get_all || args.get_regexp || args.unset || args.unset_all);
+    let value_pattern = match args.value_pattern.as_ref().or(legacy_pattern) {
         Some(raw) => match Pattern::value(os_bytes(raw)?.as_ref()) {
             Ok(pattern) => Some(pattern),
             Err(error) => {
@@ -291,24 +348,53 @@ pub(crate) fn run<W: Write>(
     let explicit = scope.is_some() || args.file.is_some() || args.blob.is_some();
     let includes = args.includes || (!explicit && !args.no_includes);
     let mut settings = if let Some(file) = &args.file {
+        if args.list && !directory.join(file).try_exists()? {
+            return Err(format!("unable to read config file '{}'", file.display()).into());
+        }
         match &repo {
             Some(repo) => repo.config_file_settings(&directory.join(file), includes)?,
             None => config_stack::load_file(&directory.join(file), None, includes)?,
         }
     } else if let Some(blob) = &args.blob {
-        repo.as_ref()
+        match repo
+            .as_ref()
             .ok_or("config --blob requires a repository")?
-            .config_blob_settings(os_bytes(blob)?, includes)?
+            .config_blob_settings(os_bytes(blob)?, includes)
+        {
+            Err(rgit_core::transport::Error::Store(error))
+                if !args.list && matches!(*error, rgit_core::store::Error::ConfigSyntax(1)) =>
+            {
+                eprintln!(
+                    "error: bad config line 1 in blob {}",
+                    blob.to_string_lossy()
+                );
+                Vec::new()
+            }
+            result => result?,
+        }
     } else {
         match &repo {
             Some(repo) => repo.config_stack(directory, scope, includes, overrides)?,
             None => config_stack::load(directory, None, scope, includes, overrides)?,
         }
     };
-    if args.list {
-        if args.key.is_some() || args.value.is_some() {
-            return Err("config --list accepts no key".into());
+    if kind == Some(ValueType::Path) {
+        let mut filtered = Vec::with_capacity(settings.len());
+        for mut setting in settings {
+            if let Some(value) = setting.entry.value.as_deref() {
+                let Some(target) = config_stack::optional_path(directory, value, home.as_deref())?
+                else {
+                    continue;
+                };
+                if target.len() != value.len() {
+                    setting.entry.value = Some(target.to_vec());
+                }
+            }
+            filtered.push(setting);
         }
+        settings = filtered;
+    }
+    if args.list {
         for setting in &settings {
             printer.prefix(out, setting)?;
             let key = config_query::canonical_key(&setting.entry);
@@ -317,10 +403,11 @@ pub(crate) fn run<W: Write>(
         return Ok(0);
     }
     let key: &[u8] = os_bytes(args.key.as_ref().ok_or("config requires a key")?)?.as_ref();
-    if args.get_urlmatch {
+    if args.get_urlmatch || args.url.is_some() {
         let url = args
-            .value
+            .url
             .as_ref()
+            .or(args.value.as_ref())
             .ok_or("config --get-urlmatch requires a URL")?;
         let url = UrlParts::parse(os_bytes(url)?.as_ref())?;
         let (section, name) = match key.iter().position(|&b| b == b'.') {
@@ -335,6 +422,7 @@ pub(crate) fn run<W: Write>(
             return Ok(1);
         }
         for (full, setting) in found {
+            printer.prefix(out, setting)?;
             let value = printer.value(&full, setting.entry.value.as_deref())?;
             if name.is_some() {
                 out.write_all(value.as_deref().unwrap_or_default())?;
@@ -375,10 +463,25 @@ pub(crate) fn run<W: Write>(
         }
         return Ok(if found { 0 } else { 1 });
     }
-    config_stack::validate_key(key)?;
+    let pattern = if args.regexp {
+        match Pattern::key(key) {
+            Ok(pattern) => Some(pattern),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return Ok(6);
+            }
+        }
+    } else {
+        config_stack::validate_key(key)?;
+        None
+    };
     let mut kept = Vec::new();
     for setting in settings.drain(..) {
-        if config_stack::matches_key(&setting.entry, key)?
+        let matches = match &pattern {
+            Some(pattern) => pattern.matches(&config_query::canonical_key(&setting.entry))?,
+            None => config_stack::matches_key(&setting.entry, key)?,
+        };
+        if matches
             && value_pattern.as_ref().map_or(Ok(true), |p| {
                 p.matches_value(setting.entry.value.as_deref())
             })?
@@ -388,21 +491,46 @@ pub(crate) fn run<W: Write>(
     }
     if kept.is_empty() {
         if let Some(default) = &args.default {
-            let value = printer
-                .value(key, Some(os_bytes(default)?.as_ref()))?
-                .unwrap_or_default();
-            out.write_all(&value)?;
-            out.write_all(&[printer.terminator()])?;
+            let raw: &[u8] = os_bytes(default)?.as_ref();
+            let raw = if kind == Some(ValueType::Path) {
+                let Some(target) = config_stack::optional_path(directory, raw, home.as_deref())?
+                else {
+                    return Ok(1);
+                };
+                target
+            } else {
+                raw
+            };
+            if args.show_scope {
+                out.write_all(b"command")?;
+                out.write_all(&[printer.separator()])?;
+            }
+            if args.show_origin {
+                out.write_all(b"command line:")?;
+                out.write_all(&[printer.separator()])?;
+            }
+            let value = printer.value(key, Some(raw))?.unwrap_or_default();
+            if args.show_names {
+                printer.pair(out, key, Some(&value), b' ')?;
+            } else {
+                out.write_all(&value)?;
+                out.write_all(&[printer.terminator()])?;
+            }
             return Ok(0);
         }
         return Ok(1);
     }
-    let start = if get { kept.len() - 1 } else { 0 };
+    let start = if get && !args.all { kept.len() - 1 } else { 0 };
     for setting in &kept[start..] {
         printer.prefix(out, setting)?;
-        let value = printer.value(key, setting.entry.value.as_deref())?;
-        out.write_all(value.as_deref().unwrap_or_default())?;
-        out.write_all(&[printer.terminator()])?;
+        let full = config_query::canonical_key(&setting.entry);
+        let value = printer.value(&full, setting.entry.value.as_deref())?;
+        if args.show_names {
+            printer.pair(out, &full, value.as_deref(), b' ')?;
+        } else {
+            out.write_all(value.as_deref().unwrap_or_default())?;
+            out.write_all(&[printer.terminator()])?;
+        }
     }
     Ok(0)
 }
@@ -421,11 +549,10 @@ fn write(
     let value = if args.unset || args.unset_all {
         None
     } else {
-        let raw = os_bytes(
-            args.value
-                .as_ref()
-                .ok_or("setting config requires a value")?,
-        )?;
+        let Some(value) = &args.value else {
+            return usage("setting config requires a value");
+        };
+        let raw = os_bytes(value)?;
         Some(match printer.kind {
             Some(kind) => {
                 config_query::normalize_for_write(kind, key, raw.as_ref(), &printer.context)?
@@ -434,37 +561,36 @@ fn write(
         })
     };
     let value = value.as_deref();
-    let changed = if let Some(file) = &args.file {
-        rgit_core::write::config_file_change_matching(
-            &directory.join(file),
-            key,
-            value,
-            args.unset_all,
-            pattern,
-        )?
+    let path = if let Some(file) = &args.file {
+        Some(directory.join(file))
+    } else if let Some(scope @ (Scope::Global | Scope::System)) = printer.scope {
+        Some(config_stack::write_path(directory, scope)?)
     } else {
-        match printer.scope {
-            Some(scope @ (Scope::Global | Scope::System)) => {
-                rgit_core::write::config_file_change_matching(
-                    &config_stack::write_path(directory, scope)?,
-                    key,
-                    value,
-                    args.unset_all,
-                    pattern,
-                )?
-            }
-            Some(Scope::Worktree) => repo
-                .ok_or("worktree config requires a repository")?
-                .worktree_config_change_matching(key, value, args.unset_all, pattern)?,
-            _ => {
-                let local = LocalRepository::discover_tags(directory)?;
-                if let Some(value) = value {
-                    local.config_set(key, value)?
-                } else {
-                    local.config_unset_matching(key, args.unset_all, pattern)?
-                }
-            }
+        None
+    };
+    let all = args.all || args.unset_all;
+    let result = if args.add {
+        let value = value.ok_or("--add requires a value")?;
+        if let Some(path) = path {
+            rgit_core::write::config_file_append(&path, key, value)
+        } else {
+            repo.ok_or("config --add requires a repository")?
+                .config_append(key, value, args.worktree)
         }
+    } else if let Some(path) = path {
+        rgit_core::write::config_file_change_matching(&path, key, value, all, pattern)
+    } else if args.worktree {
+        repo.ok_or("worktree config requires a repository")?
+            .worktree_config_change_matching(key, value, all, pattern)
+    } else {
+        LocalRepository::discover_tags(directory)?.config_change_matching(key, value, all, pattern)
+    };
+    let changed = match result {
+        Err(error @ rgit_core::Error::MultipleConfigValues(_)) => {
+            eprintln!("error: {error}");
+            return Ok(5);
+        }
+        result => result?,
     };
     Ok(if !changed && value.is_none() { 5 } else { 0 })
 }
@@ -474,4 +600,28 @@ fn now() -> Result<i64> {
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs()
         .try_into()?)
+}
+
+/// Translate the command forms onto the same query and edit paths.
+pub(super) fn normalize(args: &mut Vec<OsString>, command: usize) {
+    let index = command + 1;
+    let replacement: &[&str] = match args.get(index).and_then(|v| v.to_str()) {
+        Some("get") => &["--command-form", "--get"],
+        Some("unset") => &["--command-form", "--unset"],
+        Some("set") => &["--command-form"],
+        Some("list") => &["--command-form", "--list"],
+        _ => &[],
+    };
+    if !replacement.is_empty() {
+        args.splice(index..=index, replacement.iter().map(OsString::from));
+    }
+    if let Some(file) = std::env::var_os("GIT_CONFIG")
+        && !args[index..].iter().any(|s| {
+            s == "--file"
+                || s.as_encoded_bytes().starts_with(b"--file=")
+                || s.as_encoded_bytes().starts_with(b"-f")
+        })
+    {
+        args.splice(index..index, ["--file".into(), file]);
+    }
 }

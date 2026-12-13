@@ -59,6 +59,7 @@ pub(crate) struct Context<'a> {
     pub directory: &'a Path,
     pub settings: &'a [Setting],
     pub overrides: &'a [OsString],
+    pub no_advice: bool,
     pub amend: bool,
     pub committer: &'a Signature,
     pub now: i64,
@@ -265,6 +266,7 @@ impl Context<'_> {
                     self.repo,
                     self.directory,
                     self.overrides,
+                    self.no_advice,
                     &mut report,
                 )?;
                 if !raw.is_empty() && !raw.ends_with(b"\n") {

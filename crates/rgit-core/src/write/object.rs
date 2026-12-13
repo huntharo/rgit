@@ -13,6 +13,7 @@
 //! Loose and packed reads use the native anchored object store. Alternate
 //! object directories are refused.
 
+use super::sharing::Sharing;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,7 +54,13 @@ impl Repository {
         kind: ObjectKind,
         data: &[u8],
     ) -> Result<ObjectId, Error> {
-        install_object(common, self.object_hash(), kind, data)
+        install_shared(
+            common,
+            self.object_hash(),
+            kind,
+            data,
+            Sharing::configured(&self.inner)?,
+        )
     }
 }
 
@@ -62,6 +69,16 @@ pub(super) fn install_object(
     hash: HashKind,
     kind: ObjectKind,
     data: &[u8],
+) -> Result<ObjectId, Error> {
+    install_shared(common, hash, kind, data, None)
+}
+
+pub(super) fn install_shared(
+    common: &Anchor,
+    hash: HashKind,
+    kind: ObjectKind,
+    data: &[u8],
+    sharing: Option<Sharing>,
 ) -> Result<ObjectId, Error> {
     let id = hash_object(hash, kind, data)?;
     let objects = common.sub(b"objects")?;
@@ -75,7 +92,7 @@ pub(super) fn install_object(
             Err(error) => return Err(error.into()),
         }
     }
-    install_loose(common, &objects, id, kind, data)
+    install_loose(common, &objects, id, kind, data, sharing)
 }
 
 /// Materialize an object whose ID and bytes were verified in quarantine.
@@ -87,7 +104,7 @@ pub(crate) fn materialize_verified(
     data: &[u8],
 ) -> Result<(), Error> {
     if !existing_loose(objects, &id)? {
-        install_loose(common, objects, id, kind, data)?;
+        install_loose(common, objects, id, kind, data, None)?;
     }
     Ok(())
 }
@@ -98,14 +115,20 @@ fn install_loose(
     id: ObjectId,
     kind: ObjectKind,
     data: &[u8],
+    sharing: Option<Sharing>,
 ) -> Result<ObjectId, Error> {
     let (fanout, name) = loose_names(&id)?;
     super::failpoint("object.before-fanout")?;
-    if objects.mkdir(&fanout)? {
+    let created = objects.mkdir(&fanout)?;
+    let fan = objects.sub(&fanout)?;
+    if created {
+        #[cfg(unix)]
+        if let Some(policy) = sharing {
+            fan.adjust_directory_mode(|mode| policy.mode(mode, true))?;
+        }
         objects.sync()?;
     }
-    let fan = objects.sub(&fanout)?;
-    let temporary = write_temporary(&fan, kind, data)?;
+    let temporary = write_temporary(&fan, kind, data, sharing)?;
     let published = publish(&fan, &temporary, &name, &id);
     // Remove only our own temporary file (absent after a rename). A
     // competitor's entry at the object name is never touched.
@@ -419,11 +442,20 @@ pub(crate) fn unique_suffix() -> String {
 
 /// Write the compressed object to a fresh temporary file in `fan`, synced
 /// and read-only; returns its name. The file is removed on any failure.
-fn write_temporary(fan: &Anchor, kind: ObjectKind, data: &[u8]) -> Result<Vec<u8>, Error> {
+fn write_temporary(
+    fan: &Anchor,
+    kind: ObjectKind,
+    data: &[u8],
+    sharing: Option<Sharing>,
+) -> Result<Vec<u8>, Error> {
     let mut attempts = 0;
     let (name, file) = loop {
         let name = format!("tmp_obj_{}", unique_suffix()).into_bytes();
-        match fan.create_new(&name, 0o644) {
+        #[cfg(unix)]
+        let initial = sharing.map_or(0o644, |policy| policy.mode(0o644, false) & 0o644);
+        #[cfg(not(unix))]
+        let initial = 0o644;
+        match fan.create_new(&name, initial) {
             Ok(file) => break (name, file),
             Err(Error::AlreadyExists(_)) if attempts < 8 => attempts += 1,
             Err(error) => return Err(error),
@@ -433,8 +465,8 @@ fn write_temporary(fan: &Anchor, kind: ObjectKind, data: &[u8]) -> Result<Vec<u8
         let mut file = file;
         let header = object_header(kind, data.len()).encode()?;
         compress_object(&mut file, &header, data)?;
+        set_read_only(&file, sharing)?;
         file.sync_all()?;
-        set_read_only(&file)?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -477,14 +509,18 @@ pub(crate) fn compress_object(
 }
 
 #[cfg(unix)]
-fn set_read_only(file: &File) -> Result<(), Error> {
+fn set_read_only(file: &File, sharing: Option<Sharing>) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(std::fs::Permissions::from_mode(0o444))?;
+    if let Some(policy) = sharing {
+        return policy.adjust_file(file, true);
+    }
+    let read = file.metadata()?.permissions().mode() & 0o444;
+    file.set_permissions(std::fs::Permissions::from_mode(read))?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn set_read_only(file: &File) -> Result<(), Error> {
+fn set_read_only(file: &File, _sharing: Option<Sharing>) -> Result<(), Error> {
     let mut permissions = file.metadata()?.permissions();
     permissions.set_readonly(true);
     file.set_permissions(permissions)?;

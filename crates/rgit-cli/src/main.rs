@@ -26,11 +26,13 @@ mod commit_cli;
 mod config_cli;
 mod credential_cli;
 mod daily;
+mod diagnostics;
 mod diff_cli;
 mod ergonomics_cli;
 mod external_git;
 mod external_ssh;
 mod fast_io;
+mod global;
 mod history_cli;
 mod investigation;
 mod log_graph;
@@ -74,7 +76,7 @@ struct Cli {
 #[derive(Args)]
 #[group(skip)]
 struct CliOptions {
-    /// Run as if started in this directory (one -C is supported).
+    /// Run in this directory. Repeated -C options resolve in order.
     #[arg(short = 'C', default_value = ".", global = true, value_parser = PathBufValueParser::new().map(PathBuf::into_boxed_path))]
     directory: Box<Path>,
     /// Set a protected Git configuration value (key=value).
@@ -84,6 +86,9 @@ struct CliOptions {
     paginate: bool,
     #[arg(short = 'P', long, overrides_with = "paginate")]
     no_pager: bool,
+    /// Suppress advice in status and add output.
+    #[arg(long)]
+    no_advice: bool,
     #[arg(long, global = true)]
     no_replace_objects: bool,
     #[arg(long)]
@@ -450,10 +455,12 @@ struct InitArgs {
     bare: bool,
     #[arg(short = 'b', long, value_name = "NAME")]
     initial_branch: Option<OsString>,
-    #[arg(long, value_name = "FORMAT", default_value = "sha1")]
-    object_format: String,
-    #[arg(long, value_enum, default_value = "files")]
-    ref_format: RefFormatArg,
+    #[arg(long, value_name = "FORMAT")]
+    object_format: Option<String>,
+    #[arg(long,num_args=0..=1,require_equals=true,default_missing_value="group")]
+    shared: Option<String>,
+    #[arg(long, alias = "ref-storage-format", value_enum)]
+    ref_format: Option<RefFormatArg>,
     /// Distinct id: `directory` is the global `-C` argument.
     #[arg(value_name = "DIRECTORY")]
     target: Option<PathBuf>,
@@ -1425,35 +1432,66 @@ pub(crate) fn pathspec_no_match(
 }
 
 fn dispatch() -> Result<u8> {
-    let mut argv = normalize_format_patch(normalize_args(std::env::args_os()));
+    let (mut selection, mut argv) = global::prepare(std::env::args_os())?;
+    if let Some(index) = subcommand_index(&argv) {
+        let name = argv[index].to_str().unwrap_or_default();
+        selection.query_layout = matches!(name, "rev-parse" | "repo");
+        if name == "config" {
+            config_cli::normalize(&mut argv, index);
+        } else if name == "help" {
+            global::normalize_help(&mut argv, index);
+        } else if name == "init" && (selection.git_dir.is_some() || selection.work_tree.is_some()) {
+            return Err("init with an explicit Git directory or work tree is unsupported".into());
+        }
+    }
+    let trace = diagnostics::Trace::start(&argv, &selection.start);
+    let result = selection.run(|| dispatch_args(normalize_format_patch(normalize_args(argv))));
+    trace.finish(&result);
+    result
+}
+
+fn dispatch_args(mut argv: Vec<OsString>) -> Result<u8> {
     let mut visited = std::collections::HashSet::new();
     loop {
         let mut matches = match Cli::command().try_get_matches_from(&argv) {
             Ok(matches) => matches,
             Err(error)
                 if error.use_stderr()
-                    && subcommand_index(&argv).is_some_and(|i| {
-                        matches!(
-                            argv[i].to_str(),
-                            Some(
-                                "ls-files"
-                                    | "ls-tree"
-                                    | "update-index"
-                                    | "cat-file"
-                                    | "mktag"
-                                    | "show-ref"
-                                    | "refs"
-                                    | "reflog"
-                                    | "notes"
-                                    | "for-each-ref"
+                    && subcommand_index(&argv).is_none_or(|i| {
+                        global::unknown_option(&argv[..i])
+                            || matches!(
+                                argv[i].to_str(),
+                                Some(
+                                    "ls-files"
+                                        | "ls-tree"
+                                        | "update-index"
+                                        | "cat-file"
+                                        | "mktag"
+                                        | "show-ref"
+                                        | "refs"
+                                        | "reflog"
+                                        | "notes"
+                                        | "for-each-ref"
+                                        | "version"
+                                        | "var"
+                                        | "help"
+                                        | "repo"
+                                        | "bugreport"
+                                        | "diagnose"
+                                        | "for-each-repo"
+                                        | "config"
+                                        | "stripspace"
+                                )
                             )
-                        )
                     }) =>
             {
                 error.print()?;
                 return Ok(129);
             }
-            Err(error) => error.exit(),
+            Err(error) => {
+                error.print()?;
+                return Ok(error.exit_code() as u8);
+            }
         };
         let subcommand = matches.subcommand_name().unwrap_or_default().to_owned();
         let inputs = matches
@@ -1463,6 +1501,13 @@ fn dispatch() -> Result<u8> {
         let mut cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
         if let (Command::RevList(args), Some(inputs)) = (&mut cli.command, inputs) {
             args.inputs = inputs;
+        }
+        if let Command::Daily(daily::DailyCommand::Config(args)) = &cli.command
+            && args.standalone()
+        {
+            // Do not discover a repository for a standalone config command,
+            // even indirectly through the pager's configuration lookup.
+            return run(cli, &mut io::stdout().lock(), &mut io::stderr().lock());
         }
         if !matches!(subcommand.as_str(), "init" | "clone" | "version")
             && let Ok(directory) = dunce::canonicalize(&cli.options.directory)
@@ -1512,26 +1557,47 @@ fn dispatch() -> Result<u8> {
         let settings =
             external_git::settings(&directory, repo.as_ref(), &cli.options.config_overrides)?;
         let alias = settings.iter().rev().find(|setting| {
-            let entry = &setting.entry;
-            entry.section.as_ref() == b"alias"
-                && entry.subsection.is_none()
-                && entry.name.eq_ignore_ascii_case(key)
+            global::alias_name(setting).is_some_and(|value| {
+                if setting.entry.subsection.is_some() {
+                    value == key
+                } else {
+                    value.eq_ignore_ascii_case(key)
+                }
+            })
         });
         let Some(alias) = alias else {
-            return external_git::plugin(
+            if let Some(code) = external_git::plugin(
                 &directory,
                 repo.as_ref(),
                 name,
                 rest,
                 &cli.options.config_overrides,
+            )? {
+                return Ok(code);
+            }
+            // These commands require an alias or extension. Preserve their
+            // documented refusal instead of treating them as typos.
+            if let Some(command @ ("hook" | "scalar" | "completion" | "prompt")) = name.to_str() {
+                return Err(format!("unknown Git command '{command}'").into());
+            }
+            if let Some(correction) = name.to_str().and_then(|s| global::correction(s, &settings))
+                && let Some(i) = subcommand_index(&argv)
+            {
+                argv[i] = correction.into();
+                continue;
+            }
+            eprintln!(
+                "rgit: '{}' is not a git command. See 'rgit --help'.",
+                name.to_string_lossy()
             );
+            return Ok(1);
         };
         if !alias.protected()
             && let Some(repo) = &repo
         {
             external_git::require_trust(repo, &settings)?;
         }
-        if visited.len() == 32 || !visited.insert(key.to_ascii_lowercase()) {
+        if visited.len() == 32 || !visited.insert(key.to_vec()) {
             return Err("Git alias recursion limit or cycle".into());
         }
         let alias = alias
@@ -1562,6 +1628,9 @@ fn dispatch() -> Result<u8> {
         } else if cli.options.paginate {
             argv.push("--paginate".into());
         }
+        if cli.options.no_advice {
+            argv.push("--no-advice".into());
+        }
         if cli.options.no_replace_objects {
             argv.push("--no-replace-objects".into());
         }
@@ -1578,8 +1647,14 @@ fn dispatch() -> Result<u8> {
         for value in cli.options.config_overrides.drain(..) {
             argv.extend(["-c".into(), value]);
         }
+        let index = argv.len();
         argv.extend(words);
         argv.extend(rest.iter().cloned());
+        if argv[index] == "config" {
+            config_cli::normalize(&mut argv, index);
+        } else if argv[index] == "help" {
+            global::normalize_help(&mut argv, index);
+        }
         argv = normalize_args(argv);
     }
 }
@@ -1768,26 +1843,55 @@ fn run_command(
             quiet,
             bare,
             initial_branch,
+            shared,
             object_format,
             ref_format,
             target,
         } = args.as_ref();
-        let mut options = InitOptions {
-            bare: *bare,
-            object_format: match object_format.as_str() {
-                "sha1" => ObjectFormat::Sha1,
-                "sha256" => ObjectFormat::Sha256,
-                other => return Err(format!("unknown hash algorithm '{other}'").into()),
-            },
-            ..InitOptions::default()
+        let settings = external_git::settings(&directory, None, overrides)?;
+        let default = |key: &[u8]| {
+            external_git::setting(&settings, b"init", None, key)
+                .and_then(|setting| setting.entry.value.as_deref())
         };
-        if let Some(branch) = initial_branch {
-            options.initial_branch = os_bytes(branch)?.to_vec();
-        }
+        let hash_env = std::env::var_os("GIT_DEFAULT_HASH");
+        let ref_env = std::env::var_os("GIT_DEFAULT_REF_FORMAT");
+        let hash = object_format
+            .as_deref()
+            .map(str::as_bytes)
+            .or_else(|| hash_env.as_ref().map(|v| v.as_encoded_bytes()))
+            .or_else(|| default(b"defaultobjectformat"))
+            .unwrap_or(b"sha1");
+        let storage = match ref_format {
+            Some(format) => (*format).into(),
+            None => match ref_env
+                .as_ref()
+                .map(|v| v.as_encoded_bytes())
+                .or_else(|| default(b"defaultrefformat"))
+            {
+                Some(b"reftable") => RefFormat::Reftable,
+                None | Some(b"files") => RefFormat::Files,
+                Some(_) => return Err("unknown reference format".into()),
+            },
+        };
+        let options = InitOptions {
+            bare: *bare,
+            object_format: match hash {
+                b"sha1" => ObjectFormat::Sha1,
+                b"sha256" => ObjectFormat::Sha256,
+                other => {
+                    return Err(format!("unknown hash algorithm '{}'", BStr::new(other)).into());
+                }
+            },
+            initial_branch: match initial_branch {
+                Some(branch) => os_bytes(branch)?.to_vec(),
+                None => metadata_cli::default_branch(&settings),
+            },
+        };
         let target = target
             .as_ref()
             .map_or_else(|| directory.clone(), |path| directory.join(path));
-        let repo = rgit_core::write::init_with_ref_format(&target, &options, (*ref_format).into())?;
+        let repo =
+            rgit_core::write::init_with_sharing(&target, &options, storage, shared.as_deref())?;
         if !quiet {
             out.write_all(b"Initialized empty Git repository in ")?;
             // Same absolute form as `rev-parse --absolute-git-dir` (forward
@@ -2455,11 +2559,20 @@ fn run_command(
             } = *args;
             let paths = file.read(&directory, &paths, patch.then_some("--interactive/--patch"))?;
             if !resolved && !patch && paths.is_empty() && !update && !all {
-                eprintln!("Nothing specified, nothing added.");
-                eprintln!("hint: Maybe you wanted to say 'git add .'?");
-                eprintln!(
-                    "hint: Disable this message with \"git config set advice.addEmptyPathspec false\""
-                );
+                writeln!(err, "Nothing specified, nothing added.")?;
+                let settings = external_git::settings(&directory, Some(&repo), overrides)?;
+                if !cli.options.no_advice
+                    && external_git::setting(&settings, b"advice", None, b"addemptypathspec")
+                        .map(|s| s.entry.boolean())
+                        .transpose()?
+                        .unwrap_or(true)
+                {
+                    writeln!(err, "hint: Maybe you wanted to say 'git add .'?")?;
+                    writeln!(
+                        err,
+                        r#"hint: Disable this message with "git config set advice.addEmptyPathspec false""#
+                    )?;
+                }
                 return Ok(0);
             }
             if patch {
@@ -2647,6 +2760,7 @@ fn run_command(
                 directory: &directory,
                 settings: &settings,
                 overrides,
+                no_advice: cli.options.no_advice,
                 amend,
                 committer: &committer,
                 now,
@@ -2757,7 +2871,14 @@ fn run_command(
             unreachable!("reference scripting command was handled above")
         }
         Command::Status(args) => {
-            status_cli::run(*args, &repo, &directory, overrides, out)?;
+            status_cli::run(
+                *args,
+                &repo,
+                &directory,
+                overrides,
+                cli.options.no_advice,
+                out,
+            )?;
         }
         Command::Diff(_) => unreachable!("diff handles its own discovery"),
         Command::MergeBase(args) => {
@@ -3268,6 +3389,12 @@ fn worktree_prefix(repo: &Repository, directory: &Path) -> Result<Vec<u8>> {
     // so aliases and the verbatim prefix agree on both sides.
     #[cfg(windows)]
     let directory = directory.canonicalize()?;
+    if !directory.starts_with(&root) && rgit_core::store::discover::Selection::explicit_work_tree()
+    {
+        // Git treats pathspecs as relative to an explicitly named checkout
+        // when it is outside the command's working directory.
+        return Ok(Vec::new());
+    }
     let relative = directory
         .strip_prefix(&root)
         .map_err(|_| "the -C directory is outside the work tree")?;

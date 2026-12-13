@@ -174,6 +174,7 @@ fn refuse(refusal: AddRefusal) -> Error {
 
 #[derive(Clone, Copy)]
 struct AddConfig {
+    sharing: Option<super::sharing::Sharing>,
     intent_to_add: bool,
     /// `core.symlinks=false` (the C Git default on Windows) only matters for
     /// tracked links represented by plain files containing the target text.
@@ -457,6 +458,7 @@ impl Repository {
             Ok(self.config_bool(key)?.unwrap_or(default))
         };
         Ok(AddConfig {
+            sharing: super::sharing::Sharing::configured(&self.inner)?,
             symlinks: flag("core.symlinks", true)?,
             filemode: flag("core.fileMode", true)?,
             ignorecase: flag("core.ignoreCase", false)?,
@@ -550,7 +552,13 @@ impl Repository {
                     if super::hash_object(hash, ObjectKind::Blob, &data)? != id {
                         return Err(refuse(AddRefusal::ChangedWhileReading(blob.path.clone())));
                     }
-                    self.write_loose_object_at(anchors.common, ObjectKind::Blob, &data)?;
+                    super::object::install_shared(
+                        anchors.common,
+                        hash,
+                        ObjectKind::Blob,
+                        &data,
+                        config.sharing,
+                    )?;
                 }
                 Effect::RequireDurableObject(_) => {
                     // Installation or the already-present check above
@@ -558,7 +566,11 @@ impl Repository {
                 }
                 Effect::AcquireTargetLock(Target::Index) => {
                     super::failpoint("add.objects-written")?;
-                    lock = Some(super::LockFile::acquire_at(anchors.git, b"index")?);
+                    lock = Some(super::LockFile::acquire_shared(
+                        anchors.git,
+                        b"index",
+                        config.sharing,
+                    )?);
                 }
                 Effect::CompareUnderLock {
                     target: Target::Index,

@@ -167,6 +167,37 @@ impl<'a> LockFile<'a> {
     /// entry of any kind yields [`Error::Locked`]); commit renames it over
     /// `rel` through the anchor. Platforms without anchoring use the path form.
     pub(crate) fn acquire_at(anchor: &'a Anchor, rel: &[u8]) -> Result<Self, Error> {
+        Self::acquire_with_mode(anchor, rel, 0o666)
+    }
+
+    pub(super) fn acquire_shared(
+        anchor: &'a Anchor,
+        rel: &[u8],
+        sharing: Option<super::sharing::Sharing>,
+    ) -> Result<Self, Error> {
+        #[cfg(not(unix))]
+        let _ = sharing;
+        #[cfg(unix)]
+        if let Some(policy) = sharing {
+            let lock = Self::acquire_with_mode(anchor, rel, policy.mode(0o666, false))?;
+            let file = lock
+                .file
+                .as_ref()
+                .ok_or(Error::Injected("lock is closed"))?
+                .file();
+            policy.adjust_file(file, false)?;
+            return Ok(lock);
+        }
+        Self::acquire_at(anchor, rel)
+    }
+
+    pub(super) fn acquire_with_mode(
+        anchor: &'a Anchor,
+        rel: &[u8],
+        mode: u32,
+    ) -> Result<Self, Error> {
+        #[cfg(not(unix))]
+        let _ = mode;
         if rel.is_empty() || rel.ends_with(b"/") {
             return Err(Error::InvalidPath(rel.to_vec()));
         }
@@ -185,7 +216,7 @@ impl<'a> LockFile<'a> {
                 _ => None,
             };
             #[cfg(unix)]
-            let created = dir.get().create_new(&lock, 0o666).map(LockHandle::File);
+            let created = dir.get().create_new(&lock, mode).map(LockHandle::File);
             #[cfg(windows)]
             let created = dir.get().create_lock(&lock).map(LockHandle::Native);
             let file = match created {

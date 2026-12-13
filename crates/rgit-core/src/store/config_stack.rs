@@ -646,3 +646,17 @@ pub fn safe_directories(settings: &[Setting]) -> Result<Vec<PathBuf>, Error> {
     }
     Ok(directories)
 }
+
+/// Optional path values are absent if their interpolated target does not
+/// exist. Filter them before last-value selection and provenance formatting.
+pub fn optional_path<'a>(
+    dir: &Path,
+    value: &'a [u8],
+    home: Option<&Path>,
+) -> Result<Option<&'a [u8]>, Error> {
+    let Some(target) = value.strip_prefix(b":(optional)") else {
+        return Ok(Some(value));
+    };
+    let path = dir.join(interpolate_path(target, home)?);
+    Ok(path.try_exists()?.then_some(target))
+}

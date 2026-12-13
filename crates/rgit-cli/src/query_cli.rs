@@ -27,6 +27,21 @@ use crate::{
 #[derive(Subcommand)]
 #[command(defer = true)]
 pub(crate) enum MetadataCommand {
+    /// Print version and optional build details.
+    Version {
+        #[arg(long)]
+        build_options: bool,
+    },
+    /// Run a built-in command in each configured repository.
+    ForEachRepo(Box<crate::global::ForEach>),
+    #[command(hide = true)]
+    ListCmds(Box<ListCmds>),
+    /// Write a local bug report.
+    Bugreport(Box<crate::diagnostics::Bugreport>),
+    /// Save repository statistics as a ZIP archive.
+    Diagnose(Box<crate::diagnostics::Diagnose>),
+    /// Query repository metadata.
+    Repo(Box<RepoArgs>),
     /// Resolve revisions and report repository paths and formats.
     RevParse(Box<OrderedArgs>),
     /// Describe a commit using the nearest reachable tag.
@@ -52,6 +67,11 @@ pub(crate) enum MetadataCommand {
         #[command(subcommand)]
         action: Box<crate::submodule_cli::Helper>,
     },
+}
+
+#[derive(Args)]
+pub(crate) struct ListCmds {
+    kinds: String,
 }
 
 #[derive(Args)]
@@ -324,6 +344,30 @@ pub fn run(
 ) -> Result<Option<u8>> {
     let discover = || Repository::discover_queries(directory);
     let code = match command {
+        Command::Metadata(MetadataCommand::Version { build_options }) => {
+            writeln!(out, "rgit version {}", env!("CARGO_PKG_VERSION"))?;
+            if *build_options {
+                writeln!(out, "cpu: {}", std::env::consts::ARCH)?;
+                writeln!(out, "sizeof-size_t: {}", std::mem::size_of::<usize>())?;
+                writeln!(out, "default-ref-format: files\ndefault-hash: sha1")?;
+            }
+            0
+        }
+        Command::Metadata(MetadataCommand::ForEachRepo(args)) => {
+            crate::global::for_each(args, directory, overrides, out, err)?
+        }
+        Command::Metadata(MetadataCommand::ListCmds(args)) => {
+            crate::global::list_commands(&args.kinds, directory, overrides, out)?
+        }
+        Command::Metadata(MetadataCommand::Bugreport(args)) => {
+            crate::diagnostics::run(directory, Some(args), None, out, err)?
+        }
+        Command::Metadata(MetadataCommand::Diagnose(args)) => {
+            crate::diagnostics::run(directory, None, Some(args), out, err)?
+        }
+        Command::Metadata(MetadataCommand::Repo(args)) => {
+            repo_info(&discover()?, directory, args, out, err)?
+        }
         Command::Metadata(MetadataCommand::NameRev(args)) => {
             metadata_cli::name_rev(args, directory, out, err)?
         }
@@ -1012,9 +1056,22 @@ fn rev_parse(
 ) -> Result<u8> {
     let git = dunce::canonicalize(repo.git_dir())?;
     let common = dunce::canonicalize(repo.common_dir())?;
-    let worktree = repo
-        .work_dir()
+    let checkout = repo.work_dir().map(dunce::canonicalize).transpose()?;
+    let worktree = checkout
+        .as_deref()
         .filter(|root| directory.starts_with(root) && !directory.starts_with(&git));
+    let git_spelling = if let Some(explicit) =
+        rgit_core::store::discover::Selection::explicit_git_dir()
+        && worktree.is_none_or(|root| root == directory)
+    {
+        Some(rgit_core::store::discover::resolve_git_dir(
+            directory, &explicit,
+        )?)
+    } else if git == directory.join(".git") {
+        Some(PathBuf::from(".git"))
+    } else {
+        None
+    };
     let mut verify = false;
     let mut quiet = false;
     let mut short = None;
@@ -1150,7 +1207,9 @@ fn rev_parse(
                 .into());
             }
             (true, b"--show-toplevel") => {
-                let path = worktree.ok_or("this operation must be run in a work tree")?;
+                let path = repo
+                    .work_dir()
+                    .ok_or("this operation must be run in a work tree")?;
                 if matches!(path_format, Some(PathFormat::Relative)) {
                     write_query_path(out, directory, path, true, true)?;
                 } else {
@@ -1171,10 +1230,11 @@ fn rev_parse(
                         matches!(format, PathFormat::Relative),
                         false,
                     )?;
+                } else if let Some(spelling) = &git_spelling {
+                    out.write_all(&git_path_bytes(spelling)?)?;
+                    writeln!(out)?;
                 } else if git == directory {
                     writeln!(out, ".")?;
-                } else if worktree == Some(directory) && git == directory.join(".git") {
-                    writeln!(out, ".git")?;
                 } else {
                     write_path(out, &git)?;
                 }
@@ -1196,6 +1256,9 @@ fn rev_parse(
                 };
                 if path_format.is_some() {
                     write_query_path(out, directory, &common, relative, false)?;
+                } else if let Some(spelling) = git_spelling.as_ref().filter(|_| git == common) {
+                    out.write_all(&git_path_bytes(spelling)?)?;
+                    writeln!(out)?;
                 } else if relative {
                     out.write_all(&git_path_bytes(&relative_path(directory, &common))?)?;
                     writeln!(out)?;
@@ -1224,6 +1287,8 @@ fn rev_parse(
                         out.write_all(b"../")?;
                     }
                     writeln!(out)?;
+                } else if let Some(root) = checkout.as_deref() {
+                    write_path(out, root)?;
                 }
                 false
             }
@@ -1269,6 +1334,13 @@ fn rev_parse(
             ) => {
                 writeln!(out, "{}", repo.object_format_name())?;
                 false
+            }
+            (true, value) if value.starts_with(b"--show-object-format=") => {
+                return Err(format!(
+                    "unknown mode for --show-object-format: {}",
+                    BStr::new(&value[b"--show-object-format=".len()..])
+                )
+                .into());
             }
             (true, b"--show-ref-format") => {
                 writeln!(out, "{}", repo.ref_format_name())?;
@@ -2093,4 +2165,92 @@ fn field(out: &mut impl Write, raw: &[u8], ending: u8) -> Result<()> {
         out.write_all(&[ending])?;
     }
     Ok(())
+}
+
+#[derive(Args)]
+pub struct RepoArgs {
+    #[arg(value_parser=["info"])]
+    action: String,
+    #[arg(long)]
+    all: bool,
+    #[arg(long)]
+    keys: bool,
+    #[arg(short = 'z', overrides_with = "format")]
+    nul: bool,
+    #[arg(long)]
+    format: Option<String>,
+    names: Vec<String>,
+}
+
+fn repo_info(
+    repo: &Repository,
+    directory: &Path,
+    args: &RepoArgs,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8> {
+    const KEYS: [&str; 8] = [
+        "layout.bare",
+        "layout.shallow",
+        "object.format",
+        "path.commondir.absolute",
+        "path.commondir.relative",
+        "path.gitdir.absolute",
+        "path.gitdir.relative",
+        "references.format",
+    ];
+    if args.keys && (args.all || !args.names.is_empty()) {
+        return Err("--keys cannot be used with a <key> or --all".into());
+    }
+    if args.all && !args.names.is_empty() {
+        return Err("--all and <key> cannot be used together".into());
+    }
+    let nul = match args.format.as_deref() {
+        Some("nul") => true,
+        Some("lines") => false,
+        None => args.nul,
+        Some(other) => return Err(format!("invalid format '{other}'").into()),
+    };
+    let names = if args.all || args.keys {
+        KEYS.to_vec()
+    } else {
+        args.names.iter().map(String::as_str).collect()
+    };
+    let mut code = 0;
+    for name in names {
+        if !KEYS.contains(&name) {
+            writeln!(err, "error: key '{name}' not found")?;
+            code = 255;
+            continue;
+        }
+        out.write_all(name.as_bytes())?;
+        if !args.keys {
+            out.write_all(if nul { b"\n" } else { b"=" })?;
+            match name {
+                "layout.bare" => write!(out, "{}", repo.is_bare())?,
+                "layout.shallow" => write!(out, "{}", repo.is_shallow()?)?,
+                "object.format" => write!(out, "{}", repo.object_format_name())?,
+                "references.format" => write!(out, "{}", repo.ref_format_name())?,
+                _ => {
+                    let path = if name.starts_with("path.gitdir.") {
+                        repo.git_dir()
+                    } else {
+                        repo.common_dir()
+                    };
+                    let path = dunce::canonicalize(path)?;
+                    if name.ends_with(".relative") {
+                        if directory == path {
+                            out.write_all(b"./")?;
+                        } else {
+                            out.write_all(&git_path_bytes(&relative_path(directory, &path))?)?;
+                        }
+                    } else {
+                        out.write_all(&git_path_bytes(&path)?)?;
+                    }
+                }
+            }
+        }
+        out.write_all(if nul { b"\0" } else { b"\n" })?;
+    }
+    Ok(code)
 }
