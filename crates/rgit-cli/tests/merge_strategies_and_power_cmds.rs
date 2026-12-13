@@ -339,7 +339,7 @@ fn ours_strategy_records_every_head_without_changing_the_tree() -> Result {
                 continue;
             };
             let before = snapshot(actual.path())?;
-            let refused = run(rgit(actual.path()), &["merge", "-s", "subtree", "one"])?;
+            let refused = run(rgit(actual.path()), &["merge", "-s", "unsupported", "one"])?;
             assert_eq!(refused.status.code(), Some(128), "{refused:?}");
             let refused = run(rgit(actual.path()), &["merge", "-X", "unknown", "one"])?;
             assert_eq!(refused.status.code(), Some(128), "{refused:?}");

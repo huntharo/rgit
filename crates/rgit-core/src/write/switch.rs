@@ -1854,6 +1854,16 @@ pub(super) fn require_identity(
     Ok(())
 }
 
+pub(super) fn check_captured_content(
+    wt: &Anchor,
+    path: &[u8],
+    leaf: Leaf,
+    data: &[u8],
+    trust_mode: bool,
+) -> Result<bool, Error> {
+    matches_content(wt, path, &Change::new(leaf, data.to_vec()), trust_mode)
+}
+
 pub(super) fn check_content(
     wt: &Anchor,
     path: &[u8],

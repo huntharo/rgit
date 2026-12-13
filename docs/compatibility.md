@@ -727,7 +727,8 @@ and control bytes. NUL output always preserves the original bytes.
   A selection confined to skipped paths exits 1 unless `--ignore-unmatch`
   is set. Sparse removal supports full indexes and cone sparse indexes.
 - Standalone `replay` explicitly refuses before external command dispatch.
-  Interactive commit and stash selection remain unsupported.
+  Interactive commit selection remains unsupported. Stash patch selection
+  uses the tracked-file capture and publication lifecycle described below.
 
 ## Index, status and diffs
 
@@ -1315,8 +1316,14 @@ conflict patch exclusion.
   untracked files in the third parent. A push whose commit equals the current stash
   tip (same content and timestamps) adds another entry, where C Git adds
   none. `list` enumerates the
-  reflog newest first. `show` reports a diffstat against the first parent,
-  and `show -p` prints its patch with abbreviated blob IDs. Entry selectors use `stash@{n}` or an
+  reflog newest first. `show` defaults to a diffstat against the first parent.
+  `stash.showStat` and `stash.showPatch` select the default outputs. Explicit
+  `--stat` or `-p` selects the requested formats. Patches use abbreviated blob IDs.
+  `stash.showIncludeUntracked` and `show -u` include the third parent.
+  `--only-untracked` limits output to that parent.
+  `push -p` asks which regular text hunks to save, keeps the index by
+  default and leaves the unselected edits in the worktree. It refuses
+  binary files, symlinks and combinations with `-u` or `-a`. Entry selectors use `stash@{n}` or an
   integer, where zero is newest. The saved commit has the original HEAD,
   a commit of the index, and an optional untracked commit as parents.
   Apply keeps pre-existing staged paths and stages files added by the
@@ -2477,6 +2484,10 @@ parent is still refused. `--eol`
 classifies index blobs and worktree files as `lf`, `crlf`, `mixed`, `none`
 or `-text` and reports the `text` and `eol` attributes.
 
+With `cherry-pick --ff`, each pick whose selected parent is the current
+tip reuses the original commit. Other picks replay normally. The option
+is incompatible with `-x`, `-s` and `-n`.
+
 The sequencer journal records the mainline, no-commit mode and the tree
 staged by completed `-n` steps. A single conflicted `cherry-pick -n` leaves
 ordinary conflict stages without a sequencer or `CHERRY_PICK_HEAD`. For a
@@ -2545,6 +2556,17 @@ and merge instructions. `--no-rebase-merges` disables the Boolean
 outside the selected range other than the common base, and combining merge
 reconstruction with autosquash or ref updates are refused. The merge
 backend accepts `-m` and `--merge`. The apply backend remains unsupported.
+`--whitespace=fix` and `strip` repair added lines using the existing patch
+whitespace rules during linear replay. This uses the merge backend and
+does not implement apply-backend patch context or recovery.
+
+`--onto A...B` requires a unique merge base. An omitted endpoint means
+the current HEAD. Explicit `--fork-point` uses the upstream reflog to
+exclude abandoned upstream commits. `--no-fork-point` uses graph ancestry.
+`-x` and `--exec` insert literal commands after picks and completed
+autosquash groups. These follow the interactive runner's trust and
+argument restrictions. Shell syntax is unsupported.
+
 For imports into a known directory, `-Xsubtree=<prefix>` prefixes the old
 base and incoming tree of each pick. Automatic prefix detection and removal
 are unsupported.
@@ -3230,7 +3252,11 @@ without probing or launching configured commands.
 
 `merge -s ours` records every named head as a parent and keeps the current
 tree. It never fast-forwards. `-s ort`, `recursive` and `octopus` select the
-built-in merge; other strategies are refused.
+built-in merge. `-s resolve` uses two-head merging without rename detection
+and refuses multiple merge bases. For two-head merges, `-s subtree` and
+`-Xsubtree` look for a top-level directory shift that increases path
+overlap. Automatic alignment can differ from Git on ambiguous layouts.
+Use `-Xsubtree=<prefix>` for an explicit directory.
 
 `merge --squash` merges into the worktree and index without moving HEAD
 or writing `MERGE_HEAD`. It writes `ORIG_HEAD` and `SQUASH_MSG`, which holds

@@ -4773,6 +4773,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::seeded_combined_diffs_match_git_on_unambiguous_inputs"
     },
+    "REQ-MERGE-740": {
+      "statement": "Two-head subtree merges align the base and incoming tree under the destination directory while preserving outer files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::subtree_import_keeps_outer_files"
+    },
+    "REQ-MERGE-741": {
+      "statement": "Octopus and ours remove duplicate and reachable tips and preserve Git's parent order and strategy-specific tree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::octopus_and_ours_reduce_redundant_heads"
+    },
+    "REQ-MERGE-742": {
+      "statement": "A three-dot rebase destination selects the unique merge base with HEAD substituted for either omitted endpoint.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::onto_three_dots_selects_unique_base"
+    },
+    "REQ-MERGE-743": {
+      "statement": "Explicit fork-point replay excludes commits abandoned by a rewritten upstream while retaining the current destination.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::fork_point_excludes_abandoned_upstream"
+    },
+    "REQ-MERGE-744": {
+      "statement": "A literal rebase exec runs after each pick while update-refs publishes the intermediate branch at the rewritten commit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::exec_runs_after_each_pick_and_updates_intermediate_ref"
+    },
+    "REQ-MERGE-745": {
+      "statement": "Cherry-pick --ff preserves commit identity along a direct chain and replays a subsequent divergent change.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::pick_fast_forwards_then_replays_divergent_parent"
+    },
+    "REQ-MERGE-746": {
+      "statement": "Patch stash saves selected text hunks and leaves the complementary edits in the worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::stash_patch_selects_one_of_two_hunks"
+    },
+    "REQ-MERGE-747": {
+      "statement": "Stash display honors configured stat and patch defaults. Untracked collisions preserve local bytes and the stash for a later pop.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_rebase_p2_matrix.rs::stash_show_defaults_overrides_and_untracked_pop_collision"
+    },
     "REQ-MERGE-900": {
       "statement": "Clean criss-cross merges combine disjoint base edits in merge and merge-tree, matching Git's tree and index.",
       "tier": "os_oracle",

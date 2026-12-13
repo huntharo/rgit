@@ -295,6 +295,14 @@ enum StashCommand {
     Show {
         #[arg(short = 'p', long)]
         patch: bool,
+        #[arg(long)]
+        stat: bool,
+        #[arg(short='u',long,overrides_with_all=["only_untracked","no_include_untracked"])]
+        include_untracked: bool,
+        #[arg(long, overrides_with = "only_untracked")]
+        no_include_untracked: bool,
+        #[arg(long)]
+        only_untracked: bool,
         #[arg(default_value = "stash@{0}")]
         stash: String,
     },
@@ -997,8 +1005,8 @@ fn stash(
         let paths = options
             .file
             .read(directory, paths, options.patch.then_some("--patch"))?;
-        if options.patch {
-            return Err("interactive stash is unsupported".into());
+        if options.patch && (options.all || options.include_untracked) {
+            return Err("cannot combine --patch with --include-untracked or --all".into());
         }
         let specs = if paths.is_empty() {
             Vec::new()
@@ -1012,20 +1020,33 @@ fn stash(
             .map(bytes)
             .transpose()?;
         let now = current_seconds()?;
-        let result = local.push_stash_paths(
-            message,
-            if options.all {
-                StashFiles::All
-            } else if options.include_untracked {
-                StashFiles::Untracked
-            } else {
-                StashFiles::Tracked
-            },
-            options.keep_index,
-            &identity(&repo, "AUTHOR", now)?,
-            &identity(&repo, "COMMITTER", now)?,
-            &specs,
-        );
+        let author = identity(&repo, "AUTHOR", now)?;
+        let committer = identity(&repo, "COMMITTER", now)?;
+        let result = if options.patch {
+            local.push_stash_patch(
+                message,
+                !options.no_keep_index,
+                (&author, &committer),
+                &specs,
+                &mut std::io::stdin().lock(),
+                out,
+            )
+        } else {
+            local.push_stash_paths(
+                message,
+                if options.all {
+                    StashFiles::All
+                } else if options.include_untracked {
+                    StashFiles::Untracked
+                } else {
+                    StashFiles::Tracked
+                },
+                options.keep_index,
+                &author,
+                &committer,
+                &specs,
+            )
+        };
         if let Err(rgit_core::Error::Other(error)) = &result
             && let Some(rgit_core::write::StashPathspecNoMatch(items)) = error.downcast_ref()
         {
@@ -1092,22 +1113,54 @@ fn stash(
                 out.write_all(b"\n")?;
             }
         }
-        Some(StashCommand::Show { patch, stash }) => {
-            let (base, entry) = local.stash_comparison(stash_number(stash)?)?;
-            let style = if *patch {
-                HistoryDiff::Patch
-            } else {
-                HistoryDiff::Stat
-            };
+        Some(StashCommand::Show {
+            patch,
+            stat,
+            stash,
+            include_untracked,
+            no_include_untracked,
+            only_untracked,
+        }) => {
             let repo = Repository::discover_history(directory)?;
-            let mut diff = repo.history_diff(base, entry, style)?;
-            if *patch {
-                diff.patch = crate::patch_cli::abbreviate_index(
-                    &diff.patch,
-                    &mut repo.abbreviations(None)?,
-                )?;
+            let settings = crate::external_git::settings(directory, Some(&repo), overrides)?;
+            let configured = |key, default| -> Result<bool> {
+                Ok(crate::external_git::setting(&settings, b"stash", None, key)
+                    .map(|s| s.entry.boolean())
+                    .transpose()?
+                    .unwrap_or(default))
+            };
+            let (stat, patch) = if *stat || *patch {
+                (*stat, *patch)
+            } else {
+                (
+                    configured(b"showstat", true)?,
+                    configured(b"showpatch", false)?,
+                )
+            };
+            let extra = *only_untracked
+                || *include_untracked
+                || !no_include_untracked && configured(b"showincludeuntracked", false)?;
+            let mut diff = local.show_stash(
+                &repo,
+                stash_number(stash)?,
+                !only_untracked,
+                extra,
+                stat,
+                patch,
+            )?;
+            let body = std::mem::take(&mut diff.patch);
+            if !diff.stats.is_empty() {
+                pretty::diff(out, &diff)?;
+                if !body.is_empty() {
+                    writeln!(out)?;
+                }
             }
-            pretty::diff(out, &diff)?;
+            if !body.is_empty() {
+                out.write_all(&crate::patch_cli::abbreviate_index(
+                    &body,
+                    &mut repo.abbreviations(None)?,
+                )?)?;
+            }
         }
         Some(StashCommand::Apply { index, stash }) => {
             local.apply_stash(stash_selector(stash.as_deref())?, false, *index)?;
