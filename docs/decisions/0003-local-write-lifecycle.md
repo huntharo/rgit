@@ -533,3 +533,35 @@ At `transport.pack-before-index` a handled error removes the newly linked
 pack. At `add.objects-written` the pack and pack index are durable and
 readable by C Git. An interruption can leave unreferenced objects, and a
 retry can reuse a verified pack. Neither point changes the working index.
+
+## Recovery cuts exercised by PWR-725
+
+The crash oracle runs each writer in a disposable repository. It checks all
+pre-existing lock bytes, removes only locks left by its terminated child and
+opens the repository in fresh processes for strict Git fsck and recovery.
+The submodule add case also accounts for the child's worktree-side
+`.gitmodules.lock`. These are operator recovery steps.
+
+| New failpoint | Durable state and recovery |
+| --- | --- |
+| `integration.rebase-orig-head` | The journal, head name and original tip are present. Abort can remove the incomplete rebase directory before `onto` is written. |
+| `integration.marker-written` | The loose stop marker and message are present before the reftable replay marker or checkout. Abort restores the original checkout. At the later `integration.stopped` cut the conflicted index can be resolved and continued. |
+| `am.position-saved` | The next position is durable before cleanup of the previous message. Continue resumes at the next mail. |
+| `stash.pop-before-drop` | The checkout and restored index are visible. Inspect the result and drop the retained entry after confirming its identity. |
+| `maintenance.temp-pack-synced` | The private pack has its trailer. Retry repack with the original inventory still visible. |
+
+The same audit interrupts apply at `checkout.after-leaf`, mailbox replay at
+`apply.worktree-published`, repack at `maintenance.pack-before-index` and
+explicit compaction at `reftable.table-written` before the list rename.
+`worktree.after-admin` leaves an inspectable registration that can be pruned
+before retry. `submodule.before-worktree` leaves an absorbed Git directory
+that a matching retry can reuse.
+
+The removal cases stop after the checkout is moved aside
+(`worktree.after-unlink`, `submodule.deinit-before-config`) and verify
+that registration pruning or repeated deinit and update can finish.
+For files refs, `maintenance.run-locked` precedes all task effects and
+`maintenance.refs-after-publish` precedes loose ref pruning. A retry packs
+the same names. The audit also checks the intact preimages at
+`branch.before-delete`, `maintenance.clean-before-remove` and
+`pack-plumbing.before-loose` before retrying each command.

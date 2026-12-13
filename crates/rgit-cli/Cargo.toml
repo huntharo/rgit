@@ -13,6 +13,9 @@ autotests = false
 name = "rgit"
 path = "src/main.rs"
 
+[features]
+failpoints = ["rgit-core/failpoints"]
+
 [dependencies]
 rgit-core = { path = "../rgit-core" }
 clap.workspace = true
