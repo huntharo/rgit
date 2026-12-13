@@ -2,7 +2,7 @@
 
 use rgit_kernel::{
     KernelError,
-    merge::{Entry, EntryPlan, Stages, resolve_entry},
+    merge::{BlobPlan, Entry, EntryPlan, Stages, merge_blob, resolve_entry},
     oid::Oid,
     path::{validate_component, validate_path},
     refname::validate_refname,
@@ -20,17 +20,31 @@ enum Leaf {
     Executable,
     Symlink,
     Directory,
+    Binary,
+    Gitlink,
 }
 
 impl Leaf {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Absent,
         Self::FileA,
         Self::FileB,
         Self::Executable,
         Self::Symlink,
         Self::Directory,
+        Self::Binary,
+        Self::Gitlink,
     ];
+
+    fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::Absent => b"",
+            Self::FileA | Self::Executable => b"a\n",
+            Self::FileB => b"b\n",
+            Self::Binary => b"a\0b",
+            Self::Symlink | Self::Directory | Self::Gitlink => panic!("non-file content merge"),
+        }
+    }
 
     fn entry(self) -> Option<Entry> {
         let (mode, byte) = match self {
@@ -40,6 +54,8 @@ impl Leaf {
             Self::Executable => (0o100755, 1),
             Self::Symlink => (0o120000, 3),
             Self::Directory => (0o040000, 4),
+            Self::Binary => (0o100644, 5),
+            Self::Gitlink => (0o160000, 6),
         };
         Some(Entry {
             mode,
@@ -96,11 +112,23 @@ fn every_three_way_entry_combination_matches_the_state_model() {
                     ours: ours.entry(),
                     theirs: theirs.entry(),
                 };
+                let plan = resolve_entry(stages);
                 assert_eq!(
-                    resolve_entry(stages),
+                    plan,
                     entry_oracle(stages),
                     "base={base:?}, ours={ours:?}, theirs={theirs:?}"
                 );
+                if let EntryPlan::MergeBlob { .. } = plan {
+                    let merged = merge_blob(base.bytes(), ours.bytes(), theirs.bytes(), b"L", b"R");
+                    if [base, ours, theirs]
+                        .iter()
+                        .any(|leaf| matches!(leaf, Leaf::Binary))
+                    {
+                        assert_eq!(merged, Ok(BlobPlan::BinaryConflict));
+                    } else {
+                        assert!(matches!(merged, Ok(BlobPlan::Conflict(_))));
+                    }
+                }
             }
         }
     }
@@ -237,11 +265,12 @@ fn forbidden_config_policy_is_a_complete_cartesian_matrix() {
         b"http",
         b"protocol",
     ];
-    let names: [&[u8]; 27] = [
+    let names: [&[u8]; 28] = [
         b"path",
         b"hookspath",
         b"fsmonitor",
         b"sshcommand",
+        b"askpass",
         b"clean",
         b"smudge",
         b"process",
@@ -273,6 +302,7 @@ fn forbidden_config_policy_is_a_complete_cartesian_matrix() {
                     (b"include" | b"includeif", _, _) => Some(Refusal::ConfigInclude),
                     (b"core", b"hookspath", _) => Some(Refusal::Hooks),
                     (b"core", b"fsmonitor", false) => Some(Refusal::FsMonitor),
+                    (b"core", b"askpass", _) => Some(Refusal::AskPass),
                     (b"core", b"sshcommand", _) => Some(Refusal::ExternalSsh),
                     (b"filter", b"clean" | b"smudge" | b"process" | b"required", _) => {
                         Some(Refusal::Filter)
@@ -443,4 +473,79 @@ fn protocol_policy_matrix_is_exhaustive_and_daemon_is_read_only() {
     // `protocol.*.allow` is interpreted as policy, never as a blanket refusal.
     assert_eq!(config_refusal(b"protocol", b"allow", false), None);
     assert_eq!(config_refusal(b"protocol", b"allow", true), None);
+}
+
+#[test]
+fn every_byte_and_reserved_sequence_in_ref_and_path_components() {
+    for byte in 0..=255 {
+        let part = [b'a', byte, b'b'];
+        let forbidden = byte <= 32 || byte == 127 || b"~^:?*[\\".contains(&byte);
+        assert_eq!(
+            validate_component(&part).is_err(),
+            b"\0/\\:".contains(&byte),
+            "{byte}"
+        );
+        for suffix in [b"".as_slice(), b"/end"] {
+            let path = [b"refs/", part.as_slice(), suffix].concat();
+            assert_eq!(validate_refname(&path).is_err(), forbidden, "{path:?}");
+            assert_eq!(
+                validate_path(&path).is_err(),
+                b"\0\\:".contains(&byte),
+                "{path:?}"
+            );
+        }
+    }
+    for part in [b"a..b".as_slice(), b"a@{b", b"a.lock", b".a", b""] {
+        for suffix in [b"".as_slice(), b"/end"] {
+            let name = [b"refs/", part, suffix].concat();
+            assert_eq!(
+                validate_refname(&name),
+                Err(KernelError::InvalidRefName),
+                "{name:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn metadata_aliases_fold_at_every_component_position() {
+    let ignored = ('\u{200c}'..='\u{200f}')
+        .chain('\u{202a}'..='\u{202e}')
+        .chain('\u{206a}'..='\u{206f}')
+        .chain(['\u{feff}'])
+        .map(String::from)
+        .collect::<Vec<_>>();
+    for name in [".git", "git~1"] {
+        for case in 0..8 {
+            let mut alias = name.as_bytes().to_vec();
+            for (bit, byte) in alias
+                .iter_mut()
+                .filter(|b| b.is_ascii_lowercase())
+                .enumerate()
+            {
+                if case & (1 << bit) != 0 {
+                    byte.make_ascii_uppercase();
+                }
+            }
+            for pos in 0..=alias.len() {
+                for skip in std::iter::once("").chain(ignored.iter().map(String::as_str)) {
+                    for tail in [b"".as_slice(), b".", b" ", b". . "] {
+                        let part = [&alias[..pos], skip.as_bytes(), &alias[pos..], tail].concat();
+                        for (prefix, suffix) in [
+                            (b"".as_slice(), b"/b".as_slice()),
+                            (b"a/", b"/b"),
+                            (b"a/", b""),
+                        ] {
+                            let path = [prefix, &part, suffix].concat();
+                            assert_eq!(
+                                validate_path(&path),
+                                Err(KernelError::InvalidPath),
+                                "{path:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
