@@ -111,7 +111,7 @@ pub fn fetch_with(
     Ok(outcome)
 }
 
-// Resolve child origins and enforce protected protocol policy before
+// Resolve child remotes and enforce protected protocol policy before
 // publishing any tracking updates. Never reuse a parent hook or service.
 fn fetch_children(
     repo: &Repository,
@@ -131,12 +131,12 @@ fn fetch_children(
             let transport = options.for_module(module.worktree);
             let endpoint = approve(
                 Some(&child),
-                b"origin",
+                child.default_module_remote()?,
                 super::SshService::Upload,
                 &transport,
             )?;
             if endpoint.named.is_none() {
-                return Err(Error::Protocol("submodule origin is missing"));
+                return Err(Error::Protocol("submodule remote is missing"));
             }
             super::submodule_protocol(&child, &endpoint.url, &transport)?;
             visit(&child, options, children, depth + 1)?;
@@ -158,7 +158,7 @@ fn fetch_populated(
     for (child, options) in children {
         fetch_with_heads(
             &child,
-            b"origin",
+            child.default_module_remote()?,
             FetchOptions {
                 no_write_fetch_head,
                 ..Default::default()
@@ -2721,9 +2721,14 @@ pub(crate) fn fetch_submodule(
         url,
         executable,
         named,
-    } = approve(Some(repo), b"origin", super::SshService::Upload, options)?;
+    } = approve(
+        Some(repo),
+        repo.default_module_remote()?,
+        super::SshService::Upload,
+        options,
+    )?;
     if named.is_none() {
-        return Err(Error::Protocol("submodule origin is missing"));
+        return Err(Error::Protocol("submodule remote is missing"));
     }
     super::submodule_protocol(repo, &url, options)?;
     let mut peer = Peer::open(&url, executable, options, Some(repo))?;
@@ -2754,7 +2759,7 @@ pub(crate) fn fetch_submodule(
             .unwrap_or(&selected.name)
             .strip_prefix(b"refs/heads/")
     {
-        let name = [b"refs/remotes/origin/", short].concat();
+        let name = [b"refs/remotes/", repo.default_module_remote()?, b"/", short].concat();
         let expected = expectation(local_refs(repo)?.get(&name).copied());
         updates.insert(
             name.clone(),

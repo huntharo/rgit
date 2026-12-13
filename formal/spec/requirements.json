@@ -6920,6 +6920,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/commit_add_reset_p1_matrix.rs::merge_reset_preserves_unrelated_edits_and_refuses_overlap"
+    },
+    "REQ-FS-710": {
+      "statement": "Recursive grep distinguishes the child worktree, child index and pinned commit and applies pathspecs to prefixed paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_p1_batch2.rs::grep_tracks_each_source_and_uses_superproject_pathspecs"
+    },
+    "REQ-FS-711": {
+      "statement": "A three-way merge accepts a forward gitlink descendant and preserves all conflict stages for divergent child commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_p1_batch2.rs::merge_uses_child_ancestry_and_keeps_divergent_stages"
+    },
+    "REQ-FS-712": {
+      "statement": "Bisect selects the intermediate gitlink and resets the parent while preserving the child checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_p1_batch2.rs::bisect_moves_pins_and_resets_without_moving_child"
+    },
+    "REQ-FS-713": {
+      "statement": "Submodule URL and branch edits preserve the parent index and use the module name mapped from the selected path.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_p1_batch2.rs::url_and_branch_edits_use_module_name_without_staging"
+    },
+    "REQ-FS-714": {
+      "statement": "Injected absorption errors preserve child history across retries, and URL edits respect an existing metadata lock.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_p1_batch2.rs::interrupted_absorption_retries_and_metadata_lock_is_respected"
+    },
+    "REQ-FS-715": {
+      "statement": "On APFS a live or finally unmapped shared edit survives relocation of an embedded Git directory.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_p1_batch2.rs::absorption_preserves_live_and_final_unmap_child_writes"
+    },
+    "REQ-FS-716": {
+      "statement": "Recursive fetch, remote update and on-demand push transfer child commits through a matching renamed remote.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_p1_batch2.rs::renamed_remote_supports_fetch_update_and_on_demand_push"
+    },
+    "REQ-FS-717": {
+      "statement": "A fast-forward merge can replace a clean absorbed gitlink with a regular file while refusing untracked child data.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_p1_batch2.rs::merge_replaces_a_clean_gitlink_but_preserves_dirty_child_files"
     }
   }
 }

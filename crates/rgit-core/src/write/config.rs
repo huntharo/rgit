@@ -185,7 +185,7 @@ pub fn config_file_change_matching(
     change_config_at(&root, name.as_encoded_bytes(), key, value, all, pattern)
 }
 
-fn edit_named<T>(
+pub(super) fn edit_named<T>(
     root: &crate::fsx::Anchor,
     file: &[u8],
     plan: impl FnOnce(&Config) -> Result<(Vec<Edit>, T), Error>,

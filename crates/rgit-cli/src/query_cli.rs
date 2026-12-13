@@ -47,6 +47,11 @@ pub(crate) enum MetadataCommand {
     CheckAttr(Box<OrderedArgs>),
     /// Inspect and manage indexed submodules.
     Submodule(Box<crate::submodule_cli::SubmoduleArgs>),
+    #[command(name = "submodule--helper", hide = true)]
+    SubmoduleHelper {
+        #[command(subcommand)]
+        action: Box<crate::submodule_cli::Helper>,
+    },
 }
 
 #[derive(Args)]
@@ -441,6 +446,9 @@ pub fn run(
         }
         Command::Metadata(MetadataCommand::CheckAttr(args)) => {
             check_attr(&discover()?, directory, overrides, out, &args.args)?
+        }
+        Command::Metadata(MetadataCommand::SubmoduleHelper { action }) => {
+            crate::submodule_cli::helper(action, directory, out)?
         }
         Command::Metadata(MetadataCommand::Submodule(args)) => {
             crate::submodule_cli::run(args, directory, overrides, out, err)?

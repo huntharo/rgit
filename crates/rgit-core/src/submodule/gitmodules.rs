@@ -233,7 +233,7 @@ impl GitModules {
     }
 }
 
-fn write_value(out: &mut Vec<u8>, value: &[u8]) {
+pub(crate) fn write_value(out: &mut Vec<u8>, value: &[u8]) {
     let quote = value.first().is_some_and(u8::is_ascii_whitespace)
         || value.last().is_some_and(u8::is_ascii_whitespace)
         || value.iter().any(|byte| matches!(byte, b';' | b'#'));

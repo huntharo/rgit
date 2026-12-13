@@ -358,6 +358,9 @@ struct PullArgs {
 #[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort","quit"])))]
 #[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff", "ff"])))]
 struct MergeArgs {
+    /// Use the generated message. This is already the noninteractive default.
+    #[arg(long)]
+    no_edit: bool,
     #[arg(long)]
     quit: bool,
     #[arg(long, requires = "target")]
@@ -1034,9 +1037,7 @@ enum RefsCommand {
     /// List references using the for-each-ref format engine.
     List(Box<plumbing_cli::ForEachRef>),
     /// Test whether an exact reference exists, including dangling symrefs.
-    Exists {
-        name: OsString,
-    },
+    Exists(Box<RefExistsArgs>),
     Create(Box<plumbing_cli::CreateRef>),
     Delete(Box<plumbing_cli::DeleteRef>),
     Rename(Box<plumbing_cli::RenameRef>),
@@ -1049,6 +1050,11 @@ enum RefsCommand {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Args)]
+struct RefExistsArgs {
+    name: OsString,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -1861,10 +1867,10 @@ fn run_command(
     if let Command::Workflow(WorkflowCommand::Refs { action }) = &cli.command {
         match action {
             RefsCommand::List(args) => return args.run(directory.as_path(), overrides, out, err),
-            RefsCommand::Exists { name } => {
+            RefsCommand::Exists(args) => {
                 return ergonomics_cli::ref_exists(
                     &Repository::discover_scripting(&directory)?,
-                    name,
+                    &args.name,
                 );
             }
             RefsCommand::Create(_) | RefsCommand::Delete(_) | RefsCommand::Rename(_) => {
@@ -2432,6 +2438,7 @@ fn run_command(
         Command::Workflow(WorkflowCommand::Add(args)) => {
             let ergonomics_cli::AddArgs {
                 intent_to_add,
+                no_warn_embedded_repo,
                 chmod,
                 resolved,
                 ignore_errors,
@@ -2550,6 +2557,14 @@ fn run_command(
                         out.write_all(&name)?;
                         writeln!(out, "'")?;
                     }
+                }
+            }
+            if !dry_run && !no_warn_embedded_repo {
+                for path in outcome.embedded {
+                    eprintln!(
+                        "warning: adding embedded git repository: {}",
+                        BStr::new(&path)
+                    );
                 }
             }
             for (path, reason) in outcome.warnings {
@@ -4991,7 +5006,7 @@ mod tests {
                 size_of::<maintenance::MaintenanceCommand>(),
                 24,
             ),
-            ("WorkflowCommand", size_of::<WorkflowCommand>(), 64),
+            ("WorkflowCommand", size_of::<WorkflowCommand>(), 16),
             ("TransportCommand", size_of::<TransportCommand>(), 64),
             ("DailyCommand", size_of::<daily::DailyCommand>(), 64),
             (
@@ -5012,12 +5027,12 @@ mod tests {
             (
                 "MetadataCommand",
                 size_of::<query_cli::MetadataCommand>(),
-                64,
+                16,
             ),
             (
                 "ObjectCommand",
                 size_of::<plumbing_cli::ObjectCommand>(),
-                64,
+                16,
             ),
             (
                 "PackPlumbing",
@@ -5085,6 +5100,9 @@ mod tests {
             ));
             for args in [
                 &["rgit", "status", "--porcelain=v2", "-z"][..],
+                &["rgit", "refs", "exists", "refs/heads/main"],
+                &["rgit", "submodule--helper", "get-default-remote", "lib"],
+                &["rgit", "mergetool", "--no-prompt", "file"],
                 &["rgit", "backfill", "--no-sparse", "HEAD"],
                 &[
                     "rgit",
