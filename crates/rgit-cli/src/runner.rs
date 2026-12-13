@@ -69,7 +69,9 @@ pub fn run_in_process(request: RunRequest) -> RunOutput {
     let _restore = Restore(CAPTURE.replace(Some(capture)));
     let mut stdout = Vec::new();
     let status_code = rgit_core::environment::with_overrides(request.env, || {
-        let args = std::iter::once(OsString::from("rgit")).chain(request.args);
+        // Clap uses argv[0] verbatim in help and usage messages.
+        let program = if cfg!(windows) { "rgit.exe" } else { "rgit" };
+        let args = std::iter::once(OsString::from(program)).chain(request.args);
         crate::execute(&request.cwd, args, &mut stdout)
     });
     let Some(capture) = CAPTURE.take() else {

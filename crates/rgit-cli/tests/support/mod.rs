@@ -58,6 +58,9 @@ pub fn rgit_subprocess(root: &Path, args: &[&str]) -> Result<Output> {
 }
 
 pub fn rgit(root: &Path, args: &[&str]) -> Result<Output> {
+    if args.windows(2).any(|pair| pair == ["submodule", "foreach"]) {
+        return rgit_subprocess(root, args);
+    }
     if args.iter().any(|arg| {
         matches!(
             *arg,
