@@ -877,7 +877,7 @@ fn local_relative_date_and_excluded_shallow_requests_match_git() -> Result {
                         depth,
                         "--ref-format",
                         backend,
-                        "-o",
+                        "--server-option",
                         "example=value",
                         &url,
                         label,

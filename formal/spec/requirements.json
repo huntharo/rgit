@@ -4047,6 +4047,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch2.rs::zero_retries_stops_after_first_rate_limit"
     },
+    "REQ-TRANSPORT-710": {
+      "statement": "A shared clone lists each borrowed object store once and dissociation leaves a self-contained repository.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::shared_and_reference_deduplicate_then_dissociate"
+    },
+    "REQ-TRANSPORT-711": {
+      "statement": "A custom clone origin determines the tracking namespace, branch configuration and subsequent fetch destination.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::custom_clone_origin_overrides_config_and_drives_fetch"
+    },
+    "REQ-TRANSPORT-712": {
+      "statement": "Local bundles supply clone and incremental fetch objects. A corrupt pack cannot publish a clone.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::bundle_clone_discovery_incremental_fetch_and_corrupt_pack"
+    },
+    "REQ-TRANSPORT-713": {
+      "statement": "Clone preserves repeated configuration assignments, applies additional fetch mappings and honors explicit shallow policy over configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::clone_config_multivars_fetch_mapping_and_shallow_precedence"
+    },
+    "REQ-TRANSPORT-714": {
+      "statement": "A revision clone detaches HEAD at the selected commit without creating tracking refs or a default fetch mapping.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::revision_clone_detaches_without_tracking_refs_or_fetch_mapping"
+    },
+    "REQ-TRANSPORT-715": {
+      "statement": "Git v2 upload-pack limits ref discovery by prefix and requires opt-in for object-info.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::serve_v2_scopes_prefixes_and_object_info"
+    },
+    "REQ-TRANSPORT-716": {
+      "statement": "A daemon clone requests bundle records after v2 discovery and refuses a prohibited advertised URI before publishing the destination.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::daemon_bundle_discovery_uses_a_fresh_v2_exchange"
+    },
+    "REQ-TRANSPORT-717": {
+      "statement": "SSH protocol denial covers URL aliases and scp syntax for clone, fetch and push.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch3.rs::ssh_policy_applies_to_urls_and_scp_spelling"
+    },
     "REQ-TRANSPORT-900": {
       "statement": "Fetch follows ordinary object links and skips gitlinks. Incomplete history cannot replace tracking refs or FETCH_HEAD.",
       "tier": "os_oracle",

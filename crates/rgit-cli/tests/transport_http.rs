@@ -1277,7 +1277,7 @@ fn smart_http_shallow_fetch_interoperates_with_c_git() -> Result {
                 "--depth=1",
                 "--ref-format",
                 refs,
-                "-o",
+                "--server-option",
                 "hello=world",
                 &server.url,
                 "shallow",

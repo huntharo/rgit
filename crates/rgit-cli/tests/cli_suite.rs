@@ -136,6 +136,7 @@ mod transport_http;
 mod transport_local;
 mod transport_p1_batch1;
 mod transport_p1_batch2;
+mod transport_p1_batch3;
 mod transport_remote_fetch_head;
 mod transport_ssh;
 mod tree_plumbing;
