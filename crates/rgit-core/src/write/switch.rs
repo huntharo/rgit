@@ -155,7 +155,7 @@ impl LocalRepository {
         if snapshot.bytes().is_some() {
             return Err(WorkflowError::Conflict(b"index".to_vec()).into());
         }
-        let donors = Donors::discover(self, wt, true, &target)?;
+        let donors = Donors::discover(self, wt, true)?;
         self.sync_object(id.oid())?;
         let bytes = crate::index_ext::policy::finish_with(
             &self.store,

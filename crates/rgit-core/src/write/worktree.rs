@@ -67,6 +67,18 @@ struct Linked {
 }
 
 impl LocalRepository {
+    pub(crate) fn registered_worktrees(
+        store: &crate::store::Repository,
+    ) -> Result<Vec<Worktree>, Error> {
+        Self {
+            store: store.clone(),
+            common: store.shared().clone(),
+            git: store.git_anchor().clone(),
+            wt: store.worktree_anchor().cloned(),
+        }
+        .worktrees()
+    }
+
     pub fn worktrees(&self) -> Result<Vec<Worktree>, Error> {
         let mut worktrees = vec![self.main_worktree()?];
         worktrees.extend(
@@ -376,8 +388,7 @@ impl LocalRepository {
         let db = self.store.object_database().map_err(boxed)?;
         let paths = target.keys().cloned().collect::<BTreeSet<_>>();
         let plan = Checkout::new(self, None, &Default::default(), &target, &paths, false, &db)?;
-        let donors =
-            super::cow::Donors::discover_from(self, &parent, false, &target, marker.as_deref())?;
+        let donors = super::cow::Donors::discover_from(self, &parent, false, marker.as_deref())?;
         let signature = self.log_identity()?;
         let backlink = pointer_bytes(&path.join(".git"))?;
         let guard = self.worktrees_lock()?;

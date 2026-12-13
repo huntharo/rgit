@@ -354,7 +354,7 @@ impl Repository {
             if !reset {
                 plan.refuse_untracked_overwrites(&before)?;
             }
-            let donors = super::cow::Donors::discover(&local, wt, true, &after)?;
+            let donors = super::cow::Donors::discover(&local, wt, true)?;
             let children =
                 super::submodule::checkout_children(recursive.then_some(self), &after, reset)?;
             Some((wt, plan, donors, children, reset))

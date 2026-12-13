@@ -3560,6 +3560,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::gc_from_a_linked_worktree_keeps_every_root_c_git_keeps"
     },
+    "REQ-REFTABLE-710": {
+      "statement": "Literal existence probes distinguish dangling symbolic references from missing names. Guarded create, update and delete preserve prior values on mismatch, and renaming a direct branch ref transfers its log.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p1_matrix.rs::exact_refs_create_rename_and_guarded_delete"
+    },
+    "REQ-REFTABLE-711": {
+      "statement": "Reflog existence uses exact names. Writing historical HEAD and branch entries preserves the branch tip and makes the appended message readable by C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p1_matrix.rs::exact_reflogs_and_historical_writes"
+    },
+    "REQ-REFTABLE-712": {
+      "statement": "refs list and for-each-ref select the same packed and loose names as C Git for exclusions, root refs, pagination, ancestry filters and quoted format blocks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p1_matrix.rs::list_exclusions_pagination_and_format_blocks"
+    },
+    "REQ-REFTABLE-713": {
+      "statement": "Migrating from files to reftable and back retains the tested HEAD history and tip, while dry runs leave the selected backend unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p1_matrix.rs::migration_round_trip_keeps_refs_and_logs"
+    },
+    "REQ-REFTABLE-714": {
+      "statement": "Branch tracking, copying, renaming, setting the previous checkout's upstream and deleting it yield the tested refs and tracking settings on both storage backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p1_matrix.rs::tracking_copy_move_and_previous_checkout_deletion"
+    },
+    "REQ-REFTABLE-715": {
+      "statement": "Branch listing, reachability filters, remote symbolic names, detached HEAD and show-branch list output match C Git on the tested histories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p1_matrix.rs::branch_views_remote_symbols_and_topology"
+    },
+    "REQ-REFTABLE-716": {
+      "statement": "Notes edits preserve the observed blob map and merge strategy selection honors explicit, per-ref and general settings in that order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p1_matrix.rs::notes_edits_and_configured_merge_precedence"
+    },
+    "REQ-REFTABLE-717": {
+      "statement": "Manual notes merge exposes the conflict bytes, refuses a competing resolution in a linked worktree for the same notes ref, and supports abort and commit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p1_matrix.rs::manual_resolution_and_competing_worktrees"
+    },
     "REQ-REFTABLE-910": {
       "statement": "Conflicting parent and child updates leave files and reftable references intact before and after packing.",
       "tier": "os_oracle",
@@ -5781,6 +5829,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cow_multivolume_donors.rs::cli_config_and_marker_pins_are_exclusive_in_precedence_order"
     },
+    "REQ-APFS-710": {
+      "statement": "Checkout runs single-shot and delayed recipient filters and can share exact bytes despite different donor attributes and worktree configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::recipient_filters_run_despite_different_donor_attributes_and_config"
+    },
+    "REQ-APFS-711": {
+      "statement": "A local LFS driver shares matching hydrated files and matching skip-smudge pointers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::local_lfs_shares_hydrated_and_skip_smudge_bytes"
+    },
+    "REQ-APFS-712": {
+      "statement": "With Git LFS installed, checkout shares hydrated payloads and skip-smudge pointers and maintenance reshares hydrated files without launching the driver.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::real_lfs_shares_payloads_and_pointers_and_reshare_never_launches_it"
+    },
+    "REQ-APFS-713": {
+      "statement": "A same-length LFS payload cannot donate pointer bytes. Checkout writes the pointer normally or retries a matching linked donor.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::equal_length_pointer_rejects_payload_then_becomes_the_next_donor"
+    },
+    "REQ-APFS-714": {
+      "statement": "A required smudge failure prevents worktree publication even with an intact hydrated donor.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::required_smudge_failure_prevents_publication_despite_clean_donor"
+    },
+    "REQ-APFS-715": {
+      "statement": "Dry and live reshare verify hydrated LFS duplicates without invoking an external filter.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::reshare_verifies_hydrated_bytes_without_filter_launches"
+    },
+    "REQ-APFS-716": {
+      "statement": "APFS live and final-unmap edits to hydrated payloads are rejected by reshare and by pinned checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::apfs_mapped_payload_is_neither_reshared_nor_donated"
+    },
+    "REQ-APFS-717": {
+      "statement": "Reshare rejects identical modified LFS payloads, verifies built-in CRLF conversion and never invokes a custom clean command.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::reshare_rejects_identical_dirty_payloads_and_skips_external_clean"
+    },
     "REQ-FS-980": {
       "statement": "Checkout, switch, reset --hard and worktree add materialize a regular file as a copy-on-write clone of the same path in another worktree only when the donor index records the same blob and mode, the published bytes and executable bit equal ordinary materialization in both hash formats and both reference formats, and writing the clone never changes the donor.",
       "tier": "os_oracle",
@@ -5806,6 +5902,7 @@
       "rust_symbol": "crates/rgit-cli/tests/cow_reflink_worktree.rs::never_mode_and_unsupported_volumes_fall_back_to_ordinary_writes"
     },
     "REQ-FS-984": {
+      "notes": "PWR-668 (REQ-APFS-710) supersedes the original policy equality condition. The retained test verifies converted bytes, including a positive case with changed donor attributes and a negative case with equal-length dirty data.",
       "statement": "Files converted by eol, ident and clean/smudge filters share extents only with a donor whose attribute sources and conversion configuration match the target and whose clone reads back as the exact converted bytes; a differing attribute file or a dirty donor of equal length never reaches the checkout.",
       "tier": "os_oracle",
       "status": "tested",
@@ -5854,6 +5951,7 @@
       "rust_symbol": "crates/rgit-core/tests/wave26_28_mbt.rs::seeded_ref_transactions_follow_only_committed_cas_edits"
     },
     "REQ-FS-992": {
+      "notes": "PWR-668 (REQ-APFS-710) resolves conversion sources on the recipient. The seeded test now expects sharing when donor rules differ and the converted bytes still match.",
       "statement": "Checkout verifies donor bytes and conversion sources, rejects dirty, untracked and symlink donors and preserves read-only donor permissions.",
       "tier": "os_oracle",
       "status": "tested",

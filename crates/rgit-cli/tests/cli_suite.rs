@@ -39,6 +39,8 @@ mod config_branch_worktree_diff;
 mod config_execution;
 mod conformance;
 #[cfg(unix)]
+mod cow_lfs_filter_sharing;
+#[cfg(unix)]
 mod cow_multivolume_donors;
 #[cfg(unix)]
 mod cow_reflink_worktree;
@@ -106,6 +108,7 @@ mod rebase_p1_matrix;
 mod recursive_merge_base;
 mod ref_format_rev_list_cat_file;
 mod refs_p0_matrix;
+mod refs_p1_matrix;
 mod reftable_linked_worktrees;
 mod reftable_parity_porcelain_v2;
 mod rerere_and_blame;

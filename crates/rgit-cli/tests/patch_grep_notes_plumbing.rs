@@ -183,7 +183,7 @@ fn scripting_and_notes_match_c_git_across_backends() -> Result {
 
             rg(root, &["notes", "add", "-m", "first"], b"", 0)?;
             assert_eq!(git(root, &["notes", "show"])?.stdout, b"first\n");
-            rg(root, &["notes", "add", "-m", "refuse"], b"", 128)?;
+            rg(root, &["notes", "add", "-m", "refuse"], b"", 1)?;
             git(root, &["notes", "append", "-m", "second"])?;
             rg(root, &["notes", "append", "-m", "third"], b"", 0)?;
             assert_eq!(

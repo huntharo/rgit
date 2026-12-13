@@ -49,7 +49,7 @@ def flip(data, start, end, mask):
 
 
 def main():
-    binary, main_root, linked_root, phase = sys.argv[1:]
+    binary, main_root, linked_root, phase, *checkout = sys.argv[1:]
     assert sys.platform == "darwin"
     assert phase in ("live", "final-unmap")
     libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
@@ -128,6 +128,21 @@ def main():
         assert f"skipped {path}: modified" in live, f"{phase}: reshare missed the edit\n{live}"
         tool = os.path.join(linked_root, "tool.sh")
         assert f"reshared {tool} from " in live, f"{phase}: live run did no work\n{live}"
+
+        if checkout:
+            # Pin the edited donor while the mapping is still live (or just
+            # unmapped). The recipient must get the original smudged bytes.
+            destination, log = checkout
+            assert not os.path.exists(log), "reshare launched a filter"
+            result = subprocess.run(
+                [binary, "-C", main_root, "worktree", "add", "--detach",
+                 "--reflink-source", linked_root, destination, "HEAD"],
+                capture_output=True, timeout=30, check=False,
+            )
+            assert result.returncode == 0, result.stderr
+            assert os.path.exists(log), "checkout bypassed the filter"
+            with open(os.path.join(destination, "big.bin"), "rb") as reader:
+                assert reader.read() == original, "checkout published the mapped edit"
 
         current = os.stat(path)
         assert current.st_ino == before.st_ino, f"{phase}: mapped inode left its path"
