@@ -110,6 +110,38 @@ pub(super) fn verify_index(kind: HashKind, raw: &[u8]) -> Result<&[u8], Error> {
     Ok(data)
 }
 
+/// A reverse index is optional. When present its permutation must be the
+/// exact offset order derived independently from the forward index.
+pub(crate) fn verify_reverse(dir: &Anchor, name: &[u8], kind: HashKind) -> Result<(), Error> {
+    let stem = name
+        .strip_suffix(b".idx")
+        .ok_or(Error::Malformed("index name"))?;
+    let Some(raw) =
+        super::read_optional(dir, &[stem, b".rev"].concat(), super::odb::PACK_INDEX_LIMIT)?
+    else {
+        return Ok(());
+    };
+    let data = verify_index(kind, &raw)?;
+    let index = Index::parse(
+        kind,
+        super::read_optional(dir, name, super::odb::PACK_INDEX_LIMIT)?
+            .ok_or(Error::Malformed("missing forward index"))?,
+    )?;
+    let end = 12 + index.by_offset.len() * 4;
+    if data.len() != end + kind.byte_len()
+        || &data[..8] != b"RIDX\0\0\0\x01"
+        || word(data, 8)? != u32::from(rgit_kernel::commit_graph::hash_version(kind))
+        || &data[end..] != index.pack_hash.as_bytes()
+        || data[12..end]
+            .chunks_exact(4)
+            .zip(&index.by_offset)
+            .any(|(bytes, row)| bytes != row.to_be_bytes())
+    {
+        return Err(Error::Malformed("pack reverse index"));
+    }
+    Ok(())
+}
+
 pub(super) fn object_count(fanout: &[u8]) -> Result<usize, Error> {
     if fanout.len() != FANOUT_SIZE {
         return Err(Error::Malformed("object index fanout"));
