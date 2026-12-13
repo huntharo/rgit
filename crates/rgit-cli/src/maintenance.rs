@@ -88,14 +88,22 @@ impl PackRefs {
 
 #[derive(Args)]
 pub(crate) struct Repack {
+    #[arg(long)]
+    drop_filtered: bool,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    filter: Option<String>,
     #[arg(short)]
     all: bool,
     #[arg(short = 'g', long, conflicts_with = "all", value_parser = clap::value_parser!(u64).range(2..))]
     geometric: Option<u64>,
     #[arg(short)]
     delete: bool,
-    #[arg(long)]
+    #[arg(short = 'm', long)]
     write_midx: bool,
+    #[arg(short = 'q', long = "quiet")]
+    _quiet: bool,
     #[arg(short = 'b', long = "write-bitmap-index")]
     write_bitmap: bool,
     /// Pack only objects stored in this repository, not its alternates.
@@ -359,6 +367,25 @@ pub(crate) fn run(
     let code = match action {
         MaintenanceCommand::PackRefs(args) => args.run(repo, directory, overrides)?,
         MaintenanceCommand::Repack(args) => {
+            if args.dry_run || args.drop_filtered || args.filter.is_some() {
+                if !args.drop_filtered || !args.dry_run || !args.all || args.geometric.is_some() {
+                    return Err("filtered repack requires -a --drop-filtered --dry-run".into());
+                }
+                if args.write_bitmap || repo.config_bool("repack.writebitmaps")? == Some(true) {
+                    return Err("--drop-filtered and --write-bitmap-index are incompatible".into());
+                }
+                let Some(rgit_core::rev_list::ObjectFilter::BlobLimit(limit)) = args
+                    .filter
+                    .as_deref()
+                    .and_then(rgit_core::rev_list::ObjectFilter::parse)
+                else {
+                    return Err("--drop-filtered requires --filter=blob:limit=<n>".into());
+                };
+                for id in repo.preview_filtered_blobs(limit)? {
+                    writeln!(out, "{id}")?;
+                }
+                return Ok(Some(0));
+            }
             let options = RepackOptions {
                 all: args.all,
                 delete: args.delete,

@@ -4365,6 +4365,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::fsck_names_broken_links_like_c_git"
     },
+    "REQ-OBJ-710": {
+      "statement": "Batch framing, missing names and blob or type filters agree with Git for loose and packed objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::cat_file_batch_framing_selection_and_misses"
+    },
+    "REQ-OBJ-711": {
+      "statement": "A local object-info query reports peer metadata and leaves the queried blob absent locally.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::remote_info_at_local_peer_never_imports_objects"
+    },
+    "REQ-OBJ-712": {
+      "statement": "Blob hashing applies path-based text conversions and preserves path stream order for both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::hash_object_conversions_and_path_streams"
+    },
+    "REQ-OBJ-713": {
+      "statement": "Batched tree construction accepts indexed packed entries and preserves empty trees.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::mktree_batch_with_packed_inputs_and_empty_trees"
+    },
+    "REQ-OBJ-714": {
+      "statement": "Tag creation rejects malformed identities and missing or mismatched targets before publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::mktag_validates_identity_and_target_before_publication"
+    },
+    "REQ-OBJ-715": {
+      "statement": "Reverse index verification rejects a reordered mapping even with a recomputed checksum.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::reverse_index_order_is_checked_even_with_a_valid_digest"
+    },
+    "REQ-OBJ-716": {
+      "statement": "A compacted single MIDX layer must match the checksum named by its chain.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::compacted_midx_layer_is_bound_to_its_chain_name"
+    },
+    "REQ-OBJ-717": {
+      "statement": "Pruning fails on a missing reachable tree without deleting an unrelated loose blob.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::broken_tree_aborts_prune_before_deleting_unrelated_objects"
+    },
     "REQ-OBJ-902": {
       "statement": "Both object formats produce C Git's v2 index bytes at a forced 64-bit offset threshold and reject damaged pack records.",
       "tier": "os_oracle",

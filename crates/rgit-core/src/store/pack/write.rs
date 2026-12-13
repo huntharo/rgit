@@ -31,6 +31,7 @@ pub(crate) struct PackWriter<W> {
     limit: u64,
     delta: bool,
     window: usize,
+    max_depth: u8,
     pending: Vec<(Oid, Object)>,
     bases: [VecDeque<Base>; 4],
     /// Use earlier records as OFS_DELTA bases.
@@ -92,6 +93,7 @@ impl<W: Write> PackWriter<W> {
             limit,
             delta: true,
             window: WINDOW,
+            max_depth: MAX_DEPTH,
             pending: Vec::new(),
             bases: std::array::from_fn(|_| VecDeque::new()),
             offset_deltas: true,
@@ -104,6 +106,19 @@ impl<W: Write> PackWriter<W> {
     pub(crate) fn with_aggressive_window(mut self, aggressive: bool) -> Self {
         if aggressive {
             self.window = 16;
+        }
+        self
+    }
+
+    pub(crate) fn with_limits(mut self, depth: Option<u32>, window: Option<usize>) -> Self {
+        if let Some(depth) = depth {
+            self.max_depth = depth.min(u32::from(MAX_DEPTH)) as u8;
+        }
+        if let Some(window) = window {
+            self.window = window.min(16);
+        }
+        if self.max_depth == 0 || self.window == 0 {
+            self = self.without_deltas();
         }
         self
     }
@@ -160,7 +175,7 @@ impl<W: Write> PackWriter<W> {
             self.write_record(id, record.bytes())?;
             return Ok(Some(0));
         }
-        let Some((base, depth)) = base.filter(|&(_, depth)| depth < MAX_DEPTH) else {
+        let Some((base, depth)) = base.filter(|&(_, depth)| depth < self.max_depth) else {
             return Ok(None);
         };
         let Some(&(offset, _)) = self.entries.get(&base) else {
@@ -255,7 +270,7 @@ impl<W: Write> PackWriter<W> {
             }
             let internal = if self.offset_deltas { bases.len() } else { 0 };
             for base in bases.iter().rev().take(internal) {
-                if base.depth == MAX_DEPTH
+                if base.depth >= self.max_depth
                     || object.data.len().abs_diff(base.data.len()) >= record.len()
                 {
                     continue;
