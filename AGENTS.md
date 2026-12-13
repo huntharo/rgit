@@ -13,20 +13,26 @@
 
 ## Local CPU checkout, Rust parallelism & warm worktrees
 
-Before local `cargo build`, `cargo check`, `cargo clippy`, `cargo test`, `cargo mutants`, or benchmarks, reserve CPUs via PwrAgent Resources and cap Cargo parallelism as [`docs/local-cpu-checkout.md`](docs/local-cpu-checkout.md) specifies:
-- Call `resource_checkout_discover`, request `units` (**4** for focused single-crate/single-test checks; up to **`min(8, capacity - 2)`** for full-workspace builds/tests on a shared multi-project host; full `capacity` only for exclusive benchmarks), wait via `resource_checkout_wait` if queued (never sleep/poll), and always `release` on exit (even on failure). In Code Mode, prefer `resource_checkout_acquire` with `try`/`finally` `releaseAction`.
-- Enforce the granted count `N` directly in the command environment: `RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N cargo ...` (or `4` if checkout tools are unavailable). Leave `codegen-units` and `RUSTFLAGS` untouched so Cargo fingerprints stay warm.
+Before local `cargo build`, `cargo check`, `cargo clippy`, `cargo test`, `cargo mutants`, `cargo about generate`, or benchmarks, reserve CPUs via PwrAgent Resources and cap Cargo parallelism as [`docs/local-cpu-checkout.md`](docs/local-cpu-checkout.md) specifies:
+- Call `resource_checkout_discover`, request `units` (**4** for focused single-crate/single-test checks and `cargo about generate`; **`min(8, max(1, capacity - 2))`** — 8 on an 18-core host — for heavy/full-workspace builds and tests so two heavy threads coexist with 2 spare cores for OS/linkers; full `capacity` only for exclusive benchmarks), wait via `resource_checkout_wait` if queued (never sleep/poll), and always `release` on exit (even on failure). In Code Mode, prefer `resource_checkout_acquire` with `try`/`finally` `releaseAction`.
+- Enforce the granted count `N` directly in the command environment (falling back to `4` CPUs locally when checkout tools are unavailable):
+  `RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N RAYON_NUM_THREADS=$N TOKIO_WORKER_THREADS=$N cargo ...`
+  Leave `codegen-units` and `RUSTFLAGS` untouched so Cargo fingerprints stay warm. Outside CI, `scripts/run-ci-shard.py` also defaults unset vars from `PWRAGENT_CPU_BUDGET` or active `<pwragentRoot>/runtime/machine-cpu-budgets/*.json` (fallback `4`).
 - Reuse existing warm worktrees (via `move_thread_workspace`) instead of creating fresh worktrees that recompile all 149 packages from scratch. Squash-merge warm-worktree PRs **without `--delete-branch`**.
 - After pushing or merging a PR, skip extra local build/test loops and delete the worktree’s `target/` and `.local/` caches once idle.
 
 ## Dependency changes
 
 - Preserve Rust 1.94.1 support (the pinned toolchain and MSRV) and use the locked workspace graph in checks.
-- Use cargo-deny 0.20.2 and cargo-about 0.9.2, matching CI. After updating
-  dependencies, run `cargo deny --locked check` and regenerate the release
-  notice with `cargo about generate --locked --fail licenses/about.hbs > THIRD_PARTY_LICENSES`.
-  Commit the notice with the lockfile changes. Keep `deny.toml` and `about.toml`
-  aligned on the target list and approved licenses.
+- Use cargo-deny 0.20.2 and cargo-about 0.9.2, matching CI. Both tools embed Rayon and ignore `CARGO_BUILD_JOBS`, so always pass `RAYON_NUM_THREADS=$N` (and reserve CPUs before `cargo about generate`; `N=4` cuts `cargo-about` total CPU by ~17% and peak RSS by ~55% vs. uncapped). After updating dependencies, run:
+  ```sh
+  N=4
+  CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N RAYON_NUM_THREADS=$N TOKIO_WORKER_THREADS=$N \
+      cargo deny --locked check
+  CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N RAYON_NUM_THREADS=$N TOKIO_WORKER_THREADS=$N \
+      cargo about generate --locked --fail licenses/about.hbs > THIRD_PARTY_LICENSES
+  ```
+  Commit the notice with the lockfile changes. Keep `deny.toml` and `about.toml` aligned on the target list and approved licenses.
 
 ## Clean-room development and verification
 

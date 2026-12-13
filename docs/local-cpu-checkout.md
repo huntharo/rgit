@@ -10,17 +10,19 @@ queue cooperatively instead of overcommitting the host.
 
 **If `resource_checkout_*` tools are unavailable**, skip the checkout calls and
 still apply the conservative parallelism caps below (`CARGO_BUILD_JOBS=4
-RUST_TEST_THREADS=4`).
+RUST_TEST_THREADS=4 RAYON_NUM_THREADS=4 TOKIO_WORKER_THREADS=4`).
 
 ## When to check out
 
 Reserve CPUs before any local `cargo build`, `cargo check`, `cargo clippy`,
-`cargo test`, `cargo mutants`, or benchmark run, and whenever the operator asks
-you to reserve capacity.
+`cargo test`, `cargo mutants`, `cargo about generate`, or benchmark run, and
+whenever the operator asks you to reserve capacity.
 
 Lightweight inspection (`git`, `gh`, `rg`, `cargo fmt --check`,
 `cargo metadata`, `python3 scripts/check-policy.py`, `loccount`, reading or
-editing docs) needs no checkout.
+editing docs) needs no checkout. `cargo deny --locked check` averages ~1 core
+but still embeds Rayon and ignores `CARGO_BUILD_JOBS`, so always pass
+`RAYON_NUM_THREADS=$N` (for example `N=4`).
 
 Run `resource_checkout_discover` on the host running the work. On a counted
 resource, cap your request at the discovered `sharing.capacity` and set Cargo's
@@ -29,28 +31,44 @@ above 33% of logical CPUs and for all benchmarks.
 
 ## Budgets
 
-`rgit`'s Cargo commands do not read PwrAgent grant files automatically. You must
-pass the granted CPU count `N` in the command environment.
+Direct `cargo` invocations do not read PwrAgent grant files automatically. You
+must pass the granted CPU count `N` in the command environment. Outside CI,
+`scripts/run-ci-shard.py` automatically defaults unset `CARGO_BUILD_JOBS`,
+`RUST_TEST_THREADS`, `RAYON_NUM_THREADS`, and `TOKIO_WORKER_THREADS` from
+`PWRAGENT_CPU_BUDGET` or active `<pwragentRoot>/runtime/machine-cpu-budgets/*.json`
+(falling back to `4` CPUs capped at host logical CPUs while preserving explicit
+overrides).
 
-- **Focused tests and targeted checks (default for PR/feature branches): 4 CPUs.**
-  Single-crate or filtered test runs and `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- **Focused tests and targeted checks (default for PR/feature branches): `4` CPUs**
+  (`min(4, capacity)`). Covers single-crate or filtered test runs,
+  `cargo clippy --workspace --all-targets --locked -- -D warnings` on a warm
+  target directory, `cargo about generate`, and `cargo deny --locked check`
   (for example `cargo test --locked -p rgit-cli --test cli_suite diff::` and
   `RUST_MIN_STACK=2097152 cargo test -p rgit-cli --bin rgit --locked`). Never
   inflate a sequence of focused commands into a heavy checkout; keep the budget
-  at 4 CPUs and run them sequentially. Let GitHub Actions CI run the full
+  at `4` CPUs and run them sequentially. Let GitHub Actions CI run the full
   cross-OS `cargo test --workspace --locked` matrix on every PR rather than
   running full workspace suites concurrently across multiple worktrees on the
   same Mac (concurrent `cli_suite` runs saturate `syspolicyd` and `fseventsd`).
-- **Heavy builds and full test suites: up to `min(8, capacity - 2)` CPUs**
-  (minimum 1, never above `sharing.capacity`). Covers full-workspace
-  `cargo clippy --workspace --all-targets --locked -- -D warnings`,
+- **Heavy builds and full test suites: `min(8, max(1, capacity - 2))` CPUs**
+  (**`8` CPUs** on an 18-core host; never above `sharing.capacity`). Covers
+  full-workspace `cargo clippy --workspace --all-targets --locked -- -D warnings`,
   `cargo test --workspace --locked`,
   `cargo test --workspace --locked --features failpoints`, `cargo build
   --release`, and the first cold build in a fresh worktree or after a toolchain
-  change. Keeping heavy runs at most 8 CPUs on a shared 18-core host lets two
-  heavy threads (or one heavy + two focused threads) coexist with spare headroom
-  for linkers, test subprocesses, and the OS, while additional heavy threads
-  queue cleanly instead of triggering OOM.
+  change.
+  - *Why `min(8, max(1, capacity - 2))` instead of 12–16 on an 18-core M5 Max:*
+    uncontested M5 Max (6 Super + 12 Perf cores) measurements show cold
+    `cargo check` averages only 7.0 busy cores even at 18 jobs (12 → 18 jobs
+    saves only 1.2s / 5% while spiking peak RSS +19% and sys time +14%);
+    `cargo-about` (Rayon 1.12, ignores `CARGO_BUILD_JOBS`) regresses in wall
+    time past 12 threads (14.7s → 15.0s at 18 threads, burning ~162 CPU-s and
+    488 MB RSS), while capping to 8 → 4 threads cuts total CPU by 10.5%–16.6%
+    and peak RSS by 33%–55%; and `cargo-deny` averages ~1 core (2 threads ties
+    uncapped 1.05s wall time with 16% lower CPU time). Capping heavy runs at 8
+    CPUs lets two heavy threads (or one heavy + two focused threads) coexist on
+    an 18-core host (~36% faster aggregate throughput) with 2 spare cores left
+    for linkers, test subprocesses, and the OS.
 - **Benchmarks: full discovered `sharing.capacity`** (or an exclusive
   checkout). Never run a benchmark alongside another build, test suite, or
   benchmark. Build release binaries inside the same checkout before timed runs
@@ -59,21 +77,32 @@ pass the granted CPU count `N` in the command environment.
 ## Capping Rust parallelism
 
 Set `N` to your granted `units` (or `4` when checkout tools are unavailable)
-and pass it in the environment:
+and pass all four parallelism variables in the environment:
 
 ```sh
 # Focused check on a warm target directory (N=4)
 N=4
 RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N \
+    RAYON_NUM_THREADS=$N TOKIO_WORKER_THREADS=$N \
     cargo test --locked -p rgit-cli --test cli_suite diff::
+
+# Dependency / license checks (cargo-deny and cargo-about embed Rayon and ignore CARGO_BUILD_JOBS; N=4)
+N=4
+CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N RAYON_NUM_THREADS=$N TOKIO_WORKER_THREADS=$N \
+    cargo deny --locked check
+CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N RAYON_NUM_THREADS=$N TOKIO_WORKER_THREADS=$N \
+    cargo about generate --locked --fail licenses/about.hbs > THIRD_PARTY_LICENSES
 
 # Full workspace clippy / test / failpoints (N=8 on an 18-CPU shared host)
 N=8
 RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N \
+    RAYON_NUM_THREADS=$N TOKIO_WORKER_THREADS=$N \
     cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N \
+    RAYON_NUM_THREADS=$N TOKIO_WORKER_THREADS=$N \
     cargo test --workspace --locked
 RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N \
+    RAYON_NUM_THREADS=$N TOKIO_WORKER_THREADS=$N \
     cargo test --workspace --locked --features failpoints
 ```
 
@@ -84,7 +113,12 @@ RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N \
   including doctests and `rgit-cli` integration tests that spawn `rgit` and
   black-box `git` subprocesses. Under memory pressure, lower
   `RUST_TEST_THREADS` to `min(N, 4)` for subprocess-heavy suites.
-- **`RAYON_NUM_THREADS=$N`** if any tool or crate in a run uses Rayon.
+- **`RAYON_NUM_THREADS=$N`** caps Rayon's global thread pool — critical for
+  `cargo-about`, `cargo-deny`, and any Rayon-backed crate or tool, because
+  Rayon ignores `CARGO_BUILD_JOBS` and otherwise spawns one worker per logical
+  core.
+- **`TOKIO_WORKER_THREADS=$N`** caps multi-threaded Tokio runtimes so async
+  tests or tools do not multiply `N` test threads by all host cores.
 - **Leave `codegen-units` and `RUSTFLAGS` alone.** Changing either alters every
   crate's Cargo fingerprint and forces full dependency recompilation, wasting
   CPU and disk. Do not use nightly `-Z threads`.
@@ -92,6 +126,24 @@ RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N \
   dependency crates compile once across worktrees.
 - Linkers briefly run outside the jobserver; leaving at least two spare CPUs on
   the host absorbs those bursts without starving the OS.
+
+## Automatic budget enforcement in repo scripts
+
+Outside CI (`CI` unset, `"0"`, or `"false"`), `scripts/run-ci-shard.py`
+resolves the local CPU budget and populates any unset or blank variable among
+`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `RAYON_NUM_THREADS`, and
+`TOKIO_WORKER_THREADS` for every `cargo` process it spawns:
+
+1. Explicit positive integer `PWRAGENT_CPU_BUDGET`.
+2. Active PwrAgent grant in `<pwragentRoot>/runtime/machine-cpu-budgets/*.json`
+   (where `<pwragentRoot>` is `$PWRAGENT_HOME` or `~/.pwragent`), matched by
+   `PWRAGENT_THREAD_ID` (and optional `PWRAGENT_BACKEND`) or, when no thread ID
+   is set, the deepest matching workspace path in `directories`, choosing the
+   limiting grant by `(units, deadlineAt, allocationId)`.
+3. Local fallback of **`4` CPUs** (capped at host logical CPUs).
+
+Explicit caller overrides for any of the four environment variables are always
+preserved, and CI runs are left uncapped.
 
 ## Reserving capacity
 
