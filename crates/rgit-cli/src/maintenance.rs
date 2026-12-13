@@ -251,8 +251,10 @@ pub(crate) struct Fsck {
 
 #[derive(Args)]
 pub(crate) struct Clean {
-    #[arg(short = 'n', long, required_unless_present = "force")]
+    #[arg(short = 'n', long, required_unless_present_any = ["force","interactive"])]
     dry_run: bool,
+    #[arg(short, long)]
+    interactive: bool,
     #[arg(short, long)]
     force: bool,
     #[arg(short = 'd')]
@@ -466,7 +468,7 @@ pub(crate) fn run(
             } else {
                 CleanMode::Remove
             };
-            let paths = repo.clean_with_excludes(
+            let paths = repo.clean_selected(
                 &prefix,
                 CleanOptions {
                     mode,
@@ -479,6 +481,13 @@ pub(crate) fn run(
                     .iter()
                     .map(|p| os_bytes(p).map(AsRef::as_ref))
                     .collect::<Result<Vec<_>>>()?,
+                |paths| {
+                    if args.interactive {
+                        crate::interactive::clean(repo, paths, &prefix, out)
+                    } else {
+                        Ok(vec![true; paths.len()])
+                    }
+                },
             )?;
             for path in paths {
                 out.write_all(if args.dry_run {

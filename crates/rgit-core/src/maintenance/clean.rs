@@ -41,6 +41,31 @@ impl Repository {
         options: CleanOptions,
         excludes: &[&[u8]],
     ) -> Result<Vec<Vec<u8>>, Error> {
+        self.clean_selected(prefix, options, excludes, |paths| {
+            Ok(vec![true; paths.len()])
+        })
+    }
+
+    /// Match interactive filter patterns against the displayed candidates.
+    pub fn clean_exclusions(&self, paths: &[&[u8]], patterns: &[u8]) -> Result<Vec<bool>, Error> {
+        let fold = self.inner.settings().ignore_case;
+        let rules = IgnoreRules::new(patterns, fold);
+        let mut budget = crate::store::glob::budget();
+        paths
+            .iter()
+            .map(|path| Ok(rules.excluded(path, fold, &mut budget)?))
+            .collect()
+    }
+
+    /// Let the caller narrow the reported candidates before taking the index
+    /// lock. Keep the original identities and metadata throughout the prompt.
+    pub fn clean_selected(
+        &self,
+        prefix: &[u8],
+        options: CleanOptions,
+        excludes: &[&[u8]],
+        select: impl FnOnce(&[Vec<u8>]) -> Result<Vec<bool>, Error>,
+    ) -> Result<Vec<Vec<u8>>, Error> {
         if options.include_ignored && options.only_ignored {
             return Err(Error::UnsupportedCapability(
                 "clean cannot combine -x and -X",
@@ -138,7 +163,30 @@ impl Repository {
         }
         plan.directories.insert(Vec::new(), root.id()?);
         plan.walk(start_anchor, prefix)?;
-        let paths = plan.report();
+        let mut paths = plan.report();
+        let selected = select(&paths)?;
+        if selected.len() != paths.len() {
+            return Err(Error::UnsupportedCapability("invalid clean selection"));
+        }
+        if selected.iter().any(|&keep| !keep) {
+            let mut selection = selected.into_iter();
+            paths.retain(|_| selection.next() == Some(true));
+            if paths.is_empty() {
+                return Ok(paths);
+            }
+            let allowed: BTreeSet<&[u8]> = paths
+                .iter()
+                .map(|p| p.strip_suffix(b"/").unwrap_or(p))
+                .collect();
+            for entry in &mut plan.entries {
+                entry.remove &= allowed.contains(entry.path.as_slice())
+                    || entry
+                        .path
+                        .iter()
+                        .enumerate()
+                        .any(|(i, &b)| b == b'/' && allowed.contains(&entry.path[..i]));
+            }
+        }
         if let Some(previous) = previous {
             let lock = LockFile::acquire_at(&git, b"index")?;
             if previous != crate::store::read_optional(&git, b"index", MAX_METADATA)? {

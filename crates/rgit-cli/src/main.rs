@@ -34,6 +34,7 @@ mod external_ssh;
 mod fast_io;
 mod global;
 mod history_cli;
+mod interactive;
 mod investigation;
 mod log_graph;
 mod maintenance;
@@ -1203,7 +1204,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                         }
                     }
                 }
-                Some(ref name) if matches!(name.as_str(), "diff" | "diff-tree") => {
+                Some(ref name) if matches!(name.as_str(), "diff" | "diff-tree" | "status") => {
                     if name == "diff"
                         && let Some(value) = text
                             .strip_prefix("-U")
@@ -2554,10 +2555,18 @@ fn run_command(
                 force,
                 renormalize,
                 patch,
+                interactive,
                 file,
                 dry_run,
             } = *args;
-            let paths = file.read(&directory, &paths, patch.then_some("--interactive/--patch"))?;
+            let paths = file.read(
+                &directory,
+                &paths,
+                (patch || interactive).then_some("--interactive/--patch"),
+            )?;
+            if interactive && !patch {
+                return interactive::add(&repo, &directory, &paths, out);
+            }
             if !resolved && !patch && paths.is_empty() && !update && !all {
                 writeln!(err, "Nothing specified, nothing added.")?;
                 let settings = external_git::settings(&directory, Some(&repo), overrides)?;
@@ -3768,7 +3777,7 @@ fn write_quoted_path(
     path: &[u8],
     nul: bool,
     quote_space: bool,
-) -> Result<()> {
+) -> io::Result<()> {
     if nul {
         out.write_all(path)?;
         return Ok(());

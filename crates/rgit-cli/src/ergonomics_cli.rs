@@ -160,6 +160,8 @@ pub(crate) struct AddArgs {
     pub no_warn_embedded_repo: bool,
     #[arg(short, long, conflicts_with_all = ["update", "all", "force"])]
     pub patch: bool,
+    #[arg(short, long, conflicts_with_all=["update","all","force","intent_to_add","dry_run","renormalize","chmod","resolved"])]
+    pub interactive: bool,
     #[arg(short = 'u', long, conflicts_with = "all")]
     pub update: bool,
     #[arg(short = 'A', long)]

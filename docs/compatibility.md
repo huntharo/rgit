@@ -199,8 +199,11 @@ whitespace attributes and exact warning text for every combination are
 outside this matrix.
 
 Paths are decoded and checked before stripping components. `--directory`
-prefixes the stripped paths. Rgit refuses unsafe components, symlinked
-parents (also with `--index`), unsupported conversions and occupied destinations.
+prefixes the stripped paths. Reports and writes both restrict patches to the
+current worktree subdirectory. Rename cycles exchange original images, even
+when each destination is another move's source. Rgit refuses unsafe components,
+symlinked parents (also with `--index`), unsupported conversions and other
+occupied destinations.
 An unmatched text hunk or binary preimage exits 1. Some other refusals exit
 128 where Git exits 1. `-N` records new paths as intent-to-add unless
 `--index` or `--cached` selects ordinary staging.
@@ -1190,8 +1193,11 @@ Rebase with verification enabled is refused before fetch.
 - `-F <file>` accepts `-` for standard input. `-t` or `commit.template`
   seeds an editor when no explicit message is supplied. `--[no-]status`
   controls the commented status report. This report describes the current
-  index before any implicit staging. Its hints and spacing can differ from
-  Git. `--cleanup` and `commit.cleanup` select `default`, `strip`,
+  index before any implicit staging. With status enabled, `-v` appends the
+  staged diff and `-vv` also appends the unstaged diff below a scissors line.
+  The editor context is removed before publication. `commit.verbose` sets
+  the default. Hints and spacing can differ from Git. `--cleanup` and
+  `commit.cleanup` select `default`, `strip`,
   `whitespace`, `scissors` or `verbatim`. `--allow-empty-message` permits a
   blank message independently of `--allow-empty`. An amend that would
   produce an empty single-parent change requires `--allow-empty`.
@@ -2051,9 +2057,11 @@ another worktree's private refs; rgit retains them.
   eligible as leaves and their targets stay outside traversal. `-d` permits
   untracked directory removal. `-x` includes ignored entries and `-X`
   selects only ignored entries. Ignore matching uses in-tree `.gitignore`
-  files and repository-local `info/exclude`. Pathspecs, interactive mode,
-  custom excludes files and double-force removal of nested clones are
-  unsupported.
+  files and repository-local `info/exclude`. Interactive clean (`-i`) supports
+  pattern filters, numbered selection, per-item confirmation and quit.
+  Selection narrows the original plan. Publication rechecks the index and
+  candidate identities after prompting. Pathspecs, custom excludes files
+  and double-force removal of nested clones are unsupported.
 
 ## Commit ancestry
 
@@ -2132,6 +2140,9 @@ edits and bisect ref batches use a reftable list rename under its own lock.
 Reflog deletions and rewrites can target a log key from an earlier table.
 During compaction, the latest published value for that key wins, including a
 deletion marker carried forward in a partial stack.
+
+`status --renames`, `--no-renames` and `--find-renames[=<score>]` (also
+`-M[<score>]`) override the repository rename setting.
 
 `status --porcelain=v2 --branch` emits full-width IDs and modes, unmerged
 stages, branch/upstream information, and exact or similarity-based rename
@@ -2600,6 +2611,13 @@ without `--onto` must start with the original root commit. A split made
 at an `edit` stop can continue when the detached
 replacement chain leads back to the edited commit's original parent.
 Shell grammar in `exec` is outside this slice.
+
+`add -i` offers status, update, revert, add untracked, patch and diff.
+The line-oriented add and clean menus support numbers, ranges, `*` and
+negative selections. Their layout, hints and status columns differ from
+Git's. Paths selected by number retain their literal native bytes.
+`add -p` can stage a pending intent-to-add entry without clearing other
+pending entries. An empty interactive diff succeeds without publication.
 
 `add -p`, `reset -p`, `checkout -p`, and `restore -p` select text hunks
 from regular tracked files with `y`, `n`, `q`, `a`, `d`, `s`, `j`,

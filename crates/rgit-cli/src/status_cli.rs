@@ -33,8 +33,12 @@ pub(crate) struct StatusArgs {
     ignored: Option<String>,
     #[arg(short = 'z')]
     nul: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with_all=["renames", "find_renames"])]
     no_renames: bool,
+    #[arg(long, overrides_with = "no_renames")]
+    renames: bool,
+    #[arg(short='M',long,num_args=0..=1,default_missing_value="50%",require_equals=true,overrides_with="no_renames")]
+    find_renames: Option<String>,
     #[arg(short = 'u', long, num_args = 0..=1, default_missing_value = "all", require_equals = false)]
     untracked_files: Option<String>,
     #[arg(long, overrides_with = "no_ahead_behind")]
@@ -140,6 +144,10 @@ pub(crate) fn run(
     };
     let rename_threshold = if args.no_renames {
         None
+    } else if let Some(score) = &args.find_renames {
+        Some(crate::rename_threshold(score)?)
+    } else if args.renames {
+        Some(50)
     } else {
         repo.status_rename_threshold()?
     };
