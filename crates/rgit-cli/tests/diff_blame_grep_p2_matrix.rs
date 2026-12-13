@@ -484,7 +484,25 @@ fn fuzzy_blame_across_ignored_edit() -> Result {
 fn grep_open_without_terminal_and_worktree_restriction() -> Result {
     let dir = base("open gate\nclosed gate\n")?;
     let root = dir.path();
-    check(root, &["grep", "-O", "open"])?;
+    // Unsetting GIT_PAGER can select Git's built-in default pager, which
+    // prints the entire file. An empty value explicitly disables paging.
+    let mut native = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+    native
+        .current_dir(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS");
+    for (name, mut command) in [("git", git_command(root)), ("rgit", native)] {
+        let output = command
+            .env("GIT_PAGER", "")
+            .env_remove("PAGER")
+            .args(["grep", "-O", "open"])
+            .output()?;
+        assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
+        assert_eq!(output.stdout, b"ledger:open gate\n", "{name}: {output:?}");
+        assert!(output.stderr.is_empty(), "{name}: {output:?}");
+    }
     compare(
         root,
         &["grep", "--open-files-in-pager=cat", "--cached", "open"],
