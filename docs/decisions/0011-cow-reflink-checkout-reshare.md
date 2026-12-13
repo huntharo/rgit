@@ -34,17 +34,18 @@ worktrees take part too. A donor path is tried only when all of these hold:
 1. The donor's stage-0 index entry has the target's blob ID and mode. The
    path has no conflict stages and no assume-valid, skip-worktree or
    intent-to-add flag.
-2. The donor's `.gitattributes` sources match the target's for that path,
-   compared as blob IDs at the root and in each ancestor directory. The
-   target's sources are its tree entries plus untracked files in a live
-   target worktree.
-3. The conversion configuration matches. That covers `core.autocrlf`,
-   `core.eol`, `core.safecrlf`, `core.checkRoundtripEncoding`,
-   `core.attributesFile`, `core.symlinks` and all `filter.*` keys, plus
-   the worktree's `config.worktree` bytes and `info/attributes`.
-4. The donor is a regular file of the current user, on the target's
-   volume, with the same executable bit, the target length, and no BSD
-   file flags.
+2. The donor is a regular file of the current user, on the target's
+   volume, with the same executable bit, the materialized output length,
+   and no BSD file flags.
+
+PWR-668 removes the comparison of donor conversion settings and attribute
+sources. Different `config.worktree` files, local origin settings and edited
+`.gitattributes` can produce identical bytes. Conversely, two checkouts
+with identical settings can hold a hydrated LFS payload and a pointer.
+The recipient resolves its own attributes and runs the entire checkout
+pipeline, including required filters and delayed process-v2 retrieval via
+`list_available_blobs`. A required filter failure stops checkout before
+publication, even when a matching donor exists.
 
 These checks only choose a candidate. The proof is the clone itself. rgit
 clones into a private temporary entry beside the target. On macOS that is
@@ -52,8 +53,9 @@ clones into a private temporary entry beside the target. On macOS that is
 fills a fresh `O_EXCL` file. rgit then reads the clone back and compares it
 byte for byte with the exact bytes ordinary materialization would write.
 Those are the bytes after EOL, `ident`, `working-tree-encoding` and smudge or
-LFS conversion. A dirty donor, a donor with other attributes, or a donor
-edited between open and clone fails the comparison. The private entry is
+LFS conversion. This includes pointer bytes with `GIT_LFS_SKIP_SMUDGE=1`.
+Verification uses a bounded buffer and checks EOF. Even a same-length
+payload in place of a pointer fails the comparison. The private entry is
 removed before trying the next donor. If none verifies, rgit writes the
 ordinary bytes. After the comparison passes, the clone is an
 independent copy, so later donor edits cannot reach it.
@@ -106,13 +108,23 @@ Any other value is refused before any write. When this key is unset,
 
 Reshare scans every present, non-bare worktree of the repository. Each
 candidate is a stage-0 regular tracked file that is not empty, has no
-conflict, and is clean. Clean means status reports no worktree change, or,
-when status is unavailable, the raw bytes hash to the indexed blob.
-Candidates are grouped by volume, blob ID, mode, length and attribute
-fingerprint. Only groups with at least two members are read. Each member is
-re-checked for unchanged identity, size and timestamps, then hashed. Members
-are refused when they are hard-linked, owned by another user, carry file
-flags or carry non-system extended attributes. In each byte-identical group,
+conflict, and is clean. Candidates are grouped by volume, blob ID, mode
+and length. Only groups with at least two members are read. Each member is
+re-checked for unchanged identity, size and timestamps, then hashed.
+
+Reshare runs no external filters, including Git LFS. The raw bytes must
+hash to the indexed blob, or the same read must prove a supported
+conversion. Built-in conversions use the worktree's attributes. For
+`filter=lfs`, rgit constructs the canonical three-line v1 pointer from the
+payload's SHA-256 and byte count, then hashes that pointer as a Git blob
+in the repository's object format. Its ID must match the index. This works
+even with a cold stat cache. A pointer already on disk passes the raw
+check. Other external conversions and extended LFS pointers whose
+hydrated bytes cannot be verified this way are skipped. Grouping uses the
+raw content digest, so two forms of one blob stay separate.
+
+Reshare skips hard links, files owned by another user, and files with BSD
+flags or non-system extended attributes. In each byte-identical group,
 one canonical member is kept and every other member becomes a candidate.
 `--dry-run` reports the candidates and bytes and writes nothing. It takes no
 lock.
@@ -210,6 +222,12 @@ the byte budget, retry after an in-place race, pin precedence, and isolation
 from corrupt indexes and symlink parents. Set `RGIT_TEST_SECOND_VOLUME` to
 a writable directory on another filesystem to run the two-volume case.
 Otherwise debug builds simulate the first volume's device ID.
+
+`cow_lfs_filter_sharing.rs` (PWR-668, REQ-APFS-710..717) uses local
+single-shot and delayed process filters and, when installed, Git LFS.
+The tests check launch logs, content and extent sharing independently.
+The APFS helper also pins the mapped, edited LFS file as a checkout donor
+and verifies rejection in both mapping phases.
 
 ### Native APFS mapping gates (PWR-174)
 
