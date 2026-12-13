@@ -46,6 +46,8 @@ pub struct TreeEntry<'a> {
 
 /// Compare names bytewise, adding an implicit slash to directory names.
 pub fn compare(left: &TreeEntry<'_>, right: &TreeEntry<'_>) -> Ordering {
+    #[cfg(test)]
+    crate::scaling::COMPARISONS.with(|work| work.set(work.get() + 1));
     let mut offset = 0;
     while offset < left.name.len() && offset < right.name.len() {
         let order = left.name[offset].cmp(&right.name[offset]);

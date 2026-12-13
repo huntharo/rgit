@@ -85,6 +85,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Table, Error> {
     while offset < end {
         let prelude = if offset == 0 { header_size } else { 0 };
         let leader = offset + prelude;
+        #[cfg(test)]
+        super::BLOCK_READS.set(super::BLOCK_READS.get() + 1);
         let (kind, length) = block_header(data.get(leader..).ok_or(FormatError::Truncated)?)?;
         if length < prelude + 9 {
             return Err(FormatError::BlockLength.into());

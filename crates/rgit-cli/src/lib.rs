@@ -3174,7 +3174,16 @@ fn run_command(
                 let [ancestor, descendant] = commits.as_slice() else {
                     return Err("merge-base --is-ancestor takes exactly two commits".into());
                 };
-                return Ok(u8::from(!repo.is_ancestor(ancestor, descendant, limits)?));
+                let found = repo.is_ancestor_with_generation_fallback(
+                    ancestor,
+                    descendant,
+                    limits,
+                    |error| {
+                        diagnostic!("warning: {error}; using object history");
+                        Ok(())
+                    },
+                )?;
+                return Ok(u8::from(!found));
             } else if args.octopus {
                 repo.octopus_merge_bases(&commits, limits)?
             } else if args.independent {

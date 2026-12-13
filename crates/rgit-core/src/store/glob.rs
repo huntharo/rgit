@@ -295,10 +295,40 @@ pub(super) fn metadata_path(parent: &[u8], name: &[u8]) -> Vec<u8> {
 pub(crate) struct RuleIndex {
     exact: std::collections::BTreeMap<Vec<u8>, [Vec<usize>; 2]>,
     basename: std::collections::BTreeMap<Vec<u8>, [Vec<usize>; 2]>,
-    pub(super) wildcards: Vec<usize>,
+    wildcards: Vec<usize>,
+    extensions: std::collections::BTreeMap<Vec<u8>, Vec<usize>>,
+}
+
+fn extension(path: &[u8]) -> Option<&[u8]> {
+    let dot = path.iter().rposition(|&b| matches!(b, b'.' | b'/'))?;
+    (path[dot] == b'.').then_some(&path[dot + 1..])
 }
 
 impl RuleIndex {
+    /// Merge the two sorted candidate lists in reverse source order so a
+    /// later negation still wins and ignore queries can stop at the first hit.
+    pub(super) fn wildcards(&self, path: &[u8], fold: bool) -> impl Iterator<Item = usize> {
+        let mut all = self.wildcards.iter().rev().copied().peekable();
+        let bucket = (!self.extensions.is_empty())
+            .then(|| extension(path))
+            .flatten()
+            .and_then(|ext| {
+                if fold {
+                    self.extensions.get(&ext.to_ascii_lowercase())
+                } else {
+                    self.extensions.get(ext)
+                }
+            });
+        let mut specific = bucket.into_iter().flatten().rev().copied().peekable();
+        std::iter::from_fn(move || {
+            if specific.peek() > all.peek() {
+                specific.next()
+            } else {
+                all.next()
+            }
+        })
+    }
+
     pub(super) fn insert(&mut self, body: &[u8], number: usize, fold: bool) {
         let pattern = Pattern::new(body);
         if pattern.bytes.is_empty() {
@@ -309,7 +339,21 @@ impl RuleIndex {
             .iter()
             .any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
         {
-            self.wildcards.push(number);
+            // A plain final extension is necessary even when the stem is
+            // a glob. Brackets and escapes may change the meaning of a dot.
+            if !pattern.bytes.iter().any(|b| matches!(b, b'[' | b'\\'))
+                && let Some(ext) = extension(pattern.bytes)
+                && !ext.iter().any(|b| matches!(b, b'*' | b'?'))
+            {
+                let key = if fold {
+                    ext.to_ascii_lowercase()
+                } else {
+                    ext.to_vec()
+                };
+                self.extensions.entry(key).or_default().push(number);
+            } else {
+                self.wildcards.push(number);
+            }
             return;
         }
         let map = if pattern.anchored {
@@ -413,4 +457,49 @@ fn charge_metadata(budget: &mut usize, len: usize) -> Result<(), Error> {
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static METADATA_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn scaling_wildcard_sources() -> Result<(), Error> {
+    use super::{
+        attributes::{Attribute, AttributeRules, from_compiled_snapshot},
+        ignore::IgnoreRules,
+    };
+    let work = |paths: usize, patterns: usize| -> Result<[usize; 2], Error> {
+        let mut ignore = String::from("*\n");
+        let mut attrs = String::from("* text\n");
+        for i in 0..patterns {
+            ignore.push_str(&format!("!*.ext{i:04}\n"));
+            attrs.push_str(&format!("*.ext{i:04} -text\n"));
+        }
+        let rules = IgnoreRules::new(ignore.as_bytes(), true);
+        let attributes = AttributeRules::new(attrs.as_bytes(), true, true);
+        let mut totals = [0; 2];
+        // Walk the buckets out of insertion order, repeating hits when
+        // only the number of queries grows.
+        for step in 0..paths {
+            let i = (step * 17 + 3) % patterns;
+            let path = format!("dir/name.EXT{i:04}");
+            METADATA_WORK.set(0);
+            assert!(!rules.excluded(path.as_bytes(), true, &mut budget())?);
+            totals[0] += METADATA_WORK.replace(0);
+            let values =
+                from_compiled_snapshot(path.as_bytes(), true, Some(&attributes), |_, _| None)?;
+            assert_eq!(values.get(b"text".as_slice()), Some(&Attribute::Unset));
+            totals[1] += METADATA_WORK.get();
+        }
+        Ok(totals)
+    };
+    let small = work(10, 10)?;
+    let large = work(100, 100)?;
+    assert_eq!(work(10, 100)?, small);
+    assert_eq!(work(100, 10)?, large);
+    for n in [20, 40] {
+        assert_eq!(work(n, n)?, small.map(|cost| cost * n / 10));
+    }
+    eprintln!("ignore/attribute matcher work {small:?} -> {large:?}");
+    for i in 0..2 {
+        crate::tenfold_budget(["ignore", "attributes"][i], small[i], large[i], 12);
+    }
+    Ok(())
 }

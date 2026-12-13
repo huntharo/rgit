@@ -444,7 +444,7 @@ impl Graph {
         let (levels, corrected) = self.evaluate(|i| rows.get(i), &times, start)?;
         for (&level, row) in levels.iter().zip(data.chunks_exact(row_len)) {
             if level.min(MAX_LEVEL) != u64::from(word(row, width + 8)? >> 2) {
-                return Err(Error::Malformed("commit-graph generation number"));
+                return Err(Error::GenerationMismatch("commit-graph generation number"));
             }
         }
         let generation_data = match get(b"GDA2") {
@@ -464,7 +464,9 @@ impl Graph {
                         u64::from(value)
                     };
                     if time.checked_add(offset) != Some(expected) {
-                        return Err(Error::Malformed("commit-graph corrected commit date"));
+                        return Err(Error::GenerationMismatch(
+                            "commit-graph corrected commit date",
+                        ));
                     }
                 }
                 true
@@ -951,7 +953,9 @@ mod tests {
         bad[end..].copy_from_slice(checksum.as_bytes());
         assert!(matches!(
             decode_single(hash, &bad),
-            Err(Error::Malformed("commit-graph corrected commit date"))
+            Err(Error::GenerationMismatch(
+                "commit-graph corrected commit date"
+            ))
         ));
         Ok(())
     }

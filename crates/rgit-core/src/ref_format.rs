@@ -769,6 +769,7 @@ struct Context<'r> {
     strict: bool,
     head: Option<Vec<u8>>,
     symrefs: BTreeMap<Vec<u8>, Vec<u8>>,
+    refs: Option<crate::store::refs::RefView<'r>>,
     abbreviations: Option<crate::log_show::Abbreviations>,
     trailer_config: trailers::Config,
     ahead_behind: HashMap<(ObjectId, ObjectId), (usize, usize)>,
@@ -979,6 +980,7 @@ impl Repository {
             strict: true,
             head: None,
             symrefs: BTreeMap::new(),
+            refs: None,
             abbreviations: None,
             trailer_config: trailers::Config::default(),
             ahead_behind: HashMap::new(),
@@ -1265,9 +1267,10 @@ impl Repository {
             .ok()
             .flatten()
             .unwrap_or(true);
-        let symrefs = self
-            .inner
-            .symbolic_targets(candidates.iter().map(|c| c.name.as_slice()))?;
+        // Keep the same packed-refs or reftable snapshot for every
+        // tracking atom, including sort keys and rendered rows.
+        let refs = crate::store::refs::RefView::open(&self.inner)?;
+        let symrefs = refs.symbolic_targets(candidates.iter().map(|c| c.name.as_slice()))?;
         let mut context = Context {
             repo: self,
             objects,
@@ -1275,6 +1278,7 @@ impl Repository {
             strict,
             head: self.inner.head_reference()?.0,
             symrefs,
+            refs: Some(refs),
             abbreviations: None,
             trailer_config,
             ahead_behind: HashMap::new(),
@@ -1579,7 +1583,15 @@ impl Context<'_> {
         tracking: &[u8],
         style: Tracking,
     ) -> Result<Vec<u8>, Error> {
-        let Some(other) = self.repo.inner.exact_ref_id(tracking).ok().flatten() else {
+        let other = match &self.refs {
+            Some(view) => view.exact_ref_id(tracking),
+            None => self.repo.inner.exact_ref_id(tracking),
+        };
+        let Some(other) = (match other {
+            Ok(id) => id,
+            Err(crate::store::Error::MissingRef(_)) => None,
+            Err(error) => return Err(error.into()),
+        }) else {
             return Ok(match style {
                 Tracking::Track { brackets: true } => b"[gone]".to_vec(),
                 Tracking::Track { brackets: false } => b"gone".to_vec(),

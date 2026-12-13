@@ -348,13 +348,16 @@ fn corrupt_generation_data_fails_verify_and_fsck() -> Result {
         let fsck = rgit(root, &["fsck"])?;
         assert_eq!(fsck.status.code(), Some(16), "{hash}");
         assert!(String::from_utf8_lossy(&fsck.stderr).contains("corrected commit date"));
-        // Ancestry falls back to parent edges and stays correct.
-        assert_eq!(
-            rgit(root, &["merge-base", "--is-ancestor", "b1", "main"])?
-                .status
-                .code(),
-            Some(0)
-        );
+        // Reject the generation shortcut, but answer from parent edges.
+        for (from, to, status) in [("b1", "main", 0), ("main", "b1", 1)] {
+            let out = rgit(root, &["merge-base", "--is-ancestor", from, to])?;
+            assert_eq!(out.status.code(), Some(status), "{out:?}");
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(out.stderr)?.trim_end(),
+                "warning: malformed commit-graph corrected commit date; using object history"
+            );
+        }
         overwrite(&path, &original)?;
         ok(root, &["fsck"])?;
     }

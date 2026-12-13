@@ -66,6 +66,8 @@ impl<'a> Reader<'a> {
             }
         }
         input.read_exact(&mut prefix[1..])?;
+        #[cfg(test)]
+        HEADER_BYTES.set(HEADER_BYTES.get() + prefix.len());
         Ok(Some(match pktline::header(prefix)? {
             Header::Flush => Packet::Flush,
             Header::Delimiter => Packet::Delimiter,
@@ -1679,4 +1681,59 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[cfg(test)]
+std::thread_local! {static HEADER_BYTES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};}
+
+#[test]
+fn scaling_fragmented_ingest() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::store::{loose::INFLATE_BYTES, pack};
+    struct Single<'a>(&'a [u8]);
+    impl Read for Single<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            let len = bytes.len().min(1);
+            self.0.read(&mut bytes[..len])
+        }
+    }
+    let work = |n: u8| -> Result<[usize; 2], Box<dyn std::error::Error>> {
+        let mut bytes = Vec::new();
+        for i in 0..n {
+            pktline::append(&mut bytes, &[i; 32]).map_err(Error::from)?;
+        }
+        let cancel = Cancellation::default();
+        let mut reader = Reader::new(&cancel);
+        let mut input = Single(&bytes);
+        HEADER_BYTES.set(0);
+        for i in 0..n {
+            assert!(matches!(reader.packet(&mut input)?, Packet::Data(data) if data==[i;32]));
+        }
+        assert!(reader.packet_or_eof(&mut input)?.is_none());
+        assert_eq!(HEADER_BYTES.get(), 4 * usize::from(n));
+        let raw = pack::chain_pack(n)?;
+        INFLATE_BYTES.set(0);
+        let live = pack::transfer::index_live_pack(
+            Single(&raw),
+            raw.len() as u64,
+            true,
+            HashKind::Sha1,
+            || Ok(()),
+            |_| Ok(None),
+        )?;
+        assert_eq!(live.objects.len(), usize::from(n));
+        let compressed = raw.len() - 12 - 20 - usize::from(n) - 20 * (usize::from(n) - 2);
+        assert_eq!(INFLATE_BYTES.get(), compressed);
+        Ok([HEADER_BYTES.get(), INFLATE_BYTES.get()])
+    };
+    let small = work(10)?;
+    let large = work(100)?;
+    for i in 0..2 {
+        crate::tenfold_budget(
+            ["packet header bytes", "zlib bytes"][i],
+            small[i],
+            large[i],
+            12,
+        );
+    }
+    Ok(())
 }

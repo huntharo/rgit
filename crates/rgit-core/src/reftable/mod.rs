@@ -281,9 +281,10 @@ impl Stack {
         scripting: Option<bool>,
     ) -> Result<Option<Plan<'a>>, Error> {
         let mut layers = self.load(dir, &read(dir, LIST)?)?;
+        let current = current_refs(&layers);
         for (name, expected) in checks {
             validate_name(name)?;
-            if current(&layers, name) != expected.as_ref() {
+            if current.get(name.as_slice()).copied() != expected.as_ref() {
                 return Err(Error::Conflict(name.clone()));
             }
         }
@@ -294,10 +295,11 @@ impl Stack {
             .last()
             .map_or(Some(1), |layer| layer.table.header.max.checked_add(1))
             .ok_or(FormatError::UpdateRange)?;
-        let table = self.prepare(&layers, changes, logs, update)?;
+        let table = self.prepare(&current, changes, logs, update)?;
         // Every update keeps the resulting name space free of file/directory
         // overlaps; scripting batches also fold case as the caller decides.
-        check_namespaces(&layers, changes, scripting.unwrap_or(false))?;
+        check_namespaces(&current, changes, scripting.unwrap_or(false))?;
+        drop(current);
         let delete_names = if scripting.is_some() {
             changes
                 .iter()
@@ -542,7 +544,7 @@ impl Stack {
 
     fn prepare(
         &self,
-        layers: &[Layer],
+        current: &CurrentRefs<'_>,
         changes: &[Change],
         logs: &[LogChange],
         update: u64,
@@ -556,7 +558,7 @@ impl Stack {
             if change.expected == Some(RefValue::Deletion) || refs.contains_key(&change.name) {
                 return Err(Error::InvalidBatch);
             }
-            if current(layers, &change.name) != change.expected.as_ref() {
+            if current.get(change.name.as_slice()).copied() != change.expected.as_ref() {
                 return Err(Error::Conflict(change.name.clone()));
             }
             refs.insert(
@@ -609,7 +611,11 @@ impl Stack {
     }
 }
 
-fn check_namespaces(layers: &[Layer], changes: &[Change], fold: bool) -> Result<(), Error> {
+fn check_namespaces(
+    current: &CurrentRefs<'_>,
+    changes: &[Change],
+    fold: bool,
+) -> Result<(), Error> {
     let key = |name: &[u8]| {
         if fold {
             name.to_ascii_lowercase()
@@ -617,19 +623,9 @@ fn check_namespaces(layers: &[Layer], changes: &[Change], fold: bool) -> Result<
             name.to_vec()
         }
     };
-    let mut existing = BTreeMap::new();
-    for layer in layers {
-        for entry in &layer.table.refs {
-            if let Record::Ref { value, .. } = &entry.record {
-                existing.insert(entry.key.as_slice(), value != &RefValue::Deletion);
-            }
-        }
-    }
     let mut names = BTreeMap::new();
-    for (name, present) in existing {
-        if present {
-            names.insert(key(name), name);
-        }
+    for &name in current.keys() {
+        names.insert(key(name), name);
     }
     for change in changes {
         if change.value == RefValue::Deletion {
@@ -690,21 +686,31 @@ fn validate_name(name: &[u8]) -> Result<(), Error> {
     }
 }
 
-fn current<'a>(layers: &'a [Layer], name: &[u8]) -> Option<&'a RefValue> {
-    for layer in layers.iter().rev() {
-        let refs = &layer.table.refs;
-        if let Ok(i) = refs.binary_search_by(|entry| entry.key.as_slice().cmp(name)) {
-            return match &refs[i].record {
+type CurrentRefs<'a> = BTreeMap<&'a [u8], &'a RefValue>;
+
+/// Reuse the namespace pass for all comparisons under the same stack lock.
+/// A newer tombstone removes the older value, even for read-only checks.
+fn current_refs(layers: &[Layer]) -> CurrentRefs<'_> {
+    let mut current = BTreeMap::new();
+    for layer in layers {
+        for entry in &layer.table.refs {
+            #[cfg(test)]
+            REF_PROBES.set(REF_PROBES.get() + 1);
+            match &entry.record {
                 Record::Ref {
                     value: RefValue::Deletion,
                     ..
-                } => None,
-                Record::Ref { value, .. } => Some(value),
-                Record::Log(_) | Record::Object(_) | Record::Index(_) => None,
-            };
+                } => {
+                    current.remove(entry.key.as_slice());
+                }
+                Record::Ref { value, .. } => {
+                    current.insert(entry.key.as_slice(), value);
+                }
+                Record::Log(_) | Record::Object(_) | Record::Index(_) => {}
+            }
         }
     }
-    None
+    current
 }
 
 fn table_name(name: &[u8]) -> bool {
@@ -839,4 +845,66 @@ fn write_table(dir: &Anchor, header: Header, bytes: &[u8]) -> Result<Vec<u8>, Er
         }
     }
     Err(Error::ChangedStack)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static REF_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BLOCK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn scaling_batch_checks_across_layers() -> Result<(), Error> {
+    let work = |n: u64| -> Result<usize, Error> {
+        let tmp = tempfile::tempdir().map_err(Error::from)?;
+        std::fs::create_dir(tmp.path().join("reftable"))?;
+        let stack = Stack::open(tmp.path(), Hash::Sha1)?;
+        let dir = stack.git.sub(DIR)?;
+        let mut list = String::new();
+        let mut checks = Vec::new();
+        for update in 1..=n {
+            let key = format!("refs/heads/r{update:04}").into_bytes();
+            let value = RefValue::Direct(vec![update as u8; 20]);
+            let table = Table {
+                header: Header::unaligned(Hash::Sha1, update, update),
+                refs: vec![Entry {
+                    key: key.clone(),
+                    record: Record::Ref {
+                        update,
+                        value: value.clone(),
+                    },
+                }],
+                logs: vec![],
+            };
+            let name = format!("{update:04}.ref");
+            std::fs::write(
+                tmp.path().join("reftable").join(&name),
+                file::encode(&table)?,
+            )?;
+            list.push_str(&format!("{name}\n"));
+            checks.push((key, Some(value)));
+        }
+        std::fs::write(tmp.path().join("reftable/tables.list"), list)?;
+        BLOCK_READS.set(0);
+        REF_PROBES.set(0);
+        assert!(
+            stack
+                .plan_update(&dir, &[], &[], &checks, Some(false))?
+                .is_none()
+        );
+        let probes = REF_PROBES.get();
+        assert_eq!(BLOCK_READS.get(), n as usize);
+        BLOCK_READS.set(0);
+        let merged = stack.snapshot()?.ok_or(Error::InvalidList)?;
+        assert_eq!(merged.refs.len(), checks.len());
+        assert_eq!(BLOCK_READS.get(), n as usize);
+        checks[0].1 = None;
+        assert!(matches!(
+            stack.plan_update(&dir, &[], &[], &checks, Some(false)),
+            Err(Error::Conflict(_))
+        ));
+        Ok(probes)
+    };
+    crate::tenfold_budget("reftable batch probes", work(10)?, work(100)?, 12);
+    Ok(())
 }

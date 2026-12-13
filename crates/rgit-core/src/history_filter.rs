@@ -856,15 +856,12 @@ impl Repository {
             && self.config_bool("core.commitgraph")? != Some(false)
             && self.config_bool("commitgraph.readchangedpaths")? != Some(false)
             && crate::replace::for_reads(&self.inner)?.is_empty()
-            && let Ok(objects) = common.sub(b"objects")
         {
             crate::store::commit_graph::WalkGraph::load_for_path(
-                &objects,
+                &common.sub(b"objects")?,
                 self.object_hash(),
                 Some(&item.pattern),
-            )
-            .ok()
-            .flatten()
+            )?
         } else {
             None
         };

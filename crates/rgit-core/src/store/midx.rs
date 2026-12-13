@@ -374,7 +374,7 @@ impl Midx {
             &self.raw[self.fanout.clone()],
             &self.raw[self.oids.clone()],
             oid,
-        );
+        )?;
         row.map(|row| self.location(row)).transpose()
     }
 

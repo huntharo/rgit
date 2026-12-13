@@ -75,12 +75,10 @@ impl IgnoreRules {
             .literals(path, directory, fold)
             .filter_map(|bucket| bucket.last().copied())
             .max();
-        for &id in self
+        for id in self
             .index
-            .wildcards
-            .iter()
-            .rev()
-            .take_while(|&&id| literal.is_none_or(|last| id > last))
+            .wildcards(path, fold)
+            .take_while(|&id| literal.is_none_or(|last| id > last))
         {
             let rule = &self.rules[id];
             let body = if rule.ignored {

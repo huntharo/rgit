@@ -7850,6 +7850,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/transport/dst_quarantine.rs::partial_push_report_and_redirect_downgrade_cannot_publish"
+    },
+    "REQ-PERF-766": {
+      "statement": "Wildcard ignore and attribute rules with distinct literal extensions avoid scanning unrelated rules as both paths and rules grow.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/glob.rs::scaling_wildcard_sources"
+    },
+    "REQ-PERF-767": {
+      "statement": "Tracked status and worktree diff bound anchored metadata queries, file opens, directory opens and scans as sibling counts grow.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/scaling_and_fanout_budgets.rs::tracked_status_and_diff_io"
+    },
+    "REQ-PERF-768": {
+      "statement": "MIDX and pack index point searches stay subquadratic when all requested IDs share the same fanout byte.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/pack.rs::scaling_crowded_pack_fanout"
+    },
+    "REQ-PERF-769": {
+      "statement": "Streaming pack indexing reuses adjacent verified delta bases while producing the live decoder's index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/pack.rs::scaling_delta_replays"
+    },
+    "REQ-PERF-770": {
+      "statement": "Index and directory tree round trips keep order comparisons subquadratic at tenfold input.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/lib.rs::scaling_codec_order_checks"
+    },
+    "REQ-PERF-771": {
+      "statement": "Independent merge tips sharing history visit the union of their strict ancestors in one walk while preserving input order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/graph.rs::scaling_independent_shared_history"
+    },
+    "REQ-PERF-772": {
+      "statement": "A locked batch of reftable checks avoids a table search per name and rejects a stale expectation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/reftable/mod.rs::scaling_batch_checks_across_layers"
+    },
+    "REQ-PERF-773": {
+      "statement": "One-byte transport fragments consume each packet header and compressed pack byte once.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/wire.rs::scaling_fragmented_ingest"
     }
   }
 }

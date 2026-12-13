@@ -402,6 +402,8 @@ pub struct BisectResult {
 }
 
 pub struct RevList {
+    /// A damaged optional graph forced the object walk (REQ-DAG-933).
+    pub graph_warning: Option<crate::store::Error>,
     pub parents: HashMap<ObjectId, Vec<ObjectId>>,
     pub bisect: Option<BisectResult>,
     pub commits: Vec<ListedCommit>,
@@ -1724,9 +1726,22 @@ impl Repository {
             && walk.grafts.is_empty()
             && self.config_bool("core.commitgraph")? != Some(false)
             && crate::replace::for_reads(&self.inner)?.is_empty()
-            && let Ok(objects) = self.common_anchor()?.sub(b"objects")
-            && let Ok(Some(graph)) = WalkGraph::load(&objects, self.object_hash())
         {
+            let objects = self.common_anchor()?.sub(b"objects")?;
+            let graph = match WalkGraph::load(&objects, self.object_hash()) {
+                Ok(Some(graph)) => graph,
+                Ok(None) => return self.rev_list_walk(revisions, options, walk, filter),
+                Err(
+                    error @ (crate::store::Error::Malformed(_)
+                    | crate::store::Error::GenerationMismatch(_)
+                    | crate::store::Error::Checksum(_)),
+                ) => {
+                    let mut list = self.rev_list_walk(revisions, options, walk, filter)?;
+                    list.graph_warning = Some(error);
+                    return Ok(list);
+                }
+                Err(error) => return Err(error.into()),
+            };
             walk.visited.resize(graph.len(), false);
             walk.graph = graph;
             let dates = filter.as_mut().map(|(f, _)| (&mut **f, false));
@@ -2177,7 +2192,7 @@ impl Repository {
         if !options.objects_edge {
             edges.clear();
         }
-        if walk.rows != 0 && !matches!(db.covers_graph(&walk.graph, &walk.visited), Ok(true)) {
+        if walk.rows != 0 && !db.covers_graph(&walk.graph, &walk.visited)? {
             return Err(Error::Other(Box::new(StaleGraph)));
         }
         if !options.include_parents {
@@ -2188,6 +2203,7 @@ impl Repository {
             commits.retain(|c| !options.filter_provided_objects && explicit.contains(&c.id));
         }
         Ok(RevList {
+            graph_warning: None,
             object_ends: walk.object_ends,
             missing_info: walk.missing_info,
             parents,

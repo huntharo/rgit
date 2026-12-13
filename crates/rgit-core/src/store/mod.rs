@@ -45,6 +45,8 @@ pub enum Error {
     UnsupportedExtension(Vec<u8>),
     Unsupported(&'static str),
     Malformed(&'static str),
+    /// A stored generation disagrees with the value derived from parent edges.
+    GenerationMismatch(&'static str),
     ConfigSyntax(usize),
     Limit(&'static str),
     Checksum(&'static str),
@@ -87,7 +89,9 @@ impl fmt::Display for Error {
                 )
             }
             Self::Unsupported(feature) => write!(f, "unsupported repository capability: {feature}"),
-            Self::Malformed(context) => write!(f, "malformed {context}"),
+            Self::Malformed(context) | Self::GenerationMismatch(context) => {
+                write!(f, "malformed {context}")
+            }
             Self::ConfigSyntax(line) => write!(f, "invalid config syntax on line {line}"),
             Self::Limit(resource) => write!(f, "{resource} exceeds the read limit"),
             Self::Checksum(context) => write!(f, "{context} checksum mismatch"),

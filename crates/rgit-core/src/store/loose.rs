@@ -140,6 +140,8 @@ pub(super) fn inflate_buffered(
         let read = (stream.total_in() - before) as usize;
         // Consume what zlib read even on failure, so pack recovery can
         // resume at the byte after a stream whose final check failed.
+        #[cfg(test)]
+        INFLATE_BYTES.set(INFLATE_BYTES.get() + read);
         input.consume(read);
         let status = status.map_err(Error::Inflate)?;
         let written = stream.total_out() as usize - output.len();
@@ -158,3 +160,6 @@ pub(super) fn inflate_buffered(
         }
     }
 }
+
+#[cfg(test)]
+std::thread_local! {pub(crate) static INFLATE_BYTES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};}
