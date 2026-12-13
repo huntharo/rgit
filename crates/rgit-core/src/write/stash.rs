@@ -956,6 +956,7 @@ impl LocalRepository {
         // A concurrent push/drop changes the reflog snapshot. Refuse to drop
         // in that case, even if the chosen stash ID happens to be duplicated.
         if pop {
+            failpoint("stash.pop-before-drop")?;
             self.drop_from_stack(&stack, Some(selected))?;
             return Ok(Some(SavedStash {
                 id: entry.id.into(),

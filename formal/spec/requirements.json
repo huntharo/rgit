@@ -7766,6 +7766,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/write/lock.rs::anchored_lock_publishes_and_never_touches_a_replacement"
+    },
+    "REQ-WRITE-760": {
+      "statement": "An interrupted merge, cherry-pick, revert or rebase can abort after writing its pseudoref or continue after the stopped index is resolved.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/dst_crash_quarantine_audit.rs::interrupted_integration_markers_abort_or_continue"
+    },
+    "REQ-WRITE-761": {
+      "statement": "A two-file apply resumes after its first leaf and an interrupted two-message am resumes without skipping or duplicating a commit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/dst_crash_quarantine_audit.rs::patch_and_mail_replay_resume_once"
+    },
+    "REQ-WRITE-762": {
+      "statement": "Stash pop retains its original stack entry after the restored index is published and before drop.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/dst_crash_quarantine_audit.rs::pop_keeps_the_saved_entry_until_drop"
+    },
+    "REQ-WRITE-763": {
+      "statement": "A synced private pack, a pack awaiting its index and an unlisted compacted table leave old references readable and admit a retry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/dst_crash_quarantine_audit.rs::pack_and_compaction_retries_preserve_the_logical_snapshot"
+    },
+    "REQ-WRITE-764": {
+      "statement": "A linked registration or absorbed submodule repository precedes checkout publication and permits recovery after interruption.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/dst_crash_quarantine_audit.rs::gitdirs_precede_worktrees"
+    },
+    "REQ-WRITE-765": {
+      "statement": "Truncated or invalid packets, cancellation, bad pack checksums, excessive delta depth and missing reachable objects discard the transfer without changing existing repository files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/dst_quarantine.rs::faulted_fetch_discards_every_private_byte"
+    },
+    "REQ-WRITE-766": {
+      "statement": "Indexed quarantine validation rejects a damaged record CRC even with a recomputed index checksum.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/dst_quarantine.rs::bad_record_crc_is_rejected_with_a_valid_index_digest"
+    },
+    "REQ-WRITE-767": {
+      "statement": "An incomplete push report cannot advance tracking refs and an HTTPS discovery redirect cannot downgrade to HTTP.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/dst_quarantine.rs::partial_push_report_and_redirect_downgrade_cannot_publish"
     }
   }
 }

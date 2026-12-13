@@ -3191,6 +3191,7 @@ impl<'a> History<'a> {
         // The loose copy belongs to the recovery journal. Reftable readers
         // resolve replay pseudorefs through the per-worktree stack.
         write_file(git, state.kind.marker(), &state.marker_contents()?)?;
+        failpoint("integration.marker-written")?;
         replay_marker(&self.local, state, true)
     }
 
@@ -3249,6 +3250,7 @@ impl<'a> History<'a> {
         };
         write_file(&dir, b"head-name", &[name, b"\n"].concat())?;
         write_file(&dir, b"orig-head", &direct(state.original)?)?;
+        failpoint("integration.rebase-orig-head")?;
         write_file(&dir, b"onto", &direct(onto)?)?;
         write_file(&dir, b"msgnum", b"0\n")?;
         write_file(

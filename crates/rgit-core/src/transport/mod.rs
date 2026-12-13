@@ -997,3 +997,6 @@ fn check_hooks(repo: &Repository, hooks: &[&[u8]]) -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod dst_quarantine;
