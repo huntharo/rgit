@@ -14,8 +14,9 @@ use crate::{
     BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
     diff::WorktreeRead,
     diff_options::DiffAlgorithm,
-    inspection::{InspectionObjects, find_tree_entry, store_corrupt, validate_path},
+    inspection::{InspectionObjects, decode_tree, store_corrupt, validate_path},
     log_show::Commit,
+    store::commit_graph::WalkGraph,
 };
 
 pub struct Blame {
@@ -97,7 +98,8 @@ struct Source {
 struct Revision {
     tree: ObjectId,
     parents: Vec<ObjectId>,
-    data: Vec<u8>,
+    graph_pos: Option<u32>,
+    data: Option<Vec<u8>>,
 }
 
 struct File {
@@ -506,6 +508,17 @@ impl Repository {
         let limits = GraphLimits::default();
         let shallow = self.history_boundaries(&common, limits)?;
         let mut objects = InspectionObjects::new(self, &common)?;
+        let hash = self.object_hash();
+        let use_bloom =
+            !options.reverse && self.config_bool("commitgraph.readchangedpaths")? != Some(false);
+        let mut commit_graph = if shallow.is_empty()
+            && self.config_bool("core.commitgraph")? != Some(false)
+            && crate::replace::for_reads(&self.inner)?.is_empty()
+        {
+            WalkGraph::load_for_path(&common.sub(b"objects")?, hash, use_bloom.then_some(path))?
+        } else {
+            None
+        };
         let name: &[u8] = revision.map_or(b"HEAD".as_slice(), AsRef::as_ref);
         let mut children = HashMap::<ObjectId, Vec<ObjectId>>::new();
         let (tip, excluded, use_worktree) = if options.reverse {
@@ -518,12 +531,13 @@ impl Repository {
                 .windows(2)
                 .position(|w| w == b"..")
                 .map_or((name, b"HEAD".as_slice()), |i| (&name[..i], &name[i + 2..]));
-            let start = self.commit_id(BStr::new(start))?;
-            let end = self.commit_id(BStr::new(if end.is_empty() {
+            let end_ref = if end.is_empty() {
                 b"HEAD".as_slice()
             } else {
                 end
-            }))?;
+            };
+            let endpoints = self.commit_ids(&[BStr::new(start), BStr::new(end_ref)])?;
+            let (start, end) = (endpoints[0], endpoints[1]);
             // Reverse only edges reachable from the requested end. The
             // normal claim walk then starts at A and can only visit A's
             // descendants. Stop building the graph at A, even on merges.
@@ -549,15 +563,18 @@ impl Repository {
             }
             (start, HashSet::new(), false)
         } else if let Some(at) = name.windows(2).position(|pair| pair == b"..") {
-            let endpoint = |part: &[u8]| {
-                self.commit_id(BStr::new(if part.is_empty() {
-                    b"HEAD".as_slice()
-                } else {
-                    part
-                }))
+            let left = if name[..at].is_empty() {
+                b"HEAD".as_slice()
+            } else {
+                &name[..at]
             };
-            let start = endpoint(&name[..at])?;
-            let tip = endpoint(&name[at + 2..])?;
+            let right = if name[at + 2..].is_empty() {
+                b"HEAD".as_slice()
+            } else {
+                &name[at + 2..]
+            };
+            let endpoints = self.commit_ids(&[BStr::new(left), BStr::new(right)])?;
+            let (start, tip) = (endpoints[0], endpoints[1]);
             // Stop on every edge entering A's ancestry, including a side
             // branch that forked from an ancestor of A.
             let excluded = crate::rev_list::QueryWalk::new(self, limits)?.reachable([start])?;
@@ -569,11 +586,25 @@ impl Repository {
                 (tip, excluded, false)
             }
         } else {
-            (
-                self.commit_id(BStr::new(name))?,
-                HashSet::new(),
-                revision.is_none(),
-            )
+            let tip = if revision.is_none() {
+                if let Some(head) = self.inner.head_id()? {
+                    let head_id = ObjectId::from(head);
+                    // Only peel through commit_id if HEAD is not directly a commit.
+                    if commit_graph
+                        .as_ref()
+                        .is_some_and(|g| g.position(head).is_some())
+                    {
+                        head_id
+                    } else {
+                        self.commit_id(BStr::new(b"HEAD"))?
+                    }
+                } else {
+                    self.commit_id(BStr::new(b"HEAD"))?
+                }
+            } else {
+                self.commit_id(BStr::new(name))?
+            };
+            (tip, HashSet::new(), revision.is_none())
         };
         let mut blame = Blame {
             origins: Vec::new(),
@@ -581,6 +612,7 @@ impl Repository {
         };
         let mut revisions = HashMap::new();
         let mut cached_files = HashMap::new();
+        let mut tree_components = TreeEntryCache::new();
         let mut byte_count = 0usize;
         let mut link_count = 0usize;
         let mut parents = vec![tip];
@@ -589,15 +621,17 @@ impl Repository {
                 crate::write::hash_object(self.object_hash(), ObjectKind::Blob, &contents.data)?;
             Some(Arc::new(File::new(id, contents.data.clone())?))
         } else if use_worktree && self.work_dir().is_some() {
-            let entries = self.index_entries()?;
-            let entry = entries
-                .iter()
-                .filter(|entry| entry.path == path)
-                .min_by_key(|entry| match entry.stage {
+            let index = self.read_index_view(&self.git_dir_anchor()?)?;
+            let start = index.lower_bound(path);
+            let entry = (start..start + 4)
+                .filter_map(|pos| index.get(pos))
+                .take_while(|row| row.path == path)
+                .min_by_key(|row| match row.stage {
                     0 | 2 => 0,
                     3 => 1,
                     _ => 2,
                 })
+                .map(|row| row.to_index_entry())
                 .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
             // A conflict stage supplies mode and path for the anchored
             // worktree read. Only actual commits can supply blame origins.
@@ -615,11 +649,30 @@ impl Repository {
                     }
                 }
             }
+            // Only `.gitattributes` along ancestor directories can affect `path`.
+            let mut attr_entries = Vec::new();
+            let mut push_attr = |attr_path: &[u8]| {
+                if let Some(row) = index.stage_zero(attr_path)
+                    && !row.intent_to_add
+                    && row.mode & 0o170000 == 0o100000
+                {
+                    attr_entries.push(row.to_index_entry());
+                }
+            };
+            push_attr(b".gitattributes");
+            for (offset, &byte) in path.iter().enumerate() {
+                if byte == b'/' {
+                    let mut attr_path = Vec::with_capacity(offset + b"/.gitattributes".len());
+                    attr_path.extend_from_slice(&path[..offset]);
+                    attr_path.extend_from_slice(b"/.gitattributes");
+                    push_attr(&attr_path);
+                }
+            }
             let anchor = self.worktree_anchor()?;
-            let mut reader =
-                WorktreeRead::new(self, &anchor, &common, &entries, std::iter::empty())?;
+            let mut reader = WorktreeRead::new_lazy(self, &anchor, &common, attr_entries)?;
+            reader.ensure_metadata(&entry.path)?;
             let version = reader
-                .blame_version(entry)?
+                .blame_version(&entry)?
                 .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
             Some(Arc::new(File::new(version.id, version.data)?))
         } else {
@@ -627,18 +680,37 @@ impl Repository {
         };
         let mut sources = Vec::new();
         for commit in parents {
-            let parent = read_commit(&mut objects, commit, &shallow)?;
-            byte_count = byte_count.saturating_add(parent.data.len());
+            let mut parent = read_commit(&mut objects, commit, &shallow)?;
+            if let Some(graph) = &commit_graph
+                && let Some(pos) = graph.position(commit.oid())
+            {
+                let matches = graph.tree(pos)? == parent.tree.oid()
+                    && graph
+                        .parents(pos)
+                        .iter()
+                        .map(|&p| graph.id(p))
+                        .eq(parent.parents.iter().map(|p| p.oid()));
+                if matches {
+                    parent.graph_pos = Some(pos);
+                } else {
+                    commit_graph = None;
+                }
+            }
+            byte_count = byte_count.saturating_add(parent.data.as_ref().map_or(0, Vec::len));
             if byte_count > 512 * 1024 * 1024 {
                 return Err(store_corrupt("Blame history limit exceeded"));
             }
-            if let Some(entry) = find_tree_entry(&mut objects, parent.tree, path)? {
-                let file = read_file(
-                    &mut objects,
-                    &mut cached_files,
-                    regular_file(entry)?,
-                    &mut byte_count,
-                )?;
+            if let Some(entry) =
+                find_tree_entry_cached(&mut objects, &mut tree_components, parent.tree, path, hash)?
+            {
+                let file_id = regular_file(entry)?;
+                let file = if let Some(working_file) = &working
+                    && working_file.id == file_id
+                {
+                    Arc::clone(working_file)
+                } else {
+                    read_file(&mut objects, &mut cached_files, file_id, &mut byte_count)?
+                };
                 sources.push((
                     Source {
                         commit,
@@ -718,6 +790,7 @@ impl Repository {
             }
             let revision = &revisions[&source.commit];
             let tree = revision.tree;
+            let graph_pos = revision.graph_pos;
             let range_boundary = excluded.contains(&source.commit);
             let parents = if options.reverse {
                 children.get(&source.commit).cloned().unwrap_or_default()
@@ -730,6 +803,46 @@ impl Repository {
                     revision.parents.clone()
                 }
             };
+            // When the commit-graph's changed-path Bloom filter proves `path`
+            // is untouched against the single parent, pass all claims straight
+            // through without inflating either commit or tree objects.
+            if !options.reverse
+                && use_bloom
+                && parents.len() == 1
+                && source.path == path
+                && let Some(pos) = graph_pos
+                && let Some(graph) = &commit_graph
+                && graph.unchanged(pos)
+            {
+                let parent = parents[0];
+                let current_count = revisions.len();
+                if let Entry::Vacant(entry) = revisions.entry(parent) {
+                    let rev = load_revision(
+                        &mut objects,
+                        commit_graph.as_ref(),
+                        parent,
+                        &shallow,
+                        &mut byte_count,
+                    )?;
+                    if current_count >= limits.max_commits || byte_count > 512 * 1024 * 1024 {
+                        return Err(store_corrupt("Blame history limit exceeded"));
+                    }
+                    entry.insert(rev);
+                }
+                link_count += 1;
+                if link_count > limits.max_parent_links {
+                    return Err(store_corrupt("Blame parent link limit exceeded"));
+                }
+                pending.push((
+                    Source {
+                        commit: parent,
+                        path: source.path,
+                    },
+                    file,
+                    claims,
+                ));
+                continue;
+            }
             let mut candidates = Vec::new();
             let mut parent_trees = Vec::new();
             for parent in &parents {
@@ -737,8 +850,13 @@ impl Repository {
                 let previous = match revisions.entry(*parent) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
-                        let revision = read_commit(&mut objects, *parent, &shallow)?;
-                        byte_count = byte_count.saturating_add(revision.data.len());
+                        let revision = load_revision(
+                            &mut objects,
+                            commit_graph.as_ref(),
+                            *parent,
+                            &shallow,
+                            &mut byte_count,
+                        )?;
                         if current_count >= limits.max_commits || byte_count > 512 * 1024 * 1024 {
                             return Err(store_corrupt("Blame history limit exceeded"));
                         }
@@ -750,19 +868,36 @@ impl Repository {
                 if link_count > limits.max_parent_links {
                     return Err(store_corrupt("Blame parent link limit exceeded"));
                 }
+                if previous.tree == tree {
+                    candidates.push((
+                        Source {
+                            commit: *parent,
+                            path: source.path.clone(),
+                        },
+                        file.id,
+                    ));
+                    continue;
+                }
                 let paths: &mut HashMap<Vec<u8>, Option<(TreeMode, ObjectId)>> =
                     tree_paths.entry(previous.tree).or_default();
                 let parent_file = if let Some(&entry) = paths.get(&source.path) {
                     entry
                 } else {
-                    let entry = find_tree_entry(&mut objects, previous.tree, &source.path)?;
+                    let entry = find_tree_entry_cached(
+                        &mut objects,
+                        &mut tree_components,
+                        previous.tree,
+                        &source.path,
+                        hash,
+                    )?;
                     paths.insert(source.path.clone(), entry);
                     entry
                 };
                 let candidate = match parent_file {
                     Some(entry) => Some((source.path.clone(), regular_file(entry)?)),
                     None => {
-                        let candidates = rename_candidates(self, &common, tree, previous.tree)?;
+                        let candidates =
+                            rename_candidates(&mut objects, tree, previous.tree, hash)?;
                         renamed_file(&mut objects, &file, candidates, &mut byte_count)?
                     }
                 };
@@ -801,12 +936,12 @@ impl Repository {
                         break;
                     }
                     let sources = copy_sources(
-                        self,
-                        &common,
+                        &mut objects,
                         tree,
                         *parent_tree,
                         &source.path,
                         level >= 3 || (level >= 2 && created),
+                        hash,
                     )?;
                     for (other, id) in sources {
                         if claims.is_empty() {
@@ -838,25 +973,34 @@ impl Repository {
                 }
             }
             if !claims.is_empty() {
-                let origin = *origins.entry(source.clone()).or_insert_with(|| {
-                    let index = blame.origins.len();
-                    blame.origins.push(Origin {
-                        id: source.commit,
-                        path: source.path,
-                        commit: Some(revisions[&source.commit].data.clone()),
-                        boundary: if options.reverse {
-                            source.commit == tip
-                        } else {
-                            parents.is_empty()
-                        },
-                        range_boundary,
-                        previous: candidates
-                            .first()
-                            .map(|(source, _)| (source.commit, source.path.clone())),
-                        contents: None,
-                    });
-                    index
-                });
+                let origin = match origins.entry(source.clone()) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let commit_data = load_commit_data(
+                            &mut objects,
+                            &mut revisions,
+                            source.commit,
+                            &mut byte_count,
+                        )?;
+                        let index = blame.origins.len();
+                        blame.origins.push(Origin {
+                            id: source.commit,
+                            path: source.path,
+                            commit: Some(commit_data),
+                            boundary: if options.reverse {
+                                source.commit == tip
+                            } else {
+                                parents.is_empty()
+                            },
+                            range_boundary,
+                            previous: candidates
+                                .first()
+                                .map(|(source, _)| (source.commit, source.path.clone())),
+                            contents: None,
+                        });
+                        *entry.insert(index)
+                    }
+                };
                 for (line, destination) in claims {
                     owners[destination - slice.start] = Some((origin, line));
                 }
@@ -877,38 +1021,282 @@ impl Repository {
     }
 }
 
+type TreeEntryCache = HashMap<ObjectId, Vec<(Vec<u8>, Option<(TreeMode, ObjectId)>)>>;
+
+fn find_tree_entry_cached(
+    objects: &mut InspectionObjects,
+    cache: &mut TreeEntryCache,
+    mut tree: ObjectId,
+    path: &[u8],
+    hash: crate::store::HashKind,
+) -> Result<Option<(TreeMode, ObjectId)>, Error> {
+    let mut components = path.split(|&b| b == b'/').peekable();
+    while let Some(name) = components.next() {
+        let found = if let Some(cached) = cache
+            .get(&tree)
+            .and_then(|entries| entries.iter().find(|(k, _)| k.as_slice() == name))
+        {
+            cached.1
+        } else {
+            let (actual, data) = objects.read(tree)?;
+            if actual != ObjectKind::Tree {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Tree,
+                    actual,
+                });
+            }
+            crate::store::bump_blame_tree_scans();
+            let entry = scan_tree_entry(&data, hash, name)?;
+            cache.entry(tree).or_default().push((name.to_vec(), entry));
+            entry
+        };
+        let Some((mode, id)) = found else {
+            return Ok(None);
+        };
+        if components.peek().is_none() {
+            return Ok(Some((mode, id)));
+        }
+        if mode != TreeMode::Tree {
+            return Ok(None);
+        }
+        tree = id;
+    }
+    Ok(None)
+}
+
+/// Zero-allocation lookup of a single entry in raw Git tree bytes, stopping
+/// immediately on exact match or once entries sort strictly past `target/`.
+fn scan_tree_entry(
+    data: &[u8],
+    hash: crate::store::HashKind,
+    target: &[u8],
+) -> Result<Option<(TreeMode, ObjectId)>, Error> {
+    let width = hash.byte_len();
+    let mut rest = data;
+    while !rest.is_empty() {
+        let space = rest
+            .iter()
+            .position(|&b| b == b' ')
+            .ok_or(rgit_kernel::KernelError::InvalidTreeMode)?;
+        let mode = match &rest[..space] {
+            b"40000" => TreeMode::Tree,
+            b"100644" => TreeMode::File,
+            b"100755" => TreeMode::Executable,
+            b"120000" => TreeMode::Symlink,
+            b"160000" => TreeMode::Gitlink,
+            _ => return Err(rgit_kernel::KernelError::InvalidTreeMode.into()),
+        };
+        let after_space = &rest[space + 1..];
+        let nul = after_space
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(rgit_kernel::KernelError::InvalidPath)?;
+        let name = &after_space[..nul];
+        let oid_start = nul + 1;
+        let oid_end = oid_start + width;
+        let Some(oid_bytes) = after_space.get(oid_start..oid_end) else {
+            return Err(rgit_kernel::KernelError::Truncated.into());
+        };
+        if name == target {
+            let oid = rgit_kernel::oid::Oid::from_bytes(hash, oid_bytes)?;
+            return Ok(Some((mode, oid.into())));
+        }
+        if cmp_tree_key(name, mode == TreeMode::Tree, target, true) == std::cmp::Ordering::Greater {
+            return Ok(None);
+        }
+        rest = &after_space[oid_end..];
+    }
+    Ok(None)
+}
+
+fn cmp_tree_key(a: &[u8], a_is_dir: bool, b: &[u8], b_is_dir: bool) -> std::cmp::Ordering {
+    let shared = a.len().min(b.len());
+    match a[..shared].cmp(&b[..shared]) {
+        std::cmp::Ordering::Equal => {
+            let next_a = a.get(shared).copied().or(a_is_dir.then_some(b'/'));
+            let next_b = b.get(shared).copied().or(b_is_dir.then_some(b'/'));
+            next_a.cmp(&next_b)
+        }
+        other => other,
+    }
+}
+
 /// Regular files of `parent` that `-C` may copy from, in path order.
+/// Reuses the caller's object reader and skips identical subtrees when
+/// `every_file` is false.
 fn copy_sources(
-    repo: &Repository,
-    common: &crate::fsx::Anchor,
+    objects: &mut InspectionObjects,
     child: ObjectId,
     parent: ObjectId,
     path: &[u8],
     every_file: bool,
+    hash: crate::store::HashKind,
 ) -> Result<Vec<(Vec<u8>, ObjectId)>, Error> {
-    let changed: HashMap<Vec<u8>, ObjectId> = if every_file {
-        HashMap::new()
+    let mut sources = Vec::new();
+    if every_file {
+        collect_tree_files(objects, parent, Vec::new(), path, hash, &mut sources)?;
     } else {
-        repo.tree_entries_at(common, child)?
-            .into_iter()
-            .map(|entry| (entry.path, entry.id))
-            .collect()
-    };
-    let mut sources: Vec<_> = repo
-        .tree_entries_at(common, parent)?
-        .into_iter()
-        .filter(|entry| {
-            matches!(entry.mode, 0o100644 | 0o100755)
-                && entry.path != path
-                && (every_file || changed.get(&entry.path) != Some(&entry.id))
-        })
-        .map(|entry| (entry.path, entry.id))
-        .collect();
-    if sources.len() > MAX_COPY_SOURCES {
-        return Err(Error::UnsupportedHistory("blame copy source limit"));
+        collect_changed_parent_files(objects, child, parent, Vec::new(), path, hash, &mut sources)?;
     }
     sources.sort();
     Ok(sources)
+}
+
+fn read_tree_bytes(objects: &mut InspectionObjects, id: ObjectId) -> Result<Vec<u8>, Error> {
+    let (actual, data) = objects.read(id)?;
+    if actual != ObjectKind::Tree {
+        return Err(Error::UnexpectedKind {
+            expected: ObjectKind::Tree,
+            actual,
+        });
+    }
+    Ok(data)
+}
+
+fn collect_tree_files(
+    objects: &mut InspectionObjects,
+    tree: ObjectId,
+    prefix: Vec<u8>,
+    exclude: &[u8],
+    hash: crate::store::HashKind,
+    out: &mut Vec<(Vec<u8>, ObjectId)>,
+) -> Result<(), Error> {
+    let mut pending = vec![(prefix, tree)];
+    while let Some((dir, id)) = pending.pop() {
+        let data = read_tree_bytes(objects, id)?;
+        for entry in decode_tree(&data, hash)? {
+            let mut full = dir.clone();
+            full.extend_from_slice(entry.name);
+            validate_path(&full)?;
+            if entry.mode == TreeMode::Tree {
+                full.push(b'/');
+                pending.push((full, entry.oid.into()));
+            } else if matches!(entry.mode, TreeMode::File | TreeMode::Executable)
+                && full.as_slice() != exclude
+            {
+                out.push((full, entry.oid.into()));
+                if out.len() > MAX_COPY_SOURCES {
+                    return Err(Error::UnsupportedHistory("blame copy source limit"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_changed_parent_files(
+    objects: &mut InspectionObjects,
+    child: ObjectId,
+    parent: ObjectId,
+    prefix: Vec<u8>,
+    exclude: &[u8],
+    hash: crate::store::HashKind,
+    out: &mut Vec<(Vec<u8>, ObjectId)>,
+) -> Result<(), Error> {
+    if child == parent {
+        return Ok(());
+    }
+    let mut pending = vec![(prefix, Some(child), parent)];
+    while let Some((dir, child_tree, parent_tree)) = pending.pop() {
+        let Some(child_id) = child_tree else {
+            collect_tree_files(objects, parent_tree, dir, exclude, hash, out)?;
+            continue;
+        };
+        if child_id == parent_tree {
+            continue;
+        }
+        let child_data = read_tree_bytes(objects, child_id)?;
+        let parent_data = read_tree_bytes(objects, parent_tree)?;
+        let child_entries = decode_tree(&child_data, hash)?;
+        let parent_entries = decode_tree(&parent_data, hash)?;
+        let mut child_map: HashMap<&[u8], (TreeMode, ObjectId)> =
+            HashMap::with_capacity(child_entries.len());
+        for entry in child_entries {
+            child_map.insert(entry.name, (entry.mode, entry.oid.into()));
+        }
+        for entry in parent_entries {
+            let mut full = dir.clone();
+            full.extend_from_slice(entry.name);
+            validate_path(&full)?;
+            let parent_id: ObjectId = entry.oid.into();
+            if entry.mode == TreeMode::Tree {
+                let matching_child = match child_map.get(entry.name) {
+                    Some(&(TreeMode::Tree, cid)) if cid == parent_id => continue,
+                    Some(&(TreeMode::Tree, cid)) => Some(cid),
+                    _ => None,
+                };
+                full.push(b'/');
+                pending.push((full, matching_child, parent_id));
+            } else if matches!(entry.mode, TreeMode::File | TreeMode::Executable)
+                && full.as_slice() != exclude
+            {
+                let unchanged = child_map
+                    .get(entry.name)
+                    .is_some_and(|&(_, cid)| cid == parent_id);
+                if !unchanged {
+                    out.push((full, parent_id));
+                    if out.len() > MAX_COPY_SOURCES {
+                        return Err(Error::UnsupportedHistory("blame copy source limit"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_revision(
+    objects: &mut InspectionObjects,
+    commit_graph: Option<&WalkGraph>,
+    id: ObjectId,
+    shallow: &HashSet<ObjectId>,
+    byte_count: &mut usize,
+) -> Result<Revision, Error> {
+    if let Some(graph) = commit_graph
+        && let Some(pos) = graph.position(id.oid())
+    {
+        return Ok(Revision {
+            tree: graph.tree(pos)?.into(),
+            parents: graph
+                .parents(pos)
+                .iter()
+                .map(|&p| graph.id(p).into())
+                .collect(),
+            graph_pos: Some(pos),
+            data: None,
+        });
+    }
+    let rev = read_commit(objects, id, shallow)?;
+    *byte_count = byte_count.saturating_add(rev.data.as_ref().map_or(0, Vec::len));
+    Ok(rev)
+}
+
+fn load_commit_data(
+    objects: &mut InspectionObjects,
+    revisions: &mut HashMap<ObjectId, Revision>,
+    id: ObjectId,
+    byte_count: &mut usize,
+) -> Result<Vec<u8>, Error> {
+    if let Some(rev) = revisions.get(&id)
+        && let Some(data) = &rev.data
+    {
+        return Ok(data.clone());
+    }
+    let (actual, data) = objects.read(id)?;
+    if actual != ObjectKind::Commit {
+        return Err(Error::UnexpectedKind {
+            expected: ObjectKind::Commit,
+            actual,
+        });
+    }
+    *byte_count = byte_count.saturating_add(data.len());
+    if *byte_count > 512 * 1024 * 1024 {
+        return Err(store_corrupt("Blame history limit exceeded"));
+    }
+    if let Some(rev) = revisions.get_mut(&id) {
+        rev.data = Some(data.clone());
+    }
+    Ok(data)
 }
 
 fn read_commit(
@@ -932,7 +1320,8 @@ fn read_commit(
     Ok(Revision {
         tree: commit.tree,
         parents,
-        data,
+        graph_pos: None,
+        data: Some(data),
     })
 }
 
@@ -945,25 +1334,70 @@ fn regular_file((mode, id): (TreeMode, ObjectId)) -> Result<ObjectId, Error> {
     Ok(id)
 }
 
+/// Regular files present in `parent` and absent from `child`, skipping
+/// unchanged subtrees in O(1) and reusing the caller's object reader.
 fn rename_candidates(
-    repo: &Repository,
-    common: &crate::fsx::Anchor,
+    objects: &mut InspectionObjects,
     child: ObjectId,
     parent: ObjectId,
+    hash: crate::store::HashKind,
 ) -> Result<Vec<crate::IndexEntry>, Error> {
-    let child = repo.tree_entries_at(common, child)?;
-    let mut current = child.iter().peekable();
+    if child == parent {
+        return Ok(Vec::new());
+    }
     let mut candidates = Vec::new();
-    for entry in repo.tree_entries_at(common, parent)? {
-        while current.peek().is_some_and(|other| other.path < entry.path) {
-            current.next();
+    let mut pending = vec![(Vec::new(), Some(child), parent)];
+    while let Some((dir, child_tree, parent_tree)) = pending.pop() {
+        if child_tree == Some(parent_tree) {
+            continue;
         }
-        if matches!(entry.mode, 0o100644 | 0o100755)
-            && current.peek().is_none_or(|other| other.path != entry.path)
-        {
-            candidates.push(entry);
+        let parent_data = read_tree_bytes(objects, parent_tree)?;
+        let parent_entries = decode_tree(&parent_data, hash)?;
+        let child_data;
+        let child_map: HashMap<&[u8], (TreeMode, ObjectId)> = if let Some(cid) = child_tree {
+            child_data = read_tree_bytes(objects, cid)?;
+            decode_tree(&child_data, hash)?
+                .into_iter()
+                .map(|entry| (entry.name, (entry.mode, entry.oid.into())))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        for entry in parent_entries {
+            let mut full = dir.clone();
+            full.extend_from_slice(entry.name);
+            validate_path(&full)?;
+            let parent_id: ObjectId = entry.oid.into();
+            if entry.mode == TreeMode::Tree {
+                let matching_child = match child_map.get(entry.name) {
+                    Some(&(TreeMode::Tree, cid)) if cid == parent_id => continue,
+                    Some(&(TreeMode::Tree, cid)) => Some(cid),
+                    _ => None,
+                };
+                full.push(b'/');
+                pending.push((full, matching_child, parent_id));
+            } else if matches!(entry.mode, TreeMode::File | TreeMode::Executable)
+                && child_map
+                    .get(entry.name)
+                    .is_none_or(|&(mode, _)| mode == TreeMode::Tree)
+            {
+                candidates.push(crate::IndexEntry {
+                    path: full,
+                    id: parent_id,
+                    mode: if entry.mode == TreeMode::Executable {
+                        0o100755
+                    } else {
+                        0o100644
+                    },
+                    stage: 0,
+                    assume_unchanged: false,
+                    skip_worktree: false,
+                    intent_to_add: false,
+                });
+            }
         }
     }
+    candidates.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(candidates)
 }
 

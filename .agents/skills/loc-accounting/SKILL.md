@@ -34,11 +34,12 @@ python3 .agents/skills/loc-accounting/scripts/count_loc.py --self-test
 2. **Pin exact provenance:** Record full & short `HEAD`, commit timestamp, checkout path, `loccount -V` (`loccount 2.29`), and clean-index verification (`HEAD^{tree}` reconstructed from `git ls-files -v --stage -z`). Never fetch, switch branches, or mutate any checkout.
 3. **Single-invocation `loccount`:** Run `loccount -k -i --no-duplicates --no-gitmodules` once per repository over verified clean tracked regular files (excluding lockfiles, symlinks, and gitlinks) so global duplicate handling stays exact. Never sum partial `LLOC` values as whole-project logical lines.
 4. **Canonical bucket precedence (shared verbatim with `scripts/loc-report.py`):**
-   1. `Extras/Vendored` (`vendor/`, `third_party/`, `examples/`, `etc/`, C Git `contrib/`, `git-gui/`, `gitk-git/`, `gitweb/`, `compat/{nedmalloc,regex,poll}/`, `sha1dc/`, `ewah/`, `xdiff/`)
+   1. `Extras/Vendored` (`vendor/`, `third_party/`, `examples/`, `etc/`, C Git `contrib/`, `git-gui/`, `gitk-git/`, `gitweb/`, `compat/{nedmalloc,regex,poll}/`, `perl/fromcpan/`, `sha1dc/`, `ewah/`, `xdiff/`)
    2. `Tests & Oracles` (`tests/`, `test/`, `fixtures/`, `testdata/`, `benches/`, `fuzz/`, `formal/`, `oracles/`, C Git `t/`, `gix-testtools/`)
    3. `Docs` (`docs/`, `Documentation/`, `*.md`, `*.adoc`, `*.rst`, license files)
    4. `Build/CI/i18n` (`.github/`, `.agents/`, `scripts/`, `po/`, `*.toml`, `*.yml`, Makefiles, build config)
-   5. `Product Core` (`crates/*/src/**` in `rgit`; `src/` & `gix*/src/` in `gitoxide`; core sources in `git`)
+   5. `Compat/Out-of-Scope` (C Git porting/compat layers and non-target subsystems split out so `Product Core` reflects the core Git functionality `rgit` aims to replicate: `compat/`, `compiler-tricks/`, `block-sha1/`, `sha1/`, `sha256/`, `sha1dc_git.*`, C Git's duplicate Rust experiment `src/`, legacy VCS bridges `perl/`, `git-svn.perl`, `git-cvs*`, `git-p4.py`, `git-archimport.perl`, `git-quiltimport.sh`, explicitly refused remote helpers & dumb HTTP `transport-helper.c`, `builtin/remote-{ext,fd}.c`, `http-{fetch,push,walker}.c`, `walker.*`, standalone servers/shells/CLIs `daemon.c`, `http-backend.c`, `shell.c`, `scalar.c`, mail/web/GUI/refused/deprecated tools `git-send-email.perl`, `imap-send.c`, `git-instaweb.sh`, `git-web--browse.sh`, `git-filter-branch.sh`, `git-mergetool*`, `git-difftool*`, `builtin/difftool.c`, `builtin/pack-redundant.c`, legacy shell i18n shims `git-sh-setup.sh`, `git-sh-i18n.sh`, `sh-i18n--envsubst.c`, `gettext.*`, and `git.rc.in`/`command-list.txt`/`unimplemented.sh`)
+   6. `Product Core` (`crates/*/src/**` in `rgit`; `src/` & `gix*/src/` in `gitoxide`; core runtime C/headers/builtins in `git`, keeping `bugreport`/`diagnose` and core C headers in `Product Core`)
 5. **Ignored persistence (`<main-checkout>/.local/loc-accounting/`):**
    - `latest.md` — formatted snapshot, crate/language breakdown, comparison table, and deltas vs previous commit
    - `latest.json` — structured JSON snapshot
@@ -47,4 +48,4 @@ python3 .agents/skills/loc-accounting/scripts/count_loc.py --self-test
 
 ## Reporting Guidance
 
-Lead with `rgit`'s current commit, `Product Core` / `Tests & Oracles` / `Total` SLOC, delta vs previous recorded commit, per-crate breakdown (`rgit-core`, `rgit-cli`, `rgit-kernel`, `rgit-fs-win`, `formal`), language split, and the `rgit` vs `gitoxide` vs `git` comparison table. Report skipped lockfiles, symlinks, gitlinks, and `loccount` omissions honestly.
+Lead with `rgit`'s current commit, `Product Core` / `Tests & Oracles` / `Total` SLOC, delta vs previous recorded commit, per-crate breakdown (`rgit-core`, `rgit-cli`, `rgit-kernel`, `rgit-fs-win`, `rgit-fs-macos`, `formal`), language split, and the `rgit` vs `gitoxide` vs `git` comparison table (showing C Git's `Compat/Out-of-Scope` split explicitly). Report skipped lockfiles, symlinks, gitlinks, and `loccount` omissions honestly.

@@ -99,10 +99,21 @@ pub(super) fn object_id(
         size: data.len(),
     }
     .encode()?;
-    let mut hash = Checksum::new(kind);
-    hash.update(&header);
-    hash.update(data);
-    hash.finish()
+    match kind {
+        HashKind::Sha1 => {
+            let mut hash = sha1dc::Hasher::new();
+            hash.update(&header);
+            hash.update(data);
+            let digest = hash.finalize().map_err(|_| Error::Collision)?;
+            Ok(Oid::Sha1(*digest.as_bytes()))
+        }
+        HashKind::Sha256 => {
+            let mut hash = Sha256::new();
+            hash.update(&header);
+            hash.update(data);
+            Ok(Oid::Sha256(hash.finalize().into()))
+        }
+    }
 }
 
 /// Inflate exactly one complete zlib stream. The bounded scratch buffer also
