@@ -640,7 +640,7 @@ impl Pack {
             return Err(Error::Malformed("pack grew during read"));
         }
         let mut pack = Self {
-            file: BufReader::new(file),
+            file: BufReader::with_capacity(64 * 1024, file),
             position: None,
             verified: false,
             expected,
@@ -695,6 +695,7 @@ impl Pack {
     ) -> Result<(Kind, Vec<u8>), Error> {
         #[cfg(test)]
         RECORD_READS.set(RECORD_READS.get() + 1);
+        super::bump_pack_record_reads();
         if entry.crc.is_some() {
             if limit < OBJECT_LIMIT {
                 // Check a bounded reader's base-object limit before loading
@@ -870,7 +871,7 @@ pub(crate) fn index_stream(
         .filter(|&n| n >= PACK_HEADER)
         .ok_or(Error::Malformed("pack trailer"))?;
     let mut scan = Scan {
-        input: BufReader::new(file),
+        input: BufReader::with_capacity(64 * 1024, file),
         digest: super::loose::Checksum::new(hash),
         crc: crc32fast::Hasher::new(),
     };
