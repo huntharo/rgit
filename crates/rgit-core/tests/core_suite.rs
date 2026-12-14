@@ -10,6 +10,7 @@
 mod common;
 
 // Test modules, one per former integration-test binary.
+mod add_write_perf;
 mod anchored_readonly;
 mod commit_refs;
 mod fs_hardening_selection;
