@@ -15,7 +15,7 @@ import unittest
 SCRIPT_PATH = Path(__file__).resolve()
 REPO_ROOT = SCRIPT_PATH.parents[4]
 LOC_REPORT_PATH = REPO_ROOT / "scripts" / "loc-report.py"
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 2
 
 
 def _load_loc_report():
@@ -291,17 +291,18 @@ def render_markdown(snapshot):
     if len(reports) > 1:
         lines.append("## Comparison Summary")
         lines.append("")
-        lines.append("| Repo | Commit | Product Core | Tests & Oracles | Total SLOC | Test:Product | rgit Product % |")
-        lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: |")
+        lines.append("| Repo | Commit | Product Core | Compat/Out-of-Scope | Tests & Oracles | Total SLOC | Test:Product | rgit Product % |")
+        lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
         rgit_prod = rgit_report["buckets"][LR.PRODUCT]["sloc"] if rgit_report else None
         for r in reports:
             prod = r["buckets"][LR.PRODUCT]["sloc"]
+            compat = r["buckets"].get(LR.COMPAT_OUT_OF_SCOPE, {}).get("sloc", 0)
             tests = r["buckets"][LR.TESTS]["sloc"]
             total = r["total"]["sloc"]
             ratio = f"{r['test_to_product_ratio']:.2f}x" if r["test_to_product_ratio"] is not None else "—"
             pct = f"{(rgit_prod / prod) * 100:.1f}%" if (rgit_prod is not None and prod) else "—"
             lines.append(
-                f"| **{r['repository']}** | `{r['commit_short']}` | {prod:,} | {tests:,} | {total:,} | {ratio} | {pct} |"
+                f"| **{r['repository']}** | `{r['commit_short']}` | {prod:,} | {compat:,} | {tests:,} | {total:,} | {ratio} | {pct} |"
             )
         lines.append("")
 
