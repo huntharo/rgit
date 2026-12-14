@@ -17,6 +17,59 @@ mod untracked_cache;
 pub(crate) use stat_cache::{DirCache, Verification};
 pub(crate) use trust::Trust;
 
+/// Deterministic status/diff performance counters for regression tests.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StatusPerfCounters {
+    pub bloom_path_queries: usize,
+    pub bloom_path_negatives: usize,
+    pub index_path_probes: usize,
+    pub bloom_dir_queries: usize,
+    pub bloom_dir_negatives: usize,
+    pub index_dir_probes: usize,
+    pub parallel_content_batches: usize,
+    pub parallel_content_workers: usize,
+    pub dir_aligned_partitions: usize,
+}
+
+thread_local! {
+    static STATUS_PERF_COUNTERS: std::cell::Cell<Option<StatusPerfCounters>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Measure deterministic Bloom filter and parallel Content verification
+/// counters on the current thread without emitting stderr telemetry.
+#[doc(hidden)]
+pub fn measure_status_perf<T>(operation: impl FnOnce() -> T) -> (T, StatusPerfCounters) {
+    struct Restore(Option<StatusPerfCounters>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STATUS_PERF_COUNTERS.set(self.0);
+        }
+    }
+    let previous = STATUS_PERF_COUNTERS.replace(Some(StatusPerfCounters::default()));
+    let _restore = Restore(previous);
+    let result = operation();
+    let counts = STATUS_PERF_COUNTERS.get().unwrap_or_default();
+    (result, counts)
+}
+
+#[inline]
+fn bump_status_perf(update: impl FnOnce(&mut StatusPerfCounters)) {
+    if let Some(mut counts) = STATUS_PERF_COUNTERS.get() {
+        update(&mut counts);
+        STATUS_PERF_COUNTERS.set(Some(counts));
+    }
+}
+
+pub(crate) fn record_parallel_content_batch(workers_spawned: usize, aligned_splits: usize) {
+    bump_status_perf(|c| {
+        c.parallel_content_batches = c.parallel_content_batches.saturating_add(1);
+        c.parallel_content_workers = c.parallel_content_workers.saturating_add(workers_spawned);
+        c.dir_aligned_partitions = c.dir_aligned_partitions.saturating_add(aligned_splits);
+    });
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub enum UntrackedMode {
     None,
@@ -130,13 +183,13 @@ impl Repository {
     }
 
     pub fn status_rename_threshold(&self) -> Result<Option<u8>, Error> {
-        let key = if self.config_value("status.renames").is_some() {
+        let key = if self.config_cow("status.renames").is_some() {
             "status.renames"
         } else {
             "diff.renames"
         };
         if self
-            .config_value(key)
+            .config_cow(key)
             .is_some_and(|value| value.eq_ignore_ascii_case(b"copies"))
         {
             return Ok(Some(50));
@@ -324,15 +377,26 @@ impl Repository {
                     let walk = walk_worktree_with(&wt, |directory, handle, listing| {
                         worktree.read_listed(handle, directory, listing)
                     })?;
-                    untracked_paths_of(
-                        (0..index.len()).map(|position| index.path(position)),
-                        options.untracked,
-                        options.ignored,
-                        &walk,
-                        worktree.ignorecase,
-                        |path, directory| worktree.is_ignored(path, directory),
-                        filter,
-                    )?
+                    if worktree.ignorecase {
+                        untracked_paths_of(
+                            (0..index.len()).map(|position| index.path(position)),
+                            options.untracked,
+                            options.ignored,
+                            &walk,
+                            true,
+                            |path, directory| worktree.is_ignored(path, directory),
+                            filter,
+                        )?
+                    } else {
+                        untracked_paths_index(
+                            index,
+                            options.untracked,
+                            options.ignored,
+                            &walk,
+                            |path, directory| worktree.is_ignored(path, directory),
+                            filter,
+                        )?
+                    }
                 }
             }
         };
@@ -913,6 +977,56 @@ pub(crate) fn untracked_paths_filtered(
     )
 }
 
+/// Case-sensitive untracked classification backed directly by a sorted
+/// [`IndexView`] and a compact L1 2-probe negative-lookup Bloom filter (0%
+/// false negatives; exact `IndexView::lower_bound` verification on hit).
+fn untracked_paths_index(
+    index: &IndexView,
+    mode: UntrackedMode,
+    include_ignored: IgnoredMode,
+    walk: &[WalkEntry],
+    is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
+    filter: Option<&crate::pathspec::Pathspecs<'_>>,
+) -> Result<OtherPaths, Error> {
+    if matches!(mode, UntrackedMode::None) {
+        return Ok((BTreeSet::new(), BTreeSet::new()));
+    }
+    let (path_bloom, dir_bloom) = untracked_cache::PathBloom::build_pair(
+        index.len(),
+        (0..index.len()).map(|position| index.path(position)),
+    );
+    classify_untracked_filtered(
+        mode,
+        include_ignored,
+        walk,
+        false,
+        false,
+        |key| {
+            bump_status_perf(|c| c.bloom_path_queries += 1);
+            if !path_bloom.might_contain(key) {
+                bump_status_perf(|c| c.bloom_path_negatives += 1);
+                return false;
+            }
+            bump_status_perf(|c| c.index_path_probes += 1);
+            let start = index.lower_bound(key);
+            start < index.len() && index.path(start) == key
+        },
+        |prefix| {
+            bump_status_perf(|c| c.bloom_dir_queries += 1);
+            let dir = prefix.strip_suffix(b"/").unwrap_or(prefix);
+            if !dir_bloom.might_contain(dir) {
+                bump_status_perf(|c| c.bloom_dir_negatives += 1);
+                return false;
+            }
+            bump_status_perf(|c| c.index_dir_probes += 1);
+            let start = index.lower_bound(prefix);
+            start < index.len() && index.path(start).starts_with(prefix)
+        },
+        is_ignored,
+        filter,
+    )
+}
+
 /// `untracked_paths` for any tracked paths. Keys borrow the paths unless
 /// case folding changes them. With a pathspec filter, a wholly untracked
 /// directory collapses only where the filter selects the whole directory;
@@ -935,6 +1049,8 @@ pub(crate) fn untracked_paths_of<'a>(
         .collect();
     indexed.sort_unstable();
     indexed.dedup();
+    let (path_bloom, dir_bloom) =
+        untracked_cache::PathBloom::build_pair(indexed.len(), indexed.iter().map(Cow::as_ref));
     classify_untracked_filtered(
         mode,
         include_ignored,
@@ -942,11 +1058,24 @@ pub(crate) fn untracked_paths_of<'a>(
         ignorecase,
         false,
         |key| {
+            bump_status_perf(|c| c.bloom_path_queries += 1);
+            if !path_bloom.might_contain(key) {
+                bump_status_perf(|c| c.bloom_path_negatives += 1);
+                return false;
+            }
+            bump_status_perf(|c| c.index_path_probes += 1);
             indexed
                 .binary_search_by(|probe| probe.as_ref().cmp(key))
                 .is_ok()
         },
         |prefix| {
+            bump_status_perf(|c| c.bloom_dir_queries += 1);
+            let dir = prefix.strip_suffix(b"/").unwrap_or(prefix);
+            if !dir_bloom.might_contain(dir) {
+                bump_status_perf(|c| c.bloom_dir_negatives += 1);
+                return false;
+            }
+            bump_status_perf(|c| c.index_dir_probes += 1);
             let start = indexed.partition_point(|probe| probe.as_ref() < prefix);
             indexed
                 .get(start)
@@ -1017,8 +1146,7 @@ fn classify_untracked_filtered(
             .map_or((root_ignored, None, None, false), |i| states[i]);
         let is_dir = item.kind == Kind::Dir;
         let ignored = parent_ignored || is_ignored(&item.path, is_dir)?;
-        let key = untracked_key(&item.path, ignorecase);
-        let tracked = is_tracked(key.as_ref());
+        let key = untracked_cache::fold_key(&item.path, ignorecase);
         if is_dir
             && !pruned
             && let Some(filter) = filter
@@ -1039,7 +1167,7 @@ fn classify_untracked_filtered(
                         IgnoredMode::Matching => true,
                     }))
         {
-            let mut prefix = key.into_owned();
+            let mut prefix = key.to_vec();
             prefix.push(b'/');
             if !has_tracked_below(&prefix)
                 && filter.map_or(Ok(true), |filter| filter.matches_directory(&item.path))?
@@ -1058,7 +1186,7 @@ fn classify_untracked_filtered(
         }
         states.push((ignored, collapsed, ignored_dir, pruned));
         let observable = item.nested || matches!(item.kind, Kind::File { .. } | Kind::Symlink);
-        if observable && !tracked && !pruned {
+        if observable && !pruned && !is_tracked(key.as_ref()) {
             let group = if ignored { ignored_dir } else { collapsed };
             let mut path = group.map_or(&item.path, |i| &walk[i].path).clone();
             if group.is_some() || item.nested {
