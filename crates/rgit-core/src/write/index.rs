@@ -31,6 +31,180 @@ use crate::fsx::{Anchor, Kind, Meta};
 use crate::pathspec::{Pathspec, Pathspecs};
 use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 
+/// Maximum bytes cached per staged blob between preflight and installation.
+const SINGLE_BLOB_CACHE_LIMIT: usize = 4 * 1024 * 1024;
+/// Maximum total bytes cached across a staging batch before falling back to re-read.
+const TOTAL_BLOB_CACHE_LIMIT: usize = 16 * 1024 * 1024;
+
+#[cfg(debug_assertions)]
+fn observe_io(operation: &str, work: usize) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("RGIT_TEST_COUNT_WRITE_IO").is_some()) {
+        eprintln!("rgit-test-write-io {operation} {work}");
+    }
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+fn observe_io(_operation: &str, _work: usize) {}
+
+#[cfg(not(unix))]
+const NON_UNIX_DIR_CACHE_CAPACITY: usize = 16;
+
+/// Anchored directory cache for sorted worktree scans during `add`.
+/// Uses `fsx::DirCache` on Unix so parent directory descriptors are reused
+/// while still validating every cached ancestor edge against swaps, and a
+/// small bounded LRU cache of anchored parent handles on non-Unix platforms.
+struct WorktreeDirs<'a> {
+    root: &'a Anchor,
+    #[cfg(unix)]
+    cache: crate::fsx::DirCache<'a>,
+    #[cfg(not(unix))]
+    cache: Vec<(Vec<u8>, Anchor)>,
+}
+
+impl<'a> WorktreeDirs<'a> {
+    fn new(root: &'a Anchor) -> Self {
+        Self {
+            root,
+            #[cfg(unix)]
+            cache: crate::fsx::DirCache::new(root),
+            #[cfg(not(unix))]
+            cache: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, dir: &[u8]) -> Result<Anchor, Error> {
+        if dir.is_empty() {
+            return Ok(self.root.clone());
+        }
+        #[cfg(unix)]
+        {
+            self.cache.get(dir)
+        }
+        #[cfg(not(unix))]
+        {
+            // Under active failpoints (e.g. `add.before-leaf-open:pause` in
+            // adversarial ancestor-swap tests), do not retain child directory
+            // handles on Windows because NTFS denies renaming an ancestor
+            // directory (`ERROR_ACCESS_DENIED`) while a descendant handle is open.
+            if super::object::failpoint_active() {
+                return self.root.sub(dir);
+            }
+            if let Some(index) = self
+                .cache
+                .iter()
+                .rposition(|(key, _)| key.as_slice() == dir)
+            {
+                if index + 1 != self.cache.len() {
+                    let entry = self.cache.remove(index);
+                    self.cache.push(entry);
+                }
+                if let Some((_, anchor)) = self.cache.last() {
+                    return Ok(anchor.clone());
+                }
+            }
+            let anchor = self.root.sub(dir)?;
+            if self.cache.len() >= NON_UNIX_DIR_CACHE_CAPACITY {
+                self.cache.remove(0);
+            }
+            self.cache.push((dir.to_vec(), anchor.clone()));
+            Ok(anchor)
+        }
+    }
+
+    fn open_read(&mut self, path: &[u8]) -> Result<(fs::File, Meta), Error> {
+        match split_parent_leaf(path) {
+            (b"", leaf) => self.root.open_read(leaf),
+            (parent, leaf) => self.get(parent)?.open_read(leaf),
+        }
+    }
+
+    fn read_link(&mut self, path: &[u8]) -> Result<Vec<u8>, Error> {
+        match split_parent_leaf(path) {
+            (b"", leaf) => self.root.read_link(leaf),
+            (parent, leaf) => self.get(parent)?.read_link(leaf),
+        }
+    }
+}
+
+fn split_parent_leaf(path: &[u8]) -> (&[u8], &[u8]) {
+    match path.iter().rposition(|&byte| byte == b'/') {
+        Some(slash) => (&path[..slash], &path[slash + 1..]),
+        None => (b"", path),
+    }
+}
+
+/// Opt-in stat-cache trust policy for `add` (`rgit.trustStatCache=true`),
+/// matching `status::stat_cache::StatPolicy` with strict non-racy checking.
+struct AddStatPolicy {
+    index_seconds: i64,
+    trust_ctime: bool,
+    minimal: bool,
+    filemode: bool,
+    symlinks: bool,
+}
+
+impl AddStatPolicy {
+    fn read(
+        repo: &Repository,
+        index_modified: std::time::SystemTime,
+        config: AddConfig,
+    ) -> Result<Self, Error> {
+        let index_seconds = match index_modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(age) => i64::try_from(age.as_secs()).unwrap_or(i64::MAX),
+            Err(_) => i64::MIN,
+        };
+        let minimal = repo
+            .config_value("core.checkstat")
+            .is_some_and(|value| value.eq_ignore_ascii_case(b"minimal"));
+        Ok(Self {
+            index_seconds,
+            trust_ctime: repo.config_bool("core.trustctime")?.unwrap_or(true),
+            minimal,
+            filemode: config.filemode,
+            symlinks: config.symlinks,
+        })
+    }
+
+    fn unchanged(&self, entry: &StoredEntry, meta: &Meta) -> bool {
+        let stat = &entry.stat;
+        if entry.stage != 0 || entry.intent_to_add || *stat == Stat::default() {
+            return false;
+        }
+        if i64::from(stat.mtime.secs) >= self.index_seconds {
+            return false;
+        }
+        let kind_matches = match (entry.mode, meta.kind) {
+            (0o100644 | 0o100755, Kind::File { executable }) => {
+                !self.filemode || executable == (entry.mode == 0o100755)
+            }
+            (0o120000, Kind::Symlink) => self.symlinks,
+            (0o120000, Kind::File { .. }) => !self.symlinks,
+            _ => false,
+        };
+        let truncated = |seconds: i64| seconds as u32;
+        if !kind_matches
+            || stat.size != meta.len as u32
+            || stat.mtime.secs != truncated(meta.mtime.0)
+        {
+            return false;
+        }
+        if self.minimal {
+            return true;
+        }
+        if stat.mtime.nsecs != meta.mtime.1 {
+            return false;
+        }
+        if self.trust_ctime
+            && (stat.ctime.secs != truncated(meta.ctime.0) || stat.ctime.nsecs != meta.ctime.1)
+        {
+            return false;
+        }
+        cfg!(not(unix)) || (stat.ino == meta.id.index as u32 && stat.dev == meta.id.volume as u32)
+    }
+}
+
 /// Paths are worktree-relative native bytes, sorted in index order.
 ///
 /// `staged` lists paths whose staged content, mode or presence changed
@@ -182,6 +356,7 @@ struct AddConfig {
     filemode: bool,
     ignorecase: bool,
     precompose: bool,
+    trust_stat_cache: bool,
     conversion: ConversionConfig,
     resolve_conflicts: bool,
     tracked_only: bool,
@@ -207,7 +382,14 @@ enum Change {
         conversion: Conversion,
         keep_crlf: bool,
         filtered: Option<FilteredBlob>,
+        cached: Option<Vec<u8>>,
         stream: bool,
+        needs_blob: bool,
+    },
+    /// Tracked stage-0 entry whose OID and mode are unchanged; only its cached
+    /// index stat fields need refreshing (never installs or syncs a blob).
+    RefreshStat {
+        stat: Stat,
     },
     Remove,
 }
@@ -229,6 +411,7 @@ pub(super) struct StagedBlob {
     conversion: Conversion,
     keep_crlf: bool,
     filtered: Option<FilteredBlob>,
+    cached: Option<Vec<u8>>,
     stream: bool,
 }
 
@@ -381,7 +564,7 @@ impl Repository {
         };
         if dry_run {
             return self
-                .prepare_add(&anchors, &selection, config, sparse.as_ref())?
+                .prepare_add(&anchors, &selection, config, sparse.as_ref(), false)?
                 .map(|prepared| prepared.outcome)
                 .ok_or_else(|| refuse(AddRefusal::IndexChanged));
         }
@@ -419,6 +602,7 @@ impl Repository {
             },
             config,
             sparse.as_ref(),
+            true,
         )?
         .ok_or_else(|| refuse(AddRefusal::IndexChanged))
     }
@@ -430,25 +614,28 @@ impl Repository {
         prepared: &Prepared,
     ) -> Result<(), Error> {
         let mut seen = HashSet::new();
+        let mut loose_blobs = Vec::new();
         let mut large_blobs = Vec::new();
         for blob in &prepared.blobs {
-            let StagedBlob { path, id, .. } = blob;
-            if seen.insert(*id) && !self.object_is_durable(&anchors.common, id)? {
+            if seen.insert(blob.id) {
                 if blob.stream {
-                    large_blobs.push(blob);
-                    continue;
-                }
-                let data = blob.read(worktree, prepared.state.hash)?;
-                if super::hash_object(prepared.state.hash, ObjectKind::Blob, &data)? != *id {
-                    return Err(refuse(AddRefusal::ChangedWhileReading(path.clone())));
-                }
-                if self.write_loose_object_at(&anchors.common, ObjectKind::Blob, &data)? != *id {
-                    return Err(crate::inspection::store_corrupt(
-                        "prepared staging hash mismatch",
-                    ));
+                    if !self.object_is_durable(&anchors.common, &blob.id)? {
+                        large_blobs.push(blob);
+                    }
+                } else {
+                    loose_blobs.push(blob);
                 }
             }
         }
+        let sharing = super::sharing::Sharing::configured(&self.inner)?;
+        install_loose_batch(
+            &anchors.common,
+            worktree,
+            prepared.state.hash,
+            &loose_blobs,
+            false,
+            sharing,
+        )?;
         large::install(&anchors.common, worktree, &large_blobs)
     }
 
@@ -463,6 +650,7 @@ impl Repository {
             filemode: flag("core.fileMode", true)?,
             ignorecase: flag("core.ignoreCase", false)?,
             precompose: flag("core.precomposeUnicode", false)?,
+            trust_stat_cache: flag("rgit.truststatcache", false)?,
             conversion: ConversionConfig::read(&self.inner)?,
             intent_to_add: false,
             resolve_conflicts: false,
@@ -486,7 +674,7 @@ impl Repository {
     ) -> Result<Option<AddOutcome>, Error> {
         use rgit_kernel::write_plan::{self, Effect, ObjectAction, Publication, Target};
 
-        let Some(prepared) = self.prepare_add(anchors, selection, config, sparse)? else {
+        let Some(prepared) = self.prepare_add(anchors, selection, config, sparse, true)? else {
             return Ok(None);
         };
         let hash = prepared.state.hash;
@@ -505,6 +693,7 @@ impl Repository {
         }
         let effects = write_plan::plan(true, hash, &actions, Publication::Index { expected })?;
         let mut packed = false;
+        let mut loose_installed = false;
         let mut contents = None;
         let mut lock = None;
         let invalid_plan = || Error::from(rgit_kernel::KernelError::InvalidWritePlan);
@@ -523,7 +712,6 @@ impl Repository {
                     }
                 }
                 Effect::InstallObject(oid) => {
-                    let id = ObjectId::from(oid);
                     let blob = paths.get(&oid).ok_or_else(invalid_plan)?;
                     if blob.stream {
                         // Coalesce all missing large blobs in one self-contained pack.
@@ -541,24 +729,24 @@ impl Repository {
                         }
                         continue;
                     }
-                    if self.object_is_durable(anchors.common, &id)? {
-                        continue;
+                    // Coalesce all loose blobs in one batched publication with
+                    // deduplicated directory syncs and bounded parallel barriers.
+                    if !loose_installed {
+                        let loose_blobs: Vec<&StagedBlob> = paths
+                            .values()
+                            .copied()
+                            .filter(|candidate| !candidate.stream)
+                            .collect();
+                        install_loose_batch(
+                            anchors.common,
+                            anchors.worktree,
+                            hash,
+                            &loose_blobs,
+                            config.intent_to_add,
+                            config.sharing,
+                        )?;
+                        loose_installed = true;
                     }
-                    let data = if config.intent_to_add {
-                        std::borrow::Cow::Borrowed(&[][..])
-                    } else {
-                        blob.read(anchors.worktree, hash)?
-                    };
-                    if super::hash_object(hash, ObjectKind::Blob, &data)? != id {
-                        return Err(refuse(AddRefusal::ChangedWhileReading(blob.path.clone())));
-                    }
-                    super::object::install_shared(
-                        anchors.common,
-                        hash,
-                        ObjectKind::Blob,
-                        &data,
-                        config.sharing,
-                    )?;
                 }
                 Effect::RequireDurableObject(_) => {
                     // Installation or the already-present check above
@@ -630,6 +818,7 @@ impl Repository {
         selection: &AddSelection<'_, '_>,
         config: AddConfig,
         sparse: Option<&super::sparse_checkout::SparseWorking<'_>>,
+        cache_blobs: bool,
     ) -> Result<Option<Prepared>, Error> {
         let pathspecs = selection.paths;
         let wt = anchors.worktree;
@@ -732,15 +921,39 @@ impl Repository {
         let mut changes: BTreeMap<Vec<u8>, Change> = BTreeMap::new();
         let big_file_threshold = self.big_file_threshold()?;
         let mut filter_bytes = 0usize;
-        for path in selected.iter().chain(fresh.iter()) {
-            let is_tracked = selected.contains(path);
+        let mut cached_bytes = 0usize;
+        let mut dirs = WorktreeDirs::new(wt);
+        let mut read_buf = Vec::new();
+        let stat_policy = if config.trust_stat_cache
+            && snapshot.is_some()
+            && !config.renormalize
+            && !config.resolved
+            && config.chmod.is_none()
+        {
+            Some(AddStatPolicy::read(self, state.modified, config)?)
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        let mut apfs_guard = stat_policy
+            .as_ref()
+            .map(|_| crate::status::apfs::Inspection::new(self, wt, anchors.git, state.modified));
+
+        let candidates = selected
+            .iter()
+            .map(|path| (path, true))
+            .chain(fresh.iter().map(|path| (path, false)));
+        for (path, is_tracked) in candidates {
             if config.intent_to_add && is_tracked {
                 continue;
             }
-            let gitlink = tracked
-                .get(path)
-                .and_then(|slot| slot.stage0)
-                .is_some_and(|i| state.entries[i].mode == crate::submodule::GITLINK);
+            let slot = tracked.get(path).copied();
+            let existing_entry = slot
+                .and_then(|s| s.stage0)
+                .map(|position| &state.entries[position]);
+            let conflicted = slot.is_some_and(|s| s.conflicted);
+            let gitlink =
+                existing_entry.is_some_and(|entry| entry.mode == crate::submodule::GITLINK);
             if gitlink
                 || (!is_tracked && lstat_absent(wt, path)?.is_some_and(|m| m.kind == Kind::Dir))
             {
@@ -777,24 +990,23 @@ impl Repository {
                         conversion: Conversion::IDENTITY,
                         keep_crlf: false,
                         filtered: None,
+                        cached: None,
                         stream: false,
+                        needs_blob: false,
                     },
                 );
                 continue;
             }
-            let probe = probe_path(wt, path, is_tracked)?;
-            let Some(kind) = probe else {
+            let probe = probe_path(&mut dirs, path, is_tracked)?;
+            let Some((kind, before)) = probe else {
                 changes.insert(path.clone(), Change::Remove);
                 continue;
             };
             let symlink = kind == DiskKind::Symlink;
-            let existing = tracked
-                .get(path)
-                .and_then(|slot| slot.stage0)
-                .map(|position| state.entries[position].mode);
+            let existing_mode = existing_entry.map(|entry| entry.mode);
             // Link emulation changes the index mode, never the way we
             // open the on-disk entry. Read plain target text without filters.
-            let link_mode = symlink || (!config.symlinks && existing == Some(0o120000));
+            let link_mode = symlink || (!config.symlinks && existing_mode == Some(0o120000));
             let index_mode = |executable| {
                 if link_mode {
                     0o120000
@@ -802,14 +1014,12 @@ impl Repository {
                     match config.chmod {
                         Some(true) => 0o100755,
                         Some(false) => 0o100644,
-                        None => file_mode(config, existing, executable),
+                        None => file_mode(config, existing_mode, executable),
                     }
                 }
             };
             if config.intent_to_add {
-                let executable = wt
-                    .lstat(path)?
-                    .is_some_and(|meta| matches!(meta.kind, Kind::File { executable: true }));
+                let executable = matches!(before.kind, Kind::File { executable: true });
                 changes.insert(
                     path.clone(),
                     Change::Stage {
@@ -820,7 +1030,9 @@ impl Repository {
                         conversion: Conversion::IDENTITY,
                         keep_crlf: false,
                         filtered: None,
+                        cached: Some(Vec::new()),
                         stream: false,
+                        needs_blob: true,
                     },
                 );
                 continue;
@@ -841,39 +1053,86 @@ impl Repository {
                 }
                 Conversion::new(config.conversion, &attributes)?
             };
+            let has_filter = attributes.contains_key(b"filter".as_slice());
+            // Opt-in stat-cache trust (`rgit.trustStatCache=true`): skip reading
+            // provably unchanged, non-racy stage-0 tracked files.
+            if is_tracked
+                && !conflicted
+                && !conversion.active()
+                && !has_filter
+                && let (Some(policy), Some(entry)) = (&stat_policy, existing_entry)
+                && policy.unchanged(entry, &before)
+            {
+                #[cfg(target_os = "macos")]
+                let stat_safe = apfs_guard.as_mut().is_some_and(|apfs| {
+                    let row = crate::store::index::EntryRef {
+                        path: &entry.path,
+                        mode: entry.mode,
+                        id: entry.id,
+                        stage: entry.stage,
+                        assume_valid: entry.assume_valid,
+                        skip_worktree: entry.skip_worktree,
+                        intent_to_add: entry.intent_to_add,
+                        stat: entry.stat,
+                    };
+                    apfs.unchanged(row, config.filemode) || apfs.permits_stat_trust(row)
+                });
+                #[cfg(not(target_os = "macos"))]
+                let stat_safe = true;
+                if stat_safe {
+                    continue;
+                }
+            }
             if !symlink
                 && !config.resolved
                 && !conversion.active()
-                && !attributes.contains_key(b"filter".as_slice())
-                && let Some(before) = wt.lstat(path)?
+                && !has_filter
                 && before.len > big_file_threshold as u64
             {
                 let (id, stat, executable) = large::preflight(wt, path, before, state.hash)?;
+                let mode = index_mode(executable);
+                if is_tracked
+                    && !conflicted
+                    && let Some(entry) = existing_entry
+                    && !entry.intent_to_add
+                    && entry.id == id
+                    && entry.mode == mode
+                {
+                    if entry.stat != stat {
+                        changes.insert(path.clone(), Change::RefreshStat { stat });
+                    }
+                    continue;
+                }
+                let needs_blob = !existing_entry
+                    .is_some_and(|entry| !conflicted && !entry.intent_to_add && entry.id == id);
                 changes.insert(
                     path.clone(),
                     Change::Stage {
-                        mode: index_mode(executable),
+                        mode,
                         id,
                         stat,
                         symlink,
                         conversion,
                         keep_crlf: false,
                         filtered: None,
+                        cached: None,
                         stream: true,
+                        needs_blob,
                     },
                 );
                 continue;
             }
-            let (data, stat, executable) = match read_worktree(wt, path, symlink) {
-                Err(Error::Io(error))
-                    if config.ignore_errors
-                        && error.kind() == std::io::ErrorKind::PermissionDenied =>
-                {
-                    outcome.skipped.push((path.clone(), error.to_string()));
-                    continue;
-                }
-                result => result?,
-            };
+            let (stat, executable) =
+                match read_worktree_into(&mut dirs, path, before, symlink, &mut read_buf) {
+                    Err(Error::Io(error))
+                        if config.ignore_errors
+                            && error.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        outcome.skipped.push((path.clone(), error.to_string()));
+                        continue;
+                    }
+                    result => result?,
+                };
             if config.resolved && !link_mode {
                 let width = match attributes.get(b"conflict-marker-size".as_slice()) {
                     Some(Attribute::Value(value)) => std::str::from_utf8(value)
@@ -883,11 +1142,58 @@ impl Repository {
                         .unwrap_or(7),
                     _ => 7,
                 };
-                if super::rerere::has_marker(&data, width) {
+                if super::rerere::has_marker(&read_buf, width) {
                     return Err(refuse(AddRefusal::Unresolved(path.clone())));
                 }
             }
             let mode = index_mode(executable);
+            // Fast path: no conversion and no filter driver — hash the reused
+            // scratch buffer directly without allocating for unchanged files.
+            if !conversion.active() && !has_filter {
+                observe_io("add-blob-hash", 1);
+                let id = super::hash_object(state.hash, ObjectKind::Blob, &read_buf)?;
+                if is_tracked
+                    && !conflicted
+                    && let Some(entry) = existing_entry
+                    && !entry.intent_to_add
+                    && entry.id == id
+                    && entry.mode == mode
+                {
+                    if entry.stat != stat {
+                        changes.insert(path.clone(), Change::RefreshStat { stat });
+                    }
+                    continue;
+                }
+                let needs_blob = !existing_entry
+                    .is_some_and(|entry| !conflicted && !entry.intent_to_add && entry.id == id);
+                let cached = if needs_blob
+                    && cache_blobs
+                    && read_buf.len() <= SINGLE_BLOB_CACHE_LIMIT
+                    && cached_bytes.saturating_add(read_buf.len()) <= TOTAL_BLOB_CACHE_LIMIT
+                {
+                    cached_bytes += read_buf.len();
+                    Some(read_buf.clone())
+                } else {
+                    None
+                };
+                changes.insert(
+                    path.clone(),
+                    Change::Stage {
+                        mode,
+                        id,
+                        stat,
+                        symlink,
+                        conversion,
+                        keep_crlf: false,
+                        filtered: None,
+                        cached,
+                        stream: false,
+                        needs_blob,
+                    },
+                );
+                continue;
+            }
+            let data = read_buf.clone();
             let output = crate::filter::clean(
                 &self.inner,
                 attributes.get(b"filter".as_slice()),
@@ -905,10 +1211,7 @@ impl Repository {
             let mut keep_crlf = false;
             if !config.renormalize
                 && conversion.automatic_crlf(&decoded)
-                && let Some(entry) = tracked
-                    .get(path)
-                    .and_then(|slot| slot.stage0)
-                    .map(|index| &state.entries[index])
+                && let Some(entry) = existing_entry
                 && !entry.intent_to_add
                 && entry.mode & 0o170000 == 0o100000
             {
@@ -924,14 +1227,47 @@ impl Repository {
             if let Some(warning) = warning {
                 outcome.warnings.push((path.clone(), warning));
             }
+            observe_io("add-blob-hash", 1);
             let id = super::hash_object(state.hash, ObjectKind::Blob, &canonical)?;
-            let filtered = filter_input.map(|input| {
-                filter_bytes = filter_bytes.saturating_add(canonical.len());
-                FilteredBlob {
-                    input,
-                    output: canonical,
+            if is_tracked
+                && !conflicted
+                && let Some(entry) = existing_entry
+                && !entry.intent_to_add
+                && entry.id == id
+                && entry.mode == mode
+            {
+                if entry.stat != stat {
+                    changes.insert(path.clone(), Change::RefreshStat { stat });
                 }
-            });
+                continue;
+            }
+            let needs_blob = !existing_entry
+                .is_some_and(|entry| !conflicted && !entry.intent_to_add && entry.id == id);
+            let (filtered, cached) = match filter_input {
+                Some(input) => {
+                    filter_bytes = filter_bytes.saturating_add(canonical.len());
+                    (
+                        Some(FilteredBlob {
+                            input,
+                            output: canonical,
+                        }),
+                        None,
+                    )
+                }
+                None => {
+                    let cached = if needs_blob
+                        && cache_blobs
+                        && canonical.len() <= SINGLE_BLOB_CACHE_LIMIT
+                        && cached_bytes.saturating_add(canonical.len()) <= TOTAL_BLOB_CACHE_LIMIT
+                    {
+                        cached_bytes += canonical.len();
+                        Some(canonical)
+                    } else {
+                        None
+                    };
+                    (None, cached)
+                }
+            };
             if filter_bytes > crate::filter::OUTPUT_LIMIT {
                 return Err(Error::UnsupportedCapability(
                     "staged filter output exceeds byte limit",
@@ -947,7 +1283,9 @@ impl Repository {
                     conversion,
                     keep_crlf,
                     filtered,
+                    cached,
                     stream: false,
+                    needs_blob,
                 },
             );
         }
@@ -992,6 +1330,7 @@ impl Repository {
                 match change {
                     Change::Remove => outcome.removed.push(path.clone()),
                     Change::Stage { .. } => outcome.staged.push(path.clone()),
+                    Change::RefreshStat { .. } => {}
                 }
                 return true;
             }
@@ -1001,6 +1340,8 @@ impl Repository {
                     outcome.removed.push(path.clone());
                     true
                 }
+                (Change::RefreshStat { stat }, Some(entry)) => entry.stat != *stat,
+                (Change::RefreshStat { .. }, None) => false,
                 (Change::Stage { mode, id, stat, .. }, Some(entry))
                     if entry.id == *id && entry.mode == *mode && !entry.intent_to_add =>
                 {
@@ -1030,20 +1371,26 @@ impl Repository {
                 config.intent_to_add,
             );
         }
-        let blobs = changes
+        let blobs: Vec<StagedBlob> = changes
             .into_iter()
             .filter_map(|(path, change)| match change {
                 // Gitlink commits are owned by the child, never parent blobs.
                 Change::Stage {
                     mode: crate::submodule::GITLINK,
                     ..
-                } => None,
+                }
+                | Change::Stage {
+                    needs_blob: false, ..
+                }
+                | Change::RefreshStat { .. }
+                | Change::Remove => None,
                 Change::Stage {
                     id,
                     symlink,
                     conversion,
                     keep_crlf,
                     filtered,
+                    cached,
                     stream,
                     ..
                 } => Some(StagedBlob {
@@ -1053,11 +1400,12 @@ impl Repository {
                     conversion,
                     keep_crlf,
                     filtered,
+                    cached,
                     stream,
                 }),
-                Change::Remove => None,
             })
             .collect();
+        observe_io("add-prepared-blob", blobs.len());
         Ok(Some(Prepared {
             snapshot,
             state,
@@ -1076,6 +1424,59 @@ impl Repository {
         }
         Ok(!id.is_empty_tree() && self.object_is_present_at(common, *id)?)
     }
+}
+
+fn install_loose_batch(
+    common: &Anchor,
+    worktree: &Anchor,
+    hash: crate::store::HashKind,
+    blobs: &[&StagedBlob],
+    intent_to_add: bool,
+    sharing: Option<super::sharing::Sharing>,
+) -> Result<(), Error> {
+    if blobs.is_empty() {
+        return Ok(());
+    }
+    enum Payload<'a> {
+        Borrowed(&'a [u8]),
+        Owned(Vec<u8>),
+    }
+    impl Payload<'_> {
+        fn as_slice(&self) -> &[u8] {
+            match self {
+                Self::Borrowed(bytes) => bytes,
+                Self::Owned(bytes) => bytes,
+            }
+        }
+    }
+    let mut payloads: Vec<(ObjectId, Payload<'_>)> = Vec::with_capacity(blobs.len());
+    for &blob in blobs {
+        let payload = if intent_to_add {
+            Payload::Borrowed(&[])
+        } else if let Some(cached) = blob.cached.as_deref() {
+            Payload::Borrowed(cached)
+        } else {
+            let data = blob.read(worktree, hash)?;
+            observe_io("add-blob-hash", 1);
+            if super::hash_object(hash, ObjectKind::Blob, &data)? != blob.id {
+                return Err(refuse(AddRefusal::ChangedWhileReading(blob.path.clone())));
+            }
+            match data {
+                std::borrow::Cow::Borrowed(bytes) => Payload::Borrowed(bytes),
+                std::borrow::Cow::Owned(bytes) => Payload::Owned(bytes),
+            }
+        };
+        payloads.push((blob.id, payload));
+    }
+    let batch: Vec<super::object::BatchObject<'_>> = payloads
+        .iter()
+        .map(|(id, payload)| super::object::BatchObject {
+            id: *id,
+            kind: ObjectKind::Blob,
+            data: payload.as_slice(),
+        })
+        .collect();
+    super::object::install_batch_shared(common, hash, &batch, sharing)
 }
 
 /// The policy roots of one `add`, opened before its first mutation.
@@ -1178,9 +1579,17 @@ fn apply_changes(
     intent_to_add: bool,
 ) {
     smudge_racy_entries(state, had_index);
+    let mut needs_sort = false;
     state
         .entries
-        .retain(|entry| !changes.contains_key(&entry.path));
+        .retain_mut(|entry| match changes.get(&entry.path) {
+            Some(Change::RefreshStat { stat }) if entry.stage == 0 => {
+                entry.stat = *stat;
+                true
+            }
+            Some(Change::Stage { .. } | Change::Remove) => false,
+            _ => true,
+        });
     for (path, change) in changes {
         if let Change::Stage { mode, id, stat, .. } = change {
             state.entries.push(StoredEntry {
@@ -1193,11 +1602,14 @@ fn apply_changes(
                 skip_worktree: false,
                 intent_to_add,
             });
+            needs_sort = true;
         }
     }
-    state
-        .entries
-        .sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
+    if needs_sort {
+        state
+            .entries
+            .sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
+    }
 }
 
 pub(super) fn smudge_racy_entries(state: &mut IndexState, had_index: bool) {
@@ -1658,22 +2070,40 @@ fn lstat_absent(wt: &Anchor, rel: &[u8]) -> Result<Option<Meta>, Error> {
     }
 }
 
-/// Inspect a path to stage. `None` means it no longer exists as a file or
-/// symlink (missing, a directory now, or below a non-directory), which for a
-/// tracked path stages its removal.
-fn probe_path(wt: &Anchor, path: &[u8], tracked: bool) -> Result<Option<DiskKind>, Error> {
+/// Inspect a path to stage, returning both its disk kind and leaf metadata so
+/// callers avoid redundant `lstat` traversals. `None` means it no longer exists
+/// as a file or symlink (missing, a directory now, or below a non-directory),
+/// which for a tracked path stages its removal.
+fn probe_path(
+    dirs: &mut WorktreeDirs<'_>,
+    path: &[u8],
+    tracked: bool,
+) -> Result<Option<(DiskKind, Meta)>, Error> {
     super::failpoint("add.before-descend")?;
-    let parts: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
-    let vanished = || -> Result<Option<DiskKind>, Error> {
+    let vanished = || -> Result<Option<(DiskKind, Meta)>, Error> {
         if tracked {
             Ok(None)
         } else {
             Err(refuse(AddRefusal::ChangedWhileReading(path.to_vec())))
         }
     };
+    let (parent, leaf) = split_parent_leaf(path);
+    if !leaf.is_empty()
+        && let Ok(dir) = dirs.get(parent)
+    {
+        return match lstat_absent(&dir, leaf)? {
+            None => vanished(),
+            Some(meta) => match disk_kind(meta.kind) {
+                Some(DiskKind::Directory) => vanished(),
+                Some(kind) => Ok(Some((kind, meta))),
+                None => Err(refuse(AddRefusal::SpecialFile(path.to_vec()))),
+            },
+        };
+    }
+    let parts: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
     for position in 0..parts.len() {
         let prefix = parts[..=position].join(&b'/');
-        let Some(meta) = lstat_absent(wt, &prefix)? else {
+        let Some(meta) = lstat_absent(dirs.root, &prefix)? else {
             return vanished();
         };
         if position + 1 < parts.len() {
@@ -1685,7 +2115,7 @@ fn probe_path(wt: &Anchor, path: &[u8], tracked: bool) -> Result<Option<DiskKind
         }
         return match disk_kind(meta.kind) {
             Some(DiskKind::Directory) => vanished(),
-            Some(kind) => Ok(Some(kind)),
+            Some(kind) => Ok(Some((kind, meta))),
             None => Err(refuse(AddRefusal::SpecialFile(path.to_vec()))),
         };
     }
@@ -1700,28 +2130,61 @@ fn probe_path(wt: &Anchor, path: &[u8], tracked: bool) -> Result<Option<DiskKind
 fn read_worktree(wt: &Anchor, path: &[u8], symlink: bool) -> Result<(Vec<u8>, Stat, bool), Error> {
     let changed = || refuse(AddRefusal::ChangedWhileReading(path.to_vec()));
     let before = lstat_absent(wt, path)?.ok_or_else(changed)?;
+    let mut dirs = WorktreeDirs::new(wt);
+    let mut data = Vec::new();
+    let (stat, exec) = read_worktree_into(&mut dirs, path, before, symlink, &mut data)?;
+    Ok((data, stat, exec))
+}
+
+fn read_worktree_into(
+    dirs: &mut WorktreeDirs<'_>,
+    path: &[u8],
+    before: Meta,
+    symlink: bool,
+    buf: &mut Vec<u8>,
+) -> Result<(Stat, bool), Error> {
+    observe_io("add-worktree-read", 1);
+    let changed = || refuse(AddRefusal::ChangedWhileReading(path.to_vec()));
+    buf.clear();
     if symlink {
         if before.kind != Kind::Symlink {
             return Err(changed());
         }
-        let target = wt.read_link(path)?;
-        if lstat_absent(wt, path)? != Some(before) {
+        let target = dirs.read_link(path)?;
+        let (parent, leaf) = split_parent_leaf(path);
+        let after = dirs
+            .get(parent)
+            .ok()
+            .and_then(|dir| lstat_absent(&dir, leaf).ok().flatten());
+        if after != Some(before) {
             return Err(changed());
         }
-        return Ok((target, stat_of_link(&before), false));
+        buf.extend_from_slice(&target);
+        return Ok((stat_of_link(&before), false));
     }
-    let mut file = open_regular(wt, path, before)?;
+    let mut file = open_regular_with(dirs, path, before)?;
     let opened = before;
-    let mut data = Vec::with_capacity(usize::try_from(opened.len).unwrap_or(0));
-    file.read_to_end(&mut data)?;
+    if let Ok(len) = usize::try_from(opened.len) {
+        buf.reserve(len);
+    }
+    file.read_to_end(buf)?;
     let after = file.metadata()?;
-    if !unchanged_since(&opened, &after) || data.len() as u64 != after.len() {
+    if !unchanged_since(&opened, &after) || buf.len() as u64 != after.len() {
         return Err(changed());
     }
-    Ok((data, stat_of(&after)?, executable(&after)))
+    Ok((stat_of(&after)?, executable(&after)))
 }
 
 fn open_regular(wt: &Anchor, path: &[u8], before: Meta) -> Result<fs::File, Error> {
+    let mut dirs = WorktreeDirs::new(wt);
+    open_regular_with(&mut dirs, path, before)
+}
+
+fn open_regular_with(
+    dirs: &mut WorktreeDirs<'_>,
+    path: &[u8],
+    before: Meta,
+) -> Result<fs::File, Error> {
     let changed = || refuse(AddRefusal::ChangedWhileReading(path.to_vec()));
     if !matches!(before.kind, Kind::File { .. }) {
         return Err(changed());
@@ -1730,10 +2193,10 @@ fn open_regular(wt: &Anchor, path: &[u8], before: Meta) -> Result<fs::File, Erro
     // Never follow a symlink or wait on a FIFO swapped in after the lstat:
     // the open fails (symlink) or returns at once and is refused, and the
     // descriptor must then be the same regular file the lstat saw.
-    let (file, opened) = match wt.open_read(path) {
+    let (file, opened) = match dirs.open_read(path) {
         Ok(opened) => opened,
         Err(error) => {
-            return Err(match lstat_absent(wt, path) {
+            return Err(match lstat_absent(dirs.root, path) {
                 Ok(Some(meta)) if !matches!(meta.kind, Kind::File { .. }) => changed(),
                 Ok(None) => changed(),
                 _ => error,
@@ -1969,23 +2432,24 @@ impl MetadataSnapshot {
         tracked: &BTreeMap<Vec<u8>, Tracked>,
         tracked_only: bool,
     ) -> Result<(), Error> {
-        self.read_directory(wt, b"")?;
+        let mut dirs = WorktreeDirs::new(wt);
+        let mut checked: HashMap<Vec<u8>, bool> = HashMap::new();
+        self.read_directory_in(wt, b"")?;
+        checked.insert(Vec::new(), true);
         let mut seen = 0usize;
         for spec in pathspecs {
-            if !self.read_ancestors(wt, spec, true)? {
+            if !self.read_ancestors_cached(&mut dirs, &mut checked, spec, true)? {
                 continue;
             }
             let mut prefix = spec.clone();
             if !prefix.is_empty() {
                 prefix.push(b'/');
             }
-            let under: Vec<Vec<u8>> = tracked
+            for (path, _) in tracked
                 .range(prefix.clone()..)
                 .take_while(|(path, _)| path.starts_with(&prefix))
-                .map(|(path, _)| path.clone())
-                .collect();
-            for path in under {
-                self.read_ancestors(wt, &path, false)?;
+            {
+                self.read_ancestors_cached(&mut dirs, &mut checked, path, false)?;
             }
             if tracked_only
                 || !spec.is_empty()
@@ -2009,7 +2473,12 @@ impl MetadataSnapshot {
                         continue;
                     }
                     let path = join(&directory, &name);
-                    self.read_directory(wt, &path)?;
+                    if let Ok(handle) = dirs.get(&path) {
+                        self.read_directory_in(&handle, &path)?;
+                        checked.insert(path.clone(), true);
+                    } else {
+                        self.read_directory(wt, &path)?;
+                    }
                     if !has_git_marker(wt, &path)? {
                         pending.push(path);
                     }
@@ -2020,16 +2489,28 @@ impl MetadataSnapshot {
     }
 
     /// Read the leading directories of `path` (and `path` itself when
-    /// `include_self`). A component that is missing, not a directory or a
-    /// symlink is recorded as having no metadata, and nothing below it is
-    /// read; returns whether every component was a real directory.
-    fn read_ancestors(
+    /// `include_self`), reusing cached ancestor checks and held directory
+    /// handles so each unique directory is stat'd and read at most once.
+    fn read_ancestors_cached(
         &mut self,
-        wt: &Anchor,
+        dirs: &mut WorktreeDirs<'_>,
+        checked: &mut HashMap<Vec<u8>, bool>,
         path: &[u8],
         include_self: bool,
     ) -> Result<bool, Error> {
         if path.is_empty() {
+            return Ok(true);
+        }
+        let target = if include_self {
+            path
+        } else {
+            let (parent, _) = split_parent_leaf(path);
+            if parent.is_empty() {
+                return Ok(true);
+            }
+            parent
+        };
+        if checked.get(target) == Some(&true) {
             return Ok(true);
         }
         let parts: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
@@ -2040,10 +2521,26 @@ impl MetadataSnapshot {
         };
         for position in 0..count {
             let directory = parts[..=position].join(&b'/');
-            let real =
-                matches!(lstat_absent(wt, &directory)?, Some(meta) if meta.kind == Kind::Dir);
+            match checked.get(&directory).copied() {
+                Some(true) => continue,
+                Some(false) => {
+                    for rest in position..parts.len() {
+                        self.scanned.insert(parts[..=rest].join(&b'/'));
+                    }
+                    return Ok(false);
+                }
+                None => {}
+            }
+            let (parent, leaf) = split_parent_leaf(&directory);
+            let parent_handle = dirs.get(parent)?;
+            let real = matches!(
+                lstat_absent(&parent_handle, leaf)?,
+                Some(meta) if meta.kind == Kind::Dir
+            );
+            checked.insert(directory.clone(), real);
             if real {
-                self.read_directory(wt, &directory)?;
+                let handle = dirs.get(&directory)?;
+                self.read_directory_in(&handle, &directory)?;
             } else {
                 // Lookups may still name it; it holds no metadata files.
                 for rest in position..parts.len() {
@@ -2053,6 +2550,18 @@ impl MetadataSnapshot {
             }
         }
         Ok(true)
+    }
+
+    fn read_directory_in(&mut self, handle: &Anchor, directory: &[u8]) -> Result<(), Error> {
+        if !self.scanned.insert(directory.to_vec()) {
+            return Ok(());
+        }
+        for name in [&b".gitignore"[..], b".gitattributes"] {
+            if let Some(bytes) = read_metadata_leaf(handle, name)? {
+                self.insert(join(directory, name), bytes);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn read_directory(&mut self, wt: &Anchor, directory: &[u8]) -> Result<(), Error> {

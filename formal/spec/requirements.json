@@ -7929,6 +7929,36 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::status_and_diff_match_c_git_across_clean_dirty_symlink_mode_racy_and_subdirs"
     },
+    "REQ-PERF-785": {
+      "statement": "Unchanged tracked files during add -u, including stat-only refreshes, never enter prepared blobs and trigger zero loose-object writes or object/fan-out fsyncs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/add_write_perf.rs::unchanged_add_update_writes_and_syncs_zero_objects"
+    },
+    "REQ-PERF-786": {
+      "statement": "Batch add -u over multiple modified files reads and hashes each modified file once, opens the object database at most once, syncs objects/ at most once, and syncs each distinct touched fan-out directory once.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/add_write_perf.rs::batch_add_deduplicates_directory_syncs_and_reads_once"
+    },
+    "REQ-PERF-787": {
+      "statement": "Tracked add -u scans reuse anchored directory handles across siblings in prescan and preflight so directory opens scale with unique directories rather than tracked file count.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/add_write_perf.rs::prepare_add_reuses_directory_handles_across_siblings"
+    },
+    "REQ-PERF-788": {
+      "statement": "Batched add -u, add -A, and add . match C Git byte-for-byte on index entries and object IDs across SHA-1 and SHA-256 for modifications, deletions, mode changes, executables, symlinks, and duplicate blob content.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/add_write_perf.rs::batch_add_matches_c_git_across_modes_and_formats"
+    },
+    "REQ-PERF-789": {
+      "statement": "Batched loose-object installation preserves ADR-0003 objects-before-names ordering, failpoint boundaries, and clean temporary-file removal on injected failures.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/add_write_perf.rs::batch_add_preserves_adr0003_failpoints_and_cleanup"
+    },
     "REQ-PERF-790": {
       "statement": "Worktree grep caches anchored parent directories via DirCache so directory opens scale with directories rather than tracked files in serial and parallel runs.",
       "tier": "os_oracle",

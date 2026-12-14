@@ -14,9 +14,10 @@
 //! object directories are refused.
 
 use super::sharing::Sharing;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rgit_kernel::oid::{self, HashKind, ObjectHeader};
 use zlib_rs::{Deflate, DeflateFlush, Inflate, InflateFlush, Status};
@@ -24,6 +25,40 @@ use zlib_rs::{Deflate, DeflateFlush, Inflate, InflateFlush, Status};
 use crate::fsx::{Anchor, Kind, Root};
 use crate::inspection::{hash_chunks, store_corrupt};
 use crate::{Error, ObjectId, ObjectKind, Repository};
+
+/// Upper bound on concurrent `fsync()` workers during batch loose-object publication.
+const BATCH_SYNC_WORKERS: usize = 8;
+/// Maximum open temporary files held per batch chunk (keeps fd count well below macOS default 256).
+const BATCH_CHUNK_SIZE: usize = 24;
+
+#[cfg(debug_assertions)]
+fn observe_io(operation: &str, work: usize) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("RGIT_TEST_COUNT_WRITE_IO").is_some()) {
+        eprintln!("rgit-test-write-io {operation} {work}");
+    }
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+fn observe_io(_operation: &str, _work: usize) {}
+
+pub(super) fn failpoint_active() -> bool {
+    #[cfg(all(feature = "failpoints", debug_assertions))]
+    {
+        std::env::var_os("RGIT_FAILPOINT").is_some()
+    }
+    #[cfg(not(all(feature = "failpoints", debug_assertions)))]
+    {
+        false
+    }
+}
+
+pub(super) struct BatchObject<'a> {
+    pub(super) id: ObjectId,
+    pub(super) kind: ObjectKind,
+    pub(super) data: &'a [u8],
+}
 
 impl Repository {
     /// Store `data` as a blob, returning its ID in the repository's hash.
@@ -86,6 +121,7 @@ pub(super) fn install_shared(
         return Ok(id);
     }
     if !id.is_empty_tree() {
+        observe_io("obj-odb-open", 1);
         match crate::store::odb::ObjectDatabase::open(common, hash)?.read(id.oid()) {
             Ok(_) => return Ok(id), // Packed objects are already durable.
             Err(crate::store::Error::MissingObject(_)) => {}
@@ -93,6 +129,392 @@ pub(super) fn install_shared(
         }
     }
     install_loose(common, &objects, id, kind, data, sharing)
+}
+
+/// Install a batch of objects whose IDs have already been verified against
+/// `data`, strictly preserving ADR-0003 durability (every loose object file,
+/// every touched fan-out directory, and `objects/` if any fan-out directory
+/// was created are synced before returning) while:
+/// - opening `objects/` and the ODB at most once for the whole batch,
+/// - reusing zlib compression buffers across objects,
+/// - syncing `objects/` at most once and each distinct `objects/xx` once, and
+/// - issuing bounded parallel `file.sync_all()` and directory `sync()` barriers
+///   so the kernel coalesces disk flushes across the batch.
+pub(super) fn install_batch_shared(
+    common: &Anchor,
+    hash: HashKind,
+    items: &[BatchObject<'_>],
+    sharing: Option<Sharing>,
+) -> Result<(), Error> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let objects = common.sub(b"objects")?;
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut fanouts: BTreeMap<[u8; 2], Anchor> = BTreeMap::new();
+    let mut touched_fanouts: BTreeSet<[u8; 2]> = BTreeSet::new();
+    let mut odb: Option<crate::store::odb::ObjectDatabase> = None;
+
+    struct Pending<'a> {
+        id: ObjectId,
+        kind: ObjectKind,
+        data: &'a [u8],
+        fanout: [u8; 2],
+        name: Vec<u8>,
+    }
+
+    let mut to_write: Vec<Pending<'_>> = Vec::new();
+    for item in items {
+        if !seen.insert(item.id) {
+            continue;
+        }
+        let (fanout, name) = loose_names_bytes(&item.id)?;
+        // Probe loose store through cached fan-out handles when possible.
+        let fan_exists = if fanouts.contains_key(&fanout) {
+            true
+        } else {
+            match objects.lstat(&fanout)? {
+                Some(meta) if meta.kind == Kind::Dir => {
+                    if fanouts.len() < BATCH_CHUNK_SIZE {
+                        fanouts.insert(fanout, objects.sub(&fanout)?);
+                        true
+                    } else {
+                        let fan = objects.sub(&fanout)?;
+                        match fan.lstat(&name)? {
+                            None => false,
+                            Some(meta) if matches!(meta.kind, Kind::File { .. }) => {
+                                sync_read_only(&verify_loose_object(&fan, &name, &item.id)?)?;
+                                touched_fanouts.insert(fanout);
+                                continue;
+                            }
+                            Some(_) => {
+                                return Err(Error::UnsupportedCapability(
+                                    "symlink or special loose object file",
+                                ));
+                            }
+                        }
+                    }
+                }
+                None => false,
+                Some(_) => {
+                    // Match `existing_loose`: a symlink or non-directory at the
+                    // fan-out name is refused before consulting packed objects.
+                    let _ = objects.lstat(&loose_rel(&item.id)?)?;
+                    return Err(Error::UnsupportedCapability(
+                        "symlink or special loose object file",
+                    ));
+                }
+            }
+        };
+        if fan_exists && let Some(fan) = fanouts.get(&fanout) {
+            match fan.lstat(&name)? {
+                None => {}
+                Some(meta) if matches!(meta.kind, Kind::File { .. }) => {
+                    sync_read_only(&verify_loose_object(fan, &name, &item.id)?)?;
+                    touched_fanouts.insert(fanout);
+                    continue;
+                }
+                Some(_) => {
+                    return Err(Error::UnsupportedCapability(
+                        "symlink or special loose object file",
+                    ));
+                }
+            }
+        }
+        if !item.id.is_empty_tree() {
+            let db = match odb.as_mut() {
+                Some(db) => db,
+                None => {
+                    observe_io("obj-odb-open", 1);
+                    odb.insert(crate::store::odb::ObjectDatabase::open(common, hash)?)
+                }
+            };
+            match db.read(item.id.oid()) {
+                Ok(_) => continue, // Packed/alternate object is already durable.
+                Err(crate::store::Error::MissingObject(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        to_write.push(Pending {
+            id: item.id,
+            kind: item.kind,
+            data: item.data,
+            fanout,
+            name,
+        });
+    }
+    drop(odb);
+
+    // Group objects sharing a fan-out directory into adjacent slots so chunking
+    // keeps fan-out descriptor reuse maximal.
+    to_write.sort_by(|a, b| a.fanout.cmp(&b.fanout).then_with(|| a.name.cmp(&b.name)));
+
+    let mut any_fanout_created = false;
+    let mut published_items: Vec<([u8; 2], ObjectId)> = Vec::with_capacity(to_write.len());
+    let mut deflate = Deflate::new(1, true, 15);
+    let mut scratch = vec![0u8; 64 * 1024];
+    let allow_parallel = !failpoint_active();
+
+    let cleanup_temps = |written: &mut [WrittenTemp], fan_map: &BTreeMap<[u8; 2], Anchor>| {
+        for temp in written.iter_mut() {
+            temp.file.take();
+            if let Some(fan) = fan_map.get(&temp.fanout) {
+                let _ = fan.unlink(&temp.temporary);
+            }
+        }
+    };
+
+    for chunk in to_write.chunks(BATCH_CHUNK_SIZE) {
+        // Keep open fan-out descriptors bounded across large batches.
+        if fanouts.len() > BATCH_CHUNK_SIZE {
+            fanouts.clear();
+        }
+        for item in chunk {
+            if !fanouts.contains_key(&item.fanout) || failpoint_active() {
+                super::failpoint("object.before-fanout")?;
+                let created = objects.mkdir(&item.fanout)?;
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    fanouts.entry(item.fanout)
+                {
+                    let fan = objects.sub(&item.fanout)?;
+                    if created {
+                        #[cfg(unix)]
+                        if let Some(policy) = sharing {
+                            fan.adjust_directory_mode(|mode| policy.mode(mode, true))?;
+                        }
+                        any_fanout_created = true;
+                    }
+                    entry.insert(fan);
+                } else if created {
+                    any_fanout_created = true;
+                }
+            }
+        }
+
+        // Phase 1: write + compress + set_read_only all temporary files in this
+        // chunk into the page cache before issuing `file.sync_all()`.
+        let mut written: Vec<WrittenTemp> = Vec::with_capacity(chunk.len());
+        for item in chunk {
+            let fan = fanouts
+                .get(&item.fanout)
+                .ok_or_else(|| Error::UnsupportedCapability("missing fan-out directory handle"))?;
+            match write_temporary_unsynced(
+                fan,
+                item.kind,
+                item.data,
+                sharing,
+                &mut deflate,
+                &mut scratch,
+            ) {
+                Ok((temporary, file)) => written.push(WrittenTemp {
+                    id: item.id,
+                    fanout: item.fanout,
+                    name: item.name.clone(),
+                    temporary,
+                    file: Some(file),
+                }),
+                Err(error) => {
+                    cleanup_temps(&mut written, &fanouts);
+                    return Err(error);
+                }
+            }
+        }
+
+        // Phase 2: sync every temporary file in the chunk before publishing.
+        let sync_result = sync_files_batch(&written, allow_parallel && written.len() >= 2);
+        // Close all temporary file handles promptly once synced.
+        for temp in &mut written {
+            temp.file.take();
+        }
+        if let Err(error) = sync_result {
+            cleanup_temps(&mut written, &fanouts);
+            return Err(error);
+        }
+
+        // Phase 3: publish every temporary file via hard_link / rename_noreplace
+        // and unlink our temporary file. On any error, clean up remaining temps.
+        for index in 0..written.len() {
+            let fan = fanouts
+                .get(&written[index].fanout)
+                .ok_or_else(|| Error::UnsupportedCapability("missing fan-out directory handle"))?;
+            let published = publish(
+                fan,
+                &written[index].temporary,
+                &written[index].name,
+                &written[index].id,
+            );
+            let removed = match fan.unlink(&written[index].temporary) {
+                Err(Error::Io(error)) if error.kind() != std::io::ErrorKind::NotFound => {
+                    Err(Error::Io(error))
+                }
+                _ => Ok(()),
+            };
+            if let Err(error) = published.and(removed) {
+                cleanup_temps(&mut written[index + 1..], &fanouts);
+                return Err(error);
+            }
+            touched_fanouts.insert(written[index].fanout);
+            published_items.push((written[index].fanout, written[index].id));
+        }
+    }
+
+    // Phase 4: sync all distinct touched fan-out directories (each ONCE) and
+    // `objects/` (AT MOST ONCE if any fan-out directory was newly created).
+    let mut dirs_to_sync: Vec<(bool, Anchor)> = Vec::new();
+    if any_fanout_created {
+        dirs_to_sync.push((true, objects.clone()));
+    }
+    let touched_list: Vec<[u8; 2]> = touched_fanouts.into_iter().collect();
+    for fan_chunk in touched_list.chunks(BATCH_CHUNK_SIZE) {
+        for &fanout in fan_chunk {
+            let fan = match fanouts.get(&fanout) {
+                Some(fan) => fan.clone(),
+                None => objects.sub(&fanout)?,
+            };
+            dirs_to_sync.push((false, fan));
+        }
+        sync_dirs_batch(&dirs_to_sync, allow_parallel && dirs_to_sync.len() >= 2)?;
+        dirs_to_sync.clear();
+    }
+    if !dirs_to_sync.is_empty() {
+        sync_dirs_batch(&dirs_to_sync, allow_parallel && dirs_to_sync.len() >= 2)?;
+    }
+
+    // Phase 5: confirm every newly published object is still reachable from
+    // `common` at the held fan-out directory.
+    for (fanout, id) in published_items {
+        if let Some(fan) = fanouts.get(&fanout) {
+            same_entry(common, fan, &id)?;
+        } else {
+            let fan = objects.sub(&fanout)?;
+            same_entry(common, &fan, &id)?;
+        }
+    }
+    Ok(())
+}
+
+struct WrittenTemp {
+    id: ObjectId,
+    fanout: [u8; 2],
+    name: Vec<u8>,
+    temporary: Vec<u8>,
+    file: Option<File>,
+}
+
+fn sync_files_batch(items: &[WrittenTemp], parallel: bool) -> Result<(), Error> {
+    if !parallel || items.len() < 2 {
+        for item in items {
+            if let Some(file) = item.file.as_ref() {
+                observe_io("obj-file-sync", 1);
+                file.sync_all()?;
+            }
+        }
+        return Ok(());
+    }
+    let workers = items.len().min(BATCH_SYNC_WORKERS);
+    let next = AtomicUsize::new(0);
+    let run_worker = || -> Result<(), Error> {
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= items.len() {
+                return Ok(());
+            }
+            if let Some(file) = items[index].file.as_ref() {
+                observe_io("obj-file-sync", 1);
+                file.sync_all()?;
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                handles.push(handle);
+            }
+        }
+        let mut first_err = run_worker().err();
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    if first_err.is_none() {
+                        first_err = Some(error);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err =
+                            Some(Error::UnsupportedCapability("object sync worker panicked"));
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    })
+}
+
+fn sync_dirs_batch(dirs: &[(bool, Anchor)], parallel: bool) -> Result<(), Error> {
+    let sync_one = |(is_objects, dir): &(bool, Anchor)| -> Result<(), Error> {
+        observe_io(
+            if *is_objects {
+                "obj-objects-sync"
+            } else {
+                "obj-fan-sync"
+            },
+            1,
+        );
+        dir.sync()
+    };
+    if !parallel || dirs.len() < 2 {
+        for entry in dirs {
+            sync_one(entry)?;
+        }
+        return Ok(());
+    }
+    let workers = dirs.len().min(BATCH_SYNC_WORKERS);
+    let next = AtomicUsize::new(0);
+    let run_worker = || -> Result<(), Error> {
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= dirs.len() {
+                return Ok(());
+            }
+            sync_one(&dirs[index])?;
+        }
+    };
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                handles.push(handle);
+            }
+        }
+        let mut first_err = run_worker().err();
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    if first_err.is_none() {
+                        first_err = Some(error);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(Error::UnsupportedCapability(
+                            "directory sync worker panicked",
+                        ));
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    })
 }
 
 /// Materialize an object whose ID and bytes were verified in quarantine.
@@ -126,6 +548,7 @@ fn install_loose(
         if let Some(policy) = sharing {
             fan.adjust_directory_mode(|mode| policy.mode(mode, true))?;
         }
+        observe_io("obj-objects-sync", 1);
         objects.sync()?;
     }
     let temporary = write_temporary(&fan, kind, data, sharing)?;
@@ -140,6 +563,7 @@ fn install_loose(
     };
     published?;
     removed?;
+    observe_io("obj-fan-sync", 1);
     fan.sync()?;
     same_entry(common, &fan, &id)?;
     Ok(id)
@@ -202,8 +626,13 @@ pub(crate) fn hash_object(
 }
 /// `(xx, rest)` of a loose object's name.
 fn loose_names(id: &ObjectId) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let (fanout, name) = loose_names_bytes(id)?;
+    Ok((fanout.to_vec(), name))
+}
+
+fn loose_names_bytes(id: &ObjectId) -> Result<([u8; 2], Vec<u8>), Error> {
     let hex = id.oid().to_hex()?;
-    Ok((hex[..2].to_vec(), hex[2..].to_vec()))
+    Ok(([hex[0], hex[1]], hex[2..].to_vec()))
 }
 
 fn loose_rel(id: &ObjectId) -> Result<Vec<u8>, Error> {
@@ -220,6 +649,7 @@ pub(super) fn existing_loose(objects: &Anchor, id: &ObjectId) -> Result<bool, Er
         Some(meta) if matches!(meta.kind, Kind::File { .. }) => {
             // Another writer may have published it without syncing yet.
             sync_read_only(&verify_loose_object(objects, &rel, id)?)?;
+            observe_io("obj-fan-sync", 1);
             objects.sub(&loose_names(id)?.0)?.sync()?;
             Ok(true)
         }
@@ -252,6 +682,7 @@ fn same_entry(common: &Anchor, fan: &Anchor, id: &ObjectId) -> Result<(), Error>
 /// read-only), so, as before this change, durability there relies on the
 /// writer that created it.
 pub(crate) fn sync_read_only(file: &File) -> Result<(), Error> {
+    observe_io("obj-file-sync", 1);
     #[cfg(unix)]
     file.sync_all()?;
     #[cfg(not(unix))]
@@ -448,8 +879,31 @@ fn write_temporary(
     data: &[u8],
     sharing: Option<Sharing>,
 ) -> Result<Vec<u8>, Error> {
+    let mut deflate = Deflate::new(1, true, 15);
+    let mut output = vec![0; 64 * 1024];
+    let (name, file) =
+        write_temporary_unsynced(fan, kind, data, sharing, &mut deflate, &mut output)?;
+    observe_io("obj-file-sync", 1);
+    if let Err(error) = file.sync_all() {
+        let _ = fan.unlink(&name);
+        return Err(error.into());
+    }
+    Ok(name)
+}
+
+/// Create and write a read-only temporary object file using caller-owned
+/// compression state; the caller must sync the returned `File` before publish.
+fn write_temporary_unsynced(
+    fan: &Anchor,
+    kind: ObjectKind,
+    data: &[u8],
+    sharing: Option<Sharing>,
+    deflate: &mut Deflate,
+    output: &mut [u8],
+) -> Result<(Vec<u8>, File), Error> {
+    observe_io("obj-write-temp", 1);
     let mut attempts = 0;
-    let (name, file) = loop {
+    let (name, mut file) = loop {
         let name = format!("tmp_obj_{}", unique_suffix()).into_bytes();
         #[cfg(unix)]
         let initial = sharing.map_or(0o644, |policy| policy.mode(0o644, false) & 0o644);
@@ -462,18 +916,18 @@ fn write_temporary(
         }
     };
     let result = (|| -> Result<(), Error> {
-        let mut file = file;
         let header = object_header(kind, data.len()).encode()?;
-        compress_object(&mut file, &header, data)?;
+        deflate.reset();
+        compress_with(&mut file, &header, data, deflate, output)?;
         set_read_only(&file, sharing)?;
-        file.sync_all()?;
         Ok(())
     })();
     if let Err(error) = result {
+        drop(file);
         let _ = fan.unlink(&name);
         return Err(error);
     }
-    Ok(name)
+    Ok((name, file))
 }
 
 pub(crate) fn compress_object(
@@ -492,6 +946,16 @@ pub(crate) fn compress_at(
 ) -> Result<(), Error> {
     let mut deflate = Deflate::new(level.into(), true, 15);
     let mut output = vec![0; 64 * 1024];
+    compress_with(file, header, data, &mut deflate, &mut output)
+}
+
+fn compress_with(
+    file: &mut impl Write,
+    header: &[u8],
+    data: &[u8],
+    deflate: &mut Deflate,
+    output: &mut [u8],
+) -> Result<(), Error> {
     for (mut input, flush) in [
         (header, DeflateFlush::NoFlush),
         (data, DeflateFlush::Finish),
@@ -500,7 +964,7 @@ pub(crate) fn compress_at(
             let before_in = deflate.total_in();
             let before_out = deflate.total_out();
             let status = deflate
-                .compress(input, &mut output, flush)
+                .compress(input, output, flush)
                 .map_err(|error| store_corrupt(error.as_str()))?;
             let read = (deflate.total_in() - before_in) as usize;
             let written = (deflate.total_out() - before_out) as usize;
