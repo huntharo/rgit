@@ -69,7 +69,6 @@ impl<'a> DirCache<'a> {
 
     /// Resolve `directory` while revalidating every cached ancestor edge with
     /// a no-follow `lstat` relative to its verified parent.
-    #[cfg(test)]
     pub(crate) fn get(&mut self, directory: &[u8]) -> Result<Anchor, Error> {
         let result = self.resolve(directory);
         if let Err(Error::Io(error)) = &result
@@ -144,7 +143,6 @@ impl<'a> DirCache<'a> {
         ))
     }
 
-    #[cfg(test)]
     fn resolve(&mut self, directory: &[u8]) -> Result<Anchor, Error> {
         let mut start = 0;
         let mut used = 0;
