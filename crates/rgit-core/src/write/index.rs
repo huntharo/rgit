@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 mod large;
 use std::io::Read;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::conversion::{Config as ConversionConfig, Conversion, has_crlf};
 use crate::inspection::{IndexState, Stat, StoredEntry, Time};
@@ -35,6 +36,10 @@ use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 const SINGLE_BLOB_CACHE_LIMIT: usize = 4 * 1024 * 1024;
 /// Maximum total bytes cached across a staging batch before falling back to re-read.
 const TOTAL_BLOB_CACHE_LIMIT: usize = 16 * 1024 * 1024;
+/// Minimum candidate count before spawning bounded verification workers.
+const PARALLEL_ADD_THRESHOLD: usize = 512;
+/// Upper bound on concurrent workers during `prepare_add` verification.
+const PARALLEL_ADD_MAX_WORKERS: usize = 4;
 
 #[cfg(debug_assertions)]
 fn observe_io(operation: &str, work: usize) {
@@ -74,56 +79,63 @@ impl<'a> WorktreeDirs<'a> {
         }
     }
 
-    fn get(&mut self, dir: &[u8]) -> Result<Anchor, Error> {
+    #[cfg(unix)]
+    fn get_held(&mut self, dir: &[u8]) -> Result<crate::fsx::HeldAnchor<'_>, Error> {
+        if dir.is_empty() {
+            return Ok(crate::fsx::HeldAnchor::Borrowed(self.root));
+        }
+        // Under active failpoints (e.g. `add.before-leaf-open:pause` in
+        // ancestor-swap tests), revalidate every ancestor edge on every lookup.
+        if super::object::failpoint_active() {
+            return self.cache.get(dir).map(crate::fsx::HeldAnchor::Owned);
+        }
+        self.cache.get_held(dir)
+    }
+
+    #[cfg(not(unix))]
+    fn get_held(&mut self, dir: &[u8]) -> Result<Anchor, Error> {
         if dir.is_empty() {
             return Ok(self.root.clone());
         }
-        #[cfg(unix)]
-        {
-            self.cache.get(dir)
+        // Under active failpoints (e.g. `add.before-leaf-open:pause` in
+        // adversarial ancestor-swap tests), do not retain child directory
+        // handles on Windows because NTFS denies renaming an ancestor
+        // directory (`ERROR_ACCESS_DENIED`) while a descendant handle is open.
+        if super::object::failpoint_active() {
+            return self.root.sub(dir);
         }
-        #[cfg(not(unix))]
+        if let Some(index) = self
+            .cache
+            .iter()
+            .rposition(|(key, _)| key.as_slice() == dir)
         {
-            // Under active failpoints (e.g. `add.before-leaf-open:pause` in
-            // adversarial ancestor-swap tests), do not retain child directory
-            // handles on Windows because NTFS denies renaming an ancestor
-            // directory (`ERROR_ACCESS_DENIED`) while a descendant handle is open.
-            if super::object::failpoint_active() {
-                return self.root.sub(dir);
+            if index + 1 != self.cache.len() {
+                let entry = self.cache.remove(index);
+                self.cache.push(entry);
             }
-            if let Some(index) = self
-                .cache
-                .iter()
-                .rposition(|(key, _)| key.as_slice() == dir)
-            {
-                if index + 1 != self.cache.len() {
-                    let entry = self.cache.remove(index);
-                    self.cache.push(entry);
-                }
-                if let Some((_, anchor)) = self.cache.last() {
-                    return Ok(anchor.clone());
-                }
+            if let Some((_, anchor)) = self.cache.last() {
+                return Ok(anchor.clone());
             }
-            let anchor = self.root.sub(dir)?;
-            if self.cache.len() >= NON_UNIX_DIR_CACHE_CAPACITY {
-                self.cache.remove(0);
-            }
-            self.cache.push((dir.to_vec(), anchor.clone()));
-            Ok(anchor)
         }
+        let anchor = self.root.sub(dir)?;
+        if self.cache.len() >= NON_UNIX_DIR_CACHE_CAPACITY {
+            self.cache.remove(0);
+        }
+        self.cache.push((dir.to_vec(), anchor.clone()));
+        Ok(anchor)
     }
 
     fn open_read(&mut self, path: &[u8]) -> Result<(fs::File, Meta), Error> {
         match split_parent_leaf(path) {
             (b"", leaf) => self.root.open_read(leaf),
-            (parent, leaf) => self.get(parent)?.open_read(leaf),
+            (parent, leaf) => self.get_held(parent)?.open_read(leaf),
         }
     }
 
     fn read_link(&mut self, path: &[u8]) -> Result<Vec<u8>, Error> {
         match split_parent_leaf(path) {
             (b"", leaf) => self.root.read_link(leaf),
-            (parent, leaf) => self.get(parent)?.read_link(leaf),
+            (parent, leaf) => self.get_held(parent)?.read_link(leaf),
         }
     }
 }
@@ -864,7 +876,8 @@ impl Repository {
                 }
             }
         }
-        metadata.prescan(wt, pathspecs, &tracked, config.tracked_only)?;
+        let need_ignore = !config.tracked_only || selection.lenient.iter().any(|&flag| flag);
+        metadata.prescan(wt, pathspecs, &tracked, config.tracked_only, need_ignore)?;
 
         // Expand pathspecs into tracked paths to refresh and new paths.
         let mut selected: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -874,6 +887,7 @@ impl Repository {
             wt,
             state: &state,
             tracked: &tracked,
+            tracked_bloom: None,
             config,
             sparse: sparse
                 .map(super::sparse_checkout::SparseWorking::rules)
@@ -920,10 +934,6 @@ impl Repository {
         let mut outcome = AddOutcome::default();
         let mut changes: BTreeMap<Vec<u8>, Change> = BTreeMap::new();
         let big_file_threshold = self.big_file_threshold()?;
-        let mut filter_bytes = 0usize;
-        let mut cached_bytes = 0usize;
-        let mut dirs = WorktreeDirs::new(wt);
-        let mut read_buf = Vec::new();
         let stat_policy = if config.trust_stat_cache
             && snapshot.is_some()
             && !config.renormalize
@@ -939,355 +949,142 @@ impl Repository {
             .as_ref()
             .map(|_| crate::status::apfs::Inspection::new(self, wt, anchors.git, state.modified));
 
-        let candidates = selected
+        let candidates: Vec<(&[u8], bool)> = selected
             .iter()
-            .map(|path| (path, true))
-            .chain(fresh.iter().map(|path| (path, false)));
-        for (path, is_tracked) in candidates {
-            if config.intent_to_add && is_tracked {
-                continue;
-            }
-            let slot = tracked.get(path).copied();
-            let existing_entry = slot
-                .and_then(|s| s.stage0)
-                .map(|position| &state.entries[position]);
-            let conflicted = slot.is_some_and(|s| s.conflicted);
-            let gitlink =
-                existing_entry.is_some_and(|entry| entry.mode == crate::submodule::GITLINK);
-            if gitlink
-                || (!is_tracked && lstat_absent(wt, path)?.is_some_and(|m| m.kind == Kind::Dir))
-            {
-                if config.intent_to_add {
-                    return Err(Error::UnsupportedCapability("intent-to-add gitlink"));
-                }
-                let Some(child) = crate::submodule::open_child(wt, anchors.common, path)? else {
-                    if gitlink && wt.lstat(path)?.is_some() {
-                        // An unpopulated directory has no HEAD to refresh.
-                        continue;
+            .map(|path| (path.as_slice(), true))
+            .chain(fresh.iter().map(|path| (path.as_slice(), false)))
+            .collect();
+        let verify_ctx = VerifyContext {
+            repo: self,
+            anchors,
+            state: &state,
+            tracked: &tracked,
+            metadata: &metadata,
+            config,
+            big_file_threshold,
+            cache_blobs,
+        };
+        let failpoint_active = super::object::failpoint_active();
+        let allow_parallel = candidates.len() >= PARALLEL_ADD_THRESHOLD
+            && !failpoint_active
+            && !config.intent_to_add
+            && stat_policy.is_none()
+            && !crate::filter::enabled();
+        let workers = if allow_parallel {
+            std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(PARALLEL_ADD_MAX_WORKERS)
+        } else {
+            1
+        };
+        if workers > 1 {
+            let chunks = partition_by_directory(&candidates, workers);
+            if chunks.len() > 1 {
+                observe_io("add-parallel-workers", chunks.len());
+                let earliest_err = AtomicUsize::new(usize::MAX);
+                let io_scope = crate::fsx::current_io_scope();
+                let outputs: Vec<Result<WorkerOutput, Error>> = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(chunks.len() - 1);
+                    for (chunk_idx, chunk) in chunks.iter().enumerate().skip(1) {
+                        let scope_clone = io_scope.clone();
+                        let earliest_ref = &earliest_err;
+                        let ctx_ref = &verify_ctx;
+                        handles.push(scope.spawn(move || {
+                            let _io_guard = crate::fsx::enter_io_scope(scope_clone);
+                            let res = verify_candidates_chunk(
+                                ctx_ref,
+                                chunk,
+                                None,
+                                #[cfg(target_os = "macos")]
+                                None,
+                                Some((chunk_idx, earliest_ref)),
+                            );
+                            if res.is_err() {
+                                earliest_ref.fetch_min(chunk_idx, Ordering::Relaxed);
+                            }
+                            res
+                        }));
                     }
-                    return Err(refuse(AddRefusal::Submodule(path.clone())));
-                };
-                let id = child
-                    .inner
-                    .head_id()?
-                    .map(ObjectId::from)
-                    .ok_or_else(|| refuse(AddRefusal::NestedRepository(path.clone())))?;
-                if child.object_hash() != state.hash {
-                    return Err(Error::UnsupportedCapability(
-                        "gitlink object format mismatch",
-                    ));
-                }
-                if !gitlink {
-                    outcome.embedded.push(path.clone());
-                }
-                changes.insert(
-                    path.clone(),
-                    Change::Stage {
-                        mode: crate::submodule::GITLINK,
-                        id,
-                        stat: Stat::default(),
-                        symlink: false,
-                        conversion: Conversion::IDENTITY,
-                        keep_crlf: false,
-                        filtered: None,
-                        cached: None,
-                        stream: false,
-                        needs_blob: false,
-                    },
-                );
-                continue;
-            }
-            let probe = probe_path(&mut dirs, path, is_tracked)?;
-            let Some((kind, before)) = probe else {
-                changes.insert(path.clone(), Change::Remove);
-                continue;
-            };
-            let symlink = kind == DiskKind::Symlink;
-            let existing_mode = existing_entry.map(|entry| entry.mode);
-            // Link emulation changes the index mode, never the way we
-            // open the on-disk entry. Read plain target text without filters.
-            let link_mode = symlink || (!config.symlinks && existing_mode == Some(0o120000));
-            let index_mode = |executable| {
-                if link_mode {
-                    0o120000
-                } else {
-                    match config.chmod {
-                        Some(true) => 0o100755,
-                        Some(false) => 0o100644,
-                        None => file_mode(config, existing_mode, executable),
-                    }
-                }
-            };
-            if config.intent_to_add {
-                let executable = matches!(before.kind, Kind::File { executable: true });
-                changes.insert(
-                    path.clone(),
-                    Change::Stage {
-                        mode: index_mode(executable),
-                        id: super::hash_object(state.hash, ObjectKind::Blob, &[])?,
-                        stat: Stat::default(),
-                        symlink,
-                        conversion: Conversion::IDENTITY,
-                        keep_crlf: false,
-                        filtered: None,
-                        cached: Some(Vec::new()),
-                        stream: false,
-                        needs_blob: true,
-                    },
-                );
-                continue;
-            }
-            let mut attributes = BTreeMap::new();
-            let conversion = if link_mode {
-                Conversion::IDENTITY
-            } else {
-                attributes = metadata.attributes(path)?;
-                let attr = attributes.get(b"filter".as_slice());
-                if !crate::filter::enabled()
-                    && matches!(attr, Some(Attribute::Set | Attribute::Value(_)))
-                {
-                    return Err(refuse(AddRefusal::Conversion {
-                        path: path.clone(),
-                        reason: "a filter driver",
-                    }));
-                }
-                Conversion::new(config.conversion, &attributes)?
-            };
-            let has_filter = attributes.contains_key(b"filter".as_slice());
-            // Opt-in stat-cache trust (`rgit.trustStatCache=true`): skip reading
-            // provably unchanged, non-racy stage-0 tracked files.
-            if is_tracked
-                && !conflicted
-                && !conversion.active()
-                && !has_filter
-                && let (Some(policy), Some(entry)) = (&stat_policy, existing_entry)
-                && policy.unchanged(entry, &before)
-            {
-                #[cfg(target_os = "macos")]
-                let stat_safe = apfs_guard.as_mut().is_some_and(|apfs| {
-                    let row = crate::store::index::EntryRef {
-                        path: &entry.path,
-                        mode: entry.mode,
-                        id: entry.id,
-                        stage: entry.stage,
-                        assume_valid: entry.assume_valid,
-                        skip_worktree: entry.skip_worktree,
-                        intent_to_add: entry.intent_to_add,
-                        stat: entry.stat,
-                    };
-                    apfs.unchanged(row, config.filemode) || apfs.permits_stat_trust(row)
-                });
-                #[cfg(not(target_os = "macos"))]
-                let stat_safe = true;
-                if stat_safe {
-                    continue;
-                }
-            }
-            if !symlink
-                && !config.resolved
-                && !conversion.active()
-                && !has_filter
-                && before.len > big_file_threshold as u64
-            {
-                let (id, stat, executable) = large::preflight(wt, path, before, state.hash)?;
-                let mode = index_mode(executable);
-                if is_tracked
-                    && !conflicted
-                    && let Some(entry) = existing_entry
-                    && !entry.intent_to_add
-                    && entry.id == id
-                    && entry.mode == mode
-                {
-                    if entry.stat != stat {
-                        changes.insert(path.clone(), Change::RefreshStat { stat });
-                    }
-                    continue;
-                }
-                let needs_blob = !existing_entry
-                    .is_some_and(|entry| !conflicted && !entry.intent_to_add && entry.id == id);
-                changes.insert(
-                    path.clone(),
-                    Change::Stage {
-                        mode,
-                        id,
-                        stat,
-                        symlink,
-                        conversion,
-                        keep_crlf: false,
-                        filtered: None,
-                        cached: None,
-                        stream: true,
-                        needs_blob,
-                    },
-                );
-                continue;
-            }
-            let (stat, executable) =
-                match read_worktree_into(&mut dirs, path, before, symlink, &mut read_buf) {
-                    Err(Error::Io(error))
-                        if config.ignore_errors
-                            && error.kind() == std::io::ErrorKind::PermissionDenied =>
-                    {
-                        outcome.skipped.push((path.clone(), error.to_string()));
-                        continue;
-                    }
-                    result => result?,
-                };
-            if config.resolved && !link_mode {
-                let width = match attributes.get(b"conflict-marker-size".as_slice()) {
-                    Some(Attribute::Value(value)) => std::str::from_utf8(value)
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .filter(|n| (1..=1024).contains(n))
-                        .unwrap_or(7),
-                    _ => 7,
-                };
-                if super::rerere::has_marker(&read_buf, width) {
-                    return Err(refuse(AddRefusal::Unresolved(path.clone())));
-                }
-            }
-            let mode = index_mode(executable);
-            // Fast path: no conversion and no filter driver — hash the reused
-            // scratch buffer directly without allocating for unchanged files.
-            if !conversion.active() && !has_filter {
-                observe_io("add-blob-hash", 1);
-                let id = super::hash_object(state.hash, ObjectKind::Blob, &read_buf)?;
-                if is_tracked
-                    && !conflicted
-                    && let Some(entry) = existing_entry
-                    && !entry.intent_to_add
-                    && entry.id == id
-                    && entry.mode == mode
-                {
-                    if entry.stat != stat {
-                        changes.insert(path.clone(), Change::RefreshStat { stat });
-                    }
-                    continue;
-                }
-                let needs_blob = !existing_entry
-                    .is_some_and(|entry| !conflicted && !entry.intent_to_add && entry.id == id);
-                let cached = if needs_blob
-                    && cache_blobs
-                    && read_buf.len() <= SINGLE_BLOB_CACHE_LIMIT
-                    && cached_bytes.saturating_add(read_buf.len()) <= TOTAL_BLOB_CACHE_LIMIT
-                {
-                    cached_bytes += read_buf.len();
-                    Some(read_buf.clone())
-                } else {
-                    None
-                };
-                changes.insert(
-                    path.clone(),
-                    Change::Stage {
-                        mode,
-                        id,
-                        stat,
-                        symlink,
-                        conversion,
-                        keep_crlf: false,
-                        filtered: None,
-                        cached,
-                        stream: false,
-                        needs_blob,
-                    },
-                );
-                continue;
-            }
-            let data = read_buf.clone();
-            let output = crate::filter::clean(
-                &self.inner,
-                attributes.get(b"filter".as_slice()),
-                path,
-                &data,
-            )?;
-            let (data, filter_input) = match output {
-                Some(output) if output != data => {
-                    let input = super::hash_object(state.hash, ObjectKind::Blob, &data)?;
-                    (output, Some(input))
-                }
-                _ => (data, None),
-            };
-            let decoded = conversion.encoding.decode(data)?;
-            let mut keep_crlf = false;
-            if !config.renormalize
-                && conversion.automatic_crlf(&decoded)
-                && let Some(entry) = existing_entry
-                && !entry.intent_to_add
-                && entry.mode & 0o170000 == 0o100000
-            {
-                let object = self.read_object_at(anchors.common, entry.id)?;
-                if object.kind != rgit_kernel::oid::ObjectKind::Blob {
-                    return Err(crate::inspection::store_corrupt(
-                        "index conversion object is not a blob",
-                    ));
-                }
-                keep_crlf = has_crlf(&object.data);
-            }
-            let (canonical, warning) = conversion.clean(decoded, keep_crlf, true)?;
-            if let Some(warning) = warning {
-                outcome.warnings.push((path.clone(), warning));
-            }
-            observe_io("add-blob-hash", 1);
-            let id = super::hash_object(state.hash, ObjectKind::Blob, &canonical)?;
-            if is_tracked
-                && !conflicted
-                && let Some(entry) = existing_entry
-                && !entry.intent_to_add
-                && entry.id == id
-                && entry.mode == mode
-            {
-                if entry.stat != stat {
-                    changes.insert(path.clone(), Change::RefreshStat { stat });
-                }
-                continue;
-            }
-            let needs_blob = !existing_entry
-                .is_some_and(|entry| !conflicted && !entry.intent_to_add && entry.id == id);
-            let (filtered, cached) = match filter_input {
-                Some(input) => {
-                    filter_bytes = filter_bytes.saturating_add(canonical.len());
-                    (
-                        Some(FilteredBlob {
-                            input,
-                            output: canonical,
-                        }),
+                    let first = verify_candidates_chunk(
+                        &verify_ctx,
+                        chunks[0],
                         None,
-                    )
+                        #[cfg(target_os = "macos")]
+                        None,
+                        Some((0, &earliest_err)),
+                    );
+                    if first.is_err() {
+                        earliest_err.fetch_min(0, Ordering::Relaxed);
+                    }
+                    let mut results = Vec::with_capacity(chunks.len());
+                    results.push(first);
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(res) => results.push(res),
+                            Err(_) => results.push(Err(Error::UnsupportedCapability(
+                                "add verification worker panicked",
+                            ))),
+                        }
+                    }
+                    results
+                });
+                let mut filter_bytes = 0usize;
+                let mut cached_bytes = 0usize;
+                for result in outputs {
+                    let worker = result?;
+                    filter_bytes = filter_bytes.saturating_add(worker.filter_bytes);
+                    if filter_bytes > crate::filter::OUTPUT_LIMIT {
+                        return Err(Error::UnsupportedCapability(
+                            "staged filter output exceeds byte limit",
+                        ));
+                    }
+                    outcome.embedded.extend(worker.embedded);
+                    outcome.skipped.extend(worker.skipped);
+                    outcome.warnings.extend(worker.warnings);
+                    for (path, mut change) in worker.changes {
+                        if let Change::Stage { cached, .. } = &mut change
+                            && let Some(bytes) = cached.as_ref()
+                        {
+                            if cached_bytes.saturating_add(bytes.len()) <= TOTAL_BLOB_CACHE_LIMIT {
+                                cached_bytes += bytes.len();
+                            } else {
+                                *cached = None;
+                            }
+                        }
+                        changes.insert(path, change);
+                    }
                 }
-                None => {
-                    let cached = if needs_blob
-                        && cache_blobs
-                        && canonical.len() <= SINGLE_BLOB_CACHE_LIMIT
-                        && cached_bytes.saturating_add(canonical.len()) <= TOTAL_BLOB_CACHE_LIMIT
-                    {
-                        cached_bytes += canonical.len();
-                        Some(canonical)
-                    } else {
-                        None
-                    };
-                    (None, cached)
+            } else {
+                let worker = verify_candidates_chunk(
+                    &verify_ctx,
+                    &candidates,
+                    stat_policy.as_ref(),
+                    #[cfg(target_os = "macos")]
+                    apfs_guard.as_mut(),
+                    None,
+                )?;
+                outcome.embedded = worker.embedded;
+                outcome.skipped = worker.skipped;
+                outcome.warnings = worker.warnings;
+                for (path, change) in worker.changes {
+                    changes.insert(path, change);
                 }
-            };
-            if filter_bytes > crate::filter::OUTPUT_LIMIT {
-                return Err(Error::UnsupportedCapability(
-                    "staged filter output exceeds byte limit",
-                ));
             }
-            changes.insert(
-                path.clone(),
-                Change::Stage {
-                    mode,
-                    id,
-                    stat,
-                    symlink,
-                    conversion,
-                    keep_crlf,
-                    filtered,
-                    cached,
-                    stream: false,
-                    needs_blob,
-                },
-            );
+        } else {
+            let worker = verify_candidates_chunk(
+                &verify_ctx,
+                &candidates,
+                stat_policy.as_ref(),
+                #[cfg(target_os = "macos")]
+                apfs_guard.as_mut(),
+                None,
+            )?;
+            outcome.embedded = worker.embedded;
+            outcome.skipped = worker.skipped;
+            outcome.warnings = worker.warnings;
+            for (path, change) in worker.changes {
+                changes.insert(path, change);
+            }
         }
 
         // Directory/file replacement, as `git add` does with OK_TO_REPLACE.
@@ -1705,11 +1502,878 @@ fn check_spelling(
     Ok(())
 }
 
+/// Shared read-only context passed to candidate verification workers.
+struct VerifyContext<'a> {
+    repo: &'a Repository,
+    anchors: &'a AddAnchors<'a>,
+    state: &'a IndexState,
+    tracked: &'a BTreeMap<Vec<u8>, Tracked>,
+    metadata: &'a MetadataSnapshot,
+    config: AddConfig,
+    big_file_threshold: usize,
+    cache_blobs: bool,
+}
+
+#[derive(Default)]
+struct WorkerOutput {
+    changes: Vec<(Vec<u8>, Change)>,
+    embedded: Vec<Vec<u8>>,
+    skipped: Vec<(Vec<u8>, String)>,
+    warnings: Vec<(Vec<u8>, &'static str)>,
+    filter_bytes: usize,
+}
+
+/// Partition sorted candidates across up to `workers` contiguous chunks,
+/// preferring parent-directory boundaries so each worker's `WorktreeDirs`
+/// cache stays hot and directory opens scale with unique directories.
+fn partition_by_directory<'a>(
+    candidates: &'a [(&'a [u8], bool)],
+    workers: usize,
+) -> Vec<&'a [(&'a [u8], bool)]> {
+    let total = candidates.len();
+    if workers <= 1 || total <= 1 {
+        return vec![candidates];
+    }
+    let chunk_target = total / workers;
+    if chunk_target == 0 {
+        return vec![candidates];
+    }
+    let mut chunks = Vec::with_capacity(workers);
+    let mut start = 0usize;
+    for slot in 1..workers {
+        let target = slot * total / workers;
+        if target <= start || target >= total {
+            continue;
+        }
+        // Search forward then backward within half a chunk for a directory
+        // (or tracked/untracked phase) boundary; fall back to `target` for
+        // single flat directories so parallelism is never lost.
+        let max_shift = (chunk_target / 2).max(1);
+        let max_fwd = (target + max_shift).min(total - 1);
+        let min_bwd = target.saturating_sub(max_shift).max(start + 1);
+        let is_boundary = |idx: usize| -> bool {
+            let (prev_path, prev_tracked) = candidates[idx - 1];
+            let (curr_path, curr_tracked) = candidates[idx];
+            prev_tracked != curr_tracked
+                || split_parent_leaf(prev_path).0 != split_parent_leaf(curr_path).0
+        };
+        let mut split = None;
+        for idx in target..=max_fwd {
+            if is_boundary(idx) {
+                split = Some(idx);
+                break;
+            }
+        }
+        if split.is_none() {
+            for idx in (min_bwd..target).rev() {
+                if is_boundary(idx) {
+                    split = Some(idx);
+                    break;
+                }
+            }
+        }
+        let cut = split.unwrap_or(target);
+        if cut > start && cut < total {
+            chunks.push(&candidates[start..cut]);
+            start = cut;
+        }
+    }
+    if start < total {
+        chunks.push(&candidates[start..]);
+    }
+    chunks
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_gitlink(
+    wt: &Anchor,
+    common: &Anchor,
+    hash: crate::store::HashKind,
+    config: AddConfig,
+    path: &[u8],
+    gitlink: bool,
+    output: &mut WorkerOutput,
+) -> Result<(), Error> {
+    if config.intent_to_add {
+        return Err(Error::UnsupportedCapability("intent-to-add gitlink"));
+    }
+    let Some(child) = crate::submodule::open_child(wt, common, path)? else {
+        if gitlink && wt.lstat(path)?.is_some() {
+            // An unpopulated directory has no HEAD to refresh.
+            return Ok(());
+        }
+        return Err(refuse(AddRefusal::Submodule(path.to_vec())));
+    };
+    let id = child
+        .inner
+        .head_id()?
+        .map(ObjectId::from)
+        .ok_or_else(|| refuse(AddRefusal::NestedRepository(path.to_vec())))?;
+    if child.object_hash() != hash {
+        return Err(Error::UnsupportedCapability(
+            "gitlink object format mismatch",
+        ));
+    }
+    if !gitlink {
+        output.embedded.push(path.to_vec());
+    }
+    output.changes.push((
+        path.to_vec(),
+        Change::Stage {
+            mode: crate::submodule::GITLINK,
+            id,
+            stat: Stat::default(),
+            symlink: false,
+            conversion: Conversion::IDENTITY,
+            keep_crlf: false,
+            filtered: None,
+            cached: None,
+            stream: false,
+            needs_blob: false,
+        },
+    ));
+    Ok(())
+}
+
+enum OpenedCandidate {
+    File(fs::File, Meta),
+    Symlink(Meta),
+    UntrackedDir,
+    Vanished,
+    Skipped(String),
+}
+
+/// Open a candidate regular file directly through its held parent directory
+/// descriptor (`O_NOFOLLOW | O_NONBLOCK`), avoiding a pre-open `lstat`.
+/// Falls back to an explicit ancestor walk only on error paths.
+fn open_candidate_direct(
+    dirs: &mut WorktreeDirs<'_>,
+    path: &[u8],
+    tracked: bool,
+    expect_symlink: bool,
+    ignore_errors: bool,
+) -> Result<OpenedCandidate, Error> {
+    let vanished = || -> Result<OpenedCandidate, Error> {
+        if tracked {
+            Ok(OpenedCandidate::Vanished)
+        } else {
+            Err(refuse(AddRefusal::ChangedWhileReading(path.to_vec())))
+        }
+    };
+    let (parent, leaf) = split_parent_leaf(path);
+    if !leaf.is_empty()
+        && let Ok(dir) = dirs.get_held(parent)
+    {
+        if expect_symlink {
+            return match lstat_absent(&dir, leaf)? {
+                None => vanished(),
+                Some(meta) => match meta.kind {
+                    Kind::Symlink => Ok(OpenedCandidate::Symlink(meta)),
+                    Kind::Dir => {
+                        if tracked {
+                            Ok(OpenedCandidate::Vanished)
+                        } else {
+                            Ok(OpenedCandidate::UntrackedDir)
+                        }
+                    }
+                    Kind::Other => Err(refuse(AddRefusal::SpecialFile(path.to_vec()))),
+                    Kind::File { .. } => match dir.open_regular(leaf) {
+                        Ok(crate::fsx::OpenRegular::File(file, opened)) => {
+                            Ok(OpenedCandidate::File(file, opened))
+                        }
+                        Ok(crate::fsx::OpenRegular::Missing) => vanished(),
+                        Ok(crate::fsx::OpenRegular::Other(other)) => match other.kind {
+                            Kind::Symlink => Ok(OpenedCandidate::Symlink(other)),
+                            Kind::Dir => {
+                                if tracked {
+                                    Ok(OpenedCandidate::Vanished)
+                                } else {
+                                    Ok(OpenedCandidate::UntrackedDir)
+                                }
+                            }
+                            Kind::Other => Err(refuse(AddRefusal::SpecialFile(path.to_vec()))),
+                            Kind::File { .. } => {
+                                Err(refuse(AddRefusal::ChangedWhileReading(path.to_vec())))
+                            }
+                        },
+                        Err(Error::Io(error))
+                            if error.kind() == std::io::ErrorKind::NotADirectory =>
+                        {
+                            vanished()
+                        }
+                        Err(Error::Io(error))
+                            if ignore_errors
+                                && error.kind() == std::io::ErrorKind::PermissionDenied =>
+                        {
+                            Ok(OpenedCandidate::Skipped(error.to_string()))
+                        }
+                        Err(error) => Err(error),
+                    },
+                },
+            };
+        }
+        return match dir.open_regular(leaf) {
+            Ok(crate::fsx::OpenRegular::File(file, opened)) => {
+                Ok(OpenedCandidate::File(file, opened))
+            }
+            Ok(crate::fsx::OpenRegular::Missing) => vanished(),
+            Ok(crate::fsx::OpenRegular::Other(meta)) => match meta.kind {
+                Kind::Symlink => Ok(OpenedCandidate::Symlink(meta)),
+                Kind::Dir => {
+                    if tracked {
+                        Ok(OpenedCandidate::Vanished)
+                    } else {
+                        Ok(OpenedCandidate::UntrackedDir)
+                    }
+                }
+                Kind::Other => Err(refuse(AddRefusal::SpecialFile(path.to_vec()))),
+                Kind::File { .. } => Err(refuse(AddRefusal::ChangedWhileReading(path.to_vec()))),
+            },
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                vanished()
+            }
+            Err(Error::Io(error))
+                if ignore_errors && error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                Ok(OpenedCandidate::Skipped(error.to_string()))
+            }
+            Err(error) => Err(error),
+        };
+    }
+    let parts: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
+    for position in 0..parts.len() {
+        let prefix = parts[..=position].join(&b'/');
+        let Some(meta) = lstat_absent(dirs.root, &prefix)? else {
+            return vanished();
+        };
+        if position + 1 < parts.len() {
+            match meta.kind {
+                Kind::Symlink => return Err(refuse(AddRefusal::BeyondSymlink(path.to_vec()))),
+                Kind::Dir => continue,
+                _ => return vanished(),
+            }
+        }
+        return match meta.kind {
+            Kind::Dir => {
+                if tracked {
+                    Ok(OpenedCandidate::Vanished)
+                } else {
+                    Ok(OpenedCandidate::UntrackedDir)
+                }
+            }
+            Kind::Symlink => Ok(OpenedCandidate::Symlink(meta)),
+            Kind::Other => Err(refuse(AddRefusal::SpecialFile(path.to_vec()))),
+            Kind::File { .. } => match open_regular_with(dirs, path, meta) {
+                Ok(file) => Ok(OpenedCandidate::File(file, meta)),
+                Err(Error::Io(error))
+                    if ignore_errors && error.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    Ok(OpenedCandidate::Skipped(error.to_string()))
+                }
+                Err(error) => Err(error),
+            },
+        };
+    }
+    vanished()
+}
+
+/// Verify and hash one contiguous slice of candidates, producing deterministic
+/// changes/warnings/skipped entries for that slice.
+fn verify_candidates_chunk(
+    ctx: &VerifyContext<'_>,
+    candidates: &[(&[u8], bool)],
+    stat_policy: Option<&AddStatPolicy>,
+    #[cfg(target_os = "macos")] mut apfs_guard: Option<&mut crate::status::apfs::Inspection>,
+    abort_guard: Option<(usize, &AtomicUsize)>,
+) -> Result<WorkerOutput, Error> {
+    let wt = ctx.anchors.worktree;
+    let config = ctx.config;
+    let mut dirs = WorktreeDirs::new(wt);
+    let mut read_buf = Vec::new();
+    let mut cached_bytes = 0usize;
+    let mut output = WorkerOutput::default();
+    let direct_open =
+        !super::object::failpoint_active() && !config.intent_to_add && stat_policy.is_none();
+
+    for &(path, is_tracked) in candidates {
+        if let Some((chunk_idx, earliest_err)) = abort_guard
+            && earliest_err.load(Ordering::Relaxed) < chunk_idx
+        {
+            break;
+        }
+        if config.intent_to_add && is_tracked {
+            continue;
+        }
+        let slot = ctx.tracked.get(path).copied();
+        let existing_entry = slot
+            .and_then(|s| s.stage0)
+            .map(|position| &ctx.state.entries[position]);
+        let conflicted = slot.is_some_and(|s| s.conflicted);
+        let gitlink = existing_entry.is_some_and(|entry| entry.mode == crate::submodule::GITLINK);
+        if gitlink {
+            stage_gitlink(
+                wt,
+                ctx.anchors.common,
+                ctx.state.hash,
+                config,
+                path,
+                true,
+                &mut output,
+            )?;
+            continue;
+        }
+
+        let existing_mode = existing_entry.map(|entry| entry.mode);
+        let (opened_file, before, symlink) = if direct_open {
+            let expect_symlink = config.symlinks && existing_mode == Some(0o120000);
+            match open_candidate_direct(
+                &mut dirs,
+                path,
+                is_tracked,
+                expect_symlink,
+                config.ignore_errors,
+            )? {
+                OpenedCandidate::File(file, meta) => (Some(file), meta, false),
+                OpenedCandidate::Symlink(meta) => (None, meta, true),
+                OpenedCandidate::UntrackedDir => {
+                    stage_gitlink(
+                        wt,
+                        ctx.anchors.common,
+                        ctx.state.hash,
+                        config,
+                        path,
+                        false,
+                        &mut output,
+                    )?;
+                    continue;
+                }
+                OpenedCandidate::Vanished => {
+                    output.changes.push((path.to_vec(), Change::Remove));
+                    continue;
+                }
+                OpenedCandidate::Skipped(reason) => {
+                    output.skipped.push((path.to_vec(), reason));
+                    continue;
+                }
+            }
+        } else {
+            let Some((kind, meta)) = probe_path(&mut dirs, path, is_tracked)? else {
+                output.changes.push((path.to_vec(), Change::Remove));
+                continue;
+            };
+            if kind == DiskKind::Directory {
+                stage_gitlink(
+                    wt,
+                    ctx.anchors.common,
+                    ctx.state.hash,
+                    config,
+                    path,
+                    false,
+                    &mut output,
+                )?;
+                continue;
+            }
+            (None, meta, kind == DiskKind::Symlink)
+        };
+
+        // Link emulation changes the index mode, never the way we
+        // open the on-disk entry. Read plain target text without filters.
+        let link_mode = symlink || (!config.symlinks && existing_mode == Some(0o120000));
+        let index_mode = |executable| {
+            if link_mode {
+                0o120000
+            } else {
+                match config.chmod {
+                    Some(true) => 0o100755,
+                    Some(false) => 0o100644,
+                    None => file_mode(config, existing_mode, executable),
+                }
+            }
+        };
+        if config.intent_to_add {
+            let executable = matches!(before.kind, Kind::File { executable: true });
+            output.changes.push((
+                path.to_vec(),
+                Change::Stage {
+                    mode: index_mode(executable),
+                    id: super::hash_object(ctx.state.hash, ObjectKind::Blob, &[])?,
+                    stat: Stat::default(),
+                    symlink,
+                    conversion: Conversion::IDENTITY,
+                    keep_crlf: false,
+                    filtered: None,
+                    cached: Some(Vec::new()),
+                    stream: false,
+                    needs_blob: true,
+                },
+            ));
+            continue;
+        }
+
+        let mut attributes = BTreeMap::new();
+        let conversion = if link_mode {
+            Conversion::IDENTITY
+        } else {
+            attributes = ctx.metadata.attributes(path)?;
+            let attr = attributes.get(b"filter".as_slice());
+            if !crate::filter::enabled()
+                && matches!(attr, Some(Attribute::Set | Attribute::Value(_)))
+            {
+                return Err(refuse(AddRefusal::Conversion {
+                    path: path.to_vec(),
+                    reason: "a filter driver",
+                }));
+            }
+            Conversion::new(config.conversion, &attributes)?
+        };
+        let has_filter = attributes.contains_key(b"filter".as_slice());
+
+        // Opt-in stat-cache trust (`rgit.trustStatCache=true`): skip reading
+        // provably unchanged, non-racy stage-0 tracked files.
+        if is_tracked
+            && !conflicted
+            && !conversion.active()
+            && !has_filter
+            && let (Some(policy), Some(entry)) = (stat_policy, existing_entry)
+            && policy.unchanged(entry, &before)
+        {
+            #[cfg(target_os = "macos")]
+            let stat_safe = apfs_guard.as_mut().is_some_and(|apfs| {
+                let row = crate::store::index::EntryRef {
+                    path: &entry.path,
+                    mode: entry.mode,
+                    id: entry.id,
+                    stage: entry.stage,
+                    assume_valid: entry.assume_valid,
+                    skip_worktree: entry.skip_worktree,
+                    intent_to_add: entry.intent_to_add,
+                    stat: entry.stat,
+                };
+                apfs.unchanged(row, config.filemode) || apfs.permits_stat_trust(row)
+            });
+            #[cfg(not(target_os = "macos"))]
+            let stat_safe = true;
+            if stat_safe {
+                continue;
+            }
+        }
+
+        if !symlink
+            && !config.resolved
+            && !conversion.active()
+            && !has_filter
+            && before.len > ctx.big_file_threshold as u64
+        {
+            drop(opened_file);
+            let (id, stat, executable) = large::preflight(wt, path, before, ctx.state.hash)?;
+            let mode = index_mode(executable);
+            if is_tracked
+                && !conflicted
+                && let Some(entry) = existing_entry
+                && !entry.intent_to_add
+                && entry.id == id
+                && entry.mode == mode
+            {
+                if entry.stat != stat {
+                    output
+                        .changes
+                        .push((path.to_vec(), Change::RefreshStat { stat }));
+                }
+                continue;
+            }
+            let needs_blob = !existing_entry
+                .is_some_and(|entry| !conflicted && !entry.intent_to_add && entry.id == id);
+            output.changes.push((
+                path.to_vec(),
+                Change::Stage {
+                    mode,
+                    id,
+                    stat,
+                    symlink,
+                    conversion,
+                    keep_crlf: false,
+                    filtered: None,
+                    cached: None,
+                    stream: true,
+                    needs_blob,
+                },
+            ));
+            continue;
+        }
+
+        let (stat, executable) = if let Some(mut file) = opened_file {
+            observe_io("add-worktree-read", 1);
+            match read_regular_file_into(&mut file, before.len, &mut read_buf) {
+                Err(error)
+                    if config.ignore_errors
+                        && error.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    output.skipped.push((path.to_vec(), error.to_string()));
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+                Ok(()) => {}
+            }
+            if read_buf.len() as u64 != before.len {
+                return Err(refuse(AddRefusal::ChangedWhileReading(path.to_vec())));
+            }
+            if config.resolved && !link_mode {
+                let width = match attributes.get(b"conflict-marker-size".as_slice()) {
+                    Some(Attribute::Value(value)) => std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .filter(|n| (1..=1024).contains(n))
+                        .unwrap_or(7),
+                    _ => 7,
+                };
+                if super::rerere::has_marker(&read_buf, width) {
+                    return Err(refuse(AddRefusal::Unresolved(path.to_vec())));
+                }
+            }
+            // Fast path for clean, unconverted regular files: hash the single-read
+            // buffer directly and avoid a post-read `statx` when the verified OID,
+            // mode, and descriptor stat already match the index entry.
+            if !conversion.active() && !has_filter {
+                observe_io("add-blob-hash", 1);
+                let id = super::hash_object(ctx.state.hash, ObjectKind::Blob, &read_buf)?;
+                let fast_exec: Option<bool> = {
+                    #[cfg(unix)]
+                    {
+                        if !config.filemode || config.chmod.is_some() || link_mode {
+                            Some(false)
+                        } else if matches!(before.kind, Kind::File { executable: false }) {
+                            // `st_mode & 0o111 == 0` guarantees `S_IXUSR == 0`.
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        Some(false)
+                    }
+                };
+                if let Some(exec) = fast_exec
+                    && is_tracked
+                    && !conflicted
+                    && let Some(entry) = existing_entry
+                    && !entry.intent_to_add
+                    && entry.id == id
+                    && entry.mode == index_mode(exec)
+                    && entry.stat == stat_of_meta(&before)
+                {
+                    continue;
+                }
+                observe_io("add-post-read-stat", 1);
+                let after = file.metadata()?;
+                if !unchanged_since(&before, &after) || read_buf.len() as u64 != after.len() {
+                    return Err(refuse(AddRefusal::ChangedWhileReading(path.to_vec())));
+                }
+                let stat = stat_of(&after)?;
+                let mode = index_mode(executable(&after));
+                if is_tracked
+                    && !conflicted
+                    && let Some(entry) = existing_entry
+                    && !entry.intent_to_add
+                    && entry.id == id
+                    && entry.mode == mode
+                {
+                    if entry.stat != stat {
+                        output
+                            .changes
+                            .push((path.to_vec(), Change::RefreshStat { stat }));
+                    }
+                    continue;
+                }
+                let needs_blob = !existing_entry
+                    .is_some_and(|entry| !conflicted && !entry.intent_to_add && entry.id == id);
+                let cached = if needs_blob
+                    && ctx.cache_blobs
+                    && read_buf.len() <= SINGLE_BLOB_CACHE_LIMIT
+                    && cached_bytes.saturating_add(read_buf.len()) <= TOTAL_BLOB_CACHE_LIMIT
+                {
+                    cached_bytes += read_buf.len();
+                    Some(read_buf.clone())
+                } else {
+                    None
+                };
+                output.changes.push((
+                    path.to_vec(),
+                    Change::Stage {
+                        mode,
+                        id,
+                        stat,
+                        symlink,
+                        conversion,
+                        keep_crlf: false,
+                        filtered: None,
+                        cached,
+                        stream: false,
+                        needs_blob,
+                    },
+                ));
+                continue;
+            }
+            observe_io("add-post-read-stat", 1);
+            let after = file.metadata()?;
+            if !unchanged_since(&before, &after) || read_buf.len() as u64 != after.len() {
+                return Err(refuse(AddRefusal::ChangedWhileReading(path.to_vec())));
+            }
+            (stat_of(&after)?, executable(&after))
+        } else {
+            let pair = match read_worktree_into(&mut dirs, path, before, symlink, &mut read_buf) {
+                Err(Error::Io(error))
+                    if config.ignore_errors
+                        && error.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    output.skipped.push((path.to_vec(), error.to_string()));
+                    continue;
+                }
+                result => result?,
+            };
+            if config.resolved && !link_mode {
+                let width = match attributes.get(b"conflict-marker-size".as_slice()) {
+                    Some(Attribute::Value(value)) => std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .filter(|n| (1..=1024).contains(n))
+                        .unwrap_or(7),
+                    _ => 7,
+                };
+                if super::rerere::has_marker(&read_buf, width) {
+                    return Err(refuse(AddRefusal::Unresolved(path.to_vec())));
+                }
+            }
+            pair
+        };
+
+        let mode = index_mode(executable);
+        // Fast path: no conversion and no filter driver — hash the reused
+        // scratch buffer directly without allocating for unchanged files.
+        if !conversion.active() && !has_filter {
+            observe_io("add-blob-hash", 1);
+            let id = super::hash_object(ctx.state.hash, ObjectKind::Blob, &read_buf)?;
+            if is_tracked
+                && !conflicted
+                && let Some(entry) = existing_entry
+                && !entry.intent_to_add
+                && entry.id == id
+                && entry.mode == mode
+            {
+                if entry.stat != stat {
+                    output
+                        .changes
+                        .push((path.to_vec(), Change::RefreshStat { stat }));
+                }
+                continue;
+            }
+            let needs_blob = !existing_entry
+                .is_some_and(|entry| !conflicted && !entry.intent_to_add && entry.id == id);
+            let cached = if needs_blob
+                && ctx.cache_blobs
+                && read_buf.len() <= SINGLE_BLOB_CACHE_LIMIT
+                && cached_bytes.saturating_add(read_buf.len()) <= TOTAL_BLOB_CACHE_LIMIT
+            {
+                cached_bytes += read_buf.len();
+                Some(read_buf.clone())
+            } else {
+                None
+            };
+            output.changes.push((
+                path.to_vec(),
+                Change::Stage {
+                    mode,
+                    id,
+                    stat,
+                    symlink,
+                    conversion,
+                    keep_crlf: false,
+                    filtered: None,
+                    cached,
+                    stream: false,
+                    needs_blob,
+                },
+            ));
+            continue;
+        }
+        let data = read_buf.clone();
+        let clean_out = crate::filter::clean(
+            &ctx.repo.inner,
+            attributes.get(b"filter".as_slice()),
+            path,
+            &data,
+        )?;
+        let (data, filter_input) = match clean_out {
+            Some(clean_bytes) if clean_bytes != data => {
+                let input = super::hash_object(ctx.state.hash, ObjectKind::Blob, &data)?;
+                (clean_bytes, Some(input))
+            }
+            _ => (data, None),
+        };
+        let decoded = conversion.encoding.decode(data)?;
+        let mut keep_crlf = false;
+        if !config.renormalize
+            && conversion.automatic_crlf(&decoded)
+            && let Some(entry) = existing_entry
+            && !entry.intent_to_add
+            && entry.mode & 0o170000 == 0o100000
+        {
+            let object = ctx.repo.read_object_at(ctx.anchors.common, entry.id)?;
+            if object.kind != rgit_kernel::oid::ObjectKind::Blob {
+                return Err(crate::inspection::store_corrupt(
+                    "index conversion object is not a blob",
+                ));
+            }
+            keep_crlf = has_crlf(&object.data);
+        }
+        let (canonical, warning) = conversion.clean(decoded, keep_crlf, true)?;
+        if let Some(warning) = warning {
+            output.warnings.push((path.to_vec(), warning));
+        }
+        observe_io("add-blob-hash", 1);
+        let id = super::hash_object(ctx.state.hash, ObjectKind::Blob, &canonical)?;
+        if is_tracked
+            && !conflicted
+            && let Some(entry) = existing_entry
+            && !entry.intent_to_add
+            && entry.id == id
+            && entry.mode == mode
+        {
+            if entry.stat != stat {
+                output
+                    .changes
+                    .push((path.to_vec(), Change::RefreshStat { stat }));
+            }
+            continue;
+        }
+        let needs_blob = !existing_entry
+            .is_some_and(|entry| !conflicted && !entry.intent_to_add && entry.id == id);
+        let (filtered, cached) = match filter_input {
+            Some(input) => {
+                output.filter_bytes = output.filter_bytes.saturating_add(canonical.len());
+                (
+                    Some(FilteredBlob {
+                        input,
+                        output: canonical,
+                    }),
+                    None,
+                )
+            }
+            None => {
+                let cached = if needs_blob
+                    && ctx.cache_blobs
+                    && canonical.len() <= SINGLE_BLOB_CACHE_LIMIT
+                    && cached_bytes.saturating_add(canonical.len()) <= TOTAL_BLOB_CACHE_LIMIT
+                {
+                    cached_bytes += canonical.len();
+                    Some(canonical)
+                } else {
+                    None
+                };
+                (None, cached)
+            }
+        };
+        if output.filter_bytes > crate::filter::OUTPUT_LIMIT {
+            return Err(Error::UnsupportedCapability(
+                "staged filter output exceeds byte limit",
+            ));
+        }
+        output.changes.push((
+            path.to_vec(),
+            Change::Stage {
+                mode,
+                id,
+                stat,
+                symlink,
+                conversion,
+                keep_crlf,
+                filtered,
+                cached,
+                stream: false,
+                needs_blob,
+            },
+        ));
+    }
+    Ok(output)
+}
+
+/// Fast deterministic 64-bit path hash with SplitMix64 avalanche finalizer.
+#[inline]
+fn hash_path_bytes(path: &[u8]) -> u64 {
+    let mut h: u64 =
+        0xcbf2_9ce4_8422_2325 ^ (path.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let (chunks, rem) = path.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        h = (h ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        h = h.rotate_left(27);
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        let word = u64::from_le_bytes(tail);
+        h = (h ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Compact L1/L2-resident 2-probe Bloom filter (~10–20 bits/entry) over
+/// tracked index paths. `may_contain(path) == false` proves the path is
+/// untracked (0% false negatives) without probing the tracked map.
+struct TrackedPathBloom {
+    words: Vec<u64>,
+    word_mask: usize,
+}
+
+impl TrackedPathBloom {
+    fn build<'a>(paths: impl ExactSizeIterator<Item = &'a [u8]>) -> Self {
+        let count = paths.len();
+        if count == 0 {
+            return Self {
+                words: Vec::new(),
+                word_mask: 0,
+            };
+        }
+        let target_bits = count.saturating_mul(10).max(64);
+        let word_count = target_bits.div_ceil(64).next_power_of_two().min(1 << 20);
+        let word_mask = word_count - 1;
+        let mut words = vec![0u64; word_count];
+        for path in paths {
+            let (idx, mask) = Self::slot(path, word_mask);
+            words[idx] |= mask;
+        }
+        Self { words, word_mask }
+    }
+
+    #[inline]
+    fn slot(path: &[u8], word_mask: usize) -> (usize, u64) {
+        let h = hash_path_bytes(path);
+        let idx = (h as usize) & word_mask;
+        let b1 = ((h >> 32) & 63) as u32;
+        let b2 = (b1 + 1 + (((h >> 38) as u32) % 63)) & 63;
+        (idx, (1u64 << b1) | (1u64 << b2))
+    }
+
+    #[inline]
+    fn may_contain(&self, path: &[u8]) -> bool {
+        if self.words.is_empty() {
+            return false;
+        }
+        let (idx, mask) = Self::slot(path, self.word_mask);
+        (self.words[idx] & mask) == mask
+    }
+}
+
 struct Expander<'a> {
     snapshot: &'a MetadataSnapshot,
     wt: &'a Anchor,
     state: &'a IndexState,
     tracked: &'a BTreeMap<Vec<u8>, Tracked>,
+    tracked_bloom: Option<TrackedPathBloom>,
     config: AddConfig,
     sparse: Option<super::sparse_checkout::SparseMatcher<'a>>,
     selected: &'a mut BTreeSet<Vec<u8>>,
@@ -1947,15 +2611,48 @@ impl Expander<'_> {
         Ok(!self.config.force && self.snapshot.is_ignored(path, is_dir)?)
     }
 
+    fn ensure_bloom(&mut self) {
+        if self.tracked_bloom.is_none() {
+            self.tracked_bloom = Some(TrackedPathBloom::build(
+                self.tracked.keys().map(Vec::as_slice),
+            ));
+        }
+    }
+
+    #[inline]
+    fn tracked_contains(&self, path: &[u8]) -> bool {
+        if let Some(bloom) = &self.tracked_bloom {
+            if !bloom.may_contain(path) {
+                observe_io("add-bloom-skip", 1);
+                return false;
+            }
+            observe_io("add-bloom-probe", 1);
+        }
+        self.tracked.contains_key(path)
+    }
+
+    #[inline]
+    fn tracked_get(&self, path: &[u8]) -> Option<Tracked> {
+        if let Some(bloom) = &self.tracked_bloom {
+            if !bloom.may_contain(path) {
+                observe_io("add-bloom-skip", 1);
+                return None;
+            }
+            observe_io("add-bloom-probe", 1);
+        }
+        self.tracked.get(path).copied()
+    }
+
     /// Collect untracked, unignored files and symlinks below `spec`. Tracked
     /// paths are handled separately, so ignored directories still have their
     /// tracked contents refreshed. Untracked special files are skipped, as Git
     /// does during a directory walk.
     fn walk(&mut self, spec: &[u8]) -> Result<(), Error> {
+        self.ensure_bloom();
         let mut pending = vec![spec.to_vec()];
         while let Some(directory) = pending.pop() {
             self.snapshot.check(&directory, true)?;
-            for (name, kind) in self.wt.read_dir(&directory)? {
+            for (name, kind) in self.wt.read_dir_types(&directory)? {
                 if directory.is_empty() && name == b".git" {
                     continue;
                 }
@@ -1975,7 +2672,7 @@ impl Expander<'_> {
                         {
                             continue;
                         }
-                        if let Some(slot) = self.tracked.get(&path)
+                        if let Some(slot) = self.tracked_get(&path)
                             && let Some(position) = slot.stage0
                             && self.state.entries[position].mode == 0o160000
                         {
@@ -2021,7 +2718,7 @@ impl Expander<'_> {
                             .map(|rules| rules.includes(&path))
                             .transpose()?
                             == Some(false)
-                            || self.tracked.contains_key(&path)
+                            || self.tracked_contains(&path)
                             || self.excluded(&path, false)?
                             || !self.selects(&path)?
                         {
@@ -2089,12 +2786,12 @@ fn probe_path(
     };
     let (parent, leaf) = split_parent_leaf(path);
     if !leaf.is_empty()
-        && let Ok(dir) = dirs.get(parent)
+        && let Ok(dir) = dirs.get_held(parent)
     {
         return match lstat_absent(&dir, leaf)? {
             None => vanished(),
             Some(meta) => match disk_kind(meta.kind) {
-                Some(DiskKind::Directory) => vanished(),
+                Some(DiskKind::Directory) if tracked => vanished(),
                 Some(kind) => Ok(Some((kind, meta))),
                 None => Err(refuse(AddRefusal::SpecialFile(path.to_vec()))),
             },
@@ -2114,12 +2811,65 @@ fn probe_path(
             }
         }
         return match disk_kind(meta.kind) {
-            Some(DiskKind::Directory) => vanished(),
+            Some(DiskKind::Directory) if tracked => vanished(),
             Some(kind) => Ok(Some((kind, meta))),
             None => Err(refuse(AddRefusal::SpecialFile(path.to_vec()))),
         };
     }
     vanished()
+}
+
+/// Read an open regular file whose descriptor metadata reported `expected_len`
+/// into `buf`, reusing `buf`'s allocation.
+///
+/// Requests `expected_len + 1` bytes in one `read()` call for files up to
+/// 64 MiB so unchanged regular files complete in a single `read()` syscall
+/// instead of `File::read_to_end`'s extra `statx` + `0`-byte EOF `read()`.
+/// Short reads, concurrent truncation, and concurrent growth drain to EOF so
+/// callers observe the true length and refuse concurrent edits.
+fn read_regular_file_into(
+    file: &mut fs::File,
+    expected_len: u64,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    const MAX_SINGLE_READ: u64 = 64 * 1024 * 1024;
+    buf.clear();
+    if expected_len > MAX_SINGLE_READ {
+        return drain_to_eof(file, buf);
+    }
+    let expected = expected_len as usize;
+    let probe = expected + 1;
+    buf.resize(probe, 0);
+    let n = loop {
+        observe_io("add-read-syscall", 1);
+        match file.read(&mut buf[..probe]) {
+            Ok(n) => break n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                buf.clear();
+                return Err(err);
+            }
+        }
+    };
+    if n == expected || n == 0 {
+        buf.truncate(n);
+        return Ok(());
+    }
+    buf.truncate(n);
+    drain_to_eof(file, buf)
+}
+
+fn drain_to_eof(file: &mut fs::File, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    let mut chunk = [0u8; 8192];
+    loop {
+        observe_io("add-read-syscall", 1);
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Read a regular file's bytes or a symlink's target through the worktree
@@ -2153,7 +2903,7 @@ fn read_worktree_into(
         let target = dirs.read_link(path)?;
         let (parent, leaf) = split_parent_leaf(path);
         let after = dirs
-            .get(parent)
+            .get_held(parent)
             .ok()
             .and_then(|dir| lstat_absent(&dir, leaf).ok().flatten());
         if after != Some(before) {
@@ -2164,10 +2914,8 @@ fn read_worktree_into(
     }
     let mut file = open_regular_with(dirs, path, before)?;
     let opened = before;
-    if let Ok(len) = usize::try_from(opened.len) {
-        buf.reserve(len);
-    }
-    file.read_to_end(buf)?;
+    read_regular_file_into(&mut file, opened.len, buf)?;
+    observe_io("add-post-read-stat", 1);
     let after = file.metadata()?;
     if !unchanged_since(&opened, &after) || buf.len() as u64 != after.len() {
         return Err(changed());
@@ -2312,6 +3060,42 @@ fn stat_of(metadata: &fs::Metadata) -> Result<Stat, Error> {
     })
 }
 
+/// Stat data from descriptor [`Meta`] matching [`stat_of`] on every platform.
+#[cfg(unix)]
+fn stat_of_meta(meta: &Meta) -> Stat {
+    Stat {
+        mtime: Time {
+            secs: meta.mtime.0 as u32,
+            nsecs: meta.mtime.1,
+        },
+        ctime: Time {
+            secs: meta.ctime.0 as u32,
+            nsecs: meta.ctime.1,
+        },
+        dev: meta.id.volume as u32,
+        ino: meta.id.index as u32,
+        uid: meta.uid,
+        gid: meta.gid,
+        size: meta.len as u32,
+    }
+}
+
+#[cfg(not(unix))]
+fn stat_of_meta(meta: &Meta) -> Stat {
+    Stat {
+        mtime: Time {
+            secs: meta.mtime.0 as u32,
+            nsecs: meta.mtime.1,
+        },
+        ctime: Time {
+            secs: meta.ctime.0 as u32,
+            nsecs: meta.ctime.1,
+        },
+        size: meta.len as u32,
+        ..Stat::default()
+    }
+}
+
 /// Stat data for a symlink entry from its no-follow `lstat` through the
 /// anchor. Ownership is not part of [`Meta`]; it is recorded as 0, which only
 /// makes C Git re-check the link's content.
@@ -2431,14 +3215,15 @@ impl MetadataSnapshot {
         pathspecs: &[Vec<u8>],
         tracked: &BTreeMap<Vec<u8>, Tracked>,
         tracked_only: bool,
+        need_ignore: bool,
     ) -> Result<(), Error> {
         let mut dirs = WorktreeDirs::new(wt);
         let mut checked: HashMap<Vec<u8>, bool> = HashMap::new();
-        self.read_directory_in(wt, b"")?;
+        self.read_directory_in(wt, b"", need_ignore)?;
         checked.insert(Vec::new(), true);
         let mut seen = 0usize;
         for spec in pathspecs {
-            if !self.read_ancestors_cached(&mut dirs, &mut checked, spec, true)? {
+            if !self.read_ancestors_cached(&mut dirs, &mut checked, spec, true, need_ignore)? {
                 continue;
             }
             let mut prefix = spec.clone();
@@ -2449,7 +3234,7 @@ impl MetadataSnapshot {
                 .range(prefix.clone()..)
                 .take_while(|(path, _)| path.starts_with(&prefix))
             {
-                self.read_ancestors_cached(&mut dirs, &mut checked, path, false)?;
+                self.read_ancestors_cached(&mut dirs, &mut checked, path, false, need_ignore)?;
             }
             if tracked_only
                 || !spec.is_empty()
@@ -2462,7 +3247,7 @@ impl MetadataSnapshot {
             }
             let mut pending = vec![spec.clone()];
             while let Some(directory) = pending.pop() {
-                for (name, kind) in wt.read_dir(&directory)? {
+                for (name, kind) in wt.read_dir_types(&directory)? {
                     seen += 1;
                     if seen > 1_000_000 {
                         return Err(Error::UnsupportedCapability(
@@ -2473,8 +3258,8 @@ impl MetadataSnapshot {
                         continue;
                     }
                     let path = join(&directory, &name);
-                    if let Ok(handle) = dirs.get(&path) {
-                        self.read_directory_in(&handle, &path)?;
+                    if let Ok(handle) = dirs.get_held(&path) {
+                        self.read_directory_in(&handle, &path, need_ignore)?;
                         checked.insert(path.clone(), true);
                     } else {
                         self.read_directory(wt, &path)?;
@@ -2490,13 +3275,14 @@ impl MetadataSnapshot {
 
     /// Read the leading directories of `path` (and `path` itself when
     /// `include_self`), reusing cached ancestor checks and held directory
-    /// handles so each unique directory is stat'd and read at most once.
+    /// handles so each unique directory is opened and read at most once.
     fn read_ancestors_cached(
         &mut self,
         dirs: &mut WorktreeDirs<'_>,
         checked: &mut HashMap<Vec<u8>, bool>,
         path: &[u8],
         include_self: bool,
+        need_ignore: bool,
     ) -> Result<bool, Error> {
         if path.is_empty() {
             return Ok(true);
@@ -2531,35 +3317,51 @@ impl MetadataSnapshot {
                 }
                 None => {}
             }
-            let (parent, leaf) = split_parent_leaf(&directory);
-            let parent_handle = dirs.get(parent)?;
-            let real = matches!(
-                lstat_absent(&parent_handle, leaf)?,
-                Some(meta) if meta.kind == Kind::Dir
-            );
-            checked.insert(directory.clone(), real);
-            if real {
-                let handle = dirs.get(&directory)?;
-                self.read_directory_in(&handle, &directory)?;
-            } else {
-                // Lookups may still name it; it holds no metadata files.
-                for rest in position..parts.len() {
-                    self.scanned.insert(parts[..=rest].join(&b'/'));
+            // Open the directory directly via the held parent descriptor
+            // (`O_DIRECTORY | O_NOFOLLOW`), avoiding a separate pre-open `lstat`.
+            match dirs.get_held(&directory) {
+                Ok(handle) => {
+                    checked.insert(directory.clone(), true);
+                    self.read_directory_in(&handle, &directory, need_ignore)?;
                 }
-                return Ok(false);
+                Err(_) => {
+                    let (parent, leaf) = split_parent_leaf(&directory);
+                    let real = dirs
+                        .get_held(parent)
+                        .ok()
+                        .and_then(|parent_handle| lstat_absent(&parent_handle, leaf).ok().flatten())
+                        .is_some_and(|meta| meta.kind == Kind::Dir);
+                    checked.insert(directory.clone(), real);
+                    if real {
+                        let handle = dirs.get_held(&directory)?;
+                        self.read_directory_in(&handle, &directory, need_ignore)?;
+                    } else {
+                        // Lookups may still name it; it holds no metadata files.
+                        for rest in position..parts.len() {
+                            self.scanned.insert(parts[..=rest].join(&b'/'));
+                        }
+                        return Ok(false);
+                    }
+                }
             }
         }
         Ok(true)
     }
 
-    fn read_directory_in(&mut self, handle: &Anchor, directory: &[u8]) -> Result<(), Error> {
+    fn read_directory_in(
+        &mut self,
+        handle: &Anchor,
+        directory: &[u8],
+        need_ignore: bool,
+    ) -> Result<(), Error> {
         if !self.scanned.insert(directory.to_vec()) {
             return Ok(());
         }
-        for name in [&b".gitignore"[..], b".gitattributes"] {
-            if let Some(bytes) = read_metadata_leaf(handle, name)? {
-                self.insert(join(directory, name), bytes);
-            }
+        if need_ignore && let Some(bytes) = read_metadata_leaf(handle, b".gitignore")? {
+            self.insert(join(directory, b".gitignore"), bytes);
+        }
+        if let Some(bytes) = read_metadata_leaf(handle, b".gitattributes")? {
+            self.insert(join(directory, b".gitattributes"), bytes);
         }
         Ok(())
     }
@@ -2715,6 +3517,97 @@ pub(crate) fn read_info_metadata(common: &Anchor) -> Result<InfoMetadata, Error>
     }
 }
 
+/// Single-read helper for `.git/` metadata and index files: requests
+/// `expected_len + 1` bytes in one `read()` call (up to 64 MiB) and drains to
+/// EOF on short reads or concurrent growth, returning `Ok(false)` when
+/// `max_bytes` is exceeded. Unlike `fsx::read_regular_into*`, this does not
+/// increment worktree `WorktreeIoCounts.file_reads`.
+fn read_git_file_into(
+    file: &mut fs::File,
+    expected_len: u64,
+    max_bytes: Option<u64>,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    const MAX_SINGLE_READ: u64 = 64 * 1024 * 1024;
+    buf.clear();
+    let max_usize = match max_bytes {
+        Some(max) => {
+            if expected_len > max {
+                return Ok(false);
+            }
+            Some(usize::try_from(max).unwrap_or(usize::MAX - 1))
+        }
+        None => None,
+    };
+    if expected_len > MAX_SINGLE_READ {
+        drain_git_file_to_eof(file, buf, max_usize)?;
+        if max_usize.is_some_and(|max| buf.len() > max) {
+            buf.clear();
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+    let expected = expected_len as usize;
+    let probe = match max_usize {
+        Some(max) => expected.saturating_add(1).min(max.saturating_add(1)),
+        None => expected + 1,
+    };
+    buf.resize(probe, 0);
+    let n = loop {
+        match file.read(&mut buf[..probe]) {
+            Ok(n) => break n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                buf.clear();
+                return Err(err);
+            }
+        }
+    };
+    if max_usize.is_some_and(|max| n > max) {
+        buf.clear();
+        return Ok(false);
+    }
+    if n == expected || n == 0 {
+        buf.truncate(n);
+        return Ok(true);
+    }
+    buf.truncate(n);
+    drain_git_file_to_eof(file, buf, max_usize)?;
+    if max_usize.is_some_and(|max| buf.len() > max) {
+        buf.clear();
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn drain_git_file_to_eof(
+    file: &mut fs::File,
+    buf: &mut Vec<u8>,
+    max_bytes: Option<usize>,
+) -> std::io::Result<()> {
+    let mut chunk = [0u8; 8192];
+    loop {
+        let limit = match max_bytes {
+            Some(max) => {
+                if buf.len() > max {
+                    return Ok(());
+                }
+                chunk.len().min(max - buf.len() + 1)
+            }
+            None => chunk.len(),
+        };
+        match file.read(&mut chunk[..limit]) {
+            Ok(0) => return Ok(()),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                buf.clear();
+                return Err(err);
+            }
+        }
+    }
+}
+
 /// Read one metadata file through `anchor` without following a symlink
 /// (final or ancestor) or blocking on a FIFO. Absent is `None`; anything but
 /// a regular file within the size limit, as seen on the opened handle, is
@@ -2722,22 +3615,20 @@ pub(crate) fn read_info_metadata(common: &Anchor) -> Result<InfoMetadata, Error>
 fn read_metadata_leaf(anchor: &Anchor, rel: &[u8]) -> Result<Option<Vec<u8>>, Error> {
     let refused =
         || Error::UnsupportedCapability("symlink, special or oversized attribute/ignore file");
-    let (file, meta) = match anchor.open_read(rel) {
-        Ok(opened) => opened,
-        Err(error) => {
-            return match lstat_absent(anchor, rel)? {
-                None => Ok(None),
-                Some(meta) if !matches!(meta.kind, Kind::File { .. }) => Err(refused()),
-                Some(_) => Err(error),
-            };
+    let (mut file, meta) = match anchor.open_regular(rel) {
+        Ok(crate::fsx::OpenRegular::File(file, meta)) => (file, meta),
+        Ok(crate::fsx::OpenRegular::Missing) => return Ok(None),
+        Ok(crate::fsx::OpenRegular::Other(_)) => return Err(refused()),
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotADirectory => {
+            return Ok(None);
         }
+        Err(error) => return Err(error),
     };
     if meta.len > METADATA_LIMIT {
         return Err(refused());
     }
     let mut bytes = Vec::new();
-    file.take(METADATA_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > METADATA_LIMIT {
+    if !read_git_file_into(&mut file, meta.len, Some(METADATA_LIMIT), &mut bytes)? {
         return Err(refused());
     }
     Ok(Some(bytes))
@@ -2749,18 +3640,14 @@ fn read_metadata_leaf(anchor: &Anchor, rel: &[u8]) -> Result<Option<Vec<u8>>, Er
 pub(crate) fn read_index_bytes(
     git: &Anchor,
 ) -> Result<Option<(Vec<u8>, std::time::SystemTime)>, Error> {
-    match git.lstat(b"index")? {
-        None => return Ok(None),
-        Some(meta) if !matches!(meta.kind, Kind::File { .. }) => {
+    let (mut file, meta) = match git.open_regular(b"index") {
+        Ok(crate::fsx::OpenRegular::File(file, meta)) => (file, meta),
+        Ok(crate::fsx::OpenRegular::Missing) => return Ok(None),
+        Ok(crate::fsx::OpenRegular::Other(_)) => {
             return Err(Error::UnsupportedCapability(
                 "symlink or special index file",
             ));
         }
-        Some(_) => {}
-    }
-    let (mut file, _) = match git.open_read(b"index") {
-        Ok(opened) => opened,
-        Err(_) if git.lstat(b"index")?.is_none() => return Ok(None),
         Err(Error::UnsupportedCapability(_)) => {
             return Err(Error::UnsupportedCapability(
                 "symlink or special index file",
@@ -2768,9 +3655,13 @@ pub(crate) fn read_index_bytes(
         }
         Err(error) => return Err(error),
     };
-    let modified = file.metadata()?.modified()?;
+    let modified = if meta.mtime.0 >= 0 {
+        std::time::UNIX_EPOCH + std::time::Duration::new(meta.mtime.0 as u64, meta.mtime.1)
+    } else {
+        file.metadata()?.modified()?
+    };
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let _ = read_git_file_into(&mut file, meta.len, None, &mut bytes)?;
     Ok(Some((bytes, modified)))
 }
 
@@ -2894,4 +3785,65 @@ fn scaling_dot_prefixes() -> Result<(), Error> {
     assert!(normalize_pathspec(BStr::new(b"././dir/./file")).is_err());
     assert!(normalize_pathspec(BStr::new(b"././."))?.is_empty());
     Ok(())
+}
+
+#[test]
+fn tracked_path_bloom_zero_false_negatives_and_high_rejection() {
+    let empty = TrackedPathBloom::build(std::iter::empty::<&[u8]>());
+    assert!(!empty.may_contain(b"anything/at/all.txt"));
+
+    let tracked: Vec<Vec<u8>> = (0..4096)
+        .map(|i| format!("dir_{:02}/sub/tracked_{:04}.rs", i / 128, i).into_bytes())
+        .collect();
+    let bloom = TrackedPathBloom::build(tracked.iter().map(Vec::as_slice));
+    for path in &tracked {
+        assert!(
+            bloom.may_contain(path),
+            "Bloom filter had a false negative for {}",
+            BStr::new(path)
+        );
+    }
+    let mut rejected = 0usize;
+    for i in 0..4096 {
+        let probe = format!("untracked_{:02}/nested/new_{:04}.rs", i / 128, i).into_bytes();
+        if !bloom.may_contain(&probe) {
+            rejected += 1;
+        }
+    }
+    // 2-probe register-blocked Bloom at ~10-20 bits/entry rejects >90% of negatives.
+    assert!(
+        rejected >= 3700,
+        "expected >=3700/4096 untracked rejections, got {rejected}"
+    );
+}
+
+#[test]
+fn partition_by_directory_aligns_dirs_and_splits_flat() {
+    let multi: Vec<Vec<u8>> = (0..16)
+        .flat_map(|d| (0..40).map(move |f| format!("dir_{d:02}/file_{f:03}.txt").into_bytes()))
+        .collect();
+    let multi_refs: Vec<(&[u8], bool)> = multi.iter().map(|p| (p.as_slice(), true)).collect();
+    let chunks = partition_by_directory(&multi_refs, 4);
+    assert_eq!(chunks.len(), 4);
+    assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), multi.len());
+    for pair in chunks.windows(2) {
+        let (Some(last_item), Some(first_item)) = (pair[0].last(), pair[1].first()) else {
+            panic!("empty partition chunk");
+        };
+        let last_prev = split_parent_leaf(last_item.0).0;
+        let first_next = split_parent_leaf(first_item.0).0;
+        assert_ne!(last_prev, first_next, "split crossed a directory boundary");
+    }
+
+    // Flat root directory still splits evenly across workers.
+    let flat: Vec<Vec<u8>> = (0..600)
+        .map(|i| format!("flat_{i:04}.txt").into_bytes())
+        .collect();
+    let flat_refs: Vec<(&[u8], bool)> = flat.iter().map(|p| (p.as_slice(), true)).collect();
+    let flat_chunks = partition_by_directory(&flat_refs, 4);
+    assert_eq!(flat_chunks.len(), 4);
+    assert_eq!(
+        flat_chunks.iter().map(|c| c.len()).sum::<usize>(),
+        flat.len()
+    );
 }

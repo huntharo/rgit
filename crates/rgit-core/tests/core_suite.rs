@@ -10,6 +10,7 @@
 mod common;
 
 // Test modules, one per former integration-test binary.
+mod add_syscall_bloom_perf;
 mod add_write_perf;
 mod anchored_readonly;
 mod blame_revwalk_perf;

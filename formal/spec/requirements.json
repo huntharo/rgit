@@ -8108,6 +8108,36 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::repeated_config_overrides_follow_last_wins_and_case_insensitive_precedence"
+    },
+    "REQ-PERF-815": {
+      "statement": "add -u on N clean plus K dirty tracked files performs at most 1 lstat and at most 1 open_read per file, avoids redundant post-read statx on clean tracked files, and completes normal regular-file reads in a single read syscall via expected_len + 1 buffer sizing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/add_syscall_bloom_perf.rs::add_update_eliminates_redundant_stats_and_uses_single_read_buffer"
+    },
+    "REQ-PERF-816": {
+      "statement": "Bounded directory-aligned parallel clean-file verification for >= 512 candidates produces 100% bit-for-bit identical index entries, OIDs, and AddOutcome versus sequential execution and C Git across SHA-1 and SHA-256 including mode changes, symlinks, deletions, and CRLF conversions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/add_syscall_bloom_perf.rs::parallel_verification_matches_sequential_and_c_git_with_edge_cases"
+    },
+    "REQ-PERF-817": {
+      "statement": "The L1 2-probe tracked-index Bloom filter in add directory walks guarantees 0% false negatives and skips exact tracked-map probes on untracked directory trees while matching C Git byte-for-byte.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/add_syscall_bloom_perf.rs::tracked_bloom_filter_zero_false_negatives_and_skips_untracked_probes"
+    },
+    "REQ-PERF-818": {
+      "statement": "Optimized add staging preserves strict ADR-0003 durability, concurrent-growth refusal, and all add.before-descend, add.before-leaf-open, add.objects-written, and add.index-locked failpoints across both small and large (>= 512 file) repositories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/add_syscall_bloom_perf.rs::adr0003_durability_and_all_add_failpoints_preserved"
+    },
+    "REQ-PERF-819": {
+      "statement": "With the ADR-0008 default rgit.trustStatCache=false, add -u detects same-size and same-mtime content edits under both sequential (< 512 files) and parallel (>= 512 files) verification paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/add_syscall_bloom_perf.rs::default_trust_stat_cache_false_detects_same_size_same_mtime_edits_seq_and_par"
     }
   }
 }

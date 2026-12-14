@@ -827,7 +827,7 @@ pub(crate) fn check_object_store(common: &Anchor) -> Result<(), Error> {
     match common.lstat(b"objects/pack")? {
         None => {}
         Some(meta) if meta.kind == Kind::Dir => {
-            for (name, kind) in common.read_dir(b"objects/pack")? {
+            for (name, kind) in common.read_dir_types(b"objects/pack")? {
                 let packed = [&b".idx"[..], b".pack", b".rev", b".mtimes"]
                     .iter()
                     .any(|suffix| name.ends_with(suffix))
