@@ -768,98 +768,193 @@ impl Checkout {
         Ok(plan)
     }
 
-    /// Reconcile unstaged edits with the incoming branch. The branch
-    /// projection has already checked untracked obstructions. Pin each
-    /// local preimage for the same content checks as a clean checkout.
+    /// Reconcile local (staged and unstaged) edits with the incoming branch.
+    /// Handles clean 3-way merges, text conflicts, delete/modify conflicts,
+    /// add/add conflicts, and binary conflicts without corrupting binary data.
+    /// Pin each local preimage for the same content checks as a clean checkout.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn merge_local(
         &mut self,
         repo: &LocalRepository,
+        old_tree: &Tree,
         source: &Tree,
         target: &Tree,
         paths: &BTreeSet<Vec<u8>>,
         db: &ObjectDatabase,
         label: &[u8],
-    ) -> Result<BTreeMap<Vec<u8>, [Leaf; 3]>, Error> {
+    ) -> Result<BTreeMap<Vec<u8>, [Option<Leaf>; 3]>, Error> {
         let wt = repo.workdir()?;
         let projection = Projection::read(repo, wt, source, target, paths, (db, None), false)?;
-        let mut conflicts = BTreeMap::new();
+        let conflict_style = match repo
+            .store
+            .config()
+            .get(b"merge", None, b"conflictstyle")
+            .and_then(|entry| entry.value.as_deref())
+        {
+            None => rgit_kernel::merge::ConflictStyle::Merge,
+            Some(value) => rgit_kernel::merge::ConflictStyle::parse(value)
+                .ok_or(Error::UnsupportedCapability("merge.conflictStyle value"))?,
+        };
+        let mut conflicts = BTreeMap::<Vec<u8>, [Option<Leaf>; 3]>::new();
         let mut loaded = 0usize;
         for path in paths {
-            let Some(&base) = source.get(path) else {
-                continue;
-            };
+            let base_opt = old_tree.get(path).copied();
+            let staged_opt = source.get(path).copied();
+            let chosen_opt = target.get(path).copied();
             // Gitlinks are projected by the child checkout, never as local blobs.
-            if base.mode == 0o160000 || self.was_missing(path) {
-                continue;
-            }
-            let mut expected = content(db, base, &mut loaded)?;
-            expected.emulate_link = base.mode == 0o120000 && !repo.store.settings().symlinks;
-            let rule = projection.for_path(path)?;
-            prepare_clean(repo, wt, &rule, path, &mut expected)?;
-            if matches_content(wt, path, &expected, self.trust_mode)? {
-                self.clean.insert(path.clone(), expected);
-                continue;
-            }
-            let Some(change) = self.write.get_mut(path) else {
-                return Err(WorkflowError::ChangedPath(path.clone()).into());
-            };
-            let Some((mut local, data)) = super::apply::image_at(wt, path, repo.hash(), false)?
-            else {
-                return Err(WorkflowError::ChangedPath(path.clone()).into());
-            };
-            if !self.trust_mode && local.mode != 0o120000 {
-                local.mode = base.mode;
-            }
-            if !matches!(base.mode, 0o100644 | 0o100755)
-                || local.mode != base.mode
-                || change.leaf.mode != base.mode
-                || change.smudged
-                || self.filter_attributes
-                || [&expected.data, &change.data, &data]
-                    .iter()
-                    .any(|bytes| bytes.iter().take(8000).any(|&b| b == 0))
+            if base_opt.is_some_and(|leaf| leaf.mode == 0o160000)
+                || staged_opt.is_some_and(|leaf| leaf.mode == 0o160000)
+                || chosen_opt.is_some_and(|leaf| leaf.mode == 0o160000)
             {
-                return Err(Error::UnsupportedCapability(
-                    "checkout --merge requires plain text files with unchanged modes",
-                ));
+                continue;
             }
-            let merged = rgit_kernel::merge::merge_file(
-                &expected.data,
-                &change.data,
-                &data,
-                &rgit_kernel::merge::FileOptions {
-                    style: rgit_kernel::merge::ConflictStyle::Merge,
-                    favor: rgit_kernel::merge::Favor::None,
-                    labels: [label, b"base", b"local"],
-                    marker_width: 7,
-                },
-            )
-            .map_err(|_| WorkflowError::Limit("three-way line matrix"))?;
-            loaded = loaded
-                .saturating_add(data.len())
-                .saturating_add(merged.output.len());
-            if loaded > DATA_LIMIT {
-                return Err(WorkflowError::Limit("checkout bytes").into());
+            let expected = match base_opt {
+                Some(base) => {
+                    let mut exp = content(db, base, &mut loaded)?;
+                    exp.emulate_link = base.mode == 0o120000 && !repo.store.settings().symlinks;
+                    let rule = projection.for_path(path)?;
+                    prepare_clean(repo, wt, &rule, path, &mut exp)?;
+                    Some(exp)
+                }
+                None => None,
+            };
+
+            let local_image = if self.was_missing(path) {
+                None
+            } else {
+                super::apply::image_at(wt, path, repo.hash(), false)?
+            };
+
+            match (base_opt, staged_opt, chosen_opt, local_image) {
+                // Unchanged relative to old HEAD (neither staged nor worktree modified).
+                (Some(base), Some(staged), _, Some(_))
+                    if staged == base
+                        && expected.as_ref().is_some_and(|exp| {
+                            matches_content(wt, path, exp, self.trust_mode).unwrap_or(false)
+                        }) =>
+                {
+                    if let Some(exp) = expected {
+                        self.clean.insert(path.clone(), exp);
+                    }
+                    continue;
+                }
+                // Worktree deleted without staging (staged still equals base):
+                // matches C Git checkout -m behavior (restores target version cleanly).
+                (Some(base), Some(staged), Some(_), None) if staged == base => {
+                    continue;
+                }
+                // Both target and local deleted the path.
+                (Some(_), _, None, None) => {
+                    continue;
+                }
+                // Staged deletion (or modified+deleted in worktree) vs target modification:
+                // delete/modify conflict -> stage 1 = base, stage 2 = target, stage 3 = None;
+                // worktree receives target's modified file.
+                (Some(base), _, Some(chosen), None) => {
+                    conflicts.insert(path.clone(), [Some(base), Some(chosen), None]);
+                    continue;
+                }
+                // Target deleted path while local (staged or unstaged) modified it:
+                // delete/modify conflict -> stage 1 = base, stage 2 = None, stage 3 = local;
+                // preserve the local file in the worktree (remove from self.remove).
+                (Some(base), _, None, Some((mut local, data))) => {
+                    if !self.trust_mode && local.mode != 0o120000 {
+                        local.mode = base.mode;
+                    }
+                    loaded = loaded.saturating_add(data.len());
+                    if loaded > DATA_LIMIT {
+                        return Err(WorkflowError::Limit("checkout bytes").into());
+                    }
+                    self.remove.remove(path);
+                    let mut keep = Change::new(local, data.clone());
+                    keep.smudged = true;
+                    self.write.insert(path.clone(), keep);
+                    self.clean.insert(path.clone(), Change::new(local, data));
+                    conflicts.insert(path.clone(), [Some(base), None, Some(local)]);
+                    continue;
+                }
+                // Local modified (or staged add) vs target present: 3-way merge or binary conflict.
+                (base_opt, _, Some(_), Some((mut local, data))) => {
+                    let Some(change) = self.write.get_mut(path) else {
+                        return Err(WorkflowError::ChangedPath(path.clone()).into());
+                    };
+                    let ref_mode = base_opt.map_or(change.leaf.mode, |b| b.mode);
+                    if !self.trust_mode && local.mode != 0o120000 {
+                        local.mode = ref_mode;
+                    }
+                    if !matches!(ref_mode, 0o100644 | 0o100755)
+                        || local.mode != ref_mode
+                        || change.leaf.mode != ref_mode
+                        || change.smudged
+                        || self.filter_attributes
+                    {
+                        return Err(Error::UnsupportedCapability(
+                            "checkout --merge requires plain text files with unchanged modes",
+                        ));
+                    }
+                    let base_data = expected.as_ref().map_or(&[][..], |exp| exp.data.as_slice());
+                    let is_binary = [base_data, &change.data, &data]
+                        .iter()
+                        .any(|bytes| bytes.iter().take(8000).any(|&b| b == 0));
+                    if is_binary {
+                        loaded = loaded.saturating_add(data.len());
+                        if loaded > DATA_LIMIT {
+                            return Err(WorkflowError::Limit("checkout bytes").into());
+                        }
+                        // Record stages 1/2/3 without corrupting binary content;
+                        // worktree keeps target's binary bytes (matching C Git).
+                        conflicts.insert(path.clone(), [base_opt, Some(change.leaf), Some(local)]);
+                        self.clean.insert(path.clone(), Change::new(local, data));
+                        continue;
+                    }
+                    let merged = rgit_kernel::merge::merge_file(
+                        base_data,
+                        &change.data,
+                        &data,
+                        &rgit_kernel::merge::FileOptions {
+                            style: conflict_style,
+                            favor: rgit_kernel::merge::Favor::None,
+                            labels: [label, b"base", b"local"],
+                            marker_width: 7,
+                        },
+                    )
+                    .map_err(|_| WorkflowError::Limit("three-way line matrix"))?;
+                    loaded = loaded
+                        .saturating_add(data.len())
+                        .saturating_add(merged.output.len());
+                    if loaded > DATA_LIMIT {
+                        return Err(WorkflowError::Limit("checkout bytes").into());
+                    }
+                    if merged.conflicts > 0 {
+                        conflicts.insert(path.clone(), [base_opt, Some(change.leaf), Some(local)]);
+                    }
+                    self.clean.insert(path.clone(), Change::new(local, data));
+                    change.data = merged.output;
+                    // Journal the physical worktree result separately from the
+                    // destination blob, which remains in the index for clean merges.
+                    change.smudged = true;
+                }
+                // No base and no staged conflict to reconcile.
+                (None, _, _, _) => continue,
             }
-            if merged.conflicts > 0 {
-                conflicts.insert(path.clone(), [base, change.leaf, local]);
-            }
-            self.clean.insert(path.clone(), Change::new(local, data));
-            change.data = merged.output;
-            // Journal the physical worktree result separately from the
-            // destination blob, which remains in the index for clean merges.
-            change.smudged = true;
         }
         self.confirm(wt)?;
-        // A stage-three entry must refer to a durable blob before the
-        // index can be published, even if the physical merge equals it.
-        for path in conflicts.keys() {
-            super::object::install_object(
-                &repo.common,
-                repo.hash(),
-                crate::ObjectKind::Blob,
-                &self.clean[path].data,
-            )?;
+        // Every conflict stage must refer to a durable blob before the
+        // index can be published (ADR-0003).
+        for (path, stages) in &conflicts {
+            for leaf in [stages[0], stages[1]].into_iter().flatten() {
+                repo.sync_object(leaf.oid)?;
+            }
+            if stages[2].is_some()
+                && let Some(local) = self.clean.get(path)
+            {
+                super::object::install_object(
+                    &repo.common,
+                    repo.hash(),
+                    crate::ObjectKind::Blob,
+                    &local.data,
+                )?;
+            }
         }
         Ok(conflicts)
     }

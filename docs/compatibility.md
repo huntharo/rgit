@@ -35,7 +35,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit commit [-q] [-a/--all] [-m <message>...] [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. `-a` also stages tracked modifications and deletions. Without a message, use the configured editor. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
 | `rgit -C <directory> merge [--ff\|--no-ff\|--ff-only] [-s ours] [-X <option>]... [--squash] [--no-commit] [--allow-unrelated-histories] [--log[=<n>]] [-m <message>\|-F <file>] <revision>...` | Integrate commits. The default fast-forwards when possible and otherwise creates a merge. See [merge strategies](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483). |
 | `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` / `merge --quit` | Commit the resolved index, restore the original checkout, or forget a stopped rgit merge while preserving the index and worktree. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
-| `rgit -C <directory> cherry-pick <commit>...` / `revert <commit>...` | Replay explicit commits in argument order. Accepts `--continue`, `--skip`, `--abort`, and `--quit`. |
+| `rgit -C <directory> cherry-pick [--ff] [--empty=(drop\|keep\|stop)] <revision>...` / `revert <revision>...` | Replay explicit commits in argument order or expand revision ranges (`A..B`, `^A B`) in C Git topological order (oldest-first for `cherry-pick`, newest-first for `revert`). Accepts `--continue`, `--skip`, `--abort`, and `--quit`. |
 | `rgit -C <directory> rebase [--autosquash] [--onto <newbase>] [--keep-empty] [--empty=(drop\|keep\|stop)] [--update-refs] <upstream> [<branch>]` | Replay the selected branch. `--root [<branch>]` includes the root. Accepts `--continue`, `--skip`, `--quit` and `--abort`. See [rebase options](#rebase-options-and-history-edits-pwr-659) and [empty replays](#empty-replays-pwr-599). |
 | `rgit -C <directory> pull --ff-only\|--no-rebase\|--rebase [--[no-]verify-signatures] [<remote-or-url> [<branch>]]` | Fetch the advertised remote branch using the connected transport and integrate its exact fetched commit under the requested policy. |
 | `rgit log [-n <count>] [--oneline\|--format=<format>] [--stat\|--name-only\|--name-status\|-p] [--graph] [<revisions>...] [-- <paths>...]` | Walk reachable commits. Default revision is HEAD. See [history search](#history-search-and-patch-equivalence). |
@@ -157,14 +157,17 @@ controls the default. `switch -d` detaches and `switch -C` creates or resets
 a branch. `switch --ignore-other-worktrees` allows selecting an existing
 branch already checked out elsewhere without altering the other worktree.
 
-Branch `checkout -m` and `switch -m` carry unstaged edits across a branch
-change. For ordinary text files with unchanged modes, clean results stay
-unstaged. Overlaps write markers and record the old branch, new branch and
-local content as index stages 1, 2 and 3. The checkout journal saves the
-physical merge result for replay. Conflicting staged changes, edits requiring
-conversion, binary conflicts and delete/modify conflicts can be refused.
-There is no automatic backup stash. Checkout diagnostics and exact nonzero
-exit codes can differ from Git.
+Branch `checkout -m` and `switch -m` carry local edits (both unstaged and
+staged) across a branch change. Clean three-way text merges stay unstaged with
+the destination blob at stage 0. Overlapping text edits write conflict markers
+and record stages 1, 2 and 3. Delete/modify conflicts record stages 1 and 3
+(preserving the local file when the destination deletes it) or stages 1 and 2
+(checking out the destination file when local deleted it). Binary conflicts
+record stages 1, 2 and 3 while leaving the destination binary uncorrupted in
+the worktree. The checkout journal saves the physical merge result (including
+preserved delete/modify files) for crash replay. Edits requiring conversion or
+non-regular mode changes can still be refused. There is no automatic backup
+stash. Checkout diagnostics and exact nonzero exit codes can differ from Git.
 
 ### Orphan branches (PWR-599)
 
@@ -3944,3 +3947,23 @@ These behaviors were found or confirmed by the clean-room audit in
   `want-ref`. Malformed packet lengths, unknown commands, arguments without a
   delimiter, unknown arguments, a client response-end packet and unknown
   wants fail before any response.
+- **Octopus merge replay, history edits, stash conflict commits, and combined patch IDs (PWR-779).**
+  - `rebase --rebase-merges` supports multi-parent octopus merge instructions
+    (`merge -C/-c <commit> <label1> <label2> ...`), sequentially merging all
+    additional parents and refusing cleanly on conflict without mutating
+    worktree, index, refs, or journal.
+  - `log --remerge-diff` and `show --remerge-diff` sequentially re-merge
+    3+-parent octopus commits strictly in memory without writing loose objects.
+  - `rgit history squash <commit> [--ref-action=branches|head] [-m <msg>]`
+    squashes a non-root commit into its first parent and replays linear
+    descendants, updating sibling branches pointing into the rewritten range
+    when `--ref-action=branches` is passed. `rgit history split` supports
+    non-interactive pathspecs and 1-based hunk selections (`--hunks 1,3`,
+    `--hunks 1-2`, `--hunks <path>:1`).
+  - `stash apply` and `stash pop` three-way merge diverged committed changes
+    into the worktree and record unmerged stages 1/2/3 on conflict while
+    retaining the stash entry; once resolved and staged with `rgit add`,
+    `rgit commit` finalizes the commit cleanly.
+  - `rgit patch-id [--stable|--unstable|--verbatim]` hashes Git `diff --cc`
+    and `diff --combined` unified merge patches while preserving multi-column
+    prefix bytes so differing parent columns never collide.
