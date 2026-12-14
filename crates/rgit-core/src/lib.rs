@@ -195,6 +195,7 @@ mod query_list;
 pub use query_list::{
     FileListing, FileSelection, LineEndings, ListingError, TreeListing, TreeSelection, TreeWalk,
 };
+pub mod last_modified;
 pub mod log_show;
 pub mod mailmap;
 pub mod maintenance;
@@ -203,6 +204,7 @@ pub mod range_diff;
 pub mod ref_format;
 pub mod ref_validation;
 pub mod reflog;
+pub mod replay;
 pub mod rev_list;
 pub mod shortlog;
 pub mod signing;

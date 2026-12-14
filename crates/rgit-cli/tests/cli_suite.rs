@@ -167,6 +167,7 @@ mod transport_submodule_refs_p3_matrix;
 mod tree_plumbing;
 
 mod tree_attrs_policy_p1_matrix;
+mod w42_plumbing_commands;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;

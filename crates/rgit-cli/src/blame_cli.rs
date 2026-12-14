@@ -163,6 +163,25 @@ pub fn blame(
     out: &mut impl Write,
     args: &BlameArgs,
 ) -> Result<u8> {
+    blame_inner(directory, overrides, out, args, args.compat)
+}
+
+pub fn annotate(
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+    args: &BlameArgs,
+) -> Result<u8> {
+    blame_inner(directory, overrides, out, args, true)
+}
+
+fn blame_inner(
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+    args: &BlameArgs,
+    compat: bool,
+) -> Result<u8> {
     let (revision, path) = match (&args.operands[..], &args.path) {
         ([], Some(path)) | ([path], None) => (None, path),
         ([revision], Some(path)) | ([revision, path], None) => (Some(os_bytes(revision)?), path),
@@ -309,7 +328,7 @@ pub fn blame(
             &mailmap,
             &display,
             args,
-            (path, abbrev),
+            (path, abbrev, compat),
         )?;
     }
     out.write_all(&output)?;
@@ -516,7 +535,7 @@ fn human(
     mailmap: &Mailmap,
     display: &Display<'_>,
     args: &BlameArgs,
-    (path, abbrev): (&[u8], Option<Option<usize>>),
+    (path, abbrev, compat): (&[u8], Option<Option<usize>>, bool),
 ) -> Result<()> {
     let used: Vec<bool> = {
         let mut used = vec![false; blame.origins.len()];
@@ -526,7 +545,6 @@ fn human(
         used
     };
     let hex_len = repo.object_hash().byte_len() * 2;
-    let compat = args.compat;
     // Prefix markers widen the column so the hashes stay aligned.
     let width = match abbrev {
         None => None,

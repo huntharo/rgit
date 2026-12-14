@@ -97,6 +97,79 @@ impl Repository {
         }
         Ok(report)
     }
+
+    /// Remove loose objects that are already present in a packfile (`rgit prune-packed`).
+    pub fn prune_packed(&self, dry_run: bool) -> Result<crate::plumbing::PrunePackedReport, Error> {
+        let storage = Storage::open(self)?;
+        storage.deletion_policy(!dry_run)?;
+        let guard = (!dry_run)
+            .then(|| LockFile::acquire_at(&storage.objects, b"maintenance"))
+            .transpose()?;
+        let packs = storage.pack_snapshot()?;
+        let loose = storage.loose()?;
+
+        // Collect all packed object IDs from the repository's pack inventory.
+        let mut packed = BTreeSet::new();
+        let mut read = ReadSession::new(&storage.db);
+        for (_, rows) in read.pack_inventory(false)? {
+            packed.extend(rows.keys().copied());
+        }
+
+        let mut candidates: Vec<(Oid, Meta, Vec<u8>)> = Vec::new();
+        for (&id, &meta) in &loose {
+            if !matches!(meta.kind, Kind::File { .. }) {
+                continue;
+            }
+            if packed.contains(&id) {
+                candidates.push((id, meta, loose_path(id)));
+            }
+        }
+        // Order deterministically by loose path (`xx/rest`).
+        candidates.sort_by(|a, b| a.2.cmp(&b.2));
+
+        let mut report = crate::plumbing::PrunePackedReport {
+            removed: Vec::with_capacity(candidates.len()),
+            paths: Vec::with_capacity(candidates.len()),
+        };
+        for (id, _, path) in &candidates {
+            report.removed.push((*id).into());
+            report.paths.push(path.clone());
+        }
+
+        if let Some(guard) = guard {
+            // Confirm no pack disappeared before unlinking redundant loose copies.
+            if storage.pack_snapshot()? != packs {
+                return Err(changed("pack inventory"));
+            }
+            let mut touched = BTreeSet::new();
+            for (_, meta, path) in &candidates {
+                let (dir, leaf) = path.split_at(2);
+                let fan = storage.objects.sub(dir)?;
+                guard.confirm_ownership()?;
+                check_file(&fan, &leaf[1..], Some(*meta))?;
+                fan.unlink(&leaf[1..])?;
+                fan.sync()?;
+                touched.insert(dir.to_vec());
+            }
+            for dir in touched {
+                guard.confirm_ownership()?;
+                if storage.objects.read_dir(&dir)?.is_empty() {
+                    match storage.objects.rmdir(&dir) {
+                        Ok(()) => storage.objects.sync()?,
+                        Err(Error::Io(e))
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::DirectoryNotEmpty
+                                    | std::io::ErrorKind::NotFound
+                            ) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+
+        Ok(report)
+    }
 }
 
 impl Storage<'_> {

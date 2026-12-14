@@ -321,7 +321,10 @@ enum WorkflowCommand {
     History(Box<HistoryEditArgs>),
     /// Replay commits onto another base.
     Rebase(Box<RebaseArgs>),
+    /// Replay commits onto a new base in memory without touching the worktree.
+    Replay(Box<ReplayCmdArgs>),
     /// Create an empty repository (experimental; never reinitializes).
+    #[command(visible_alias = "init-db")]
     Init(Box<InitArgs>),
     /// Manage the reference store.
     Refs {
@@ -500,6 +503,27 @@ impl StrategyOptionArgs {
             .collect::<Result<Vec<_>>>()?;
         Ok(rgit_core::write::StrategyOptions::parse(values)?)
     }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ReplayRefActionArg {
+    Print,
+    Update,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("replay_mode").required(true).args(["onto", "advance"])))]
+struct ReplayCmdArgs {
+    #[arg(long, value_name = "NEWBASE")]
+    onto: Option<OsString>,
+    #[arg(long, value_name = "BRANCH", conflicts_with = "contained")]
+    advance: Option<OsString>,
+    #[arg(long)]
+    contained: bool,
+    #[arg(long, value_enum, default_value = "print")]
+    ref_action: ReplayRefActionArg,
+    #[arg(required = true)]
+    ranges: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -1211,6 +1235,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                         | "log"
                         | "grep"
                         | "blame"
+                        | "annotate"
                         | "branch"
                         | "switch"
                         | "commit"
@@ -1329,7 +1354,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                         arg = format!("--find-renames={value}").into();
                     }
                 }
-                Some(ref name) if name == "blame" => {
+                Some(ref name) if matches!(name.as_str(), "blame" | "annotate") => {
                     // Git attaches the optional -M/-C scores; -C is otherwise
                     // the global directory option.
                     if let Some(rest) = text.strip_prefix('-')
@@ -1566,7 +1591,9 @@ fn dispatch(
             config_cli::normalize(&mut argv, index);
         } else if name == "help" {
             global::normalize_help(&mut argv, index);
-        } else if name == "init" && (selection.git_dir.is_some() || selection.work_tree.is_some()) {
+        } else if matches!(name, "init" | "init-db")
+            && (selection.git_dir.is_some() || selection.work_tree.is_some())
+        {
             return Err("init with an explicit Git directory or work tree is unsupported".into());
         }
     }
@@ -1668,7 +1695,10 @@ fn dispatch_args(
             // even indirectly through the pager's configuration lookup.
             return run(cli, out, &mut runner::Stderr);
         }
-        if !matches!(subcommand.as_str(), "init" | "clone" | "version") {
+        if !matches!(
+            subcommand.as_str(),
+            "init" | "init-db" | "clone" | "version" | "show-index" | "get-tar-commit-id"
+        ) {
             if let Some(initial) = settings.take()
                 && cli.options.config_overrides.is_empty()
                 && cli.options.directory.as_ref() == start
@@ -1688,15 +1718,15 @@ fn dispatch_args(
             Command::History(history_cli::HistoryCommand::Log(args)) => {
                 args.path_separator = separator
             }
+            Command::Object(plumbing_cli::ObjectCommand::LastModified(args)) => {
+                args.path_separator = separator
+            }
             _ => {}
         }
         let Command::External(args) = &cli.command else {
             return run_with_pager(cli, &subcommand, out);
         };
         let (name, rest) = args.split_first().ok_or("missing external command")?;
-        if name == "replay" {
-            return Err("git replay is not supported".into());
-        }
         let key = os_bytes(name)?;
         if [
             b"remote-http".as_slice(),
@@ -2122,6 +2152,53 @@ fn run_command(
         out.flush()?;
         return Ok(0);
     }
+    if let Command::Workflow(WorkflowCommand::Replay(args)) = &cli.command {
+        let repo = Repository::discover_scripting(&directory)?;
+        let target = match (&args.onto, &args.advance) {
+            (Some(newbase), None) => {
+                rgit_core::replay::ReplayTarget::Onto(os_bytes(newbase)?.to_vec())
+            }
+            (None, Some(branch)) => {
+                rgit_core::replay::ReplayTarget::Advance(os_bytes(branch)?.to_vec())
+            }
+            _ => return Err("replay requires exactly one of --onto or --advance".into()),
+        };
+        let ref_action = match args.ref_action {
+            ReplayRefActionArg::Print => rgit_core::replay::ReplayRefAction::Print,
+            ReplayRefActionArg::Update => rgit_core::replay::ReplayRefAction::Update,
+        };
+        let mut ranges = Vec::with_capacity(args.ranges.len());
+        for range in &args.ranges {
+            ranges.push(os_bytes(range)?.to_vec());
+        }
+        let settings = repo.config_stack(&directory, None, true, overrides)?;
+        let now: i64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            .try_into()?;
+        let committer = identity_with_stack(&repo, "COMMITTER", now, &settings).ok();
+        let options = rgit_core::replay::ReplayOptions {
+            target,
+            contained: args.contained,
+            ref_action,
+            ranges,
+            committer,
+        };
+        return match repo.replay_commits(&options)? {
+            rgit_core::replay::ReplayOutcome::Conflict => Ok(1),
+            rgit_core::replay::ReplayOutcome::Clean(updates) => {
+                if ref_action == rgit_core::replay::ReplayRefAction::Print {
+                    for update in updates {
+                        out.write_all(b"update ")?;
+                        out.write_all(&update.name)?;
+                        writeln!(out, " {} {}", update.new_id, update.old_id)?;
+                    }
+                    out.flush()?;
+                }
+                Ok(0)
+            }
+        };
+    }
     if let Some(code) = server_cli::run(&cli.command, &directory, overrides, out)? {
         return Ok(code);
     }
@@ -2274,6 +2351,7 @@ fn run_command(
         Command::Maintenance(_) => unreachable!("maintenance was handled above"),
         Command::Power(_) => unreachable!("maintainer command was handled above"),
         Command::Workflow(WorkflowCommand::Init(_))
+        | Command::Workflow(WorkflowCommand::Replay(_))
         | Command::Transport(_)
         | Command::Branch(_)
         | Command::Workflow(WorkflowCommand::Checkout(_))
