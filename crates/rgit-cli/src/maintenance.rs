@@ -96,6 +96,10 @@ pub(crate) struct Repack {
     filter: Option<String>,
     #[arg(short)]
     all: bool,
+    #[arg(long, conflicts_with = "geometric")]
+    cruft: bool,
+    #[arg(long, value_name = "approxidate", requires = "cruft")]
+    cruft_expiration: Option<String>,
     #[arg(short = 'g', long, conflicts_with = "all", value_parser = clap::value_parser!(u64).range(2..))]
     geometric: Option<u64>,
     #[arg(short)]
@@ -121,6 +125,12 @@ pub(crate) struct Gc {
     prune: Option<OsString>,
     #[arg(long, conflicts_with = "prune")]
     no_prune: bool,
+    #[arg(long, overrides_with = "no_cruft")]
+    cruft: bool,
+    #[arg(long, overrides_with = "cruft")]
+    no_cruft: bool,
+    #[arg(long, value_name = "approxidate")]
+    cruft_expiration: Option<String>,
     #[arg(long)]
     keep_largest_pack: bool,
     #[arg(short = 'q', long = "quiet")]
@@ -396,8 +406,11 @@ pub(crate) fn run(
                 write_midx: args.write_midx,
                 write_bitmap: args.write_bitmap,
                 local: args.local,
+                write_rev_index: None,
             };
-            if let Some(factor) = args.geometric {
+            if args.cruft {
+                repo.repack_cruft(options, args.cruft_expiration.as_deref())?;
+            } else if let Some(factor) = args.geometric {
                 repo.repack_geometric(options, factor)?;
             } else {
                 repo.repack(options)?;
@@ -405,16 +418,28 @@ pub(crate) fn run(
             0
         }
         MaintenanceCommand::Gc(args) => {
+            if args.no_cruft && args.cruft_expiration.is_some() {
+                return Err("--cruft-expiration cannot be used with --no-cruft".into());
+            }
             let prune = match (&args.prune, args.no_prune) {
                 (_, true) => Prune::No,
                 (Some(date), false) => Prune::Date(os_bytes(date)?.as_ref()),
                 (None, false) => Prune::Configured,
+            };
+            let cruft = if args.cruft {
+                Some(true)
+            } else if args.no_cruft {
+                Some(false)
+            } else {
+                None
             };
             repo.gc_with_options(GcOptions {
                 auto: args.auto,
                 aggressive: args.aggressive,
                 prune,
                 keep_largest_pack: args.keep_largest_pack,
+                cruft,
+                cruft_expiration: args.cruft_expiration.as_deref(),
             })?;
             0
         }
