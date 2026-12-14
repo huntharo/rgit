@@ -112,16 +112,104 @@ pub(crate) struct WalkGraph {
     uses_v2: bool,
 }
 
+/// Dense 1-bit-per-row bitset over `WalkGraph` `u32` commit positions.
+#[derive(Clone, Default)]
+pub(crate) struct BitSet {
+    words: Vec<u64>,
+}
+
+impl BitSet {
+    pub(crate) fn with_bits(bits: usize) -> Self {
+        Self {
+            words: vec![0; bits.div_ceil(64)],
+        }
+    }
+
+    pub(crate) fn resize_bits(&mut self, bits: usize) {
+        self.words.resize(bits.div_ceil(64), 0);
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, bit: u32) -> bool {
+        let idx = (bit as usize) >> 6;
+        self.words
+            .get(idx)
+            .is_some_and(|&word| (word & (1u64 << (bit & 63))) != 0)
+    }
+
+    /// Insert `bit`, returning `true` if it was not previously present.
+    #[inline]
+    pub(crate) fn insert(&mut self, bit: u32) -> bool {
+        let idx = (bit as usize) >> 6;
+        let mask = 1u64 << (bit & 63);
+        let word = &mut self.words[idx];
+        let was_set = (*word & mask) != 0;
+        *word |= mask;
+        !was_set
+    }
+
+    /// Collect all set bit positions in ascending order.
+    pub(crate) fn set_positions(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (word_idx, &raw) in self.words.iter().enumerate() {
+            let mut word = raw;
+            let base = (word_idx as u32) << 6;
+            while word != 0 {
+                let tz = word.trailing_zeros();
+                out.push(base + tz);
+                word &= word - 1;
+            }
+        }
+        out
+    }
+
+    /// Materialize a `Vec<bool>` view for callers that still accept a boolean slice.
+    pub(crate) fn to_bools(&self, len: usize) -> Vec<bool> {
+        let mut out = vec![false; len];
+        for pos in self.set_positions() {
+            if let Some(slot) = out.get_mut(pos as usize) {
+                *slot = true;
+            }
+        }
+        out
+    }
+}
+
+/// Extract literal positive path keys eligible for commit-graph changed-path
+/// Bloom filtering. Returns `None` if any pathspec uses magic, wildcards,
+/// negation, attributes, or matches the root tree.
+pub(crate) fn bloom_path_keys<'a>(
+    specs: &'a crate::pathspec::Pathspecs<'_>,
+) -> Option<Vec<&'a [u8]>> {
+    const MAX_BLOOM_PATHS: usize = 64;
+    let items = specs.items();
+    if items.is_empty() || items.len() > MAX_BLOOM_PATHS {
+        return None;
+    }
+    let mut keys = Vec::with_capacity(items.len());
+    for item in items {
+        if !item.is_plain() || item.has_wildcards() {
+            return None;
+        }
+        let key = item.pattern.strip_suffix(b"/").unwrap_or(&item.pattern);
+        if key.is_empty() || key.starts_with(b"/") || key.windows(2).any(|w| w == b"//") {
+            return None;
+        }
+        keys.push(key);
+    }
+    Some(keys)
+}
+
 struct WalkLayer {
     parents: ParentRows,
     times: Vec<u64>,
     trees: Vec<u8>,
-    unchanged: Vec<bool>,
+    unchanged: BitSet,
 }
 
 impl WalkGraph {
     pub(crate) fn load(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
-        Self::load_for_path(objects, hash, None)
+        Self::load_for_paths(objects, hash, &[])
     }
 
     /// Evaluate one path while each layer is in memory. Ordinary history
@@ -130,6 +218,17 @@ impl WalkGraph {
         objects: &Anchor,
         hash: HashKind,
         path: Option<&[u8]>,
+    ) -> Result<Option<Self>, Error> {
+        Self::load_for_paths(objects, hash, path.as_slice())
+    }
+
+    /// Evaluate a small set of literal positive paths while each layer is in
+    /// memory. A row is marked `unchanged` iff every requested path misses its
+    /// non-empty Bloom filter.
+    pub(crate) fn load_for_paths(
+        objects: &Anchor,
+        hash: HashKind,
+        paths: &[&[u8]],
     ) -> Result<Option<Self>, Error> {
         let mut graph = Self::default();
         let mut base = Graph::default();
@@ -148,9 +247,9 @@ impl WalkGraph {
             graph
                 .layer_of
                 .resize(layer.layer.rows().end, base.layers.len() as u8);
-            let unchanged = match (path, layer.bloom) {
-                (Some(path), Some((index, data))) => bloom_misses(path, index, data)?,
-                _ => Vec::new(),
+            let unchanged = match (paths.is_empty(), layer.bloom) {
+                (false, Some((index, data))) => bloom_misses_all(paths, index, data)?,
+                _ => BitSet::default(),
             };
             graph.data.push(WalkLayer {
                 unchanged,
@@ -213,7 +312,7 @@ impl WalkGraph {
 
     pub(crate) fn unchanged(&self, pos: u32) -> bool {
         let (layer, i) = self.local(pos);
-        self.data[layer].unchanged.get(i).copied().unwrap_or(false)
+        self.data[layer].unchanged.contains(i as u32)
     }
 
     pub(crate) fn time(&self, pos: u32) -> i64 {
@@ -767,26 +866,33 @@ fn murmur(path: &[u8], mut hash: u32) -> u32 {
 
 /// Offsets and header have already passed verify_bloom. An empty filter
 /// carries no information. V1 signed-byte hashing is portable for ASCII only.
-fn bloom_misses(path: &[u8], index: &[u8], data: &[u8]) -> Result<Vec<bool>, Error> {
+/// A row is marked set iff EVERY requested path misses the filter.
+fn bloom_misses_all(paths: &[&[u8]], index: &[u8], data: &[u8]) -> Result<BitSet, Error> {
     let hashes = word(data, 4)?;
-    if hashes > 32 || (word(data, 0)? == 1 && !path.is_ascii()) {
-        return Ok(Vec::new());
+    if hashes > 32 || (word(data, 0)? == 1 && paths.iter().any(|path| !path.is_ascii())) {
+        return Ok(BitSet::default());
     }
-    let (start, step) = bloom_hashes(path);
-    let mut begin = 0;
-    let mut misses = Vec::with_capacity(index.len() / 4);
-    for offset in index.as_chunks::<4>().0 {
+    let keys: Vec<(u32, u32)> = paths.iter().map(|path| bloom_hashes(path)).collect();
+    let count = index.len() / 4;
+    let mut misses = BitSet::with_bits(count);
+    let mut begin = 0usize;
+    for (row, offset) in index.as_chunks::<4>().0.iter().enumerate() {
         let end = u32::from_be_bytes(*offset) as usize;
         let filter = &data[12 + begin..12 + end];
         begin = end;
-        misses.push(
-            !filter.is_empty()
-                && (0..hashes).any(|i| {
-                    let bit =
-                        start.wrapping_add(i.wrapping_mul(step)) as usize % (filter.len() * 8);
-                    filter[bit / 8] & (1 << (bit % 8)) == 0
-                }),
-        );
+        if filter.is_empty() {
+            continue;
+        }
+        let bits = filter.len() * 8;
+        let all_miss = keys.iter().all(|&(start, step)| {
+            (0..hashes).any(|i| {
+                let bit = start.wrapping_add(i.wrapping_mul(step)) as usize % bits;
+                filter[bit / 8] & (1 << (bit % 8)) == 0
+            })
+        });
+        if all_miss {
+            misses.insert(row as u32);
+        }
     }
     Ok(misses)
 }

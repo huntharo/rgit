@@ -5,7 +5,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use crate::history_filter::{Filter, FilterOptions};
 use crate::inspection::{InspectionObjects, decode_tree, object_link, store_corrupt};
 use crate::log_show::Commit;
-use crate::store::commit_graph::WalkGraph;
+use crate::store::commit_graph::{BitSet, WalkGraph, bloom_path_keys};
 use crate::{BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository};
 use rgit_kernel::tree::TreeMode;
 
@@ -457,6 +457,70 @@ thread_local! {
     static COMMITS_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+struct CommitSet {
+    bits: BitSet,
+    oids: HashSet<ObjectId>,
+    empty: bool,
+}
+
+impl CommitSet {
+    fn empty() -> Self {
+        Self {
+            bits: BitSet::default(),
+            oids: HashSet::new(),
+            empty: true,
+        }
+    }
+
+    fn from_hash_set(set: &HashSet<ObjectId>, graph: &WalkGraph) -> Self {
+        if set.is_empty() {
+            return Self::empty();
+        }
+        let mut bits = BitSet::with_bits(graph.len());
+        let mut oids = HashSet::new();
+        for &id in set {
+            if let Some(pos) = graph.position(id.oid()) {
+                bits.insert(pos);
+            } else {
+                oids.insert(id);
+            }
+        }
+        Self {
+            bits,
+            oids,
+            empty: false,
+        }
+    }
+
+    #[inline]
+    fn contains_row(&self, pos: u32) -> bool {
+        !self.empty && self.bits.contains(pos)
+    }
+
+    #[inline]
+    fn contains_id(&self, graph: &WalkGraph, id: ObjectId) -> bool {
+        if self.empty {
+            return false;
+        }
+        if let Some(pos) = graph.position(id.oid()) {
+            self.bits.contains(pos)
+        } else {
+            self.oids.contains(&id)
+        }
+    }
+
+    fn to_hash_set(&self, graph: &WalkGraph) -> HashSet<ObjectId> {
+        if self.empty {
+            return HashSet::new();
+        }
+        let mut set = self.oids.clone();
+        for pos in self.bits.set_positions() {
+            set.insert(graph.id(pos).into());
+        }
+        set
+    }
+}
+
 pub(crate) struct QueryWalk {
     objects: InspectionObjects,
     shallow: HashSet<ObjectId>,
@@ -468,8 +532,9 @@ pub(crate) struct QueryWalk {
     object_ends: Vec<usize>,
     pub(crate) nodes: HashMap<ObjectId, CommitNode>,
     graph: WalkGraph,
-    checked: HashSet<u32>,
-    visited: Vec<bool>,
+    bloom_active: bool,
+    checked: BitSet,
+    visited: BitSet,
     rows: usize,
     edges: usize,
     limits: GraphLimits,
@@ -544,8 +609,9 @@ impl QueryWalk {
             object_ends: Vec::new(),
             nodes: HashMap::new(),
             graph: WalkGraph::default(),
-            checked: HashSet::new(),
-            visited: Vec::new(),
+            bloom_active: false,
+            checked: BitSet::default(),
+            visited: BitSet::default(),
             rows: 0,
             edges: 0,
             limits,
@@ -619,7 +685,7 @@ impl QueryWalk {
         let Some(pos) = self.graph.position(id.oid()) else {
             return Ok(Visit::Object(id));
         };
-        if !self.checked.contains(&pos) && !self.visited[pos as usize] {
+        if !self.checked.contains(pos) && !self.visited.contains(pos) {
             let (actual, data) = self.objects.read(id)?;
             if actual != ObjectKind::Commit {
                 return Err(Error::UnexpectedKind {
@@ -633,7 +699,7 @@ impl QueryWalk {
     }
 
     fn visit_row(&mut self, pos: u32) -> Result<(), Error> {
-        if !std::mem::replace(&mut self.visited[pos as usize], true) {
+        if self.visited.insert(pos) {
             self.rows += 1;
             if self.nodes.len() + self.rows > self.limits.max_commits {
                 return Err(Error::GraphLimit {
@@ -685,27 +751,30 @@ impl QueryWalk {
         self.reachable_parents(roots, false)
     }
 
-    fn reachable_parents(
+    fn reachable_set(
         &mut self,
         roots: impl IntoIterator<Item = ObjectId>,
         first: bool,
-    ) -> Result<HashSet<ObjectId>, Error> {
-        let limit = if first { 1 } else { usize::MAX };
-        let mut reached = HashSet::new();
+    ) -> Result<CommitSet, Error> {
         let mut pending = roots.into_iter().map(Visit::Object).collect::<Vec<_>>();
+        if pending.is_empty() {
+            return Ok(CommitSet::empty());
+        }
+        let limit = if first { 1 } else { usize::MAX };
+        let mut bits = BitSet::with_bits(self.graph.len());
+        let mut oids = HashSet::new();
         while let Some(next) = pending.pop() {
             #[cfg(test)]
             REACHABILITY_WORK.with(|work| work.set(work.get() + 1));
-            let id = self.id(next);
-            if !reached.insert(id) {
-                continue;
-            }
-            match if let Visit::Object(id) = next {
-                self.enter(id)?
-            } else {
-                next
-            } {
+            let next = match next {
+                Visit::Object(id) => self.enter(id)?,
+                row => row,
+            };
+            match next {
                 Visit::Row(pos) => {
+                    if !bits.insert(pos) {
+                        continue;
+                    }
                     self.visit_row(pos)?;
                     pending.extend(
                         self.graph
@@ -717,6 +786,9 @@ impl QueryWalk {
                     );
                 }
                 Visit::Object(id) => {
+                    if !oids.insert(id) {
+                        continue;
+                    }
                     pending.extend(
                         self.node(id)?
                             .parents
@@ -728,7 +800,20 @@ impl QueryWalk {
                 }
             }
         }
-        Ok(reached)
+        Ok(CommitSet {
+            bits,
+            oids,
+            empty: false,
+        })
+    }
+
+    fn reachable_parents(
+        &mut self,
+        roots: impl IntoIterator<Item = ObjectId>,
+        first: bool,
+    ) -> Result<HashSet<ObjectId>, Error> {
+        let set = self.reachable_set(roots, first)?;
+        Ok(set.to_hash_set(&self.graph))
     }
 
     pub(crate) fn ordered(&mut self, root: ObjectId) -> Result<Vec<ObjectId>, Error> {
@@ -740,13 +825,14 @@ impl QueryWalk {
         root: ObjectId,
         excluded: &HashSet<ObjectId>,
     ) -> Result<Vec<ObjectId>, Error> {
+        let excluded = CommitSet::from_hash_set(excluded, &self.graph);
         Ok(self
             .select(
                 &[Tip {
                     id: root,
                     side: Side::Right,
                 }],
-                excluded,
+                &excluded,
                 &RevListOptions::default(),
                 None,
                 &HashSet::new(),
@@ -759,27 +845,38 @@ impl QueryWalk {
     fn select(
         &mut self,
         tips: &[Tip],
-        excluded: &HashSet<ObjectId>,
+        excluded: &CommitSet,
         options: &RevListOptions,
         mut filter: Option<(&mut Filter, bool)>,
         equivalent: &HashSet<ObjectId>,
     ) -> Result<Vec<ListedCommit>, Error> {
         let mut seen = HashSet::new();
-        let mut marked = vec![false; self.graph.len()];
+        let mut marked = BitSet::with_bits(self.graph.len());
         let mut pending = Pending::new();
         let mut serial = 0usize;
         let mut insert = |walk: &mut Self, pending: &mut Pending, next, side| {
-            let id = walk.id(next);
-            if (!excluded.is_empty() && excluded.contains(&id)) || walk.omitted.contains(&id) {
-                return Ok(());
-            }
             let next = match next {
-                Visit::Object(id) => walk.enter(id)?,
-                row => row,
+                Visit::Object(id) => {
+                    if excluded.contains_id(&walk.graph, id)
+                        || (!walk.omitted.is_empty() && walk.omitted.contains(&id))
+                    {
+                        return Ok(());
+                    }
+                    walk.enter(id)?
+                }
+                Visit::Row(pos) => {
+                    if excluded.contains_row(pos)
+                        || (!walk.omitted.is_empty()
+                            && walk.omitted.contains(&walk.graph.id(pos).into()))
+                    {
+                        return Ok(());
+                    }
+                    Visit::Row(pos)
+                }
             };
             let time = match next {
                 Visit::Row(pos) => {
-                    if std::mem::replace(&mut marked[pos as usize], true) {
+                    if !marked.insert(pos) {
                         return Ok(());
                     }
                     walk.visit_row(pos)?;
@@ -805,7 +902,7 @@ impl QueryWalk {
         let limit = options.max_count.unwrap_or(usize::MAX);
         // The CLI shares this result with --count. Avoid doubling the
         // output buffer for a full traversal of a large indexed history.
-        let capacity = if excluded.is_empty() && !options.first_parent && filter.is_none() {
+        let capacity = if excluded.empty && !options.first_parent && filter.is_none() {
             self.graph.len().min(limit).min(self.limits.max_commits)
         } else {
             0
@@ -1630,6 +1727,214 @@ impl Repository {
         Ok(total)
     }
 
+    /// Count reachable commits directly on dense `u32` `WalkGraph` positions
+    /// using 1-bit-per-commit bitsets and zero ODB commit object reads when
+    /// every tip is covered by the commit-graph. Returns `Ok(None)` to fall
+    /// back to the full revision walk.
+    pub fn rev_list_count(
+        &self,
+        revisions: &[&BStr],
+        options: &RevListOptions,
+        limits: GraphLimits,
+    ) -> Result<Option<usize>, Error> {
+        if options.objects
+            || options.maximal_only
+            || options.no_walk
+            || options.ignore_missing
+            || options.unpacked
+            || options.no_kept_objects
+            || options.rewrite_merges()
+            || !options.paths.is_empty()
+            || options.max_count.is_some()
+            || options.skip != 0
+            || options.cherry != PatchEquivalence::Ignore
+            || options.left_only
+            || options.right_only
+            || options.left_right
+            || options.ancestry_path
+            || options.boundary
+            || options.missing != MissingAction::Error
+            || options.bisect.is_some()
+            || options.bisect_refs
+            || options
+                .object_type
+                .is_some_and(|kind| kind != ObjectKind::Commit)
+        {
+            return Ok(None);
+        }
+        let common = self.common_anchor()?;
+        if options.read_grafts {
+            if common.lstat(b"info/grafts")?.is_some_and(|m| m.len > 0)
+                || !crate::graph::read_shallow_boundaries(&common, self.object_hash(), limits)?
+                    .is_empty()
+            {
+                return Ok(None);
+            }
+        } else if !self.history_boundaries(&common, limits)?.is_empty() {
+            return Ok(None);
+        }
+        if self.config_bool("core.commitgraph")? == Some(false)
+            || !crate::replace::for_reads(&self.inner)?.is_empty()
+        {
+            return Ok(None);
+        }
+        let graph = match WalkGraph::load(&common.sub(b"objects")?, self.object_hash()) {
+            Ok(Some(graph)) => graph,
+            Ok(None)
+            | Err(
+                crate::store::Error::Malformed(_)
+                | crate::store::Error::GenerationMismatch(_)
+                | crate::store::Error::Checksum(_),
+            ) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let refs = self.inner.open_ref_view()?;
+        let resolve_pos = |raw: &[u8]| -> Result<Option<u32>, Error> {
+            let name = if raw.is_empty() {
+                b"HEAD".as_slice()
+            } else {
+                raw
+            };
+            if let Ok(id) = ObjectId::from_hex(name)
+                && id.kind() == self.object_hash()
+            {
+                return Ok(graph.position(id.oid()));
+            }
+            if name.contains(&b':')
+                || name.contains(&b'~')
+                || name.contains(&b'^')
+                || name.contains(&b'@')
+            {
+                return Ok(None);
+            }
+            Ok(self
+                .inner
+                .resolve_name_only(name, &refs)?
+                .and_then(|oid| graph.position(oid)))
+        };
+        let mut positive = Vec::new();
+        let mut negative = Vec::new();
+        for &revision in revisions {
+            let raw: &[u8] = revision.as_ref();
+            if raw.contains(&b':') || raw.windows(3).any(|p| p == b"^{/") {
+                return Ok(None);
+            }
+            if let Some(offset) = raw.windows(2).position(|pair| pair == b"..") {
+                if raw[offset..].starts_with(b"...") {
+                    return Ok(None);
+                }
+                let Some(left) = resolve_pos(&raw[..offset])? else {
+                    return Ok(None);
+                };
+                let Some(right) = resolve_pos(&raw[offset + 2..])? else {
+                    return Ok(None);
+                };
+                negative.push(left);
+                positive.push(right);
+            } else if let Some(exclude) = raw.strip_prefix(b"^") {
+                let Some(pos) = resolve_pos(exclude)? else {
+                    return Ok(None);
+                };
+                negative.push(pos);
+            } else {
+                let Some(pos) = resolve_pos(raw)? else {
+                    return Ok(None);
+                };
+                positive.push(pos);
+            }
+        }
+        for (id, _) in self.history_refs(options)? {
+            let Some(pos) = graph.position(id.oid()) else {
+                return Ok(None);
+            };
+            positive.push(pos);
+        }
+        let mut visited = BitSet::with_bits(graph.len());
+        let mut excluded = if negative.is_empty() {
+            BitSet::default()
+        } else {
+            BitSet::with_bits(graph.len())
+        };
+        let mut stack: Vec<u32> = Vec::new();
+        let mut rows = 0usize;
+        let mut edges = 0usize;
+        if !negative.is_empty() {
+            let exclude_limit = if options.exclude_first_parent_only {
+                1
+            } else {
+                usize::MAX
+            };
+            stack.extend(negative);
+            while let Some(pos) = stack.pop() {
+                if !excluded.insert(pos) {
+                    continue;
+                }
+                if visited.insert(pos) {
+                    rows += 1;
+                    if rows > limits.max_commits {
+                        return Err(Error::GraphLimit {
+                            resource: "commits",
+                            limit: limits.max_commits,
+                        });
+                    }
+                    edges += graph.parents(pos).len();
+                    if edges > limits.max_parent_links {
+                        return Err(Error::GraphLimit {
+                            resource: "parent links",
+                            limit: limits.max_parent_links,
+                        });
+                    }
+                }
+                let parents = graph.parents(pos);
+                for &parent in &parents[..parents.len().min(exclude_limit)] {
+                    if !excluded.contains(parent) {
+                        stack.push(parent);
+                    }
+                }
+            }
+        }
+        let mut seen = BitSet::with_bits(graph.len());
+        let mut count = 0usize;
+        let parent_limit = if options.first_parent { 1 } else { usize::MAX };
+        stack.extend(positive);
+        while let Some(pos) = stack.pop() {
+            if (!excluded.contains(pos)) && seen.insert(pos) {
+                if visited.insert(pos) {
+                    rows += 1;
+                    if rows > limits.max_commits {
+                        return Err(Error::GraphLimit {
+                            resource: "commits",
+                            limit: limits.max_commits,
+                        });
+                    }
+                    edges += graph.parents(pos).len();
+                    if edges > limits.max_parent_links {
+                        return Err(Error::GraphLimit {
+                            resource: "parent links",
+                            limit: limits.max_parent_links,
+                        });
+                    }
+                }
+                let parents = graph.parents(pos);
+                if options.selects_parent_count(parents.len()) {
+                    count += 1;
+                }
+                for &parent in &parents[..parents.len().min(parent_limit)] {
+                    if !excluded.contains(parent) && !seen.contains(parent) {
+                        stack.push(parent);
+                    }
+                }
+            }
+        }
+        if rows != 0 {
+            let db = self.inner.object_database()?;
+            if !db.covers_graph_positions(&graph, &visited.set_positions())? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(count))
+    }
+
     pub fn rev_list(
         &self,
         revisions: &[&BStr],
@@ -1714,9 +2019,7 @@ impl Repository {
     ) -> Result<RevList, Error> {
         let mut filter = filter;
         let mut walk = QueryWalk::open(self, limits, options.read_grafts)?;
-        if options.paths.is_empty()
-            && !options.rewrite_merges()
-            && options.cherry == PatchEquivalence::Ignore
+        if options.cherry == PatchEquivalence::Ignore
             && options.order != Order::AuthorDate
             && options.missing == MissingAction::Error
             && filter
@@ -1728,7 +2031,22 @@ impl Repository {
             && crate::replace::for_reads(&self.inner)?.is_empty()
         {
             let objects = self.common_anchor()?.sub(b"objects")?;
-            let graph = match WalkGraph::load(&objects, self.object_hash()) {
+            let specs = if !options.paths.is_empty()
+                && self.config_bool("commitgraph.readchangedpaths")? != Some(false)
+            {
+                Some(crate::pathspec::Pathspecs::with_attributes(
+                    &self.inner,
+                    &options.paths,
+                )?)
+            } else {
+                None
+            };
+            let bloom_keys = specs.as_ref().and_then(bloom_path_keys);
+            let loaded = match &bloom_keys {
+                Some(keys) => WalkGraph::load_for_paths(&objects, self.object_hash(), keys),
+                None => WalkGraph::load(&objects, self.object_hash()),
+            };
+            let graph = match loaded {
                 Ok(Some(graph)) => graph,
                 Ok(None) => return self.rev_list_walk(revisions, options, walk, filter),
                 Err(
@@ -1742,7 +2060,9 @@ impl Repository {
                 }
                 Err(error) => return Err(error.into()),
             };
-            walk.visited.resize(graph.len(), false);
+            walk.checked.resize_bits(graph.len());
+            walk.visited.resize_bits(graph.len());
+            walk.bloom_active = bloom_keys.is_some();
             walk.graph = graph;
             let dates = filter.as_mut().map(|(f, _)| (&mut **f, false));
             match self.rev_list_walk(revisions, options, walk, dates) {
@@ -1960,7 +2280,7 @@ impl Repository {
                 ))));
             }
         }
-        let excluded = walk.reachable_parents(exclusions, options.exclude_first_parent_only)?;
+        let excluded = walk.reachable_set(exclusions, options.exclude_first_parent_only)?;
         let equivalent = if options.cherry != PatchEquivalence::Ignore
             && tips.iter().any(|tip| tip.side == Side::Left)
         {
@@ -2014,7 +2334,7 @@ impl Repository {
             let mut shown = HashSet::new();
             for entry in &candidates {
                 for parent in walk.parents_of(entry.id, false)? {
-                    if excluded.contains(&parent) && shown.insert(parent) {
+                    if excluded.contains_id(&walk.graph, parent) && shown.insert(parent) {
                         edges.push(parent);
                     }
                 }
@@ -2041,13 +2361,31 @@ impl Repository {
             };
             if simplify {
                 let roots = tips.iter().map(|tip| tip.id);
+                let excluded_set = excluded.to_hash_set(&walk.graph);
                 let decisions = history_simplify::simplify(
                     self,
                     options,
                     &options.paths,
                     roots.clone(),
-                    &excluded,
-                    |id| (walk.nodes[&id].tree, &walk.nodes[&id].parents),
+                    &excluded_set,
+                    |id| {
+                        if let Some(pos) = walk.graph.position(id.oid()) {
+                            walk.visit_row(pos)?;
+                            let tree = walk.graph.tree(pos)?.into();
+                            let raw_parents = walk.graph.parents(pos);
+                            let bloom_unchanged = walk.bloom_active
+                                && raw_parents.len() == 1
+                                && walk.graph.unchanged(pos);
+                            let parent_ids = raw_parents
+                                .iter()
+                                .map(|&p| ObjectId::from(walk.graph.id(p)))
+                                .collect();
+                            Ok((tree, parent_ids, bloom_unchanged))
+                        } else {
+                            let node = walk.node(id)?;
+                            Ok((node.tree, node.parents.clone(), false))
+                        }
+                    },
                     options.include_parents,
                 )?;
                 let shown = history_simplify::selected(roots, &decisions);
@@ -2112,7 +2450,7 @@ impl Repository {
             if options.include_parents {
                 for &id in &boundary {
                     if !options.first_parent
-                        || excluded.contains(&id)
+                        || excluded.contains_id(&walk.graph, id)
                         || walk.nodes.contains_key(&id)
                     {
                         if walk.graph.position(id.oid()).is_none() {
@@ -2128,7 +2466,7 @@ impl Repository {
         };
         missing.append(&mut walk.missing_commits);
         let objects = if options.objects {
-            let mut seen = excluded.clone();
+            let mut seen = excluded.to_hash_set(&walk.graph);
             let mut negative: Vec<_> = negative_objects
                 .into_iter()
                 .map(|object| (object, true))
@@ -2192,7 +2530,9 @@ impl Repository {
         if !options.objects_edge {
             edges.clear();
         }
-        if walk.rows != 0 && !db.covers_graph(&walk.graph, &walk.visited)? {
+        if walk.rows != 0
+            && !db.covers_graph(&walk.graph, &walk.visited.to_bools(walk.graph.len()))?
+        {
             return Err(Error::Other(Box::new(StaleGraph)));
         }
         if !options.include_parents {

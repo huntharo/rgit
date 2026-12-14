@@ -473,6 +473,7 @@ fn ls_files(
         }
         write_entry_path(out, &relative(shown_prefix, path), args.output.nul, false)?;
     }
+    let mut listing_ids = ListingIds::new(repo, args.output.abbrev.as_deref());
     let deduplicate =
         args.deduplicate && !(tagged || args.stage || args.unmerged || args.resolve_undo);
     let mut previous = None;
@@ -502,11 +503,7 @@ fn ls_files(
                 match field {
                     FileField::Bytes(bytes) => out.write_all(bytes)?,
                     FileField::Mode => write!(out, "{:06o}", row.mode)?,
-                    FileField::Name => write!(
-                        out,
-                        "{}",
-                        listing_id(repo, row.id, args.output.abbrev.as_deref())?
-                    )?,
+                    FileField::Name => write!(out, "{}", listing_ids.format(row.id)?)?,
                     FileField::Stage => write!(out, "{}", row.stage)?,
                     FileField::Type => out.write_all(match row.mode {
                         0o160000 => b"commit",
@@ -538,7 +535,7 @@ fn ls_files(
             out.write_all(if args.output.nul { b"\0" } else { b"\n" })?;
         } else {
             if args.stage || args.unmerged || undo {
-                let id = listing_id(repo, row.id, args.output.abbrev.as_deref())?;
+                let id = listing_ids.format(row.id)?;
                 write!(out, "{:06o} {} {}\t", row.mode, id, row.stage)?;
             }
             eol(out, rows.index_eol.get(index))?;
@@ -574,21 +571,50 @@ fn ls_files(
     Ok(0)
 }
 
-fn listing_id(repo: &Repository, id: rgit_core::ObjectId, abbrev: Option<&str>) -> Result<String> {
-    Ok(match abbrev {
-        None => id.to_string(),
-        Some("auto") => repo.abbreviate(id)?,
-        Some(length) => {
-            let length = length
-                .parse::<usize>()
-                .map_err(|error| rgit_core::Error::Other(Box::new(error)))?;
-            if length == 0 || length >= id.to_string().len() {
-                id.to_string()
-            } else {
-                repo.abbreviate_to(id, Some(length.max(4)))?
-            }
+/// Lazily initialized command-local abbreviation cache for multi-row listings.
+struct ListingIds<'a> {
+    repo: &'a Repository,
+    abbrev: Option<&'a str>,
+    view: Option<Option<rgit_core::log_show::Abbreviations>>,
+}
+
+impl<'a> ListingIds<'a> {
+    fn new(repo: &'a Repository, abbrev: Option<&'a str>) -> Self {
+        Self {
+            repo,
+            abbrev,
+            view: None,
         }
-    })
+    }
+
+    fn format(&mut self, id: rgit_core::ObjectId) -> Result<String> {
+        let Some(abbrev) = self.abbrev else {
+            return Ok(id.to_string());
+        };
+        let view = match &mut self.view {
+            Some(view) => view,
+            None => {
+                let created = if abbrev == "auto" {
+                    Some(self.repo.abbreviations(None)?)
+                } else {
+                    let length = abbrev
+                        .parse::<usize>()
+                        .map_err(|error| rgit_core::Error::Other(Box::new(error)))?;
+                    let hex_len = self.repo.object_hash().byte_len() * 2;
+                    if length == 0 || length >= hex_len {
+                        None
+                    } else {
+                        Some(self.repo.abbreviations(Some(length.max(4)))?)
+                    }
+                };
+                self.view.insert(created)
+            }
+        };
+        match view {
+            Some(abbreviations) => Ok(abbreviations.abbreviate(id)?),
+            None => Ok(id.to_string()),
+        }
+    }
 }
 
 enum FileField {
@@ -733,34 +759,17 @@ fn show_ref(repo: &Repository, args: &ShowRefArgs, out: &mut impl Write) -> Resu
         }
         result => result?,
     };
-    let format_id = |id: rgit_core::ObjectId| {
-        if let Some(abbrev) = args.abbrev.as_deref() {
-            if abbrev == "auto" {
-                repo.abbreviate(id)
-            } else {
-                let length = abbrev
-                    .parse::<usize>()
-                    .map_err(|error| rgit_core::Error::Other(Box::new(error)))?;
-                if length == 0 {
-                    Ok(id.to_string())
-                } else {
-                    repo.abbreviate_to(id, Some(length))
-                }
-            }
-        } else {
-            Ok(id.to_string())
-        }
-    };
+    let mut listing_ids = ListingIds::new(repo, args.abbrev.as_deref());
     if !args.quiet {
         for (reference, peeled) in &refs {
-            write!(out, "{}", format_id(reference.id)?)?;
+            write!(out, "{}", listing_ids.format(reference.id)?)?;
             if !args.hash {
                 out.write_all(b" ")?;
                 out.write_all(&reference.name)?;
             }
             writeln!(out)?;
             if let Some(id) = peeled {
-                write!(out, "{} ", format_id(*id)?)?;
+                write!(out, "{} ", listing_ids.format(*id)?)?;
                 out.write_all(&reference.name)?;
                 out.write_all(b"^{}\n")?;
             }
@@ -1202,6 +1211,7 @@ fn print_branches(
         .map(|row| display_width(&row.name))
         .max()
         .unwrap_or(0);
+    let mut abbreviations = None;
     for row in items {
         out.write_all(if row.current { b"* " } else { b"  " })?;
         if color {
@@ -1226,7 +1236,11 @@ fn print_branches(
             out.write_all(b" -> ")?;
             out.write_all(&target)?;
         } else if args.verbose > 0 {
-            write!(out, " {} ", repo.abbreviate(row.id)?)?;
+            let view = match &mut abbreviations {
+                Some(view) => view,
+                None => abbreviations.insert(repo.abbreviations(None)?),
+            };
+            write!(out, " {} ", view.abbreviate(row.id)?)?;
             if let Some(tracking) = row.tracking {
                 let detail = match tracking.counts {
                     Some((0, 0)) => String::new(),

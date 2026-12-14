@@ -8018,6 +8018,36 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/hotpath_graph_blame_fsck_perf.rs::hotpath_commands_match_c_git_byte_for_byte_with_and_without_commit_graph"
+    },
+    "REQ-PERF-805": {
+      "statement": "blame over 100+ distinct origins shares one Abbreviations view with O(1) ODB/pack directory opens, skips unchanged commit chains via Bloom filters, and produces byte-identical output to C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/blame_revwalk_perf.rs::blame_abbreviation_reuses_single_view_and_matches_c_git"
+    },
+    "REQ-PERF-806": {
+      "statement": "rev-list --count on a commit-graph-covered history traverses commits via dense u32 bitsets with zero ODB commit reads and falls back safely when tips are uncovered or objects are missing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/blame_revwalk_perf.rs::rev_list_count_uses_dense_bitset_walk_with_zero_odb_commit_reads"
+    },
+    "REQ-PERF-807": {
+      "statement": "log -n K --oneline reads only O(K) commit objects instead of O(total history) via dense u32 commit-graph walks or lazy ODB traversal with exact C Git parity.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/blame_revwalk_perf.rs::log_max_count_reads_only_k_commits_with_exact_c_git_parity"
+    },
+    "REQ-PERF-808": {
+      "statement": "log -- <path> and rev-list -- <path> with --changed-paths commit-graphs skip tree inflations on Bloom-negative single-parent commits while matching commitGraph.readChangedPaths=false and C Git byte-for-byte across merges, renames, root commits, subdirectories, and truncated filters.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/blame_revwalk_perf.rs::log_and_rev_list_path_bloom_skips_trees_with_exact_parity"
+    },
+    "REQ-PERF-809": {
+      "statement": "Multi-item abbreviation paths in for-each-ref, status rebase todo lists, blame, ls-files, show-ref, branch -v, describe --contains --always, and rev-parse reuse a single Abbreviations view with O(1) ODB/pack catalog opens.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/blame_revwalk_perf.rs::multi_item_abbreviation_reuses_single_view_across_commands"
     }
   }
 }

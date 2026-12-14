@@ -16,7 +16,7 @@ use crate::{
     diff_options::DiffAlgorithm,
     inspection::{InspectionObjects, decode_tree, store_corrupt, validate_path},
     log_show::Commit,
-    store::commit_graph::WalkGraph,
+    store::commit_graph::{BitSet, WalkGraph},
 };
 
 pub struct Blame {
@@ -611,6 +611,8 @@ impl Repository {
             lines: Vec::new(),
         };
         let mut revisions = HashMap::new();
+        let mut graph_seen = BitSet::with_bits(commit_graph.as_ref().map_or(0, WalkGraph::len));
+        let mut seen_commits = 0usize;
         let mut cached_files = HashMap::new();
         let mut tree_components = TreeEntryCache::new();
         let mut byte_count = 0usize;
@@ -718,6 +720,13 @@ impl Repository {
                     },
                     file,
                 ));
+                if let Some(pos) = parent.graph_pos {
+                    if graph_seen.insert(pos) {
+                        seen_commits += 1;
+                    }
+                } else {
+                    seen_commits += 1;
+                }
                 revisions.insert(commit, parent);
             }
         }
@@ -804,8 +813,9 @@ impl Repository {
                 }
             };
             // When the commit-graph's changed-path Bloom filter proves `path`
-            // is untouched against the single parent, pass all claims straight
-            // through without inflating either commit or tree objects.
+            // is untouched against the single parent, fast-forward through any
+            // contiguous Bloom-unchanged chain on dense `u32` graph positions
+            // without inflating commits, trees, or intermediate HashMap rows.
             if !options.reverse
                 && use_bloom
                 && parents.len() == 1
@@ -814,24 +824,56 @@ impl Repository {
                 && let Some(graph) = &commit_graph
                 && graph.unchanged(pos)
             {
-                let parent = parents[0];
-                let current_count = revisions.len();
-                if let Entry::Vacant(entry) = revisions.entry(parent) {
-                    let rev = load_revision(
-                        &mut objects,
-                        commit_graph.as_ref(),
-                        parent,
-                        &shallow,
-                        &mut byte_count,
-                    )?;
-                    if current_count >= limits.max_commits || byte_count > 512 * 1024 * 1024 {
-                        return Err(store_corrupt("Blame history limit exceeded"));
-                    }
-                    entry.insert(rev);
-                }
+                let mut cur_pos = graph.parents(pos)[0];
                 link_count += 1;
                 if link_count > limits.max_parent_links {
                     return Err(store_corrupt("Blame parent link limit exceeded"));
+                }
+                if graph_seen.insert(cur_pos) {
+                    seen_commits += 1;
+                    if seen_commits > limits.max_commits {
+                        return Err(store_corrupt("Blame history limit exceeded"));
+                    }
+                }
+                loop {
+                    let cur_id: ObjectId = graph.id(cur_pos).into();
+                    if !excluded.is_empty() && excluded.contains(&cur_id) {
+                        break;
+                    }
+                    let cur_parents = graph.parents(cur_pos);
+                    let single =
+                        cur_parents.len() == 1 || (options.first_parent && !cur_parents.is_empty());
+                    if !single || !graph.unchanged(cur_pos) {
+                        break;
+                    }
+                    steps = steps.saturating_add(claims.len());
+                    if steps > 64_000_000 {
+                        return Err(store_corrupt("Blame line traversal limit exceeded"));
+                    }
+                    cur_pos = cur_parents[0];
+                    link_count += 1;
+                    if link_count > limits.max_parent_links {
+                        return Err(store_corrupt("Blame parent link limit exceeded"));
+                    }
+                    if graph_seen.insert(cur_pos) {
+                        seen_commits += 1;
+                        if seen_commits > limits.max_commits {
+                            return Err(store_corrupt("Blame history limit exceeded"));
+                        }
+                    }
+                }
+                let parent: ObjectId = graph.id(cur_pos).into();
+                if let Entry::Vacant(entry) = revisions.entry(parent) {
+                    entry.insert(Revision {
+                        tree: graph.tree(cur_pos)?.into(),
+                        parents: graph
+                            .parents(cur_pos)
+                            .iter()
+                            .map(|&p| graph.id(p).into())
+                            .collect(),
+                        graph_pos: Some(cur_pos),
+                        data: None,
+                    });
                 }
                 pending.push((
                     Source {
@@ -846,7 +888,6 @@ impl Repository {
             let mut candidates = Vec::new();
             let mut parent_trees = Vec::new();
             for parent in &parents {
-                let current_count = revisions.len();
                 let previous = match revisions.entry(*parent) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
@@ -857,7 +898,14 @@ impl Repository {
                             &shallow,
                             &mut byte_count,
                         )?;
-                        if current_count >= limits.max_commits || byte_count > 512 * 1024 * 1024 {
+                        let newly_seen = match revision.graph_pos {
+                            Some(pos) => graph_seen.insert(pos),
+                            None => true,
+                        };
+                        if newly_seen {
+                            seen_commits += 1;
+                        }
+                        if seen_commits > limits.max_commits || byte_count > 512 * 1024 * 1024 {
                             return Err(store_corrupt("Blame history limit exceeded"));
                         }
                         entry.insert(revision)

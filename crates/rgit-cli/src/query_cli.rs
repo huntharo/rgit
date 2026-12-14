@@ -421,6 +421,7 @@ pub fn run(
                     exclude: opts.exclude,
                 })?;
                 let default = [BStr::new(b"HEAD")];
+                let mut abbreviations = None;
                 for rev in if revisions.is_empty() {
                     &default[..]
                 } else {
@@ -432,7 +433,11 @@ pub fn run(
                         out.write_all(&name)?;
                         writeln!(out)?;
                     } else if args.always {
-                        writeln!(out, "{}", repo.abbreviate_to(id, args.abbrev)?)?;
+                        let view = match &mut abbreviations {
+                            Some(view) => view,
+                            None => abbreviations.insert(repo.abbreviations(args.abbrev)?),
+                        };
+                        writeln!(out, "{}", view.abbreviate(id)?)?;
                     } else {
                         return Err(format!("cannot describe '{rev}'").into());
                     }
@@ -717,6 +722,18 @@ fn rev_list(
         && !args.left_right
         && filters.is_none()
         && let Some(count) = repo.bitmap_object_count(&revisions, &options)?
+    {
+        writeln!(out, "{count}")?;
+        return Ok(0);
+    }
+    if args.count
+        && !objects
+        && walk.disk_usage.is_none()
+        && !walk.bisect_vars
+        && !args.left_right
+        && !cherry_mark
+        && filters.is_none()
+        && let Some(count) = repo.rev_list_count(&revisions, &options, limits)?
     {
         writeln!(out, "{count}")?;
         return Ok(0);
@@ -1123,6 +1140,7 @@ fn rev_parse(
     let mut candidates = Vec::new();
     let mut prefix: Option<&[u8]> = None;
     let mut fallback: Option<&[u8]> = None;
+    let mut abbreviations = None;
     let mut saw_revision = false;
     let mut flags = true;
     let mut selectors = Selectors::default();
@@ -1152,7 +1170,15 @@ fn rev_parse(
                                 out.write_all(name.unwrap_or(&reference.name))?;
                                 writeln!(out)?;
                             }
-                            Some(_) => revision(repo, out, &reference.name, symbolic, quiet, None)?,
+                            Some(_) => revision(
+                                repo,
+                                out,
+                                &reference.name,
+                                symbolic,
+                                quiet,
+                                None,
+                                &mut abbreviations,
+                            )?,
                             None => writeln!(out, "{}", reference.id)?,
                         }
                     }
@@ -1418,7 +1444,15 @@ fn rev_parse(
                             } else {
                                 term.name
                             };
-                            revision(repo, out, &name, Some(mode), quiet, None)?;
+                            revision(
+                                repo,
+                                out,
+                                &name,
+                                Some(mode),
+                                quiet,
+                                None,
+                                &mut abbreviations,
+                            )?;
                         } else {
                             if negative {
                                 out.write_all(b"^")?;
@@ -1449,12 +1483,22 @@ fn rev_parse(
             }
             if selectors.negative && !verify {
                 let inverted = selectors::invert(raw);
-                revision(repo, out, &inverted, symbolic, quiet, None)?;
+                revision(
+                    repo,
+                    out,
+                    &inverted,
+                    symbolic,
+                    quiet,
+                    None,
+                    &mut abbreviations,
+                )?;
                 continue;
             }
             if verify {
                 candidates.push(raw);
-            } else if let Err(error) = revision(repo, out, raw, symbolic, quiet, None) {
+            } else if let Err(error) =
+                revision(repo, out, raw, symbolic, quiet, None, &mut abbreviations)
+            {
                 let Some(rgit_core::Error::Store(cause)) = error.downcast_ref::<rgit_core::Error>()
                 else {
                     return Err(error);
@@ -1498,12 +1542,13 @@ fn rev_parse(
         if verify {
             candidates.push(raw)
         } else {
-            revision(repo, out, raw, symbolic, quiet, None)?
+            revision(repo, out, raw, symbolic, quiet, None, &mut abbreviations)?
         }
     }
     if verify {
         if let [raw] = candidates.as_slice() {
-            if let Err(error) = revision(repo, out, raw, symbolic, quiet, short) {
+            if let Err(error) = revision(repo, out, raw, symbolic, quiet, short, &mut abbreviations)
+            {
                 if let Some(rgit_core::Error::Other(cause)) =
                     error.downcast_ref::<rgit_core::Error>()
                     && cause.is::<rgit_core::rev_list::RevisionError>()
@@ -1759,6 +1804,7 @@ fn revision(
     symbolic: Option<SymbolicName>,
     quiet: bool,
     short: Option<Option<usize>>,
+    abbreviations: &mut Option<rgit_core::log_show::Abbreviations>,
 ) -> Result<()> {
     let (excluded, raw) = raw
         .strip_prefix(b"^")
@@ -1808,7 +1854,11 @@ fn revision(
             out.write_all(b"^")?;
         }
         if let Some(length) = short {
-            writeln!(out, "{}", repo.abbreviate_to(id, length)?)?;
+            let view = match abbreviations {
+                Some(view) => view,
+                None => abbreviations.insert(repo.abbreviations(length)?),
+            };
+            writeln!(out, "{}", view.abbreviate_to(id, length)?)?;
         } else {
             writeln!(out, "{id}")?;
         }
