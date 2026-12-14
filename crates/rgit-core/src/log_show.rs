@@ -1,6 +1,6 @@
 //! Commit history and object display data. Formatting metadata is a CLI concern.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::{
     BStr, Error, GraphLimits, IndexEntry, ObjectId, ObjectKind, Repository,
@@ -496,6 +496,7 @@ impl Repository {
         Ok(Abbreviations {
             session: crate::store::odb::ReadSession::new(db),
             loose: crate::store::odb::LoosePrefixes::default(),
+            cache: HashMap::new(),
             length,
         })
     }
@@ -619,41 +620,72 @@ impl Repository {
 }
 
 /// A command-local view of object names for repeated unique abbreviations.
-/// Each loose fanout is listed and sorted at most once per view.
+/// Each loose fanout is listed and sorted at most once per view, and resolved
+/// prefixes are cached per `(id, min_length, allow_absent)` tuple.
 pub struct Abbreviations {
     session: crate::store::odb::ReadSession<crate::store::odb::ObjectDatabase>,
     loose: crate::store::odb::LoosePrefixes,
+    cache: HashMap<(ObjectId, usize, bool), String>,
     length: usize,
 }
 
 impl Abbreviations {
     pub fn abbreviate(&mut self, id: ObjectId) -> Result<String, Error> {
-        self.prefix(id, false)
+        self.prefix(id, self.length, false)
+    }
+
+    /// Abbreviate `id` to at least `length` hex characters (or this view's
+    /// default length when `None`), reusing the shared ODB catalog and loose
+    /// fanout cache.
+    pub fn abbreviate_to(&mut self, id: ObjectId, length: Option<usize>) -> Result<String, Error> {
+        self.prefix(id, length.unwrap_or(self.length), false)
     }
 
     /// A worktree blob may have no record in the object database.
     pub fn diff_id(&mut self, id: ObjectId) -> Result<String, Error> {
-        self.prefix(id, true)
+        self.prefix(id, self.length, true)
     }
 
-    fn prefix(&mut self, id: ObjectId, allow_absent: bool) -> Result<String, Error> {
-        let full = id.to_string();
-        let min = self.length.clamp(4, full.len());
-        if allow_absent && id.is_null() {
-            return Ok(full[..min].to_owned());
+    fn prefix(
+        &mut self,
+        id: ObjectId,
+        requested: usize,
+        allow_absent: bool,
+    ) -> Result<String, Error> {
+        let hex_len = id.kind().byte_len() * 2;
+        let min = requested.clamp(4, hex_len);
+        if min == hex_len {
+            return Ok(id.to_string());
         }
+        if allow_absent && id.is_null() {
+            return Ok(id.to_string()[..min].to_owned());
+        }
+        let key = (id, min, allow_absent);
+        if let Some(cached) = self.cache.get(&key) {
+            return Ok(cached.clone());
+        }
+        let full = id.to_string();
+        let mut resolved = None;
         for len in min..full.len() {
             match self
                 .session
                 .resolve_prefix_cached(&full.as_bytes()[..len], &mut self.loose)
             {
-                Ok(None) if allow_absent => return Ok(full[..len].to_owned()),
-                Ok(Some(found)) if found == id.oid() => return Ok(full[..len].to_owned()),
+                Ok(None) if allow_absent => {
+                    resolved = Some(full[..len].to_owned());
+                    break;
+                }
+                Ok(Some(found)) if found == id.oid() => {
+                    resolved = Some(full[..len].to_owned());
+                    break;
+                }
                 Ok(_) | Err(crate::store::Error::Malformed("ambiguous abbreviated object ID")) => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok(full)
+        let result = resolved.unwrap_or(full);
+        self.cache.insert(key, result.clone());
+        Ok(result)
     }
 }
 

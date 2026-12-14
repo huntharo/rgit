@@ -533,9 +533,14 @@ fn human(
         Some(requested) => {
             let requested = requested.map(|n| n.clamp(4, hex_len));
             let mut width = requested.unwrap_or(0);
+            let mut abbreviations = None;
             for (origin, _) in blame.origins.iter().zip(&used).filter(|(_, used)| **used) {
                 if !origin.id.is_null() {
-                    width = width.max(repo.abbreviate_to(origin.id, requested)?.len());
+                    let view = match &mut abbreviations {
+                        Some(view) => view,
+                        None => abbreviations.insert(repo.abbreviations(requested)?),
+                    };
+                    width = width.max(view.abbreviate(origin.id)?.len());
                 }
             }
             if width == 0 {
@@ -588,10 +593,15 @@ fn human(
         || lines
             .iter()
             .any(|line| blame.origins[line.origin].path != path);
+    let hexes: Vec<String> = blame
+        .origins
+        .iter()
+        .map(|origin| origin.id.to_string())
+        .collect();
     for line in lines {
         let origin = &blame.origins[line.origin];
         let (author, date) = &identities[line.origin];
-        let hex = origin.id.to_string();
+        let hex = &hexes[line.origin];
         if (display.blank_boundary && boundary(origin, display)) && origin.commit.is_some() {
             let blank = width.unwrap_or(hex_len);
             write!(out, "{:blank$}", "")?;
@@ -627,4 +637,89 @@ fn human(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::Path, process::Command};
+
+    use clap::Parser;
+    use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
+
+    use super::*;
+
+    fn git(root: &Path, args: &[&str], ts: usize) -> Result<Vec<u8>> {
+        let stamp = format!("{ts} +0000");
+        let mut cmd = Command::new("git");
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_") {
+                cmd.env_remove(name);
+            }
+        }
+        let out = cmd
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("missing-global-config"))
+            .env("GIT_AUTHOR_NAME", "Perf Oracle")
+            .env("GIT_AUTHOR_EMAIL", "oracle@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Perf Oracle")
+            .env("GIT_COMMITTER_EMAIL", "oracle@example.invalid")
+            .env("GIT_AUTHOR_DATE", &stamp)
+            .env("GIT_COMMITTER_DATE", &stamp)
+            .args(["-c", "gc.auto=0"])
+            .args(args)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(out.stdout)
+    }
+
+    #[test]
+    fn blame_human_over_105_origins_reuses_abbreviations_and_matches_c_git() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"], 1_700_000_000)?;
+        let mut content = String::new();
+        for i in 0..105usize {
+            content.push_str(&format!("line {i:03} content\n"));
+            fs::write(root.join("file.txt"), &content)?;
+            git(root, &["add", "file.txt"], 1_700_000_000 + i * 60)?;
+            git(
+                root,
+                &["commit", "-qm", &format!("c{i:03}")],
+                1_700_000_000 + i * 60,
+            )?;
+        }
+        git(root, &["repack", "-adq"], 1_700_100_000)?;
+        git(
+            root,
+            &["commit-graph", "write", "--reachable", "--changed-paths"],
+            1_700_100_000,
+        )?;
+        let expected = git(root, &["blame", "file.txt"], 1_700_100_000)?;
+
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            blame: BlameArgs,
+        }
+        let parsed = Wrap::try_parse_from(["blame", "file.txt"])?;
+        let canonical = dunce::canonicalize(root)?;
+        let mut actual = Vec::new();
+        reset_hotpath_counters();
+        blame(&canonical, &[], &mut actual, &parsed.blame)?;
+        let c = hotpath_counters();
+        assert_eq!(
+            String::from_utf8_lossy(&actual),
+            String::from_utf8_lossy(&expected)
+        );
+        assert!(
+            c.pack_catalog_opens <= 3,
+            "expected O(1) pack catalog opens across 105 blame origins in CLI, got {c:?}"
+        );
+        Ok(())
+    }
 }

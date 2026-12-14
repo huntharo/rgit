@@ -18,7 +18,10 @@ use crate::{
     mailmap::{Contact, Mailmap},
     rename::{self, Rename},
     rev_list::{PatchEquivalence, RevListOptions, Side},
-    store::odb::ReadSession,
+    store::{
+        commit_graph::{BitSet, WalkGraph, bloom_path_keys},
+        odb::ReadSession,
+    },
 };
 
 mod line_trace;
@@ -715,6 +718,55 @@ impl Repository {
         let common = self.common_anchor()?;
         let limits = GraphLimits::default();
         let shallow = self.history_boundaries(&common, limits)?;
+        if limit == 0 {
+            if options.follow || options.line_trace.is_some() {
+                let (tips, _) = self.log_tips(revisions, walk)?;
+                if options.line_trace.is_some()
+                    && (tips.len() != 1
+                        || !paths.is_empty()
+                        || options.follow
+                        || pickaxe.is_some()
+                        || matches!(options.diff, HistoryDiff::Stat | HistoryDiff::StatPatch))
+                {
+                    return Err(Error::UnsupportedCapability(
+                        "-L requires one starting revision and no path, follow, pickaxe or stat options",
+                    ));
+                }
+                if options.follow && tips.len() > 1 {
+                    return Err(Error::UnsupportedCapability(
+                        "--follow requires one starting commit",
+                    ));
+                }
+            }
+            return Ok(Vec::new());
+        }
+        if !topo
+            && !require_children
+            && !options.follow
+            && !options.graph
+            && !walk.boundary
+            && !walk.uses_graph_selection()
+            && !walk.left_right
+            && !walk.full_history
+            && !options.show_pulls
+            && !walk.rewrite_merges()
+            && options.line_trace.is_none()
+            && shallow.is_empty()
+            && self.config_bool("core.commitgraph")? != Some(false)
+            && crate::replace::for_reads(&self.inner)?.is_empty()
+            && let Some(entries) = self.history_walk_graph_fast(
+                &common,
+                revisions,
+                options,
+                &specs,
+                &mut filter,
+                &mut pickaxe,
+                mailmap,
+                limits,
+            )?
+        {
+            return Ok(entries);
+        }
         let mut objects = InspectionObjects::new(self, &common)?;
         let mut changes = TreeChanges::new(self)?;
         let (tips, exclude) = self.log_tips(revisions, walk)?;
@@ -740,8 +792,30 @@ impl Repository {
                 "--follow requires one starting commit",
             ));
         }
-        if limit == 0 {
-            return Ok(Vec::new());
+        if paths.is_empty()
+            && exclude.is_empty()
+            && !topo
+            && !require_children
+            && !options.follow
+            && !options.graph
+            && !walk.boundary
+            && selection.is_none()
+            && options.line_trace.is_none()
+            && walk.max_count.is_some()
+        {
+            return self.history_lazy_odb_fast(
+                &tips,
+                &shallow,
+                options,
+                &specs,
+                &mut objects,
+                &mut changes,
+                &mut filter,
+                &mut pickaxe,
+                &mut abbreviations,
+                mailmap,
+                limits,
+            );
         }
         let mut nodes = HashMap::new();
         let mut edges = 0usize;
@@ -818,6 +892,24 @@ impl Repository {
             })
             .transpose()?;
 
+        // A negative first-parent filter can replace precisely one tree
+        // comparison on a single-parent commit. Never use it for a rewritten
+        // path, shallow boundary, replacement object, or wildcard/magic specs.
+        let bloom = if let Some(keys) = bloom_path_keys(&specs)
+            && !options.follow
+            && shallow.is_empty()
+            && self.config_bool("core.commitgraph")? != Some(false)
+            && self.config_bool("commitgraph.readchangedpaths")? != Some(false)
+            && crate::replace::for_reads(&self.inner)?.is_empty()
+        {
+            match WalkGraph::load_for_paths(&common.sub(b"objects")?, self.object_hash(), &keys) {
+                Ok(graph) => graph,
+                Err(crate::store::Error::Malformed("missing commit-graph chain layer")) => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
         let mut decisions = if walk.rewrite_merges()
             || (walk.full_history || options.show_pulls) && !paths.is_empty()
         {
@@ -833,35 +925,24 @@ impl Repository {
                 paths,
                 tips.iter().map(|t| t.0),
                 &excluded,
-                |id| (nodes[&id].tree, &nodes[&id].parents),
+                |id| {
+                    let node = &nodes[&id];
+                    let bloom_unchanged = bloom.as_ref().is_some_and(|graph| {
+                        graph.position(id.oid()).is_some_and(|pos| {
+                            node.parents.len() == 1
+                                && graph.parents(pos).len() == 1
+                                && graph.unchanged(pos)
+                                && graph.tree(pos).ok() == Some(node.tree.oid())
+                                && graph.id(graph.parents(pos)[0]) == node.parents[0].oid()
+                        })
+                    });
+                    Ok((node.tree, node.parents.clone(), bloom_unchanged))
+                },
                 Mode {
                     graph: options.graph,
                     show_pulls: options.show_pulls,
                 },
             )?)
-        } else {
-            None
-        };
-        // A negative first-parent filter can replace precisely one tree
-        // comparison. Never use it for a rewritten path, shallow boundary,
-        // replacement object, or a pathspec that can match multiple names.
-        let bloom = if let [item] = specs.items()
-            && decisions.is_none()
-            && !options.follow
-            && shallow.is_empty()
-            && item.is_plain()
-            && !item.has_wildcards()
-            && !item.pattern.is_empty()
-            && !item.pattern.ends_with(b"/")
-            && self.config_bool("core.commitgraph")? != Some(false)
-            && self.config_bool("commitgraph.readchangedpaths")? != Some(false)
-            && crate::replace::for_reads(&self.inner)?.is_empty()
-        {
-            crate::store::commit_graph::WalkGraph::load_for_path(
-                &common.sub(b"objects")?,
-                self.object_hash(),
-                Some(&item.pattern),
-            )?
         } else {
             None
         };
@@ -916,13 +997,14 @@ impl Repository {
                     parent_count = parents.len();
                 }
             } else if let Some(graph) = &bloom
+                && parents.len() == 1
+                && node.parents.len() == 1
                 && let Some(pos) = graph.position(id.oid())
+                && graph.parents(pos).len() == 1
                 && graph.unchanged(pos)
                 && graph.tree(pos).ok() == Some(tree.oid())
-                && graph.parents(pos).first().map(|&p| graph.id(p))
-                    == parents.first().map(|p| p.oid())
+                && graph.id(graph.parents(pos)[0]) == parents[0].oid()
             {
-                parents.truncate(1);
                 show = false;
             } else if !active.is_empty() {
                 if parents.is_empty() {
@@ -1205,6 +1287,624 @@ impl Repository {
                     diff: CommitDiff::default(),
                     mark: Some(b'-'),
                 });
+            }
+        }
+        if walk.reverse {
+            entries.reverse();
+        }
+        Ok(entries)
+    }
+
+    /// Dense `u32` bitset commit-graph walk for `log` in default committer-date
+    /// order. Reads zero commit objects for skipped commits and zero tree
+    /// objects for Bloom-negative single-parent commits, verifying physical
+    /// existence of visited rows via `covers_graph_positions`.
+    #[allow(clippy::too_many_arguments)]
+    fn history_walk_graph_fast(
+        &self,
+        common: &crate::fsx::Anchor,
+        revisions: &[&BStr],
+        options: &HistoryOptions<'_>,
+        specs: &crate::pathspec::Pathspecs<'_>,
+        filter: &mut Filter,
+        pickaxe: &mut Option<ChangeFilter>,
+        mailmap: Option<&Mailmap>,
+        limits: GraphLimits,
+    ) -> Result<Option<Vec<HistoryEntry>>, Error> {
+        let walk = &options.walk;
+        let paths = options.paths;
+        let limit = walk.max_count.unwrap_or(usize::MAX);
+        let read_changed_paths = self.config_bool("commitgraph.readchangedpaths")? != Some(false);
+        let bloom_keys = if !paths.is_empty() && read_changed_paths {
+            bloom_path_keys(specs)
+        } else {
+            None
+        };
+        let objects = common.sub(b"objects")?;
+        let loaded = match &bloom_keys {
+            Some(keys) => WalkGraph::load_for_paths(&objects, self.object_hash(), keys),
+            None => WalkGraph::load(&objects, self.object_hash()),
+        };
+        let graph = match loaded {
+            Ok(Some(graph)) => graph,
+            Ok(None) | Err(crate::store::Error::Malformed("missing commit-graph chain layer")) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let use_bloom = bloom_keys.is_some();
+
+        let refs = self.inner.open_ref_view()?;
+        let resolve_pos = |raw: &[u8]| -> Result<Option<u32>, Error> {
+            let name = if raw.is_empty() {
+                b"HEAD".as_slice()
+            } else {
+                raw
+            };
+            if let Ok(id) = ObjectId::from_hex(name)
+                && id.kind() == self.object_hash()
+            {
+                return Ok(graph.position(id.oid()));
+            }
+            if name.contains(&b':')
+                || name.contains(&b'~')
+                || name.contains(&b'^')
+                || name.contains(&b'@')
+            {
+                return Ok(None);
+            }
+            Ok(self
+                .inner
+                .resolve_name_only(name, &refs)?
+                .and_then(|oid| graph.position(oid)))
+        };
+
+        let mut tips: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut excludes: Vec<u32> = Vec::new();
+        for &revision in revisions {
+            let raw: &[u8] = revision.as_ref();
+            if raw.contains(&b':') || raw.windows(3).any(|p| p == b"^{/") {
+                return Ok(None);
+            }
+            if let Some(negative) = raw.strip_prefix(b"^") {
+                let Some(pos) = resolve_pos(negative)? else {
+                    return Ok(None);
+                };
+                excludes.push(pos);
+            } else if let Some(i) = raw.windows(2).position(|pair| pair == b"..") {
+                if raw[i..].starts_with(b"...") {
+                    return Ok(None);
+                }
+                let Some(left) = resolve_pos(&raw[..i])? else {
+                    return Ok(None);
+                };
+                excludes.push(left);
+                let name = raw
+                    .get(i + 2..)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(b"HEAD");
+                let Some(right) = resolve_pos(name)? else {
+                    return Ok(None);
+                };
+                tips.push((right, name.to_vec()));
+            } else {
+                let Some(pos) = resolve_pos(raw)? else {
+                    return Ok(None);
+                };
+                tips.push((pos, raw.to_vec()));
+            }
+        }
+        if revisions.is_empty() && !walk.has_ref_selectors() {
+            let Some(pos) = resolve_pos(b"HEAD")? else {
+                return Ok(None);
+            };
+            tips.push((pos, b"HEAD".to_vec()));
+        }
+        for (id, name) in self.history_refs(walk)? {
+            let Some(pos) = graph.position(id.oid()) else {
+                return Ok(None);
+            };
+            tips.push((
+                pos,
+                if name.is_empty() {
+                    b"HEAD".to_vec()
+                } else {
+                    name
+                },
+            ));
+        }
+        let mut seen_tips = BitSet::with_bits(graph.len());
+        tips.retain(|(pos, _)| seen_tips.insert(*pos));
+
+        let mut visited = BitSet::with_bits(graph.len());
+        let mut rows = 0usize;
+        let mut edges = 0usize;
+        let mut mark_visited = |pos: u32| -> Result<(), Error> {
+            if visited.insert(pos) {
+                rows += 1;
+                edges = edges.saturating_add(graph.parents(pos).len());
+                if rows > limits.max_commits || edges > limits.max_parent_links {
+                    return Err(store_corrupt("History query limit exceeded"));
+                }
+            }
+            Ok(())
+        };
+
+        let mut excluded = if excludes.is_empty() {
+            BitSet::default()
+        } else {
+            BitSet::with_bits(graph.len())
+        };
+        if !excludes.is_empty() {
+            let mut stack = excludes;
+            while let Some(pos) = stack.pop() {
+                if !excluded.insert(pos) {
+                    continue;
+                }
+                mark_visited(pos)?;
+                for &parent in graph.parents(pos) {
+                    if !excluded.contains(parent) {
+                        stack.push(parent);
+                    }
+                }
+            }
+        }
+
+        let mut objects = InspectionObjects::new(self, common)?;
+        let mut changes = TreeChanges::new(self)?;
+        let mut abbreviations = self.abbreviations(options.abbreviation)?;
+        let mut decorations = self.history_decorations(options.decorate)?;
+        let mut ready = BinaryHeap::new();
+        let mut queued = BitSet::with_bits(graph.len());
+        let mut sources = HashMap::new();
+        let multi_tip = tips.len() > 1;
+        let mut serial = 0usize;
+        for (index, &(pos, _)) in tips.iter().enumerate() {
+            if multi_tip {
+                sources.entry(pos).or_insert(index);
+            }
+            if !excluded.contains(pos) && !filter.too_old(graph.time(pos)) && queued.insert(pos) {
+                serial += 1;
+                ready.push((graph.time(pos), Reverse(serial), pos));
+            }
+        }
+
+        let mut eval_cache: HashMap<u32, (bool, Vec<u32>)> = HashMap::new();
+        let mut simplified_cache: HashMap<u32, Option<u32>> = HashMap::new();
+        let classified = options.similarity.rewrites.is_some()
+            || options.similarity.copies.is_some()
+            || options.similarity.copies_harder;
+        let mut skip = walk.skip;
+        let mut entries = Vec::new();
+        let mut commit_bytes = 0usize;
+
+        while let Some((time, _, pos)) = ready.pop() {
+            mark_visited(pos)?;
+            if filter.too_old(time) {
+                continue;
+            }
+            let raw_parents = graph.parents(pos);
+            let (show, follow): (bool, Vec<u32>) = if paths.is_empty() {
+                let take = if walk.first_parent {
+                    raw_parents.len().min(1)
+                } else {
+                    raw_parents.len()
+                };
+                (true, raw_parents[..take].to_vec())
+            } else {
+                eval_graph_path(
+                    &graph,
+                    pos,
+                    walk.first_parent,
+                    use_bloom,
+                    specs,
+                    &mut changes,
+                    &mut eval_cache,
+                )?
+            };
+            let source = if multi_tip { sources[&pos] } else { 0 };
+            if show
+                && walk.selects_parent_count(raw_parents.len())
+                && filter.within_date_filter(time)
+            {
+                let id: ObjectId = graph.id(pos).into();
+                let mut loaded_data: Option<Vec<u8>> = None;
+                let ensure_commit = |objects: &mut InspectionObjects,
+                                     loaded: &mut Option<Vec<u8>>,
+                                     bytes: &mut usize|
+                 -> Result<Option<()>, Error> {
+                    if loaded.is_some() {
+                        return Ok(Some(()));
+                    }
+                    let (kind, data) = objects.read(id)?;
+                    if kind != ObjectKind::Commit {
+                        return Err(Error::UnexpectedKind {
+                            expected: ObjectKind::Commit,
+                            actual: kind,
+                        });
+                    }
+                    *bytes = bytes.saturating_add(data.len());
+                    if *bytes > 512 * 1024 * 1024 {
+                        return Err(store_corrupt("History query limit exceeded"));
+                    }
+                    let commit = Commit::parse(&data, self.object_hash())?;
+                    if commit.committer.seconds != time
+                        || commit.tree.oid() != graph.tree(pos)?
+                        || !commit
+                            .parents
+                            .iter()
+                            .map(|p| p.oid())
+                            .eq(raw_parents.iter().map(|&p| graph.id(p)))
+                    {
+                        return Ok(None);
+                    }
+                    *loaded = Some(data);
+                    Ok(Some(()))
+                };
+
+                let mut matched = true;
+                if options.filters.requires_commit() {
+                    if ensure_commit(&mut objects, &mut loaded_data, &mut commit_bytes)?.is_none() {
+                        return Ok(None);
+                    }
+                    if let Some(data) = loaded_data.as_deref() {
+                        let commit = Commit::parse(data, self.object_hash())?;
+                        matched = filter.matches_with_mailmap(&commit, mailmap)?;
+                    }
+                }
+                if matched {
+                    let merge = raw_parents.len() > 1;
+                    let tree: ObjectId = graph.tree(pos)?.into();
+                    let first_parent_tree = raw_parents
+                        .first()
+                        .map(|&p| graph.tree(p).map(ObjectId::from))
+                        .transpose()?;
+                    let mut pair = if (!merge || walk.first_parent)
+                        && (options.diff != HistoryDiff::None || pickaxe.is_some())
+                    {
+                        changes.between_listing(
+                            first_parent_tree,
+                            tree,
+                            specs,
+                            options.show_trees || options.find_object.is_some(),
+                        )?
+                    } else {
+                        Changes::new()
+                    };
+                    let detected = if (!classified || pickaxe.is_some())
+                        && paths.is_empty()
+                        && (pickaxe.is_some()
+                            || matches!(
+                                options.diff,
+                                HistoryDiff::NameOnly
+                                    | HistoryDiff::NameStatus
+                                    | HistoryDiff::Patch
+                                    | HistoryDiff::StatPatch
+                            )) {
+                        changes.renames(&pair)?
+                    } else {
+                        BTreeMap::new()
+                    };
+                    for (path, rename) in &detected {
+                        let before = pair.remove(&rename.from).and_then(|row| row.before);
+                        if let Some(after) = pair.get_mut(path) {
+                            after.before = before;
+                        }
+                    }
+                    if let Some(pickaxe) = pickaxe.as_mut() {
+                        pair = pickaxe.filter(&mut changes.objects, pair, options.pickaxe_all)?;
+                    }
+                    if pickaxe.is_none() || !pair.is_empty() {
+                        if skip > 0 {
+                            skip -= 1;
+                        } else {
+                            if ensure_commit(&mut objects, &mut loaded_data, &mut commit_bytes)?
+                                .is_none()
+                            {
+                                return Ok(None);
+                            }
+                            let Some(data) = loaded_data else {
+                                return Ok(None);
+                            };
+                            let (diff, files) = if classified
+                                && options.diff != HistoryDiff::None
+                                && pickaxe.is_none()
+                            {
+                                render_classified_history(
+                                    self,
+                                    &mut changes.objects,
+                                    pair,
+                                    first_parent_tree,
+                                    options.diff,
+                                    options.similarity,
+                                )?
+                            } else {
+                                render_history_diff(
+                                    &mut changes.objects,
+                                    pair,
+                                    &detected,
+                                    options.diff,
+                                    Some(&mut abbreviations),
+                                )?
+                            };
+                            let display_parents = if paths.is_empty() {
+                                let mut out = Vec::with_capacity(follow.len());
+                                for &p in &follow {
+                                    if !excluded.contains(p) && !filter.too_old(graph.time(p)) {
+                                        let pid: ObjectId = graph.id(p).into();
+                                        if !out.contains(&pid) {
+                                            out.push(pid);
+                                        }
+                                    }
+                                }
+                                out
+                            } else {
+                                resolve_graph_display_parents(
+                                    &graph,
+                                    &follow,
+                                    &excluded,
+                                    filter,
+                                    walk.first_parent,
+                                    use_bloom,
+                                    specs,
+                                    &mut changes,
+                                    &mut eval_cache,
+                                    &mut simplified_cache,
+                                    &mut mark_visited,
+                                )?
+                            };
+                            entries.push(HistoryEntry {
+                                id,
+                                shallow: false,
+                                abbreviation: abbreviations.abbreviate(id)?,
+                                source: tips[source].1.clone(),
+                                data,
+                                display_parents,
+                                decorations: decorations.remove(&id).unwrap_or_default(),
+                                files,
+                                name_status: options.diff == HistoryDiff::NameStatus,
+                                diff,
+                                mark: None,
+                            });
+                            if entries.len() == limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            for &parent in &follow {
+                if excluded.contains(parent) || filter.too_old(graph.time(parent)) {
+                    continue;
+                }
+                if multi_tip {
+                    sources.entry(parent).or_insert(source);
+                }
+                if queued.insert(parent) {
+                    serial += 1;
+                    ready.push((graph.time(parent), Reverse(serial), parent));
+                }
+            }
+        }
+        if rows != 0 {
+            let db = self.inner.object_database()?;
+            if !db.covers_graph_positions(&graph, &visited.set_positions())? {
+                return Ok(None);
+            }
+        }
+        if walk.reverse {
+            entries.reverse();
+        }
+        Ok(Some(entries))
+    }
+
+    /// Lazy committer-date priority walk when no commit-graph is active and
+    /// `max_count` is set, avoiding reading the entire reachable history.
+    #[allow(clippy::too_many_arguments)]
+    fn history_lazy_odb_fast(
+        &self,
+        tips: &[LogTip],
+        shallow: &HashSet<ObjectId>,
+        options: &HistoryOptions<'_>,
+        specs: &crate::pathspec::Pathspecs<'_>,
+        objects: &mut InspectionObjects,
+        changes: &mut TreeChanges,
+        filter: &mut Filter,
+        pickaxe: &mut Option<ChangeFilter>,
+        abbreviations: &mut crate::log_show::Abbreviations,
+        mailmap: Option<&Mailmap>,
+        limits: GraphLimits,
+    ) -> Result<Vec<HistoryEntry>, Error> {
+        let walk = &options.walk;
+        let limit = walk.max_count.unwrap_or(usize::MAX);
+        let mut nodes: HashMap<ObjectId, Node> = HashMap::new();
+        let mut edges = 0usize;
+        let mut bytes = 0usize;
+        let hash = self.object_hash();
+        let mut load = |id: ObjectId, nodes: &mut HashMap<ObjectId, Node>| -> Result<(), Error> {
+            if nodes.contains_key(&id) {
+                return Ok(());
+            }
+            let (kind, data) = objects.read(id)?;
+            if kind != ObjectKind::Commit {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Commit,
+                    actual: kind,
+                });
+            }
+            let commit = Commit::parse(&data, hash)?;
+            let time = commit.committer.seconds;
+            let tree = commit.tree;
+            let parents = if shallow.contains(&id) {
+                Vec::new()
+            } else {
+                commit.parents
+            };
+            edges = edges.saturating_add(parents.len());
+            bytes = bytes.saturating_add(data.len());
+            if nodes.len() >= limits.max_commits
+                || edges > limits.max_parent_links
+                || bytes > 512 * 1024 * 1024
+            {
+                return Err(store_corrupt("History query limit exceeded"));
+            }
+            nodes.insert(
+                id,
+                Node {
+                    data,
+                    parents,
+                    time,
+                    tree,
+                },
+            );
+            Ok(())
+        };
+
+        let mut sources = HashMap::new();
+        let mut ready = BinaryHeap::new();
+        let mut queued = HashSet::new();
+        for (index, &(tip, _)) in tips.iter().enumerate() {
+            sources.entry(tip).or_insert(index);
+            load(tip, &mut nodes)?;
+            let time = nodes[&tip].time;
+            if !filter.too_old(time) && queued.insert(tip) {
+                ready.push((time, Reverse(queued.len()), tip));
+            }
+        }
+        let mut decorations = self.history_decorations(options.decorate)?;
+        let classified = options.similarity.rewrites.is_some()
+            || options.similarity.copies.is_some()
+            || options.similarity.copies_harder;
+        let mut skip = walk.skip;
+        let mut entries = Vec::new();
+
+        while let Some((time, _, id)) = ready.pop() {
+            if filter.too_old(time) {
+                continue;
+            }
+            let source = sources[&id];
+            let all_parents = nodes[&id].parents.clone();
+            let follow_len = if walk.first_parent {
+                all_parents.len().min(1)
+            } else {
+                all_parents.len()
+            };
+            let follow = &all_parents[..follow_len];
+            let merge = all_parents.len() > 1;
+            if walk.selects_parent_count(all_parents.len())
+                && filter.within_date_filter(time)
+                && filter.matches_with_mailmap(&Commit::parse(&nodes[&id].data, hash)?, mailmap)?
+            {
+                let first_parent_tree = if (!merge || walk.first_parent)
+                    && (options.diff != HistoryDiff::None || pickaxe.is_some())
+                {
+                    if let Some(&p) = all_parents.first() {
+                        load(p, &mut nodes)?;
+                        Some(nodes[&p].tree)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let mut pair = if (!merge || walk.first_parent)
+                    && (options.diff != HistoryDiff::None || pickaxe.is_some())
+                {
+                    changes.between_listing(
+                        first_parent_tree,
+                        nodes[&id].tree,
+                        specs,
+                        options.show_trees || options.find_object.is_some(),
+                    )?
+                } else {
+                    Changes::new()
+                };
+                let detected = if (!classified || pickaxe.is_some())
+                    && (pickaxe.is_some()
+                        || matches!(
+                            options.diff,
+                            HistoryDiff::NameOnly
+                                | HistoryDiff::NameStatus
+                                | HistoryDiff::Patch
+                                | HistoryDiff::StatPatch
+                        )) {
+                    changes.renames(&pair)?
+                } else {
+                    BTreeMap::new()
+                };
+                for (path, rename) in &detected {
+                    let before = pair.remove(&rename.from).and_then(|row| row.before);
+                    if let Some(after) = pair.get_mut(path) {
+                        after.before = before;
+                    }
+                }
+                if let Some(pickaxe) = pickaxe.as_mut() {
+                    pair = pickaxe.filter(&mut changes.objects, pair, options.pickaxe_all)?;
+                }
+                if pickaxe.is_none() || !pair.is_empty() {
+                    if skip > 0 {
+                        skip -= 1;
+                    } else {
+                        let (diff, files) =
+                            if classified && options.diff != HistoryDiff::None && pickaxe.is_none()
+                            {
+                                render_classified_history(
+                                    self,
+                                    &mut changes.objects,
+                                    pair,
+                                    first_parent_tree,
+                                    options.diff,
+                                    options.similarity,
+                                )?
+                            } else {
+                                render_history_diff(
+                                    &mut changes.objects,
+                                    pair,
+                                    &detected,
+                                    options.diff,
+                                    Some(abbreviations),
+                                )?
+                            };
+                        let mut display_parents = Vec::with_capacity(follow.len());
+                        for &p in follow {
+                            let include = if filter.since.is_some() {
+                                load(p, &mut nodes)?;
+                                !filter.too_old(nodes[&p].time)
+                            } else {
+                                true
+                            };
+                            if include && !display_parents.contains(&p) {
+                                display_parents.push(p);
+                            }
+                        }
+                        entries.push(HistoryEntry {
+                            id,
+                            shallow: shallow.contains(&id),
+                            abbreviation: abbreviations.abbreviate(id)?,
+                            source: tips[source].1.clone(),
+                            data: nodes[&id].data.clone(),
+                            display_parents,
+                            decorations: decorations.remove(&id).unwrap_or_default(),
+                            files,
+                            name_status: options.diff == HistoryDiff::NameStatus,
+                            diff,
+                            mark: None,
+                        });
+                        if entries.len() == limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            for &parent in follow {
+                sources.entry(parent).or_insert(source);
+                if queued.insert(parent) {
+                    load(parent, &mut nodes)?;
+                    let parent_time = nodes[&parent].time;
+                    if !filter.too_old(parent_time) {
+                        ready.push((parent_time, Reverse(queued.len()), parent));
+                    }
+                }
             }
         }
         if walk.reverse {
@@ -1598,6 +2298,114 @@ pub(crate) fn render_history_diff(
         }
     }
     Ok((diff, files))
+}
+
+fn eval_graph_path(
+    graph: &WalkGraph,
+    pos: u32,
+    first_parent: bool,
+    use_bloom: bool,
+    specs: &crate::pathspec::Pathspecs<'_>,
+    changes: &mut TreeChanges,
+    cache: &mut HashMap<u32, (bool, Vec<u32>)>,
+) -> Result<(bool, Vec<u32>), Error> {
+    if let Some(cached) = cache.get(&pos) {
+        return Ok(cached.clone());
+    }
+    let raw_parents = graph.parents(pos);
+    let parents = if first_parent {
+        &raw_parents[..raw_parents.len().min(1)]
+    } else {
+        raw_parents
+    };
+    let result =
+        if parents.len() == 1 && raw_parents.len() == 1 && use_bloom && graph.unchanged(pos) {
+            (false, vec![parents[0]])
+        } else {
+            let tree: ObjectId = graph.tree(pos)?.into();
+            if parents.is_empty() {
+                let show = !changes.between_with(None, tree, specs)?.is_empty();
+                (show, Vec::new())
+            } else {
+                let mut same_parent = None;
+                for &p in parents {
+                    let parent_tree: ObjectId = graph.tree(p)?.into();
+                    if changes
+                        .between_with(Some(parent_tree), tree, specs)?
+                        .is_empty()
+                    {
+                        same_parent = Some(p);
+                        break;
+                    }
+                }
+                match same_parent {
+                    Some(p) => (false, vec![p]),
+                    None => (true, parents.to_vec()),
+                }
+            }
+        };
+    cache.insert(pos, result.clone());
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_graph_display_parents(
+    graph: &WalkGraph,
+    follow: &[u32],
+    excluded: &BitSet,
+    filter: &Filter,
+    first_parent: bool,
+    use_bloom: bool,
+    specs: &crate::pathspec::Pathspecs<'_>,
+    changes: &mut TreeChanges,
+    eval_cache: &mut HashMap<u32, (bool, Vec<u32>)>,
+    simplified: &mut HashMap<u32, Option<u32>>,
+    mark_visited: &mut impl FnMut(u32) -> Result<(), Error>,
+) -> Result<Vec<ObjectId>, Error> {
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for &parent in follow {
+        let mut current = parent;
+        let mut chain = Vec::new();
+        let destination = loop {
+            if excluded.contains(current) || filter.too_old(graph.time(current)) {
+                break None;
+            }
+            if let Some(&dest) = simplified.get(&current) {
+                break dest;
+            }
+            mark_visited(current)?;
+            let (show, next_parents) = eval_graph_path(
+                graph,
+                current,
+                first_parent,
+                use_bloom,
+                specs,
+                changes,
+                eval_cache,
+            )?;
+            if show {
+                break Some(current);
+            }
+            if next_parents.len() == 1 {
+                if chain.len() >= graph.len() {
+                    return Err(store_corrupt("Cyclic simplified commit history"));
+                }
+                chain.push(current);
+                current = next_parents[0];
+            } else {
+                break None;
+            }
+        };
+        simplified.extend(chain.into_iter().map(|p| (p, destination)));
+        if let Some(dest) = destination {
+            let id: ObjectId = graph.id(dest).into();
+            if seen.insert(id) {
+                result.push(id);
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn graph_parents(

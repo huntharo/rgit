@@ -21,13 +21,13 @@ impl RevListOptions {
     }
 }
 
-pub(crate) fn simplify<'a>(
+pub(crate) fn simplify(
     repo: &Repository,
     walk: &RevListOptions,
     paths: &[Vec<u8>],
     tips: impl Iterator<Item = ObjectId>,
     excluded: &HashSet<ObjectId>,
-    node: impl Fn(ObjectId) -> (ObjectId, &'a [ObjectId]),
+    node: impl FnMut(ObjectId) -> Result<(ObjectId, Vec<ObjectId>, bool), Error>,
     graph: bool,
 ) -> Result<HashMap<ObjectId, Decision>, Error> {
     simplify_history(
@@ -52,13 +52,13 @@ pub(crate) struct Mode {
 // Process parents before children without recursion, even with skewed dates.
 // A hidden commit forwards to its sole simplified parent. An irrelevant root
 // forwards to nothing. Excluded range boundaries remain distinct parents.
-pub(crate) fn simplify_history<'a>(
+pub(crate) fn simplify_history(
     repo: &Repository,
     walk: &RevListOptions,
     paths: &[Vec<u8>],
     tips: impl Iterator<Item = ObjectId>,
     excluded: &HashSet<ObjectId>,
-    node: impl Fn(ObjectId) -> (ObjectId, &'a [ObjectId]),
+    mut node: impl FnMut(ObjectId) -> Result<(ObjectId, Vec<ObjectId>, bool), Error>,
     mode: Mode,
 ) -> Result<HashMap<ObjectId, Decision>, Error> {
     let rewrite = walk.rewrite_merges();
@@ -77,11 +77,11 @@ pub(crate) fn simplify_history<'a>(
         if excluded.contains(&id) || decisions.contains_key(&id) {
             continue;
         }
-        let (tree, parents) = node(id);
+        let (tree, raw_parents, bloom_unchanged) = node(id)?;
         let parents = if walk.first_parent {
-            &parents[..parents.len().min(1)]
+            &raw_parents[..raw_parents.len().min(1)]
         } else {
-            parents
+            raw_parents.as_slice()
         };
         if !done {
             if !visiting.insert(id) {
@@ -107,8 +107,9 @@ pub(crate) fn simplify_history<'a>(
         for (index, &parent) in parents.iter().enumerate() {
             let same = !important
                 && (paths.is_empty()
+                    || (index == 0 && parents.len() == 1 && bloom_unchanged)
                     || changes
-                        .between_with(Some(node(parent).0), tree, &specs)?
+                        .between_with(Some(node(parent)?.0), tree, &specs)?
                         .is_empty());
             if index == 0 {
                 first_differs = !same;

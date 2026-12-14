@@ -4,7 +4,7 @@
 //! rgit): sequencer markers, the rebase todo lists, `BISECT_START`, the stash
 //! reflog and the most recent checkout in the HEAD reflog. Nothing is written.
 
-use crate::{Error, ObjectId, Repository, fsx::Anchor};
+use crate::{Error, ObjectId, Repository, fsx::Anchor, log_show::Abbreviations};
 
 const LIMIT: usize = 16 * 1024 * 1024;
 
@@ -64,12 +64,13 @@ impl Repository {
         let (head_name, head_id) = self.inner.head_reference()?;
         let head_id = head_id.map(ObjectId::from);
         let mut context = LongStatusContext::default();
+        let mut abbreviations = None;
         if head_name.is_none() {
-            context.detached_from = self.detached_from(head_id)?;
+            context.detached_from = self.detached_from(head_id, &mut abbreviations)?;
         }
         let exists = |name: &[u8]| -> Result<bool, Error> { Ok(git.lstat(name)?.is_some()) };
         let rebase = if exists(b"rebase-merge")? {
-            Some(self.rebase_progress(&git, b"rebase-merge", head_id)?)
+            Some(self.rebase_progress(&git, b"rebase-merge", head_id, &mut abbreviations)?)
         } else {
             None
         };
@@ -84,6 +85,7 @@ impl Repository {
                     &git,
                     b"rebase-apply",
                     head_id,
+                    &mut abbreviations,
                 )?))
             }
         } else {
@@ -97,9 +99,13 @@ impl Repository {
         } else if let Some(rebase) = rebase {
             Some(Operation::Rebase(rebase))
         } else if let Some(id) = self.pseudo_ref(&git, b"CHERRY_PICK_HEAD")? {
-            Some(Operation::CherryPick(self.marker_commit(id)?))
+            Some(Operation::CherryPick(
+                self.marker_commit(id, &mut abbreviations)?,
+            ))
         } else if let Some(id) = self.pseudo_ref(&git, b"REVERT_HEAD")? {
-            Some(Operation::Revert(self.marker_commit(id)?))
+            Some(Operation::Revert(
+                self.marker_commit(id, &mut abbreviations)?,
+            ))
         } else {
             None
         };
@@ -108,7 +114,7 @@ impl Repository {
             context.bisect = Some(if name.is_empty() {
                 None
             } else {
-                Some(self.branch_or_abbrev(name)?)
+                Some(self.branch_or_abbrev(name, &mut abbreviations)?)
             });
         }
         if stash {
@@ -120,9 +126,27 @@ impl Repository {
         Ok(context)
     }
 
-    fn marker_commit(&self, id: Option<ObjectId>) -> Result<Option<Vec<u8>>, Error> {
+    fn abbreviate_cached(
+        &self,
+        id: ObjectId,
+        abbreviations: &mut Option<Abbreviations>,
+    ) -> Result<String, Error> {
+        let view = match abbreviations {
+            Some(view) => view,
+            None => abbreviations.insert(self.abbreviations(None)?),
+        };
+        view.abbreviate(id)
+    }
+
+    fn marker_commit(
+        &self,
+        id: Option<ObjectId>,
+        abbreviations: &mut Option<Abbreviations>,
+    ) -> Result<Option<Vec<u8>>, Error> {
         match id {
-            Some(id) if !id.is_null() => Ok(Some(self.abbreviate(id)?.into_bytes())),
+            Some(id) if !id.is_null() => Ok(Some(
+                self.abbreviate_cached(id, abbreviations)?.into_bytes(),
+            )),
             _ => Ok(None),
         }
     }
@@ -169,9 +193,13 @@ impl Repository {
         Ok(None)
     }
 
-    fn branch_or_abbrev(&self, name: &[u8]) -> Result<Vec<u8>, Error> {
+    fn branch_or_abbrev(
+        &self,
+        name: &[u8],
+        abbreviations: &mut Option<Abbreviations>,
+    ) -> Result<Vec<u8>, Error> {
         if let Ok(id) = ObjectId::from_hex(name) {
-            return Ok(self.abbreviate(id)?.into_bytes());
+            return Ok(self.abbreviate_cached(id, abbreviations)?.into_bytes());
         }
         Ok(name.strip_prefix(b"refs/heads/").unwrap_or(name).to_vec())
     }
@@ -181,6 +209,7 @@ impl Repository {
         git: &Anchor,
         directory: &[u8],
         head: Option<ObjectId>,
+        abbreviations: &mut Option<Abbreviations>,
     ) -> Result<RebaseProgress, Error> {
         let file = |name: &[u8]| -> Result<Option<Vec<u8>>, Error> {
             Ok(crate::store::read_optional(
@@ -194,7 +223,7 @@ impl Repository {
             .filter(|name| name.starts_with(b"refs/heads/"))
             .map(|name| name[b"refs/heads/".len()..].to_vec());
         let onto = match file(b"onto")? {
-            Some(onto) => self.branch_or_abbrev(first_line(&onto))?,
+            Some(onto) => self.branch_or_abbrev(first_line(&onto), abbreviations)?,
             None => Vec::new(),
         };
         let interactive = directory == b"rebase-merge" && file(b"interactive")?.is_some();
@@ -208,7 +237,7 @@ impl Repository {
                         if line.is_empty() || line.starts_with(b"#") {
                             continue;
                         }
-                        list.push(self.abbreviate_todo_line(line)?);
+                        list.push(self.abbreviate_todo_line(line, abbreviations)?);
                     }
                 }
             }
@@ -245,7 +274,11 @@ impl Repository {
     }
 
     /// Replace a full object ID in the second field with its abbreviation.
-    fn abbreviate_todo_line(&self, line: &[u8]) -> Result<Vec<u8>, Error> {
+    fn abbreviate_todo_line(
+        &self,
+        line: &[u8],
+        abbreviations: &mut Option<Abbreviations>,
+    ) -> Result<Vec<u8>, Error> {
         let mut fields = line.splitn(3, |&byte| byte == b' ');
         let command = fields.next().unwrap_or_default();
         let Some(object) = fields.next() else {
@@ -257,7 +290,7 @@ impl Repository {
         };
         let mut out = command.to_vec();
         out.push(b' ');
-        out.extend_from_slice(self.abbreviate(id)?.as_bytes());
+        out.extend_from_slice(self.abbreviate_cached(id, abbreviations)?.as_bytes());
         if let Some(rest) = rest {
             out.push(b' ');
             out.extend_from_slice(rest);
@@ -266,7 +299,11 @@ impl Repository {
     }
 
     /// Git names a detached HEAD after the newest checkout in the HEAD reflog.
-    fn detached_from(&self, head: Option<ObjectId>) -> Result<Option<DetachedFrom>, Error> {
+    fn detached_from(
+        &self,
+        head: Option<ObjectId>,
+        abbreviations: &mut Option<Abbreviations>,
+    ) -> Result<Option<DetachedFrom>, Error> {
         let Some(entries) = self.inner.read_reflog(b"HEAD", usize::MAX)? else {
             return Ok(None);
         };
@@ -293,7 +330,7 @@ impl Repository {
         }
         let label = match label {
             Some(label) => label,
-            None => self.abbreviate(new)?.into_bytes(),
+            None => self.abbreviate_cached(new, abbreviations)?.into_bytes(),
         };
         Ok(Some(DetachedFrom {
             label,

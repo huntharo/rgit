@@ -1462,18 +1462,12 @@ impl Context<'_> {
         if self.abbreviations.is_none() {
             self.abbreviations = Some(self.repo.abbreviations(None)?);
         }
-        match length {
-            Some(length) => Ok(self
-                .repo
-                .abbreviate_to(id, Some(length.max(4)))?
-                .into_bytes()),
-            None => Ok(self
-                .abbreviations
-                .as_mut()
-                .ok_or(Error::PeelLimit)?
-                .abbreviate(id)?
-                .into_bytes()),
-        }
+        Ok(self
+            .abbreviations
+            .as_mut()
+            .ok_or(Error::PeelLimit)?
+            .abbreviate_to(id, length.map(|n| n.max(4)))?
+            .into_bytes())
     }
 
     fn id_text(&mut self, id: ObjectId, abbrev: Abbrev) -> Result<Vec<u8>, Error> {
