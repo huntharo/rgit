@@ -2,7 +2,7 @@
 //! hook, filter or helper. Mutating operations live in [`write`] and refuse
 //! unsupported repository capabilities before changing any state.
 
-use std::{fmt, path::Path};
+use std::{borrow::Cow, cell::RefCell, ffi::OsString, fmt, path::Path, sync::Arc};
 
 use rgit_kernel::oid::{self, HashKind, Oid, hex_byte};
 
@@ -177,6 +177,8 @@ pub mod patch_id;
 pub mod pathspec;
 pub mod plumbing;
 mod replace;
+#[doc(hidden)]
+pub use diff::with_sequential_content_checks;
 pub use diff::{
     Combined, DiffChange, DiffEntry, DiffRange, DiffRangeEndpoints, DiffReport, DiffRequest,
     DiffSource, SimilarityOptions, rename_stat_path,
@@ -213,6 +215,8 @@ pub use status::{
     BranchStatus, IgnoredMode, StatusEntry, StatusOptions, StatusReport, StatusVersion,
     SubmoduleFlags, TrackedStatus, UntrackedMode,
 };
+#[doc(hidden)]
+pub use status::{StatusPerfCounters, measure_status_perf};
 mod fsx;
 pub mod reftable;
 pub mod store;
@@ -380,6 +384,49 @@ impl From<rgit_kernel::KernelError> for Error {
     }
 }
 
+thread_local! {
+    static CONFIG_OVERRIDES: RefCell<Option<Arc<store::config::Config>>> =
+        const { RefCell::new(None) };
+}
+
+fn parse_config_overrides(
+    overrides: &[OsString],
+) -> Result<Option<Arc<store::config::Config>>, Error> {
+    if overrides.is_empty() {
+        return Ok(None);
+    }
+    let mut entries = Vec::with_capacity(overrides.len());
+    for pair_bytes in overrides {
+        entries.push(store::config_stack::pair(pair_bytes.as_encoded_bytes())?);
+    }
+    Ok(Some(Arc::new(store::config::Config::from_entries(entries))))
+}
+
+/// Run `operation` with parsed CLI `-c key=value` overrides taking highest
+/// precedence over worktree and repository-local configuration on this thread.
+///
+/// Repeated keys follow Git's last-wins semantics with ASCII case-insensitive
+/// section and variable matching; previous overrides are restored on exit.
+pub fn with_config_overrides<T>(
+    overrides: &[OsString],
+    operation: impl FnOnce() -> T,
+) -> Result<T, Error> {
+    struct Restore(Option<Arc<store::config::Config>>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONFIG_OVERRIDES.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+
+    let parsed = parse_config_overrides(overrides)?;
+    let previous = CONFIG_OVERRIDES.with(|slot| slot.replace(parsed));
+    let _restore = Restore(previous);
+    Ok(operation())
+}
+
 /// A repository opened with only repository-local configuration.
 ///
 /// Global configuration, includes and repository-selection environment variables
@@ -422,6 +469,27 @@ impl Repository {
         self.inner.format().hash
     }
 
+    /// Run `operation` with CLI `-c key=value` configuration overrides active
+    /// for `Repository` config lookups on this thread.
+    pub fn with_config_overrides<T>(
+        overrides: &[OsString],
+        operation: impl FnOnce() -> T,
+    ) -> Result<T, Error> {
+        crate::with_config_overrides(overrides, operation)
+    }
+
+    fn with_override_entry<R>(
+        key: &str,
+        visit: impl FnOnce(&store::config::Entry) -> R,
+    ) -> Option<R> {
+        let (section, subsection, name) = store::config_stack::split_key(key.as_bytes()).ok()?;
+        CONFIG_OVERRIDES.with_borrow(|slot| {
+            let config = slot.as_ref()?;
+            let entry = config.get(section, subsection, name)?;
+            Some(visit(entry))
+        })
+    }
+
     fn config_entry(&self, key: &str) -> Option<(&store::config::Config, &store::config::Entry)> {
         let (section, name) = key.split_once('.')?;
         self.inner
@@ -441,22 +509,40 @@ impl Repository {
             .map(|(_, entry)| entry.value.as_deref().unwrap_or_default())
     }
 
+    pub(crate) fn config_cow(&self, key: &str) -> Option<Cow<'_, [u8]>> {
+        if let Some(value) = Self::with_override_entry(key, |entry| {
+            entry.value.as_deref().unwrap_or_default().to_vec()
+        }) {
+            return Some(Cow::Owned(value));
+        }
+        self.config_value(key).map(Cow::Borrowed)
+    }
+
     /// The configured `merge.conflictStyle`. An unknown style is refused
     /// before any merge writes.
     pub fn conflict_style(&self) -> Result<rgit_kernel::merge::ConflictStyle, Error> {
-        match self.config_value("merge.conflictstyle") {
+        match self.config_cow("merge.conflictstyle") {
             None => Ok(rgit_kernel::merge::ConflictStyle::Merge),
-            Some(value) => rgit_kernel::merge::ConflictStyle::parse(value)
+            Some(value) => rgit_kernel::merge::ConflictStyle::parse(value.as_ref())
                 .ok_or(Error::UnsupportedCapability("unknown merge.conflictStyle")),
         }
     }
 
-    /// A repository-local configuration value as raw bytes, if set.
+    /// A repository-local configuration value as raw bytes, if set (honoring
+    /// active CLI `-c` overrides).
     pub fn config_bytes(&self, key: &str) -> Option<Vec<u8>> {
+        if let Some(value) = Self::with_override_entry(key, |entry| {
+            entry.value.as_deref().unwrap_or_default().to_vec()
+        }) {
+            return Some(value);
+        }
         self.config_value(key).map(<[u8]>::to_vec)
     }
 
     pub fn config_bool(&self, key: &str) -> Result<Option<bool>, Error> {
+        if let Some(value) = Self::with_override_entry(key, store::config::Entry::boolean) {
+            return Ok(Some(value?));
+        }
         self.config_entry(key).map_or(Ok(None), |(config, entry)| {
             Ok(config.boolean(&entry.section, &entry.name)?)
         })

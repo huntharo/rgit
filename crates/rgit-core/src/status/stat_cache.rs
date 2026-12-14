@@ -51,7 +51,7 @@ impl StatPolicy {
             Err(_) => i64::MIN,
         };
         let minimal = repo
-            .config_value("core.checkstat")
+            .config_cow("core.checkstat")
             .is_some_and(|value| value.eq_ignore_ascii_case(b"minimal"));
         Ok(Self {
             index_seconds,

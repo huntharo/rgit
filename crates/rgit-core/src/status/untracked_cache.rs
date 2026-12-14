@@ -620,6 +620,142 @@ pub(crate) fn listed_owner(dirs: &[CachedDir]) -> Vec<usize> {
     owner
 }
 
+/// Fast non-cryptographic 64-bit hash (Fx-style u64 chunk mixing + SplitMix64
+/// finalizer) yielding two independent 32-bit probe hashes.
+#[inline]
+fn bloom_hash_pair(bytes: &[u8]) -> (usize, usize) {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= u64::from(b) << (i * 8);
+        }
+        h = (h.rotate_left(5) ^ tail).wrapping_mul(K);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    (h as u32 as usize, (h >> 32) as u32 as usize)
+}
+
+/// Compact L1/L2-resident 2-probe Bloom filter (~10 bits/entry) for fast
+/// negative lookups over tracked index paths and tracked directory prefixes.
+///
+/// Guarantees 0% false negatives: `might_contain(key) == false` proves `key`
+/// was never inserted. Any `true` result must be verified against the exact
+/// `IndexView` or sorted index list.
+#[derive(Clone, Debug)]
+pub(crate) struct PathBloom {
+    words: Vec<u64>,
+    bit_mask: usize,
+}
+
+impl PathBloom {
+    const MIN_BITS: usize = 64;
+    const MAX_BITS: usize = 1 << 26; // 8 MiB ceiling for extreme monorepos.
+
+    pub(crate) fn with_capacity(expected_items: usize) -> Self {
+        if expected_items == 0 {
+            return Self {
+                words: Vec::new(),
+                bit_mask: 0,
+            };
+        }
+        let target = expected_items
+            .saturating_mul(10)
+            .clamp(Self::MIN_BITS, Self::MAX_BITS);
+        let bit_len = target.checked_next_power_of_two().unwrap_or(Self::MAX_BITS);
+        Self {
+            words: vec![0u64; bit_len >> 6],
+            bit_mask: bit_len - 1,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, key: &[u8]) {
+        if self.words.is_empty() {
+            return;
+        }
+        let (h1, h2) = bloom_hash_pair(key);
+        let b1 = h1 & self.bit_mask;
+        let b2 = h2 & self.bit_mask;
+        self.words[b1 >> 6] |= 1u64 << (b1 & 63);
+        self.words[b2 >> 6] |= 1u64 << (b2 & 63);
+    }
+
+    #[inline]
+    pub(crate) fn might_contain(&self, key: &[u8]) -> bool {
+        if self.words.is_empty() {
+            return false;
+        }
+        let (h1, h2) = bloom_hash_pair(key);
+        let b1 = h1 & self.bit_mask;
+        let b2 = h2 & self.bit_mask;
+        ((self.words[b1 >> 6] >> (b1 & 63)) & 1) != 0
+            && ((self.words[b2 >> 6] >> (b2 & 63)) & 1) != 0
+    }
+
+    /// Build paired 2-probe Bloom filters over sorted tracked paths and their
+    /// tracked ancestor directory prefixes (without trailing `/`).
+    pub(crate) fn build_pair<'a>(
+        count: usize,
+        paths: impl IntoIterator<Item = &'a [u8]>,
+    ) -> (Self, Self) {
+        let mut path_bloom = Self::with_capacity(count);
+        let mut dirs: Vec<&'a [u8]> = Vec::new();
+        let mut previous: Option<&'a [u8]> = None;
+        for path in paths {
+            path_bloom.insert(path);
+            let Some(end) = path.iter().rposition(|&byte| byte == b'/') else {
+                continue;
+            };
+            let parent = &path[..end];
+            if previous == Some(parent) {
+                continue;
+            }
+            let shared = previous.map_or(0, |previous| {
+                let common = previous
+                    .iter()
+                    .zip(parent)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if common == previous.len()
+                    && (common == parent.len() || parent.get(common) == Some(&b'/'))
+                {
+                    common
+                } else {
+                    parent[..common]
+                        .iter()
+                        .rposition(|&byte| byte == b'/')
+                        .unwrap_or(0)
+                }
+            });
+            previous = Some(parent);
+            for (offset, &byte) in parent.iter().enumerate() {
+                if byte == b'/' && offset > shared {
+                    dirs.push(&parent[..offset]);
+                }
+            }
+            if parent.len() > shared {
+                dirs.push(parent);
+            }
+        }
+        let mut dir_bloom = Self::with_capacity(dirs.len());
+        for dir in dirs {
+            dir_bloom.insert(dir);
+        }
+        (path_bloom, dir_bloom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,5 +869,102 @@ mod tests {
         let exact = tracked_directories(paths, false, 2);
         assert!(exact.contains(b"c/D") && exact.contains(b"c/D/e") && exact.contains(b"c/d"));
         Ok(())
+    }
+
+    #[test]
+    fn path_bloom_zero_false_negatives_and_low_false_positive_rate() {
+        let mut tracked: Vec<Vec<u8>> = Vec::new();
+        for d in 0..40usize {
+            for f in 0..60usize {
+                tracked.push(format!("pkg-{d:02}/sub_{}/file_{f:04}.rs", d % 5).into_bytes());
+            }
+        }
+        // Include tricky boundary/prefix/case/punctuation names.
+        for extra in [
+            &b"a/b"[..],
+            b"a/b-c/x",
+            b"a/b.d/x",
+            b"a/b/1",
+            b"a/b/c/1",
+            b"a/b0/1",
+            b"root.txt",
+            b"UPPER/MixedCase.TXT",
+        ] {
+            tracked.push(extra.to_vec());
+        }
+        tracked.sort();
+        tracked.dedup();
+
+        for ignorecase in [false, true] {
+            let mut folded: Vec<Vec<u8>> = tracked
+                .iter()
+                .map(|p| fold_key(p, ignorecase).into_owned())
+                .collect();
+            folded.sort();
+            folded.dedup();
+            let (path_bloom, dir_bloom) =
+                PathBloom::build_pair(folded.len(), folded.iter().map(Vec::as_slice));
+
+            // 1. 0% false negatives on every tracked path and every tracked ancestor dir.
+            for path in &folded {
+                assert!(
+                    path_bloom.might_contain(path),
+                    "false negative for tracked path {:?} (ignorecase={ignorecase})",
+                    String::from_utf8_lossy(path)
+                );
+                for (offset, &byte) in path.iter().enumerate() {
+                    if byte == b'/' {
+                        assert!(
+                            dir_bloom.might_contain(&path[..offset]),
+                            "false negative for tracked dir {:?} (ignorecase={ignorecase})",
+                            String::from_utf8_lossy(&path[..offset])
+                        );
+                    }
+                }
+            }
+
+            // 2. Exact parity with sorted binary search + low false-positive rate
+            //    on thousands of disjoint untracked paths and directories.
+            let mut untracked_path_fps = 0usize;
+            let mut untracked_dir_fps = 0usize;
+            let probe_count = 3000usize;
+            for i in 0..probe_count {
+                let probe = format!("untracked_{}/item_{i:05}.tmp", i % 50).into_bytes();
+                let key = fold_key(&probe, ignorecase);
+                let exact = folded
+                    .binary_search_by(|p| p.as_slice().cmp(key.as_ref()))
+                    .is_ok();
+                assert!(!exact);
+                if path_bloom.might_contain(key.as_ref()) {
+                    untracked_path_fps += 1;
+                }
+                let dir_probe = format!("untracked_dir_{i:05}").into_bytes();
+                let dir_key = fold_key(&dir_probe, ignorecase);
+                let mut prefix = dir_key.to_vec();
+                prefix.push(b'/');
+                let start = folded.partition_point(|p| p.as_slice() < prefix.as_slice());
+                let exact_dir = folded
+                    .get(start)
+                    .is_some_and(|candidate| candidate.starts_with(&prefix));
+                assert!(!exact_dir);
+                if dir_bloom.might_contain(dir_key.as_ref()) {
+                    untracked_dir_fps += 1;
+                }
+            }
+            // Theoretical FPR for 2 probes at >=10 bits/item is ~3.3%; allow < 10%
+            // headroom for hash variance across sizes.
+            assert!(
+                untracked_path_fps * 10 < probe_count,
+                "path Bloom FPR too high: {untracked_path_fps}/{probe_count}"
+            );
+            assert!(
+                untracked_dir_fps * 10 < probe_count,
+                "dir Bloom FPR too high: {untracked_dir_fps}/{probe_count}"
+            );
+        }
+
+        // Empty Bloom filter never returns true.
+        let empty = PathBloom::with_capacity(0);
+        assert!(!empty.might_contain(b"anything"));
     }
 }

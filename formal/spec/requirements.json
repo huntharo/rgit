@@ -8049,6 +8049,36 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/odb_pack_window_perf.rs::pack_window_delta_cache_and_bloom_preserve_corruption_and_c_git_parity"
     },
+    "REQ-PERF-810": {
+      "statement": "Directory-aligned parallel Content-mode status and diff over >=512 tracked files produce 100% byte-identical output to sequential mode and C Git across clean, modified, deleted, mode-changed, symlink-swapped, CRLF and untracked fixtures, with zero worker spawns below threshold.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::parallel_content_mode_status_and_diff_match_sequential_and_c_git"
+    },
+    "REQ-PERF-811": {
+      "statement": "Parallel Content-mode status and diff preserve bounded O(D) DirCache directory opens, single-read scratch buffer reuse per worker, and ADR-0008 default Content verification.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::parallel_content_mode_preserves_bounded_dir_opens_and_single_read_reuse"
+    },
+    "REQ-PERF-812": {
+      "statement": "The compact L1 2-probe Bloom filter over tracked index paths and directory prefixes has 0% false negatives and eliminates IndexView binary-search probes on untracked files and directories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::index_bloom_filter_eliminates_untracked_index_probes_with_zero_false_negatives"
+    },
+    "REQ-PERF-813": {
+      "statement": "CLI -c config overrides (including rgit.trustStatCache=true and core.fileMode=false) take highest precedence over repository and worktree configuration for status, diff, and add -u while preserving default rgit.trustStatCache=false when unset.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::config_overrides_enable_trust_stat_cache_for_status_diff_and_add"
+    },
+    "REQ-PERF-814": {
+      "statement": "Repeated CLI -c config overrides follow Git last-wins and case-insensitive key precedence across Repository config lookups and restore previous state on scope exit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::repeated_config_overrides_follow_last_wins_and_case_insensitive_precedence"
+    },
     "REQ-PERF-815": {
       "statement": "add -u on N clean plus K dirty tracked files performs at most 1 lstat and at most 1 open_read per file, avoids redundant post-read statx on clean tracked files, and completes normal regular-file reads in a single read syscall via expected_len + 1 buffer sizing.",
       "tier": "os_oracle",
