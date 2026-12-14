@@ -17,6 +17,7 @@ mod fsx_unix;
 mod fsx_unix_worktree;
 mod fsx_windows_lock;
 mod g1_reftable;
+mod grep_syscall_perf;
 mod init_add;
 mod init_add_failpoints;
 mod reftable_interop;
