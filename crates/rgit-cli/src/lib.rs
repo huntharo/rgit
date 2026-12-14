@@ -1905,10 +1905,21 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
     }
     let autoupdate = rerere_autoupdate_setting(&cli)?;
     let (result, notices) = rgit_core::write::with_rerere_session(autoupdate, || {
-        if no_replace {
-            rgit_core::without_replace_objects(|| run_configured(cli, out, err))
+        let invoke = |cli: Cli, out: &mut _, err: &mut _| {
+            if no_replace {
+                rgit_core::without_replace_objects(|| run_configured(cli, out, err))
+            } else {
+                run_configured(cli, out, err)
+            }
+        };
+        if cli.options.config_overrides.is_empty() {
+            invoke(cli, out, err)
         } else {
-            run_configured(cli, out, err)
+            let overrides = cli.options.config_overrides.clone();
+            match rgit_core::with_config_overrides(&overrides, || invoke(cli, out, err)) {
+                Ok(result) => result,
+                Err(error) => Err(error.into()),
+            }
         }
     });
     err.write_all(&notices)?;
@@ -6142,6 +6153,145 @@ mod tests {
         assert!(join(b"", b":(glob)*").is_err());
         assert!(join(b"", b"").is_err());
         assert_eq!(join(b"sub", b"dir/")?, b"sub/dir/");
+        Ok(())
+    }
+
+    #[test]
+    fn cli_config_overrides_propagate_to_status_diff_and_add() -> Result<()> {
+        use std::fs::{self, File, FileTimes};
+        use std::time::{Duration, SystemTime};
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(&root)?;
+        let empty_global = tmp.path().join("gitconfig");
+        fs::write(&empty_global, b"")?;
+        let run_cli = |args: &[&str]| -> RunOutput {
+            run_in_process(RunRequest {
+                cwd: root.clone(),
+                args: args.iter().map(OsString::from).collect(),
+                stdin: Vec::new(),
+                env: vec![
+                    (
+                        OsString::from("GIT_CONFIG_NOSYSTEM"),
+                        Some(OsString::from("1")),
+                    ),
+                    (
+                        OsString::from("GIT_CONFIG_GLOBAL"),
+                        Some(empty_global.clone().into_os_string()),
+                    ),
+                    (
+                        OsString::from("GIT_AUTHOR_NAME"),
+                        Some(OsString::from("Test")),
+                    ),
+                    (
+                        OsString::from("GIT_AUTHOR_EMAIL"),
+                        Some(OsString::from("test@example.com")),
+                    ),
+                    (
+                        OsString::from("GIT_COMMITTER_NAME"),
+                        Some(OsString::from("Test")),
+                    ),
+                    (
+                        OsString::from("GIT_COMMITTER_EMAIL"),
+                        Some(OsString::from("test@example.com")),
+                    ),
+                ],
+            })
+        };
+
+        for setup in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "--local", "rgit.apfsGenCache", "never"],
+        ] {
+            let out = run_cli(setup);
+            assert_eq!(
+                out.status_code,
+                0,
+                "{setup:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let past = SystemTime::now() - Duration::from_secs(3600);
+        let total = 16usize;
+        for i in 0..total {
+            let rel = root.join(format!("dir/f{i:02}.txt"));
+            if let Some(parent) = rel.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&rel, format!("content {i}\n"))?;
+            File::options()
+                .write(true)
+                .open(&rel)?
+                .set_times(FileTimes::new().set_modified(past))?;
+        }
+        for setup in [&["add", "."][..], &["commit", "-q", "-m", "init"]] {
+            let out = run_cli(setup);
+            assert_eq!(
+                out.status_code,
+                0,
+                "{setup:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // Default (unset) stays in ADR-0008 Content mode.
+        let (out_default, c_default) = rgit_core::diff_plumbing::measure_worktree_io(|| {
+            run_cli(&["status", "--porcelain=v1"])
+        });
+        assert_eq!(out_default.status_code, 0);
+        assert!(out_default.stdout.is_empty());
+        assert_eq!(c_default.file_reads, total);
+
+        let (out_add_default, c_add_default) =
+            rgit_core::diff_plumbing::measure_worktree_io(|| run_cli(&["add", "-u"]));
+        assert_eq!(out_add_default.status_code, 0);
+        assert!(
+            c_add_default.file_opens >= total,
+            "default Content-mode add -u must open tracked files: {c_add_default:?}"
+        );
+
+        // CLI `-c rgit.trustStatCache=true` skips clean reads in status, diff, and add -u.
+        for args in [
+            &["-c", "rgit.trustStatCache=true", "status", "--porcelain=v1"][..],
+            &["-c", "rgit.trustStatCache=true", "diff", "--name-status"],
+        ] {
+            let (out, counts) = rgit_core::diff_plumbing::measure_worktree_io(|| run_cli(args));
+            assert_eq!(
+                out.status_code,
+                0,
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.stdout.is_empty(), "{args:?}");
+            assert_eq!(counts.file_reads, 0, "{args:?}: {counts:?}");
+        }
+        let (out_add_false, c_add_false) = rgit_core::diff_plumbing::measure_worktree_io(|| {
+            run_cli(&["-c", "rgit.trustStatCache=false", "add", "-u"])
+        });
+        assert_eq!(out_add_false.status_code, 0);
+        let (out_add_fast, c_add_fast) = rgit_core::diff_plumbing::measure_worktree_io(|| {
+            run_cli(&["-c", "rgit.trustStatCache=true", "add", "-u"])
+        });
+        assert_eq!(out_add_fast.status_code, 0);
+        assert!(
+            c_add_fast.file_opens + total <= c_add_false.file_opens,
+            "add -u with -c rgit.trustStatCache=true should skip all clean file opens: fast={c_add_fast:?}, false={c_add_false:?}"
+        );
+
+        // Repeated `-c` overrides honor last-wins & case-insensitive key precedence.
+        let (out_last_wins, c_last_wins) = rgit_core::diff_plumbing::measure_worktree_io(|| {
+            run_cli(&[
+                "-c",
+                "rgit.trustStatCache=true",
+                "-c",
+                "rgit.truststatcache=false",
+                "status",
+                "--porcelain=v1",
+            ])
+        });
+        assert_eq!(out_last_wins.status_code, 0);
+        assert_eq!(c_last_wins.file_reads, total);
         Ok(())
     }
 }

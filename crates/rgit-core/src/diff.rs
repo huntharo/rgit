@@ -603,7 +603,8 @@ impl Repository {
         options.content.big_file_threshold = self.big_file_threshold()?;
         if options.content.algorithm.is_none() {
             options.content.algorithm = self
-                .config_value("diff.algorithm")
+                .config_cow("diff.algorithm")
+                .as_deref()
                 .map(crate::diff_options::DiffAlgorithm::parse)
                 .transpose()?;
         }
@@ -1344,7 +1345,8 @@ impl<'a> WhitespaceLookup<'a> {
                 query: None,
             });
         }
-        let base = match (request.whitespace, repo.config_value("core.whitespace")) {
+        let configured_whitespace = repo.config_cow("core.whitespace");
+        let base = match (request.whitespace, configured_whitespace.as_deref()) {
             (Some(rules), _) => rules,
             (None, Some(spec)) => WhitespaceRules::parse(spec)?,
             (None, None) => WhitespaceRules::default(),
@@ -1713,6 +1715,112 @@ enum Check {
     IndexCrlf(u32, crate::conversion::Conversion, Vec<u8>),
 }
 
+thread_local! {
+    static FORCE_SEQUENTIAL_CONTENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Force single-threaded Content verification on this thread (for deterministic
+/// sequential-vs-parallel parity regression tests).
+#[doc(hidden)]
+pub fn with_sequential_content_checks<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCE_SEQUENTIAL_CONTENT.set(self.0);
+        }
+    }
+    let _restore = Restore(FORCE_SEQUENTIAL_CONTENT.replace(true));
+    operation()
+}
+
+fn sequential_content_forced() -> bool {
+    FORCE_SEQUENTIAL_CONTENT.get()
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions))]
+fn failpoint_active() -> bool {
+    std::env::var_os("RGIT_FAILPOINT").is_some()
+}
+
+#[cfg(not(all(feature = "failpoints", debug_assertions)))]
+const fn failpoint_active() -> bool {
+    false
+}
+
+fn parent_dir(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(end) => &path[..end],
+        None => b"",
+    }
+}
+
+/// Partition `0..len` (corresponding to sorted `index` rows `start..start + len`)
+/// into up to `workers` contiguous ranges, snapping each split to the nearest
+/// parent-directory transition so workers do not duplicate directory opens.
+fn partition_index_by_dir(
+    index: &IndexView,
+    start: usize,
+    len: usize,
+    workers: usize,
+) -> Vec<(usize, usize)> {
+    let workers = workers.min(len / 64).max(1);
+    if workers <= 1 {
+        return vec![(0, len)];
+    }
+    let mut ranges = Vec::with_capacity(workers);
+    let mut cursor = 0;
+    for chunk_idx in 0..workers {
+        let remaining_chunks = workers - chunk_idx;
+        if remaining_chunks == 1 {
+            if cursor < len {
+                ranges.push((cursor, len));
+            }
+            break;
+        }
+        let remaining_items = len - cursor;
+        if remaining_items <= remaining_chunks {
+            ranges.push((cursor, len));
+            break;
+        }
+        let ideal = remaining_items.div_ceil(remaining_chunks);
+        let target = cursor + ideal;
+        let window = ideal / 2;
+        let low = target.saturating_sub(window).max(cursor + 1);
+        let high = target
+            .saturating_add(window)
+            .min(len - (remaining_chunks - 1));
+        let mut split = target.clamp(low, high);
+        let is_boundary = |pos: usize| {
+            parent_dir(index.path(start + pos)) != parent_dir(index.path(start + pos - 1))
+        };
+        let max_delta = target.saturating_sub(low).max(high.saturating_sub(target));
+        for delta in 0..=max_delta {
+            if let Some(left) = target.checked_sub(delta)
+                && left >= low
+                && left <= high
+                && is_boundary(left)
+            {
+                split = left;
+                break;
+            }
+            if delta > 0
+                && let Some(right) = target.checked_add(delta)
+                && right >= low
+                && right <= high
+                && is_boundary(right)
+            {
+                split = right;
+                break;
+            }
+        }
+        if split > cursor {
+            ranges.push((cursor, split));
+            cursor = split;
+        }
+    }
+    ranges
+}
+
 pub(crate) struct ContentChecks<'a> {
     index: &'a IndexView,
     workers: usize,
@@ -1722,10 +1830,17 @@ pub(crate) struct ContentChecks<'a> {
 
 impl<'a> ContentChecks<'a> {
     const WINDOW: usize = 8192;
+    const PARALLEL_THRESHOLD: usize = 512;
+    const MAX_WORKERS: usize = 4;
 
     pub(crate) fn new(index: &'a IndexView, all_paths: bool) -> Self {
-        let workers = if all_paths && index.len() >= 256 {
-            std::thread::available_parallelism().map_or(1, |count| count.get().min(4))
+        let workers = if all_paths
+            && index.len() >= Self::PARALLEL_THRESHOLD
+            && !failpoint_active()
+            && !sequential_content_forced()
+        {
+            std::thread::available_parallelism()
+                .map_or(1, |count| count.get().min(Self::MAX_WORKERS))
         } else {
             1
         };
@@ -1767,12 +1882,58 @@ impl<'a> ContentChecks<'a> {
         reader.classify(entry, Some(version))
     }
 
+    fn run_slice(
+        pass: &ContentPass<'_>,
+        index: &IndexView,
+        first: usize,
+        rows: &mut [Result<Check, Error>],
+    ) {
+        #[cfg(unix)]
+        let mut dirs = crate::fsx::DirCache::new(pass.anchor);
+        let mut buffer = Vec::new();
+        let mut retained = 0usize;
+        for (offset, slot) in rows.iter_mut().enumerate() {
+            // Bound speculative dirty payload per worker. A single
+            // large file may exceed the budget, just as in serial.
+            if retained >= 8 * 1024 * 1024 {
+                break;
+            }
+            let Ok(Check::Read {
+                conversion,
+                #[cfg(target_os = "macos")]
+                cacheable,
+            }) = slot
+            else {
+                continue;
+            };
+            let Some(entry) = index.get(first + offset) else {
+                continue;
+            };
+            *slot = pass.check(
+                entry,
+                *conversion,
+                &mut buffer,
+                #[cfg(unix)]
+                &mut dirs,
+                #[cfg(target_os = "macos")]
+                *cacheable,
+            );
+            match slot {
+                Ok(Check::Changed(Version { data, .. }, _) | Check::IndexCrlf(_, _, data)) => {
+                    retained += data.capacity();
+                }
+                Err(_) => break,
+                _ => {}
+            }
+        }
+    }
+
     fn fill(&mut self, reader: &mut WorktreeRead<'_>, start: usize) {
         self.start = start;
         self.rows.clear();
         let index = self.index;
         let end = index.len().min(start + Self::WINDOW);
-        let mut pending = false;
+        let mut pending_reads = 0usize;
         for position in start..end {
             let plan = if index.plain(position)
                 && matches!(index.mode(position), 0o100644 | 0o100755)
@@ -1782,7 +1943,9 @@ impl<'a> ContentChecks<'a> {
             } else {
                 Ok(Check::Serial(None))
             };
-            pending |= matches!(plan, Ok(Check::Read { .. }));
+            if matches!(plan, Ok(Check::Read { .. })) {
+                pending_reads += 1;
+            }
             // A failed metadata read can leave a partial snapshot. Stop
             // planning here and deliver the error at its index position.
             let failed = plan.is_err();
@@ -1791,10 +1954,11 @@ impl<'a> ContentChecks<'a> {
                 break;
             }
         }
-        if !pending {
+        if pending_reads == 0 {
             return;
         }
-        // Release the planner's held prefix before allocating worker caches.
+        // Release the planner's held prefix before allocating worker caches so
+        // total held descriptors remain bounded across all workers.
         #[cfg(unix)]
         {
             reader.dirs = Some(crate::fsx::DirCache::new(reader.anchor));
@@ -1808,56 +1972,54 @@ impl<'a> ContentChecks<'a> {
             #[cfg(target_os = "macos")]
             apfs: std::sync::Mutex::new(&mut reader.apfs),
         };
-        let width = self.rows.len().div_ceil(self.workers);
+        if pending_reads < Self::PARALLEL_THRESHOLD || self.workers <= 1 {
+            Self::run_slice(&pass, index, start, &mut self.rows);
+            return;
+        }
+        let ranges = partition_index_by_dir(index, start, self.rows.len(), self.workers);
+        if ranges.len() <= 1 {
+            Self::run_slice(&pass, index, start, &mut self.rows);
+            return;
+        }
+        let aligned_splits = ranges
+            .iter()
+            .skip(1)
+            .filter(|&&(split, _)| {
+                parent_dir(index.path(start + split)) != parent_dir(index.path(start + split - 1))
+            })
+            .count();
+        crate::status::record_parallel_content_batch(ranges.len() - 1, aligned_splits);
+
+        let mut slices: Vec<(usize, &mut [Result<Check, Error>])> =
+            Vec::with_capacity(ranges.len());
+        let mut rest = self.rows.as_mut_slice();
+        let mut offset = 0usize;
+        for (rel_start, rel_end) in ranges {
+            debug_assert_eq!(rel_start, offset);
+            let len = rel_end - rel_start;
+            let (head, tail) = rest.split_at_mut(len);
+            slices.push((start + rel_start, head));
+            rest = tail;
+            offset = rel_end;
+        }
+
         let io_scope = crate::fsx::current_io_scope();
+        let mut iter = slices.into_iter();
+        let first_chunk = iter.next();
         std::thread::scope(|scope| {
-            for (chunk, rows) in self.rows.chunks_mut(width).enumerate() {
+            for (first, rows) in iter {
                 let pass = &pass;
                 let io_scope = io_scope.clone();
-                let first = start + chunk * width;
                 // If spawning fails, Read slots fall back on the calling thread.
                 let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
                     let _io_guard = crate::fsx::enter_io_scope(io_scope);
-                    #[cfg(unix)]
-                    let mut dirs = crate::fsx::DirCache::new(pass.anchor);
-                    let mut buffer = Vec::new();
-                    let mut retained = 0;
-                    for (offset, slot) in rows.iter_mut().enumerate() {
-                        // Bound speculative dirty payload per worker. A single
-                        // large file may exceed the budget, just as in serial.
-                        if retained >= 8 * 1024 * 1024 {
-                            break;
-                        }
-                        let Ok(Check::Read {
-                            conversion,
-                            #[cfg(target_os = "macos")]
-                            cacheable,
-                        }) = slot
-                        else {
-                            continue;
-                        };
-                        let Some(entry) = index.get(first + offset) else {
-                            continue;
-                        };
-                        *slot = pass.check(
-                            entry,
-                            *conversion,
-                            &mut buffer,
-                            #[cfg(unix)]
-                            &mut dirs,
-                            #[cfg(target_os = "macos")]
-                            *cacheable,
-                        );
-                        match slot {
-                            Ok(
-                                Check::Changed(Version { data, .. }, _)
-                                | Check::IndexCrlf(_, _, data),
-                            ) => retained += data.capacity(),
-                            Err(_) => break,
-                            _ => {}
-                        }
-                    }
+                    Self::run_slice(pass, index, first, rows);
                 });
+            }
+            // Execute chunk 0 on the calling thread so all N workers stay busy
+            // while spawning only N - 1 OS threads.
+            if let Some((first, rows)) = first_chunk {
+                Self::run_slice(&pass, index, first, rows);
             }
         });
     }
