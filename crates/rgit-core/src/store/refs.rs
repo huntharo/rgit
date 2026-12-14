@@ -493,6 +493,42 @@ impl Repository {
         Ok(Some(full))
     }
 
+    pub(crate) fn open_ref_view(&self) -> Result<RefView<'_>, Error> {
+        RefView::open(self)
+    }
+
+    /// Resolve a simple ref name or full hex OID using an already-opened ref
+    /// view without reading the target object from the ODB. Returns `Ok(None)`
+    /// for revisions requiring suffix evaluation, abbreviated OID prefix
+    /// lookup, or path specs.
+    pub(crate) fn resolve_name_only(
+        &self,
+        revision: &[u8],
+        refs: &RefView<'_>,
+    ) -> Result<Option<Oid>, Error> {
+        if revision.len() > REF_LIMIT {
+            return Err(Error::Limit("revision name"));
+        }
+        if revision.iter().any(|&b| matches!(b, b'^' | b'~' | b':')) {
+            return Ok(None);
+        }
+        let expanded = self.revision_alias(revision, refs)?;
+        let name = expanded.as_deref().unwrap_or(revision);
+        if name.len() == self.format().hash.byte_len() * 2 && name.iter().all(u8::is_ascii_hexdigit)
+        {
+            return Ok(Some(oid_from_hex(
+                self.format().hash,
+                &name.to_ascii_lowercase(),
+            )?));
+        }
+        let name = if name == b"@" { b"HEAD" } else { name };
+        match refs.resolve_name(name) {
+            Ok(oid) => Ok(Some(oid)),
+            Err(Error::MissingRef(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Resolve object IDs and refs, with bounded ancestry and peeling suffixes.
     pub fn resolve(&self, revision: &[u8]) -> Result<Oid, Error> {
         let db = self.object_database()?;
@@ -504,16 +540,25 @@ impl Repository {
         revision: &[u8],
         reader: &mut ReadSession<&super::odb::ObjectDatabase>,
     ) -> Result<Oid, Error> {
+        let refs = RefView::open(self)?;
+        self.resolve_with_refs(revision, &refs, reader)
+    }
+
+    pub(crate) fn resolve_with_refs<D: std::borrow::Borrow<super::odb::ObjectDatabase>>(
+        &self,
+        revision: &[u8],
+        refs: &RefView<'_>,
+        reader: &mut ReadSession<D>,
+    ) -> Result<Oid, Error> {
         if revision.len() > REF_LIMIT {
             return Err(Error::Limit("revision name"));
         }
-        let refs = RefView::open(self)?;
         let end = revision
             .iter()
             .position(|&b| matches!(b, b'^' | b'~'))
             .unwrap_or(revision.len());
         let (name, suffixes) = revision.split_at(end);
-        let expanded = self.revision_alias(name, &refs)?;
+        let expanded = self.revision_alias(name, refs)?;
         let name = expanded.as_deref().unwrap_or(name);
         let mut oid = if name.len() == self.format().hash.byte_len() * 2
             && name.iter().all(u8::is_ascii_hexdigit)

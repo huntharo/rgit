@@ -18,6 +18,7 @@ mod fsx_unix;
 mod fsx_unix_worktree;
 mod fsx_windows_lock;
 mod g1_reftable;
+mod hotpath_graph_blame_fsck_perf;
 mod init_add;
 mod init_add_failpoints;
 mod reftable_interop;

@@ -33,6 +33,97 @@ pub use rgit_kernel::oid::{HashKind, ObjectKind, Oid};
 
 pub(crate) const METADATA_LIMIT: usize = 8 * 1024 * 1024;
 
+/// Deterministic work counters for hot-path performance regression tests.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HotpathCounters {
+    pub pack_record_reads: usize,
+    pub pack_catalog_opens: usize,
+    pub odb_commit_reads: usize,
+    pub odb_tree_reads: usize,
+    pub odb_blob_reads: usize,
+    pub graph_pruned_edges: usize,
+    pub graph_visited_nodes: usize,
+    pub blame_tree_scans: usize,
+}
+
+std::thread_local! {
+    static HOTPATH_COUNTERS: std::cell::Cell<HotpathCounters> =
+        const { std::cell::Cell::new(HotpathCounters {
+            pack_record_reads: 0,
+            pack_catalog_opens: 0,
+            odb_commit_reads: 0,
+            odb_tree_reads: 0,
+            odb_blob_reads: 0,
+            graph_pruned_edges: 0,
+            graph_visited_nodes: 0,
+            blame_tree_scans: 0,
+        }) };
+}
+
+#[doc(hidden)]
+pub fn reset_hotpath_counters() {
+    HOTPATH_COUNTERS.set(HotpathCounters::default());
+}
+
+#[doc(hidden)]
+pub fn hotpath_counters() -> HotpathCounters {
+    HOTPATH_COUNTERS.get()
+}
+
+pub(crate) fn bump_pack_record_reads() {
+    HOTPATH_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.pack_record_reads = v.pack_record_reads.saturating_add(1);
+        c.set(v);
+    });
+}
+
+pub(crate) fn bump_pack_catalog_opens() {
+    HOTPATH_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.pack_catalog_opens = v.pack_catalog_opens.saturating_add(1);
+        c.set(v);
+    });
+}
+
+pub(crate) fn bump_odb_object_read(kind: ObjectKind) {
+    HOTPATH_COUNTERS.with(|c| {
+        let mut v = c.get();
+        match kind {
+            ObjectKind::Commit => v.odb_commit_reads = v.odb_commit_reads.saturating_add(1),
+            ObjectKind::Tree => v.odb_tree_reads = v.odb_tree_reads.saturating_add(1),
+            ObjectKind::Blob => v.odb_blob_reads = v.odb_blob_reads.saturating_add(1),
+            ObjectKind::Tag => {}
+        }
+        c.set(v);
+    });
+}
+
+pub(crate) fn bump_graph_pruned_edges(n: usize) {
+    HOTPATH_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.graph_pruned_edges = v.graph_pruned_edges.saturating_add(n);
+        c.set(v);
+    });
+}
+
+pub(crate) fn bump_graph_visited_nodes() {
+    HOTPATH_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.graph_visited_nodes = v.graph_visited_nodes.saturating_add(1);
+        c.set(v);
+    });
+}
+
+pub(crate) fn bump_blame_tree_scans() {
+    HOTPATH_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.blame_tree_scans = v.blame_tree_scans.saturating_add(1);
+        c.set(v);
+    });
+}
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
