@@ -43,7 +43,7 @@ pub fn parse_date(date: &str) -> Option<(i64, i32)> {
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
     let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
     let separators = [bytes[4], bytes[7], bytes[13], bytes[16]];
-    if separators != [b'-', b'-', b':', b':']
+    if separators != *b"--::"
         || !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || hour > 23

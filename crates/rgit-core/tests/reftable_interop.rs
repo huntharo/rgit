@@ -74,7 +74,9 @@ fn batch(root: &Path, input: &str) -> io::Result<()> {
 fn oid(hex: &str) -> Result<Vec<u8>, std::num::ParseIntError> {
     hex.trim()
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let text = String::from_utf8_lossy(pair);
             u8::from_str_radix(&text, 16)

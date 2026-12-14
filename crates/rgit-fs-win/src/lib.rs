@@ -640,8 +640,10 @@ fn directory_names(mut buffer: &[u8], output: &mut Vec<OsString>) -> io::Result<
         let wide: Vec<_> = record
             .get(NAME..NAME + bytes)
             .ok_or_else(malformed)?
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
             .collect();
         if wide != [b'.'.into()] && wide != [b'.'.into(), b'.'.into()] {
             output.push(OsString::from_wide(&wide));

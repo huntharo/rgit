@@ -801,7 +801,7 @@ impl DiffArgs {
             let patch = match &patch_report {
                 Some(patch) => Some(patch.diff.patch.as_slice()),
                 None if !summaries && report.diff.stats.is_empty() => {
-                    Some(report.diff.patch.as_slice()).filter(|_| word_diff.is_some())
+                    word_diff.is_some().then_some(report.diff.patch.as_slice())
                 }
                 None => None,
             };

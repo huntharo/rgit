@@ -794,7 +794,7 @@ fn trailing_blank_start(lines: &[&[u8]]) -> usize {
 }
 
 fn conflict_marker(line: &[u8]) -> bool {
-    [b'<', b'=', b'>'].into_iter().any(|marker| {
+    (*b"<=>").into_iter().any(|marker| {
         line.get(..7).is_some_and(|prefix| prefix == [marker; 7])
             && line.get(7).is_none_or(|byte| byte.is_ascii_whitespace())
     })

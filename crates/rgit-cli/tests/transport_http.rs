@@ -1466,11 +1466,11 @@ fn bundle_uri_is_opt_in_and_seeds_incremental_fetch_over_https() -> Result {
     // Independent and deterministic incompressible payload for the fanout threshold.
     let mut rng = 13u64;
     let mut contents = vec![0; 5 * 1024 * 1024];
-    for chunk in contents.chunks_exact_mut(8) {
+    for chunk in contents.as_chunks_mut::<8>().0 {
         rng ^= rng << 13;
         rng ^= rng >> 7;
         rng ^= rng << 17;
-        chunk.copy_from_slice(&rng.to_ne_bytes());
+        *chunk = rng.to_ne_bytes();
     }
     fs::write(root.join("large"), contents)?;
     git(root, &["add", "large"])?;

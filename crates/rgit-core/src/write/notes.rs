@@ -479,7 +479,7 @@ impl Repository {
                                 .collect();
                             content = unique
                                 .into_iter()
-                                .flat_map(|line| line.iter().copied().chain([b'\n']))
+                                .flat_map(|line| line.iter().copied().chain(*b"\n"))
                                 .collect();
                         }
                         local.set_content(self.object_hash(), target, content)?;

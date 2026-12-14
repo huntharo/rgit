@@ -5,15 +5,18 @@ Three workflows gate every pull request: `CI` (`.github/workflows/ci.yml`),
 
 ## Required checks
 
-Branch protection on `main` requires these job names. Keep them unchanged,
-and never skip a whole workflow with `paths`/`paths-ignore`: a required check
-that never reports blocks the PR. Skip steps inside a job instead, so the job
-still reports success.
+Branch protection on `main` requires these stable, version- and
+platform-independent checkpoint job names so Rust toolchain bumps, runner OS
+upgrades, and shard changes never break required status checks. Never skip a
+whole workflow with `paths`/`paths-ignore`: a required check that never reports
+blocks the PR. Gate aggregate checkpoint jobs with `if: always()` and inspect
+each upstream job's `result` so a failed or cancelled dependency cannot turn a
+required check into a skip.
 
 - `Format and Clippy`
-- `Test (ubuntu-latest, Rust 1.94.1)`
-- `Test (macos-latest, Rust 1.94.1)`
-- `Test (windows-latest, Rust 1.94.1)`
+- `Test` (aggregates `Workspace policy and LOC`, `Format and Clippy`, Linux, macOS, and all Windows test shards)
+- `Lean build and traceability audit`
+- `Anneal` (aggregates `Verify kernel MIR (Profile v2)` and all kernel mutation shards)
 
 ## Concurrency
 
@@ -33,9 +36,11 @@ and are never cancelled or replaced.
 - `scripts/ci-changed-paths.py` classifies pull requests against the base
   parent of GitHub's merge commit. It fails safe: any other event, history
   shape or Git error runs the full gate.
-  - `rust-tests`: the four `Test (...)` jobs skip toolchain setup and
-    `cargo test` only when every changed path is under `docs/` or is a
-    top-level `*.md` file. No Rust test reads those files.
+  - `rust-tests`: Linux skips toolchain setup and `cargo test` inside the job,
+    while macOS and Windows skip their runners via `paths`, only when every
+    changed path is under `docs/` or is a top-level `*.md` file. The `Test`
+    checkpoint accepts skipped macOS/Windows jobs only when `paths` succeeded
+    with `run=false`. No Rust test reads those files.
   - `anneal`: `Verify kernel MIR (Profile v2)` classifies pull requests only.
     - full (every root, all mutants): `formal/anneal/`, `.cargo/`,
       `.github/workflows/anneal.yml`, the workspace `Cargo.toml` or

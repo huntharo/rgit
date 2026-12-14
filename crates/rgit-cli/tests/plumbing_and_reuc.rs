@@ -263,7 +263,7 @@ fn merge_corpus() -> Vec<[Vec<u8>; 3]> {
             .map(|_| alphabet[next(7) as usize].to_vec())
             .collect();
         let mut sides = Vec::new();
-        for marker in [b'1', b'4'] {
+        for marker in *b"14" {
             let mut side = base.clone();
             for _ in 0..=next(3) {
                 let at = next(side.len() as u64 + 1) as usize;

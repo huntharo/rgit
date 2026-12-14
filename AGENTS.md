@@ -23,7 +23,7 @@ Before local `cargo build`, `cargo check`, `cargo clippy`, `cargo test`, `cargo 
 
 ## Dependency changes
 
-- Preserve Rust 1.94.1 support (the pinned toolchain and MSRV) and use the locked workspace graph in checks.
+- Preserve Rust 1.100.1 support (the pinned toolchain and MSRV) and use the locked workspace graph in checks.
 - Use cargo-deny 0.20.2 and cargo-about 0.9.2, matching CI. Both tools embed Rayon and ignore `CARGO_BUILD_JOBS`, so always pass `RAYON_NUM_THREADS=$N` (and reserve CPUs before `cargo about generate`; `N=4` cuts `cargo-about` total CPU by ~17% and peak RSS by ~55% vs. uncapped). After updating dependencies, run:
   ```sh
   N=4

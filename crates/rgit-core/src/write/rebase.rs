@@ -1052,9 +1052,9 @@ mod tests {
                 .iter()
                 .position(|row| *row == b"ppf")
                 .ok_or(WorkflowError::Malformed("test action record"))?;
-            for first in [b'p', b'f', b's', b'?'] {
-                for second in [b'p', b'f', b's', b'?'] {
-                    for third in [b'p', b'f', b's', b'?'] {
+            for first in *b"pfs?" {
+                for second in *b"pfs?" {
+                    for third in *b"pfs?" {
                         let actions = [first, second, third];
                         let mut candidate = lines.clone();
                         candidate[index] = &actions;

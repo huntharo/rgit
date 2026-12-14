@@ -15,15 +15,15 @@ fn pad(data: &[u8]) -> Vec<u8> {
 
 fn words(block: &[u8]) -> [u32; 16] {
     let mut w = [0u32; 16];
-    for (i, chunk) in block.chunks_exact(4).enumerate() {
-        w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes(*chunk);
     }
     w
 }
 
 pub fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    for block in pad(data).chunks_exact(64) {
+    for block in pad(data).as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         w[..16].copy_from_slice(&words(block));
         for i in 16..80 {
@@ -54,8 +54,8 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
         }
     }
     let mut out = [0u8; 20];
-    for (chunk, value) in out.chunks_exact_mut(4).zip(h) {
-        chunk.copy_from_slice(&value.to_be_bytes());
+    for (chunk, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *chunk = value.to_be_bytes();
     }
     out
 }
@@ -76,7 +76,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    for block in pad(data).chunks_exact(64) {
+    for block in pad(data).as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         w[..16].copy_from_slice(&words(block));
         for i in 16..64 {
@@ -107,8 +107,8 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         }
     }
     let mut out = [0u8; 32];
-    for (chunk, value) in out.chunks_exact_mut(4).zip(h) {
-        chunk.copy_from_slice(&value.to_be_bytes());
+    for (chunk, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *chunk = value.to_be_bytes();
     }
     out
 }

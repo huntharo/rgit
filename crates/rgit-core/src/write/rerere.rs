@@ -872,7 +872,7 @@ impl Repository {
 fn paths_output<'a>(paths: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     paths
         .into_iter()
-        .flat_map(|path| path.iter().copied().chain([b'\n']))
+        .flat_map(|path| path.iter().copied().chain(*b"\n"))
         .collect()
 }
 
