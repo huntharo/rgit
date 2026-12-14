@@ -3517,6 +3517,97 @@ pub(crate) fn read_info_metadata(common: &Anchor) -> Result<InfoMetadata, Error>
     }
 }
 
+/// Single-read helper for `.git/` metadata and index files: requests
+/// `expected_len + 1` bytes in one `read()` call (up to 64 MiB) and drains to
+/// EOF on short reads or concurrent growth, returning `Ok(false)` when
+/// `max_bytes` is exceeded. Unlike `fsx::read_regular_into*`, this does not
+/// increment worktree `WorktreeIoCounts.file_reads`.
+fn read_git_file_into(
+    file: &mut fs::File,
+    expected_len: u64,
+    max_bytes: Option<u64>,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    const MAX_SINGLE_READ: u64 = 64 * 1024 * 1024;
+    buf.clear();
+    let max_usize = match max_bytes {
+        Some(max) => {
+            if expected_len > max {
+                return Ok(false);
+            }
+            Some(usize::try_from(max).unwrap_or(usize::MAX - 1))
+        }
+        None => None,
+    };
+    if expected_len > MAX_SINGLE_READ {
+        drain_git_file_to_eof(file, buf, max_usize)?;
+        if max_usize.is_some_and(|max| buf.len() > max) {
+            buf.clear();
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+    let expected = expected_len as usize;
+    let probe = match max_usize {
+        Some(max) => expected.saturating_add(1).min(max.saturating_add(1)),
+        None => expected + 1,
+    };
+    buf.resize(probe, 0);
+    let n = loop {
+        match file.read(&mut buf[..probe]) {
+            Ok(n) => break n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                buf.clear();
+                return Err(err);
+            }
+        }
+    };
+    if max_usize.is_some_and(|max| n > max) {
+        buf.clear();
+        return Ok(false);
+    }
+    if n == expected || n == 0 {
+        buf.truncate(n);
+        return Ok(true);
+    }
+    buf.truncate(n);
+    drain_git_file_to_eof(file, buf, max_usize)?;
+    if max_usize.is_some_and(|max| buf.len() > max) {
+        buf.clear();
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn drain_git_file_to_eof(
+    file: &mut fs::File,
+    buf: &mut Vec<u8>,
+    max_bytes: Option<usize>,
+) -> std::io::Result<()> {
+    let mut chunk = [0u8; 8192];
+    loop {
+        let limit = match max_bytes {
+            Some(max) => {
+                if buf.len() > max {
+                    return Ok(());
+                }
+                chunk.len().min(max - buf.len() + 1)
+            }
+            None => chunk.len(),
+        };
+        match file.read(&mut chunk[..limit]) {
+            Ok(0) => return Ok(()),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                buf.clear();
+                return Err(err);
+            }
+        }
+    }
+}
+
 /// Read one metadata file through `anchor` without following a symlink
 /// (final or ancestor) or blocking on a FIFO. Absent is `None`; anything but
 /// a regular file within the size limit, as seen on the opened handle, is
@@ -3537,7 +3628,7 @@ fn read_metadata_leaf(anchor: &Anchor, rel: &[u8]) -> Result<Option<Vec<u8>>, Er
         return Err(refused());
     }
     let mut bytes = Vec::new();
-    if !crate::fsx::read_regular_into_bounded(&mut file, meta.len, METADATA_LIMIT, &mut bytes)? {
+    if !read_git_file_into(&mut file, meta.len, Some(METADATA_LIMIT), &mut bytes)? {
         return Err(refused());
     }
     Ok(Some(bytes))
@@ -3570,7 +3661,7 @@ pub(crate) fn read_index_bytes(
         file.metadata()?.modified()?
     };
     let mut bytes = Vec::new();
-    crate::fsx::read_regular_into(&mut file, meta.len, &mut bytes)?;
+    let _ = read_git_file_into(&mut file, meta.len, None, &mut bytes)?;
     Ok(Some((bytes, modified)))
 }
 
