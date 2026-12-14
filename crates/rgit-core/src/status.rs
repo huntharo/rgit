@@ -14,8 +14,8 @@ mod stat_cache;
 mod trust;
 mod untracked_cache;
 
-use stat_cache::{DirCache, Verification};
-use trust::Trust;
+pub(crate) use stat_cache::{DirCache, Verification};
+pub(crate) use trust::Trust;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum UntrackedMode {

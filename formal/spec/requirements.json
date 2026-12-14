@@ -7899,6 +7899,36 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/transport/wire.rs::scaling_fragmented_ingest"
     },
+    "REQ-PERF-780": {
+      "statement": "Default Content-mode status and worktree diff reuse anchored directory descriptors (O(dirs) opens) and eliminate per-file ancestor and leaf lstat syscalls across serial and parallel inspection paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::status_and_diff_content_mode_reuse_dirs_and_avoid_per_file_lstats"
+    },
+    "REQ-PERF-781": {
+      "statement": "Regular-file content reads in status and diff complete in one read call per unchanged regular file (including empty files) while reusing buffers and draining short or concurrently growing reads to EOF.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::regular_file_reads_complete_in_single_read_and_handle_empty_and_large"
+    },
+    "REQ-PERF-782": {
+      "statement": "Worktree diff honors opt-in rgit.trustStatCache=true by skipping content reads for clean non-racy tracked files while still detecting modified, racy, mode-changed, symlink-replaced, and deleted entries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::diff_trust_stat_cache_skips_clean_reads_and_detects_dirty_racy_and_mode_changes"
+    },
+    "REQ-PERF-783": {
+      "statement": "Default rgit.trustStatCache=false preserves ADR-0008 byte verification for same-size same-mtime edits and ADR-0004 anchored symlink and special-file boundaries in both status and diff.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::default_content_mode_preserves_adr0008_and_anchored_symlink_boundaries"
+    },
+    "REQ-PERF-784": {
+      "statement": "Status and diff match C Git across clean, dirty, mode-change, symlink, typechange, racy, deleted, and nested subdirectory fixtures in both default Content mode and opt-in trustStatCache mode.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::status_and_diff_match_c_git_across_clean_dirty_symlink_mode_racy_and_subdirs"
+    },
     "REQ-PERF-785": {
       "statement": "Unchanged tracked files during add -u, including stat-only refreshes, never enter prepared blobs and trigger zero loose-object writes or object/fan-out fsyncs.",
       "tier": "os_oracle",

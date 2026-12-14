@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
-use super::{Anchor, FileId, Kind, Meta};
+use super::{Anchor, FileId, Kind, Meta, OpenRegular};
 use crate::Error;
 
 /// This backend anchors every operation (decision 0004).
@@ -31,12 +31,30 @@ pub(crate) struct Dir {
     path: PathBuf,
 }
 
+/// A directory anchor returned from [`DirCache::get_held`], avoiding an
+/// `Arc::clone` on every cached prefix hit.
+pub(crate) enum HeldAnchor<'a> {
+    Borrowed(&'a Anchor),
+    Owned(Anchor),
+}
+
+impl std::ops::Deref for HeldAnchor<'_> {
+    type Target = Anchor;
+
+    fn deref(&self) -> &Anchor {
+        match self {
+            Self::Borrowed(anchor) => anchor,
+            Self::Owned(anchor) => anchor,
+        }
+    }
+}
+
 /// A single read pass over sorted worktree paths. Keep only the current
 /// prefix. Even with four concurrent stat workers and the serial reader
 /// we retain at most 60 descriptors. Longer suffixes use Dir::descend.
 pub(crate) struct DirCache<'a> {
     root: &'a Anchor,
-    held: Vec<(Vec<u8>, Anchor, FileId)>,
+    held: Vec<(Vec<u8>, Anchor, Option<FileId>)>,
 }
 
 impl<'a> DirCache<'a> {
@@ -49,6 +67,8 @@ impl<'a> DirCache<'a> {
         }
     }
 
+    /// Resolve `directory` while revalidating every cached ancestor edge with
+    /// a no-follow `lstat` relative to its verified parent.
     pub(crate) fn get(&mut self, directory: &[u8]) -> Result<Anchor, Error> {
         let result = self.resolve(directory);
         if let Err(Error::Io(error)) = &result
@@ -60,6 +80,67 @@ impl<'a> DirCache<'a> {
             return self.root.sub(directory);
         }
         result
+    }
+
+    /// Resolve `directory` using held no-follow directory descriptors opened
+    /// during this read pass without per-file re-`lstat` syscalls.
+    ///
+    /// Every new component is opened from its held parent via `Anchor::sub`
+    /// (`O_NOFOLLOW | O_DIRECTORY`), preserving ADR-0004 descriptor-root
+    /// identity: symlinks are refused on descent, and an already-opened
+    /// directory retains its original inode identity even if renamed away.
+    pub(crate) fn get_held(&mut self, directory: &[u8]) -> Result<HeldAnchor<'_>, Error> {
+        if directory.is_empty() {
+            self.held.clear();
+            return Ok(HeldAnchor::Borrowed(self.root));
+        }
+        let mut start = 0;
+        let mut used = 0;
+        for (depth, name) in directory.split(|&b| b == b'/').enumerate() {
+            if depth == Self::LIMIT {
+                return match self.held[Self::LIMIT - 1].1.sub(&directory[start..]) {
+                    Ok(anchor) => Ok(HeldAnchor::Owned(anchor)),
+                    Err(Error::Io(error))
+                        if error.raw_os_error() == Some(Errno::MFILE.raw_os_error()) =>
+                    {
+                        self.held.clear();
+                        self.root.sub(directory).map(HeldAnchor::Owned)
+                    }
+                    Err(error) => Err(error),
+                };
+            }
+            let hit = self
+                .held
+                .get(depth)
+                .is_some_and(|(path, _, _)| path.as_slice() == name);
+            if !hit {
+                let next = {
+                    let parent = self.held[..depth]
+                        .last()
+                        .map_or(self.root, |entry| &entry.1);
+                    parent.sub(name)
+                };
+                match next {
+                    Ok(next) => {
+                        self.held.truncate(depth);
+                        self.held.push((name.to_vec(), next, None));
+                    }
+                    Err(Error::Io(error))
+                        if error.raw_os_error() == Some(Errno::MFILE.raw_os_error()) =>
+                    {
+                        self.held.clear();
+                        return self.root.sub(directory).map(HeldAnchor::Owned);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            used = depth + 1;
+            start += name.len() + 1;
+        }
+        self.held.truncate(used);
+        Ok(HeldAnchor::Borrowed(
+            self.held.last().map_or(self.root, |entry| &entry.1),
+        ))
     }
 
     fn resolve(&mut self, directory: &[u8]) -> Result<Anchor, Error> {
@@ -76,9 +157,16 @@ impl<'a> DirCache<'a> {
             // An open directory may have been renamed away. Check every
             // edge relative to its verified parent, never stat a multi-part
             // name through an unchecked intermediate symlink.
-            let hit = if let Some((path, _, id)) = self.held.get(depth) {
-                path == name
-                    && matches!(parent.lstat(name)?, Some(meta) if meta.kind == Kind::Dir && meta.id == *id)
+            let hit = if let Some((path, anchor, id)) = self.held.get(depth) {
+                if path == name {
+                    let expected = match *id {
+                        Some(id) => id,
+                        None => anchor.id()?,
+                    };
+                    matches!(parent.lstat(name)?, Some(meta) if meta.kind == Kind::Dir && meta.id == expected)
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -86,7 +174,7 @@ impl<'a> DirCache<'a> {
                 let next = parent.sub(name)?;
                 let id = next.id()?;
                 self.held.truncate(depth);
-                self.held.push((name.to_vec(), next, id));
+                self.held.push((name.to_vec(), next, Some(id)));
             }
 
             used = depth + 1;
@@ -96,6 +184,7 @@ impl<'a> DirCache<'a> {
         Ok(self.held.last().map_or(self.root, |entry| &entry.1).clone())
     }
 
+    #[cfg(test)]
     pub(crate) fn lstat(&mut self, path: &[u8]) -> Result<Option<Meta>, Error> {
         match path.iter().rposition(|&b| b == b'/') {
             Some(end) => self.get(&path[..end])?.lstat(&path[end + 1..]),
@@ -211,6 +300,8 @@ fn meta_of(stat: &rustix::fs::Stat) -> Meta {
             stat.st_ctime as i64,
             (stat.st_ctime_nsec as i64).clamp(0, 999_999_999) as u32,
         ),
+        uid: stat.st_uid,
+        gid: stat.st_gid,
     }
 }
 
@@ -357,6 +448,47 @@ impl Dir {
             return Err(Error::UnsupportedCapability("not a regular file"));
         }
         Ok((File::from(fd), meta))
+    }
+
+    pub(crate) fn open_regular(&self, rel: &[u8]) -> Result<OpenRegular, Error> {
+        let parent = match self.parent(rel) {
+            Ok(parent) => parent,
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(OpenRegular::Missing);
+            }
+            Err(error) => return Err(error),
+        };
+        match open_leaf(
+            parent.fd(),
+            parent.name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                let meta = meta_of(&rustix::fs::fstat(&fd).map_err(io)?);
+                if matches!(meta.kind, Kind::File { .. }) {
+                    Ok(OpenRegular::File(File::from(fd), meta))
+                } else {
+                    Ok(OpenRegular::Other(meta))
+                }
+            }
+            Err(Errno::NOENT) => Ok(OpenRegular::Missing),
+            Err(error) => {
+                super::record_lstat();
+                match rustix::fs::statat(parent.fd(), parent.name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => {
+                        let meta = meta_of(&stat);
+                        if matches!(meta.kind, Kind::File { .. }) {
+                            Err(io(error))
+                        } else {
+                            Ok(OpenRegular::Other(meta))
+                        }
+                    }
+                    Err(Errno::NOENT) => Ok(OpenRegular::Missing),
+                    Err(_) => Err(io(error)),
+                }
+            }
+        }
     }
 
     pub(crate) fn read_link(&self, rel: &[u8]) -> Result<Vec<u8>, Error> {

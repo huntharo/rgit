@@ -9,6 +9,33 @@ use crate::pathspec::Pathspecs;
 use crate::{BStr, Error, IndexEntry, ObjectId, ObjectKind, Repository};
 use rgit_kernel::tree::TreeMode;
 
+/// Deterministic anchored filesystem operation counts captured inside
+/// [`measure_worktree_io`] for performance/syscall regression tests.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorktreeIoCounts {
+    pub dir_opens: usize,
+    pub lstats: usize,
+    pub file_opens: usize,
+    pub file_reads: usize,
+}
+
+/// Measure anchored worktree filesystem operations on the current thread and
+/// any scoped inspection worker threads it spawns.
+#[doc(hidden)]
+pub fn measure_worktree_io<T>(run: impl FnOnce() -> T) -> (T, WorktreeIoCounts) {
+    let (result, counts) = crate::fsx::measure_io(run);
+    (
+        result,
+        WorktreeIoCounts {
+            dir_opens: counts.dir_opens,
+            lstats: counts.lstats,
+            file_opens: counts.file_opens,
+            file_reads: counts.file_reads,
+        },
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct DiffEndpoint {
     pub mode: u32,
@@ -291,7 +318,17 @@ impl Repository {
         };
         let mut reader = wt
             .as_ref()
-            .map(|wt| WorktreeRead::new(self, wt, &common, &index, []))
+            .map(|wt| {
+                WorktreeRead::new_lazy(
+                    self,
+                    wt,
+                    &common,
+                    index
+                        .iter()
+                        .filter(|entry| entry.path.ends_with(b".gitattributes"))
+                        .cloned(),
+                )
+            })
             .transpose()?;
         for row in index.iter().filter(|row| specs.select(&row.path)) {
             if row.stage != 0 {
