@@ -8019,6 +8019,36 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/hotpath_graph_blame_fsck_perf.rs::hotpath_commands_match_c_git_byte_for_byte_with_and_without_commit_graph"
     },
+    "REQ-PERF-800": {
+      "statement": "Sliding pack window reader serves repeated random-access reads and delta chains in O(pack_size / window_size) positional file reads instead of O(records), buffering packs at or below 8 MiB in a single window.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/odb_pack_window_perf.rs::sliding_pack_window_bounds_file_reads_for_random_access_and_delta_chains"
+    },
+    "REQ-PERF-801": {
+      "statement": "Bounded delta-base LRU cache bounds delta reconstructions on deep delta chains to O(unique bases) instead of O(depth^2) while strictly enforcing its memory cap via LRU eviction.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/odb_pack_window_perf.rs::delta_base_lru_cache_bounds_deep_chain_reconstructions_and_memory_cap"
+    },
+    "REQ-PERF-802": {
+      "statement": "Multi-pack negative-lookup 2-probe Bloom filter skips non-containing pack .idx binary searches with 0% false negatives and exact parity across SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/odb_pack_window_perf.rs::multipack_bloom_filter_skips_negative_idx_searches_with_zero_false_negatives"
+    },
+    "REQ-PERF-803": {
+      "statement": "Loose-shard negative-lookup 2-probe Bloom filter skips ENOENT loose probes for packed objects in existing shards while still discovering concurrently written loose objects on packed misses.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/odb_pack_window_perf.rs::loose_shard_bloom_filter_skips_enoent_probes_and_finds_concurrent_loose_writes"
+    },
+    "REQ-PERF-804": {
+      "statement": "Sliding pack windows, delta-base LRU cache, and negative-lookup Bloom filters preserve exact C Git parity and corruption rejection for bad CRCs, truncated packs, bad trailers, MIDX-only packs, and SHA-1/SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/odb_pack_window_perf.rs::pack_window_delta_cache_and_bloom_preserve_corruption_and_c_git_parity"
+    },
     "REQ-PERF-815": {
       "statement": "add -u on N clean plus K dirty tracked files performs at most 1 lstat and at most 1 open_read per file, avoids redundant post-read statx on clean tracked files, and completes normal regular-file reads in a single read syscall via expected_len + 1 buffer sizing.",
       "tier": "os_oracle",
