@@ -26,6 +26,7 @@ mod init_add_failpoints;
 mod odb_pack_window_perf;
 mod reftable_interop;
 mod reftable_lifecycle;
+mod status_diff_parallel_bloom_perf;
 mod status_diff_syscall_perf;
 mod store_conformance;
 mod symlinks_false;

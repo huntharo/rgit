@@ -114,14 +114,11 @@ impl Trust {
     ) -> Result<Option<BTreeSet<Vec<u8>>>, Error> {
         // C Git discards the cache when it is explicitly disabled. The
         // setting also accepts `keep`, so it is not parsed as a boolean.
-        if repo
-            .config_value("core.untrackedcache")
-            .is_some_and(|value| {
-                [&b"false"[..], b"no", b"off", b"0"]
-                    .iter()
-                    .any(|spelling| value.eq_ignore_ascii_case(spelling))
-            })
-        {
+        if repo.config_cow("core.untrackedcache").is_some_and(|value| {
+            [&b"false"[..], b"no", b"off", b"0"]
+                .iter()
+                .any(|spelling| value.eq_ignore_ascii_case(spelling))
+        }) {
             return Ok(None);
         }
         // Reuse the preparation made while the index was read when it
