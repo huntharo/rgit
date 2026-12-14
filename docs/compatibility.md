@@ -109,7 +109,12 @@ for numeric-aware comparison; the last key is primary and refname breaks
 ties. Dates, sizes and parent counts sort numerically. `--ignore-case` (`-i`
 for `branch` and `tag`) folds ASCII case for patterns and sorting. Use
 `%(ahead-behind:<base>)` for the two commit counts and `%(worktreepath)`
-for a checked-out branch. `%(describe)` and mailmap options remain unsupported.
+for a checked-out branch. `%(describe)` supports `:tags[=<bool>]`,
+`:abbrev=<n>`, `:match=<pattern>`, and `:exclude=<pattern>` with tag/walk
+caching across refs. Mailmap options (`:mailmap`, including combinations with
+`:trim` and `:localpart`) are supported on author, committer, and tagger name
+and email atoms across `for-each-ref`, `refs list`, `branch --format`, and
+`tag --format`.
 
 `refs list` and `for-each-ref` accept patterns from `--stdin`, repeated
 `--exclude`, and `--include-root-refs`. `--start-after=<ref>` resumes in
@@ -318,8 +323,12 @@ the message. `--invert-grep` selects messages that match none of the patterns.
 Author, committer and message conditions combine together. Matching uses the basic byte expressions and
 ASCII case folding described below for `grep`. Author and committer filters
 match through the closing email bracket. `--since/--after`
-and `--until/--before` use committer time. They accept Unix seconds and ISO
-timestamps. Dates without an offset use UTC.
+and `--until/--before` use committer time. They accept Unix seconds, ISO 8601
+and `YYYY/MM/DD` timestamps, RFC 2822 dates, and natural/relative approxidate
+phrases (`now`, `today`, `yesterday`, `last week|month|year`,
+`N <unit> [...] ago`, `N.days.ago`). Dates without an offset use UTC.
+`rev-parse --since/--after/--until/--before=<date>` expands these forms to
+`--max-age=<seconds>` / `--min-age=<seconds>`.
 
 Both walkers accept `--first-parent`, `--merges`, `--no-merges`, `--skip`,
 `--reverse`, and the ref selectors `--all`, `--branches`, `--tags`, and
@@ -971,10 +980,10 @@ Differences from C Git:
   Identity comes from `GIT_{AUTHOR,COMMITTER}_{NAME,EMAIL}` or
   repository-local `user.*` only. Without `GIT_*_DATE` both timestamps use one
   reading of the current time with a `+0000` offset (no local time zone).
-  Dates accept only `[@]<seconds> <±hhmm>` and ISO 8601
-  `YYYY-MM-DD[T ]HH:MM:SS` with `Z`, `±HH:MM` or `±HHMM`; fractional seconds,
-  a space before the zone, RFC 2822, zone-less dates and approximate dates
-  are refused. Nothing to commit and an empty message exit 128, not 1. `commit` reads the index without taking
+  Dates accept `[@]<seconds> <±hhmm>`, ISO 8601
+  `YYYY-MM-DD[T ]HH:MM:SS[.fraction]` with `Z`, `±HH:MM` or `±HHMM`, and
+  RFC 2822 dates with an explicit time zone; zone-less dates and approximate
+  dates are refused for commit identities. Nothing to commit and an empty message exit 128, not 1. `commit` reads the index without taking
   `index.lock`, so it commits the index snapshot it read; a concurrent `add`
   published after that read is not included.
 - Objects are always written loose (zlib level 1); there is no packing or
@@ -1978,7 +1987,10 @@ Git. Empty sub-filters are ignored. C Git shows no trees when two
 `blob:none`, `blob:limit=<n>`, and `tree:0`.
 Repeated size and depth filters combine. `rev-list --objects` also accepts
 a top-level `--filter=object:type=<type>` for commits, trees, blobs or tags.
-`--filter-print-omitted` and `--objects-edge-aggressive` are refused.
+`--filter-print-omitted` prints each object omitted by `--filter` as `~<id>`
+after the emitted objects (excluding objects emitted via another path).
+`--objects-edge-aggressive` implies `--objects-edge` and additionally emits
+explicit excluded tips as `-<id>` while marking their trees uninteresting.
 
 With `rebase --update-refs` or `rebase.updateRefs=true`, eligible local branches
 follow rewritten commits. Branches checked out in another worktree are
@@ -2986,8 +2998,12 @@ across all files in the patch. `plain` colors any line whose exact content is
 removed and added elsewhere. The block modes group moved lines greedily and
 ignore blocks with fewer than 20 alphanumeric bytes. `zebra` (the default)
 alternates the color of adjacent blocks. `dimmed-zebra` dims interior lines.
-Git's default moved colors are used. `--color-moved-ws` and custom
-`color.diff.*Moved` colors are not supported.
+Git's default moved colors are used unless customized via
+`color.diff.{old,new}Moved{,Alternative}{,Dimmed}`. `--color-moved-ws` and
+`diff.colorMovedWS` support `no`, `ignore-space-at-eol`,
+`ignore-space-change`, `ignore-all-space`, and `allow-indentation-change`
+(refusing combinations of `allow-indentation-change` with other whitespace
+modes, as C Git does).
 
 ## Copy-on-write checkout and worktree reshare (PWR-579)
 
@@ -3785,11 +3801,16 @@ Combined hunks end an unterminated line without Git's two-way
 an unmerged path's "ours" stage against its worktree file and exits 2 on
 leftover conflict markers. Against a tree (`diff HEAD`), an unmerged path's
 worktree file is compared like any other; against the index (`diff
---cached`), a patch names it as `* Unmerged path <path>`. Statistics and raw
-listings of unmerged paths against the index or worktree are refused.
-Combined merge-commit patches of added, deleted, special or binary files are
-refused. Combined name listings include these paths when they differ from
-every parent. Repeated lines can align differently from C Git.
+--cached`), a patch names it as `* Unmerged path <path>`. Diffstat outputs
+(`--stat`, `--numstat`, `--shortstat`) report unmerged paths (`| Unmerged`,
+`0\t0\t<path>`, plus stage-2-vs-worktree stats for index-to-worktree diffs) and
+gitlink commit changes, as well as first-parent statistics for combined merge
+diffs. Raw listings of unmerged paths against the index or worktree remain
+refused. Combined merge-commit patches (`--cc` and `-c`) support added,
+deleted, mode-changed, symlink, gitlink, and binary files (`new file mode`,
+`deleted file mode`, `mode ...`, `Binary files differ`). Combined name listings
+include these paths when they differ from every parent. Repeated lines can
+align differently from C Git.
 
 ## Bisect modes and replay (PWR-553)
 

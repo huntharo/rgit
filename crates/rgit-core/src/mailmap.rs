@@ -97,14 +97,35 @@ impl Mailmap {
                 .find(|setting| config_stack::matches_key(&setting.entry, key).unwrap_or(false))
                 .and_then(|setting| setting.entry.value.as_deref())
         };
+        Self::load_with_sources(repo, get(b"mailmap.blob"), get(b"mailmap.file"))
+    }
+
+    /// Load a mailmap using an already-resolved configuration object.
+    pub(crate) fn from_repo_config(
+        repo: &Repository,
+        config: &store::config::Config,
+    ) -> Result<Self, Error> {
+        let blob = config
+            .get(b"mailmap", None, b"blob")
+            .and_then(|entry| entry.value.as_deref());
+        let file = config
+            .get(b"mailmap", None, b"file")
+            .and_then(|entry| entry.value.as_deref());
+        Self::load_with_sources(repo, blob, file)
+    }
+
+    fn load_with_sources(
+        repo: &Repository,
+        blob_config: Option<&[u8]>,
+        file_config: Option<&[u8]>,
+    ) -> Result<Self, Error> {
         let mut map = Self::default();
         if let Some(root) = repo.inner.worktree_anchor()
             && let Some(data) = store::read_optional(root, b".mailmap", LIMIT)?
         {
             map.read(&data);
         }
-        if let Some(blob) =
-            get(b"mailmap.blob").or_else(|| repo.is_bare().then_some(&b"HEAD:.mailmap"[..]))
+        if let Some(blob) = blob_config.or_else(|| repo.is_bare().then_some(&b"HEAD:.mailmap"[..]))
         {
             match repo.resolve(BStr::new(blob)) {
                 Ok(id) => {
@@ -129,7 +150,7 @@ impl Mailmap {
                 Err(error) => return Err(error),
             }
         }
-        if let Some(file) = get(b"mailmap.file") {
+        if let Some(file) = file_config {
             let file =
                 repo.work_dir()
                     .unwrap_or(repo.git_dir())

@@ -40,6 +40,14 @@ impl<'a> Date<'a> {
     }
 
     pub fn render(self, person: &Person<'_>) -> String {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        self.render_at(person, now)
+    }
+
+    /// Deterministic date rendering relative to an explicit `now` timestamp.
+    pub fn render_at(self, person: &Person<'_>, now: i64) -> String {
         let zone = person.zone;
         let offset = zone[1..].parse::<i64>().unwrap_or_default();
         let offset =
@@ -79,7 +87,7 @@ impl<'a> Date<'a> {
             Self::Unix => person.seconds.to_string(),
             Self::Raw => format!("{} {zone}", person.seconds),
             Self::Rfc => values.custom("%a, %-d %b %Y %T %z"),
-            Self::Relative => relative(person.seconds),
+            Self::Relative => relative_at(person.seconds, now),
             Self::Custom(pattern) => values.custom(pattern),
         }
     }
@@ -233,10 +241,7 @@ impl Calendar<'_> {
     }
 }
 
-fn relative(seconds: i64) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
+fn relative_at(seconds: i64, now: i64) -> String {
     let seconds = now.saturating_sub(seconds);
     if seconds < 0 {
         return "in the future".to_owned();
