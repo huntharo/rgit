@@ -904,11 +904,7 @@ impl Repository {
         {
             match WalkGraph::load_for_paths(&common.sub(b"objects")?, self.object_hash(), &keys) {
                 Ok(graph) => graph,
-                Err(
-                    crate::store::Error::Malformed(_)
-                    | crate::store::Error::GenerationMismatch(_)
-                    | crate::store::Error::Checksum(_),
-                ) => None,
+                Err(crate::store::Error::Malformed("missing commit-graph chain layer")) => None,
                 Err(error) => return Err(error.into()),
             }
         } else {
@@ -1331,12 +1327,9 @@ impl Repository {
         };
         let graph = match loaded {
             Ok(Some(graph)) => graph,
-            Ok(None)
-            | Err(
-                crate::store::Error::Malformed(_)
-                | crate::store::Error::GenerationMismatch(_)
-                | crate::store::Error::Checksum(_),
-            ) => return Ok(None),
+            Ok(None) | Err(crate::store::Error::Malformed("missing commit-graph chain layer")) => {
+                return Ok(None);
+            }
             Err(error) => return Err(error.into()),
         };
         let use_bloom = bloom_keys.is_some();
