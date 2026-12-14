@@ -7929,6 +7929,36 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/add_write_perf.rs::batch_add_preserves_adr0003_failpoints_and_cleanup"
     },
+    "REQ-PERF-790": {
+      "statement": "Worktree grep caches anchored parent directories via DirCache so directory opens scale with directories rather than tracked files in serial and parallel runs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/grep_syscall_perf.rs::grep_dir_opens_scale_with_directories_not_files"
+    },
+    "REQ-PERF-791": {
+      "statement": "Worktree grep opens regular tracked files directly through cached parent anchors without pre-open lstat and falls back to lstat only on cold error paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/grep_syscall_perf.rs::grep_skips_pre_open_lstat_and_handles_special_entries"
+    },
+    "REQ-PERF-792": {
+      "statement": "Worktree grep reuses scratch buffers across files and reads normal regular files in a single read call sized from handle metadata.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/grep_syscall_perf.rs::grep_reuses_buffer_and_completes_single_read_per_file"
+    },
+    "REQ-PERF-793": {
+      "statement": "Literal grep queries skip non-matching files with a whole-buffer pre-filter while preserving exact parity across word, case-folding, invert, count, context and binary modes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/grep_syscall_perf.rs::grep_literal_prefilter_skips_non_matching_files_with_exact_parity"
+    },
+    "REQ-PERF-794": {
+      "statement": "Worktree, cached, tree, untracked, no-index, submodule and multi-threaded grep match C Git byte-for-byte and reject symlinked ancestor directories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/grep_syscall_perf.rs::grep_matches_c_git_across_sources_threads_and_symlink_boundaries"
+    },
     "REQ-PERF-795": {
       "statement": "merge-base --independent resolves graphed tips directly on compact commit-graph indices with zero commit ODB inflations, prunes via generation numbers, shares ref and pack-catalog state, and propagates corrupt-graph errors.",
       "tier": "os_oracle",
