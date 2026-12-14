@@ -5,7 +5,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-use super::{FileId, Kind, Meta};
+use super::{FileId, Kind, Meta, OpenRegular};
 use crate::Error;
 
 pub(crate) const HARDENING: super::Hardening = super::Hardening::LegacyPath;
@@ -71,6 +71,8 @@ fn meta_of(metadata: &fs::Metadata, id: FileId) -> Meta {
                 metadata.ctime(),
                 metadata.ctime_nsec().clamp(0, 999_999_999) as u32,
             ),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
         }
     }
     #[cfg(not(unix))]
@@ -198,6 +200,22 @@ impl Dir {
             return Err(Error::UnsupportedCapability("not a regular file"));
         }
         Ok((file, meta))
+    }
+
+    pub(crate) fn open_regular(&self, rel: &[u8]) -> Result<OpenRegular, Error> {
+        let Some(meta) = self.lstat(rel)? else {
+            return Ok(OpenRegular::Missing);
+        };
+        if !matches!(meta.kind, Kind::File { .. }) {
+            return Ok(OpenRegular::Other(meta));
+        }
+        let (file, opened) = self.open_read(rel)?;
+        if opened.id != meta.id {
+            return Err(Error::UnsupportedCapability(
+                "tracked path changed while opening",
+            ));
+        }
+        Ok(OpenRegular::File(file, opened))
     }
 
     pub(crate) fn read_link(&self, rel: &[u8]) -> Result<Vec<u8>, Error> {
