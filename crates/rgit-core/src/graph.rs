@@ -51,7 +51,7 @@ impl Repository {
         right: &BStr,
         limits: GraphLimits,
     ) -> Result<Vec<ObjectId>, Error> {
-        let roots = [self.commit_id(left)?, self.commit_id(right)?];
+        let roots = self.commit_ids(&[left, right])?;
         let graph = self.commit_graph(&roots, limits)?;
         self.order_bases(&graph, graph.merge_bases()?)
     }
@@ -219,10 +219,10 @@ impl Repository {
         others: &[&BStr],
         limits: GraphLimits,
     ) -> Result<Vec<ObjectId>, Error> {
-        let mut roots = vec![self.commit_id(first)?];
-        for other in others {
-            roots.push(self.commit_id(other)?);
-        }
+        let mut revisions = Vec::with_capacity(1 + others.len());
+        revisions.push(first);
+        revisions.extend_from_slice(others);
+        let roots = self.commit_ids(&revisions)?;
         self.hypothetical_merge_bases(&roots, limits)
     }
 
@@ -300,13 +300,10 @@ impl Repository {
         revisions: &[&BStr],
         limits: GraphLimits,
     ) -> Result<Vec<ObjectId>, Error> {
-        let roots = revisions
-            .iter()
-            .map(|revision| self.commit_id(revision))
-            .collect::<Result<Vec<_>, _>>()?;
-        if roots.is_empty() {
+        if revisions.is_empty() {
             return Ok(Vec::new());
         }
+        let roots = self.commit_ids(revisions)?;
         let graph = self.commit_graph(&roots, limits)?;
         let mut bases = vec![graph.roots[0]];
         for &next in &graph.roots[1..] {
@@ -337,19 +334,104 @@ impl Repository {
         revisions: &[&BStr],
         limits: GraphLimits,
     ) -> Result<Vec<ObjectId>, Error> {
-        let roots = revisions
-            .iter()
-            .map(|revision| self.commit_id(revision))
-            .collect::<Result<Vec<_>, _>>()?;
-        if roots.is_empty() {
+        if revisions.is_empty() {
             return Ok(Vec::new());
         }
+        let common = self.common_anchor()?;
+        let shallow = self.history_boundaries(&common, limits)?;
+        let walk_graph = if shallow.is_empty()
+            && self.config_bool("core.commitgraph")? != Some(false)
+            && crate::replace::for_reads(&self.inner)?.is_empty()
+        {
+            crate::store::commit_graph::WalkGraph::load(
+                &common.sub(b"objects")?,
+                self.object_hash(),
+            )?
+        } else {
+            None
+        };
+        if let Some(graph) = walk_graph
+            && let Some(result) = self.independent_with_walk_graph(&graph, revisions, limits)?
+        {
+            return Ok(result);
+        }
+        let roots = self.commit_ids(revisions)?;
         let graph = self.commit_graph(&roots, limits)?;
         Ok(graph
             .independent(&graph.roots)
             .into_iter()
             .map(|index| graph.nodes[index])
             .collect())
+    }
+
+    fn independent_with_walk_graph(
+        &self,
+        graph: &crate::store::commit_graph::WalkGraph,
+        revisions: &[&BStr],
+        limits: GraphLimits,
+    ) -> Result<Option<Vec<ObjectId>>, Error> {
+        let refs = self.inner.open_ref_view()?;
+        let mut reader_slot: Option<
+            crate::store::odb::ReadSession<crate::store::odb::ObjectDatabase>,
+        > = None;
+        let mut resolved = Vec::with_capacity(revisions.len());
+        let mut graph_positions = Vec::with_capacity(revisions.len());
+        let mut all_graphed = true;
+        for &revision in revisions {
+            let raw: &[u8] = revision.as_ref();
+            if let Some(oid) = self.inner.resolve_name_only(raw, &refs)?
+                && let Some(pos) = graph.position(oid)
+            {
+                resolved.push(ResolvedTip::Graph(pos));
+                if all_graphed {
+                    graph_positions.push(pos);
+                }
+                continue;
+            }
+            let reader = match &mut reader_slot {
+                Some(reader) => reader,
+                None => reader_slot.insert(crate::store::odb::ReadSession::new(
+                    self.inner.object_database()?,
+                )),
+            };
+            let commit_oid = self.resolve_commit_with_refs(revision, &refs, reader)?;
+            if let Some(pos) = graph.position(commit_oid) {
+                resolved.push(ResolvedTip::Graph(pos));
+                if all_graphed {
+                    graph_positions.push(pos);
+                }
+            } else {
+                all_graphed = false;
+                resolved.push(ResolvedTip::Object(commit_oid.into()));
+            }
+        }
+        if all_graphed {
+            let (independent, checked) =
+                independent_in_walk_graph(graph, &graph_positions, limits)?;
+            let covered = match &reader_slot {
+                Some(reader) => reader.database().covers_graph_positions(graph, &checked)?,
+                None => self
+                    .inner
+                    .object_database()?
+                    .covers_graph_positions(graph, &checked)?,
+            };
+            if !covered {
+                return Ok(None);
+            }
+            return Ok(Some(independent));
+        }
+        let reader = match &mut reader_slot {
+            Some(reader) => reader,
+            None => reader_slot.insert(crate::store::odb::ReadSession::new(
+                self.inner.object_database()?,
+            )),
+        };
+        let (independent, checked) =
+            independent_mixed_walk_graph(graph, &resolved, reader, self.object_hash(), limits)?;
+        if !checked.is_empty() && !reader.database().covers_graph_positions(graph, &checked)? {
+            return Ok(None);
+        }
+        Ok(Some(independent))
     }
 
     /// Find where `commit` forked from any recorded value of `reference`.
@@ -399,12 +481,44 @@ impl Repository {
     }
 
     pub(crate) fn commit_id(&self, revision: &BStr) -> Result<ObjectId, Error> {
-        let id = self.resolve(revision)?;
-        let (oid, _) = self
-            .inner
-            .object_database()?
-            .peel(id.oid(), ObjectKind::Commit.kernel())?;
-        Ok(oid.into())
+        let refs = self.inner.open_ref_view()?;
+        let db = self.inner.object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
+        Ok(self
+            .resolve_commit_with_refs(revision, &refs, &mut reader)?
+            .into())
+    }
+
+    pub(crate) fn commit_ids(&self, revisions: &[&BStr]) -> Result<Vec<ObjectId>, Error> {
+        let refs = self.inner.open_ref_view()?;
+        let db = self.inner.object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
+        revisions
+            .iter()
+            .map(|revision| {
+                Ok(self
+                    .resolve_commit_with_refs(revision, &refs, &mut reader)?
+                    .into())
+            })
+            .collect()
+    }
+
+    fn resolve_commit_with_refs<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
+        &self,
+        revision: &BStr,
+        refs: &crate::store::refs::RefView<'_>,
+        reader: &mut crate::store::odb::ReadSession<D>,
+    ) -> Result<rgit_kernel::oid::Oid, Error> {
+        let bytes: &[u8] = revision.as_ref();
+        let oid = if let Some(oid) = self.inner.resolve_name_only(bytes, refs)? {
+            oid
+        } else if bytes.contains(&b':') {
+            self.resolve(revision)?.oid()
+        } else {
+            self.inner.resolve_with_refs(bytes, refs, reader)?
+        };
+        let (peeled, _) = reader.peel(oid, Some(ObjectKind::Commit.kernel()))?;
+        Ok(peeled)
     }
 
     fn commit_graph(&self, roots: &[ObjectId], limits: GraphLimits) -> Result<Graph, Error> {
@@ -521,6 +635,421 @@ pub(crate) fn commit_parents(data: &[u8], hash: HashKind) -> Result<Vec<ObjectId
 /// `merge-base --fork-point` named a reference that does not exist.
 #[derive(Debug)]
 pub struct NoSuchRef(pub Vec<u8>);
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum ResolvedTip {
+    Graph(u32),
+    Object(ObjectId),
+}
+
+enum VisitedPositions {
+    Dense(Vec<bool>),
+    Sparse(HashSet<u32>),
+}
+
+impl VisitedPositions {
+    fn new(graph_len: usize) -> Self {
+        if graph_len <= 16_384 {
+            Self::Dense(vec![false; graph_len])
+        } else {
+            Self::Sparse(HashSet::new())
+        }
+    }
+
+    fn insert(&mut self, pos: u32) -> bool {
+        match self {
+            Self::Dense(bits) => !std::mem::replace(&mut bits[pos as usize], true),
+            Self::Sparse(set) => set.insert(pos),
+        }
+    }
+
+    fn contains(&self, pos: u32) -> bool {
+        match self {
+            Self::Dense(bits) => bits[pos as usize],
+            Self::Sparse(set) => set.contains(&pos),
+        }
+    }
+}
+
+fn independent_in_walk_graph(
+    graph: &crate::store::commit_graph::WalkGraph,
+    roots: &[u32],
+    limits: GraphLimits,
+) -> Result<(Vec<ObjectId>, Vec<u32>), Error> {
+    let mut unique = Vec::with_capacity(roots.len());
+    let mut seen_root = HashSet::with_capacity(roots.len());
+    let mut min_gen = u64::MAX;
+    for &pos in roots {
+        if seen_root.insert(pos) {
+            if unique.len() >= limits.max_commits {
+                return Err(Error::GraphLimit {
+                    resource: "commits",
+                    limit: limits.max_commits,
+                });
+            }
+            unique.push(pos);
+            min_gen = min_gen.min(graph.generation(pos));
+        }
+    }
+    if unique.len() <= 1 {
+        let checked = unique.clone();
+        let out = unique.into_iter().map(|p| graph.id(p).into()).collect();
+        return Ok((out, checked));
+    }
+    let mut remaining_tips: HashSet<u32> = unique.iter().copied().collect();
+    let mut below = VisitedPositions::new(graph.len());
+    let mut checked = unique.clone();
+    let mut pending = BinaryHeap::new();
+    let mut visited_count = unique.len();
+    let mut edge_count = 0usize;
+    for &u in &unique {
+        let parents = graph.parents(u);
+        edge_count = edge_count.saturating_add(parents.len());
+        if edge_count > limits.max_parent_links {
+            return Err(Error::GraphLimit {
+                resource: "parent links",
+                limit: limits.max_parent_links,
+            });
+        }
+        for &parent in parents {
+            let g = graph.generation(parent);
+            if g < min_gen {
+                crate::store::bump_graph_pruned_edges(1);
+                continue;
+            }
+            if below.insert(parent) {
+                if !seen_root.contains(&parent) {
+                    visited_count += 1;
+                    if visited_count > limits.max_commits {
+                        return Err(Error::GraphLimit {
+                            resource: "commits",
+                            limit: limits.max_commits,
+                        });
+                    }
+                    checked.push(parent);
+                }
+                pending.push((g, parent));
+            }
+        }
+    }
+    expand_walk_graph_below(
+        graph,
+        &mut pending,
+        &mut below,
+        &seen_root,
+        &mut remaining_tips,
+        &mut min_gen,
+        &mut visited_count,
+        &mut edge_count,
+        &mut checked,
+        limits,
+    )?;
+    let out = unique
+        .into_iter()
+        .filter(|&pos| !below.contains(pos))
+        .map(|pos| graph.id(pos).into())
+        .collect();
+    Ok((out, checked))
+}
+
+fn independent_mixed_walk_graph<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
+    graph: &crate::store::commit_graph::WalkGraph,
+    roots: &[ResolvedTip],
+    reader: &mut crate::store::odb::ReadSession<D>,
+    hash: HashKind,
+    limits: GraphLimits,
+) -> Result<(Vec<ObjectId>, Vec<u32>), Error> {
+    let mut unique = Vec::with_capacity(roots.len());
+    let mut seen_tips = HashSet::with_capacity(roots.len());
+    let mut seen_graph_roots = HashSet::new();
+    let mut seen_obj_roots = HashSet::new();
+    let mut remaining_graph_tips = HashSet::new();
+    let mut min_gen = u64::MAX;
+    let mut checked = Vec::new();
+    for &tip in roots {
+        if seen_tips.insert(tip) {
+            if unique.len() >= limits.max_commits {
+                return Err(Error::GraphLimit {
+                    resource: "commits",
+                    limit: limits.max_commits,
+                });
+            }
+            unique.push(tip);
+            match tip {
+                ResolvedTip::Graph(pos) => {
+                    seen_graph_roots.insert(pos);
+                    remaining_graph_tips.insert(pos);
+                    checked.push(pos);
+                    min_gen = min_gen.min(graph.generation(pos));
+                }
+                ResolvedTip::Object(id) => {
+                    seen_obj_roots.insert(id);
+                }
+            }
+        }
+    }
+    if unique.len() <= 1 {
+        let out = unique
+            .into_iter()
+            .map(|tip| match tip {
+                ResolvedTip::Graph(pos) => graph.id(pos).into(),
+                ResolvedTip::Object(id) => id,
+            })
+            .collect();
+        return Ok((out, checked));
+    }
+    let mut below_obj = HashSet::new();
+    let mut below_pos = VisitedPositions::new(graph.len());
+    let mut pending_obj = Vec::new();
+    let mut pending_pos = BinaryHeap::new();
+    let mut visited_count = unique.len();
+    let mut edge_count = 0usize;
+
+    let read_odb_parents = |id: ObjectId,
+                            reader: &mut crate::store::odb::ReadSession<D>|
+     -> Result<Vec<ObjectId>, Error> {
+        let object = reader.read(id.oid())?;
+        let actual = ObjectKind::from(object.kind);
+        if actual != ObjectKind::Commit {
+            return Err(Error::UnexpectedKind {
+                expected: ObjectKind::Commit,
+                actual,
+            });
+        }
+        commit_parents(&object.data, hash)
+    };
+
+    // Seed strict ancestors from immediate parents of every unique tip.
+    for &tip in &unique {
+        match tip {
+            ResolvedTip::Graph(pos) => {
+                if remaining_graph_tips.is_empty() {
+                    continue;
+                }
+                let parents = graph.parents(pos);
+                edge_count = edge_count.saturating_add(parents.len());
+                if edge_count > limits.max_parent_links {
+                    return Err(Error::GraphLimit {
+                        resource: "parent links",
+                        limit: limits.max_parent_links,
+                    });
+                }
+                for &parent in parents {
+                    let g = graph.generation(parent);
+                    if g < min_gen {
+                        crate::store::bump_graph_pruned_edges(1);
+                        continue;
+                    }
+                    if below_pos.insert(parent) {
+                        if !seen_graph_roots.contains(&parent) {
+                            visited_count += 1;
+                            if visited_count > limits.max_commits {
+                                return Err(Error::GraphLimit {
+                                    resource: "commits",
+                                    limit: limits.max_commits,
+                                });
+                            }
+                            checked.push(parent);
+                        }
+                        pending_pos.push((g, parent));
+                    }
+                }
+            }
+            ResolvedTip::Object(id) => {
+                let parents = read_odb_parents(id, reader)?;
+                edge_count = edge_count.saturating_add(parents.len());
+                if edge_count > limits.max_parent_links {
+                    return Err(Error::GraphLimit {
+                        resource: "parent links",
+                        limit: limits.max_parent_links,
+                    });
+                }
+                for parent in parents {
+                    if let Some(pos) = graph.position(parent.oid()) {
+                        let g = graph.generation(pos);
+                        if remaining_graph_tips.is_empty() || g < min_gen {
+                            crate::store::bump_graph_pruned_edges(1);
+                            continue;
+                        }
+                        if below_pos.insert(pos) {
+                            if !seen_graph_roots.contains(&pos) {
+                                visited_count += 1;
+                                if visited_count > limits.max_commits {
+                                    return Err(Error::GraphLimit {
+                                        resource: "commits",
+                                        limit: limits.max_commits,
+                                    });
+                                }
+                                checked.push(pos);
+                            }
+                            pending_pos.push((g, pos));
+                        }
+                    } else if below_obj.insert(parent) {
+                        if !seen_obj_roots.contains(&parent) {
+                            visited_count += 1;
+                            if visited_count > limits.max_commits {
+                                return Err(Error::GraphLimit {
+                                    resource: "commits",
+                                    limit: limits.max_commits,
+                                });
+                            }
+                        }
+                        pending_obj.push(parent);
+                    }
+                }
+            }
+        }
+    }
+
+    // Expand all ungraphed commits first; whenever an edge enters the
+    // commit-graph, hand off to the generation-pruned WalkGraph queue.
+    while let Some(id) = pending_obj.pop() {
+        let parents = read_odb_parents(id, reader)?;
+        edge_count = edge_count.saturating_add(parents.len());
+        if edge_count > limits.max_parent_links {
+            return Err(Error::GraphLimit {
+                resource: "parent links",
+                limit: limits.max_parent_links,
+            });
+        }
+        for parent in parents {
+            if let Some(pos) = graph.position(parent.oid()) {
+                let g = graph.generation(pos);
+                if remaining_graph_tips.is_empty() || g < min_gen {
+                    crate::store::bump_graph_pruned_edges(1);
+                    continue;
+                }
+                if below_pos.insert(pos) {
+                    if !seen_graph_roots.contains(&pos) {
+                        visited_count += 1;
+                        if visited_count > limits.max_commits {
+                            return Err(Error::GraphLimit {
+                                resource: "commits",
+                                limit: limits.max_commits,
+                            });
+                        }
+                        checked.push(pos);
+                    }
+                    pending_pos.push((g, pos));
+                }
+            } else if below_obj.insert(parent) {
+                if !seen_obj_roots.contains(&parent) {
+                    visited_count += 1;
+                    if visited_count > limits.max_commits {
+                        return Err(Error::GraphLimit {
+                            resource: "commits",
+                            limit: limits.max_commits,
+                        });
+                    }
+                }
+                pending_obj.push(parent);
+            }
+        }
+    }
+
+    if !remaining_graph_tips.is_empty() {
+        expand_walk_graph_below(
+            graph,
+            &mut pending_pos,
+            &mut below_pos,
+            &seen_graph_roots,
+            &mut remaining_graph_tips,
+            &mut min_gen,
+            &mut visited_count,
+            &mut edge_count,
+            &mut checked,
+            limits,
+        )?;
+    }
+
+    let out = unique
+        .into_iter()
+        .filter(|tip| match *tip {
+            ResolvedTip::Graph(pos) => !below_pos.contains(pos),
+            ResolvedTip::Object(id) => !below_obj.contains(&id),
+        })
+        .map(|tip| match tip {
+            ResolvedTip::Graph(pos) => graph.id(pos).into(),
+            ResolvedTip::Object(id) => id,
+        })
+        .collect();
+    Ok((out, checked))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_walk_graph_below(
+    graph: &crate::store::commit_graph::WalkGraph,
+    pending: &mut BinaryHeap<(u64, u32)>,
+    below: &mut VisitedPositions,
+    seen_root: &HashSet<u32>,
+    remaining_tips: &mut HashSet<u32>,
+    min_gen: &mut u64,
+    visited_count: &mut usize,
+    edge_count: &mut usize,
+    checked: &mut Vec<u32>,
+    limits: GraphLimits,
+) -> Result<(), Error> {
+    let strict_gen = graph.uses_v2();
+    let max_level = crate::store::commit_graph::MAX_LEVEL;
+    while let Some((g, node)) = pending.pop() {
+        if g < *min_gen {
+            crate::store::bump_graph_pruned_edges(pending.len() + 1);
+            break;
+        }
+        crate::store::bump_graph_visited_nodes();
+        if remaining_tips.remove(&node) {
+            if remaining_tips.is_empty() {
+                break;
+            }
+            if g == *min_gen {
+                *min_gen = remaining_tips
+                    .iter()
+                    .map(|&p| graph.generation(p))
+                    .min()
+                    .unwrap_or(u64::MAX);
+                if g < *min_gen {
+                    crate::store::bump_graph_pruned_edges(pending.len() + 1);
+                    break;
+                }
+            }
+        }
+        let parents = graph.parents(node);
+        if g <= *min_gen && (strict_gen || g < max_level) {
+            if !parents.is_empty() {
+                crate::store::bump_graph_pruned_edges(parents.len());
+            }
+            continue;
+        }
+        *edge_count = edge_count.saturating_add(parents.len());
+        if *edge_count > limits.max_parent_links {
+            return Err(Error::GraphLimit {
+                resource: "parent links",
+                limit: limits.max_parent_links,
+            });
+        }
+        for &parent in parents {
+            let pg = graph.generation(parent);
+            if pg < *min_gen {
+                crate::store::bump_graph_pruned_edges(1);
+                continue;
+            }
+            if below.insert(parent) {
+                if !seen_root.contains(&parent) {
+                    *visited_count += 1;
+                    if *visited_count > limits.max_commits {
+                        return Err(Error::GraphLimit {
+                            resource: "commits",
+                            limit: limits.max_commits,
+                        });
+                    }
+                    checked.push(parent);
+                }
+                pending.push((pg, parent));
+            }
+        }
+    }
+    Ok(())
+}
 
 impl std::fmt::Display for NoSuchRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

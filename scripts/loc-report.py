@@ -15,15 +15,74 @@ import unittest
 
 BUCKETS = (
     "Product Core",
+    "Compat/Out-of-Scope",
     "Tests & Oracles",
     "Docs",
     "Build/CI/i18n",
     "Extras/Vendored",
 )
-PRODUCT, TESTS, DOCS, BUILD, EXTRAS = BUCKETS
+PRODUCT, COMPAT_OUT_OF_SCOPE, TESTS, DOCS, BUILD, EXTRAS = BUCKETS
 WINDOWS = (7, 30, 90, 180, 365)
 LOC_BIN = Path.home() / ".local/bin/loccount"
 DEFAULT_REPOS = tuple(Path.home() / "github" / name for name in ("rgit", "gitoxide", "git"))
+
+# C Git porting/compat layers, duplicate Rust experiment, legacy VCS bridges,
+# and explicitly refused/out-of-scope transports, daemons, mail/web/GUI tools.
+GIT_COMPAT_OUT_OF_SCOPE_ROOTS = frozenset({
+    b"compat",
+    b"compiler-tricks",
+    b"block-sha1",
+    b"sha1",
+    b"sha256",
+    b"src",
+    b"perl",
+})
+GIT_COMPAT_OUT_OF_SCOPE_PATHS = frozenset({
+    # Legacy VCS importers/exporters (SVN, CVS, Perforce, Arch, Quilt)
+    b"git-cvsserver.perl",
+    b"git-cvsimport.perl",
+    b"git-cvsexportcommit.perl",
+    b"git-svn.perl",
+    b"git-p4.py",
+    b"git-archimport.perl",
+    b"git-quiltimport.sh",
+    # Remote helpers and legacy dumb HTTP (explicitly refused in rgit)
+    b"transport-helper.c",
+    b"builtin/remote-ext.c",
+    b"builtin/remote-fd.c",
+    b"http-fetch.c",
+    b"http-push.c",
+    b"http-walker.c",
+    b"walker.c",
+    b"walker.h",
+    # Standalone servers, restricted login shell, and separate monorepo CLI
+    b"daemon.c",
+    b"http-backend.c",
+    b"shell.c",
+    b"scalar.c",
+    # Mail, web, GUI tool launchers, deprecated/refused commands
+    b"git-send-email.perl",
+    b"imap-send.c",
+    b"git-instaweb.sh",
+    b"git-web--browse.sh",
+    b"git-filter-branch.sh",
+    b"git-mergetool.sh",
+    b"git-mergetool--lib.sh",
+    b"git-difftool--helper.sh",
+    b"builtin/difftool.c",
+    b"builtin/pack-redundant.c",
+    # Legacy shell i18n/setup shims, hash-backend glue, and build/resource data
+    b"git-sh-setup.sh",
+    b"git-sh-i18n.sh",
+    b"sh-i18n--envsubst.c",
+    b"gettext.c",
+    b"gettext.h",
+    b"sha1dc_git.c",
+    b"sha1dc_git.h",
+    b"git.rc.in",
+    b"unimplemented.sh",
+    b"command-list.txt",
+})
 
 
 def is_lockfile(path):
@@ -73,6 +132,11 @@ def bucket(path, profile):
         return BUILD
     if dirs & {b"examples", b"etc"}:
         return EXTRAS
+    if profile == "git" and (
+        root in GIT_COMPAT_OUT_OF_SCOPE_ROOTS
+        or path.lower() in GIT_COMPAT_OUT_OF_SCOPE_PATHS
+    ):
+        return COMPAT_OUT_OF_SCOPE
     if profile == "gitoxide":
         if root == b"src" or ((root.startswith(b"gix-") or root in {b"gix", b"gitoxide-core"})
                               and len(parts) > 2 and parts[1] == b"src"):
@@ -313,11 +377,20 @@ class SelfTest(unittest.TestCase):
     def test_buckets_are_exclusive(self):
         cases = [
             ("git", b"builtin/add.c", PRODUCT),
+            ("git", b"builtin/bugreport.c", PRODUCT),
+            ("git", b"compat/mingw.c", COMPAT_OUT_OF_SCOPE),
+            ("git", b"compat/regex/regex.c", EXTRAS),
+            ("git", b"perl/Git/SVN.pm", COMPAT_OUT_OF_SCOPE),
+            ("git", b"perl/fromcpan/Error.pm", EXTRAS),
+            ("git", b"git-svn.perl", COMPAT_OUT_OF_SCOPE),
+            ("git", b"git-send-email.perl", COMPAT_OUT_OF_SCOPE),
+            ("git", b"transport-helper.c", COMPAT_OUT_OF_SCOPE),
+            ("git", b"http-push.c", COMPAT_OUT_OF_SCOPE),
+            ("git", b"src/loose.rs", COMPAT_OUT_OF_SCOPE),
             ("git", b"t/helper/test-run.c", TESTS),
             ("git", b"Documentation/git.txt", DOCS),
             ("git", b"po/de.po", BUILD),
             ("git", b"contrib/tests/README.md", EXTRAS),
-            ("git", b"compat/regex/regex.c", EXTRAS),
             ("gitoxide", b"gix-ref/src/store.rs", PRODUCT),
             ("gitoxide", b"gix-ref/tests/fixtures/README.md", TESTS),
             ("gitoxide", b"gix-testtools/src/lib.rs", TESTS),

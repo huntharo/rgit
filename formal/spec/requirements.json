@@ -7928,6 +7928,36 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::status_and_diff_match_c_git_across_clean_dirty_symlink_mode_racy_and_subdirs"
+    },
+    "REQ-PERF-795": {
+      "statement": "merge-base --independent resolves graphed tips directly on compact commit-graph indices with zero commit ODB inflations, prunes via generation numbers, shares ref and pack-catalog state, and propagates corrupt-graph errors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/hotpath_graph_blame_fsck_perf.rs::merge_base_independent_uses_commit_graph_and_prunes_generations"
+    },
+    "REQ-PERF-796": {
+      "statement": "blame skips unchanged blob inflations in O(K) for K edits, uses commit-graph metadata and changed-path Bloom filters, caches unchanged subtrees via targeted raw tree scans, avoids full-worktree metadata walks, and stops early when all lines are attributed.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/hotpath_graph_blame_fsck_perf.rs::blame_skips_unchanged_blobs_and_uses_commit_graph_and_targeted_tree_scans"
+    },
+    "REQ-PERF-797": {
+      "statement": "fsck --strict verifies packed objects in a single pass with reference-counted delta base caching so each pack record is inflated at most once, performs zero second-pass ODB reads, and reuses decoded commits for commit-graph verification.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/hotpath_graph_blame_fsck_perf.rs::fsck_strict_single_pass_and_bounded_delta_base_inflations"
+    },
+    "REQ-PERF-798": {
+      "statement": "Single-pass fsck --strict preserves full corruption detection for pack checksums, commit headers, tree ordering, commit-graphs, and MIDX-only packs without .idx files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/hotpath_graph_blame_fsck_perf.rs::fsck_strict_preserves_all_corruption_detection_and_midx_only_parity"
+    },
+    "REQ-PERF-799": {
+      "statement": "Optimized merge-base --independent, blame, and fsck --strict hot paths preserve exact byte-for-byte parity with C Git across SHA-1 and SHA-256 with and without commit-graphs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/hotpath_graph_blame_fsck_perf.rs::hotpath_commands_match_c_git_byte_for_byte_with_and_without_commit_graph"
     }
   }
 }

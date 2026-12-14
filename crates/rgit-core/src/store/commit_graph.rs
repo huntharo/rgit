@@ -29,7 +29,7 @@ pub(crate) const MAX_LAYERS: usize = 64;
 const MAX_COMMITS: usize = 1_000_000;
 const NONE: u32 = 0x7000_0000;
 const EDGE: u32 = 1 << 31;
-const MAX_LEVEL: u64 = (1 << 30) - 1;
+pub(crate) const MAX_LEVEL: u64 = (1 << 30) - 1;
 const TIME_LIMIT: u64 = 1 << 34;
 const OFFSET_MAX: u64 = (1 << 31) - 1;
 
@@ -107,6 +107,9 @@ pub(crate) struct WalkGraph {
     layers: Vec<Layer>,
     data: Vec<WalkLayer>,
     layer_of: Vec<u8>,
+    levels: Vec<u64>,
+    corrected: Vec<u64>,
+    uses_v2: bool,
 }
 
 struct WalkLayer {
@@ -176,7 +179,11 @@ impl WalkGraph {
         } else {
             return Ok(None);
         }
+        graph.uses_v2 =
+            !base.layers.is_empty() && base.layers.iter().all(|layer| layer.generation_data);
         graph.layers = base.layers;
+        graph.levels = base.levels;
+        graph.corrected = base.corrected;
         Ok(Some(graph))
     }
 
@@ -227,6 +234,19 @@ impl WalkGraph {
     pub(crate) fn parents(&self, pos: u32) -> &[u32] {
         let (layer, i) = self.local(pos);
         self.data[layer].parents.get(i)
+    }
+
+    pub(crate) fn uses_v2(&self) -> bool {
+        self.uses_v2
+    }
+
+    pub(crate) fn generation(&self, pos: u32) -> u64 {
+        let idx = pos as usize;
+        if self.uses_v2 {
+            self.corrected[idx]
+        } else {
+            self.levels[idx].min(MAX_LEVEL)
+        }
     }
 }
 

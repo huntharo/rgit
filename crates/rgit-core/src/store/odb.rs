@@ -1,6 +1,6 @@
 //! Bounded object reads and tag/commit peeling.
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::File,
     sync::Arc,
 };
@@ -104,13 +104,33 @@ impl ObjectDatabase {
         graph: &super::commit_graph::WalkGraph,
         visited: &[bool],
     ) -> Result<bool, Error> {
-        let mut pending: Vec<_> = (0..graph.len() as u32)
+        let positions: Vec<u32> = (0..graph.len() as u32)
             .filter(|&pos| visited[pos as usize])
             .collect();
+        self.covers_graph_positions(graph, &positions)
+    }
+
+    /// Check physical existence of the given commit-graph positions in pack
+    /// indexes, MIDX layers, or loose storage without inflating objects.
+    pub(crate) fn covers_graph_positions(
+        &self,
+        graph: &super::commit_graph::WalkGraph,
+        positions: &[u32],
+    ) -> Result<bool, Error> {
+        if positions.is_empty() {
+            return Ok(true);
+        }
+        let mut pending: Vec<u32> = positions.to_vec();
         if let Some(catalog) = Catalog::open(&self.objects, self.kind)? {
             pending.sort_by_key(|&pos| graph.id(pos));
+            pending.dedup();
             let mut budget = INDEX_BUDGET;
-            for slot in catalog.slots.into_iter().filter(|slot| slot.has_index) {
+            let mut has_midx_only = false;
+            for slot in &catalog.slots {
+                if !slot.has_index {
+                    has_midx_only = true;
+                    continue;
+                }
                 if pending.is_empty() {
                     break;
                 }
@@ -135,6 +155,33 @@ impl ObjectDatabase {
                     },
                 )?;
                 pack::check_pack_trailer(&catalog.pack_dir, &pack_name(&slot.idx_name)?, hash)?;
+                pending.retain(|&pos| pos != u32::MAX);
+            }
+            if has_midx_only && !pending.is_empty() && !catalog.midx.is_empty() {
+                // Verify pack trailers for MIDX-only packs that satisfy pending IDs.
+                let mut checked_slots = BTreeSet::new();
+                for slot in &mut pending {
+                    let id = graph.id(*slot);
+                    let mut base = 0;
+                    for midx in &catalog.midx {
+                        if let Some((local_slot, _)) = midx.find(id)? {
+                            let global_slot = base + local_slot;
+                            if checked_slots.insert(global_slot)
+                                && let Some(slot_info) = catalog.slots.get(global_slot)
+                                && !slot_info.has_index
+                            {
+                                let name = pack_name(&slot_info.idx_name)?;
+                                let spelling = &slot_info.idx_name
+                                    [b"pack-".len()..slot_info.idx_name.len() - b".idx".len()];
+                                let expected = oid_from_hex(self.kind, spelling)?;
+                                pack::check_pack_trailer(&catalog.pack_dir, &name, expected)?;
+                            }
+                            *slot = u32::MAX;
+                            break;
+                        }
+                        base += midx.names.len();
+                    }
+                }
                 pending.retain(|&pos| pos != u32::MAX);
             }
         }
@@ -312,47 +359,82 @@ impl From<Object> for Resolved {
 }
 
 /// Decoded, verified bases from this catalog only. Both limits matter for
-/// repositories containing many tiny objects or a few large ones.
+/// repositories containing many tiny objects or a few large ones. When
+/// `remaining` is populated from a pack header pass, bases are evicted
+/// immediately once their last dependent delta has been resolved.
 #[derive(Default)]
 struct ResolvedBases {
-    entries: BTreeMap<(usize, u64), Resolved>,
+    entries: HashMap<(usize, u64), Resolved>,
     fifo: VecDeque<(usize, u64)>,
     bytes: usize,
-    needed: Option<BTreeSet<(usize, u64)>>,
+    remaining: Option<HashMap<(usize, u64), u32>>,
+    current_offset: u64,
 }
 
 impl ResolvedBases {
     fn insert(&mut self, key: (usize, u64), value: &Resolved) {
-        const LIMIT: usize = 1024 * 1024;
+        const LIMIT: usize = 32 * 1024 * 1024;
+        const MAX_ENTRIES: usize = 16_384;
         let len = value.object.data.len();
-        if len > LIMIT
-            || self.entries.contains_key(&key)
-            || self
-                .needed
-                .as_ref()
-                .is_some_and(|needed| !needed.contains(&key))
-        {
+        if len > LIMIT || self.entries.contains_key(&key) {
             return;
         }
-        while self.bytes + len > LIMIT || self.entries.len() >= 1024 {
-            let Some(old) = self
-                .fifo
-                .pop_front()
-                .and_then(|key| self.entries.remove(&key))
-            else {
+        if let Some(remaining) = &self.remaining {
+            let needed_later =
+                remaining.get(&key).is_some_and(|&count| count > 0) || key.1 > self.current_offset;
+            if !needed_later {
+                return;
+            }
+        }
+        while self.bytes + len > LIMIT || self.entries.len() >= MAX_ENTRIES {
+            let Some(evict_key) = self.fifo.pop_front() else {
                 return;
             };
-            self.bytes -= old.object.data.len();
+            if let Some(old) = self.entries.remove(&evict_key) {
+                self.bytes -= old.object.data.len();
+            }
         }
         self.fifo.push_back(key);
         self.entries.insert(key, value.clone());
         self.bytes += len;
+    }
+
+    fn consume_base(&mut self, key: (usize, u64)) {
+        let Some(remaining) = &mut self.remaining else {
+            return;
+        };
+        let mut evict = false;
+        if let Some(count) = remaining.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                remaining.remove(&key);
+                evict = key.1 <= self.current_offset;
+            }
+        }
+        if evict && let Some(old) = self.entries.remove(&key) {
+            self.bytes -= old.object.data.len();
+        }
+    }
+
+    fn finish_self(&mut self, key: (usize, u64)) {
+        let Some(remaining) = &self.remaining else {
+            return;
+        };
+        if remaining.get(&key).copied().unwrap_or(0) == 0
+            && let Some(old) = self.entries.remove(&key)
+        {
+            self.bytes -= old.object.data.len();
+        }
     }
 }
 
 impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     pub(crate) fn new(db: D) -> Self {
         Self::bounded(db, OBJECT_LIMIT)
+    }
+
+    pub(crate) fn database(&self) -> &ObjectDatabase {
+        self.db.borrow()
     }
 
     pub(crate) fn bounded(db: D, object_limit: usize) -> Self {
@@ -408,6 +490,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             && let Some(object) =
                 loose::read_bounded(&self.db.borrow().objects, oid, self.object_limit)?
         {
+            super::bump_odb_object_read(object.kind);
             return Ok(object);
         }
         let result = self.read_packed(oid);
@@ -419,9 +502,13 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if objects.lstat(&rgit_kernel::oid::hex_byte(first))?.is_some() {
                 self.loose_shards.get_or_insert_default().mark(first);
                 if let Some(object) = loose::read_bounded(objects, oid, self.object_limit)? {
+                    super::bump_odb_object_read(object.kind);
                     return Ok(object);
                 }
             }
+        }
+        if let Ok(object) = &result {
+            super::bump_odb_object_read(object.kind);
         }
         result
     }
@@ -645,7 +732,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             let key = (slot, entry.offset);
             let record = first_record.take();
             if record.is_none()
-                && let Some(cached) = cache.as_ref().and_then(|cache| cache.entries.get(&key))
+                && let Some(cached) = cache
+                    .as_ref()
+                    .and_then(|cache| cache.entries.get(&key))
+                    .cloned()
             {
                 if cached.depth + deltas.len() > DELTA_LIMIT {
                     return Err(Error::Limit("delta depth").into());
@@ -653,7 +743,14 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 if cached.delta_bytes + bytes > DELTA_BUDGET {
                     return Err(Error::Limit("delta chain instructions").into());
                 }
-                break cached.clone();
+                if let Some(cache) = &mut cache {
+                    if deltas.is_empty() {
+                        cache.finish_self(key);
+                    } else {
+                        cache.consume_base(key);
+                    }
+                }
+                break cached;
             }
             if !visited.insert(key) {
                 return Err(Error::DeltaCycle.into());
@@ -754,13 +851,39 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         verify: bool,
         mut visit: impl FnMut(Oid, &Object),
     ) -> Result<PackInventory, Error> {
-        self.with_catalog(|db, catalog| Self::inventory(db, catalog, verify, &mut visit))
+        self.with_catalog(|db, catalog| {
+            Self::inventory(db, catalog, verify, |id, object| {
+                visit(id, object);
+                Ok::<(), Error>(())
+            })
+        })
+    }
+
+    pub(crate) fn pack_inventory_try_visiting<E>(
+        &mut self,
+        verify: bool,
+        mut visit: impl FnMut(Oid, &Object) -> Result<(), E>,
+    ) -> Result<PackInventory, Result<Error, E>> {
+        let mut callback_err: Option<E> = None;
+        let result = self.with_catalog(|db, catalog| {
+            Self::inventory(db, catalog, verify, |id, object| {
+                if let Err(err) = visit(id, object) {
+                    callback_err = Some(err);
+                    return Err(Error::Limit("inventory visit aborted"));
+                }
+                Ok(())
+            })
+        });
+        if let Some(err) = callback_err {
+            return Err(Err(err));
+        }
+        result.map_err(Ok)
     }
 
     pub(crate) fn physical_pack_inventory(&self, verify: bool) -> Result<PackInventory, Error> {
         let db = self.db.borrow();
         let mut catalog = Catalog::open_with_midx(&db.objects, db.kind, false)?;
-        let inventory = Self::inventory(db, catalog.as_mut(), verify, |_, _| {})?;
+        let inventory = Self::inventory(db, catalog.as_mut(), verify, |_, _| Ok(()))?;
         if let Some(catalog) = catalog {
             for slot in catalog.slots {
                 let index = slot
@@ -852,7 +975,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         db: &ObjectDatabase,
         catalog: Option<&mut Catalog>,
         verify: bool,
-        mut visit: impl FnMut(Oid, &Object),
+        mut visit: impl FnMut(Oid, &Object) -> Result<(), Error>,
     ) -> Result<PackInventory, CatalogError> {
         let Some(catalog) = catalog else {
             return Ok(BTreeMap::new());
@@ -898,6 +1021,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 let entries = catalog.pack_order(slot)?;
                 let mut cache = catalog.delta_cache(slot, &entries)?;
                 for entry in entries {
+                    cache.current_offset = entry.offset;
                     let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
                     let verified = Self::resolve_entry(
                         Some(db),
@@ -908,7 +1032,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         None,
                         OBJECT_LIMIT,
                     )?;
-                    visit(id, &verified.object);
+                    visit(id, &verified.object)?;
                 }
             }
             result.insert(name, rows);
@@ -1498,6 +1622,7 @@ impl Catalog {
         if objects.lstat(b"pack")?.is_none() {
             return Ok(None);
         }
+        super::bump_pack_catalog_opens();
         let pack_dir = objects.sub(b"pack")?;
         let chain = read_optional(
             &pack_dir,
@@ -1639,7 +1764,7 @@ impl Catalog {
         entries: &[Entry],
     ) -> Result<ResolvedBases, CatalogError> {
         self.open_pack(slot)?.verify()?;
-        let mut needed = BTreeSet::new();
+        let mut remaining: HashMap<(usize, u64), u32> = HashMap::new();
         for &entry in entries {
             let base = match self.open_pack(slot)?.record_kind(entry)? {
                 pack::Kind::Object(_) => None,
@@ -1652,11 +1777,12 @@ impl Catalog {
                     .map(|base| base.offset),
             };
             if let Some(offset) = base {
-                needed.insert((slot, offset));
+                let count = remaining.entry((slot, offset)).or_default();
+                *count = count.saturating_add(1);
             }
         }
         Ok(ResolvedBases {
-            needed: Some(needed),
+            remaining: Some(remaining),
             ..ResolvedBases::default()
         })
     }
