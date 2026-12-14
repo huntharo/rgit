@@ -3,7 +3,7 @@ pub(crate) mod transfer;
 pub(crate) mod write;
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read},
     ops::Range,
 };
 
@@ -26,6 +26,65 @@ pub(crate) const MAX_PACK_OBJECTS: usize = 16_777_216;
 pub(crate) const MAX_PACK_LINKS: usize = 256_000_000;
 const FANOUT_SIZE: usize = 256 * 4;
 const COMPRESSED_LIMIT: usize = OBJECT_LIMIT + 1024 * 1024;
+/// Fixed aligned window size for large packs (1 MiB).
+const PACK_WINDOW_SIZE: usize = 1024 * 1024;
+/// Maximum resident windows per open pack (16 MiB bounded LRU cap).
+const PACK_WINDOW_MAX_COUNT: usize = 16;
+/// Packs at or below 8 MiB are buffered in a single whole-pack window so all
+/// records are served without extra file reads.
+const WHOLE_PACK_THRESHOLD: u64 = 8 * 1024 * 1024;
+
+fn file_read_at(file: &mut File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    super::odb::bump_pack_file_read();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        loop {
+            match file.read_at(buf, offset) {
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        loop {
+            match file.seek_read(buf, offset) {
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(offset))?;
+        loop {
+            match file.read(buf) {
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+}
+
+fn file_read_exact_at(file: &mut File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let n = file_read_at(file, buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
+        buf = &mut buf[n..];
+        offset = offset.checked_add(n as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "pack offset overflow")
+        })?;
+    }
+    Ok(())
+}
 
 /// Hash exactly the pack bytes accepted by the sink, excluding the trailer.
 pub(crate) struct PackStream<W> {
@@ -74,8 +133,7 @@ pub(crate) fn check_pack_trailer(pack: &Anchor, name: &[u8], oid: Oid) -> Result
         .filter(|&length| length >= PACK_HEADER)
         .ok_or(Error::Malformed("pack trailer bounds"))?;
     let mut trailer = [0; 32];
-    file.seek(SeekFrom::Start(start))?;
-    file.read_exact(&mut trailer[..width])?;
+    file_read_exact_at(&mut file, &mut trailer[..width], start)?;
     if &trailer[..width] != oid.as_bytes() {
         return Err(Error::Checksum("pack trailer name"));
     }
@@ -435,6 +493,14 @@ impl Index {
         &self.raw
     }
 
+    pub(super) fn raw_oids(&self) -> &[u8] {
+        &self.raw[self.oids.clone()]
+    }
+
+    pub(super) fn object_count(&self) -> usize {
+        self.offsets.len()
+    }
+
     pub(super) fn rows(&self) -> impl Iterator<Item = Result<(Oid, u64), Error>> + '_ {
         self.raw[self.oids.clone()]
             .chunks_exact(self.kind.byte_len())
@@ -496,9 +562,241 @@ impl Index {
     }
 }
 
+struct PackWindow {
+    offset: u64,
+    data: Vec<u8>,
+    last_used: u64,
+}
+
+struct PackWindowCache {
+    file_len: u64,
+    window_size: usize,
+    max_windows: usize,
+    whole_pack_threshold: u64,
+    windows: Vec<PackWindow>,
+    clock: u64,
+}
+
+impl PackWindowCache {
+    fn new(file_len: u64) -> Self {
+        Self {
+            file_len,
+            window_size: PACK_WINDOW_SIZE,
+            max_windows: PACK_WINDOW_MAX_COUNT,
+            whole_pack_threshold: WHOLE_PACK_THRESHOLD,
+            windows: Vec::new(),
+            clock: 0,
+        }
+    }
+
+    fn with_whole_pack(file_len: u64, data: Vec<u8>) -> Self {
+        Self {
+            file_len,
+            window_size: PACK_WINDOW_SIZE,
+            max_windows: PACK_WINDOW_MAX_COUNT,
+            whole_pack_threshold: WHOLE_PACK_THRESHOLD,
+            windows: vec![PackWindow {
+                offset: 0,
+                data,
+                last_used: 1,
+            }],
+            clock: 1,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_config(
+        file_len: u64,
+        window_size: usize,
+        max_windows: usize,
+        whole_pack_threshold: u64,
+    ) -> Self {
+        Self {
+            file_len,
+            window_size,
+            max_windows,
+            whole_pack_threshold,
+            windows: Vec::new(),
+            clock: 0,
+        }
+    }
+
+    fn find_window(&self, pos: u64) -> Option<usize> {
+        self.windows
+            .iter()
+            .position(|w| pos >= w.offset && pos - w.offset < w.data.len() as u64)
+    }
+
+    fn ensure_window(&mut self, file: &mut File, pos: u64) -> std::io::Result<Option<usize>> {
+        if pos >= self.file_len {
+            return Ok(None);
+        }
+        if let Some(idx) = self.find_window(pos) {
+            self.clock = self.clock.wrapping_add(1);
+            self.windows[idx].last_used = self.clock;
+            super::odb::bump_pack_window_hit();
+            return Ok(Some(idx));
+        }
+        let (win_start, want) = if self.file_len <= self.whole_pack_threshold {
+            (0u64, self.file_len as usize)
+        } else {
+            let ws = self.window_size as u64;
+            let start = (pos / ws) * ws;
+            let len = (self.file_len - start).min(ws) as usize;
+            (start, len)
+        };
+        if want == 0 {
+            return Ok(None);
+        }
+        let (slot_idx, mut buf) = if self.windows.len() < self.max_windows {
+            (None, vec![0u8; want])
+        } else {
+            let evict = self
+                .windows
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, w)| w.last_used)
+                .map_or(0, |(i, _)| i);
+            let mut old = std::mem::take(&mut self.windows[evict].data);
+            old.resize(want, 0);
+            (Some(evict), old)
+        };
+        let mut filled = 0usize;
+        while filled < want {
+            let n = file_read_at(file, &mut buf[filled..want], win_start + filled as u64)?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        buf.truncate(filled);
+        super::odb::bump_pack_window_fill();
+        self.clock = self.clock.wrapping_add(1);
+        let window = PackWindow {
+            offset: win_start,
+            data: buf,
+            last_used: self.clock,
+        };
+        let idx = match slot_idx {
+            Some(evict) => {
+                self.windows[evict] = window;
+                evict
+            }
+            None => {
+                self.windows.push(window);
+                self.windows.len() - 1
+            }
+        };
+        if pos - win_start >= filled as u64 {
+            return Ok(None);
+        }
+        Ok(Some(idx))
+    }
+
+    fn slice_at(&mut self, file: &mut File, pos: u64) -> std::io::Result<&[u8]> {
+        let Some(idx) = self.ensure_window(file, pos)? else {
+            return Ok(&[]);
+        };
+        let w = &self.windows[idx];
+        let rel = (pos - w.offset) as usize;
+        Ok(&w.data[rel..])
+    }
+
+    fn single_window_range(
+        &mut self,
+        file: &mut File,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<&[u8]>, Error> {
+        if len == 0 {
+            return Ok(Some(&[]));
+        }
+        let Some(end_pos) = offset.checked_add(len as u64) else {
+            return Err(Error::Malformed("pack entry range"));
+        };
+        let same_window = if self.file_len <= self.whole_pack_threshold {
+            end_pos <= self.file_len
+        } else {
+            let ws = self.window_size as u64;
+            offset / ws == (end_pos - 1) / ws
+        };
+        if !same_window {
+            return Ok(None);
+        }
+        let Some(idx) = self.ensure_window(file, offset)? else {
+            return Err(Error::Checksum("pack entry"));
+        };
+        let w = &self.windows[idx];
+        let rel = (offset - w.offset) as usize;
+        let Some(slice) = w.data.get(rel..rel + len) else {
+            return Err(Error::Checksum("pack entry"));
+        };
+        Ok(Some(slice))
+    }
+
+    fn read_exact_into(
+        &mut self,
+        file: &mut File,
+        mut offset: u64,
+        out: &mut [u8],
+    ) -> std::io::Result<()> {
+        let mut written = 0usize;
+        while written < out.len() {
+            let src = self.slice_at(file, offset)?;
+            if src.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            let n = src.len().min(out.len() - written);
+            out[written..written + n].copy_from_slice(&src[..n]);
+            written += n;
+            offset = offset.checked_add(n as u64).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "pack offset overflow")
+            })?;
+        }
+        Ok(())
+    }
+}
+
+struct WindowReader<'a> {
+    file: &'a mut File,
+    windows: &'a mut PackWindowCache,
+    pos: u64,
+    remaining: u64,
+}
+
+impl Read for WindowReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let src = self.fill_buf()?;
+        let n = src.len().min(out.len());
+        out[..n].copy_from_slice(&src[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for WindowReader<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.remaining == 0 {
+            return Ok(&[]);
+        }
+        let slice = self.windows.slice_at(self.file, self.pos)?;
+        let cap = self.remaining.min(usize::MAX as u64) as usize;
+        Ok(&slice[..slice.len().min(cap)])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        let step = (amt as u64).min(self.remaining);
+        self.pos = self.pos.saturating_add(step);
+        self.remaining -= step;
+    }
+}
+
 pub(super) struct Pack {
-    file: BufReader<File>,
-    position: Option<u64>,
+    file: File,
+    windows: PackWindowCache,
     verified: bool,
     expected: Oid,
     end: u64,
@@ -607,7 +905,21 @@ impl Pack {
             .checked_sub(width)
             .filter(|&n| n >= PACK_HEADER)
             .ok_or(Error::Malformed("pack trailer"))?;
-        let count = read_pack_header(&mut file)?;
+        let (count, trailer, whole_buf) = if meta.len <= WHOLE_PACK_THRESHOLD {
+            let mut buf = vec![0u8; meta.len as usize];
+            file_read_exact_at(&mut file, &mut buf, 0)?;
+            let count = read_pack_header(&mut &buf[..PACK_HEADER as usize])?;
+            let mut trailer = [0u8; 32];
+            trailer[..width as usize].copy_from_slice(&buf[end as usize..]);
+            (count, trailer, Some(buf))
+        } else {
+            let mut header = [0u8; PACK_HEADER as usize];
+            file_read_exact_at(&mut file, &mut header, 0)?;
+            let count = read_pack_header(&mut header.as_slice())?;
+            let mut trailer = [0u8; 32];
+            file_read_exact_at(&mut file, &mut trailer[..width as usize], end)?;
+            (count, trailer, None)
+        };
         if count as u64 > end - PACK_HEADER || (count == 0) != (end == PACK_HEADER) {
             return Err(Error::Malformed("pack count or bounds"));
         }
@@ -630,18 +942,22 @@ impl Pack {
                 super::oid_from_hex(hash, spelling)?
             }
         };
-        file.seek(SeekFrom::Start(end))?;
-        let mut trailer = [0; 32];
-        file.read_exact(&mut trailer[..width as usize])?;
         if expected.as_bytes() != &trailer[..width as usize] {
             return Err(Error::Checksum("pack"));
         }
-        if file.read(&mut [0])? != 0 {
+        if file_read_at(&mut file, &mut [0], meta.len)? != 0 {
             return Err(Error::Malformed("pack grew during read"));
         }
+        let windows = match whole_buf {
+            Some(buf) => {
+                super::odb::bump_pack_window_fill();
+                PackWindowCache::with_whole_pack(meta.len, buf)
+            }
+            None => PackWindowCache::new(meta.len),
+        };
         let mut pack = Self {
-            file: BufReader::with_capacity(64 * 1024, file),
-            position: None,
+            file,
+            windows,
             verified: false,
             expected,
             end,
@@ -652,6 +968,17 @@ impl Pack {
             pack.verify()?;
         }
         Ok(pack)
+    }
+
+    fn from_verified_file(file: File, len: u64, end: u64, expected: Oid, hash: HashKind) -> Self {
+        Self {
+            file,
+            windows: PackWindowCache::new(len),
+            verified: true,
+            expected,
+            end,
+            hash,
+        }
     }
 
     pub(super) fn open_verified(
@@ -666,20 +993,36 @@ impl Pack {
     }
 
     /// Upgrade the same handle if a point read preceded inventory or reuse.
+    /// Streams directly via positional reads without polluting the window cache.
     pub(super) fn verify(&mut self) -> Result<(), Error> {
         if !self.verified {
             #[cfg(test)]
             FULL_SCANS.set(FULL_SCANS.get() + 1);
-            self.position = None;
-            self.file.rewind()?;
-            let actual = checksum(self.hash, (&mut self.file).take(self.end))?;
-            let mut trailer = [0; 32];
-            let bytes = &mut trailer[..self.hash.byte_len()];
-            self.file.read_exact(bytes)?;
+            let mut digest = super::loose::Checksum::new(self.hash);
+            let mut buf = [0u8; 64 * 1024];
+            let mut pos = 0u64;
+            while pos < self.end {
+                let want = (self.end - pos).min(buf.len() as u64) as usize;
+                let n = file_read_at(&mut self.file, &mut buf[..want], pos)?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF while verifying pack",
+                    )
+                    .into());
+                }
+                digest.update(&buf[..n]);
+                pos += n as u64;
+            }
+            let actual = digest.finish()?;
+            let mut trailer = [0u8; 32];
+            let width = self.hash.byte_len();
+            let bytes = &mut trailer[..width];
+            file_read_exact_at(&mut self.file, bytes, self.end)?;
             if actual != self.expected || bytes != actual.as_bytes() {
                 return Err(Error::Checksum("pack"));
             }
-            if self.file.read(&mut [0])? != 0 {
+            if file_read_at(&mut self.file, &mut [0], self.end + width as u64)? != 0 {
                 return Err(Error::Malformed("pack grew during read"));
             }
             self.verified = true;
@@ -696,16 +1039,40 @@ impl Pack {
         #[cfg(test)]
         RECORD_READS.set(RECORD_READS.get() + 1);
         super::bump_pack_record_reads();
-        if entry.crc.is_some() {
+        if let Some(crc) = entry.crc {
             if limit < OBJECT_LIMIT {
                 // Check a bounded reader's base-object limit before loading
                 // the record into the CRC buffer.
-                self.seek_record(entry.offset)?;
-                self.position = None;
-                let (kind, size) = read_header(&mut self.file, entry.offset, self.hash)?;
+                let remaining = self.windows.file_len.saturating_sub(entry.offset);
+                let mut reader = WindowReader {
+                    file: &mut self.file,
+                    windows: &mut self.windows,
+                    pos: entry.offset,
+                    remaining,
+                };
+                let (kind, size) = read_header(&mut reader, entry.offset, self.hash)?;
                 if matches!(kind, Kind::Object(_)) && size > limit {
                     return Err(Error::Limit("object size"));
                 }
+            }
+            let len = self.record_len(entry)?;
+            if len > COMPRESSED_LIMIT as u64 {
+                return Err(Error::Limit("compressed pack entry size"));
+            }
+            if let Some(slice) =
+                self.windows
+                    .single_window_range(&mut self.file, entry.offset, len as usize)?
+            {
+                if crc32fast::hash(slice) != crc {
+                    return Err(Error::Checksum("pack entry"));
+                }
+                let mut rest = slice;
+                let (kind, size) = read_header(&mut rest, entry.offset, self.hash)?;
+                if matches!(kind, Kind::Object(_)) && size > limit {
+                    return Err(Error::Limit("object size"));
+                }
+                let data = decode.inflate_bytes(rest, size)?;
+                return Ok((kind, data));
             }
             let (kind, size, start) = self.read_record(entry, &mut decode.compressed)?;
             if matches!(kind, Kind::Object(_)) && size > limit {
@@ -718,10 +1085,14 @@ impl Pack {
             return Ok((kind, data));
         }
         let len = self.record_len(entry)?;
-        self.seek_record(entry.offset)?;
         // The MIDX selects an offset into a validated pack. Decode one
         // zlib stream even when the next record has no MIDX entry.
-        let mut reader = BufReader::new((&mut self.file).take(len.min(COMPRESSED_LIMIT as u64)));
+        let mut reader = WindowReader {
+            file: &mut self.file,
+            windows: &mut self.windows,
+            pos: entry.offset,
+            remaining: len.min(COMPRESSED_LIMIT as u64),
+        };
         let (kind, size) = read_header(&mut reader, entry.offset, self.hash)?;
         if matches!(kind, Kind::Object(_)) && size > limit {
             return Err(Error::Limit("object size"));
@@ -760,16 +1131,17 @@ impl Pack {
         if len > COMPRESSED_LIMIT as u64 {
             return Err(Error::Limit("compressed pack entry size"));
         }
-        self.seek_record(entry.offset)?;
         bytes.resize(len as usize, 0);
-        if let Err(error) = self.file.read_exact(bytes) {
+        if let Err(error) = self
+            .windows
+            .read_exact_into(&mut self.file, entry.offset, bytes)
+        {
             return if error.kind() == std::io::ErrorKind::UnexpectedEof {
                 Err(Error::Checksum("pack entry"))
             } else {
                 Err(error.into())
             };
         }
-        self.position = Some(entry.offset + len);
         if crc32fast::hash(bytes) != crc {
             return Err(Error::Checksum("pack entry"));
         }
@@ -783,24 +1155,14 @@ impl Pack {
     /// verification still checks the CRC, zlib stream and reconstructed ID.
     pub(super) fn record_kind(&mut self, entry: Entry) -> Result<Kind, Error> {
         let len = self.record_len(entry)?;
-        self.seek_record(entry.offset)?;
-        let mut record = (&mut self.file).take(len);
-        let (kind, _) = read_header(&mut record, entry.offset, self.hash)?;
-        self.position = Some(entry.offset + len - record.limit());
+        let mut reader = WindowReader {
+            file: &mut self.file,
+            windows: &mut self.windows,
+            pos: entry.offset,
+            remaining: len,
+        };
+        let (kind, _) = read_header(&mut reader, entry.offset, self.hash)?;
         Ok(kind)
-    }
-
-    fn seek_record(&mut self, offset: u64) -> Result<(), Error> {
-        match self.position.take() {
-            Some(position) if position == offset => {}
-            Some(position) if position < offset && offset - position <= i64::MAX as u64 => {
-                self.file.seek_relative((offset - position) as i64)?;
-            }
-            _ => {
-                self.file.seek(SeekFrom::Start(offset))?;
-            }
-        }
-        Ok(())
     }
 
     fn record_len(&self, entry: Entry) -> Result<u64, Error> {
@@ -927,14 +1289,7 @@ pub(crate) fn index_stream(
     if digest.as_bytes() != &trailer[..hash.byte_len()] || scan.input.read(&mut [0])? != 0 {
         return Err(Error::Checksum("received pack"));
     }
-    let mut pack = Pack {
-        file: scan.input,
-        verified: true,
-        expected: digest,
-        position: None,
-        end,
-        hash,
-    };
+    let mut pack = Pack::from_verified_file(scan.input.into_inner(), len, end, digest, hash);
     let mut decode = DecodeBuffers::default();
     // Adjacent deltas often extend the previous chain. Keep one small
     // verified result and carry its cumulative limits across cache hits.
@@ -1252,6 +1607,56 @@ mod tests {
         assert_eq!(decode.inflate(0, content.len())?, content);
         Ok(())
     }
+
+    #[test]
+    fn sliding_window_cache_enforces_lru_cap_and_cross_window_reads() -> Result<(), Error> {
+        use std::io::Write;
+        let data: Vec<u8> = (0..2048u32)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xff) as u8)
+            .collect();
+        let mut file = tempfile::tempfile()?;
+        file.write_all(&data)?;
+
+        // 256-byte aligned windows, max 2 resident windows, force multi-window mode.
+        let mut cache = PackWindowCache::with_config(data.len() as u64, 256, 2, 0);
+        super::super::odb::reset_odb_perf_counters();
+
+        // Single-window slice at offset 100..200 (window 0).
+        let s0 = cache
+            .single_window_range(&mut file, 100, 100)?
+            .ok_or(Error::Malformed("expected single window"))?;
+        assert_eq!(s0, &data[100..200]);
+        assert_eq!(cache.windows.len(), 1);
+
+        // Cross-window range 200..400 spans windows 0 and 1 -> single_window_range returns None.
+        assert!(cache.single_window_range(&mut file, 200, 200)?.is_none());
+        let mut cross = vec![0u8; 200];
+        cache.read_exact_into(&mut file, 200, &mut cross)?;
+        assert_eq!(cross, data[200..400]);
+        assert_eq!(cache.windows.len(), 2);
+
+        // Touch window 0 so window 1 becomes LRU, then load window 4 (offset 1024).
+        let s0_again = cache
+            .single_window_range(&mut file, 10, 20)?
+            .ok_or(Error::Malformed("expected single window"))?;
+        assert_eq!(s0_again, &data[10..30]);
+        let s4 = cache
+            .single_window_range(&mut file, 1024, 64)?
+            .ok_or(Error::Malformed("expected single window"))?;
+        assert_eq!(s4, &data[1024..1088]);
+
+        // Cap strictly enforced at 2 windows; window 0 was retained and window 1 evicted.
+        assert_eq!(cache.windows.len(), 2);
+        let offsets: Vec<u64> = cache.windows.iter().map(|w| w.offset).collect();
+        assert!(offsets.contains(&0));
+        assert!(offsets.contains(&1024));
+        assert!(!offsets.contains(&256));
+
+        let counters = super::super::odb::odb_perf_counters();
+        assert_eq!(counters.pack_window_fills, 3);
+        assert!(counters.pack_window_hits >= 2);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1288,7 +1693,7 @@ pub(crate) fn chain_pack(count: u8) -> Result<Vec<u8>, Error> {
 
 #[test]
 fn scaling_delta_replays() -> Result<(), Error> {
-    use std::io::Write;
+    use std::io::{Seek, Write};
     let work = |n| -> Result<usize, Error> {
         let raw = chain_pack(n)?;
         let mut file = tempfile::tempfile()?;
