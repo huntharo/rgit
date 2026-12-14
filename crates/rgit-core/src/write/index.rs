@@ -39,8 +39,8 @@ const TOTAL_BLOB_CACHE_LIMIT: usize = 16 * 1024 * 1024;
 #[cfg(debug_assertions)]
 fn observe_io(operation: &str, work: usize) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ENABLED.get_or_init(|| std::env::var_os("RGIT_TEST_COUNT_IO").is_some()) {
-        eprintln!("rgit-test-io {operation} {work}");
+    if *ENABLED.get_or_init(|| std::env::var_os("RGIT_TEST_COUNT_WRITE_IO").is_some()) {
+        eprintln!("rgit-test-write-io {operation} {work}");
     }
 }
 
@@ -48,13 +48,19 @@ fn observe_io(operation: &str, work: usize) {
 #[inline(always)]
 fn observe_io(_operation: &str, _work: usize) {}
 
+#[cfg(not(unix))]
+const NON_UNIX_DIR_CACHE_CAPACITY: usize = 16;
+
 /// Anchored directory cache for sorted worktree scans during `add`.
 /// Uses `fsx::DirCache` on Unix so parent directory descriptors are reused
-/// while still validating every cached ancestor edge against swaps.
+/// while still validating every cached ancestor edge against swaps, and a
+/// small bounded LRU cache of anchored parent handles on non-Unix platforms.
 struct WorktreeDirs<'a> {
     root: &'a Anchor,
     #[cfg(unix)]
     cache: crate::fsx::DirCache<'a>,
+    #[cfg(not(unix))]
+    cache: Vec<(Vec<u8>, Anchor)>,
 }
 
 impl<'a> WorktreeDirs<'a> {
@@ -63,6 +69,8 @@ impl<'a> WorktreeDirs<'a> {
             root,
             #[cfg(unix)]
             cache: crate::fsx::DirCache::new(root),
+            #[cfg(not(unix))]
+            cache: Vec::new(),
         }
     }
 
@@ -76,7 +84,25 @@ impl<'a> WorktreeDirs<'a> {
         }
         #[cfg(not(unix))]
         {
-            self.root.sub(dir)
+            if let Some(index) = self
+                .cache
+                .iter()
+                .rposition(|(key, _)| key.as_slice() == dir)
+            {
+                if index + 1 != self.cache.len() {
+                    let entry = self.cache.remove(index);
+                    self.cache.push(entry);
+                }
+                if let Some((_, anchor)) = self.cache.last() {
+                    return Ok(anchor.clone());
+                }
+            }
+            let anchor = self.root.sub(dir)?;
+            if self.cache.len() >= NON_UNIX_DIR_CACHE_CAPACITY {
+                self.cache.remove(0);
+            }
+            self.cache.push((dir.to_vec(), anchor.clone()));
+            Ok(anchor)
         }
     }
 

@@ -34,8 +34,8 @@ const BATCH_CHUNK_SIZE: usize = 24;
 #[cfg(debug_assertions)]
 fn observe_io(operation: &str, work: usize) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ENABLED.get_or_init(|| std::env::var_os("RGIT_TEST_COUNT_IO").is_some()) {
-        eprintln!("rgit-test-io {operation} {work}");
+    if *ENABLED.get_or_init(|| std::env::var_os("RGIT_TEST_COUNT_WRITE_IO").is_some()) {
+        eprintln!("rgit-test-write-io {operation} {work}");
     }
 }
 

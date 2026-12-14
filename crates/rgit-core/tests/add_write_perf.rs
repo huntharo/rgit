@@ -16,7 +16,9 @@ use tempfile::tempdir;
 fn parse_io_counts(stderr: &[u8]) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for line in String::from_utf8_lossy(stderr).lines() {
-        if let Some(rest) = line.strip_prefix("rgit-test-io ")
+        if let Some(rest) = line
+            .strip_prefix("rgit-test-io ")
+            .or_else(|| line.strip_prefix("rgit-test-write-io "))
             && let Some((op, value)) = rest.split_once(' ')
             && let Ok(n) = value.trim().parse::<usize>()
         {
@@ -39,6 +41,7 @@ fn spawn_counted(
         "--test-threads=1",
     ])
     .env("RGIT_TEST_COUNT_IO", "1")
+    .env("RGIT_TEST_COUNT_WRITE_IO", "1")
     .env("RGIT_ADD_PERF_SCENARIO", scenario)
     .env("RGIT_ADD_PERF_PATH", repo);
     if let Some(fp) = failpoint {
