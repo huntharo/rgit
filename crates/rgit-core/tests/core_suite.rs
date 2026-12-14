@@ -23,6 +23,7 @@ mod grep_syscall_perf;
 mod hotpath_graph_blame_fsck_perf;
 mod init_add;
 mod init_add_failpoints;
+mod odb_pack_window_perf;
 mod reftable_interop;
 mod reftable_lifecycle;
 mod status_diff_syscall_perf;
