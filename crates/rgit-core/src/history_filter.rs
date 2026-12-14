@@ -902,7 +902,15 @@ impl Repository {
             && self.config_bool("commitgraph.readchangedpaths")? != Some(false)
             && crate::replace::for_reads(&self.inner)?.is_empty()
         {
-            WalkGraph::load_for_paths(&common.sub(b"objects")?, self.object_hash(), &keys)?
+            match WalkGraph::load_for_paths(&common.sub(b"objects")?, self.object_hash(), &keys) {
+                Ok(graph) => graph,
+                Err(
+                    crate::store::Error::Malformed(_)
+                    | crate::store::Error::GenerationMismatch(_)
+                    | crate::store::Error::Checksum(_),
+                ) => None,
+                Err(error) => return Err(error.into()),
+            }
         } else {
             None
         };
@@ -1316,14 +1324,20 @@ impl Repository {
         } else {
             None
         };
-        let graph = match &bloom_keys {
-            Some(keys) => {
-                WalkGraph::load_for_paths(&common.sub(b"objects")?, self.object_hash(), keys)?
-            }
-            None => WalkGraph::load(&common.sub(b"objects")?, self.object_hash())?,
+        let objects = common.sub(b"objects")?;
+        let loaded = match &bloom_keys {
+            Some(keys) => WalkGraph::load_for_paths(&objects, self.object_hash(), keys),
+            None => WalkGraph::load(&objects, self.object_hash()),
         };
-        let Some(graph) = graph else {
-            return Ok(None);
+        let graph = match loaded {
+            Ok(Some(graph)) => graph,
+            Ok(None)
+            | Err(
+                crate::store::Error::Malformed(_)
+                | crate::store::Error::GenerationMismatch(_)
+                | crate::store::Error::Checksum(_),
+            ) => return Ok(None),
+            Err(error) => return Err(error.into()),
         };
         let use_bloom = bloom_keys.is_some();
 
