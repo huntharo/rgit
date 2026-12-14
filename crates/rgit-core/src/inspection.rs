@@ -6,7 +6,7 @@ use rgit_kernel::{KernelError, index, resolve_undo, tree};
 use sha2::{Digest, Sha256};
 
 use crate::fsx::Anchor;
-use crate::store::odb::{ObjectDatabase, ReadSession};
+use crate::store::odb::{LooseShardBloomCache, ObjectDatabase, ReadSession};
 use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 
 /// A persisted index entry, including conflict stages and intentional opt-outs.
@@ -778,6 +778,9 @@ pub(crate) struct InspectionObjects {
     /// Loose fan-out directories (by first ID byte) absent from the first
     /// listing of `objects`, so most packed reads skip a loose lookup.
     absent_fanouts: Option<[bool; 256]>,
+    /// Per-shard negative-lookup Bloom filters populated lazily on first
+    /// loose miss in an existing shard.
+    loose_blooms: Option<LooseShardBloomCache>,
 }
 
 impl InspectionObjects {
@@ -786,6 +789,7 @@ impl InspectionObjects {
             objects: common.sub(b"objects")?,
             packed: ReadSession::new(repo.inner.object_database()?),
             absent_fanouts: None,
+            loose_blooms: None,
         })
     }
 
@@ -823,7 +827,10 @@ impl InspectionObjects {
             .filter(|id| !id.is_empty_tree())
             .map(|id| self.packed.replacement_oid(id.oid()))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(self.packed.prefetch(ids)?)
+        self.packed.prefetch(ids)?;
+        self.absent_fanouts = None;
+        self.loose_blooms = None;
+        Ok(())
     }
 
     pub(crate) fn tree(&mut self, mut id: ObjectId, kind: HashKind) -> Result<Vec<u8>, Error> {
@@ -886,17 +893,42 @@ impl InspectionObjects {
             return Ok((ObjectKind::Tree, Vec::new()));
         }
         let id = ObjectId::from(self.packed.replacement_oid(id.oid())?);
-        let skipped = self.fanout_absent(&id);
-        if !skipped && let Some(loose) = crate::write::read_inspection_loose(&self.objects, &id)? {
-            return Ok(loose);
+        let fanout_absent = self.fanout_absent(&id);
+        let check_loose = !fanout_absent
+            && self
+                .loose_blooms
+                .as_ref()
+                .is_none_or(|blooms| blooms.may_contain(id.oid()));
+        if check_loose {
+            crate::store::odb::bump_loose_probe();
+            if let Some(loose) = crate::write::read_inspection_loose(&self.objects, &id)? {
+                return Ok(loose);
+            }
+            self.loose_blooms
+                .get_or_insert_with(LooseShardBloomCache::new)
+                .populate_on_miss(&self.objects, id.oid());
         }
         crate::write::failpoint("inspect.before-pack-read")?;
         match self.packed.read_packed(id.oid()) {
             Ok(object) => Ok((object.kind.into(), object.data)),
-            // The listing may predate a concurrent loose write: look again
-            // before reporting the packed failure.
-            Err(error) if skipped => {
-                crate::write::read_inspection_loose(&self.objects, &id)?.ok_or_else(|| error.into())
+            // The listing or shard Bloom may predate a concurrent loose write:
+            // look again before reporting the packed failure.
+            Err(error) if !check_loose => {
+                crate::store::odb::bump_loose_probe();
+                match crate::write::read_inspection_loose(&self.objects, &id)? {
+                    Some(loose) => {
+                        if let Some(absent) = &mut self.absent_fanouts
+                            && let Some(&first) = id.as_bytes().first()
+                        {
+                            absent[usize::from(first)] = false;
+                        }
+                        if let Some(blooms) = &mut self.loose_blooms {
+                            blooms.record_present(id.oid());
+                        }
+                        Ok(loose)
+                    }
+                    None => Err(error.into()),
+                }
             }
             Err(error) => Err(error.into()),
         }
@@ -1498,6 +1530,7 @@ fn hex_value(digit: u8) -> Option<u8> {
     match digit {
         b'0'..=b'9' => Some(digit - b'0'),
         b'a'..=b'f' => Some(digit - b'a' + 10),
+        b'A'..=b'F' => Some(digit - b'A' + 10),
         _ => None,
     }
 }

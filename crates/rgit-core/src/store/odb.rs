@@ -23,6 +23,329 @@ const PACK_LIMIT: usize = 96;
 const PACK_CATALOG_RELOADS: usize = 2;
 const DELTA_LIMIT: usize = 512;
 const PEEL_LIMIT: usize = 64;
+const DELTA_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const DELTA_CACHE_MAX_ENTRIES: usize = 256;
+const PACK_BLOOM_MAX_BYTES: usize = 256 * 1024;
+const LOOSE_SHARD_BLOOM_MAX_BYTES: usize = 16 * 1024;
+const LOOSE_SHARD_BLOOM_MAX_ENTRIES: usize = 8_192;
+
+/// Deterministic work counters for sliding pack windows, delta-base LRU cache,
+/// and negative-lookup Bloom filters (PWR-772). Kept separate from
+/// `RGIT_TEST_COUNT_IO` / `rgit-test-io` so `fsx` operation logs stay untouched.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OdbPerfCounters {
+    pub pack_file_reads: usize,
+    pub pack_window_fills: usize,
+    pub pack_window_hits: usize,
+    pub delta_cache_hits: usize,
+    pub delta_cache_misses: usize,
+    pub delta_cache_evictions: usize,
+    pub delta_applies: usize,
+    pub pack_bloom_skips: usize,
+    pub pack_idx_searches: usize,
+    pub loose_bloom_skips: usize,
+    pub loose_probes: usize,
+    pub loose_shard_scans: usize,
+}
+
+std::thread_local! {
+    static ODB_PERF_COUNTERS: std::cell::Cell<OdbPerfCounters> =
+        const { std::cell::Cell::new(OdbPerfCounters {
+            pack_file_reads: 0,
+            pack_window_fills: 0,
+            pack_window_hits: 0,
+            delta_cache_hits: 0,
+            delta_cache_misses: 0,
+            delta_cache_evictions: 0,
+            delta_applies: 0,
+            pack_bloom_skips: 0,
+            pack_idx_searches: 0,
+            loose_bloom_skips: 0,
+            loose_probes: 0,
+            loose_shard_scans: 0,
+        }) };
+}
+
+#[doc(hidden)]
+pub fn reset_odb_perf_counters() {
+    ODB_PERF_COUNTERS.set(OdbPerfCounters::default());
+}
+
+#[doc(hidden)]
+pub fn odb_perf_counters() -> OdbPerfCounters {
+    ODB_PERF_COUNTERS.get()
+}
+
+pub(super) fn bump_pack_file_read() {
+    ODB_PERF_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.pack_file_reads = v.pack_file_reads.saturating_add(1);
+        c.set(v);
+    });
+}
+
+pub(super) fn bump_pack_window_fill() {
+    ODB_PERF_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.pack_window_fills = v.pack_window_fills.saturating_add(1);
+        c.set(v);
+    });
+}
+
+pub(super) fn bump_pack_window_hit() {
+    ODB_PERF_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.pack_window_hits = v.pack_window_hits.saturating_add(1);
+        c.set(v);
+    });
+}
+
+fn bump_delta_cache_hit() {
+    ODB_PERF_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.delta_cache_hits = v.delta_cache_hits.saturating_add(1);
+        c.set(v);
+    });
+}
+
+fn bump_delta_cache_miss() {
+    ODB_PERF_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.delta_cache_misses = v.delta_cache_misses.saturating_add(1);
+        c.set(v);
+    });
+}
+
+fn bump_delta_cache_eviction() {
+    ODB_PERF_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.delta_cache_evictions = v.delta_cache_evictions.saturating_add(1);
+        c.set(v);
+    });
+}
+
+fn bump_delta_apply() {
+    ODB_PERF_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.delta_applies = v.delta_applies.saturating_add(1);
+        c.set(v);
+    });
+}
+
+fn bump_pack_bloom_skip() {
+    ODB_PERF_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.pack_bloom_skips = v.pack_bloom_skips.saturating_add(1);
+        c.set(v);
+    });
+}
+
+fn bump_pack_idx_search() {
+    ODB_PERF_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.pack_idx_searches = v.pack_idx_searches.saturating_add(1);
+        c.set(v);
+    });
+}
+
+fn bump_loose_bloom_skip() {
+    ODB_PERF_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.loose_bloom_skips = v.loose_bloom_skips.saturating_add(1);
+        c.set(v);
+    });
+}
+
+pub(crate) fn bump_loose_probe() {
+    ODB_PERF_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.loose_probes = v.loose_probes.saturating_add(1);
+        c.set(v);
+    });
+}
+
+fn bump_loose_shard_scan() {
+    ODB_PERF_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.loose_shard_scans = v.loose_shard_scans.saturating_add(1);
+        c.set(v);
+    });
+}
+
+/// Compact 2-probe L1 negative-lookup Bloom filter over raw Git OID bytes.
+/// Uses bytes `[1..9]` directly (cryptographic hashes need no re-hashing, and
+/// skipping byte `0` keeps probes independent of the 256-way fanout shard).
+///
+/// Safety invariant: `may_contain(oid) == false` guarantees 0% false negatives;
+/// `true` is always verified against the exact index or filesystem.
+struct OidBloom {
+    words: Vec<u64>,
+    mask: usize,
+}
+
+impl OidBloom {
+    fn empty() -> Self {
+        Self {
+            words: Vec::new(),
+            mask: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    fn with_capacity(items: usize, max_bytes: usize) -> Self {
+        if items == 0 {
+            return Self::empty();
+        }
+        let max_bits = max_bytes.saturating_mul(8).max(64);
+        let max_pow2 = if max_bits.is_power_of_two() {
+            max_bits
+        } else {
+            (max_bits.next_power_of_two() >> 1).max(64)
+        };
+        let target_bits = items.saturating_mul(10).clamp(64, max_pow2);
+        let bits = target_bits.next_power_of_two().min(max_pow2).max(64);
+        Self {
+            words: vec![0u64; bits / 64],
+            mask: bits - 1,
+        }
+    }
+
+    fn from_pack_index(index: &Index, hash: HashKind) -> Self {
+        let mut bloom = Self::with_capacity(index.object_count(), PACK_BLOOM_MAX_BYTES);
+        if bloom.is_empty() {
+            return bloom;
+        }
+        let width = hash.byte_len();
+        for oid_bytes in index.raw_oids().chunks_exact(width) {
+            bloom.insert_bytes(oid_bytes);
+        }
+        bloom
+    }
+
+    #[inline]
+    fn probes(&self, oid_bytes: &[u8]) -> (usize, usize) {
+        let h1 =
+            u32::from_le_bytes([oid_bytes[1], oid_bytes[2], oid_bytes[3], oid_bytes[4]]) as usize;
+        let h2 =
+            u32::from_le_bytes([oid_bytes[5], oid_bytes[6], oid_bytes[7], oid_bytes[8]]) as usize;
+        (h1 & self.mask, h2 & self.mask)
+    }
+
+    #[inline]
+    fn insert_bytes(&mut self, oid_bytes: &[u8]) {
+        if self.words.is_empty() || oid_bytes.len() < 9 {
+            return;
+        }
+        let (b1, b2) = self.probes(oid_bytes);
+        self.words[b1 >> 6] |= 1u64 << (b1 & 63);
+        self.words[b2 >> 6] |= 1u64 << (b2 & 63);
+    }
+
+    #[inline]
+    fn may_contain(&self, oid: Oid) -> bool {
+        if self.words.is_empty() {
+            return false;
+        }
+        let bytes = oid.as_bytes();
+        let (b1, b2) = self.probes(bytes);
+        (self.words[b1 >> 6] & (1u64 << (b1 & 63))) != 0
+            && (self.words[b2 >> 6] & (1u64 << (b2 & 63))) != 0
+    }
+}
+
+enum ShardFilter {
+    Unscanned,
+    Bloom(OidBloom),
+    Bypass,
+}
+
+/// Per-shard negative-lookup Bloom filters for `objects/<xx>` directories.
+/// Populated lazily on the first loose miss in an existing shard so subsequent
+/// packed reads in that shard avoid `ENOENT` `openat` syscalls.
+pub(crate) struct LooseShardBloomCache {
+    shards: Box<[ShardFilter]>,
+}
+
+impl LooseShardBloomCache {
+    pub(crate) fn new() -> Self {
+        let shards = (0..256)
+            .map(|_| ShardFilter::Unscanned)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { shards }
+    }
+
+    pub(crate) fn may_contain(&self, oid: Oid) -> bool {
+        let first = usize::from(oid.as_bytes()[0]);
+        match &self.shards[first] {
+            ShardFilter::Unscanned | ShardFilter::Bypass => true,
+            ShardFilter::Bloom(bloom) => {
+                if bloom.may_contain(oid) {
+                    true
+                } else {
+                    bump_loose_bloom_skip();
+                    false
+                }
+            }
+        }
+    }
+
+    pub(crate) fn populate_on_miss(&mut self, objects: &Anchor, oid: Oid) {
+        let first_byte = oid.as_bytes()[0];
+        let first = usize::from(first_byte);
+        if !matches!(self.shards[first], ShardFilter::Unscanned) {
+            return;
+        }
+        bump_loose_shard_scan();
+        let fanout = rgit_kernel::oid::hex_byte(first_byte);
+        let Ok(entries) = objects.read_dir_types(&fanout) else {
+            self.shards[first] = ShardFilter::Bypass;
+            return;
+        };
+        if entries.len() > LOOSE_SHARD_BLOOM_MAX_ENTRIES {
+            self.shards[first] = ShardFilter::Bypass;
+            return;
+        }
+        let hex_len = oid.kind().byte_len() * 2;
+        let suffix_len = hex_len - 2;
+        let mut parsed = Vec::new();
+        let mut hex = [0u8; 64];
+        hex[0] = fanout[0];
+        hex[1] = fanout[1];
+        for (name, _kind) in entries {
+            if name.len() != suffix_len {
+                continue;
+            }
+            hex[2..hex_len].copy_from_slice(&name);
+            hex[2..hex_len].make_ascii_lowercase();
+            if let Ok(entry_oid) = Oid::from_hex(&hex[..hex_len]) {
+                parsed.push(entry_oid);
+            }
+        }
+        let mut bloom = OidBloom::with_capacity(parsed.len(), LOOSE_SHARD_BLOOM_MAX_BYTES);
+        for entry_oid in parsed {
+            bloom.insert_bytes(entry_oid.as_bytes());
+        }
+        self.shards[first] = ShardFilter::Bloom(bloom);
+    }
+
+    pub(crate) fn record_present(&mut self, oid: Oid) {
+        let first = usize::from(oid.as_bytes()[0]);
+        if let ShardFilter::Bloom(bloom) = &mut self.shards[first] {
+            if bloom.is_empty() {
+                let mut next = OidBloom::with_capacity(1, LOOSE_SHARD_BLOOM_MAX_BYTES);
+                next.insert_bytes(oid.as_bytes());
+                *bloom = next;
+            } else {
+                bloom.insert_bytes(oid.as_bytes());
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Object {
@@ -215,7 +538,14 @@ impl ObjectDatabase {
         // Preserve the public one-shot API's whole-pack corruption contract.
         session.verify_packs = true;
         session.loose_shards = Some(LooseShards([u64::MAX; 4]));
+        session.disable_loose_bloom = true;
         session.read(oid)
+    }
+
+    /// Open a reusable ODB read session for integration tests.
+    #[doc(hidden)]
+    pub fn open_session(&self) -> OdbSession<'_> {
+        OdbSession(ReadSession::new(self))
     }
 
     /// Peel a tag chain, and a commit to its tree when a tree is requested.
@@ -330,11 +660,29 @@ impl LooseShards {
     }
 }
 
+/// Reusable ODB read session exposed only for deterministic perf/parity tests.
+#[doc(hidden)]
+pub struct OdbSession<'a>(ReadSession<&'a ObjectDatabase>);
+
+impl OdbSession<'_> {
+    #[doc(hidden)]
+    pub fn read(&mut self, oid: Oid) -> Result<Object, Error> {
+        self.0.read(oid)
+    }
+
+    #[doc(hidden)]
+    pub fn contains_local(&mut self, oid: Oid) -> Result<bool, Error> {
+        self.0.contains_local(oid)
+    }
+}
+
 pub(crate) struct ReadSession<D> {
     verify_packs: bool,
     stream_tip: bool,
     cached_tip: Option<(Oid, Object)>,
     loose_shards: Option<LooseShards>,
+    loose_blooms: Option<LooseShardBloomCache>,
+    disable_loose_bloom: bool,
     db: D,
     catalog: Option<Option<Catalog>>,
     alternates: Vec<ReadSession<Arc<ObjectDatabase>>>,
@@ -346,14 +694,140 @@ struct Resolved {
     object: Arc<Object>,
     depth: usize,
     delta_bytes: usize,
+    verified_oid: Option<Oid>,
 }
 
-impl From<Object> for Resolved {
-    fn from(object: Object) -> Self {
+impl Resolved {
+    fn from_verified(object: Object, verified_oid: Option<Oid>) -> Self {
         Self {
             object: Arc::new(object),
             depth: 0,
             delta_bytes: 0,
+            verified_oid,
+        }
+    }
+}
+
+/// Bounded LRU cache of reconstructed pack delta bases for a single `Catalog`.
+/// Enforces both a strict total-byte cap (`DELTA_CACHE_MAX_BYTES`) and an entry
+/// count cap (`DELTA_CACHE_MAX_ENTRIES`) so peak RSS stays bounded.
+struct DeltaBaseCache {
+    entries: HashMap<(usize, u64), (Resolved, u64)>,
+    bytes: usize,
+    clock: u64,
+    max_bytes: usize,
+    max_entries: usize,
+}
+
+impl Default for DeltaBaseCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            clock: 0,
+            max_bytes: DELTA_CACHE_MAX_BYTES,
+            max_entries: DELTA_CACHE_MAX_ENTRIES,
+        }
+    }
+}
+
+impl DeltaBaseCache {
+    #[cfg(test)]
+    fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            clock: 0,
+            max_bytes,
+            max_entries,
+        }
+    }
+
+    fn get(&mut self, key: (usize, u64)) -> Option<Resolved> {
+        if let Some((resolved, last_used)) = self.entries.get_mut(&key) {
+            self.clock = self.clock.wrapping_add(1);
+            *last_used = self.clock;
+            bump_delta_cache_hit();
+            Some(resolved.clone())
+        } else {
+            bump_delta_cache_miss();
+            None
+        }
+    }
+
+    fn insert(&mut self, key: (usize, u64), value: &Resolved) {
+        let len = value.object.data.len();
+        if len > self.max_bytes || self.max_entries == 0 {
+            return;
+        }
+        if let Some((existing, last_used)) = self.entries.get_mut(&key) {
+            self.clock = self.clock.wrapping_add(1);
+            *last_used = self.clock;
+            if existing.verified_oid.is_none() && value.verified_oid.is_some() {
+                existing.verified_oid = value.verified_oid;
+            }
+            return;
+        }
+        while self.bytes + len > self.max_bytes || self.entries.len() >= self.max_entries {
+            let Some(&evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k)
+            else {
+                return;
+            };
+            if let Some((old, _)) = self.entries.remove(&evict_key) {
+                self.bytes -= old.object.data.len();
+                bump_delta_cache_eviction();
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(key, (value.clone(), self.clock));
+        self.bytes += len;
+    }
+
+    fn mark_verified(&mut self, key: (usize, u64), oid: Oid) {
+        if let Some((existing, _)) = self.entries.get_mut(&key) {
+            existing.verified_oid = Some(oid);
+        }
+    }
+}
+
+enum BaseCache<'a> {
+    None,
+    Session,
+    Batch(&'a mut ResolvedBases),
+}
+
+impl BaseCache<'_> {
+    fn get(&mut self, catalog: &mut Catalog, key: (usize, u64), is_top: bool) -> Option<Resolved> {
+        match self {
+            Self::None => None,
+            Self::Session => catalog.delta_cache.get(key),
+            Self::Batch(bases) => {
+                let cached = bases.entries.get(&key).cloned()?;
+                if is_top {
+                    bases.finish_self(key);
+                } else {
+                    bases.consume_base(key);
+                }
+                Some(cached)
+            }
+        }
+    }
+
+    fn insert(&mut self, catalog: &mut Catalog, key: (usize, u64), value: &Resolved) {
+        match self {
+            Self::None => {}
+            Self::Session => catalog.delta_cache.insert(key, value),
+            Self::Batch(bases) => bases.insert(key, value),
+        }
+    }
+
+    fn mark_verified(&mut self, catalog: &mut Catalog, key: (usize, u64), oid: Oid) {
+        if let Self::Session = self {
+            catalog.delta_cache.mark_verified(key, oid);
         }
     }
 }
@@ -452,6 +926,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             stream_tip: false,
             cached_tip: None,
             loose_shards: None,
+            loose_blooms: None,
+            disable_loose_bloom: false,
             alternates,
             object_limit,
         }
@@ -485,23 +961,51 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if oid.kind() != db.kind {
             return Err(Error::Malformed("object ID for this repository"));
         }
-        let present = self.shards().contains(oid);
-        if present
-            && let Some(object) =
+        let shard_present = self.shards().contains(oid);
+        let check_loose = shard_present
+            && (self.disable_loose_bloom
+                || self
+                    .loose_blooms
+                    .as_ref()
+                    .is_none_or(|blooms| blooms.may_contain(oid)));
+        if check_loose {
+            bump_loose_probe();
+            if let Some(object) =
                 loose::read_bounded(&self.db.borrow().objects, oid, self.object_limit)?
-        {
-            super::bump_odb_object_read(object.kind);
-            return Ok(object);
+            {
+                super::bump_odb_object_read(object.kind);
+                return Ok(object);
+            }
+            if !self.disable_loose_bloom {
+                let objects = &self.db.borrow().objects;
+                self.loose_blooms
+                    .get_or_insert_with(LooseShardBloomCache::new)
+                    .populate_on_miss(objects, oid);
+            }
         }
         let result = self.read_packed(oid);
-        // A fetch can materialize a new shard during a session. Only a
-        // packed miss needs to recheck the previously absent directory.
-        if !present && matches!(&result, Err(Error::MissingObject(id)) if *id == oid) {
+        // A fetch or concurrent loose writer can materialize a new loose
+        // object or shard during a session. On a packed miss, fall back to
+        // direct loose read whenever the initial loose probe was skipped.
+        if !check_loose && matches!(&result, Err(Error::MissingObject(id)) if *id == oid) {
             let first = oid.as_bytes()[0];
             let objects = &self.db.borrow().objects;
-            if objects.lstat(&rgit_kernel::oid::hex_byte(first))?.is_some() {
-                self.loose_shards.get_or_insert_default().mark(first);
+            let should_probe = if !shard_present {
+                if objects.lstat(&rgit_kernel::oid::hex_byte(first))?.is_some() {
+                    self.loose_shards.get_or_insert_default().mark(first);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if should_probe {
+                bump_loose_probe();
                 if let Some(object) = loose::read_bounded(objects, oid, self.object_limit)? {
+                    if let Some(blooms) = &mut self.loose_blooms {
+                        blooms.record_present(oid);
+                    }
                     super::bump_odb_object_read(object.kind);
                     return Ok(object);
                 }
@@ -539,6 +1043,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         // Another process may already have installed a promised pack.
         self.catalog = None;
         self.loose_shards = None;
+        self.loose_blooms = None;
         let mut missing = BTreeSet::new();
         for oid in ids {
             if !self.contains_local(oid)? {
@@ -550,6 +1055,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         }
         self.catalog = None;
         self.loose_shards = None;
+        self.loose_blooms = None;
         Ok(())
     }
 
@@ -655,7 +1161,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             &mut catalog,
             slot,
             entry,
-            None,
+            BaseCache::None,
             None,
             self.object_limit,
         )
@@ -684,8 +1190,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if verify {
                 catalog.open_pack(slot)?.verify()?;
             }
-            let object =
-                Self::resolve_entry(Some(db), catalog, slot, entry, None, None, limit)?.object;
+            let object = Self::resolve_entry(
+                Some(db),
+                catalog,
+                slot,
+                entry,
+                BaseCache::Session,
+                None,
+                limit,
+            )?
+            .object;
             Ok(Arc::unwrap_or_clone(object))
         })
     }
@@ -707,6 +1221,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 // delta slots are all from the same refreshed catalog.
                 self.catalog = None;
                 self.loose_shards = None;
+                self.loose_blooms = None;
                 if reloads > 0 {
                     reloads -= 1;
                     continue;
@@ -721,7 +1236,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         catalog: &mut Catalog,
         mut slot: usize,
         mut entry: Entry,
-        mut cache: Option<&mut ResolvedBases>,
+        mut cache: BaseCache<'_>,
         mut first_record: Option<&CompressedRecord<'_>>,
         limit: usize,
     ) -> Result<Resolved, CatalogError> {
@@ -732,10 +1247,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             let key = (slot, entry.offset);
             let record = first_record.take();
             if record.is_none()
-                && let Some(cached) = cache
-                    .as_ref()
-                    .and_then(|cache| cache.entries.get(&key))
-                    .cloned()
+                && let Some(mut cached) = cache.get(catalog, key, deltas.is_empty())
             {
                 if cached.depth + deltas.len() > DELTA_LIMIT {
                     return Err(Error::Limit("delta depth").into());
@@ -743,11 +1255,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 if cached.delta_bytes + bytes > DELTA_BUDGET {
                     return Err(Error::Limit("delta chain instructions").into());
                 }
-                if let Some(cache) = &mut cache {
-                    if deltas.is_empty() {
-                        cache.finish_self(key);
-                    } else {
-                        cache.consume_base(key);
+                if deltas.is_empty() {
+                    if cached.object.data.len() > limit {
+                        return Err(Error::Limit("object size").into());
+                    }
+                    if let Some(oid) = entry.oid
+                        && cached.verified_oid != Some(oid)
+                    {
+                        loose::verify(oid, &cached.object)?;
+                        cached.verified_oid = Some(oid);
+                        cache.mark_verified(catalog, key, oid);
                     }
                 }
                 break cached;
@@ -772,10 +1289,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 if let Some(oid) = entry.oid {
                     loose::verify(oid, &object)?;
                 }
-                let resolved = Resolved::from(object);
-                if let Some(cache) = &mut cache {
-                    cache.insert(key, &resolved);
-                }
+                let resolved = Resolved::from_verified(object, entry.oid);
+                cache.insert(catalog, key, &resolved);
                 break resolved;
             }
             if deltas.len() == DELTA_LIMIT {
@@ -802,7 +1317,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     } else if let Some(db) = db
                         && let Some(object) = loose::read(&db.objects, base)?
                     {
-                        break object.into();
+                        break Resolved::from_verified(object, Some(base));
                     } else if db.is_some() {
                         (slot, entry) = catalog.lookup(base)?.ok_or(Error::MissingObject(base))?;
                     } else {
@@ -813,6 +1328,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         };
         let mut deltas = deltas.into_iter().rev().peekable();
         while let Some((key, id, delta)) = deltas.next() {
+            bump_delta_apply();
             let object = Object {
                 kind: resolved.object.kind,
                 data: pack::apply_delta_bounded(
@@ -832,10 +1348,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 object: Arc::new(object),
                 depth: resolved.depth + 1,
                 delta_bytes: resolved.delta_bytes + delta.len(),
+                verified_oid: id,
             };
-            if let Some(cache) = &mut cache {
-                cache.insert(key, &resolved);
-            }
+            cache.insert(catalog, key, &resolved);
         }
         Ok(resolved)
     }
@@ -1028,7 +1543,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         catalog,
                         slot,
                         entry,
-                        Some(&mut cache),
+                        BaseCache::Batch(&mut cache),
                         None,
                         OBJECT_LIMIT,
                     )?;
@@ -1158,7 +1673,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 catalog,
                 slot,
                 entry,
-                Some(&mut cache),
+                BaseCache::Batch(&mut cache),
                 Some(&record),
                 self.object_limit,
             )
@@ -1270,7 +1785,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 catalog,
                 slot,
                 entry,
-                Some(&mut bases),
+                BaseCache::Batch(&mut bases),
                 None,
                 OBJECT_LIMIT,
             )
@@ -1566,6 +2081,7 @@ struct Slot {
     idx_name: Vec<u8>,
     has_index: bool,
     index: Option<Arc<Index>>,
+    bloom: Option<OidBloom>,
     pack: Option<Pack>,
 }
 
@@ -1581,6 +2097,7 @@ struct Catalog {
     index_budget: usize,
     verified: bool,
     decode: Option<pack::DecodeBuffers>,
+    delta_cache: DeltaBaseCache,
 }
 
 impl Catalog {
@@ -1599,6 +2116,7 @@ impl Catalog {
                 idx_name: Vec::new(),
                 has_index: true,
                 index: Some(index),
+                bloom: None,
                 pack: Some(pack),
             }],
             probe_order: vec![0],
@@ -1607,6 +2125,7 @@ impl Catalog {
             index_budget: 0,
             verified: false,
             decode: None,
+            delta_cache: DeltaBaseCache::default(),
         })
     }
 
@@ -1694,6 +2213,7 @@ impl Catalog {
                 idx_name: name,
                 has_index,
                 index: None,
+                bloom: None,
                 pack: None,
             });
         }
@@ -1701,6 +2221,7 @@ impl Catalog {
             idx_name,
             has_index: true,
             index: None,
+            bloom: None,
             pack: None,
         }));
         if slots.len() > PACK_LIMIT {
@@ -1717,6 +2238,7 @@ impl Catalog {
             index_budget: INDEX_BUDGET,
             verified: false,
             decode: None,
+            delta_cache: DeltaBaseCache::default(),
         }))
     }
 
@@ -1796,19 +2318,37 @@ impl Catalog {
             }
             base += midx.names.len();
         }
+        let use_bloom = self.midx.is_empty() && self.slots.len() >= 2;
         for i in 0..self.probe_order.len() {
             let slot = self.probe_order[i];
             #[cfg(test)]
             {
                 self.probes += 1;
             }
-            if let Some(index) = self.index(slot)?
-                && let Some(entry) = index.find(oid)?
+            if use_bloom
+                && let Some(bloom) = &self.slots[slot].bloom
+                && !bloom.may_contain(oid)
             {
+                bump_pack_bloom_skip();
+                continue;
+            }
+            let found = if let Some(index) = self.index(slot)? {
+                bump_pack_idx_search();
+                index.find(oid)?
+            } else {
+                None
+            };
+            if let Some(entry) = found {
                 if i != 0 && self.midx.is_empty() {
                     self.probe_order[..=i].rotate_right(1);
                 }
                 return Ok(Some((slot, entry)));
+            }
+            if use_bloom
+                && self.slots[slot].bloom.is_none()
+                && let Some(index) = self.slots[slot].index.as_deref()
+            {
+                self.slots[slot].bloom = Some(OidBloom::from_pack_index(index, self.hash));
             }
         }
         Ok(None)
@@ -2143,6 +2683,90 @@ mod tests {
                 Err(Error::Malformed("pack signature"))
             ));
             assert!(reader.catalog.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delta_base_cache_enforces_lru_byte_and_entry_caps() {
+        reset_odb_perf_counters();
+        let mut cache = DeltaBaseCache::with_limits(1024, 3);
+        let make = |byte: u8, len: usize| {
+            Resolved::from_verified(
+                Object {
+                    kind: ObjectKind::Blob,
+                    data: vec![byte; len],
+                },
+                None,
+            )
+        };
+        cache.insert((0, 10), &make(1, 300));
+        cache.insert((0, 20), &make(2, 300));
+        cache.insert((0, 30), &make(3, 300));
+        assert_eq!(cache.bytes, 900);
+        assert_eq!(cache.entries.len(), 3);
+
+        // Touch (0, 10) so (0, 20) becomes LRU.
+        assert!(cache.get((0, 10)).is_some());
+        // Inserting 300 bytes exceeds both byte cap (1200 > 1024) and entry cap (3).
+        cache.insert((0, 40), &make(4, 300));
+        assert!(cache.bytes <= 1024);
+        assert!(cache.entries.len() <= 3);
+        assert!(cache.entries.contains_key(&(0, 10)));
+        assert!(!cache.entries.contains_key(&(0, 20)));
+        assert!(cache.entries.contains_key(&(0, 40)));
+
+        // Oversized entry (> max_bytes) is rejected without evicting existing entries.
+        let before = cache.bytes;
+        cache.insert((0, 50), &make(5, 2048));
+        assert_eq!(cache.bytes, before);
+        assert!(!cache.entries.contains_key(&(0, 50)));
+        assert!(odb_perf_counters().delta_cache_evictions >= 1);
+    }
+
+    #[test]
+    fn oid_bloom_has_zero_false_negatives_for_sha1_and_sha256() -> Result<(), Error> {
+        let mut state = 0x517c_c1b7_2722_0a95_u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let width = hash.byte_len();
+            let mut present = Vec::with_capacity(500);
+            let mut bloom = OidBloom::with_capacity(500, PACK_BLOOM_MAX_BYTES);
+            for _ in 0..500 {
+                let mut raw = [0u8; 32];
+                for chunk in raw[..width].chunks_mut(8) {
+                    let word = next_u64().to_le_bytes();
+                    chunk.copy_from_slice(&word[..chunk.len()]);
+                }
+                let oid = Oid::from_bytes(hash, &raw[..width])?;
+                bloom.insert_bytes(oid.as_bytes());
+                present.push(oid);
+            }
+            for oid in present {
+                assert!(bloom.may_contain(oid), "false negative for {oid:?}");
+            }
+            let mut false_positives = 0usize;
+            for _ in 0..2000 {
+                let mut raw = [0u8; 32];
+                for chunk in raw[..width].chunks_mut(8) {
+                    let word = next_u64().to_le_bytes();
+                    chunk.copy_from_slice(&word[..chunk.len()]);
+                }
+                let oid = Oid::from_bytes(hash, &raw[..width])?;
+                if bloom.may_contain(oid) {
+                    false_positives += 1;
+                }
+            }
+            // At ~16 bits/item with 2 probes, expected FP rate is ~1.4% (< 10%).
+            assert!(
+                false_positives < 200,
+                "unexpectedly high Bloom FP count: {false_positives}/2000"
+            );
         }
         Ok(())
     }
