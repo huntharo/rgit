@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -342,15 +342,19 @@ impl Endpoint {
         };
         let (mode, data) = match kind {
             Kind::File { .. } => {
-                let (file, observed) = self.anchor.open_read(relative)?;
+                let (mut file, observed) = self.anchor.open_read(relative)?;
                 let Kind::File { executable } = observed.kind else {
                     return Err(Error::UnsupportedCapability(
                         "standalone diff requires regular files or symlinks",
                     ));
                 };
                 let mut data = Vec::new();
-                file.take(MAX_FILE_BYTES + 1).read_to_end(&mut data)?;
-                if data.len() as u64 > MAX_FILE_BYTES {
+                if !crate::fsx::read_regular_into_bounded(
+                    &mut file,
+                    observed.len,
+                    MAX_FILE_BYTES,
+                    &mut data,
+                )? {
                     return Err(Error::UnsupportedCapability(
                         "standalone diff file exceeds 64 MiB",
                     ));

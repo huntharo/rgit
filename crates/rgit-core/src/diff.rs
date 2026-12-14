@@ -1,7 +1,7 @@
 //! Read-only index/tree/worktree comparisons and byte-preserving patches.
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
-use std::io::{Read, Write};
+use std::io::Write;
 
 use crate::diff_options::heading::{Heading, Headings};
 use crate::diff_options::{CheckPath, ContentDiff, DiffFilter, TextChanges};
@@ -686,7 +686,28 @@ impl Repository {
                         .map(EntryRef::to_index_entry),
                 )?;
                 worktree.enable_diff_warnings();
-                worktree.set_monitor(crate::fsmonitor::refresh(self, &git, view.fsmonitor()));
+                let verification = crate::status::Verification::read(self)?;
+                let trust = match verification {
+                    crate::status::Verification::StatCache => {
+                        let monitor = crate::fsmonitor::precise(self, &git, view.fsmonitor());
+                        let trust = crate::status::Trust::new(
+                            self,
+                            &view,
+                            monitor.as_ref(),
+                            worktree.ignorecase,
+                        )?;
+                        worktree.set_monitor(monitor.unwrap_or_default());
+                        Some(trust)
+                    }
+                    crate::status::Verification::Content => {
+                        worktree.set_monitor(crate::fsmonitor::refresh(
+                            self,
+                            &git,
+                            view.fsmonitor(),
+                        ));
+                        None
+                    }
+                };
                 let from_index = matches!(source, IndexToWorktree);
                 // Merge sorted baseline paths with borrowed index rows.
                 // Elide clean pairs on both sides, retaining copy sources
@@ -696,7 +717,10 @@ impl Repository {
                 let mut unstaged = Vec::new();
                 #[cfg(target_os = "macos")]
                 worktree.enable_apfs_cache(&git, view.modified());
-                let mut checks = ContentChecks::new(&view, paths.is_empty());
+                let mut dirs = trust
+                    .as_ref()
+                    .map(|_| crate::status::DirCache::new(&anchor));
+                let mut checks = ContentChecks::new(&view, paths.is_empty() && trust.is_none());
                 for (pos, entry) in view
                     .iter()
                     .enumerate()
@@ -733,7 +757,16 @@ impl Repository {
                         };
                     let change = match observed {
                         None | Some(GitlinkObservation::Replaced) => {
-                            checks.change(&mut worktree, pos, entry)?
+                            if entry.stage == 0
+                                && entry.mode != GITLINK
+                                && let (Some(trust), Some(dirs)) = (&trust, &mut dirs)
+                                && trust.unchanged(pos, &entry, dirs)
+                                && worktree.stat_trust_safe(entry)?
+                            {
+                                None
+                            } else {
+                                checks.change(&mut worktree, pos, entry)?
+                            }
                         }
                         Some(GitlinkObservation::Missing) => Some((b'D', None)),
                         Some(GitlinkObservation::Unpopulated) => None,
@@ -822,6 +855,7 @@ impl Repository {
                         working.push(entry.to_index_entry());
                     }
                 }
+                drop(dirs);
                 old.extend(baseline);
                 if from_index {
                     if request.similarity.copies_harder
@@ -1674,6 +1708,7 @@ enum Check {
         cacheable: bool,
     },
     Clean,
+    Missing,
     Changed(Version, Option<&'static str>),
     IndexCrlf(u32, crate::conversion::Conversion, Vec<u8>),
 }
@@ -1717,6 +1752,7 @@ impl<'a> ContentChecks<'a> {
         let row = &mut self.rows[position - self.start];
         let (version, warning) = match std::mem::replace(row, Ok(Check::Clean))? {
             Check::Clean => return Ok(None),
+            Check::Missing => return reader.classify(entry, None),
             Check::Serial(meta) => return reader.change_row(entry, meta),
             Check::Read { .. } => return reader.change_row(entry, None),
             Check::Changed(version, warning) => (version, warning),
@@ -1773,12 +1809,15 @@ impl<'a> ContentChecks<'a> {
             apfs: std::sync::Mutex::new(&mut reader.apfs),
         };
         let width = self.rows.len().div_ceil(self.workers);
+        let io_scope = crate::fsx::current_io_scope();
         std::thread::scope(|scope| {
             for (chunk, rows) in self.rows.chunks_mut(width).enumerate() {
                 let pass = &pass;
+                let io_scope = io_scope.clone();
                 let first = start + chunk * width;
                 // If spawning fails, Read slots fall back on the calling thread.
                 let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _io_guard = crate::fsx::enter_io_scope(io_scope);
                     #[cfg(unix)]
                     let mut dirs = crate::fsx::DirCache::new(pass.anchor);
                     let mut buffer = Vec::new();
@@ -1845,37 +1884,31 @@ impl ContentPass<'_> {
     ) -> Result<Check, Error> {
         let path = entry.path;
         #[cfg(unix)]
-        let (directory, leaf, meta) = if let Some(end) = path.iter().rposition(|&b| b == b'/') {
-            let Ok(parent) = dirs.get(&path[..end]) else {
+        let (directory, leaf) = if let Some(end) = path.iter().rposition(|&b| b == b'/') {
+            let Ok(parent) = dirs.get_held(&path[..end]) else {
                 return Ok(Check::Serial(None));
             };
-            let leaf = &path[end + 1..];
-            let meta = parent.lstat(leaf)?;
-            (parent, leaf, meta)
+            (parent, &path[end + 1..])
         } else {
-            (self.anchor.clone(), path, dirs.lstat(path)?)
+            (crate::fsx::HeldAnchor::Borrowed(self.anchor), path)
         };
         #[cfg(not(unix))]
-        let (directory, leaf, meta) = {
+        let (directory, leaf) = {
             if !crate::status::tracked_parents(self.anchor, path, |_| Ok(()))? {
                 return Ok(Check::Serial(None));
             }
-            (self.anchor.clone(), path, self.anchor.lstat(path)?)
+            (self.anchor, path)
         };
-        let Some(
-            meta @ Meta {
-                kind: Kind::File { .. },
-                ..
-            },
-        ) = meta
-        else {
-            return Ok(Check::Serial(meta));
+        crate::write::failpoint("inspect.before-leaf-open")?;
+        let (mut file, opened) = match directory.open_regular(leaf)? {
+            crate::fsx::OpenRegular::File(file, opened) => (file, opened),
+            crate::fsx::OpenRegular::Missing => return Ok(Check::Missing),
+            crate::fsx::OpenRegular::Other(meta) => return Ok(Check::Serial(Some(meta))),
         };
-        let (mut file, opened) = open_tracked(&directory, leaf, meta, false)?;
         #[cfg(target_os = "macos")]
         let before = before_read(&file, opened, cacheable)?;
         let mode = regular_mode(self.filemode, opened, entry.mode);
-        file.read_to_end(buffer)?;
+        crate::fsx::read_regular_into(&mut file, opened.len, buffer)?;
         let data = conversion.encoding.decode(std::mem::take(buffer))?;
         let hash = |bytes: &[u8]| hash_object(self.repo.object_hash(), ObjectKind::Blob, bytes);
         let (data, warning, id) = if !conversion.active() {
@@ -1980,6 +2013,7 @@ pub(crate) struct WorktreeRead<'a> {
 /// Directories whose attribute and ignore files are read on first use.
 struct LazyMetadata {
     ensured: std::collections::HashSet<Vec<u8>>,
+    last_ensured: Vec<u8>,
     /// Stage-zero `.gitattributes` rows, used when the worktree copy is absent.
     indexed_attributes: BTreeMap<Vec<u8>, IndexEntry>,
 }
@@ -2049,6 +2083,7 @@ impl<'a> WorktreeRead<'a> {
             apfs: None,
             lazy: Some(LazyMetadata {
                 ensured: std::collections::HashSet::new(),
+                last_ensured: Vec::new(),
                 indexed_attributes,
             }),
         })
@@ -2104,7 +2139,7 @@ impl<'a> WorktreeRead<'a> {
             return Ok(());
         };
         let directory = &path[..end];
-        if lazy.ensured.contains(directory) {
+        if lazy.last_ensured.as_slice() == directory || lazy.ensured.contains(directory) {
             return Ok(());
         }
         let mut read = Vec::new();
@@ -2123,7 +2158,7 @@ impl<'a> WorktreeRead<'a> {
                 if self.snapshot.is_scanned(ancestor) {
                     continue;
                 }
-                let Ok(handle) = dirs.get(ancestor) else {
+                let Ok(handle) = dirs.get_held(ancestor) else {
                     held = false;
                     break;
                 };
@@ -2153,6 +2188,8 @@ impl<'a> WorktreeRead<'a> {
         }
         if let Some(lazy) = &mut self.lazy {
             lazy.ensured.insert(directory.to_vec());
+            lazy.last_ensured.clear();
+            lazy.last_ensured.extend_from_slice(directory);
         }
         Ok(())
     }
@@ -2507,22 +2544,45 @@ impl<'a> WorktreeRead<'a> {
             }
             (self.anchor.clone(), path)
         };
-        let meta = match prefetched {
-            Some(meta) => Some(meta),
-            None => directory.lstat(leaf)?,
-        };
-        let Some(meta) = meta else {
-            return Ok(None);
+        enum LeafTarget {
+            Opened(std::fs::File, Meta),
+            Meta(Meta),
+        }
+        let mut leaf_failpoint_fired = false;
+        let target = if let Some(meta) = prefetched {
+            LeafTarget::Meta(meta)
+        } else if entry.mode == 0o120000 && self.symlinks {
+            let Some(meta) = directory.lstat(leaf)? else {
+                return Ok(None);
+            };
+            LeafTarget::Meta(meta)
+        } else {
+            crate::write::failpoint("inspect.before-leaf-open")?;
+            leaf_failpoint_fired = true;
+            match directory.open_regular(leaf)? {
+                crate::fsx::OpenRegular::File(file, opened) => LeafTarget::Opened(file, opened),
+                crate::fsx::OpenRegular::Missing => return Ok(None),
+                crate::fsx::OpenRegular::Other(meta) => LeafTarget::Meta(meta),
+            }
         };
         let changed = || Error::UnsupportedCapability("tracked path changed while opening");
         let mut stat = Stat::default();
         let mut warning = None;
         #[cfg(target_os = "macos")]
         let mut witness = None;
-        let (mode, data) = match meta.kind {
-            Kind::Dir => return Ok(None),
-            Kind::Symlink => {
-                crate::write::failpoint("inspect.before-leaf-open")?;
+        let (mode, data) = match target {
+            LeafTarget::Meta(Meta {
+                kind: Kind::Dir, ..
+            }) => return Ok(None),
+            LeafTarget::Meta(
+                meta @ Meta {
+                    kind: Kind::Symlink,
+                    ..
+                },
+            ) => {
+                if !leaf_failpoint_fired {
+                    crate::write::failpoint("inspect.before-leaf-open")?;
+                }
                 let target = directory.read_link(leaf)?;
                 if directory.lstat(leaf)? != Some(meta) {
                     return Err(changed());
@@ -2532,52 +2592,54 @@ impl<'a> WorktreeRead<'a> {
                 }
                 (0o120000, target)
             }
-            Kind::File { .. } => {
-                let (mut file, opened) = open_tracked(&directory, leaf, meta, refresh)?;
+            LeafTarget::Meta(Meta {
+                kind: Kind::Other, ..
+            }) => {
+                return Err(Error::UnsupportedCapability(
+                    "special tracked worktree file",
+                ));
+            }
+            LeafTarget::Opened(_, _)
+            | LeafTarget::Meta(Meta {
+                kind: Kind::File { .. },
+                ..
+            }) => {
+                let (mut file, opened) = match target {
+                    LeafTarget::Opened(file, opened) => (file, opened),
+                    LeafTarget::Meta(meta) => open_tracked(&directory, leaf, meta, refresh)?,
+                };
                 #[cfg(target_os = "macos")]
                 let before = before_read(&file, opened, cacheable)?;
                 let (mode, data) = if entry.mode == 0o120000 && !self.symlinks {
-                    let mut data = Vec::new();
-                    file.read_to_end(&mut data)?;
+                    let mut data = std::mem::take(&mut self.read_buffer);
+                    crate::fsx::read_regular_into(&mut file, opened.len, &mut data)?;
                     (0o120000, data)
                 } else {
                     let mode = regular_mode(self.filemode, opened, entry.mode);
                     #[cfg(target_os = "macos")]
                     let (data, issue) = if cacheable {
                         let mut data = std::mem::take(&mut self.read_buffer);
-                        file.read_to_end(&mut data)?;
+                        crate::fsx::read_regular_into(&mut file, opened.len, &mut data)?;
                         (data, None)
                     } else {
-                        self.convert(&mut file, entry)?
+                        self.convert(&mut file, opened.len, entry)?
                     };
                     #[cfg(not(target_os = "macos"))]
-                    let (data, issue) = self.convert(&mut file, entry)?;
+                    let (data, issue) = self.convert(&mut file, opened.len, entry)?;
                     warning = issue;
                     (mode, data)
                 };
                 if refresh {
-                    if directory.lstat(leaf)? != Some(meta) {
+                    if directory.lstat(leaf)? != Some(opened) {
                         return Err(changed());
                     }
-                    stat = refresh_stat(meta);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::MetadataExt;
-                        let metadata = file.metadata()?;
-                        stat.uid = metadata.uid();
-                        stat.gid = metadata.gid();
-                    }
+                    stat = refresh_stat(opened);
                 }
                 #[cfg(target_os = "macos")]
                 if let Some(before) = before {
                     witness = Some((file, before));
                 }
                 (mode, data)
-            }
-            Kind::Other => {
-                return Err(Error::UnsupportedCapability(
-                    "special tracked worktree file",
-                ));
             }
         };
         let id = hash_object(self.repo.object_hash(), ObjectKind::Blob, &data)?;
@@ -2602,7 +2664,7 @@ impl<'a> WorktreeRead<'a> {
         let parent = &path[..end];
         #[cfg(unix)]
         let resolved = match &mut self.dirs {
-            Some(dirs) => dirs.get(parent),
+            Some(dirs) => dirs.get_held(parent).map(|held| (*held).clone()),
             None => self.anchor.sub(parent),
         };
         #[cfg(not(unix))]
@@ -2621,13 +2683,14 @@ impl<'a> WorktreeRead<'a> {
 
     fn convert(
         &mut self,
-        mut file: impl Read,
+        file: &mut std::fs::File,
+        expected_len: u64,
         entry: EntryRef<'_>,
     ) -> Result<(Vec<u8>, Option<&'static str>), Error> {
         let attrs = self.snapshot.attributes(entry.path)?;
         let conversion = crate::conversion::Conversion::new(self.conversion, &attrs)?;
         let mut data = std::mem::take(&mut self.read_buffer);
-        file.read_to_end(&mut data)?;
+        crate::fsx::read_regular_into(file, expected_len, &mut data)?;
         let filtered = crate::filter::clean(
             &self.repo.inner,
             attrs.get(b"filter".as_slice()),
@@ -2677,9 +2740,12 @@ fn refresh_stat(meta: Meta) -> Stat {
         size: meta.len as u32,
         ..Stat::default()
     };
-    if cfg!(unix) {
+    #[cfg(unix)]
+    {
         stat.dev = meta.id.volume as u32;
         stat.ino = meta.id.index as u32;
+        stat.uid = meta.uid;
+        stat.gid = meta.gid;
     }
     stat
 }

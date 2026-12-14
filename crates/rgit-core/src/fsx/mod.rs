@@ -27,7 +27,7 @@ use portable as backend;
 #[cfg(unix)]
 use unix as backend;
 #[cfg(unix)]
-pub(crate) use unix::DirCache;
+pub(crate) use unix::{DirCache, HeldAnchor};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -113,6 +113,131 @@ pub(crate) struct Meta {
     /// Creation time does not change when content is edited in place, so no
     /// check may rely on this field to detect such an edit.
     pub(crate) ctime: (i64, u32),
+    #[cfg(unix)]
+    pub(crate) uid: u32,
+    #[cfg(unix)]
+    pub(crate) gid: u32,
+}
+
+/// Outcome of opening a leaf directly for regular-file inspection without a
+/// separate pre-open `lstat`.
+pub(crate) enum OpenRegular {
+    /// Opened regular file plus metadata observed from the open descriptor.
+    File(File, Meta),
+    /// Entry does not exist.
+    Missing,
+    /// Non-regular entry (directory, symlink, FIFO, socket, device) with its
+    /// no-follow metadata.
+    Other(Meta),
+}
+
+/// Deterministic operation counts observed within a single [`measure_io`] scope
+/// (including any scoped worker threads that inherit the scope).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IoCounts {
+    pub(crate) dir_opens: usize,
+    pub(crate) lstats: usize,
+    pub(crate) file_opens: usize,
+    pub(crate) file_reads: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct IoScope {
+    dir_opens: std::sync::atomic::AtomicUsize,
+    lstats: std::sync::atomic::AtomicUsize,
+    file_opens: std::sync::atomic::AtomicUsize,
+    file_reads: std::sync::atomic::AtomicUsize,
+}
+
+static ACTIVE_IO_SCOPES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static CURRENT_IO_SCOPE: std::cell::RefCell<Option<Arc<IoScope>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct IoScopeGuard {
+    previous: Option<Arc<IoScope>>,
+    active: bool,
+}
+
+impl Drop for IoScopeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            CURRENT_IO_SCOPE.with(|slot| {
+                *slot.borrow_mut() = self.previous.take();
+            });
+            ACTIVE_IO_SCOPES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) fn current_io_scope() -> Option<Arc<IoScope>> {
+    if ACTIVE_IO_SCOPES.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return None;
+    }
+    CURRENT_IO_SCOPE.with(|slot| slot.borrow().clone())
+}
+
+pub(crate) fn enter_io_scope(scope: Option<Arc<IoScope>>) -> IoScopeGuard {
+    let Some(scope) = scope else {
+        return IoScopeGuard {
+            previous: None,
+            active: false,
+        };
+    };
+    ACTIVE_IO_SCOPES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let previous = CURRENT_IO_SCOPE.with(|slot| slot.borrow_mut().replace(scope));
+    IoScopeGuard {
+        previous,
+        active: true,
+    }
+}
+
+pub(crate) fn measure_io<T>(run: impl FnOnce() -> T) -> (T, IoCounts) {
+    let scope = Arc::new(IoScope::default());
+    let guard = enter_io_scope(Some(Arc::clone(&scope)));
+    let result = run();
+    drop(guard);
+    let counts = IoCounts {
+        dir_opens: scope.dir_opens.load(std::sync::atomic::Ordering::Relaxed),
+        lstats: scope.lstats.load(std::sync::atomic::Ordering::Relaxed),
+        file_opens: scope.file_opens.load(std::sync::atomic::Ordering::Relaxed),
+        file_reads: scope.file_reads.load(std::sync::atomic::Ordering::Relaxed),
+    };
+    (result, counts)
+}
+
+#[inline]
+fn record_io(select: impl FnOnce(&IoScope) -> &std::sync::atomic::AtomicUsize) {
+    if ACTIVE_IO_SCOPES.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    CURRENT_IO_SCOPE.with(|slot| {
+        if let Some(scope) = slot.borrow().as_ref() {
+            select(scope).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+}
+
+#[inline]
+pub(super) fn record_lstat() {
+    record_io(|scope| &scope.lstats);
+}
+
+#[inline]
+fn record_dir_open() {
+    record_io(|scope| &scope.dir_opens);
+}
+
+#[inline]
+fn record_file_open() {
+    record_io(|scope| &scope.file_opens);
+}
+
+#[inline]
+fn record_file_read() {
+    record_io(|scope| &scope.file_reads);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -178,6 +303,7 @@ impl Anchor {
     pub(crate) fn sub(&self, rel: &[u8]) -> Result<Self, Error> {
         #[cfg(all(feature = "failpoints", debug_assertions))]
         observe_io("sub", 1);
+        record_dir_open();
         Ok(Self {
             root: self.root,
             inner: Arc::new(self.inner.sub(rel)?),
@@ -216,6 +342,7 @@ impl Anchor {
     pub(crate) fn lstat(&self, rel: &[u8]) -> Result<Option<Meta>, Error> {
         #[cfg(all(feature = "failpoints", debug_assertions))]
         observe_io("lstat", 1);
+        record_lstat();
         self.inner.lstat(rel)
     }
 
@@ -225,7 +352,19 @@ impl Anchor {
     pub(crate) fn open_read(&self, rel: &[u8]) -> Result<(File, Meta), Error> {
         #[cfg(all(feature = "failpoints", debug_assertions))]
         observe_io("open_read", 1);
+        record_file_open();
         self.inner.open_read(rel)
+    }
+
+    /// Open a regular file for reading without a separate pre-open `lstat`.
+    /// Final component is never followed and FIFOs never block. Non-regular
+    /// entries and missing paths are classified cleanly without leaking an
+    /// open descriptor.
+    pub(crate) fn open_regular(&self, rel: &[u8]) -> Result<OpenRegular, Error> {
+        #[cfg(all(feature = "failpoints", debug_assertions))]
+        observe_io("open_read", 1);
+        record_file_open();
+        self.inner.open_regular(rel)
     }
 
     pub(crate) fn read_link(&self, rel: &[u8]) -> Result<Vec<u8>, Error> {
@@ -388,6 +527,125 @@ pub(crate) fn file_id(file: &File) -> Result<FileId, Error> {
     backend::file_id(file)
 }
 
+/// Read an open regular file whose `fstat` length was `expected_len` into
+/// `buf`, reusing `buf`'s allocation.
+///
+/// For files up to 64 MiB, requests `expected_len + 1` bytes in one `read()`
+/// call so unchanged regular files complete in 1 syscall instead of the 2
+/// syscalls (`read(len)` + `read() == 0`) performed by `File::read_to_end`.
+/// Short reads, concurrent truncations, and concurrent growth all drain to
+/// true EOF.
+pub(crate) fn read_regular_into(
+    file: &mut File,
+    expected_len: u64,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    use std::io::Read;
+
+    // Stay well below Linux's MAX_RW_COUNT (0x7fff_f000) and avoid large
+    // upfront reservations on huge files.
+    const MAX_SINGLE_READ: u64 = 64 * 1024 * 1024;
+
+    buf.clear();
+    if expected_len > MAX_SINGLE_READ {
+        return read_to_eof(file, buf, None);
+    }
+    let expected = expected_len as usize;
+    let probe = expected + 1;
+    buf.resize(probe, 0);
+    let n = loop {
+        record_file_read();
+        match file.read(&mut buf[..probe]) {
+            Ok(n) => break n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                buf.clear();
+                return Err(err);
+            }
+        }
+    };
+    if n == expected || n == 0 {
+        buf.truncate(n);
+        return Ok(());
+    }
+    buf.truncate(n);
+    read_to_eof(file, buf, None)
+}
+
+/// Like [`read_regular_into`], but stops and returns `Ok(false)` if the file
+/// exceeds `max_bytes`.
+pub(crate) fn read_regular_into_bounded(
+    file: &mut File,
+    expected_len: u64,
+    max_bytes: u64,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    use std::io::Read;
+
+    buf.clear();
+    if expected_len > max_bytes {
+        return Ok(false);
+    }
+    let max_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX - 1);
+    let expected = expected_len as usize;
+    let probe = expected.saturating_add(1).min(max_usize.saturating_add(1));
+    buf.resize(probe, 0);
+    let n = loop {
+        record_file_read();
+        match file.read(&mut buf[..probe]) {
+            Ok(n) => break n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                buf.clear();
+                return Err(err);
+            }
+        }
+    };
+    if n > max_usize {
+        buf.clear();
+        return Ok(false);
+    }
+    if n == expected || n == 0 {
+        buf.truncate(n);
+        return Ok(true);
+    }
+    buf.truncate(n);
+    read_to_eof(file, buf, Some(max_usize))?;
+    if buf.len() > max_usize {
+        buf.clear();
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn read_to_eof(
+    file: &mut File,
+    buf: &mut Vec<u8>,
+    max_bytes: Option<usize>,
+) -> std::io::Result<()> {
+    use std::io::Read;
+
+    let mut chunk = [0u8; 8192];
+    loop {
+        let limit = match max_bytes {
+            Some(max) => {
+                if buf.len() > max {
+                    return Ok(());
+                }
+                chunk.len().min(max - buf.len() + 1)
+            }
+            None => chunk.len(),
+        };
+        record_file_read();
+        match file.read(&mut chunk[..limit]) {
+            Ok(0) => return Ok(()),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Delete exactly the held Windows lock file, even if its parent moved.
 #[cfg(windows)]
 pub(crate) fn delete_lock(file: &File) -> Result<(), Error> {
@@ -401,4 +659,75 @@ pub(crate) fn delete_lock(file: &File) -> Result<(), Error> {
 ))]
 pub(crate) fn try_clone_file_data(source: &File, destination: &File) -> Result<bool, Error> {
     unix::try_clone_file_data(source, destination)
+}
+
+#[cfg(test)]
+mod read_regular_tests {
+    use super::*;
+    use std::io::Seek;
+
+    #[test]
+    fn read_regular_into_handles_exact_empty_growth_and_truncation() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sample");
+        let mut buf = Vec::new();
+
+        // Empty file: completes in 1 read syscall.
+        std::fs::write(&path, b"")?;
+        let mut file = File::open(&path)?;
+        let (res, counts) = measure_io(|| read_regular_into(&mut file, 0, &mut buf));
+        res?;
+        assert!(buf.is_empty());
+        assert_eq!(counts.file_reads, 1);
+
+        // Exact-size regular file: completes in 1 read syscall.
+        let payload = b"hello regular file\n".repeat(200);
+        std::fs::write(&path, &payload)?;
+        let mut file = File::open(&path)?;
+        let (res, counts) =
+            measure_io(|| read_regular_into(&mut file, payload.len() as u64, &mut buf));
+        res?;
+        assert_eq!(buf, payload);
+        assert_eq!(counts.file_reads, 1);
+        let cap_before = buf.capacity();
+
+        // Reuses buffer capacity across subsequent same-or-smaller reads.
+        let small = b"tiny";
+        std::fs::write(&path, small)?;
+        let mut file = File::open(&path)?;
+        let (res, counts) =
+            measure_io(|| read_regular_into(&mut file, small.len() as u64, &mut buf));
+        res?;
+        assert_eq!(buf, small);
+        assert_eq!(counts.file_reads, 1);
+        assert_eq!(buf.capacity(), cap_before);
+
+        // Simulated concurrent growth (expected_len < actual len): drains to EOF.
+        std::fs::write(&path, &payload)?;
+        let mut file = File::open(&path)?;
+        read_regular_into(&mut file, 10, &mut buf)?;
+        assert_eq!(buf, payload);
+
+        // Simulated concurrent growth from empty (expected_len == 0, actual > 0).
+        file.rewind()?;
+        read_regular_into(&mut file, 0, &mut buf)?;
+        assert_eq!(buf, payload);
+
+        // Simulated concurrent truncation (expected_len > actual len).
+        std::fs::write(&path, b"short")?;
+        let mut file = File::open(&path)?;
+        read_regular_into(&mut file, 1024, &mut buf)?;
+        assert_eq!(buf, b"short");
+
+        // Bounded helper rejects files exceeding max_bytes (both static and grown).
+        std::fs::write(&path, b"0123456789")?;
+        let mut file = File::open(&path)?;
+        assert!(read_regular_into_bounded(&mut file, 10, 10, &mut buf)?);
+        assert_eq!(buf, b"0123456789");
+        file.rewind()?;
+        assert!(!read_regular_into_bounded(&mut file, 10, 9, &mut buf)?);
+        file.rewind()?;
+        assert!(!read_regular_into_bounded(&mut file, 4, 9, &mut buf)?);
+        Ok(())
+    }
 }

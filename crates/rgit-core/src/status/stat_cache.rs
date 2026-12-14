@@ -113,6 +113,8 @@ pub(crate) struct DirCache<'a> {
 }
 
 impl<'a> DirCache<'a> {
+    const LIMIT: usize = 12;
+
     pub(crate) fn new(root: &'a Anchor) -> Self {
         Self {
             root,
@@ -138,6 +140,9 @@ impl<'a> DirCache<'a> {
         let start = self.held.last().map_or(0, |(path, _)| path.len() + 1);
         if start <= directory.len() {
             for component in directory[start..].split(|&byte| byte == b'/') {
+                if self.held.len() >= Self::LIMIT {
+                    return Err(Error::UnsupportedCapability("directory cache depth"));
+                }
                 let next = self
                     .held
                     .last()
@@ -156,6 +161,37 @@ impl<'a> DirCache<'a> {
             Some(end) => (&path[..end], &path[end + 1..]),
             None => (&path[..0], path),
         };
-        self.get(directory)?.lstat(leaf)
+        match self.get(directory) {
+            Ok(parent) => parent.lstat(leaf),
+            Err(Error::UnsupportedCapability("directory cache depth")) => {
+                // Beyond the descriptor cap, resolve the remaining suffix from
+                // the deepest held prefix without retaining extra descriptors.
+                if let Some((prefix, handle)) = self.held.last()
+                    && path.starts_with(prefix)
+                    && path.get(prefix.len()) == Some(&b'/')
+                {
+                    handle.lstat(&path[prefix.len() + 1..])
+                } else {
+                    self.root.lstat(path)
+                }
+            }
+            Err(Error::Io(error)) if is_emfile(&error) => {
+                self.held.clear();
+                self.root.lstat(path)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn is_emfile(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(rustix::io::Errno::MFILE.raw_os_error())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
     }
 }

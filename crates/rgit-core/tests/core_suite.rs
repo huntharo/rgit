@@ -21,6 +21,7 @@ mod init_add;
 mod init_add_failpoints;
 mod reftable_interop;
 mod reftable_lifecycle;
+mod status_diff_syscall_perf;
 mod store_conformance;
 mod symlinks_false;
 mod wave26_28_mbt;

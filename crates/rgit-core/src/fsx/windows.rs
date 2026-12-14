@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use rgit_fs_win::{Directory, Open, RenameMode, RenameSource};
 
-use super::{FileId, Kind, Meta};
+use super::{FileId, Kind, Meta, OpenRegular};
 use crate::Error;
 
 pub(crate) const HARDENING: super::Hardening = super::Hardening::Anchored;
@@ -193,6 +193,44 @@ impl Dir {
         let (file, metadata) = self.open_observation(rel)?;
         require_regular(metadata.kind)?;
         Ok((file, metadata))
+    }
+
+    pub(crate) fn open_regular(&self, rel: &[u8]) -> Result<OpenRegular, Error> {
+        let parent = match self.parent(rel) {
+            Ok(parent) => parent,
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(OpenRegular::Missing);
+            }
+            Err(error) => return Err(error),
+        };
+        match parent.open(Open::Read) {
+            Ok((file, _)) => {
+                let metadata = meta(&file)?;
+                if matches!(metadata.kind, Kind::File { .. }) {
+                    Ok(OpenRegular::File(file, metadata))
+                } else {
+                    Ok(OpenRegular::Other(metadata))
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(OpenRegular::Missing),
+            Err(error) => {
+                super::record_lstat();
+                match parent.open(Open::Metadata) {
+                    Ok((file, _)) => {
+                        let metadata = meta(&file)?;
+                        if matches!(metadata.kind, Kind::File { .. }) {
+                            Err(error.into())
+                        } else {
+                            Ok(OpenRegular::Other(metadata))
+                        }
+                    }
+                    Err(stat_error) if stat_error.kind() == io::ErrorKind::NotFound => {
+                        Ok(OpenRegular::Missing)
+                    }
+                    Err(_) => Err(error.into()),
+                }
+            }
+        }
     }
 
     pub(crate) fn read_link(&self, rel: &[u8]) -> Result<Vec<u8>, Error> {
