@@ -43,7 +43,7 @@ fn observe_io(operation: &str, work: usize) {
 #[inline(always)]
 fn observe_io(_operation: &str, _work: usize) {}
 
-fn failpoint_active() -> bool {
+pub(super) fn failpoint_active() -> bool {
     #[cfg(all(feature = "failpoints", debug_assertions))]
     {
         std::env::var_os("RGIT_FAILPOINT").is_some()

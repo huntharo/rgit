@@ -84,6 +84,13 @@ impl<'a> WorktreeDirs<'a> {
         }
         #[cfg(not(unix))]
         {
+            // Under active failpoints (e.g. `add.before-leaf-open:pause` in
+            // adversarial ancestor-swap tests), do not retain child directory
+            // handles on Windows because NTFS denies renaming an ancestor
+            // directory (`ERROR_ACCESS_DENIED`) while a descendant handle is open.
+            if super::object::failpoint_active() {
+                return self.root.sub(dir);
+            }
             if let Some(index) = self
                 .cache
                 .iter()
