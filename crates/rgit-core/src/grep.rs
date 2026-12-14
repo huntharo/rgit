@@ -1527,7 +1527,7 @@ fn word_end(line: &[u8], offset: usize) -> bool {
 pub(crate) enum Pattern {
     Fixed {
         needle: Vec<u8>,
-        finder: bstr::Finder<'static>,
+        finder: Box<bstr::Finder<'static>>,
     },
     Extended(extended::Regex),
     Basic {
@@ -1568,7 +1568,7 @@ impl Pattern {
         let normalize = |b: u8| if fold { b.to_ascii_lowercase() } else { b };
         if fixed || !raw.iter().any(|byte| b".*^$[\\".contains(byte)) {
             let needle: Vec<u8> = raw.iter().copied().map(normalize).collect();
-            let finder = bstr::Finder::new(&needle).into_owned();
+            let finder = Box::new(bstr::Finder::new(&needle).into_owned());
             return Ok(Self::Fixed { needle, finder });
         }
         if raw.len() > 4096 {
