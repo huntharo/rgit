@@ -295,3 +295,187 @@ fn packed_commit_rejects_damaged_records_and_truncation() -> Result {
     measured(root, &["commit", "--allow-empty", "-m", "valid"]);
     Ok(())
 }
+
+/// A pair of branches touches two files among many unchanged directories.
+/// A different tree in every directory of the grandparent makes a full
+/// history walk observable even when the current snapshot is unchanged.
+fn incremental_work(dirs: usize) -> Result<BTreeMap<String, HotpathCounters>> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    git(root, &["init", "-b", "main"])?;
+    for i in 0..dirs {
+        let dir = root.join(format!("d{i}"));
+        fs::create_dir(&dir)?;
+        for j in 0..11 {
+            fs::write(dir.join(format!("f{j}")), format!("old {i} {j}\n"))?;
+        }
+    }
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-m", "old"])?;
+    for i in 0..dirs {
+        fs::write(root.join(format!("d{i}/f0")), format!("base {i}\n"))?;
+    }
+    git(root, &["commit", "-am", "base"])?;
+    git(root, &["repack", "-ad"])?;
+    git(root, &["branch", "topic"])?;
+    let remote = tempfile::tempdir()?;
+    let url = remote.path().to_str().ok_or("non-UTF8 path")?;
+    git(root, &["clone", "--bare", ".", url])?;
+    // clone packs its initial refs. A subsequent push leaves a loose head.
+    git(remote.path(), &["branch", "previous", "main"])?;
+    let reader = tempfile::tempdir()?;
+    git(reader.path(), &["clone", url, "."])?;
+    let mut counts = BTreeMap::new();
+    let mut run = |repo: &Path, args: &[&str]| {
+        counts.insert(args[0].to_owned(), measured(repo, args).0);
+    };
+    fs::write(root.join("d0/f0"), "ours\n")?;
+    run(root, &["add", "-A", "-f"]);
+    run(root, &["commit", "-m", "ours"]);
+    run(root, &["push", url, "HEAD:refs/heads/next"]);
+    git(remote.path(), &["fsck", "--strict"])?;
+    run(reader.path(), &["pull", "--ff-only", "origin", "next"]);
+    assert_eq!(fs::read(reader.path().join("d0/f0"))?, b"ours\n");
+    git(root, &["checkout", "-q", "topic"])?;
+    fs::write(root.join("d1/f0"), "theirs\n")?;
+    git(root, &["commit", "-am", "theirs"])?;
+    // Now the only advertised commit is a sibling, one edge beyond the
+    // fork. Holding an unrelated writer's lock must leave it untouched.
+    git(remote.path(), &["branch", "-D", "previous"])?;
+    git(
+        remote.path(),
+        &["update-ref", "refs/heads/main", "refs/heads/next"],
+    )?;
+    let lock = remote.path().join("refs/heads/main.lock");
+    fs::write(&lock, "another writer")?;
+    let (sibling, _) = measured(root, &["push", url, "topic"]);
+    assert!(sibling.odb_tree_reads <= dirs + 10, "{sibling:?}");
+    assert_eq!(fs::read(&lock)?, b"another writer");
+    fs::remove_file(lock)?;
+    git(remote.path(), &["fsck", "--strict"])?;
+    run(root, &["merge", "--no-ff", "--no-commit", "main"]);
+    assert_eq!(fs::read(root.join("d0/f0"))?, b"ours\n");
+    assert_eq!(fs::read(root.join("d1/f0"))?, b"theirs\n");
+    assert_eq!(git(root, &["ls-files", "-u"])?.stdout, b"");
+    git(root, &["fsck", "--strict"])?;
+    Ok(counts)
+}
+
+#[test]
+fn incremental_write_and_transfer_budgets() -> Result {
+    let mut prior = BTreeMap::new();
+    for dirs in [10, 100] {
+        let counts = incremental_work(dirs)?;
+        let n = 11 * dirs;
+        assert_eq!(counts["add"].add_candidates, n);
+        assert_eq!(counts["commit"].tree_builds, 2);
+        assert_eq!(counts["commit"].tree_writes, 2);
+        assert!(counts["commit"].odb_blob_reads >= n - 1);
+        assert!(counts["merge"].odb_tree_reads <= dirs + 12, "{counts:?}");
+        assert_eq!(counts["merge"].tree_builds, 2);
+        assert!(counts["merge"].tree_writes <= 2, "{counts:?}");
+        assert!(counts["push"].odb_tree_reads <= dirs + 10, "{counts:?}");
+        for (key, c) in counts {
+            let work = c.object_reads + c.pack_record_reads + c.add_candidates + c.tree_builds;
+            eprintln!("{key} {dirs} directories, {work} operations {c:?}");
+            assert!(work > 0 && work <= n * 10 + 128, "{key} {c:?}");
+            assert!(c.odb_opens < 40 && c.pack_catalog_opens < 32, "{key} {c:?}");
+            if let Some(small) = prior.insert(key.clone(), work) {
+                assert!(work <= small * 14, "{key} {small} -> {work}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Measure a fresh process for each command. Repeated large blobs keep
+/// the physical pack tiny but expose checkout plans retaining every copy.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn large_tree_process_memory_is_bounded() -> Result {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    git(root, &["init", "-b", "main", "--object-format=sha256"])?;
+    fs::write(root.join("pad"), vec![b'x'; 1024 * 1024])?;
+    for i in 1..96 {
+        fs::hard_link(root.join("pad"), root.join(format!("pad{i}")))?;
+    }
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-m", "base"])?;
+    git(root, &["branch", "topic"])?;
+    git(root, &["repack", "-ad"])?;
+    let remote = tempfile::tempdir()?;
+    let url = remote.path().to_str().ok_or("non-UTF8 path")?;
+    git(root, &["clone", "--bare", ".", url])?;
+    let run = |args: &[&str]| -> Result {
+        let output = std::process::Command::new("python3")
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", root.join("no-config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .args(["-c", r#"import resource, subprocess, sys
+subprocess.run(sys.argv[1:], check=True, stdout=subprocess.DEVNULL)
+print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // (1024 if sys.platform == 'darwin' else 1))"#])
+            .arg(env!("CARGO_BIN_EXE_rgit"))
+            .args(args)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let kib = std::str::from_utf8(&output.stdout)?.trim().parse::<u64>()?;
+        eprintln!("{args:?} peak {kib} KiB");
+        assert!(kib > 0 && kib < 96 * 1024, "{args:?} peak {kib} KiB");
+        Ok(())
+    };
+    fs::write(root.join("ours"), "ours\n")?;
+    run(&["add", "-A"])?;
+    run(&["commit", "-m", "ours"])?;
+    run(&["push", url, "main"])?;
+    git(root, &["checkout", "-q", "topic"])?;
+    run(&["pull", "--ff-only", url, "main"])?;
+    assert_eq!(fs::read(root.join("ours"))?, b"ours\n");
+    assert_eq!(fs::read(root.join("pad95"))?, vec![b'x'; 1024 * 1024]);
+    git(root, &["reset", "--hard", "HEAD~1"])?;
+    fs::write(root.join("theirs"), "theirs\n")?;
+    git(root, &["add", "theirs"])?;
+    git(root, &["commit", "-m", "theirs"])?;
+    run(&["merge", "--no-ff", "--no-commit", "main"])?;
+    assert_eq!(fs::read(root.join("ours"))?, b"ours\n");
+    assert_eq!(fs::read(root.join("pad95"))?, vec![b'x'; 1024 * 1024]);
+    git(root, &["fsck", "--strict"])?;
+    Ok(())
+}
+
+#[test]
+fn parallel_add_respects_required_driver_overrides() -> Result {
+    use crate::support::rgit_subprocess;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    git(root, &["init", "-b", "main"])?;
+    fs::write(root.join(".gitattributes"), "*.dat filter=fixture\n")?;
+    for dir in 0..8 {
+        let sub = root.join(dir.to_string());
+        fs::create_dir(&sub)?;
+        for file in 0..65 {
+            fs::write(sub.join(format!("{file}.dat")), "raw\n")?;
+        }
+    }
+    let add = rgit_subprocess(root, &["add", "-A"])?;
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    assert_eq!(git(root, &["show", ":7/64.dat"])?.stdout, b"raw\n");
+    let index = fs::read(root.join(".git/index"))?;
+    fs::write(root.join("7/64.dat"), "updated\n")?;
+    let reject = rgit_subprocess(root, &["-c", "filter.fixture.required=true", "add", "-A"])?;
+    assert!(!reject.status.success());
+    assert_eq!(fs::read(root.join(".git/index"))?, index);
+    Ok(())
+}
