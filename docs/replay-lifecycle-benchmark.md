@@ -14,6 +14,22 @@ python3 -m unittest discover -s scripts -p 'test_replay_lifecycle_bench.py' -v
 bench=scripts/replay_lifecycle_bench.py
 ```
 
+## Bound the run
+
+Each command, including Git fixture setup and streaming helpers, has a
+120-second deadline. Use `--command-timeout 60` to change it and
+`--total-timeout 900` to limit the remaining time available to all commands.
+On timeout the runner stops the process group on POSIX, exits nonzero and
+records `timed_out`, the command, scope and allotted seconds in the report.
+The portable fallback terminates the child and reports unavailable CPU and
+RSS as null when the OS lacks per-child usage accounting.
+
+Replay accepts `--max-wall-ratio 8` and `--max-cpu-ratio 6` independently.
+Each completed pair is checked immediately against the requested multiple
+of C Git's time. A budget failure preserves the triggering pair and exits
+nonzero. CPU budgets require Unix `wait4`. For short commands on shared
+runners, use the repeated release comparison in the offline test suite.
+
 ## Select the history
 
 Each public run downloads a fresh mirror. The [manifest](../scripts/replay_corpus.json)

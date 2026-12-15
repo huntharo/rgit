@@ -10,6 +10,10 @@ python3 scripts/bench_rgit_vs_git.py --repo . --json .local/benchmarks/rgit-rele
 python3 scripts/bench_rgit_vs_git.py --repo /path/to/large/repository --blame-path README.md
 ```
 
+Every spawned command has a 120-second timeout. Set `--command-timeout`
+and optionally `--total-timeout` in seconds. Pass `--json` to keep the
+timeout details in JSON and a sibling Markdown file on failure.
+
 The harness requires Python 3.11 or later on Unix. Use
 `--rgit target/debug/rgit --quick` to smoke-test the harness with one
 sample per phase. The default takes three samples. `--operations` selects

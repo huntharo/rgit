@@ -2,6 +2,7 @@
 """Compare Git implementations on isolated, reproducible local fixtures."""
 
 import argparse
+import bench_commands as commands
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -49,20 +50,15 @@ def isolated_env(root):
 
 
 def git(args, env, cwd=None):
-    return subprocess.check_output([args[0], *map(str, args[1:])], env=env, cwd=cwd)
+    return commands.check_output([args[0], *map(str, args[1:])], env=env, cwd=cwd)
 
 
 def measure(argv, env, stdout=subprocess.DEVNULL):
     with tempfile.TemporaryFile() as diagnostics:
         started = time.perf_counter()
-        with subprocess.Popen(argv, env=env, stdout=stdout, stderr=diagnostics,
+        with commands.process(argv, env=env, stdout=stdout, stderr=diagnostics,
                               stdin=subprocess.DEVNULL) as child:
-            try:
-                _, status, usage = os.wait4(child.pid, 0)
-            except BaseException:
-                child.kill()
-                raise
-            child.returncode = os.waitstatus_to_exitcode(status)
+            usage = commands.wait_usage(child)
             elapsed = time.perf_counter() - started
         diagnostics.seek(0)
         stderr = diagnostics.read().decode("utf-8", "replace")
@@ -70,9 +66,9 @@ def measure(argv, env, stdout=subprocess.DEVNULL):
         raise RuntimeError(f"{Path(argv[0]).name} exited {child.returncode}: {stderr.strip()}")
     scale = 1 if platform.system() == "Darwin" else 1024
     tls_init = re.search(r"^rgit-transport tls_inits=(\d+)$", stderr, re.MULTILINE)
-    return {"seconds": elapsed, "cpu_seconds": usage.ru_utime + usage.ru_stime,
-            "user_seconds": usage.ru_utime, "system_seconds": usage.ru_stime,
-            "peak_rss_mib": usage.ru_maxrss * scale / (1024 ** 2),
+    return {"seconds": elapsed, "cpu_seconds": None if usage is None else usage.ru_utime + usage.ru_stime,
+            "user_seconds": None if usage is None else usage.ru_utime, "system_seconds": None if usage is None else usage.ru_stime,
+            "peak_rss_mib": None if usage is None else usage.ru_maxrss * scale / (1024 ** 2),
             "tls_inits": int(tls_init[1]) if tls_init else None}
 
 
@@ -205,8 +201,13 @@ class Handler(BaseHTTPRequestHandler):
                    CONTENT_TYPE=self.headers.get("Content-Type", ""),
                    CONTENT_LENGTH=str(length), HTTP_GIT_PROTOCOL=self.headers.get("Git-Protocol", ""))
         data = self.rfile.read(length) if length else b""
-        response = subprocess.run([self.server.git, "http-backend"], input=data, env=env,
-                                  check=True, capture_output=True).stdout
+        try:
+            response = commands.run([self.server.git, "http-backend"], input=data, env=env,
+                                    check=True, capture_output=True).stdout
+        except commands.Timeout as error:
+            self.server.command_timeout = error
+            self.send_error(504)
+            return
         raw, sep, body = response.partition(b"\r\n\r\n")
         if not sep:
             self.send_error(502)
@@ -337,6 +338,13 @@ def operation_args(tool, op, work, path, destination, local, http, https):
     return prefix + ["clone", "--no-checkout", f"--bundle-uri={https}", http, str(destination)]
 
 
+def usage_text(m, detailed=False):
+    if m["cpu_seconds"] is None:
+        return "CPU and RSS unavailable"
+    parts = f"(user {m['user_seconds']:.4f}, sys {m['system_seconds']:.4f})  " if detailed else ""
+    return f"{m['cpu_seconds']:.4f} cpu-s  {parts}{m['peak_rss_mib']:.1f} MiB"
+
+
 def medians(samples):
     result = {}
     for key in samples[0]:
@@ -454,11 +462,13 @@ def benchmark(args, root):
                                    f"{m['range_requests']:g} ranges  {m['tls_handshakes']:g} TLS  "
                                    f"{inits} TLS inits")
                     print(f"{operation:15} {label:4} {phase:5} {m['seconds']:.4f} s  "
-                          f"{m['cpu_seconds']:.4f} cpu-s  "
-                          f"{m['peak_rss_mib']:.1f} MiB{details}", flush=True)
+                          f"{usage_text(m)}{details}", flush=True)
     finally:
         stop(https)
         stop(http)
+        for server, _ in (http, https):
+            if hasattr(server, "command_timeout"):
+                raise server.command_timeout
     return {"repository": str(args.repo), "revision": revision, "platform": platform.platform(),
             "blame_path": path, "rgit": args.rgit, "baseline_rgit": args.baseline_rgit,
             "fixture_packs": fixture_packs,
@@ -485,6 +495,11 @@ def existing_repo_status(args):
     rewrites the index during measurement. Prime the index stat data with one
     ordinary `git status` beforehand so C Git does not rehash racy entries.
     """
+    with tempfile.TemporaryDirectory(prefix="rgit-bench-xdg-") as xdg:
+        return measure_status(args, xdg)
+
+
+def measure_status(args, xdg):
     repo = args.existing_repo
     env = isolated_env(repo)
     env.pop("GIT_SSL_CAINFO", None)
@@ -492,11 +507,11 @@ def existing_repo_status(args):
     env.pop("RGIT_TRANSPORT_TELEMETRY", None)
     # No personal excludes file: rgit does not read one, and C Git's
     # untracked cache is only reusable when none was consulted.
-    env["XDG_CONFIG_HOME"] = tempfile.mkdtemp(prefix="rgit-bench-xdg-")
+    env["XDG_CONFIG_HOME"] = xdg
     revision = git([args.git, "-C", repo, "rev-parse", "HEAD"], env).decode().strip()
     config = {}
     for key in STATUS_CONFIG:
-        result = subprocess.run([args.git, "-C", str(repo), "config", "--local", "--get", key],
+        result = commands.run([args.git, "-C", str(repo), "config", "--local", "--get", key],
                                 env=env, capture_output=True, check=False)
         config[key] = result.stdout.decode("utf-8", "replace").strip() or None
     index = repo / ".git" / "index"
@@ -509,16 +524,14 @@ def existing_repo_status(args):
         outputs = {}
         for label, binary in implementations:
             argv = [binary, "-C", str(repo), *STATUS_VARIANTS[variant]]
-            outputs[label] = subprocess.run(argv, env=env, capture_output=True,
+            outputs[label] = commands.run(argv, env=env, capture_output=True,
                                             check=True).stdout
             # The primer above is the warm-up; every sample is a fresh process.
             trials = [measure(argv, env) for _ in range(args.samples)]
             m = medians(trials)
             rows.append({"operation": variant, "implementation": label, "phase": "warm",
                          "median": m, "samples": trials})
-            print(f"{variant:17} {label:4} {m['seconds']:.4f} s  {m['cpu_seconds']:.4f} cpu-s "
-                  f"(user {m['user_seconds']:.4f}, sys {m['system_seconds']:.4f})  "
-                  f"{m['peak_rss_mib']:.1f} MiB", flush=True)
+            print(f"{variant:17} {label:4} {m['seconds']:.4f} s  {usage_text(m, detailed=True)}", flush=True)
         if args.require_same_output and any(out != outputs["git"] for out in outputs.values()):
             raise RuntimeError(f"{variant}: rgit and C Git output differ")
         by = {row["implementation"]: row["median"] for row in rows if row["operation"] == variant}
@@ -579,7 +592,7 @@ def synthetic_status(args):
             env.pop("GIT_OPTIONAL_LOCKS")
             keys = {key for config in SYNTHETIC_CONFIGS.values() for key in config}
             for key in sorted(keys):
-                subprocess.run([args.git, "-C", str(repo), "config", "--local", "--unset-all", key],
+                commands.run([args.git, "-C", str(repo), "config", "--local", "--unset-all", key],
                                env=env, capture_output=True, check=False)
             for key, value in SYNTHETIC_CONFIGS[name].items():
                 git([args.git, "-C", repo, "config", "--local", key, value], env)
@@ -592,7 +605,7 @@ def synthetic_status(args):
                 data = existing_repo_status(args)
             finally:
                 if name == "monitor":
-                    subprocess.run([args.git, "-C", str(repo), "fsmonitor--daemon", "stop"],
+                    commands.run([args.git, "-C", str(repo), "fsmonitor--daemon", "stop"],
                                    env=env, capture_output=True, check=False)
             data["configuration"] = name
             sidecar = repo / ".git/rgit-apfs-gen"
@@ -631,9 +644,20 @@ def main():
                         help="measure status on a generated worktree with this many files")
     parser.add_argument("--synthetic-configs", nargs="+", choices=tuple(SYNTHETIC_CONFIGS),
                         default=("stock", "monitor"))
+    commands.options(parser)
     args = parser.parse_args()
-    if not hasattr(os, "wait4"):
-        parser.error("per-child peak RSS requires Unix wait4")
+    commands.configure(args)
+    try:
+        execute(args, parser)
+    except commands.Timeout as error:
+        if args.json:
+            args.json.parent.mkdir(parents=True, exist_ok=True)
+            args.json.write_text(json.dumps(error.details, indent=2) + "\n")
+            args.json.with_suffix(".md").write_text(f"# Benchmark stopped\n\n{error}\n")
+        raise SystemExit(str(error)) from error
+
+
+def execute(args, parser):
     if args.samples < 1 or not 0 <= args.min_bundle_mib <= 64 or min(args.latency_ms, args.stream_mbps) < 0:
         parser.error("invalid sample count or transport parameters")
     args.samples = 1 if args.quick else args.samples
