@@ -371,14 +371,13 @@ impl Repository {
                 .values()
                 .filter_map(|stages| stages.base.map(|leaf| ObjectId::from(leaf.oid))),
         );
-        for (id, data) in plan.blobs {
-            if !checked.contains(&id) {
-                continue;
-            }
-            if self.write_loose_object_at(&common, ObjectKind::Blob, &data)? != id {
-                return Err(Error::Injected("merge-tree blob hash mismatch"));
-            }
-        }
+        self.install_prepared(
+            &common,
+            plan.blobs
+                .iter()
+                .filter(|(id, _)| checked.contains(*id))
+                .map(|(&id, data)| (id, ObjectKind::Blob, data.as_slice())),
+        )?;
         self.write_planned_trees(&common, &trees)?;
         Ok(MergeTree {
             id: trees.root,

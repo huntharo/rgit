@@ -24,6 +24,7 @@ use zlib_rs::{Deflate, DeflateFlush, Inflate, InflateFlush, Status};
 
 use crate::fsx::{Anchor, Kind, Root};
 use crate::inspection::{hash_chunks, store_corrupt};
+use crate::store::odb::{ObjectDatabase, ReadSession};
 use crate::{Error, ObjectId, ObjectKind, Repository};
 
 /// Upper bound on concurrent `fsync()` workers during batch loose-object publication.
@@ -90,6 +91,7 @@ impl Repository {
         data: &[u8],
     ) -> Result<ObjectId, Error> {
         install_shared(
+            &mut WriteReader::default(),
             common,
             self.object_hash(),
             kind,
@@ -105,10 +107,11 @@ pub(super) fn install_object(
     kind: ObjectKind,
     data: &[u8],
 ) -> Result<ObjectId, Error> {
-    install_shared(common, hash, kind, data, None)
+    install_shared(&mut WriteReader::default(), common, hash, kind, data, None)
 }
 
-pub(super) fn install_shared(
+fn install_shared(
+    reader: &mut WriteReader,
     common: &Anchor,
     hash: HashKind,
     kind: ObjectKind,
@@ -120,13 +123,8 @@ pub(super) fn install_shared(
     if existing_loose(&objects, &id)? {
         return Ok(id);
     }
-    if !id.is_empty_tree() {
-        observe_io("obj-odb-open", 1);
-        match crate::store::odb::ObjectDatabase::open(common, hash)?.read(id.oid()) {
-            Ok(_) => return Ok(id), // Packed objects are already durable.
-            Err(crate::store::Error::MissingObject(_)) => {}
-            Err(error) => return Err(error.into()),
-        }
+    if !id.is_empty_tree() && reader.present(common, id)? {
+        return Ok(id);
     }
     install_loose(common, &objects, id, kind, data, sharing)
 }
@@ -153,7 +151,7 @@ pub(super) fn install_batch_shared(
     let mut seen = HashSet::with_capacity(items.len());
     let mut fanouts: BTreeMap<[u8; 2], Anchor> = BTreeMap::new();
     let mut touched_fanouts: BTreeSet<[u8; 2]> = BTreeSet::new();
-    let mut odb: Option<crate::store::odb::ObjectDatabase> = None;
+    let mut odb = None;
 
     struct Pending<'a> {
         id: ObjectId,
@@ -226,14 +224,17 @@ pub(super) fn install_batch_shared(
                 Some(db) => db,
                 None => {
                     observe_io("obj-odb-open", 1);
-                    odb.insert(crate::store::odb::ObjectDatabase::open(common, hash)?)
+                    odb.insert(ReadSession::new(ObjectDatabase::open(common, hash)?))
                 }
             };
             match db.read(item.id.oid()) {
                 Ok(_) => continue, // Packed/alternate object is already durable.
-                Err(crate::store::Error::MissingObject(_)) => {}
+                Err(crate::store::Error::MissingObject(missing)) if missing == item.id.oid() => {}
                 Err(error) => return Err(error.into()),
             }
+        }
+        if item.kind == ObjectKind::Tree {
+            crate::store::count_work(|work| work.tree_writes += 1);
         }
         to_write.push(Pending {
             id: item.id,
@@ -569,25 +570,78 @@ fn install_loose(
     Ok(id)
 }
 
-impl Repository {
-    pub(crate) fn object_is_present_at(
-        &self,
+/// One lazy, anchored session per preflight or add worker. Avoid opening
+/// alternates at all on the common all-loose/header-only path.
+#[derive(Default)]
+pub(super) struct WriteReader(Option<Box<ReadSession<ObjectDatabase>>>);
+
+impl WriteReader {
+    pub(super) fn install(
+        &mut self,
         common: &Anchor,
-        id: ObjectId,
-    ) -> Result<bool, Error> {
-        match self.read_object_at(common, id) {
-            Ok(_) => Ok(true),
-            Err(Error::MissingObject(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
+        hash: HashKind,
+        kind: ObjectKind,
+        data: &[u8],
+    ) -> Result<ObjectId, Error> {
+        install_shared(self, common, hash, kind, data, None)
     }
 
-    pub(crate) fn read_object_at(
-        &self,
+    pub(super) fn read(
+        &mut self,
         common: &Anchor,
         id: ObjectId,
     ) -> Result<crate::store::odb::Object, Error> {
-        Ok(crate::store::odb::ObjectDatabase::open(common, self.object_hash())?.read(id.oid())?)
+        self.read_with_origin(common, id).map(|(object, _)| object)
+    }
+
+    pub(super) fn read_with_origin(
+        &mut self,
+        common: &Anchor,
+        id: ObjectId,
+    ) -> Result<(crate::store::odb::Object, bool), Error> {
+        let reader = match &mut self.0 {
+            Some(reader) => reader,
+            slot => slot.insert(Box::new(ReadSession::new(ObjectDatabase::open(
+                common,
+                id.kind(),
+            )?))),
+        };
+        Ok(reader.read_with_origin(id.oid())?)
+    }
+
+    pub(super) fn present(&mut self, common: &Anchor, id: ObjectId) -> Result<bool, Error> {
+        match self.read(common, id) {
+            Ok(_) => Ok(true),
+            Err(Error::MissingObject(missing)) if missing == id => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Repository {
+    /// Authenticate the entire plan before publishing any member of a batch.
+    pub(super) fn install_prepared<'a>(
+        &self,
+        common: &Anchor,
+        objects: impl IntoIterator<Item = (ObjectId, ObjectKind, &'a [u8])>,
+    ) -> Result<(), Error> {
+        let objects = objects.into_iter();
+        let mut batch = Vec::with_capacity(objects.size_hint().0);
+        for (id, kind, data) in objects {
+            if hash_object(self.object_hash(), kind, data)? != id {
+                return Err(super::refs::corrupt("prepared object hash mismatch"));
+            }
+            batch.push(BatchObject { id, kind, data });
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+        install_batch_shared(
+            common,
+            self.object_hash(),
+            &batch,
+            Sharing::configured(&self.inner)?,
+        )
     }
 
     /// Anchor on the common Git directory (objects, shared refs, info/).
@@ -693,14 +747,22 @@ pub(crate) fn sync_read_only(file: &File) -> Result<(), Error> {
 /// Open the loose copy of `id` below `objects`, or `None` if there is none
 /// (it may be packed). The entry must be a regular file, both on the no-follow
 /// `lstat` and on the opened (non-blocking) handle.
-fn open_loose(objects: &Anchor, id: &ObjectId) -> Result<Option<File>, Error> {
-    let special = || Error::UnsupportedCapability("symlink or special loose object file");
+pub(super) fn check_loose_path(objects: &Anchor, id: &ObjectId) -> Result<Option<Vec<u8>>, Error> {
     let rel = loose_rel(id)?;
     match objects.lstat(&rel)? {
-        None => return Ok(None),
-        Some(meta) if matches!(meta.kind, Kind::File { .. }) => {}
-        Some(_) => return Err(special()),
+        None => Ok(None),
+        Some(meta) if matches!(meta.kind, Kind::File { .. }) => Ok(Some(rel)),
+        Some(_) => Err(Error::UnsupportedCapability(
+            "symlink or special loose object file",
+        )),
     }
+}
+
+fn open_loose(objects: &Anchor, id: &ObjectId) -> Result<Option<File>, Error> {
+    let special = || Error::UnsupportedCapability("symlink or special loose object file");
+    let Some(rel) = check_loose_path(objects, id)? else {
+        return Ok(None);
+    };
     super::failpoint("object.before-read")?;
     match objects.open_read(&rel) {
         Ok((file, _)) => Ok(Some(file)),
@@ -949,7 +1011,7 @@ pub(crate) fn compress_at(
     compress_with(file, header, data, &mut deflate, &mut output)
 }
 
-fn compress_with(
+pub(crate) fn compress_with(
     file: &mut impl Write,
     header: &[u8],
     data: &[u8],

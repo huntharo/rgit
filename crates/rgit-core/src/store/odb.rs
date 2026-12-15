@@ -20,6 +20,7 @@ pub(crate) const PACK_INDEX_LIMIT: usize = 512 * 1024 * 1024;
 const INDEX_BUDGET: usize = 2048 * 1024 * 1024;
 const DELTA_BUDGET: usize = 64 * 1024 * 1024;
 const PACK_LIMIT: usize = 96;
+type RecordVisitor<'a, E> = &'a mut dyn FnMut(Oid, &Object) -> Result<(), E>;
 
 fn auto_abbrev_digits(count: usize) -> usize {
     (usize::BITS - count.leading_zeros()).div_ceil(2).max(7) as usize
@@ -404,6 +405,7 @@ impl ObjectDatabase {
         kind: HashKind,
         paths: &[std::path::PathBuf],
     ) -> Result<Self, Error> {
+        super::count_work(|work| work.odb_opens += 1);
         let mut db = Self::own(shared.sub(b"objects")?, kind);
         db.alternates = alternates::load_with(&db.objects, paths)?
             .into_iter()
@@ -550,13 +552,21 @@ impl ObjectDatabase {
         ReadSession::new(self).prefetch(ids)
     }
 
+    /// Internal point lookup. The selected record and reconstructed ID are
+    /// checked, as are the pack header and trailer against its index.
+    pub(crate) fn read_one(&self, oid: Oid) -> Result<Object, Error> {
+        self.point_read(oid, false)
+    }
+
+    /// Preserve the public one-shot API's whole-pack corruption contract.
     pub fn read(&self, oid: Oid) -> Result<Object, Error> {
+        self.point_read(oid, true)
+    }
+
+    fn point_read(&self, oid: Oid, verify_packs: bool) -> Result<Object, Error> {
         let mut session = ReadSession::new(self);
-        // A one-shot read cannot amortize a directory listing. In particular,
-        // write workflows repeatedly open a fresh ODB as new shards appear.
-        // Probe this one path directly, as for a non-listable directory.
-        // Preserve the public one-shot API's whole-pack corruption contract.
-        session.verify_packs = true;
+        // One-shot reads cannot amortize a shard listing. Probe directly.
+        session.verify_packs = verify_packs;
         session.loose_shards = Some(LooseShards([u64::MAX; 4]));
         session.disable_loose_bloom = true;
         session.read(oid)
@@ -867,10 +877,16 @@ struct ResolvedBases {
 
 impl ResolvedBases {
     fn insert(&mut self, key: (usize, u64), value: &Resolved) {
-        const LIMIT: usize = 32 * 1024 * 1024;
+        // Streaming receivers do not have the inventory pass's last-use
+        // map. Bound speculative retention of inflated objects separately.
+        let limit = if self.remaining.is_some() {
+            32 * 1024 * 1024
+        } else {
+            4 * 1024 * 1024
+        };
         const MAX_ENTRIES: usize = 16_384;
         let len = value.object.data.len();
-        if len > LIMIT || self.entries.contains_key(&key) {
+        if len > limit || self.entries.contains_key(&key) {
             return;
         }
         if let Some(remaining) = &self.remaining {
@@ -880,7 +896,7 @@ impl ResolvedBases {
                 return;
             }
         }
-        while self.bytes + len > LIMIT || self.entries.len() >= MAX_ENTRIES {
+        while self.bytes + len > limit || self.entries.len() >= MAX_ENTRIES {
             let Some(evict_key) = self.fifo.pop_front() else {
                 return;
             };
@@ -976,6 +992,11 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     }
 
     pub(crate) fn read(&mut self, oid: Oid) -> Result<Object, Error> {
+        self.read_with_origin(oid).map(|(object, _)| object)
+    }
+
+    /// Only local loose copies need a durability barrier at checkout.
+    pub(crate) fn read_with_origin(&mut self, oid: Oid) -> Result<(Object, bool), Error> {
         let oid = self.replacement_oid(oid)?;
         let db = self.db.borrow();
         if oid.kind() != db.kind {
@@ -994,7 +1015,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 loose::read_bounded(&self.db.borrow().objects, oid, self.object_limit)?
             {
                 super::bump_odb_object_read(object.kind);
-                return Ok(object);
+                return Ok((object, true));
             }
             if !self.disable_loose_bloom {
                 let objects = &self.db.borrow().objects;
@@ -1027,14 +1048,14 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         blooms.record_present(oid);
                     }
                     super::bump_odb_object_read(object.kind);
-                    return Ok(object);
+                    return Ok((object, true));
                 }
             }
         }
         if let Ok(object) = &result {
             super::bump_odb_object_read(object.kind);
         }
-        result
+        result.map(|object| (object, false))
     }
 
     pub(crate) fn read_packed(&mut self, oid: Oid) -> Result<Object, Error> {
@@ -1680,7 +1701,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         {
             return Err(Error::Malformed("pack catalog was not verified").into());
         }
-        self.reuse_selected(selected, writer, true, |_, _| Ok(()))
+        self.copy_selected::<_, crate::Error>(selected, writer, true, None)
     }
 
     /// Plan in physical order before emitting anything, so a disappearing
@@ -1730,6 +1751,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         deltas: bool,
         mut account: impl FnMut(Oid, &Object) -> Result<(), E>,
     ) -> Result<BTreeSet<Oid>, E> {
+        self.copy_selected(selected, writer, deltas, Some(&mut account))
+    }
+
+    fn copy_selected<W: std::io::Write, E: From<Error> + From<crate::Error>>(
+        &mut self,
+        selected: &BTreeSet<Oid>,
+        writer: &mut pack::write::PackWriter<W>,
+        deltas: bool,
+        mut account: Option<RecordVisitor<'_, E>>,
+    ) -> Result<BTreeSet<Oid>, E> {
         let mut plan = self.reuse_plan(selected)?;
         let Some(Some(catalog)) = self.catalog.as_mut() else {
             return Ok(BTreeSet::new());
@@ -1778,18 +1809,28 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             } else {
                 None
             };
-            let verified = Self::resolve_entry(
-                Some(self.db.borrow()),
-                catalog,
-                slot,
-                entry,
-                BaseCache::Batch(&mut cache),
-                Some(&record),
-                self.object_limit,
-            )
-            .map_err(Error::from)?;
+            // Repack visits and verifies every record in this same catalog
+            // before copying. read_compressed also rechecks its framing and CRC.
+            let verified = if !catalog.verified || account.is_some() {
+                Some(
+                    Self::resolve_entry(
+                        Some(self.db.borrow()),
+                        catalog,
+                        slot,
+                        entry,
+                        BaseCache::Batch(&mut cache),
+                        Some(&record),
+                        self.object_limit,
+                    )
+                    .map_err(Error::from)?,
+                )
+            } else {
+                None
+            };
             if let Some(depth) = writer.reuse_record(id, &record, dependency)? {
-                account(id, &verified.object)?;
+                if let (Some(visit), Some(checked)) = (account.as_mut(), verified) {
+                    visit(id, &checked.object)?;
+                }
                 reused.insert(id, depth);
                 if let Some(waiting) = pending.remove(&id) {
                     plan.extend(waiting);

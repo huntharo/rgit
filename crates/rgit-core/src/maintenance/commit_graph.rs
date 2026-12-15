@@ -153,16 +153,28 @@ pub(super) fn write(
         .map_or(Ok(Vec::new()), |raw| parse_chain(storage.hash, raw))
         .map_err(Error::from);
     let Some(strategy) = options.split else {
-        let commits = reachable(storage, &mut cached, &Graph::default())?;
+        let mut known = Graph::default();
+        let prior = single
+            .as_deref()
+            .map(|raw| known.append_checked(storage.hash, raw, None))
+            .transpose()?
+            .flatten();
+        let commits = reachable(storage, &mut cached, &known)?;
         if commits.is_empty() {
             return Ok(CommitGraphOutcome::default());
         }
         let commits = commits.into_values().collect::<Vec<_>>();
         let base = Graph::default();
-        let filters = options
-            .changed_paths
-            .then(|| bloom::build(storage.repo, &base, &commits))
-            .transpose()?;
+        let filters = if options.changed_paths {
+            Some(bloom::build(
+                storage.repo,
+                &base,
+                &commits,
+                prior.map(|(index, data)| (&known, index, data)),
+            )?)
+        } else {
+            None
+        };
         let bytes = base.encode_layer(storage.hash, &commits, v2, filters.as_ref())?;
         storage.objects.mkdir(b"info")?;
         storage.objects.sync()?;
@@ -259,7 +271,7 @@ pub(super) fn write(
         let layer_v2 = v2 && base.layers.iter().all(|layer| layer.generation_data);
         let filters = options
             .changed_paths
-            .then(|| bloom::build(storage.repo, &base, &commits))
+            .then(|| bloom::build(storage.repo, &base, &commits, None))
             .transpose()?;
         let bytes = base.encode_layer(storage.hash, &commits, layer_v2, filters.as_ref())?;
         let id = Oid::from_bytes(

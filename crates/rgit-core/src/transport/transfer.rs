@@ -573,7 +573,7 @@ fn fetch_with_heads(
             }
             let old = local.get(&name).copied();
             if !noop
-                && (peer.legacy() || matches!(peer, Peer::Network(..)))
+                && (peer.legacy() || matches!(peer, Peer::Network(..) | Peer::Local(..)))
                 && reference.name.starts_with(b"refs/heads/")
                 && let Some(id) = old
             {
@@ -718,6 +718,17 @@ fn fetch_with_heads(
     // clone cannot promise that closure, even for a readable local commit.
     if filter.is_none() && promisor::configured(&repo.inner) && matches!(peer, Peer::Network(..)) {
         haves.clear();
+    } else if !noop
+        && !refs.is_empty()
+        && matches!(peer, Peer::Local(..))
+        && filter.is_none()
+        && depth == Depth::Keep
+        && !promisor::configured(&repo.inner)
+        && shallow::read(repo, repo.inner.shared())?.is_empty()
+    {
+        // Local peers can select the exact difference in one pass. The
+        // receiver still validates every omitted dependency before publishing.
+        haves.extend(prior_tips.iter().copied().take(128));
     } else if !noop && !refs.is_empty() && matches!(peer, Peer::Network(..)) {
         // Prefer the tips of changed branches. A new destination (or an
         // explicit URL) can still share history with local branches.
@@ -2281,7 +2292,7 @@ pub fn clone_with_mode(
     if branch.is_none()
         && let Some(head) = checkout_id
     {
-        let kind = repo.inner.object_database()?.read(head.oid())?.kind;
+        let kind = repo.inner.object_database()?.read_one(head.oid())?.kind;
         if kind != rgit_kernel::oid::ObjectKind::Commit {
             return Err(Error::Protocol(
                 "clone branch or tag does not name a commit",
@@ -2396,9 +2407,10 @@ fn receive(
             return Err(Error::Protocol("bundle transfer requires complete history"));
         }
         let db = repo.inner.local_object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
         for id in &header.prerequisites {
             cancel.check()?;
-            if db.read(id.oid())?.kind != rgit_kernel::oid::ObjectKind::Commit {
+            if reader.read(id.oid())?.kind != rgit_kernel::oid::ObjectKind::Commit {
                 return Err(Error::Protocol("bundle prerequisite must be a commit"));
             }
         }
@@ -2608,7 +2620,7 @@ fn receive(
                 && available.is_empty()
                 && next.is_empty()
                 && plan.filter.is_none()
-                && matches!(peer, Peer::Network(..)))
+                && matches!(peer, Peer::Network(..) | Peer::Local(..)))
             .then_some(&plan.haves),
             wants: &wants,
             ancestry: Some(&ancestry),

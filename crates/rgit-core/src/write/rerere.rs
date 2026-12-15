@@ -729,6 +729,7 @@ impl Repository {
         let mut forgotten = Vec::new();
         let index = self.read_index_anchored(&local.git)?;
         let db = local.store.object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
         let mut attributes = self.metadata_query(true)?;
         let mut forget = Vec::new();
         let mut seen = BTreeSet::new();
@@ -750,7 +751,7 @@ impl Repository {
                 data
             } else {
                 let contents = stages.map(|row| {
-                    row.map(|row| db.read(row.id.oid()).map(|obj| obj.data))
+                    row.map(|row| reader.read(row.id.oid()).map(|obj| obj.data))
                         .transpose()
                 });
                 let [base, ours, theirs] = contents;

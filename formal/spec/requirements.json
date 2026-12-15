@@ -8414,6 +8414,62 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/diff.rs::large_loose_postimage_is_verified_against_a_packed_base"
+    },
+    "REQ-PERF-834": {
+      "statement": "Packed commit, add, checkout, merge and pull bound catalog opens independently of path count, avoid repeated pack hashing, and scale at most linearly in visited entries and pack bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::lifecycle_work_scales_with_paths_and_pack_bytes"
+    },
+    "REQ-PERF-835": {
+      "statement": "Committing a packed cache-tree hit builds and installs no trees. Editing a single leaf rebuilds only its ancestors, and a fast-forward to a stored tree installs none.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::lifecycle_work_scales_with_paths_and_pack_bytes"
+    },
+    "REQ-PERF-836": {
+      "statement": "Local push and fetch and bitmap repack bound pack passes and record reads, maintain strict connectivity and produce indexes readable by Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::lifecycle_work_scales_with_paths_and_pack_bytes"
+    },
+    "REQ-PERF-837": {
+      "statement": "An unchanged changed-path commit graph reuses its Bloom filters without another first-parent diff and passes Git verification.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::lifecycle_work_scales_with_paths_and_pack_bytes"
+    },
+    "REQ-PERF-838": {
+      "statement": "Worktree grep reads each selected file once and matches Git path and line order across the parallel threshold.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::lifecycle_work_scales_with_paths_and_pack_bytes"
+    },
+    "REQ-PERF-839": {
+      "statement": "Fast-forward pull checks attributes on projected files and refuses unsupported active filters before publishing HEAD or the affected file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::fast_forward_only_checks_filters_on_projected_files"
+    },
+    "REQ-PERF-840": {
+      "statement": "Both benchmark suites enforce finite command deadlines, fail with partial timeout diagnostics and stop on exhausted total time. Replay supports per-pair CPU and wall budgets.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::benchmark_deadlines_and_release_ratios",
+      "notes": "The Unix harness invokes scripts/test_replay_lifecycle_bench.py. CPU comparisons require wait4 and a release binary."
+    },
+    "REQ-PERF-841": {
+      "statement": "Release lifecycle tests compare median command CPU and wall time with C Git on identical packed fixtures with fixed scheduling allowances.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::benchmark_deadlines_and_release_ratios",
+      "notes": "The Unix harness invokes scripts/test_replay_lifecycle_bench.py. CPU comparisons require wait4 and a release binary."
+    },
+    "REQ-PERF-842": {
+      "statement": "A packed commit refuses a damaged selected record or a truncated pack before changing the index or branch tip.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::packed_commit_rejects_damaged_records_and_truncation"
     }
   }
 }

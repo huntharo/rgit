@@ -1018,6 +1018,7 @@ impl LocalRepository {
                 .insert(value.stage, leaf);
         }
         let db = self.store.object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
         let mut target = match revision {
             Some(revision) => {
                 let oid = self.store.resolve(revision)?;
@@ -1162,12 +1163,13 @@ impl LocalRepository {
                 }
             };
             super::object::check_object_store(&self.common)?;
+            let mut installs = crate::write::object::WriteReader::default();
             for (path, ([base, ours, theirs], _)) in &recreated {
                 let (Some(ours), Some(theirs)) = (ours, theirs) else {
                     return Err(WorkflowError::ChangedPath(path.clone()).into());
                 };
-                let read = |leaf: &Leaf| -> Result<Vec<u8>, Error> {
-                    let object = db.read(leaf.oid).map_err(boxed)?;
+                let mut read = |leaf: &Leaf| -> Result<Vec<u8>, Error> {
+                    let object = reader.read(leaf.oid).map_err(boxed)?;
                     if object.kind != ObjectKind::Blob || leaf.mode == 0o160000 {
                         return Err(Error::UnsupportedCapability(
                             "checkout --merge of a non-file",
@@ -1175,7 +1177,11 @@ impl LocalRepository {
                     }
                     Ok(object.data)
                 };
-                let base = base.as_ref().map(read).transpose()?.unwrap_or_default();
+                let base = base
+                    .as_ref()
+                    .map(&mut read)
+                    .transpose()?
+                    .unwrap_or_default();
                 let (left, right) = (read(ours)?, read(theirs)?);
                 if [&base, &left, &right]
                     .iter()
@@ -1197,7 +1203,7 @@ impl LocalRepository {
                     },
                 )
                 .map_err(|_| WorkflowError::Limit("three-way line matrix"))?;
-                let id = super::object::install_object(
+                let id = installs.install(
                     &self.common,
                     self.hash(),
                     crate::ObjectKind::Blob,

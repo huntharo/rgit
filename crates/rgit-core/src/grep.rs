@@ -29,7 +29,7 @@ const SINGLE_READ_CAP: usize = 16 * 1024 * 1024;
 const SCRATCH_RETAIN_CAP: usize = 4 * 1024 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
 const DIR_CACHE_LIMIT: usize = 12;
-const PARALLEL_FILE_MIN: usize = 256;
+const PARALLEL_FILE_MIN: usize = 64;
 const WORKER_RETAIN_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -536,7 +536,7 @@ fn read_rest_to_limit(
 /// to parent-directory transitions when nearby so workers rarely open the same
 /// directory twice.
 fn partition_by_dir<'a>(paths: &'a [&'a [u8]], workers: usize) -> Vec<&'a [&'a [u8]]> {
-    let workers = workers.min(paths.len() / 64).max(1);
+    let workers = workers.min(paths.len() / 32).max(1);
     if workers == 1 {
         return vec![paths];
     }
@@ -868,6 +868,7 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
         if paths.is_empty() {
             return Ok(());
         }
+        crate::store::count_work(|work| work.grep_paths += paths.len());
         let workers = worker_count(self.query);
         if paths.len() < PARALLEL_FILE_MIN || workers <= 1 {
             return self.search_worktree_serial(root, prefix, paths);
@@ -880,7 +881,28 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
         let patterns = &self.patterns;
         let initial_budget = self.budget;
         let stats = self.stats.as_deref();
-        let outcomes = std::thread::scope(|scope| {
+        // Drain results in path order while later workers are still scanning.
+        // The calling thread counts towards the worker cap. Large result sets
+        // continue in bounded batches without spawning intra-file workers.
+        let mut emit = |mut paths: &[&[u8]], mut outcome: WorkerOutcome| {
+            loop {
+                charge(&mut self.budget, outcome.work_used)?;
+                for matched in outcome.matched {
+                    (self.visit)(matched)?;
+                    self.found = true;
+                }
+                if let Some(error) = outcome.error {
+                    return Err(error);
+                }
+                paths = &paths[outcome.stopped_at..];
+                if paths.is_empty() {
+                    return Ok(());
+                }
+                outcome =
+                    run_worktree_chunk(root, prefix, paths, query, patterns, self.budget, stats);
+            }
+        };
+        std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(chunks.len() - 1);
             for &chunk in &chunks[1..] {
                 handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
@@ -896,37 +918,18 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
                 initial_budget,
                 stats,
             );
-            let mut results = Vec::with_capacity(chunks.len());
-            results.push(first);
-            for handle in handles {
-                results.push(
-                    handle
-                        .join()
-                        .map_err(|_| Error::UnsupportedCapability("grep worker failed"))?,
-                );
+            let mut result = emit(chunks[0], first);
+            for (&chunk, handle) in chunks[1..].iter().zip(handles) {
+                let joined = handle.join();
+                result = result.and_then(|()| {
+                    emit(
+                        chunk,
+                        joined.map_err(|_| Error::UnsupportedCapability("grep worker failed"))?,
+                    )
+                });
             }
-            Ok::<_, Error>(results)
-        })?;
-
-        let mut dirs = None;
-        let mut scratch = FileScratch::default();
-        for (chunk, outcome) in chunks.into_iter().zip(outcomes) {
-            charge(&mut self.budget, outcome.work_used)?;
-            for matched in outcome.matched {
-                (self.visit)(matched)?;
-                self.found = true;
-            }
-            if let Some(error) = outcome.error {
-                return Err(error);
-            }
-            if outcome.stopped_at < chunk.len() {
-                let cache = dirs.get_or_insert_with(|| WorktreeDirCache::new(root));
-                for &rel in &chunk[outcome.stopped_at..] {
-                    self.visit_worktree_file(root, cache, prefix, rel, &mut scratch)?;
-                }
-            }
-        }
-        Ok(())
+            result
+        })
     }
 
     fn search_worktree_serial(

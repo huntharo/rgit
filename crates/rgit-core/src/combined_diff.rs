@@ -251,8 +251,7 @@ impl crate::Repository {
     ) -> Result<Vec<crate::ObjectId>, crate::Error> {
         let id = self.resolve(revision)?;
         let db = self.inner.object_database()?;
-        let (commit, _) = db.peel(id.oid(), crate::store::ObjectKind::Commit)?;
-        let object = db.read(commit)?;
+        let (_, object) = db.peel(id.oid(), crate::store::ObjectKind::Commit)?;
         Ok(crate::log_show::Commit::parse(&object.data, self.object_hash())?.parents)
     }
 

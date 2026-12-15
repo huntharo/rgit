@@ -2,6 +2,7 @@
 """Replay a commit DAG in two disposable repositories and compare every step."""
 
 import argparse
+import bench_commands as commands
 from collections import Counter, defaultdict
 import hashlib
 import json
@@ -44,7 +45,7 @@ for key in ("GIT_SSL_CAINFO", "RGIT_HTTP_CA_DER", "RGIT_TRANSPORT_TELEMETRY"):
 
 
 def git(path, *args, data=None, env=ENV):
-    return subprocess.check_output(
+    return commands.check_output(
         ["git", *args], cwd=path, env=env, input=data, stderr=subprocess.PIPE
     )
 
@@ -66,15 +67,10 @@ def measure(path, argv, env, trace):
         if trace:
             argv = ["strace", "-f", "-c", "-o", stats, *argv]
         start = time.perf_counter()
-        with subprocess.Popen(
+        with commands.process(
             argv, cwd=path, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err
         ) as child:
-            try:
-                _, status, u = os.wait4(child.pid, 0)
-            except BaseException:
-                child.kill()
-                raise
-            child.returncode = os.waitstatus_to_exitcode(status)
+            u = commands.wait_usage(child)
             wall = (time.perf_counter() - start) * 1000
         out.seek(0)
         digest = hashlib.sha256()
@@ -84,12 +80,12 @@ def measure(path, argv, env, trace):
         result = dict(
             exit_code=child.returncode,
             wall_ms=wall,
-            user_ms=u.ru_utime * 1000,
-            sys_ms=u.ru_stime * 1000,
-            total_cpu_ms=(u.ru_utime + u.ru_stime) * 1000,
-            peak_rss_mib=u.ru_maxrss / (1048576 if sys.platform == "darwin" else 1024),
-            in_blocks=u.ru_inblock,
-            out_blocks=u.ru_oublock,
+            user_ms=None if u is None else u.ru_utime * 1000,
+            sys_ms=None if u is None else u.ru_stime * 1000,
+            total_cpu_ms=None if u is None else (u.ru_utime + u.ru_stime) * 1000,
+            peak_rss_mib=None if u is None else u.ru_maxrss / (1048576 if sys.platform == "darwin" else 1024),
+            in_blocks=None if u is None else u.ru_inblock,
+            out_blocks=None if u is None else u.ru_oublock,
             stdout_sha256=digest.hexdigest(),
             stderr=err.read(2048).decode(errors="replace"),
         )
@@ -145,6 +141,11 @@ class Run:
                 mismatch(row, "stdout differs")
             else:
                 row["parity"]["notes"].append("porcelain output differs")
+        for metric, limit in (("wall_ms", self.args.max_wall_ratio),
+                              ("total_cpu_ms", self.args.max_cpu_ratio)):
+            if limit and b[metric] > limit * a[metric]:
+                ratio = b[metric] / a[metric] if a[metric] else math.inf
+                raise Halt(f"{family} {metric} ratio {ratio:.3f} exceeds budget {limit:g}")
         return row
 
     def fetch_all(self, source, upstream, ref):
@@ -454,7 +455,8 @@ def apply_changes(source, work, parents, oid):
             writes.append((path, mode, blob))
     smallest = 65537
     hot = None
-    for (path, mode, _), data in zip(writes, blobs(source, [x[2] for x in writes])):
+    # Exhaust the streaming helper, including its final status check.
+    for data, (path, mode, _) in zip(blobs(source, [x[2] for x in writes]), writes):
         for p in work:
             target = p / path
             if target.parent.resolve() != target.parent:
@@ -478,7 +480,7 @@ def blobs(source, oids):
     with tempfile.TemporaryFile() as batch:
         batch.write(b"\n".join(oids) + b"\n")
         batch.seek(0)
-        with subprocess.Popen(
+        with commands.process(
             ["git", "cat-file", "--batch"], cwd=source, env=ENV, stdin=batch, stdout=subprocess.PIPE
         ) as proc:
             for oid in oids:
@@ -520,7 +522,7 @@ def shape(repo):
         return len(git(repo, "for-each-ref", prefix).splitlines())
 
     commits = count()
-    with subprocess.Popen(
+    with commands.process(
         ["git", "log", "--root", "--no-renames", "--format=", "--name-only", "-z", "HEAD"],
         cwd=repo,
         env=ENV,
@@ -613,11 +615,12 @@ def summary(rows, top):
             result["mismatches"].append(row["op_index"])
     for tool in TOOLS:
         result["totals"][tool] = {
-            k: sum(r[tool][k] for r in rows)
+            k: None if any(r[tool][k] is None for r in rows) else sum(r[tool][k] for r in rows)
             for k in ("wall_ms", "user_ms", "sys_ms", "total_cpu_ms")
         }
         result["totals"][tool].update(
-            peak_rss_mib=max((r[tool]["peak_rss_mib"] for r in rows), default=0)
+            peak_rss_mib=max((r[tool]["peak_rss_mib"] for r in rows
+                              if r[tool]["peak_rss_mib"] is not None), default=None)
         )
     result.update(
         ops=len(rows),
@@ -768,6 +771,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     extract = sub.add_parser("extract-shape")
+    commands.options(extract)
     extract.add_argument("--repo", type=Path, required=True)
     extract.add_argument("--out", type=Path, required=True)
     corpus = {
@@ -780,6 +784,9 @@ def main():
         if name == "report":
             p.add_argument("input", type=Path)
             continue
+        commands.options(p)
+        p.add_argument("--max-wall-ratio", type=commands.positive)
+        p.add_argument("--max-cpu-ratio", type=commands.positive)
         p.add_argument("--syscalls", action="store_true")
         p.add_argument("--rgit", default=str(ROOT / "target/release/rgit"))
         if name == "synth":
@@ -817,13 +824,22 @@ def main():
         p.add_argument("--ops", default=",".join(OPS))
         p.add_argument("--skip-ops", default="")
     a = parser.parse_args()
+    if a.command != "report":
+        commands.configure(a)
     if a.command == "extract-shape":
         a.out.parent.mkdir(parents=True, exist_ok=True)
-        a.out.write_text(json.dumps(shape(a.repo), indent=2) + "\n")
+        try:
+            a.out.write_text(json.dumps(shape(a.repo), indent=2) + "\n")
+        except commands.Timeout as error:
+            a.out.write_text(json.dumps(error.details, indent=2) + "\n")
+            a.out.with_suffix(".md").write_text(str(error) + "\n")
+            return 1
         return 0
     if a.command == "report":
         save(json.loads(a.input.read_text()), a.out or a.input, a.top)
         return 0
+    if a.max_cpu_ratio and not hasattr(os, "wait4"):
+        parser.error("--max-cpu-ratio needs Unix wait4")
     if a.syscalls and (sys.platform != "linux" or not shutil.which("strace")):
         parser.error("--syscalls needs Linux strace")
     if (set(a.ops.split(",")) | set(a.skip_ops.split(","))) - set(OPS) - {""}:
@@ -841,7 +857,10 @@ def main():
     meta = dict(
         os=platform.platform(),
         cpu=platform.processor() or platform.machine(),
-        git=git(ROOT, "--version").decode().strip(),
+        command_timeout=a.command_timeout,
+        total_timeout=a.total_timeout,
+        max_wall_ratio=a.max_wall_ratio,
+        max_cpu_ratio=a.max_cpu_ratio,
         history="unchecked",
         syscalls=a.syscalls,
         max_commits=a.max_commits,
@@ -854,6 +873,7 @@ def main():
         tmp = Path(folder).resolve()
         source = tmp / "source"
         try:
+            meta["git"] = git(ROOT, "--version").decode().strip()
             if a.command == "synth":
                 if not math.isfinite(a.scale) or a.scale <= 0:
                     parser.error("scale must be positive")
@@ -893,7 +913,7 @@ def main():
             if a.command != "verify-corpus":
                 a.rgit = str(Path(a.rgit).absolute())
                 meta["rgit"] = (
-                    subprocess.check_output([a.rgit, "--version"], env=ENV).decode().strip()
+                    commands.check_output([a.rgit, "--version"], env=ENV).decode().strip()
                 )
                 run = Run(tmp, a, report)
                 if a.command == "fetch-all":
@@ -912,6 +932,8 @@ def main():
                     run.fetch_all(source, upstream, ref)
                 else:
                     run.replay(source, tip, base)
+        except commands.Timeout as error:
+            report.update(error=str(error), **error.details)
         except (Halt, ValueError, OSError, subprocess.CalledProcessError) as e:
             report["error"] = (
                 str(e) + " " + (getattr(e, "stderr", None) or b"").decode(errors="replace")
@@ -922,7 +944,7 @@ def main():
 
 def ancestor(repo, a, b):
     return (
-        subprocess.run(["git", "merge-base", "--is-ancestor", a, b], cwd=repo, env=ENV).returncode
+        commands.run(["git", "merge-base", "--is-ancestor", a, b], cwd=repo, env=ENV).returncode
         == 0
     )
 

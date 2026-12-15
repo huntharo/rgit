@@ -16,7 +16,7 @@ use super::{
     apply::{HeadUpdate, PatchPlan, ThreeWay, field, put_field, read_image, recover, three_way},
     branch::{Head, LocalRepository, WorkflowError, read},
     hooks::{self, Hook, HookCall, HookRunner},
-    object::{install_object, unique_suffix},
+    object::unique_suffix,
     switch::{Checkout, IndexSnapshot, Leaf, Tree, indexed_gitlinks},
 };
 
@@ -522,15 +522,17 @@ impl Session<'_> {
                 .collect::<Vec<_>>();
             let trees = Repository::plan_trees(self.local.hash(), &entries)?;
             if let Some(plan) = &plan {
+                let mut installs = crate::write::object::WriteReader::default();
                 for leaf in next.values().filter(|leaf| leaf.mode != 0o160000) {
                     if let Some(data) = plan.blobs.get(&leaf.oid) {
-                        if install_object(
-                            &self.local.common,
-                            self.local.hash(),
-                            ObjectKind::Blob,
-                            data,
-                        )?
-                        .oid()
+                        if installs
+                            .install(
+                                &self.local.common,
+                                self.local.hash(),
+                                ObjectKind::Blob,
+                                data,
+                            )?
+                            .oid()
                             != leaf.oid
                         {
                             return Err(store_corrupt("am blob hash mismatch"));
@@ -773,9 +775,12 @@ fn rollback_stage(local: &LocalRepository) -> Result<Tree, Error> {
         .filter(|entry| entry.stage != 0)
         .map(|entry| entry.path.to_vec())
         .collect();
+    let mut installs = crate::write::object::WriteReader::default();
     for path in unmerged {
         if let Some((leaf, data)) = read_image(wt, &path, local.hash())? {
-            if install_object(&local.common, local.hash(), ObjectKind::Blob, &data)?.oid()
+            if installs
+                .install(&local.common, local.hash(), ObjectKind::Blob, &data)?
+                .oid()
                 != leaf.oid
             {
                 return Err(store_corrupt("am blob hash mismatch"));

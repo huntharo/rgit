@@ -8,7 +8,7 @@
 //! first object write; only lock contention or a concurrent reference move
 //! discovered at publication can leave new, unreferenced objects behind.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rgit_kernel::object::identity_forbidden_byte;
 
@@ -282,16 +282,25 @@ impl Repository {
     pub fn write_tree_from_index(&self) -> Result<ObjectId, Error> {
         let anchors = RefAnchors::open(self)?;
         super::object::check_object_store(&anchors.common)?;
-        let plan = self.plan_tree_from_index(&anchors)?;
+        let plan = self.plan_tree_from_index(&anchors, None)?;
         self.write_planned_trees(&anchors.common, &plan)?;
         Ok(plan.root)
     }
 
     /// Validate the index and compute every tree object in memory, without
     /// writing anything.
-    fn plan_tree_from_index(&self, anchors: &RefAnchors) -> Result<TreePlan, Error> {
+    fn plan_tree_from_index(
+        &self,
+        anchors: &RefAnchors,
+        parent: Option<ObjectId>,
+    ) -> Result<TreePlan, Error> {
         let index = self.read_index_anchored(&anchors.git)?;
-        self.plan_tree_from_entries(anchors, &index.entries, &HashSet::new())
+        self.plan_tree_from_entries(
+            anchors,
+            &index.entries,
+            &HashSet::new(),
+            index.cache_tree.first().copied().or(parent),
+        )
     }
 
     fn plan_tree_from_entries(
@@ -299,36 +308,35 @@ impl Repository {
         anchors: &RefAnchors,
         entries: &[StoredEntry],
         staged_objects: &HashSet<ObjectId>,
+        existing: Option<ObjectId>,
     ) -> Result<TreePlan, Error> {
         let hash = self.object_hash();
         if entries.iter().any(|entry| entry.stage != 0) {
             return Err(Error::UnmergedIndex);
         }
         let mut files = Vec::with_capacity(entries.len());
+        let mut checked = HashSet::new();
         for entry in entries {
             check_index_entry(entry, hash)?;
-            if !staged_objects.contains(&entry.id) {
+            if !staged_objects.contains(&entry.id) && checked.insert(entry.id) {
                 self.require_kind(anchors, entry.id, ObjectKind::Blob)?;
             }
             files.push((entry.path.as_slice(), entry.mode, entry.id));
         }
-        Self::plan_trees(hash, &files)
+        Self::plan_with_existing(hash, &files, Some(anchors), existing)
     }
 
-    /// Store planned trees bottom-up; each is synced (an existing loose copy
-    /// too) by `write_loose_object`.
+    /// Publish the tree batch and sync all loose copies before updating refs.
     pub(super) fn write_planned_trees(
         &self,
         common: &Anchor,
         plan: &TreePlan,
     ) -> Result<(), Error> {
-        for (expected, data) in &plan.objects {
-            let id = self.write_loose_object_at(common, ObjectKind::Tree, data)?;
-            if id != *expected {
-                return Err(super::refs::corrupt("tree object hash mismatch"));
-            }
-        }
-        Ok(())
+        let objects = plan
+            .objects
+            .iter()
+            .map(|(id, data)| (*id, ObjectKind::Tree, data.as_slice()));
+        self.install_prepared(common, objects)
     }
 
     /// Commit the index on top of HEAD (or as a root commit on an unborn
@@ -780,9 +788,10 @@ impl Repository {
                 &anchors,
                 projected.as_deref().unwrap_or(&staged.state.entries),
                 &objects,
+                parent_tree,
             )?
         } else {
-            self.plan_tree_from_index(&anchors)?
+            self.plan_tree_from_index(&anchors, parent_tree)?
         };
         let tree = plan.root;
         if !allow_empty && parents.len() <= 1 {
@@ -886,11 +895,7 @@ impl Repository {
         // requires HEAD to still name the branch, so HEAD cannot be re-pointed
         // (for example by a branch switch) in between; HEAD is not touched.
         if let Some(table) = reftable {
-            for &(expected, kind, bytes) in &objects {
-                if self.write_loose_object_at(&anchors.common, kind, bytes)? != expected {
-                    return Err(super::refs::corrupt("prepared object hash mismatch"));
-                }
-            }
+            self.install_prepared(&anchors.common, objects.iter().copied())?;
             if let Some(parent) = parent {
                 self.sync_loose_object(&anchors, parent)?;
             }
@@ -986,7 +991,7 @@ impl Repository {
 
     /// Read a parent commit through the anchored object store.
     fn parent_commit(&self, anchors: &RefAnchors, id: ObjectId) -> Result<Vec<u8>, Error> {
-        let object = self.read_object_at(&anchors.common, id)?;
+        let object = anchors.reader.borrow_mut().read(&anchors.common, id)?;
         let actual = object.kind.into();
         if actual != ObjectKind::Commit {
             return Err(Error::UnexpectedKind {
@@ -1042,13 +1047,21 @@ impl Repository {
         hash: HashKind,
         files: &[(&[u8], u32, ObjectId)],
     ) -> Result<TreePlan, Error> {
+        Self::plan_with_existing(hash, files, None, None)
+    }
+
+    fn plan_with_existing(
+        hash: HashKind,
+        files: &[(&[u8], u32, ObjectId)],
+        anchors: Option<&RefAnchors>,
+        root: Option<ObjectId>,
+    ) -> Result<TreePlan, Error> {
         let mut plan = TreePlan {
             root: ObjectId::empty_tree(hash),
             objects: Vec::new(),
             seen: HashSet::new(),
         };
-        // Each open level: (directory path without trailing '/', entries).
-        let mut stack: Vec<(Vec<u8>, Vec<TreeItem>)> = vec![(Vec::new(), Vec::new())];
+        let mut stack = vec![TreeLevel::open(Vec::new(), anchors, root)?];
         for (path, mode, id) in files {
             let path: &[u8] = path;
             let (directory, name) = match path.iter().rposition(|&byte| byte == b'/') {
@@ -1057,7 +1070,7 @@ impl Repository {
             };
             // Close levels that are not ancestors of (or equal to) `directory`.
             while stack.len() > 1 {
-                let open = &stack[stack.len() - 1].0;
+                let open = &stack[stack.len() - 1].path;
                 let inside = directory == open.as_slice()
                     || (directory.starts_with(open) && directory.get(open.len()) == Some(&b'/'));
                 if inside {
@@ -1066,18 +1079,26 @@ impl Repository {
                 Self::close_level(hash, &mut stack, &mut plan)?;
             }
             // Open the remaining directory components.
-            let open_len = stack[stack.len() - 1].0.len();
+            let open_len = stack[stack.len() - 1].path.len();
             if directory.len() > open_len {
                 let start = if open_len == 0 { 0 } else { open_len + 1 };
                 let mut offset = start;
                 for component in directory[start..].split(|&byte| byte == b'/') {
                     offset += component.len();
-                    stack.push((directory[..offset].to_vec(), Vec::new()));
+                    let child = stack
+                        .last()
+                        .and_then(|level| level.children.get(component))
+                        .copied();
+                    stack.push(TreeLevel::open(
+                        directory[..offset].to_vec(),
+                        anchors,
+                        child,
+                    )?);
                     offset += 1;
                 }
             }
             let level = stack.len() - 1;
-            stack[level].1.push(TreeItem {
+            stack[level].items.push(TreeItem {
                 name: name.to_vec(),
                 mode: *mode,
                 id: *id,
@@ -1086,18 +1107,23 @@ impl Repository {
         while stack.len() > 1 {
             Self::close_level(hash, &mut stack, &mut plan)?;
         }
-        let (_, items) = stack.pop().ok_or(Error::Injected("tree stack underflow"))?;
-        plan.root = Self::plan_tree_object(hash, items, &mut plan)?;
+        let level = stack.pop().ok_or(Error::Injected("tree stack underflow"))?;
+        plan.root = Self::plan_tree_object(hash, level.items, level.existing, &mut plan)?;
         Ok(plan)
     }
 
     fn close_level(
         hash: HashKind,
-        stack: &mut Vec<(Vec<u8>, Vec<TreeItem>)>,
+        stack: &mut Vec<TreeLevel>,
         plan: &mut TreePlan,
     ) -> Result<(), Error> {
-        let (path, items) = stack.pop().ok_or(Error::Injected("tree stack underflow"))?;
-        let id = Self::plan_tree_object(hash, items, plan)?;
+        let TreeLevel {
+            path,
+            items,
+            existing,
+            ..
+        } = stack.pop().ok_or(Error::Injected("tree stack underflow"))?;
+        let id = Self::plan_tree_object(hash, items, existing, plan)?;
         let name = match path.iter().rposition(|&byte| byte == b'/') {
             Some(slash) => path[slash + 1..].to_vec(),
             None => path,
@@ -1105,7 +1131,7 @@ impl Repository {
         let parent = stack
             .last_mut()
             .ok_or(Error::Injected("tree stack underflow"))?;
-        parent.1.push(TreeItem {
+        parent.items.push(TreeItem {
             name,
             mode: 0o040000,
             id,
@@ -1116,6 +1142,7 @@ impl Repository {
     fn plan_tree_object(
         hash: HashKind,
         items: Vec<TreeItem>,
+        existing: Option<ExistingTree>,
         plan: &mut TreePlan,
     ) -> Result<ObjectId, Error> {
         use rgit_kernel::tree::{self, TreeEntry};
@@ -1131,6 +1158,19 @@ impl Repository {
             })
             .collect::<Result<_, _>>()?;
         entries.sort_unstable_by(tree::compare);
+        // A TREE extension is a hint, never authority for staged content.
+        // Every leaf and child ID must match the authenticated tree.
+        if let Some(old) = existing
+            && tree::decode(&old.data, hash)? == entries
+        {
+            if plan.seen.insert(old.id) && old.loose {
+                // Batch publication also verifies and syncs pre-existing
+                // loose trees. Packed copies are already durable.
+                plan.objects.push((old.id, old.data));
+            }
+            return Ok(old.id);
+        }
+        crate::store::count_work(|work| work.tree_builds += 1);
         let data = crate::inspection::encode_tree(&entries, hash)?;
         let id = super::object::hash_object(hash, ObjectKind::Tree, &data)?;
         if plan.seen.insert(id) {
@@ -1171,6 +1211,63 @@ fn check_index_entry(entry: &StoredEntry, hash: HashKind) -> Result<(), Error> {
         ));
     }
     Ok(())
+}
+
+struct ExistingTree {
+    id: ObjectId,
+    data: Vec<u8>,
+    loose: bool,
+}
+
+struct TreeLevel {
+    path: Vec<u8>,
+    items: Vec<TreeItem>,
+    children: HashMap<Vec<u8>, ObjectId>,
+    existing: Option<ExistingTree>,
+}
+
+impl TreeLevel {
+    fn open(
+        path: Vec<u8>,
+        anchors: Option<&RefAnchors>,
+        id: Option<ObjectId>,
+    ) -> Result<Self, Error> {
+        let mut level = Self {
+            path,
+            items: Vec::new(),
+            children: HashMap::new(),
+            existing: None,
+        };
+        if let (Some(anchors), Some(id)) = (anchors, id)
+            && !id.is_empty_tree()
+        {
+            // Apply the same no-follow refusal as object installation even
+            // when an existing tree lets us skip publication altogether.
+            super::object::check_loose_path(anchors.objects()?, &id)?;
+            let (object, loose) = match anchors
+                .reader
+                .borrow_mut()
+                .read_with_origin(&anchors.common, id)
+            {
+                Ok(value) => value,
+                Err(Error::MissingObject(missing)) if missing == id => return Ok(level),
+                Err(error) => return Err(error),
+            };
+            if object.kind == crate::store::ObjectKind::Tree {
+                for entry in rgit_kernel::tree::decode(&object.data, id.kind())? {
+                    if entry.mode == rgit_kernel::tree::TreeMode::Tree {
+                        level.children.insert(entry.name.to_vec(), entry.oid.into());
+                    }
+                }
+                level.existing = Some(ExistingTree {
+                    id,
+                    data: object.data,
+                    loose,
+                });
+            }
+        }
+        Ok(level)
+    }
 }
 
 struct TreeItem {

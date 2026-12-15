@@ -273,7 +273,7 @@ impl Repository {
     ) -> Result<(), Error> {
         let mut tree = self.notes_tree(name)?;
         let source = tree.id(from).ok_or(NoteConflict::Missing(from))?;
-        self.inner.object_database()?.read(to.oid())?;
+        self.inner.object_database()?.read_one(to.oid())?;
         check_overwrite(to, tree.id(to), force)?;
         tree.set(to, Some(source));
         self.publish_notes(
@@ -567,12 +567,12 @@ impl Repository {
                 .map(|(path, &(mode, id))| (path.as_slice(), mode, id))
                 .collect::<Vec<_>>(),
         )?;
-        for (expected, content) in tree.blobs {
-            let id = self.write_loose_object_at(&anchors.common, ObjectKind::Blob, &content)?;
-            if expected != id {
-                return Err(store_corrupt("Notes blob hash mismatch"));
-            }
-        }
+        self.install_prepared(
+            &anchors.common,
+            tree.blobs
+                .iter()
+                .map(|(&id, data)| (id, ObjectKind::Blob, data.as_slice())),
+        )?;
         self.write_planned_trees(&anchors.common, &planned)?;
         let mut request = identities.clone();
         request.message = reason.to_vec();

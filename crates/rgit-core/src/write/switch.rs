@@ -605,6 +605,7 @@ enum CheckoutMode {
     Worktree,
     OverwriteIgnored,
     Merge,
+    FastForward,
     FreshClone,
 }
 
@@ -682,6 +683,28 @@ impl Checkout {
         db: &ObjectDatabase,
     ) -> Result<Self, Error> {
         Self::with_blobs(repo, wt, source, target, paths, require_clean, (db, None))
+    }
+
+    pub(super) fn fast_forward(
+        repo: &LocalRepository,
+        wt: &Anchor,
+        source: &Tree,
+        target: &Tree,
+        paths: &BTreeSet<Vec<u8>>,
+        db: &ObjectDatabase,
+    ) -> Result<Self, Error> {
+        Self::plan(
+            repo,
+            Some(wt),
+            source,
+            target,
+            paths,
+            true,
+            (db, None),
+            None,
+            true,
+            CheckoutMode::FastForward,
+        )
     }
 
     pub(super) fn with_blobs(
@@ -797,6 +820,7 @@ impl Checkout {
         };
         let mut conflicts = BTreeMap::<Vec<u8>, [Option<Leaf>; 3]>::new();
         let mut loaded = 0usize;
+        let mut reader = ReadSession::new(db);
         for path in paths {
             let base_opt = old_tree.get(path).copied();
             let staged_opt = source.get(path).copied();
@@ -810,7 +834,7 @@ impl Checkout {
             }
             let expected = match base_opt {
                 Some(base) => {
-                    let mut exp = content(db, base, &mut loaded)?;
+                    let mut exp = content(&mut reader, base, &mut loaded)?;
                     exp.emulate_link = base.mode == 0o120000 && !repo.store.settings().symlinks;
                     let rule = projection.for_path(path)?;
                     prepare_clean(repo, wt, &rule, path, &mut exp)?;
@@ -941,6 +965,7 @@ impl Checkout {
         self.confirm(wt)?;
         // Every conflict stage must refer to a durable blob before the
         // index can be published (ADR-0003).
+        let mut installs = crate::write::object::WriteReader::default();
         for (path, stages) in &conflicts {
             for leaf in [stages[0], stages[1]].into_iter().flatten() {
                 repo.sync_object(leaf.oid)?;
@@ -948,7 +973,7 @@ impl Checkout {
             if stages[2].is_some()
                 && let Some(local) = self.clean.get(path)
             {
-                super::object::install_object(
+                installs.install(
                     &repo.common,
                     repo.hash(),
                     crate::ObjectKind::Blob,
@@ -1072,7 +1097,9 @@ impl Checkout {
                 paths,
                 objects,
                 mode == CheckoutMode::Merge,
-                allow_filter,
+                // Fast-forward does not run merge drivers. Resolve filters
+                // only for paths actually read or written below.
+                allow_filter || mode == CheckoutMode::FastForward,
             )?
         } else {
             Default::default()
@@ -1095,6 +1122,15 @@ impl Checkout {
                 }
             }
         }
+        if !allow_filter {
+            filter::require_unconfigured(
+                &repo.store,
+                input_rules
+                    .values()
+                    .chain(output_rules.values())
+                    .filter_map(|rule| rule.filter.as_ref()),
+            )?;
+        }
         db.prefetch(paths.iter().flat_map(|path| {
             [
                 target.get(path),
@@ -1107,6 +1143,8 @@ impl Checkout {
         }))
         .map_err(super::branch::boxed)?;
         let mut loaded = 0usize;
+        let mut reader = ReadSession::new(db);
+        let mut synced = BTreeSet::new();
         for path in paths {
             if let Some(&leaf) = target.get(path) {
                 let change = if let Some(data) = blobs.and_then(|blobs| blobs.get(&leaf.oid)) {
@@ -1116,8 +1154,11 @@ impl Checkout {
                     }
                     Change::new(leaf, data.clone())
                 } else {
-                    let change = content(db, leaf, &mut loaded)?;
-                    repo.sync_object(leaf.oid)?;
+                    let (object, loose) = reader.read_with_origin(leaf.oid).map_err(boxed)?;
+                    let change = checked_content(object, leaf, &mut loaded)?;
+                    if loose && synced.insert(leaf.oid) {
+                        repo.sync_object(leaf.oid)?;
+                    }
                     change
                 };
                 plan.write.insert(path.clone(), change);
@@ -1131,7 +1172,7 @@ impl Checkout {
                     {
                         Change::new(leaf, data.clone())
                     } else {
-                        content(db, leaf, &mut loaded)?
+                        content(&mut reader, leaf, &mut loaded)?
                     };
                     plan.clean.insert(path.clone(), expected);
                 }
@@ -1210,7 +1251,9 @@ impl Checkout {
                 source,
                 require_clean,
                 (mode == CheckoutMode::OverwriteIgnored).then_some(repo),
-                mode == CheckoutMode::Merge && require_clean && repo.store.settings().ignore_case,
+                matches!(mode, CheckoutMode::Merge | CheckoutMode::FastForward)
+                    && require_clean
+                    && repo.store.settings().ignore_case,
             )?;
             plan.confirm(wt)?;
         }
@@ -1248,7 +1291,8 @@ impl Checkout {
             &paths,
             (db, None),
             false,
-            filter::enabled(),
+            // Resolve each clean rule before deciding if a driver is needed.
+            true,
         )?;
         let config = ConversionConfig::read(&repo.store)?;
         let mut rules = BTreeMap::new();
@@ -1257,9 +1301,16 @@ impl Checkout {
                 rules.insert(path, attributes.rule(config, path)?);
             }
         }
+        if !filter::enabled() {
+            filter::require_unconfigured(
+                &repo.store,
+                rules.values().filter_map(|rule| rule.filter.as_ref()),
+            )?;
+        }
         let mut loaded = 0usize;
+        let mut reader = ReadSession::new(db);
         for path in &paths {
-            let mut expected = content(db, source[path], &mut loaded)?;
+            let mut expected = content(&mut reader, source[path], &mut loaded)?;
             expected.emulate_link =
                 expected.leaf.mode == 0o120000 && !repo.store.settings().symlinks;
             if let Some(rule) = rules.get(path) {
@@ -1803,7 +1854,8 @@ fn checkout_attributes(
         input.info = Some(rules);
         output.info = Some(AttributeRules::new(&bytes, fold, true));
     }
-    let tree_attrs = |tree: &Tree, name: &[u8]| -> Result<Option<Vec<u8>>, Error> {
+    let mut reader = ReadSession::new(db);
+    let mut tree_attrs = |tree: &Tree, name: &[u8]| -> Result<Option<Vec<u8>>, Error> {
         let Some(leaf) = tree.get(name) else {
             return Ok(None);
         };
@@ -1812,7 +1864,7 @@ fn checkout_attributes(
         }
         let data = match blobs.and_then(|blobs| blobs.get(&leaf.oid)) {
             Some(data) => data.clone(),
-            None => content(db, *leaf, &mut 0)?.data,
+            None => content(&mut reader, *leaf, &mut 0)?.data,
         };
         if data.len() > limit {
             return Err(WorkflowError::Limit("attributes").into());
@@ -1945,7 +1997,11 @@ fn prepare_clean(
     Ok(())
 }
 
-fn content(db: &ObjectDatabase, leaf: Leaf, loaded: &mut usize) -> Result<Change, Error> {
+fn content(
+    db: &mut ReadSession<&ObjectDatabase>,
+    leaf: Leaf,
+    loaded: &mut usize,
+) -> Result<Change, Error> {
     let object = db.read(leaf.oid).map_err(boxed)?;
     checked_content(object, leaf, loaded)
 }
@@ -2003,10 +2059,10 @@ pub(super) fn check_content(
     wt: &Anchor,
     path: &[u8],
     leaf: Leaf,
-    db: &ObjectDatabase,
+    reader: &mut ReadSession<&ObjectDatabase>,
     trust_mode: bool,
 ) -> Result<bool, Error> {
-    matches_content(wt, path, &content(db, leaf, &mut 0)?, trust_mode)
+    matches_content(wt, path, &content(reader, leaf, &mut 0)?, trust_mode)
 }
 
 fn matches_content(

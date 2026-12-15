@@ -214,7 +214,7 @@ impl Repository {
             .as_deref()
             .ok_or(Error::UnsupportedCapability("no notes merge destination"))?;
         let name = self.notes_ref(Some(name))?;
-        let db = self.inner.local_object_database()?;
+        let mut db = crate::store::odb::ReadSession::new(self.inner.local_object_database()?);
         let object = db.read(partial.oid())?;
         if object.kind != crate::store::ObjectKind::Commit {
             return Err(store_corrupt("Invalid notes merge commit kind"));

@@ -1,12 +1,18 @@
 """Offline differential tests. Build target/release/rgit first."""
 
 import json
+import os
+import time
+import random
+import shutil
+import statistics
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import replay_lifecycle_bench as bench
 from replay_lifecycle_bench import git, rev
 
@@ -55,7 +61,7 @@ class Replay(unittest.TestCase):
     def invoke(self, *args, fail=False):
         out = self.root / "results"
         proc = subprocess.run(
-            [sys.executable, bench.__file__, *args, "--out", out], capture_output=True
+            [sys.executable, bench.__file__, *args, "--out", out], capture_output=True, timeout=60
         )
         self.assertTrue(out.with_suffix(".md").exists(), proc.stderr)
         data = json.loads(out.with_suffix(".json").read_text())
@@ -66,6 +72,116 @@ class Replay(unittest.TestCase):
         ]
         self.assertEqual(proc.returncode, int(fail), (proc.stdout, proc.stderr, bad))
         return data
+
+    def test_setup_timeout_report(self):
+        result = self.invoke("replay", "--local-repo", self.repo, "--rgit", "git",
+                             "--total-timeout", "0.000001", fail=True)
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["scope"], "total")
+        self.assertIn("timed_out: true", (self.root / "results.md").read_text())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups")
+    def test_command_timeout_cleanup(self):
+        marker = self.root / "survivor"
+        # Leave a descendant ignoring TERM, even when its parent exits.
+        script = self.root / "slow"
+        script.write_text(
+            f"#!{sys.executable}\n"
+            "import os, signal, time\n"
+            "if not os.fork():\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "    time.sleep(1.5)\n"
+            f"    open({str(marker)!r}, 'w').close()\n"
+            "time.sleep(20)\n"
+        )
+        script.chmod(0o755)
+        start = time.monotonic()
+        result = self.invoke("replay", "--local-repo", self.repo,
+                             "--rgit", script, "--command-timeout", "0.5", fail=True)
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["command"][0], str(script))
+        self.assertEqual(result["timeout_seconds"], 0.5)
+        time.sleep(1.1)
+        self.assertFalse(marker.exists())
+
+    def test_measured_timeout(self):
+        with self.assertRaises(bench.commands.Timeout):
+            from unittest.mock import patch
+            with patch.object(bench.commands, "command_timeout", 0.1):
+                bench.measure(self.repo, [sys.executable, "-c", "import time; time.sleep(10)"],
+                              bench.ENV, False)
+
+    def test_ratio_budgets(self):
+        for metric in (("wall", "cpu") if hasattr(os, "wait4") else ("wall",)):
+            result = self.invoke("replay", "--local-repo", self.repo, "--rgit", "git",
+                                 f"--max-{metric}-ratio", "0.000001", fail=True)
+            self.assertIn("exceeds budget", result["error"])
+            self.assertEqual(len(result["operations"]), 1)
+            self.assertEqual(result["summary"]["failed"], 0)
+
+    def test_other_suite_timeout(self):
+        report = self.root / "bench.json"
+        proc = subprocess.run([
+            sys.executable, Path(bench.__file__).with_name("bench_rgit_vs_git.py"),
+            "--existing-repo", self.repo, "--rgit", "git", "--json", report,
+            "--total-timeout", "0.000001",
+        ], capture_output=True, timeout=10)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertTrue(json.loads(report.read_text())["timed_out"])
+        self.assertIn("timed_out: true", report.with_suffix(".md").read_text())
+
+    @unittest.skipUnless(shutil.which("git") and hasattr(os, "wait4"), "needs Git and wait4")
+    def test_release_ratios(self):
+        """Paired medians on identical fresh copies, with startup and scheduler slack."""
+        binary = Path(os.environ.get("RGIT_RATIO_BINARY", bench.ROOT / "target/release/rgit"))
+        if not binary.is_file():
+            self.skipTest("build release rgit first")
+        # A large, poorly compressible record makes per-path pack scans expensive.
+        (self.repo / "padding").write_bytes(random.Random(42).randbytes(1024 * 1024))
+        for i in range(128):
+            d = self.repo / f"dir{i}"
+            d.mkdir()
+            (d / "file").write_text(f"needle {i}\n")
+        self.commit("packed")
+        # Hold durable publication work constant. The geometric Rust fixture
+        # separately checks the case where every path must be projected.
+        packed = rev(self.repo)
+        git(self.repo, "repack", "-ad")
+        samples = {}
+        for i in range(3):
+            for exe in (("git", binary) if i % 2 == 0 else (binary, "git")):
+                with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                    work = Path(tmp) / "work"
+                    shutil.copytree(self.repo, work)
+                    remote = Path(tmp) / "upstream"
+                    git(work, "init", "--bare", "-b", "main", remote)
+
+                    def sample(*args):
+                        row = bench.measure(work, [exe, *args], bench.ENV, False)
+                        self.assertEqual(row["exit_code"], 0, row["stderr"])
+                        samples.setdefault(args[0], {}).setdefault(exe, []).append(row)
+
+                    sample("grep", "-F", "needle")
+                    (work / "dir0/file").write_text("change\n")
+                    sample("add", "-A", "-f")
+                    sample("commit", "-m", "changed")
+                    sample("push", remote, "main")
+                    sample("fetch", remote, "main")
+                    sample("commit-graph", "write", "--reachable", "--changed-paths")
+                    sample("repack", "-ad", "--write-midx", "--write-bitmap-index")
+                    git(work, "checkout", "-q", "-b", "reader", packed)
+                    sample("checkout", "main")
+                    git(work, "checkout", "-q", "reader")
+                    sample("merge", "--ff-only", "main")
+                    git(work, "reset", "--hard", packed)
+                    sample("pull", "--ff-only", remote, "main")
+        for family, pair in samples.items():
+            for metric, slack in (("total_cpu_ms", 15), ("wall_ms", 40)):
+                with self.subTest(family=family, metric=metric):
+                    base, current = (statistics.median(r[metric] for r in pair[exe])
+                                     for exe in ("git", binary))
+                    self.assertLessEqual(current, 6 * base + slack, (base, current))
 
     def test_full(self):
         self.fixture()

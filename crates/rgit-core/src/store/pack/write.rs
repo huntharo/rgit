@@ -1,13 +1,13 @@
 //! Bounded, deterministic pack writer using only backward delta references.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::Write,
 };
 
 use rgit_kernel::oid::{ObjectKind, Oid};
 
-use crate::{Error, store::odb::Object, write::object::compress_at};
+use crate::{Error, store::odb::Object, write::object::compress_with};
 
 use super::{
     CompressedRecord, Kind,
@@ -29,7 +29,9 @@ pub(crate) struct PackWriter<W> {
     entries: Entries,
     offset: u64,
     limit: u64,
-    compression: u8,
+    compressor: zlib_rs::Deflate,
+    scratch: Vec<u8>,
+    pending_bytes: usize,
     delta: bool,
     window: usize,
     max_depth: u8,
@@ -53,18 +55,26 @@ struct Base {
     offset: u64,
     depth: u8,
     data: Vec<u8>,
-    blocks: HashMap<u128, usize>,
+    blocks: Vec<u32>,
+}
+
+// A collision only loses a compression opportunity. Always check all
+// sixteen bytes before emitting a copy. A single bounded probe avoids a
+// general-purpose hash table lookup for every byte of every candidate.
+fn block_slot(bytes: &[u8; BLOCK], mask: usize) -> usize {
+    let value = u128::from_le_bytes(*bytes);
+    let key = value as u64 ^ ((value >> 64) as u64).rotate_left(23);
+    (key.wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & mask
 }
 
 impl Base {
     fn new(offset: u64, depth: u8, data: Vec<u8>) -> Self {
         #[cfg(test)]
         DELTA_BYTES.with(|work| work.set(work.get() + data.len()));
-        let mut blocks = HashMap::with_capacity(data.len() / BLOCK);
-        for (index, bytes) in data.as_chunks::<BLOCK>().0.iter().enumerate() {
-            blocks
-                .entry(u128::from_ne_bytes(*bytes))
-                .or_insert(index * BLOCK);
+        let size = (data.len() / BLOCK * 2).next_power_of_two();
+        let mut blocks = vec![u32::MAX; size];
+        for (index, bytes) in data.as_chunks::<BLOCK>().0.iter().enumerate().rev() {
+            blocks[block_slot(bytes, size - 1)] = (index * BLOCK) as u32;
         }
         Self {
             offset,
@@ -92,7 +102,9 @@ impl<W: Write> PackWriter<W> {
             entries: BTreeMap::new(),
             offset: 12,
             limit,
-            compression: 1,
+            compressor: zlib_rs::Deflate::new(1, true, 15),
+            scratch: vec![0; 64 * 1024],
+            pending_bytes: 0,
             delta: true,
             window: WINDOW,
             max_depth: MAX_DEPTH,
@@ -106,7 +118,7 @@ impl<W: Write> PackWriter<W> {
     }
 
     pub(crate) fn with_compression(mut self, level: u8) -> Self {
-        self.compression = level;
+        self.compressor = zlib_rs::Deflate::new(level.into(), true, 15);
         self
     }
 
@@ -162,8 +174,9 @@ impl<W: Write> PackWriter<W> {
         if !self.delta || object.data.len() > MAX_DELTA_INPUT {
             return self.record(id, object);
         }
+        self.pending_bytes += object.data.len();
         self.pending.push((id, object));
-        if self.pending.len() == BATCH {
+        if self.pending.len() == BATCH || self.pending_bytes >= 2 * 1024 * 1024 {
             self.flush()?;
         }
         Ok(())
@@ -212,6 +225,7 @@ impl<W: Write> PackWriter<W> {
     }
 
     fn flush(&mut self) -> Result<(), Error> {
+        self.pending_bytes = 0;
         let mut batch = std::mem::take(&mut self.pending);
         let ids: BTreeSet<_> = batch.iter().map(|(id, _)| *id).collect();
         let mut names: BTreeMap<Oid, Vec<u8>> = BTreeMap::new();
@@ -248,9 +262,17 @@ impl<W: Write> PackWriter<W> {
     }
 
     fn record(&mut self, id: Oid, object: Object) -> Result<(), Error> {
+        crate::store::count_work(|work| work.packed_objects += 1);
         let mut record = Vec::new();
         full_object_header(&mut record, object.kind, object.data.len());
-        compress_at(&mut record, b"", &object.data, self.compression)?;
+        self.compressor.reset();
+        compress_with(
+            &mut record,
+            b"",
+            &object.data,
+            &mut self.compressor,
+            &mut self.scratch,
+        )?;
         let mut depth = 0;
         let bases = &mut self.bases[kind_order(object.kind)];
         if self.delta && (BLOCK * 2..=MAX_DELTA_INPUT).contains(&object.data.len()) {
@@ -269,7 +291,14 @@ impl<W: Write> PackWriter<W> {
                 candidate.clear();
                 object_header(&mut candidate, 7, delta.len());
                 candidate.extend_from_slice(base_id.as_bytes());
-                compress_at(&mut candidate, b"", &delta, self.compression)?;
+                self.compressor.reset();
+                compress_with(
+                    &mut candidate,
+                    b"",
+                    &delta,
+                    &mut self.compressor,
+                    &mut self.scratch,
+                )?;
                 if candidate.len() + MIN_SAVING <= record.len() {
                     std::mem::swap(&mut record, &mut candidate);
                     depth = 1;
@@ -293,7 +322,14 @@ impl<W: Write> PackWriter<W> {
                 candidate.clear();
                 object_header(&mut candidate, 6, delta.len());
                 offset_bytes(&mut candidate, self.offset - base.offset);
-                compress_at(&mut candidate, b"", &delta, self.compression)?;
+                self.compressor.reset();
+                compress_with(
+                    &mut candidate,
+                    b"",
+                    &delta,
+                    &mut self.compressor,
+                    &mut self.scratch,
+                )?;
                 if candidate.len() + MIN_SAVING <= record.len() {
                     std::mem::swap(&mut record, &mut candidate);
                     depth = base.depth + 1;
@@ -382,7 +418,8 @@ fn make_delta(base: &Base, target: &[u8]) -> Vec<u8> {
     while let Some(block) = target[position..].first_chunk::<BLOCK>() {
         #[cfg(test)]
         DELTA_BYTES.with(|work| work.set(work.get() + BLOCK));
-        let Some(&offset) = base.blocks.get(&u128::from_ne_bytes(*block)) else {
+        let offset = base.blocks[block_slot(block, base.blocks.len() - 1)] as usize;
+        if offset >= base.data.len() || &base.data[offset..offset + BLOCK] != block {
             position += 1;
             continue;
         };

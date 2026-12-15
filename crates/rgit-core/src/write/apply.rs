@@ -13,7 +13,7 @@ use rgit_kernel::{
 use super::{
     LockFile, RefAction, RefEdit, RefExpectation, RefLog,
     branch::{LocalRepository, WorkflowError, boxed, parents, read},
-    object::{check_object_store, hash_object, install_object},
+    object::{check_object_store, hash_object},
     switch::{
         Checkout, IndexSnapshot, Leaf, Projection, Tree, encode_index, entry, indexed, tree_index,
         validate_names,
@@ -224,7 +224,7 @@ impl Repository {
             .ok_or(Error::UnsupportedCapability(
                 "missing patch preimage blob for fake ancestor",
             ))?;
-            if verified.insert(oid) && db.read(oid)?.kind != crate::store::ObjectKind::Blob {
+            if verified.insert(oid) && session.read(oid)?.kind != crate::store::ObjectKind::Blob {
                 return Err(Error::UnsupportedCapability("non-blob patch preimage"));
             }
             if base.insert(path.clone(), Leaf { oid, mode }).is_some() {
@@ -392,6 +392,7 @@ impl PatchPlan {
         let rules = worktree
             .map(|wt| Projection::read(local, wt, &staged, &staged, &paths, (&db, None), false))
             .transpose()?;
+        let mut session = crate::store::odb::ReadSession::new(&db);
         let mut private_images = rules.as_ref().is_some_and(Projection::has_filters);
         let mut blobs = BTreeMap::new();
         let mut source = Tree::new();
@@ -422,7 +423,8 @@ impl PatchPlan {
                                     .get(path)
                                     .filter(|index| index.mode != 0o120000)
                                     .map(|index| {
-                                        db.read(index.oid)
+                                        session
+                                            .read(index.oid)
                                             .map(|object| crate::conversion::has_crlf(&object.data))
                                     })
                                     .transpose()?
@@ -535,7 +537,7 @@ impl PatchPlan {
             if let Some(leaf) = old
                 && let std::collections::btree_map::Entry::Vacant(slot) = blobs.entry(leaf.oid)
             {
-                let object = db.read(leaf.oid)?;
+                let object = session.read(leaf.oid)?;
                 if object.kind != crate::store::ObjectKind::Blob {
                     return Err(Error::UnexpectedKind {
                         expected: ObjectKind::Blob,
@@ -822,9 +824,13 @@ impl PatchPlan {
                     .map(|leaf| leaf.oid),
             );
         }
+        let mut installs = crate::write::object::WriteReader::default();
         for id in needed {
             if let Some(data) = self.blobs.get(&id)
-                && install_object(&local.common, local.hash(), ObjectKind::Blob, data)?.oid() != id
+                && installs
+                    .install(&local.common, local.hash(), ObjectKind::Blob, data)?
+                    .oid()
+                    != id
             {
                 return Err(store_corrupt("Patch blob hash mismatch"));
             }
@@ -1214,20 +1220,24 @@ pub(super) fn three_way(
     // local loose fanout only once, even for a batch of colliding prefixes.
     let mut loose = crate::store::odb::LoosePrefixes::default();
     let mut blobs = BTreeMap::<Oid, Vec<u8>>::new();
-    let load = |oid: Oid, blobs: &mut BTreeMap<Oid, Vec<u8>>| -> Result<Vec<u8>, Error> {
-        if let Some(data) = blobs.get(&oid) {
-            return Ok(data.clone());
-        }
-        let object = db.read(oid)?;
-        if object.kind != crate::store::ObjectKind::Blob {
-            return Err(Error::UnexpectedKind {
-                expected: ObjectKind::Blob,
-                actual: object.kind.into(),
-            });
-        }
-        blobs.insert(oid, object.data.clone());
-        Ok(object.data)
-    };
+    let load =
+        |session: &mut crate::store::odb::ReadSession<&crate::store::odb::ObjectDatabase>,
+         oid: Oid,
+         blobs: &mut BTreeMap<Oid, Vec<u8>>|
+         -> Result<Vec<u8>, Error> {
+            if let Some(data) = blobs.get(&oid) {
+                return Ok(data.clone());
+            }
+            let object = session.read(oid)?;
+            if object.kind != crate::store::ObjectKind::Blob {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Blob,
+                    actual: object.kind.into(),
+                });
+            }
+            blobs.insert(oid, object.data.clone());
+            Ok(object.data)
+        };
     let mut base = Tree::new();
     let mut modes = Vec::with_capacity(files.len());
     for patch in files {
@@ -1294,7 +1304,7 @@ pub(super) fn three_way(
             .or(patch.old.as_deref())
             .ok_or_else(bad_journal)?;
         let input = match old {
-            Some(leaf) => load(leaf.oid, &mut blobs)?,
+            Some(leaf) => load(&mut session, leaf.oid, &mut blobs)?,
             None => Vec::new(),
         };
         let old_id = old.map_or(ObjectId::null(hash), |leaf| leaf.oid.into());
@@ -1349,8 +1359,8 @@ pub(super) fn three_way(
                 }
             }
             EntryPlan::MergeBlob { mode, stages } => {
-                let side = |leaf: Option<Leaf>, blobs: &mut BTreeMap<Oid, Vec<u8>>| {
-                    leaf.map_or(Ok(Vec::new()), |leaf| load(leaf.oid, blobs))
+                let mut side = |leaf: Option<Leaf>, blobs: &mut BTreeMap<Oid, Vec<u8>>| {
+                    leaf.map_or(Ok(Vec::new()), |leaf| load(&mut session, leaf.oid, blobs))
                 };
                 let old = side(stages.base, &mut blobs)?;
                 let left = side(stages.ours, &mut blobs)?;
@@ -1388,9 +1398,13 @@ pub(super) fn three_way(
         .chain(staged.iter().map(|(_, leaf, _)| leaf))
         .map(|leaf| leaf.oid)
         .collect();
+    let mut installs = crate::write::object::WriteReader::default();
     for oid in needed {
         if let Some(data) = blobs.get(&oid)
-            && install_object(&local.common, hash, ObjectKind::Blob, data)?.oid() != oid
+            && installs
+                .install(&local.common, hash, ObjectKind::Blob, data)?
+                .oid()
+                != oid
         {
             return Err(store_corrupt("patch blob hash mismatch"));
         }

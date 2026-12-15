@@ -6,7 +6,7 @@ use crate::describe::DescribeOptions;
 use crate::fsx::{Anchor, Kind};
 use crate::inspection::store_corrupt;
 use crate::store::config::Config;
-use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
+use crate::{BStr, Error, ObjectId, Repository};
 
 mod gitmodules;
 mod summary;
@@ -186,10 +186,7 @@ impl Repository {
             };
             let (id, description) = match (&child, head) {
                 (Some(repo), Some(_)) if cached => {
-                    let present = matches!(
-                        repo.inner.object_database()?.read(entry.id.oid()),
-                        Ok(object) if ObjectKind::from(object.kind) == ObjectKind::Commit
-                    );
+                    let present = repo.has_module_commit(entry.id)?;
                     let description = if present {
                         Some(repo.submodule_description(entry.id)?)
                     } else {

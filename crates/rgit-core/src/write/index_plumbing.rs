@@ -245,14 +245,12 @@ impl Repository {
             }
         }
         let mut objects = InspectionObjects::new(self, &anchors.common)?;
+        let mut reader = crate::store::odb::ReadSession::new(self.inner.object_database()?);
         let trees = revisions
             .iter()
             .map(|rev| {
                 let id = self.resolve(BStr::new(rev))?;
-                let (root, _) = self
-                    .inner
-                    .object_database()?
-                    .peel(id.oid(), ObjectKind::Tree.kernel())?;
+                let (root, _) = reader.peel(id.oid(), Some(ObjectKind::Tree.kernel()))?;
                 local.sync_object(root)?;
                 tree_snapshot(self, &mut objects, root.into(), true, &[]).map(to_tree)
             })
@@ -315,8 +313,11 @@ impl Repository {
                 .map(|row| row.id),
         )?;
         for row in next.values() {
-            if row.mode != 0o160000 && !row.intent_to_add && verified.insert(row.id) {
-                self.require_kind(&anchors, row.id, ObjectKind::Blob)?;
+            if row.mode != 0o160000
+                && !row.intent_to_add
+                && verified.insert(row.id)
+                && self.require_kind(&anchors, row.id, ObjectKind::Blob)?
+            {
                 local.sync_object(row.id.oid())?;
             }
         }
@@ -674,8 +675,11 @@ impl Repository {
                     {
                         return Err(WorkflowError::Malformed("cacheinfo mode or object ID").into());
                     }
-                    if mode != 0o160000 && !blobs.contains_key(&id) && existing.insert(id) {
-                        self.require_kind(&anchors, id, ObjectKind::Blob)?;
+                    if mode != 0o160000
+                        && !blobs.contains_key(&id)
+                        && existing.insert(id)
+                        && self.require_kind(&anchors, id, ObjectKind::Blob)?
+                    {
                         local.sync_object(id.oid())?;
                     }
                     let leaf = Leaf {
@@ -788,13 +792,13 @@ impl Repository {
             check_object_store(&anchors.common)?;
         }
         let named: BTreeSet<_> = rows.values().map(|row| row.id).collect();
-        for (id, data) in blobs {
-            if named.contains(&id)
-                && self.write_loose_object_at(&anchors.common, ObjectKind::Blob, &data)? != id
-            {
-                return Err(Error::Injected("update-index blob hash mismatch"));
-            }
-        }
+        self.install_prepared(
+            &anchors.common,
+            blobs
+                .iter()
+                .filter(|(id, _)| named.contains(*id))
+                .map(|(&id, data)| (id, ObjectKind::Blob, data.as_slice())),
+        )?;
         publish_update(&anchors.git, &snapshot, &bytes)
     }
 }

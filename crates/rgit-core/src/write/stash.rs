@@ -23,7 +23,7 @@ use super::{
     },
     commit::{TreePlan, validate_signature},
     failpoint,
-    object::{check_object_store, hash_object, install_object},
+    object::{check_object_store, hash_object},
     refs::{create_ref_dirs, format_signature},
     refs_migrate::{encode_log, parse_log},
     restore::{prepare_index, prepare_index_bytes},
@@ -280,6 +280,7 @@ impl Capture {
             patch_exchange::{parse, select},
         };
         let db = repo.store.object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
         let mut patches = Vec::new();
         let mut budget = CONTENT_LIMIT;
         for path in paths {
@@ -288,7 +289,7 @@ impl Capture {
             if current == old {
                 continue;
             }
-            let version = |leaf: &Leaf| -> Result<Version, Error> {
+            let mut version = |leaf: &Leaf| -> Result<Version, Error> {
                 if !matches!(leaf.mode, 0o100644 | 0o100755) {
                     return Err(Error::UnsupportedCapability(
                         "stash patch requires regular files",
@@ -296,7 +297,7 @@ impl Capture {
                 }
                 let data = match self.blobs.get(&leaf.oid) {
                     Some(data) => data.clone(),
-                    None => db.read(leaf.oid)?.data,
+                    None => reader.read(leaf.oid)?.data,
                 };
                 if data.contains(&0) {
                     return Err(Error::UnsupportedCapability("binary stash patch"));
@@ -307,7 +308,7 @@ impl Capture {
                     data,
                 })
             };
-            let old = old.map(version).transpose()?;
+            let old = old.map(&mut version).transpose()?;
             let current = current.map(version).transpose()?;
             let mut diff = Vec::new();
             render_patch(&mut diff, path, old.as_ref(), current.as_ref())?;
@@ -332,7 +333,7 @@ impl Capture {
             let current = remaining.get(&path).copied();
             match (original, current) {
                 (Some(old), Some(new)) => {
-                    let saved = patch.edit(&db.read(old.oid)?.data, &path)?;
+                    let saved = patch.edit(&reader.read(old.oid)?.data, &path)?;
                     let mode = patch.new_mode.unwrap_or(old.mode);
                     patch.reverse();
                     let rest = patch.edit(
@@ -424,8 +425,9 @@ impl Capture {
     }
 
     fn install(&self, repo: &LocalRepository) -> Result<(), Error> {
+        let mut installs = crate::write::object::WriteReader::default();
         for data in self.blobs.values() {
-            install_object(&repo.common, repo.hash(), ObjectKind::Blob, data)?;
+            installs.install(&repo.common, repo.hash(), ObjectKind::Blob, data)?;
         }
         Ok(())
     }
@@ -592,6 +594,7 @@ impl LocalRepository {
         let visibility =
             SparsePaths::classify(sparse.as_ref(), wt, index.keys().chain(baseline.keys()))?;
         let db = self.store.object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
         let trust_mode = self
             .store
             .config()
@@ -772,7 +775,7 @@ impl LocalRepository {
             .transpose()?;
 
         for leaf in index.values() {
-            let actual = ObjectKind::from(db.read(leaf.oid)?.kind);
+            let actual = ObjectKind::from(reader.read(leaf.oid)?.kind);
             if actual != ObjectKind::Blob {
                 return Err(Error::UnexpectedKind {
                     expected: ObjectKind::Blob,
@@ -793,9 +796,10 @@ impl LocalRepository {
         // complementary hunks in memory. Only persist blobs the stash uses.
         if remaining.is_some() {
             let saved: BTreeSet<_> = working.tree.values().map(|leaf| leaf.oid).collect();
+            let mut installs = crate::write::object::WriteReader::default();
             for (oid, data) in &working.blobs {
                 if saved.contains(oid) {
-                    install_object(&self.common, self.hash(), ObjectKind::Blob, data)?;
+                    installs.install(&self.common, self.hash(), ObjectKind::Blob, data)?;
                 }
             }
         } else {
@@ -1046,6 +1050,7 @@ impl LocalRepository {
             .filter(|entry| entry.skip_worktree)
             .map(|entry| entry.path.as_slice())
             .collect::<BTreeSet<_>>();
+        let mut checker = crate::store::odb::ReadSession::new(&db);
         let trust_mode = self
             .store
             .config()
@@ -1066,7 +1071,7 @@ impl LocalRepository {
                 && match indexed {
                     Some(&leaf) => {
                         hidden.contains(path.as_slice())
-                            || check_content(wt, path, leaf, &db, trust_mode)?
+                            || check_content(wt, path, leaf, &mut checker, trust_mode)?
                     }
                     None => wt.lstat(path)?.is_none(),
                 };
@@ -1109,6 +1114,7 @@ impl LocalRepository {
         let entries = snapshot.decode_for_projection(self, sparse.is_some())?;
         let current = indexed_projection(&entries.entries, sparse.is_some())?;
         let db = self.store.object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
         let object = read_commit(&db, entry.id)?;
         let (base, index_parent, extra) = stash_parents(&object.data, self.hash())?;
         let base = self.tree(Some(base))?;
@@ -1176,11 +1182,11 @@ impl LocalRepository {
                         && old.is_none_or(|leaf| leaf.mode == ours.mode) =>
                 {
                     let old_bytes = match old {
-                        Some(leaf) => db.read(leaf.oid)?.data,
+                        Some(leaf) => reader.read(leaf.oid)?.data,
                         None => Vec::new(),
                     };
-                    let ours_bytes = db.read(ours.oid)?.data;
-                    let theirs_bytes = db.read(theirs.oid)?.data;
+                    let ours_bytes = reader.read(ours.oid)?.data;
+                    let theirs_bytes = reader.read(theirs.oid)?.data;
                     loaded = loaded
                         .saturating_add(old_bytes.len())
                         .saturating_add(ours_bytes.len())
@@ -1348,7 +1354,7 @@ impl LocalRepository {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
             }
             if let Some(&leaf) = visible_source.get(path)
-                && !check_content(wt, path, leaf, &db, trust_mode)?
+                && !check_content(wt, path, leaf, &mut reader, trust_mode)?
             {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
             }
@@ -1492,8 +1498,9 @@ impl LocalRepository {
         identities: (&Signature, &Signature),
         message: &[u8],
     ) -> Result<Oid, Error> {
+        let mut installs = crate::write::object::WriteReader::default();
         for (_, data) in &plan.objects {
-            install_object(&self.common, self.hash(), ObjectKind::Tree, data)?;
+            installs.install(&self.common, self.hash(), ObjectKind::Tree, data)?;
         }
         let mut data = [b"tree ", plan.root.to_string().as_bytes(), b"\n"].concat();
         for parent in parents {
@@ -1510,7 +1517,9 @@ impl LocalRepository {
             ]
             .concat(),
         );
-        Ok(install_object(&self.common, self.hash(), ObjectKind::Commit, &data)?.oid())
+        Ok(installs
+            .install(&self.common, self.hash(), ObjectKind::Commit, &data)?
+            .oid())
     }
 }
 
@@ -1553,6 +1562,7 @@ fn validate_capture(
     trust_mode: bool,
     captured: Option<&BTreeMap<Oid, Vec<u8>>>,
 ) -> Result<(), Error> {
+    let mut checker = crate::store::odb::ReadSession::new(db);
     for path in source
         .keys()
         .chain(indexed.keys().filter(|path| !source.contains_key(*path)))
@@ -1562,7 +1572,7 @@ fn validate_capture(
                 Some(data) => {
                     super::switch::check_captured_content(wt, path, leaf, data, trust_mode)?
                 }
-                None => check_content(wt, path, leaf, db, trust_mode)?,
+                None => check_content(wt, path, leaf, &mut checker, trust_mode)?,
             },
             None => wt.lstat(path)?.is_none(),
         };

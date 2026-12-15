@@ -35,6 +35,8 @@ use super::{LockFile, Signature};
 pub(super) struct RefAnchors {
     pub(super) git: Anchor,
     pub(super) common: Anchor,
+    objects: std::cell::OnceCell<Anchor>,
+    pub(super) reader: std::cell::RefCell<super::object::WriteReader>,
 }
 
 impl RefAnchors {
@@ -42,7 +44,18 @@ impl RefAnchors {
         Ok(Self {
             git: repo.git_dir_anchor()?,
             common: repo.common_anchor()?,
+            reader: Default::default(),
+            objects: Default::default(),
         })
+    }
+
+    pub(super) fn objects(&self) -> Result<&Anchor, Error> {
+        if self.objects.get().is_none() {
+            let _ = self.objects.set(self.common.sub(b"objects")?);
+        }
+        self.objects
+            .get()
+            .ok_or(Error::Injected("missing objects anchor"))
     }
 
     pub(super) fn of(&self, location: &RefLocation) -> &Anchor {
@@ -150,6 +163,7 @@ impl Repository {
         let mut head_names_ref = false;
         let mut lock = None;
         let mut current = None;
+        let mut installed = false;
         let mut logged = false;
         let mut reflogs = Vec::new();
         let invalid_plan = || Error::from(rgit_kernel::KernelError::InvalidWritePlan);
@@ -162,11 +176,12 @@ impl Repository {
                     self.preflight_location(anchors, &location, update.log.is_some())?;
                 }
                 Effect::InstallObject(oid) => {
-                    let &(kind, bytes) = payloads.get(&oid).ok_or_else(invalid_plan)?;
-                    if self.write_loose_object_at(&anchors.common, kind, bytes)?
-                        != ObjectId::from(oid)
-                    {
-                        return Err(corrupt("prepared object hash mismatch"));
+                    if !payloads.contains_key(&oid) {
+                        return Err(invalid_plan());
+                    }
+                    if !installed {
+                        self.install_prepared(&anchors.common, options.objects.iter().copied())?;
+                        installed = true;
                     }
                 }
                 Effect::RequireDurableObject(oid) => {
@@ -547,30 +562,35 @@ impl Repository {
             return Ok(());
         }
         super::object::check_object_store(&anchors.common)?;
-        if self.object_is_present_at(&anchors.common, id)? {
+        if anchors.reader.borrow_mut().present(&anchors.common, id)? {
             Ok(())
         } else {
             Err(Error::MissingObject(id))
         }
     }
 
-    /// The kind of `id` is `expected`. A loose object's header is read only
+    /// Check the kind and return whether the object was found loose. A loose object's header is read only
     /// through the objects anchor (no-follow, non-blocking).
     pub(super) fn require_kind(
         &self,
         anchors: &RefAnchors,
         id: ObjectId,
         expected: ObjectKind,
-    ) -> Result<(), Error> {
-        let objects = anchors.common.sub(b"objects")?;
-        let actual = match super::object::loose_header(&objects, &id)? {
+    ) -> Result<bool, Error> {
+        let loose = super::object::loose_header(anchors.objects()?, &id)?;
+        let actual = match loose {
             Some((kind, _)) => kind,
-            None => self.read_object_at(&anchors.common, id)?.kind.into(),
+            None => anchors
+                .reader
+                .borrow_mut()
+                .read(&anchors.common, id)?
+                .kind
+                .into(),
         };
         if actual != expected {
             return Err(Error::UnexpectedKind { expected, actual });
         }
-        Ok(())
+        Ok(loose.is_some())
     }
 
     /// Refuse a name that would be a directory of, or inside, another ref

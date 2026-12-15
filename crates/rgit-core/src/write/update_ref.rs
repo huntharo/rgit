@@ -427,6 +427,7 @@ impl Repository {
             .map(|(name, target)| (name, Some(RefValue::Symbolic(target))))
             .collect();
         let mut logs = Vec::new();
+        let mut peel = None;
         for (name, edit) in &edits {
             let expected = existing.get(name).cloned();
             let actual = match &expected {
@@ -449,8 +450,13 @@ impl Repository {
             } else {
                 match edit.edit.action {
                     RefAction::Set(new) => {
-                        let db = self.inner.object_database()?;
-                        let peeled = db.peel_tags(new.oid())?.0;
+                        let reader = match &mut peel {
+                            Some(reader) => reader,
+                            slot => slot.insert(crate::store::odb::ReadSession::new(
+                                self.inner.object_database()?,
+                            )),
+                        };
+                        let peeled = reader.peel(new.oid(), None)?.0;
                         if peeled == new.oid() {
                             RefValue::Direct(new.as_bytes().to_vec())
                         } else {

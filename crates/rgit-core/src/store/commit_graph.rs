@@ -405,6 +405,8 @@ pub(crate) enum Source {
     Chain(Vec<u8>, Vec<Oid>),
 }
 
+pub(crate) type BloomView<'a> = (&'a [u8], &'a [u8]);
+
 impl Graph {
     pub(crate) fn len(&self) -> usize {
         self.commits.len()
@@ -456,6 +458,15 @@ impl Graph {
         raw: &[u8],
         expected: Option<Oid>,
     ) -> Result<(), Error> {
+        self.append_checked(hash, raw, expected).map(drop)
+    }
+
+    pub(crate) fn append_checked<'a>(
+        &mut self,
+        hash: HashKind,
+        raw: &'a [u8],
+        expected: Option<Oid>,
+    ) -> Result<Option<BloomView<'a>>, Error> {
         let decoded = self.decode_layer(hash, raw, expected)?;
         let start = decoded.layer.start;
         for (i, &time) in decoded.times.iter().enumerate() {
@@ -482,7 +493,7 @@ impl Graph {
         self.levels.extend(decoded.levels);
         self.corrected.extend(decoded.corrected);
         self.layers.push(decoded.layer);
-        Ok(())
+        Ok(decoded.bloom)
     }
 
     // The walk and maintenance readers share all validation. Only the

@@ -260,18 +260,26 @@ impl LocalRepository {
     }
 
     pub(super) fn resolve_commit(&self, revision: &[u8]) -> Result<Oid, Error> {
+        let db = self.store.object_database().map_err(boxed)?;
+        self.resolve_commit_with(&mut store::odb::ReadSession::new(&db), revision)
+    }
+
+    pub(super) fn resolve_commit_with(
+        &self,
+        reader: &mut store::odb::ReadSession<&ObjectDatabase>,
+        revision: &[u8],
+    ) -> Result<Oid, Error> {
         let split = revision
             .iter()
             .position(|&byte| matches!(byte, b'~' | b'^'))
             .unwrap_or(revision.len());
         let base = &revision[..split];
-        let db = self.store.object_database().map_err(boxed)?;
         if revision.get(split..split + 2) == Some(b"^{") {
-            let oid = self.store.resolve(revision).map_err(boxed)?;
-            return Ok(db.peel(oid, ObjectKind::Commit).map_err(boxed)?.0);
+            let oid = self.store.resolve_with(revision, reader).map_err(boxed)?;
+            return Ok(reader.peel(oid, Some(ObjectKind::Commit)).map_err(boxed)?.0);
         }
-        let mut id = self.store.resolve(base).map_err(boxed)?;
-        id = db.peel(id, ObjectKind::Commit).map_err(boxed)?.0;
+        let mut id = self.store.resolve_with(base, reader).map_err(boxed)?;
+        id = reader.peel(id, Some(ObjectKind::Commit)).map_err(boxed)?.0;
         let mut rest = &revision[split..];
         let mut walked = 0u32;
         while let Some((&op, tail)) = rest.split_first() {
@@ -292,11 +300,11 @@ impl LocalRepository {
                         if walked > 100_000 {
                             return Err(WorkflowError::Limit("revision walk").into());
                         }
-                        id = commit_parent(&db, id, 0)?;
+                        id = commit_parent(reader, id, 0)?;
                     }
                 }
                 b'^' if depth == 0 => {}
-                b'^' => id = commit_parent(&db, id, (depth - 1) as usize)?,
+                b'^' => id = commit_parent(reader, id, (depth - 1) as usize)?,
                 _ => return Err(Error::UnsupportedCapability("revision suffix")),
             }
         }
@@ -992,18 +1000,28 @@ impl Packed {
     }
 }
 
-fn commit_parent(db: &ObjectDatabase, id: Oid, parent: usize) -> Result<Oid, Error> {
-    let object = read_commit(db, id)?;
+fn commit_parent(
+    db: &mut store::odb::ReadSession<&ObjectDatabase>,
+    id: Oid,
+    parent: usize,
+) -> Result<Oid, Error> {
+    let object = read_commit_with(db, id)?;
     let hex = headers(&object.data, b"parent ")
         .nth(parent)
         .ok_or(WorkflowError::Malformed("revision parent"))?;
     let parent = parse_oid(id.kind(), hex)?;
-    read_commit(db, parent)?;
+    read_commit_with(db, parent)?;
     Ok(parent)
 }
 
 pub(super) fn read_commit(db: &ObjectDatabase, id: Oid) -> Result<store::odb::Object, Error> {
-    let object = db.read(id).map_err(boxed)?;
+    read_commit_with(&mut store::odb::ReadSession::new(db), id)
+}
+fn read_commit_with(
+    reader: &mut store::odb::ReadSession<&ObjectDatabase>,
+    id: Oid,
+) -> Result<store::odb::Object, Error> {
+    let object = reader.read(id).map_err(boxed)?;
     if object.kind != ObjectKind::Commit {
         return Err(WorkflowError::Malformed("commit type").into());
     }
@@ -1026,8 +1044,9 @@ fn is_ancestor(db: &ObjectDatabase, ancestor: Oid, tip: Oid) -> Result<bool, Err
     let tip = ids[&tip];
     let mut offsets = vec![0];
     let mut edges = Vec::new();
+    let mut reader = store::odb::ReadSession::new(db);
     while let Some(id) = to_read.pop_front() {
-        let object = read_commit(db, id)?;
+        let object = read_commit_with(&mut reader, id)?;
         for hex in headers(&object.data, b"parent ") {
             if ids.len() > 100_000 || edges.len() >= 1_000_000 {
                 return Err(WorkflowError::Limit("branch ancestry").into());

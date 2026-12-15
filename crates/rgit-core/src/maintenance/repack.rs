@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufWriter, Read, Write},
+    io::{BufWriter, Read},
 };
 
 use rgit_kernel::oid::Oid;
@@ -12,10 +12,7 @@ use crate::{
     store::{
         bitmap, loose, midx,
         odb::{Object, ObjectDatabase, PACK_INDEX_LIMIT, PackInventory, ReadSession},
-        pack::{
-            transfer::encode_index,
-            write::{HEADER, PackWriter},
-        },
+        pack::{PackStream, transfer::encode_index, write::PackWriter},
     },
     write::{LockFile, failpoint, object::unique_suffix},
 };
@@ -135,7 +132,14 @@ impl Repository {
         }
         repack_policy(&storage, !options.all && !options.write_midx)?;
         storage.deletion_policy(options.delete)?;
-        let input = Inputs::read(&storage)?;
+        // Inventory has already authenticated every packed object. Keep
+        // just blob IDs for bitmap construction, never the inflated data.
+        let mut known = bitmap::ObjectLinks::new();
+        let input = Inputs::read_visiting(&storage, |id, object| {
+            if options.write_bitmap && object.kind == crate::store::ObjectKind::Blob {
+                known.insert(id, (object.kind, Vec::new()));
+            }
+        })?;
         let mut selected: BTreeSet<_> = input
             .loose
             .keys()
@@ -189,7 +193,10 @@ impl Repository {
             &storage,
             options,
             &selected,
-            PackStrategy::default(),
+            PackStrategy {
+                known_links: Some(&known),
+                ..Default::default()
+            },
             |_| options.delete,
         )
     }
@@ -1180,10 +1187,8 @@ impl<'a> StagedPack<'a> {
             name,
             id,
         };
-        file.write_all(HEADER)?;
-        file.write_all(&(selected.len() as u32).to_be_bytes())?;
-        let mut writer =
-            PackWriter::new(BufWriter::new(file), u64::MAX).with_aggressive_window(aggressive);
+        let stream = PackStream::start(BufWriter::new(&mut file), storage.hash, selected.len())?;
+        let mut writer = PackWriter::new(stream, u64::MAX).with_aggressive_window(aggressive);
         let reused = if aggressive {
             BTreeSet::new()
         } else {
@@ -1192,14 +1197,12 @@ impl<'a> StagedPack<'a> {
         for &id in selected.difference(&reused) {
             writer.add(id, read.read(id)?)?;
         }
-        let (file, offset, entries) = writer.finish()?;
-        let mut file = file.into_inner().map_err(|error| error.into_error())?;
-        let (reader, observed) = pack.open_read(&temp.name)?;
-        if observed.id != id || observed.len != offset {
+        let (stream, offset, entries) = writer.finish()?;
+        let hash = stream.finish()?;
+        let (_, observed) = pack.open_read(&temp.name)?;
+        if observed.id != id || observed.len != offset + storage.hash.byte_len() as u64 {
             return Err(changed("staged pack"));
         }
-        let hash = loose::checksum(storage.hash, reader)?;
-        file.write_all(hash.as_bytes())?;
         file.sync_all()?;
         failpoint("maintenance.temp-pack-synced")?;
         let index = encode_index(hash, &entries)?;
