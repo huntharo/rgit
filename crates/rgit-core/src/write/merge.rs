@@ -1982,6 +1982,7 @@ impl<'a> History<'a> {
                 .config_value("core.whitespace")
                 .unwrap_or_default(),
         )?;
+        let mut reader = crate::store::odb::ReadSession::new(&self.db);
         for mut patch in crate::patch_exchange::parse(&diff.patch, 1, false)? {
             if patch.whitespace(rules, true)?.is_empty() {
                 continue;
@@ -1997,7 +1998,7 @@ impl<'a> History<'a> {
             }
             let original = base
                 .get(path)
-                .map(|old| blob(&self.db, old.oid))
+                .map(|old| blob(&mut reader, old.oid))
                 .transpose()?
                 .unwrap_or_default();
             let fixed = patch.edit(&original, path)?;
@@ -2487,31 +2488,36 @@ impl<'a> History<'a> {
             }
             checkout_source = Some(source);
         }
-        let mut checkout = Checkout::with_blobs(
-            &self.local,
-            Some(wt),
-            checkout_source.as_ref().unwrap_or(&ours),
-            &plan.worktree,
-            &paths,
-            true,
-            (&self.db, Some(&plan.blobs)),
-        )
-        .map_err(|error| {
-            if state.kind == HistoryKind::Merge
-                && !state.squash
-                && let Error::Other(cause) = &error
-                && let Some(WorkflowError::ChangedPath(path)) = cause.downcast_ref()
-                && !ours.contains_key(path)
-                && index_plan.worktree.contains_key(path)
-            {
-                return boxed(UntrackedMerge {
-                    fast_forward: state.fast_forward,
-                    path: path.clone(),
-                    source: error,
-                });
+        let mut checkout =
+            if carry && request.is_none() && plan.blobs.is_empty() && plan.stages.is_empty() {
+                Checkout::fast_forward(&self.local, wt, &ours, &plan.worktree, &paths, &self.db)
+            } else {
+                Checkout::with_blobs(
+                    &self.local,
+                    Some(wt),
+                    checkout_source.as_ref().unwrap_or(&ours),
+                    &plan.worktree,
+                    &paths,
+                    true,
+                    (&self.db, Some(&plan.blobs)),
+                )
             }
-            error
-        })?;
+            .map_err(|error| {
+                if state.kind == HistoryKind::Merge
+                    && !state.squash
+                    && let Error::Other(cause) = &error
+                    && let Some(WorkflowError::ChangedPath(path)) = cause.downcast_ref()
+                    && !ours.contains_key(path)
+                    && index_plan.worktree.contains_key(path)
+                {
+                    return boxed(UntrackedMerge {
+                        fast_forward: state.fast_forward,
+                        path: path.clone(),
+                        source: error,
+                    });
+                }
+                error
+            })?;
         if !carry {
             let visible = self.worktree_projection(&ours)?;
             checkout.require_clean_tree(
@@ -2690,14 +2696,12 @@ impl<'a> History<'a> {
             self.write_original(state.original)?;
             self.start_rebase_markers(state)?;
         }
-        for (&oid, data) in &plan.blobs {
-            let written =
-                self.repo
-                    .write_loose_object_at(&self.local.common, ObjectKind::Blob, data)?;
-            if written.oid() != oid {
-                return Err(WorkflowError::Malformed("merge blob hash").into());
-            }
-        }
+        self.repo.install_prepared(
+            &self.local.common,
+            plan.blobs
+                .iter()
+                .map(|(&oid, data)| (oid.into(), ObjectKind::Blob, data.as_slice())),
+        )?;
         for stages in plan.stages.values() {
             for leaf in [stages.base, stages.ours, stages.theirs]
                 .into_iter()
@@ -2708,7 +2712,13 @@ impl<'a> History<'a> {
                 }
             }
         }
-        let worktree = self.write_tree(&plan.worktree)?;
+        // The carry overlay only affects the index. A fast-forward's
+        // checkout and recovery tree are exactly the already walked target.
+        let worktree = if state.fast_forward && request.is_none() && !conflict {
+            tree_id(&self.db, target)?
+        } else {
+            self.write_tree(&plan.worktree)?
+        };
         let mut empty_stop = false;
         let result = if deferred || squash || conflict || merge_hooks.is_some() || state.no_commit {
             None
@@ -3000,9 +3010,10 @@ impl<'a> History<'a> {
         }
         let tree = self.indexed(&snapshot)?;
         self.repo.rerere_automatic()?;
+        let mut reader = crate::store::odb::ReadSession::new(&self.db);
         for leaf in tree.values() {
             if leaf.mode != 0o160000 {
-                blob(&self.db, leaf.oid)?;
+                blob(&mut reader, leaf.oid)?;
                 self.local.sync_object(leaf.oid)?;
             }
         }
@@ -3073,9 +3084,10 @@ impl<'a> History<'a> {
         } else {
             Vec::new()
         };
+        let mut reader = crate::store::odb::ReadSession::new(&self.db);
         for leaf in tree.values() {
             if leaf.mode != 0o160000 {
-                blob(&self.db, leaf.oid)?;
+                blob(&mut reader, leaf.oid)?;
                 self.local.sync_object(leaf.oid)?;
             }
         }
@@ -3924,6 +3936,7 @@ impl IntegrationPlan {
         pending: Option<&Blobs>,
         strategy: StrategyOptions,
     ) -> Result<Self, Error> {
+        let mut reader = crate::store::odb::ReadSession::new(&history.db);
         let style = history.repo.conflict_style()?;
         let renames = directory::renames(
             history.repo,
@@ -3933,7 +3946,7 @@ impl IntegrationPlan {
             history.rename_threshold,
             |entry| match pending.and_then(|blobs| blobs.get(&entry.id.oid())) {
                 Some(bytes) => Ok(bytes.clone()),
-                None => blob(&history.db, entry.id.oid()),
+                None => blob(&mut reader, entry.id.oid()),
             },
         )?;
         // Borrow all three trees on the common path without file renames.
@@ -3995,7 +4008,7 @@ impl IntegrationPlan {
                             Ok(ours
                                 .get(name)
                                 .filter(|leaf| matches!(leaf.mode, 0o100644 | 0o100755))
-                                .map(|leaf| blob(&history.db, leaf.oid))
+                                .map(|leaf| blob(&mut reader, leaf.oid))
                                 .transpose()?)
                         })?;
                     let driver = history.repo.merge_driver(&attrs)?;
@@ -4004,7 +4017,7 @@ impl IntegrationPlan {
                             leaf.map(
                                 |leaf| match pending.and_then(|blobs| blobs.get(&leaf.oid)) {
                                     Some(bytes) => Ok(bytes.clone()),
-                                    None => blob(&history.db, leaf.oid),
+                                    None => blob(&mut reader, leaf.oid),
                                 },
                             )
                             .transpose()
@@ -4423,7 +4436,10 @@ fn tree_id(db: &ObjectDatabase, commit: Oid) -> Result<Oid, Error> {
     parse_oid(commit.kind(), tree)
 }
 
-fn blob(db: &ObjectDatabase, id: Oid) -> Result<Vec<u8>, Error> {
+fn blob(
+    db: &mut crate::store::odb::ReadSession<&ObjectDatabase>,
+    id: Oid,
+) -> Result<Vec<u8>, Error> {
     let object = db.read(id).map_err(boxed)?;
     if object.kind != KernelKind::Blob {
         return Err(WorkflowError::Malformed("merge blob type").into());

@@ -102,7 +102,7 @@ impl LocalRepository {
         check_object_store(&self.common)?;
         let target = self.store.resolve(revision)?;
         let db = self.store.object_database()?;
-        let object = db.read(target)?;
+        let object = db.read_one(target)?;
         let peeled = db.peel_tags(target)?.0;
         let stack = self.store.transport_reftable()?;
         let expected = if let Some(stack) = &stack {

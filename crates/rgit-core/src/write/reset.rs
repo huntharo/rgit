@@ -155,7 +155,7 @@ impl LocalRepository {
         let mut count = 0;
         while let Some((prefix, oid, depth)) = pending.pop() {
             self.sync_object(oid)?;
-            let object = db.read(oid).map_err(boxed)?;
+            let object = db.read_one(oid).map_err(boxed)?;
             if object.kind != ObjectKind::Tree {
                 return Err(WorkflowError::Malformed("reset tree type").into());
             }
@@ -411,12 +411,15 @@ impl LocalRepository {
                 }
                 Some(plan)
             } else {
+                let mut reader = crate::store::odb::ReadSession::new(&db);
                 for leaf in target.values() {
-                    let object = db.read(leaf.oid).map_err(boxed)?;
+                    let (object, loose) = reader.read_with_origin(leaf.oid).map_err(boxed)?;
                     if object.kind != ObjectKind::Blob {
                         return Err(WorkflowError::Malformed("reset blob type").into());
                     }
-                    self.sync_object(leaf.oid)?;
+                    if loose {
+                        self.sync_object(leaf.oid)?;
+                    }
                 }
                 None
             };

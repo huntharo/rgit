@@ -787,6 +787,7 @@ impl Bisect<'_> {
         let mut target = old.clone();
         let mut target_id = old_id;
         let mut next = observed.clone();
+        let mut reader = ReadSession::new(self.db);
         let mut log = observed[LOG].clone().unwrap_or_default();
         let mut starting = false;
         let mut edits = BTreeMap::new();
@@ -794,7 +795,9 @@ impl Bisect<'_> {
             if let Some(start) = start {
                 self.validate_session(Some(start), observed[NAMES].as_deref())?;
                 target = match revision {
-                    Some(revision) => Head::Detached(self.local.resolve_commit(revision)?),
+                    Some(revision) => {
+                        Head::Detached(self.local.resolve_commit_with(&mut reader, revision)?)
+                    }
                     None => self.start_head(start)?,
                 };
                 target_id = self
@@ -864,8 +867,8 @@ impl Bisect<'_> {
                         } else {
                             BisectMark::Good
                         };
-                        let id = self.local.resolve_commit(revision)?;
-                        self.record(&terms, mark, id, &mut log, &mut edits)?;
+                        let id = self.local.resolve_commit_with(&mut reader, revision)?;
+                        Self::record(&mut reader, &terms, mark, id, &mut log, &mut edits)?;
                     }
                     log.extend_from_slice(b"git bisect start");
                     for word in &spec.words {
@@ -896,10 +899,10 @@ impl Bisect<'_> {
                         old_id
                     };
                     let id = revision
-                        .map(|rev| self.local.resolve_commit(rev))
+                        .map(|rev| self.local.resolve_commit_with(&mut reader, rev))
                         .transpose()?
                         .unwrap_or(current);
-                    self.record(&terms, mark, id, &mut log, &mut edits)?;
+                    Self::record(&mut reader, &terms, mark, id, &mut log, &mut edits)?;
                     log.extend_from_slice(b"git bisect ");
                     log.extend_from_slice(terms.word(mark));
                     writeln!(log, " {}", ObjectId::from(id))?;
@@ -1027,7 +1030,7 @@ impl Bisect<'_> {
     }
 
     fn record(
-        &self,
+        reader: &mut ReadSession<&ObjectDatabase>,
         terms: &BisectTerms,
         mark: BisectMark,
         id: Oid,
@@ -1041,7 +1044,7 @@ impl Bisect<'_> {
         log.extend_from_slice(b"# ");
         log.extend_from_slice(terms.word(mark));
         write!(log, ": [{}] ", ObjectId::from(id))?;
-        log.extend_from_slice(&self.subject(id)?);
+        log.extend_from_slice(&Self::subject(reader, id)?);
         log.push(b'\n');
         edits.insert(name, Some(id));
         Ok(())
@@ -1146,8 +1149,8 @@ impl Bisect<'_> {
         Ok(Head::Branch(full))
     }
 
-    fn subject(&self, id: Oid) -> Result<Vec<u8>, Error> {
-        let object = self.db.read(id)?;
+    fn subject(reader: &mut ReadSession<&ObjectDatabase>, id: Oid) -> Result<Vec<u8>, Error> {
+        let object = reader.read(id)?;
         if object.kind != ObjectKind::Commit {
             return Err(malformed());
         }
@@ -1208,13 +1211,13 @@ impl Bisect<'_> {
         if let Some(best) = best.filter(|&id| id != bad) {
             return Ok(BisectOutcome::Testing {
                 id: best,
-                subject: self.subject(best.oid())?,
+                subject: Self::subject(&mut reader, best.oid())?,
             });
         }
         if candidates == 1 && counted(&bad) && !skips.contains(&bad) {
             return Ok(BisectOutcome::Found {
                 id: bad,
-                subject: self.subject(bad.oid())?,
+                subject: Self::subject(&mut reader, bad.oid())?,
             });
         }
         let mut possible: Vec<_> = range.keys().copied().filter(|id| counted(id)).collect();
@@ -1374,6 +1377,7 @@ impl Bisect<'_> {
                 .collect();
             validate_names(local, target.keys().map(Vec::as_slice))?;
             let checkout = if recovery {
+                let mut checker = crate::store::odb::ReadSession::new(self.db);
                 let mut observed = Tree::new();
                 let trust_mode = local
                     .store
@@ -1419,7 +1423,7 @@ impl Bisect<'_> {
                     }
                     let mut matched = false;
                     for leaf in [old.get(path), target.get(path)].into_iter().flatten() {
-                        if check_content(wt, path, *leaf, self.db, trust_mode)? {
+                        if check_content(wt, path, *leaf, &mut checker, trust_mode)? {
                             observed.insert(path.clone(), *leaf);
                             matched = true;
                             break;
@@ -1538,6 +1542,7 @@ impl Bisect<'_> {
         if stack.is_none() && plan.changes.iter().any(|edit| edit.name == HEAD_LOG) {
             create_ref_dirs(git, HEAD_LOG)?;
         }
+        let mut checker = crate::store::odb::ReadSession::new(self.db);
         for edit in &plan.changes {
             let table_edit = stack.is_some() && is_table_edit(&edit.name);
             if !table_edit {
@@ -1558,7 +1563,7 @@ impl Bisect<'_> {
                 {
                     let object = parse_oid(local.hash(), after.trim_ascii_end())?;
                     if object.as_bytes().iter().all(|&byte| byte == 0)
-                        || self.db.read(object)?.kind != ObjectKind::Commit
+                        || checker.read(object)?.kind != ObjectKind::Commit
                     {
                         return Err(malformed());
                     }

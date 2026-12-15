@@ -107,14 +107,11 @@ pub(super) fn save(
     if data.len() > JOURNAL_LIMIT {
         return Err(WorkflowError::Limit("checkout recovery journal").into());
     }
+    let mut installs = crate::write::object::WriteReader::default();
     for (id, bytes) in plan.blobs.into_iter().filter(|_| !private_images) {
-        if super::super::object::install_object(
-            &repo.common,
-            repo.hash(),
-            crate::ObjectKind::Blob,
-            &bytes,
-        )?
-        .oid()
+        if installs
+            .install(&repo.common, repo.hash(), crate::ObjectKind::Blob, &bytes)?
+            .oid()
             != id
         {
             return Err(malformed());

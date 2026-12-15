@@ -61,7 +61,7 @@ impl Repository {
         replace::without_objects(|| {
             let original = self.resolve(original)?;
             let replacement = self.resolve(replacement)?;
-            let raw = self.inner.local_object_database()?;
+            let mut raw = crate::store::odb::ReadSession::new(self.inner.local_object_database()?);
             let old_kind = raw.read(original.oid())?.kind;
             let new_kind = raw.read(replacement.oid())?.kind;
             if !force && old_kind != new_kind {
@@ -85,11 +85,15 @@ impl Repository {
     ) -> Result<(), Error> {
         replace::without_objects(|| {
             let original = self.commit_id(original)?;
-            let parents = parents
+            let names = parents
                 .iter()
-                .map(|parent| self.commit_id(parent.as_bstr()))
-                .collect::<Result<Vec<_>, _>>()?;
-            let raw = self.inner.local_object_database()?.read(original.oid())?;
+                .map(|parent| parent.as_bstr())
+                .collect::<Vec<_>>();
+            let parents = self.commit_ids(&names)?;
+            let raw = self
+                .inner
+                .local_object_database()?
+                .read_one(original.oid())?;
             let content = graft(&raw.data, self.object_hash(), &parents)?;
             let replacement = super::hash_object(self.object_hash(), ObjectKind::Commit, &content)?;
             if replacement == original {

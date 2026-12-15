@@ -797,8 +797,30 @@ fn push_one(
                 atomic: true,
             };
             let (updates, outcomes) = prepare(&remote)?;
-            let pack = push_pack(repo, &updates, &boundaries, true, options)?;
-            receive_local(&destination, &updates, &pack, push.atomic, cancel)
+            let wants = updates
+                .iter()
+                .map(|u| u.new)
+                .filter(|id| !ObjectId::from(*id).is_null())
+                .collect::<BTreeSet<_>>();
+            let known = remote
+                .refs
+                .iter()
+                .filter_map(|r| r.id.map(ObjectId::oid))
+                .collect();
+            let selected = if wants.is_empty()
+                || !boundaries.is_empty()
+                || super::promisor::configured(&repo.inner)
+            {
+                None
+            } else {
+                local::SelectedPack::select(repo, &wants, &known, &boundaries, &[], true, cancel)?
+            };
+            let pack = if selected.is_none() {
+                push_pack(repo, &updates, &boundaries, true, options)?
+            } else {
+                Vec::new()
+            };
+            receive_local(&destination, &updates, selected, &pack, push.atomic, cancel)
                 .map(|acks| (acks, outcomes))
         }
     };
@@ -1230,6 +1252,7 @@ fn check_receiver(repo: &Repository) -> Result<(), Error> {
 fn receive_local(
     repo: &Repository,
     updates: &[ReceiveUpdate],
+    selected: Option<local::SelectedPack>,
     pack: &[u8],
     atomic: bool,
     cancel: &Cancellation,
@@ -1257,12 +1280,18 @@ fn receive_local(
         })
         .collect();
     let root = preflight(repo)?;
-    let stage = if pack.is_empty() {
+    let stage = if selected.is_none() && pack.is_empty() {
         None
     } else {
         let quarantine = Quarantine::new(&root)?;
         let mut file = quarantine.create_pack()?;
-        file.write_all(pack)?;
+        let index = if let Some(selected) = selected {
+            let (hash, entries) = selected.write(&mut file, cancel)?;
+            Some(crate::store::pack::transfer::encode_index(hash, &entries)?)
+        } else {
+            file.write_all(pack)?;
+            None
+        };
         file.sync_all()?;
         drop(file);
         let refs: Vec<_> = updates
@@ -1277,22 +1306,32 @@ fn receive_local(
             .collect();
         let required: Vec<_> = refs.iter().collect();
         let db = repo.inner.local_object_database()?;
-        let (pack_id, _) = quarantine.validate(
-            repo.object_hash(),
-            Validation {
-                required: &required,
-                optional: &[],
-                boundaries: &boundaries,
-                previous: &boundaries,
-                destination: Some(&db),
-                filter: None,
-                follow_seed_tags: false,
-                common_tips: None,
-                wants: &BTreeSet::new(),
-                ancestry: None,
-            },
-            cancel,
-        )?;
+        // Only the old branch tips checked under the receiver's ref CAS
+        // are common. Verify their complete snapshots like a negotiated fetch.
+        let common_tips: BTreeSet<_> = updates
+            .iter()
+            .filter(|u| u.name.starts_with(b"refs/heads/") && !ObjectId::from(u.old).is_null())
+            .map(|u| u.old)
+            .collect();
+        let validation = Validation {
+            required: &required,
+            optional: &[],
+            boundaries: &boundaries,
+            previous: &boundaries,
+            destination: Some(&db),
+            filter: None,
+            follow_seed_tags: false,
+            common_tips: (boundaries.is_empty() && !common_tips.is_empty()).then_some(&common_tips),
+            wants: &BTreeSet::new(),
+            ancestry: None,
+        };
+        let (pack_id, _) = if let Some(index) = index {
+            quarantine
+                .validate_indexed(repo.object_hash(), index, validation, cancel, false)?
+                .ok_or(Error::Protocol("received pack was not staged"))?
+        } else {
+            quarantine.validate(repo.object_hash(), validation, cancel)?
+        };
         Some((quarantine, pack_id))
     };
     let _shallow_lock = shallow::Change::stage(repo, common, &boundaries, &boundaries)?;
@@ -1383,7 +1422,7 @@ pub(super) fn encode_pack(
 /// tree entries without reading their content. A have this repository
 /// lacks excludes only itself. Past the object bound, only the haves
 /// themselves are excluded; the transfer stays correct but larger.
-fn have_closure<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
+pub(super) fn have_closure<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
     reader: &mut ReadSession<D>,
     hash: rgit_kernel::oid::HashKind,
     haves: &BTreeSet<Oid>,

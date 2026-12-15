@@ -136,6 +136,20 @@ refname order and conflicts with patterns, stdin and custom sorting.
 | `branch -c\|-C\|--copy [<old>] <new>`, `branch -m\|-M [<old>] <new>` | Copy or rename a branch with its reflog and `branch.<old>.*` settings. See [branch copies](#config-queries-branch-copies-worktree-extensions-and-diff-checks-pwr-508). |
 | `branch --edit-description [<branch>]` | Edit `branch.<name>.description` in the configured editor. |
 
+### Packed writes and fast-forward integration (PWR-794)
+
+Write operations share an object reader across paths. A point lookup checks
+the pack header and trailer against the index, validates the selected record
+and reconstructs its object ID. Ingest, quarantine, `verify-pack` and full
+`fsck` still verify the whole pack. An index cache-tree entry is only a hint.
+Reuse requires the stored tree to agree with the staged names, modes and IDs.
+
+A fast-forward can use the target tree directly. `pull --ff-only` checks
+operation and index state and preserves the full-worktree cleanliness check
+for complete repositories before fetching. It checks affected paths again
+against the fetched tree. Unrelated attribute rules do not require running a driver.
+A projected file requiring unsupported conversion still blocks checkout.
+
 ### Checkout and switch selection (PWR-662)
 
 A single local branch takes precedence over a file of the same name.

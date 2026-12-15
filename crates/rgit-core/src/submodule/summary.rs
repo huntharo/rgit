@@ -145,13 +145,14 @@ impl Repository {
                 }
                 row.count = commits.len();
                 let db = child.inner.object_database()?;
+                let mut reader = crate::store::odb::ReadSession::new(&db);
                 let take = if old.is_none() {
                     1
                 } else {
                     limit.unwrap_or(MAX_LOG)
                 };
                 for commit in commits.into_iter().take(take) {
-                    let object = db.read(commit.id.oid())?;
+                    let object = reader.read(commit.id.oid())?;
                     let (_, message) = split_message(&object.data)?;
                     row.subjects.push((commit.side, commit_subject(message)));
                 }
@@ -213,13 +214,15 @@ impl Repository {
             }
             return Ok(());
         }
-        let short = |id: ObjectId| -> Result<String, Error> {
+        let short = |id: ObjectId| -> Result<(String, bool), Error> {
             match &child {
-                Some(child) if id != null && has_commit(child, id)? => child.abbreviate(id),
-                _ => Ok(id.to_string()[..7].to_string()),
+                Some(child) if id != null && has_commit(child, id)? => {
+                    Ok((child.abbreviate(id)?, true))
+                }
+                _ => Ok((id.to_string()[..7].to_string(), false)),
             }
         };
-        let (a, b) = (short(old)?, short(new)?);
+        let ((a, has_old), (b, has_new)) = (short(old)?, short(new)?);
         if change.old.is_none() || change.new.is_none() {
             let (added, id) = (
                 change.old.is_none(),
@@ -232,7 +235,8 @@ impl Repository {
             };
             line(out, format!("{a}...{b} {label}").as_bytes());
             if request.submodule == SubmoduleFormat::Diff
-                && let Some(child) = child.filter(|child| has_commit(child, id).unwrap_or(false))
+                && (has_old || has_new)
+                && let Some(child) = child
             {
                 let empty = empty_tree(hash);
                 let hex = id.to_string();
@@ -250,9 +254,7 @@ impl Repository {
             }
             return Ok(());
         }
-        let Some(child) = child.filter(|child| {
-            has_commit(child, old).unwrap_or(false) && has_commit(child, new).unwrap_or(false)
-        }) else {
+        let Some(child) = child.filter(|_| has_old && has_new) else {
             line(out, format!("{a}...{b} (commits not present)").as_bytes());
             return Ok(());
         };
@@ -285,8 +287,9 @@ impl Repository {
                     limits,
                 )?;
                 let db = child.inner.object_database()?;
+                let mut reader = crate::store::odb::ReadSession::new(&db);
                 for commit in listed.commits {
-                    let object = db.read(commit.id.oid())?;
+                    let object = reader.read(commit.id.oid())?;
                     let (_, message) = split_message(&object.data)?;
                     out.extend_from_slice(match commit.side {
                         Side::Left => b"  < ",
@@ -361,9 +364,9 @@ pub(crate) fn empty_tree(hash: crate::store::HashKind) -> &'static str {
 }
 
 fn has_commit(repo: &Repository, id: ObjectId) -> Result<bool, Error> {
-    match repo.inner.object_database()?.read(id.oid()) {
+    match repo.inner.object_database()?.read_one(id.oid()) {
         Ok(object) => Ok(ObjectKind::from(object.kind) == ObjectKind::Commit),
-        Err(crate::store::Error::MissingObject(_)) => Ok(false),
+        Err(crate::store::Error::MissingObject(missing)) if missing == id.oid() => Ok(false),
         Err(error) => Err(error.into()),
     }
 }

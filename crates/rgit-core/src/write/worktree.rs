@@ -750,6 +750,7 @@ impl LocalRepository {
             return Err(WorkflowError::ChangedWorktree(wt.display_path().to_path_buf()).into());
         }
         let db = self.store.object_database().map_err(boxed)?;
+        let mut checker = crate::store::odb::ReadSession::new(&db);
         let trust_mode = self
             .store
             .config()
@@ -762,7 +763,7 @@ impl LocalRepository {
             }
         }
         for (path, leaf) in index {
-            if !check_content(wt, &path, leaf, &db, trust_mode)? {
+            if !check_content(wt, &path, leaf, &mut checker, trust_mode)? {
                 return Err(WorkflowError::ChangedPath(path).into());
             }
         }

@@ -284,11 +284,12 @@ pub(super) fn seed(
     let db = repo.inner.local_object_database()?;
     let mut haves = BTreeSet::new();
     while !pending.is_empty() {
+        let mut reader = crate::store::odb::ReadSession::new(&db);
         let mut ready = None;
         for (index, (_, header, _)) in pending.iter().enumerate() {
             let mut missing = false;
             for prerequisite in &header.prerequisites {
-                match db.read(prerequisite.oid()) {
+                match reader.read(prerequisite.oid()) {
                     Ok(object) if object.kind == ObjectKind::Commit => {}
                     Ok(_) => return Err(Error::Protocol("bundle prerequisite is not a commit")),
                     Err(crate::store::Error::MissingObject(_)) => {
@@ -325,8 +326,9 @@ pub(super) fn seed(
             )
             .map_err(Error::from),
         )?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
         for head in header.heads {
-            if db.read(head.id.oid())?.kind == ObjectKind::Commit {
+            if reader.read(head.id.oid())?.kind == ObjectKind::Commit {
                 haves.insert(head.id.oid());
                 if haves.len() > super::wire::MAX_REFS {
                     return Err(Error::Protocol("bundle seed exceeds negotiation limit"));

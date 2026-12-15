@@ -143,6 +143,32 @@ pub(crate) fn enabled() -> bool {
     FILTERS.with(|slot| slot.borrow().is_some())
 }
 
+/// A named attribute without a configured driver is a pass-through. When
+/// no launcher is installed, reject actual driver settings before checkout.
+pub(crate) fn require_unconfigured<'a>(
+    repo: &store::Repository,
+    attributes: impl Iterator<Item = &'a Attribute>,
+) -> Result<(), Error> {
+    let mut drivers = None;
+    for attribute in attributes {
+        let name = match attribute {
+            Attribute::Value(name) => name,
+            Attribute::Set => {
+                return Err(Error::UnsupportedCapability("checkout content conversion"));
+            }
+            _ => continue,
+        };
+        let drivers = match &mut drivers {
+            Some(drivers) => drivers,
+            slot => slot.insert(load(repo, repo.work_dir().unwrap_or(repo.git_dir()), &[])?),
+        };
+        if drivers.settings.contains_key(name.as_slice()) {
+            return Err(Error::UnsupportedCapability("checkout content conversion"));
+        }
+    }
+    Ok(())
+}
+
 /// Retire only the temporary checkout's drivers when its scope ends.
 /// The filter child holds the worktree as its current directory, which
 /// prevents both rename and cleanup on Windows.

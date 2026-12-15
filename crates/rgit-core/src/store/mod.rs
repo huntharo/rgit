@@ -37,6 +37,16 @@ pub(crate) const METADATA_LIMIT: usize = 8 * 1024 * 1024;
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct HotpathCounters {
+    pub odb_opens: usize,
+    pub pack_verifies: usize,
+    pub pack_verify_bytes: u64,
+    pub tree_builds: usize,
+    pub add_candidates: usize,
+    pub tree_writes: usize,
+    pub object_reads: usize,
+    pub packed_objects: usize,
+    pub bloom_diffs: usize,
+    pub grep_paths: usize,
     pub pack_record_reads: usize,
     pub pack_catalog_opens: usize,
     pub odb_commit_reads: usize,
@@ -50,6 +60,16 @@ pub struct HotpathCounters {
 std::thread_local! {
     static HOTPATH_COUNTERS: std::cell::Cell<HotpathCounters> =
         const { std::cell::Cell::new(HotpathCounters {
+            odb_opens: 0,
+            pack_verifies: 0,
+            pack_verify_bytes: 0,
+            tree_builds: 0,
+            add_candidates: 0,
+            tree_writes: 0,
+            object_reads: 0,
+            packed_objects: 0,
+            bloom_diffs: 0,
+            grep_paths: 0,
             pack_record_reads: 0,
             pack_catalog_opens: 0,
             odb_commit_reads: 0,
@@ -71,6 +91,12 @@ pub fn hotpath_counters() -> HotpathCounters {
     HOTPATH_COUNTERS.get()
 }
 
+pub(crate) fn count_work(update: impl FnOnce(&mut HotpathCounters)) {
+    let mut value = HOTPATH_COUNTERS.get();
+    update(&mut value);
+    HOTPATH_COUNTERS.set(value);
+}
+
 pub(crate) fn bump_pack_record_reads() {
     HOTPATH_COUNTERS.with(|c| {
         let mut v = c.get();
@@ -90,6 +116,7 @@ pub(crate) fn bump_pack_catalog_opens() {
 pub(crate) fn bump_odb_object_read(kind: ObjectKind) {
     HOTPATH_COUNTERS.with(|c| {
         let mut v = c.get();
+        v.object_reads += 1;
         match kind {
             ObjectKind::Commit => v.odb_commit_reads = v.odb_commit_reads.saturating_add(1),
             ObjectKind::Tree => v.odb_tree_reads = v.odb_tree_reads.saturating_add(1),

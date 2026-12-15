@@ -19,6 +19,7 @@ pub(super) fn build(
     repo: &Repository,
     base: &Graph,
     commits: &[Commit],
+    prior: Option<(&Graph, &[u8], &[u8])>,
 ) -> Result<BloomChunks, Error> {
     let mut trees = TreeChanges::new(repo)?;
     let mut index = Vec::with_capacity(commits.len() * 4);
@@ -26,7 +27,24 @@ pub(super) fn build(
     for value in [2u32, HASHES, BITS] {
         data.extend_from_slice(&value.to_be_bytes());
     }
+    let prior = prior.filter(|(_, _, bytes)| bytes.starts_with(&data));
     for commit in commits {
+        // decode_layer validated the offsets and settings. Empty ranges
+        // mean "not computed", and must not be copied as negative filters.
+        if let Some((graph, offsets, bytes)) = prior
+            && let Some(row) = graph.position(commit.id)
+            && graph.commits[row] == *commit
+        {
+            let end = |i: usize| u32::from_be_bytes(offsets.as_chunks::<4>().0[i]) as usize;
+            let start = if row == 0 { 0 } else { end(row - 1) };
+            let stop = end(row);
+            if stop > start && data.len() + (stop - start) <= MAX_FILE {
+                data.extend_from_slice(&bytes[12 + start..12 + stop]);
+                index.extend_from_slice(&((data.len() - 12) as u32).to_be_bytes());
+                continue;
+            }
+        }
+        crate::store::count_work(|work| work.bloom_diffs += 1);
         let before = commit
             .parents
             .first()

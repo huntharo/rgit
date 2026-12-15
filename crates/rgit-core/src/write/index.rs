@@ -627,10 +627,11 @@ impl Repository {
         let mut seen = HashSet::new();
         let mut loose_blobs = Vec::new();
         let mut large_blobs = Vec::new();
+        let mut reader = super::object::WriteReader::default();
         for blob in &prepared.blobs {
             if seen.insert(blob.id) {
                 if blob.stream {
-                    if !self.object_is_durable(&anchors.common, &blob.id)? {
+                    if !self.object_is_durable(&mut reader, &anchors.common, &blob.id)? {
                         large_blobs.push(blob);
                     }
                 } else {
@@ -727,9 +728,14 @@ impl Repository {
                         // Coalesce all missing large blobs in one self-contained pack.
                         if !packed {
                             let mut large_blobs = Vec::new();
+                            let mut reader = super::object::WriteReader::default();
                             for &candidate in paths.values() {
                                 if candidate.stream
-                                    && !self.object_is_durable(anchors.common, &candidate.id)?
+                                    && !self.object_is_durable(
+                                        &mut reader,
+                                        anchors.common,
+                                        &candidate.id,
+                                    )?
                                 {
                                     large_blobs.push(candidate);
                                 }
@@ -907,6 +913,7 @@ impl Repository {
             }
         }
 
+        let mut reader = super::object::WriteReader::default();
         for entry in &state.entries {
             if entry.stage == 0
                 && !entry.intent_to_add
@@ -915,7 +922,7 @@ impl Repository {
                 && metadata.bytes(&entry.path).is_none()
                 && crate::status::tracked_parents(wt, &entry.path, |_| Ok(()))?
             {
-                let object = self.read_object_at(anchors.common, entry.id)?;
+                let object = reader.read(anchors.common, entry.id)?;
                 if object.kind != rgit_kernel::oid::ObjectKind::Blob {
                     return Err(crate::inspection::store_corrupt(
                         "index attribute object is not a blob",
@@ -938,6 +945,7 @@ impl Repository {
             .map(|path| (path.as_slice(), true))
             .chain(fresh.iter().map(|path| (path.as_slice(), false)))
             .collect();
+        crate::store::count_work(|work| work.add_candidates += candidates.len());
         let verify_ctx = VerifyContext {
             repo: self,
             anchors,
@@ -1178,11 +1186,16 @@ impl Repository {
     /// True if `id` is already stored durably: an existing loose object is
     /// verified (inflated and hashed) and synced first; packed/alternate
     /// objects are assumed durable.
-    fn object_is_durable(&self, common: &Anchor, id: &ObjectId) -> Result<bool, Error> {
+    fn object_is_durable(
+        &self,
+        reader: &mut super::object::WriteReader,
+        common: &Anchor,
+        id: &ObjectId,
+    ) -> Result<bool, Error> {
         if super::object::existing_loose(&common.sub(b"objects")?, id)? {
             return Ok(true);
         }
-        Ok(!id.is_empty_tree() && self.object_is_present_at(common, *id)?)
+        Ok(!id.is_empty_tree() && reader.present(common, *id)?)
     }
 }
 
@@ -1750,6 +1763,7 @@ fn verify_candidates_chunk(
     candidates: &[(&[u8], bool)],
     abort_guard: Option<(usize, &AtomicUsize)>,
 ) -> Result<WorkerOutput, Error> {
+    let mut reader = super::object::WriteReader::default();
     let wt = ctx.anchors.worktree;
     let config = ctx.config;
     let mut dirs = WorktreeDirs::new(wt);
@@ -2197,7 +2211,7 @@ fn verify_candidates_chunk(
             && !entry.intent_to_add
             && entry.mode & 0o170000 == 0o100000
         {
-            let object = ctx.repo.read_object_at(ctx.anchors.common, entry.id)?;
+            let object = reader.read(ctx.anchors.common, entry.id)?;
             if object.kind != rgit_kernel::oid::ObjectKind::Blob {
                 return Err(crate::inspection::store_corrupt(
                     "index conversion object is not a blob",

@@ -164,6 +164,7 @@ impl LocalRepository {
         } else {
             self.tree(self.head_oid(&self.head()?)?)?
         };
+        let mut checker = crate::store::odb::ReadSession::new(&db);
         let trust_mode = self
             .store
             .config()
@@ -184,8 +185,9 @@ impl LocalRepository {
                 materialized.insert(path.clone());
             }
             let staged = head.get(path) != indexed.get(path);
-            let dirty =
-                exists && !force && !check_content(wt, path, indexed[path], &db, trust_mode)?;
+            let dirty = exists
+                && !force
+                && !check_content(wt, path, indexed[path], &mut checker, trust_mode)?;
             if !force
                 && if cached {
                     exists && staged && dirty

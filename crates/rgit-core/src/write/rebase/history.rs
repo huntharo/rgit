@@ -119,6 +119,7 @@ fn build_split_tree(
 ) -> Result<(Tree, BTreeMap<Oid, Vec<u8>>), Error> {
     use crate::diff::{Version, render_patch};
 
+    let mut reader = crate::store::odb::ReadSession::new(&history.db);
     let changed = changed_paths(base, target_tree);
     let matched: Vec<Vec<u8>> = if paths.is_empty() {
         changed.into_iter().collect()
@@ -200,8 +201,8 @@ fn build_split_tree(
                         "hunk split requires regular files",
                     ));
                 }
-                let old_data = history.db.read(old.oid)?.data;
-                let new_data = history.db.read(new.oid)?.data;
+                let old_data = reader.read(old.oid)?.data;
+                let new_data = reader.read(new.oid)?.data;
                 if old_data.contains(&0) || new_data.contains(&0) {
                     return Err(Error::UnsupportedCapability("hunk split on binary file"));
                 }
@@ -401,26 +402,13 @@ impl Repository {
             }
         }
 
-        // Write any new split blobs before trees and commits (ADR-0003).
-        if !dry_run {
-            for (expected, data) in &split_blobs {
-                let written =
-                    self.write_loose_object_at(&history.local.common, ObjectKind::Blob, data)?;
-                if written.oid() != *expected {
-                    return Err(WorkflowError::Malformed("history split blob hash").into());
-                }
-            }
-        } else {
-            // Even in dry-run, ensure split blobs exist if we write preview commits
-            // (matching existing dry_run behavior of edit_history which computes real OIDs).
-            for (expected, data) in &split_blobs {
-                let written =
-                    self.write_loose_object_at(&history.local.common, ObjectKind::Blob, data)?;
-                if written.oid() != *expected {
-                    return Err(WorkflowError::Malformed("history split blob hash").into());
-                }
-            }
-        }
+        // Dry runs also write preview commits, so make their inputs durable.
+        self.install_prepared(
+            &history.local.common,
+            split_blobs
+                .iter()
+                .map(|(&id, data)| (id.into(), ObjectKind::Blob, data.as_slice())),
+        )?;
 
         let mut state = State::new(HistoryKind::Rebase, head.clone(), tip, vec![]);
         let mut rewritten = BTreeMap::<Oid, Oid>::new();

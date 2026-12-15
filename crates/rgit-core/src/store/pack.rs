@@ -1207,6 +1207,10 @@ impl Pack {
         if !self.verified {
             #[cfg(test)]
             FULL_SCANS.set(FULL_SCANS.get() + 1);
+            super::count_work(|work| {
+                work.pack_verifies += 1;
+                work.pack_verify_bytes += self.end;
+            });
             let mut digest = super::loose::Checksum::new(self.hash);
             let mut buf = [0u8; 64 * 1024];
             let mut pos = 0u64;
@@ -1338,6 +1342,7 @@ impl Pack {
         entry: Entry,
         bytes: &'a mut Vec<u8>,
     ) -> Result<CompressedRecord<'a>, Error> {
+        super::bump_pack_record_reads();
         let (kind, size, data_offset) = self.read_record(entry, bytes)?;
         Ok(CompressedRecord {
             offset: entry.offset,
@@ -1483,6 +1488,10 @@ pub(crate) fn index_received(
         .checked_sub(hash.byte_len() as u64)
         .filter(|&n| n >= PACK_HEADER)
         .ok_or(Error::Malformed("pack trailer"))?;
+    super::count_work(|work| {
+        work.pack_verifies += 1;
+        work.pack_verify_bytes += end;
+    });
     let mut scan = Scan {
         input: BufReader::with_capacity(64 * 1024, file),
         digest: super::loose::Checksum::new(hash),

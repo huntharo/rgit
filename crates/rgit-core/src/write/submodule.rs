@@ -1609,10 +1609,11 @@ fn fetch_target(
         target
     };
     if let Some(id) = target {
-        match repo.inner.object_database()?.read(id.oid()) {
+        match repo.inner.object_database()?.read_one(id.oid()) {
             Ok(object) if ObjectKind::from(object.kind) == ObjectKind::Commit => return Ok(id),
             Ok(_) => return Err(store_corrupt("Gitlink target is not a commit")),
-            Err(store::Error::MissingObject(_)) if !update.no_fetch => {}
+            Err(store::Error::MissingObject(missing))
+                if missing == id.oid() && !update.no_fetch => {}
             Err(error) => return Err(error.into()),
         }
     }
@@ -1630,7 +1631,7 @@ fn fetch_target(
 }
 
 fn tree(repo: &Repository, id: ObjectId) -> Result<Tree, Error> {
-    let object = repo.inner.object_database()?.read(id.oid())?;
+    let object = repo.inner.object_database()?.read_one(id.oid())?;
     if ObjectKind::from(object.kind) != ObjectKind::Commit {
         return Err(store_corrupt("Gitlink target is not a commit"));
     }

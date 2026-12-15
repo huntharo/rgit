@@ -190,9 +190,9 @@ impl<'a> SparseWorking<'a> {
         let rows: Vec<_> = rows.iter().map(StoredEntry::kernel_entry).collect();
         let mut bytes = encode_native_index_with_sparse(&rows, version.max(3), hash, true, &[])?;
         bytes.extend_from_slice(hash_bytes(hash, &bytes)?.as_slice());
+        let mut installs = crate::write::object::WriteReader::default();
         for (id, data) in trees {
-            let written =
-                super::object::install_object(&repo.common, hash, ObjectKind::Tree, &data)?;
+            let written = installs.install(&repo.common, hash, ObjectKind::Tree, &data)?;
             if written != id {
                 return Err(WorkflowError::Malformed("sparse tree ID").into());
             }
@@ -478,6 +478,7 @@ impl Repository {
         let mut paths = BTreeSet::new();
         let mut prune = BTreeMap::new();
         let mut indexed_attributes = BTreeMap::new();
+        let mut checker = crate::store::odb::ReadSession::new(&db);
         let trust_mode = self.config_bool("core.fileMode")?.unwrap_or(!cfg!(windows));
         let mut index_changed = false;
 
@@ -528,7 +529,8 @@ impl Repository {
                 } else if !skip && !present {
                     target.insert(entry.path.clone(), leaf);
                     paths.insert(entry.path.clone());
-                } else if !skip && !check_content(wt, &entry.path, leaf, &db, trust_mode)? {
+                } else if !skip && !check_content(wt, &entry.path, leaf, &mut checker, trust_mode)?
+                {
                     return Err(WorkflowError::ChangedPath(entry.path.clone()).into());
                 }
                 if skip != was_skipped {
@@ -659,12 +661,12 @@ impl Repository {
         failpoint("sparse-checkout.prepared")?;
         confirm()?;
         checkout.confirm(wt)?;
-        for (id, bytes) in trees {
-            let written = self.write_loose_object_at(&repo.common, ObjectKind::Tree, &bytes)?;
-            if id != written {
-                return Err(WorkflowError::Malformed("sparse tree ID").into());
-            }
-        }
+        self.install_prepared(
+            &repo.common,
+            trees
+                .iter()
+                .map(|(&id, data)| (id, ObjectKind::Tree, data.as_slice())),
+        )?;
         if pending.is_none() {
             let mut journal = LockFile::acquire_at(&repo.git, JOURNAL)?;
             journal.write_all(&projection.journal())?;
