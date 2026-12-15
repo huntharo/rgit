@@ -1,7 +1,6 @@
 //! Reachable tag descriptions based on commit ancestry.
 use std::collections::HashMap;
 
-use crate::inspection::store_corrupt;
 use crate::log_show::Person;
 use crate::rev_list::QueryWalk;
 use crate::store::glob;
@@ -218,16 +217,13 @@ fn collect_tags(
 }
 
 impl DescribeOptions<'_> {
-    pub fn conflict(&self, explicit_revision: bool) -> Option<&'static str> {
+    pub fn validate_length(&self) -> Result<(), Error> {
         if self.long && self.abbrev == Some(0) {
-            Some("options '--long' and '--abbrev=0' cannot be used together")
-        } else if explicit_revision && self.dirty.is_some() {
-            Some("option '--dirty' and commit-ishes cannot be used together")
-        } else if explicit_revision && self.broken.is_some() {
-            Some("option '--broken' and commit-ishes cannot be used together")
-        } else {
-            None
+            return Err(Error::Other(Box::new(crate::rev_list::RevisionError(
+                "options '--long' and '--abbrev=0' cannot be used together".into(),
+            ))));
         }
+        Ok(())
     }
 }
 
@@ -237,8 +233,29 @@ impl Repository {
         revision: Option<&BStr>,
         options: &DescribeOptions<'_>,
     ) -> Result<Vec<u8>, Error> {
-        self.try_describe(revision, options)?
-            .ok_or_else(|| store_corrupt("No tag can describe this commit"))
+        if let Some(value) = self.try_describe(revision, options)? {
+            return Ok(value);
+        }
+        self.describe_failure(options, "No tag can describe this commit")
+    }
+
+    fn describe_failure<T>(
+        &self,
+        options: &DescribeOptions<'_>,
+        message: &'static str,
+    ) -> Result<T, Error> {
+        // Git checks for names (including lightweight tags) before it
+        // rejects a dirty/broken mark on an explicit commit.
+        let message = if !options.always
+            && collect_tags(self, options.all, true, options.patterns, options.exclude)?.is_empty()
+        {
+            "No names found, cannot describe anything."
+        } else {
+            message
+        };
+        Err(Error::Other(Box::new(crate::rev_list::RevisionError(
+            message.into(),
+        ))))
     }
 
     pub(crate) fn try_describe(
@@ -246,8 +263,20 @@ impl Repository {
         revision: Option<&BStr>,
         options: &DescribeOptions<'_>,
     ) -> Result<Option<Vec<u8>>, Error> {
-        if let Some(message) = options.conflict(revision.is_some()) {
-            return Err(Error::UnsupportedCapability(message));
+        options.validate_length()?;
+        if revision.is_some() {
+            if options.dirty.is_some() {
+                return self.describe_failure(
+                    options,
+                    "option '--dirty' and commit-ishes cannot be used together",
+                );
+            }
+            if options.broken.is_some() {
+                return self.describe_failure(
+                    options,
+                    "option '--broken' and commit-ishes cannot be used together",
+                );
+            }
         }
         let id = self.commit_id(revision.unwrap_or(BStr::new(b"HEAD")))?;
         let tags = collect_tags(

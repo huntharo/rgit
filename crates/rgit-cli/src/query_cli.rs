@@ -419,10 +419,8 @@ pub fn run(
                 patterns: &operands(&args.patterns)?,
             };
             let revisions = operands(&args.revisions)?;
-            if let Some(message) = opts.conflict(!args.contains && !revisions.is_empty()) {
-                return Err(message.into());
-            }
             if args.contains {
+                opts.validate_length()?;
                 let names = repo.revision_names(&rgit_core::name_rev::NameRevOptions {
                     tags: !args.all,
                     name_only: true,

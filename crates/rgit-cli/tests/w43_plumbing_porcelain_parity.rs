@@ -125,6 +125,12 @@ fn describe_conflicts() -> Result {
         }
         compare(
             root,
+            &["describe", "--match=missing", "--dirty", "HEAD"],
+            128,
+        )?;
+        compare(root, &["describe", "--match=missing", "--broken"], 128)?;
+        compare(
+            root,
             &["describe", "--contains", "--long", "--abbrev=0"],
             128,
         )
