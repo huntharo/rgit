@@ -932,6 +932,7 @@ fn rev_list(
                 source: Vec::new(),
                 data: object.data,
                 shallow: parents.is_empty(),
+                graph_parents: None,
                 display_parents: parents.to_vec(),
                 decorations: Vec::new(),
                 files: Vec::new(),

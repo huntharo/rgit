@@ -80,6 +80,8 @@ struct LogSearch {
     show_trees: bool,
     #[arg(long)]
     children: bool,
+    #[arg(long = "parents", conflicts_with = "children")]
+    show_parents: bool,
     #[arg(long, conflicts_with = "remerge_diff")]
     cc: bool,
     #[arg(long,num_args=0..=1,require_equals=true,default_missing_value="default",overrides_with="no_color_moved")]
@@ -441,6 +443,7 @@ pub fn run(
                 overrides,
                 args.filters.has_identity_pattern(),
             )?;
+            format.show_parents = search.show_parents;
             if args.walk_reflogs {
                 if args.revisions.len() > 1
                     || !args.paths.is_empty()
@@ -546,6 +549,7 @@ pub fn run(
                 .map(|name| os_bytes(name))
                 .collect::<Result<Vec<_>>>()?;
             let mut walk = args.walk.options(&args.selection, &args.parents)?;
+            walk.include_parents = search.show_parents || search.children;
             use rgit_core::rev_list::Order;
             walk.order = if args.order.date_order {
                 Order::Date

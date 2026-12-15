@@ -233,7 +233,12 @@ pub struct HistoryEntry {
     pub abbreviation: String,
     pub source: Vec<u8>,
     pub data: Vec<u8>,
+    /// Effective parents for headers and templates, including an empty list
+    /// for grafted roots. The original commit remains intact in `data`.
     pub display_parents: Vec<ObjectId>,
+    /// Only present when a graph draws fewer edges than the header lists
+    /// (for example with --first-parent or range exclusions).
+    pub graph_parents: Option<Box<[ObjectId]>>,
     pub shallow: bool,
     pub decorations: Vec<Decoration>,
     pub files: Vec<FileChange>,
@@ -360,16 +365,12 @@ impl Repository {
             let (kind, data) = objects.read(id)?;
             match kind {
                 ObjectKind::Commit => {
-                    let mut parents = commit_parents(&data, self.object_hash())?;
-                    let shallow = self
-                        .history_boundaries(&common, GraphLimits::default())?
-                        .contains(&id);
-                    if shallow {
-                        parents.clear();
-                    }
+                    let mut overrides = self.parent_overrides(&common, GraphLimits::default())?;
+                    let parents =
+                        overrides.take_parents(id, commit_parents(&data, self.object_hash())?);
                     let mut entry =
                         self.history_entry(id, data, parents, diff, abbreviation, similarity)?;
-                    entry.shallow = shallow;
+                    entry.shallow = overrides.is_shallow(id);
                     entry.source = revision.to_vec();
                     entry.decorations = self
                         .history_decorations(decorate)?
@@ -463,6 +464,7 @@ impl Repository {
             source: Vec::new(),
             data,
             display_parents: parents,
+            graph_parents: None,
             shallow: false,
             decorations: Vec::new(),
             files,

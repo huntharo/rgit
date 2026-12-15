@@ -1376,7 +1376,7 @@ conflict patch exclusion.
 - **History and objects.** `log` accepts one revision or an exclusive
   `A..B` range. Either omitted range endpoint denotes HEAD. History accepts
   literal files and directory prefixes after `--`, recognizes shallow
-  boundaries, and refuses grafts and replacement refs. The walk buffers
+  boundaries and commit grafts, and refuses replacement refs. The walk buffers
   reachable commit data within the graph limits and a 512 MiB commit-data
   budget. When paths are supplied, a merge whose selected paths match a
   parent follows the first such parent. `--graph` uses topological order
@@ -1386,7 +1386,7 @@ conflict patch exclusion.
   multiple revision arguments, and three-dot ranges are outside this slice.
 - **Pretty formats.** `oneline`, `short`, `medium`, `full` and `raw` are
   available. `--oneline` abbreviates IDs. Templates expand `%H`, `%h`,
-  `%s`, `%an`, `%ae`, `%at`, `%ai`, `%P`, `%B`, `%n` and `%%`.
+  `%s`, `%an`, `%ae`, `%at`, `%ai`, `%P`, `%p`, `%B`, `%n` and `%%`.
   Other percent sequences are literal. Tree listings are nonrecursive and
   blobs are byte-exact. Patch hunk selection, stat bars, and display widths
   can differ from C Git.
@@ -2460,13 +2460,21 @@ Bitmap listings can filter by object type, blob size or tree depth zero.
 Deeper tree filters use the path-aware object walk. Explicit roots survive
 filters unless `--filter-provided-objects` is set.
 
-For `merge-base`, branch reachability filters, ahead/behind counts and
-`rev-list`, each valid `info/grafts` record replaces the listed commit's
-parents. A lone ID makes a root. Shallow boundaries take priority even
-when the parent objects are available locally. Malformed records fail
+For `merge-base`, branch reachability filters, ahead/behind counts,
+`log`, commit `show` and `rev-list`, each valid `info/grafts` record replaces
+the listed commit's parents. A lone ID makes a root. Shallow boundaries
+take priority even when the parent objects are available locally.
+Malformed records fail
 before output, whereas C Git can diagnose a bad record and continue.
-The separate `log` walker still refuses grafts.
-`--parents` displays effective edges. `--objects --no-object-names` emits IDs
+
+Full and limited `log` walks bypass stored commit-graph edges and changed-path
+Bloom filters when grafts or shallow boundaries apply. `%P`, `%p`,
+`log --parents` and merge headers show effective parents. `--first-parent`
+limits traversal and graph lanes while preserving the other parent IDs in
+the header. Path simplification with `--graph` or `--parents` can rewrite
+the displayed edges. `--pretty=raw` retains the stored parent headers.
+
+`rev-list --parents` displays effective edges. `--objects --no-object-names` emits IDs
 alone. `--pretty` and `--format` use the log formatter with rev-list headers,
 including `--oneline` and headerless templates via `--no-commit-header`.
 

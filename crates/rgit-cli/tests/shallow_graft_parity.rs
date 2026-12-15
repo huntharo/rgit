@@ -394,3 +394,150 @@ fn diverged_pull_needs_a_merge_and_preserves_the_cut() -> Result {
     git(&actual, &["fsck", "--strict"])?;
     Ok(())
 }
+
+fn graft(root: &Path, record: &str) -> Result {
+    fs::create_dir_all(root.join(".git/info"))?;
+    fs::write(root.join(".git/info/grafts"), format!("{record}\n"))?;
+    Ok(())
+}
+
+fn compare_logs(root: &Path, cases: &[&[&str]]) -> Result {
+    for args in cases {
+        for limit in [&[][..], &["-n", "2"]] {
+            let mut command = vec!["log"];
+            command.extend_from_slice(limit);
+            command.extend_from_slice(args);
+            same(root, &command)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn grafted_log_roots_replacements_and_shallow_precedence() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let temp = source(hash)?;
+        let root = temp.path();
+        git(root, &["config", "advice.graftFileDeprecated", "false"])?;
+        let tip = oid(root, "HEAD")?;
+        let middle = oid(root, "HEAD~2")?;
+        let cases = [
+            &["--format=%H %P / %p"][..],
+            &["--parents", "--oneline"],
+            &["--graph", "--format=%h %p %s"],
+            &["--pretty=raw"],
+            &["--format=%H %P", "--", "three"],
+            &["--parents", "--format=%H %P", "--", "three"],
+        ];
+        for packed in [false, true] {
+            if packed {
+                fs::remove_file(root.join(".git/info/grafts"))?;
+                git(root, &["gc", "--quiet"])?;
+                git(
+                    root,
+                    &["commit-graph", "write", "--reachable", "--changed-paths"],
+                )?;
+                assert!(root.join(".git/objects/info/commit-graph").is_file());
+            }
+            graft(root, &tip)?;
+            compare_logs(root, &cases)?;
+            graft(root, &format!("{tip} {middle}\n{middle}"))?;
+            compare_logs(root, &cases)?;
+            same(root, &["show", "-s", "--format=%H %P %p"])?;
+            same(root, &["show", "-s", "--pretty=raw"])?;
+            fs::write(root.join(".git/shallow"), format!("{tip}\n"))?;
+            compare_logs(root, &cases)?;
+            fs::remove_file(root.join(".git/shallow"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn grafted_log_merge_selection_lanes_and_headers() -> Result {
+    let temp = source("sha1")?;
+    let root = temp.path();
+    git(root, &["config", "advice.graftFileDeprecated", "false"])?;
+    let tip = oid(root, "HEAD")?;
+    let first = oid(root, "HEAD~2")?;
+    let second = oid(root, "HEAD^")?;
+    let base = oid(root, "HEAD~3")?;
+    git(root, &["branch", "side", &second])?;
+    git(root, &["gc", "--quiet"])?;
+    git(
+        root,
+        &["commit-graph", "write", "--reachable", "--changed-paths"],
+    )?;
+    graft(root, &format!("{tip} {first} {second}\n{second} {base}"))?;
+    compare_logs(
+        root,
+        &[
+            &["--format=%H %P %p"],
+            &["--parents"],
+            &["--parents", "--oneline"],
+            &["--merges", "--format=%H %P"],
+            &["--no-merges", "--format=%H %P"],
+            &["--first-parent", "--format=%H %P"],
+            &["--first-parent", "--graph", "--parents", "--oneline"],
+            &["--graph", "--format=%h %p %s"],
+            &["--graph", "--parents", "--oneline", "side..main"],
+            &["--simplify-by-decoration", "--format=%H %P"],
+            &["--ancestry-path", "--format=%H %P", "side..main"],
+            &["--pretty=raw"],
+        ],
+    )?;
+    same(root, &["show", "-s", "--format=%H %P %p"])
+}
+
+#[test]
+fn grafted_log_root_suppresses_stored_merge_header_but_preserves_raw() -> Result {
+    let temp = source("sha1")?;
+    let root = temp.path();
+    git(root, &["config", "advice.graftFileDeprecated", "false"])?;
+    let raw = git(
+        root,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-p",
+            "HEAD~2",
+            "-m",
+            "merge",
+        ],
+    )?;
+    let merge = std::str::from_utf8(&raw.stdout)?.trim();
+    let stored = git(root, &["cat-file", "commit", merge])?.stdout;
+    graft(root, merge)?;
+    compare_logs(
+        root,
+        &[
+            &[merge],
+            &["--pretty=raw", merge],
+            &["--format=%H %P %p", merge],
+        ],
+    )?;
+    assert_eq!(rgit(root, &["cat-file", "commit", merge])?.stdout, stored);
+    Ok(())
+}
+
+#[test]
+fn grafted_log_rejects_malformed_records_before_output() -> Result {
+    let temp = source("sha1")?;
+    let root = temp.path();
+    let tip = oid(root, "HEAD")?;
+    graft(root, &format!("{tip}\n{tip} invalid"))?;
+    for args in [
+        &["log", "--parents"][..],
+        &["log", "-1", "--format=%H %P"],
+        &["log", "--graph", "--oneline"],
+        &["show", "-s", "--pretty=raw"],
+    ] {
+        let out = rgit(root, args)?;
+        assert_eq!(out.status.code(), Some(128), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("malformed commit grafts"));
+    }
+    Ok(())
+}

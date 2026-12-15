@@ -650,6 +650,10 @@ impl ParentOverrides {
         }
     }
 
+    pub(crate) fn is_shallow(&self, id: ObjectId) -> bool {
+        self.shallow.contains(&id)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.shallow.is_empty() && self.grafts.is_empty()
     }
@@ -657,7 +661,7 @@ impl ParentOverrides {
     /// Each walk interns a commit once. Move the graft into the node so
     /// the walk never retains a second copy of its parent list.
     pub(crate) fn take_parents(&mut self, id: ObjectId, stored: Vec<ObjectId>) -> Vec<ObjectId> {
-        if self.shallow.contains(&id) {
+        if self.is_shallow(id) {
             Vec::new()
         } else {
             self.grafts.remove(&id).unwrap_or(stored)

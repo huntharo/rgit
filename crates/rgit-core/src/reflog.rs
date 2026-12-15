@@ -91,6 +91,7 @@ impl Repository {
                 abbreviation: ids.abbreviate(id)?,
                 data: object.data,
                 source: name.clone(),
+                graph_parents: None,
                 display_parents: parents,
                 shallow: false,
                 decorations: Vec::new(),

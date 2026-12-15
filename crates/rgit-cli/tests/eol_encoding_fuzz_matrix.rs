@@ -677,6 +677,12 @@ fn fuzz(auto: &str, eol: &str, first: u64) -> Result {
     pair.step(&["restore", "--", "s*"])?;
     for (path, _) in &streams {
         pair.bytes(path)?;
+        // A restored blob may clean differently under the new attributes.
+        // Force both clients to read it even if only one restore crossed
+        // a whole-second boundary between writing the file and the index.
+        for root in pair.roots() {
+            backdate(&root.join(path))?;
+        }
     }
     pair.observe()
 }
