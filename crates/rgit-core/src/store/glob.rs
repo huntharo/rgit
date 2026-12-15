@@ -56,6 +56,31 @@ impl<'a> Pattern<'a> {
                 self.bytes == path
             });
         }
+        // Most worktree attribute rules are basename suffixes. Match
+        // these directly without allocating two wildcard state vectors.
+        if !self.anchored
+            && let Some(suffix) = self.bytes.strip_prefix(b"*")
+            && !suffix
+                .iter()
+                .any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
+        {
+            return Ok(path.len() >= suffix.len()
+                && if fold {
+                    path[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+                } else {
+                    path.ends_with(suffix)
+                });
+        }
+        // Reject a mismatched literal prefix before running the full
+        // matcher. Keep the original pattern for ** boundary semantics.
+        for (i, &byte) in self.bytes.iter().enumerate() {
+            if matches!(byte, b'*' | b'?' | b'[' | b'\\') {
+                break;
+            }
+            if path.get(i).is_none_or(|&b| !equal(byte, b, fold)) {
+                return Ok(false);
+            }
+        }
         Ok(wild(self.bytes, path, fold, true))
     }
 }

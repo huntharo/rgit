@@ -20,6 +20,10 @@ pub(crate) const PACK_INDEX_LIMIT: usize = 512 * 1024 * 1024;
 const INDEX_BUDGET: usize = 2048 * 1024 * 1024;
 const DELTA_BUDGET: usize = 64 * 1024 * 1024;
 const PACK_LIMIT: usize = 96;
+
+fn auto_abbrev_digits(count: usize) -> usize {
+    (usize::BITS - count.leading_zeros()).div_ceil(2).max(7) as usize
+}
 const PACK_CATALOG_RELOADS: usize = 2;
 const DELTA_LIMIT: usize = 512;
 const PEEL_LIMIT: usize = 64;
@@ -444,18 +448,33 @@ impl ObjectDatabase {
             return Ok(true);
         }
         let mut pending: Vec<u32> = positions.to_vec();
-        if let Some(catalog) = Catalog::open(&self.objects, self.kind)? {
+        ReadSession::new(self).with_points(|_, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(());
+            };
             pending.sort_by_key(|&pos| graph.id(pos));
             pending.dedup();
             let mut budget = INDEX_BUDGET;
             let mut has_midx_only = false;
-            for slot in &catalog.slots {
+            for slot in &mut catalog.slots {
                 if !slot.has_index {
                     has_midx_only = true;
                     continue;
                 }
                 if pending.is_empty() {
                     break;
+                }
+                if let Some(point) = &mut slot.point {
+                    // Small walks need only a handful of index pages. For
+                    // large walks merge the sorted names in bounded blocks.
+                    point.mark_present(&mut pending, |pos| graph.id(pos))?;
+                    pack::check_pack_trailer(
+                        &catalog.pack_dir,
+                        &pack_name(&slot.idx_name)?,
+                        point.pack_hash,
+                    )?;
+                    pending.retain(|&pos| pos != u32::MAX);
+                    continue;
                 }
                 let mut cursor = 0;
                 let hash = Index::visit_ids(
@@ -507,7 +526,8 @@ impl ObjectDatabase {
                 }
                 pending.retain(|&pos| pos != u32::MAX);
             }
-        }
+            Ok(())
+        })?;
         for pos in pending {
             let path = loose_path(graph.id(pos))?;
             if !self
@@ -1059,6 +1079,28 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Ok(())
     }
 
+    /// Delta records inherit their base type. For type-only formatting
+    /// follow offset headers without inflating payloads. Reference deltas
+    /// can cross packs, so leave them to the full resolver.
+    pub(crate) fn packed_kind(&mut self, oid: Oid) -> Result<Option<ObjectKind>, Error> {
+        self.with_points(|_, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(None);
+            };
+            let Some((slot, mut entry)) = catalog.lookup(oid)? else {
+                return Ok(None);
+            };
+            for _ in 0..=DELTA_LIMIT {
+                match catalog.open_pack(slot)?.point_kind(entry)? {
+                    pack::Kind::Object(kind) => return Ok(Some(kind)),
+                    pack::Kind::Offset(off) => entry = catalog.at(slot, off, None)?,
+                    pack::Kind::Reference(_) => return Ok(None),
+                }
+            }
+            Err(Error::Limit("delta depth").into())
+        })
+    }
+
     pub(crate) fn contains_local(&mut self, oid: Oid) -> Result<bool, Error> {
         let db = self.db.borrow();
         if oid.kind() != db.kind {
@@ -1069,7 +1111,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         {
             return Ok(true);
         }
-        if self.with_catalog(|_, catalog| {
+        if self.with_points(|_, catalog| {
             Ok(match catalog {
                 Some(catalog) => catalog.lookup(oid)?.is_some(),
                 None => false,
@@ -1141,7 +1183,11 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
 
     fn read_tip(&self, oid: Oid) -> Result<Option<Object>, Error> {
         let db = self.db.borrow();
-        if db.objects.lstat(b"pack/multi-pack-index")?.is_none() {
+        if db
+            .objects
+            .lstat(b"pack/multi-pack-index")?
+            .is_none_or(|m| m.len >= 1024 * 1024)
+        {
             return Ok(None);
         }
         let Some(mut catalog) = Catalog::open_with_midx(&db.objects, db.kind, false)? else {
@@ -1184,7 +1230,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         }
         let limit = self.object_limit;
         let verify = self.verify_packs;
-        self.with_catalog(|db, catalog| {
+        self.with_points(|db, catalog| {
             let catalog = catalog.ok_or(Error::MissingObject(oid))?;
             let (slot, entry) = catalog.lookup(oid)?.ok_or(Error::MissingObject(oid))?;
             if verify {
@@ -1204,17 +1250,73 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         })
     }
 
+    pub(crate) fn auto_abbrev(&mut self) -> Result<usize, Error> {
+        let count = self.with_points(|_, catalog| {
+            let Some(c) = catalog else { return Ok(0usize) };
+            let mut count = 0usize;
+            for i in 0..c.slots.len() {
+                let n = if let Some(point) = &c.slots[i].point {
+                    point.count()
+                } else {
+                    c.index(i)?.map_or(0, Index::object_count)
+                };
+                count = count.saturating_add(n);
+            }
+            Ok(count.max(c.midx.iter().map(Midx::object_count).sum()))
+        })?;
+        Ok(auto_abbrev_digits(count))
+    }
+
+    fn with_points<T>(
+        &mut self,
+        read: impl FnMut(&ObjectDatabase, Option<&mut Catalog>) -> Result<T, CatalogError>,
+    ) -> Result<T, Error> {
+        let open = if self.verify_packs {
+            Catalog::open
+        } else {
+            Catalog::open_points
+        };
+        self.catalog_read(open, read)
+    }
+
     fn with_catalog<T>(
         &mut self,
+        read: impl FnMut(&ObjectDatabase, Option<&mut Catalog>) -> Result<T, CatalogError>,
+    ) -> Result<T, Error> {
+        if self
+            .catalog
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(|c| c.slots.iter().any(|s| s.point.is_some()))
+        {
+            self.catalog = None;
+        }
+        self.catalog_read(Catalog::open, read)
+    }
+
+    fn catalog_read<T>(
+        &mut self,
+        mut open: impl FnMut(&Anchor, HashKind) -> Result<Option<Catalog>, Error>,
         mut read: impl FnMut(&ObjectDatabase, Option<&mut Catalog>) -> Result<T, CatalogError>,
     ) -> Result<T, Error> {
         let db = self.db.borrow();
         let mut reloads = PACK_CATALOG_RELOADS;
         loop {
-            if self.catalog.is_none() {
-                self.catalog = Some(Catalog::open(&db.objects, db.kind)?);
-            }
-            let result = read(db, self.catalog.as_mut().and_then(Option::as_mut));
+            let result = (|| {
+                if self.catalog.is_none() {
+                    // Positional indexes open during discovery, so a repack
+                    // may retire a file before even the first lookup.
+                    self.catalog = Some(match open(&db.objects, db.kind) {
+                        Err(Error::Filesystem(crate::Error::Io(err)))
+                            if err.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            return Err(CatalogError::Unavailable("disappearing pack index"));
+                        }
+                        result => result?,
+                    });
+                }
+                read(db, self.catalog.as_mut().and_then(Option::as_mut))
+            })();
             if matches!(result, Err(CatalogError::Unavailable(_))) {
                 // Repack can retire a discovered file before its lazy open.
                 // Restart the whole lookup so indexes, MIDX offsets, and
@@ -1248,6 +1350,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             let record = first_record.take();
             if record.is_none()
                 && let Some(mut cached) = cache.get(catalog, key, deltas.is_empty())
+                // An OFS_DELTA base reached by offset had no index CRC.
+                // Inflate it once with its positional row before trusting it.
+                && (catalog.slots[slot].point.is_none() || entry.oid.is_none()
+                    || cached.verified_oid == entry.oid)
             {
                 if cached.depth + deltas.len() > DELTA_LIMIT {
                     return Err(Error::Limit("delta depth").into());
@@ -1307,12 +1413,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 pack::Kind::Reference(base) => {
                     // A closed pack normally contains its base. Keep this
                     // lookup pack-local first even if MIDX chose a duplicate.
-                    if let Some(base_entry) = catalog
-                        .index(slot)?
-                        .map(|index| index.find(base))
-                        .transpose()?
-                        .flatten()
-                    {
+                    let local = if let Some(point) = &mut catalog.slots[slot].point {
+                        point.find(base)?
+                    } else {
+                        catalog
+                            .index(slot)?
+                            .map(|index| index.find(base))
+                            .transpose()?
+                            .flatten()
+                    };
+                    if let Some(base_entry) = local {
                         entry = base_entry;
                     } else if let Some(db) = db
                         && let Some(object) = loose::read(&db.objects, base)?
@@ -1897,7 +2007,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     }
 
     pub(crate) fn resolve_prefix(&mut self, hex: &[u8]) -> Result<Option<Oid>, Error> {
-        let local = self.with_catalog(|db, catalog| Self::find_prefix(db, catalog, hex, None))?;
+        let local = self.with_points(|db, catalog| Self::find_prefix(db, catalog, hex, None))?;
         self.resolve_alternate_prefix(hex, local)
     }
 
@@ -1907,7 +2017,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         loose: &mut LoosePrefixes,
     ) -> Result<Option<Oid>, Error> {
         let local =
-            self.with_catalog(|db, catalog| Self::find_prefix(db, catalog, hex, Some(loose)))?;
+            self.with_points(|db, catalog| Self::find_prefix(db, catalog, hex, Some(loose)))?;
         self.resolve_alternate_prefix(hex, local)
     }
 
@@ -1999,7 +2109,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 }
             }
             for slot in 0..catalog.slots.len() {
-                if let Some(index) = catalog.index(slot)? {
+                if let Some(point) = &mut catalog.slots[slot].point {
+                    point.prefix(lower, hex.len(), &mut record)?;
+                } else if let Some(index) = catalog.index(slot)? {
                     for oid in index.with_prefix(prefix, hex.len()) {
                         record(oid?)?;
                     }
@@ -2097,6 +2209,7 @@ struct Slot {
     idx_name: Vec<u8>,
     has_index: bool,
     index: Option<Arc<Index>>,
+    point: Option<Box<pack::point::PointIndex>>,
     bloom: Option<OidBloom>,
     pack: Option<Pack>,
 }
@@ -2132,6 +2245,7 @@ impl Catalog {
                 idx_name: Vec::new(),
                 has_index: true,
                 index: Some(index),
+                point: None,
                 bloom: None,
                 pack: Some(pack),
             }],
@@ -2147,6 +2261,57 @@ impl Catalog {
 
     fn open(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
         Self::open_with_midx(objects, hash, true)
+    }
+
+    // For a large standalone MIDX with a complete set of physical
+    // indexes, point queries can search the latter directly. MIDX-only
+    // packs, incremental chains and full verification retain the normal
+    // catalog. A missing index never silently drops a pack.
+    fn open_points(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
+        const THRESHOLD: u64 = 1024 * 1024;
+        let large_midx = objects
+            .lstat(b"pack/multi-pack-index")?
+            .is_some_and(|m| m.len >= THRESHOLD);
+        let mut catalog = if large_midx
+            && objects
+                .lstat(b"pack/multi-pack-index.d/multi-pack-index-chain")?
+                .is_none()
+        {
+            let Some(c) = Self::open_with_midx(objects, hash, false)? else {
+                return Ok(None);
+            };
+            if !Midx::covered_by_indexes(
+                &c.pack_dir,
+                hash,
+                &c.slots.iter().map(|s| s.idx_name.as_slice()).collect(),
+            )? {
+                return Self::open(objects, hash);
+            }
+            c
+        } else {
+            let Some(c) = Self::open(objects, hash)? else {
+                return Ok(None);
+            };
+            if !c.midx.is_empty() {
+                return Ok(Some(c));
+            }
+            c
+        };
+        for slot in &mut catalog.slots {
+            if catalog
+                .pack_dir
+                .lstat(&slot.idx_name)?
+                .is_some_and(|m| m.len >= THRESHOLD)
+            {
+                slot.point = Some(Box::new(pack::point::PointIndex::open(
+                    &catalog.pack_dir,
+                    &slot.idx_name,
+                    hash,
+                    &mut catalog.index_budget,
+                )?));
+            }
+        }
+        Ok(Some(catalog))
     }
 
     fn open_with_midx(
@@ -2227,6 +2392,7 @@ impl Catalog {
                 idx_name: name,
                 has_index,
                 index: None,
+                point: None,
                 bloom: None,
                 pack: None,
             });
@@ -2235,6 +2401,7 @@ impl Catalog {
             idx_name,
             has_index: true,
             index: None,
+            point: None,
             bloom: None,
             pack: None,
         }));
@@ -2275,6 +2442,9 @@ impl Catalog {
     }
 
     fn at(&mut self, slot: usize, offset: u64, oid: Option<Oid>) -> Result<Entry, CatalogError> {
+        if self.slots[slot].point.is_some() {
+            return Ok(Entry::from_offset(offset, oid));
+        }
         if let Some(index) = self.index(slot)? {
             let entry = index.at(offset)?;
             if oid.is_some() && entry.oid != oid {
@@ -2346,7 +2516,10 @@ impl Catalog {
                 bump_pack_bloom_skip();
                 continue;
             }
-            let found = if let Some(index) = self.index(slot)? {
+            let found = if let Some(point) = &mut self.slots[slot].point {
+                bump_pack_idx_search();
+                point.find(oid)?
+            } else if let Some(index) = self.index(slot)? {
                 bump_pack_idx_search();
                 index.find(oid)?
             } else {
@@ -2375,7 +2548,13 @@ impl Catalog {
             .ok_or(Error::Malformed("pack slot"))?;
         if slot.pack.is_none() {
             let name = pack_name(&slot.idx_name)?;
-            let pack = Pack::open(&self.pack_dir, &name, self.hash, slot.index.as_deref());
+            let pack = Pack::open_indexed(
+                &self.pack_dir,
+                &name,
+                self.hash,
+                slot.index.as_deref(),
+                slot.point.as_deref(),
+            );
             slot.pack = Some(match pack {
                 Ok(pack) => pack,
                 Err(Error::Filesystem(crate::Error::Io(error)))
@@ -2525,6 +2704,107 @@ mod tests {
     }
 
     #[test]
+    fn orca_positional_index_and_auto_abbrev() -> Result<(), Box<dyn std::error::Error>> {
+        for (count, expected) in [(0, 7), (16383, 7), (16384, 8), (65536, 9), (2_215_000, 11)] {
+            assert_eq!(auto_abbrev_digits(count), expected);
+        }
+        for hash in ["sha1", "sha256"] {
+            let dir = tempfile::tempdir()?;
+            let commit = packed_commit(dir.path(), hash)?;
+            let db = Repository::discover(dir.path())?.object_database()?;
+            let oid = Oid::from_hex(commit.as_bytes()).map_err(Error::from)?;
+            let mut catalog = Catalog::open(&db.objects, db.kind)?.ok_or("catalog")?;
+            let mut budget = INDEX_BUDGET;
+            let mut point = pack::point::PointIndex::open(
+                &catalog.pack_dir,
+                &catalog.slots[0].idx_name,
+                db.kind,
+                &mut budget,
+            )?;
+            let index = catalog.index(0).map_err(Error::from)?.ok_or("index")?;
+            assert_eq!(point.count(), index.object_count());
+            for (id, offset) in index.rows().collect::<Result<Vec<_>, _>>()? {
+                assert_eq!(point.find(id)?.ok_or("point miss")?.offset, offset);
+                let mut hex = id.to_hex().map_err(Error::from)?;
+                hex[7..].fill(b'0');
+                let lower = Oid::from_hex(&hex).map_err(Error::from)?;
+                let mut matches = Vec::new();
+                point.prefix(lower, 7, |id| {
+                    matches.push(id);
+                    Ok(())
+                })?;
+                assert_eq!(matches, [id]);
+            }
+            for count in [1, 513] {
+                let mut positions: Vec<u32> = (0..count).collect();
+                point.mark_present(&mut positions, |_| oid)?;
+                assert!(positions.iter().all(|pos| *pos == u32::MAX));
+            }
+            catalog.slots[0].index = None;
+            catalog.slots[0].point = Some(Box::new(point));
+            let mut session = ReadSession::new(db);
+            session.catalog = Some(Some(catalog));
+            assert_eq!(session.read(oid)?.kind, ObjectKind::Commit);
+            let catalog = session.catalog.flatten().ok_or("missing point catalog")?;
+            assert!(catalog.slots[0].index.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn positional_cached_offset_base_still_checks_direct_crc()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in ["sha1", "sha256"] {
+            let dir = tempfile::tempdir()?;
+            let commit = packed_commit(dir.path(), hash)?;
+            let db = Repository::discover(dir.path())?.object_database()?;
+            let id = Oid::from_hex(commit.as_bytes()).map_err(Error::from)?;
+            let mut catalog = Catalog::open(&db.objects, db.kind)?.ok_or("catalog")?;
+            let name = &catalog.slots[0].idx_name;
+            let path = dir
+                .path()
+                .join(".git/objects/pack")
+                .join(std::str::from_utf8(name)?);
+            let mut bytes = std::fs::read(&path)?;
+            let start = 8 + 256 * 4;
+            let width = db.kind.byte_len();
+            let count = u32::from_be_bytes(bytes[start - 4..start].try_into()?) as usize;
+            let row = bytes[start..][..count * width]
+                .chunks_exact(width)
+                .position(|oid| oid == id.as_bytes())
+                .ok_or("missing commit")?;
+            bytes[start + count * width + 4 * row] ^= 1;
+            std::fs::rename(&path, path.with_extension("original"))?;
+            std::fs::write(&path, bytes)?;
+            let mut budget = INDEX_BUDGET;
+            let mut point =
+                pack::point::PointIndex::open(&catalog.pack_dir, name, db.kind, &mut budget)?;
+            let offset = point.find(id)?.ok_or("point miss")?.offset;
+            catalog.slots[0].point = Some(Box::new(point));
+            // Resolve exactly the entry that an OFS_DELTA chain visits.
+            let entry = catalog.at(0, offset, None).map_err(Error::from)?;
+            ReadSession::<&ObjectDatabase>::resolve_entry(
+                Some(&db),
+                &mut catalog,
+                0,
+                entry,
+                BaseCache::Session,
+                None,
+                OBJECT_LIMIT,
+            )
+            .map_err(Error::from)?;
+            assert!(catalog.delta_cache.get((0, offset)).is_some());
+            let mut session = ReadSession::new(&db);
+            session.catalog = Some(Some(catalog));
+            assert!(matches!(
+                session.read(id),
+                Err(Error::Checksum("pack entry"))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn point_reads_and_full_pack_verification() -> Result<(), Box<dyn std::error::Error>> {
         for hash in ["sha1", "sha256"] {
             let dir = tempfile::tempdir()?;
@@ -2648,6 +2928,31 @@ mod tests {
                 let packs = db.objects.sub(b"pack")?;
                 assert!(packs.lstat(&name)?.is_none());
                 assert!(packs.lstat(&pack_name(&name)?)?.is_none());
+                // Model the other interleaving: discovery and lstat saw
+                // the old index but the positional open hasn't happened yet.
+                let mut opens = 0;
+                let mut positional = ReadSession::new(&db);
+                positional.catalog_read(
+                    |objects, hash| {
+                        opens += 1;
+                        if opens == 1 {
+                            let mut budget = INDEX_BUDGET;
+                            pack::point::PointIndex::open(&packs, &name, hash, &mut budget)?;
+                        }
+                        Catalog::open_points(objects, hash)
+                    },
+                    |_, catalog| {
+                        assert!(
+                            catalog
+                                .ok_or(Error::MissingObject(oid))?
+                                .lookup(oid)?
+                                .is_some()
+                        );
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(opens, 2);
+                assert_eq!(positional.read(oid)?.data, expected);
                 assert_eq!(git(root, &["cat-file", "commit", &old])?, expected);
                 assert_eq!(
                     reader.read(oid)?,

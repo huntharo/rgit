@@ -27,6 +27,7 @@ pub struct StatusPerfCounters {
     pub bloom_dir_queries: usize,
     pub bloom_dir_negatives: usize,
     pub index_dir_probes: usize,
+    pub parallel_stat_batches: usize,
     pub parallel_content_batches: usize,
     pub parallel_content_workers: usize,
     pub dir_aligned_partitions: usize,
@@ -60,6 +61,10 @@ fn bump_status_perf(update: impl FnOnce(&mut StatusPerfCounters)) {
         update(&mut counts);
         STATUS_PERF_COUNTERS.set(Some(counts));
     }
+}
+
+pub(crate) fn record_parallel_stat_batch() {
+    bump_status_perf(|c| c.parallel_stat_batches += 1);
 }
 
 pub(crate) fn record_parallel_content_batch(workers_spawned: usize, aligned_splits: usize) {
@@ -412,7 +417,8 @@ impl Repository {
             mode: 0,
             id: ObjectId::null(hash),
         };
-        let mut checks = ContentChecks::new(index, trust.is_none() && filter.is_none());
+        let mut checks = ContentChecks::new(index, filter.is_none());
+        let parallel_stat = checks.parallel_stat(trust.as_ref());
         for position in 0..index.len() {
             // Most rows of a monitored worktree need no more than this.
             if cfg!(not(target_os = "macos"))
@@ -475,6 +481,9 @@ impl Repository {
             // Gitlinks are never trusted from stat data.
             if row.mode != GITLINK
                 && let (Some(trust), Some(dirs)) = (&trust, &mut dirs)
+                && (!parallel_stat
+                    || !index.plain(position)
+                    || !matches!(row.mode, 0o100644 | 0o100755))
                 && trust.unchanged(position, &row, dirs)
                 && worktree.stat_trust_safe(row)?
             {
@@ -1145,8 +1154,14 @@ fn classify_untracked_filtered(
             .parent
             .map_or((root_ignored, None, None, false), |i| states[i]);
         let is_dir = item.kind == Kind::Dir;
-        let ignored = parent_ignored || is_ignored(&item.path, is_dir)?;
         let key = untracked_cache::fold_key(&item.path, ignorecase);
+        // A tracked leaf cannot contribute an untracked result or pass
+        // ignore state to a descendant. Keep indices aligned with walk.
+        if !is_dir && is_tracked(key.as_ref()) {
+            states.push((parent_ignored, collapsed, ignored_dir, pruned));
+            continue;
+        }
+        let ignored = parent_ignored || is_ignored(&item.path, is_dir)?;
         if is_dir
             && !pruned
             && let Some(filter) = filter
@@ -1186,7 +1201,7 @@ fn classify_untracked_filtered(
         }
         states.push((ignored, collapsed, ignored_dir, pruned));
         let observable = item.nested || matches!(item.kind, Kind::File { .. } | Kind::Symlink);
-        if observable && !pruned && !is_tracked(key.as_ref()) {
+        if observable && !pruned && (!is_dir || !is_tracked(key.as_ref())) {
             let group = if ignored { ignored_dir } else { collapsed };
             let mut path = group.map_or(&item.path, |i| &walk[i].path).clone();
             if group.is_some() || item.nested {

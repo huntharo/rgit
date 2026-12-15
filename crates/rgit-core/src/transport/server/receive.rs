@@ -392,6 +392,7 @@ fn unpack(
             destination: Some(&db),
             filter: None,
             follow_seed_tags: false,
+            common_tips: None,
             wants: &BTreeSet::new(),
             ancestry: None,
         },

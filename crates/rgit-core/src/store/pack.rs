@@ -1,4 +1,5 @@
 //! Git pack v2 and pack index v2 (gitformat-pack).
+pub(crate) mod point;
 pub(crate) mod transfer;
 pub(crate) mod write;
 use std::{
@@ -511,6 +512,7 @@ pub(super) struct Entry {
     pub(super) offset: u64,
     end: Option<u64>,
     crc: Option<u32>,
+    stream_crc: Option<u32>,
 }
 
 impl Entry {
@@ -528,6 +530,7 @@ impl Entry {
             offset,
             end: None,
             crc: None,
+            stream_crc: None,
         }
     }
 }
@@ -544,7 +547,7 @@ impl Index {
     ) -> Result<Oid, Error> {
         let (mut file, meta) = dir.open_read(name)?;
         if meta.len > (*budget).min(super::odb::PACK_INDEX_LIMIT) as u64 {
-            return Err(Error::Limit("pack index size"));
+            return Err(Error::Limit("repository file size"));
         }
         *budget -= meta.len as usize;
         let width = kind.byte_len();
@@ -744,6 +747,7 @@ impl Index {
             offset,
             end,
             crc: Some(crc),
+            stream_crc: None,
         })
     }
 }
@@ -1081,6 +1085,16 @@ impl Pack {
         hash: HashKind,
         index: Option<&Index>,
     ) -> Result<Self, Error> {
+        Self::open_indexed(anchor, name, hash, index, None)
+    }
+
+    pub(super) fn open_indexed(
+        anchor: &Anchor,
+        name: &[u8],
+        hash: HashKind,
+        index: Option<&Index>,
+        point: Option<&point::PointIndex>,
+    ) -> Result<Self, Error> {
         let (mut file, meta) = anchor.open_read(name)?;
         if meta.len > MAX_STREAM_PACK {
             return Err(Error::Limit("pack size"));
@@ -1118,6 +1132,9 @@ impl Pack {
             return Err(Error::Malformed("pack count or bounds"));
         }
 
+        if point.is_some_and(|idx| idx.count() != count) {
+            return Err(Error::Malformed("pack count or bounds"));
+        }
         let expected = match index {
             Some(index) => index.pack_hash,
             None => {
@@ -1150,7 +1167,7 @@ impl Pack {
             hash,
         };
         // MIDX-only packs have no per-record CRC or exact record ends.
-        if index.is_none() {
+        if index.is_none() && point.is_none() {
             pack.verify()?;
         }
         Ok(pack)
@@ -1283,7 +1300,27 @@ impl Pack {
         if matches!(kind, Kind::Object(_)) && size > limit {
             return Err(Error::Limit("object size"));
         }
-        let data = inflate_stream(&mut reader, size)?;
+        decode.stream.reset(true);
+        let data = inflate_buffered(&mut reader, size, &mut decode.stream, &mut decode.scratch)?;
+        if let Some(expected) = entry.stream_crc {
+            // The positional lookup has no reverse table. The zlib stream
+            // supplies its exact end, including when it crosses a window.
+            let end = reader.pos;
+            let mut at = entry.offset;
+            let mut crc = crc32fast::Hasher::new();
+            while at < end {
+                let bytes = self.windows.slice_at(&mut self.file, at)?;
+                let n = bytes.len().min((end - at) as usize);
+                if n == 0 {
+                    return Err(Error::Malformed("truncated pack entry"));
+                }
+                crc.update(&bytes[..n]);
+                at += n as u64;
+            }
+            if crc.finalize() != expected {
+                return Err(Error::Checksum("pack entry"));
+            }
+        }
         if data.len() != size {
             return Err(Error::Malformed("pack entry size"));
         }
@@ -1339,6 +1376,16 @@ impl Pack {
 
     /// Read only enough of a record to identify its dependency. Full record
     /// verification still checks the CRC, zlib stream and reconstructed ID.
+    /// Widely scattered type queries would otherwise evict a megabyte
+    /// window for each header. The longest header has two varints or an
+    /// object ID after its size.
+    pub(super) fn point_kind(&mut self, entry: Entry) -> Result<Kind, Error> {
+        let mut buf = [0; 48];
+        let n = self.record_len(entry)?.min(buf.len() as u64) as usize;
+        file_read_exact_at(&mut self.file, &mut buf[..n], entry.offset)?;
+        Ok(read_header(&mut &buf[..n], entry.offset, self.hash)?.0)
+    }
+
     pub(super) fn record_kind(&mut self, entry: Entry) -> Result<Kind, Error> {
         let len = self.record_len(entry)?;
         let mut reader = WindowReader {
@@ -1408,6 +1455,18 @@ struct ScannedRecord {
 pub(crate) fn index_stream(
     file: File,
     hash: HashKind,
+    check: impl FnMut() -> std::io::Result<()>,
+) -> Result<StreamIndex, Error> {
+    index_received(file, hash, None, check)
+}
+
+/// A negotiated thin pack can borrow bases from the destination. Resolve
+/// forward references first, then materialize missing bases one at a time
+/// in a private replacement pack. Never patch the received bytes in place.
+pub(crate) fn index_received(
+    file: File,
+    hash: HashKind,
+    local: Option<(&Anchor, &super::odb::ObjectDatabase)>,
     mut check: impl FnMut() -> std::io::Result<()>,
 ) -> Result<StreamIndex, Error> {
     let len = file.metadata()?.len();
@@ -1486,9 +1545,12 @@ pub(crate) fn index_stream(
         instructions_left: usize,
         data: Vec<u8>,
     }
+    let mut external = std::collections::BTreeSet::new();
+    let mut local = local.map(|(dir, db)| (dir, super::odb::ReadSession::new(db)));
+    let mut stalled = false;
     let mut previous: Option<Base> = None;
     let mut chain = Vec::new();
-    for _ in 0..transfer::MAX_DEPTH {
+    for _ in 0..=transfer::MAX_DEPTH {
         if pending.is_empty() {
             break;
         }
@@ -1511,6 +1573,23 @@ pub(crate) fn index_stream(
                     Kind::Offset(offset) => offset,
                     Kind::Reference(id) => match entries.get(&id) {
                         Some(&(offset, _)) => offset,
+                        None if (stalled || external.contains(&id)) && local.is_some() => {
+                            let Some((_, reader)) = &mut local else {
+                                unreachable!()
+                            };
+                            match reader.read(id) {
+                                Ok(base) => {
+                                    super::loose::verify(id, &base)?;
+                                    external.insert(id);
+                                    break (base.kind, 0, OBJECT_LIMIT, base.data);
+                                }
+                                Err(Error::MissingObject(_)) => {
+                                    retry.push(row);
+                                    continue 'record;
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
                         None => {
                             retry.push(row);
                             continue 'record;
@@ -1536,6 +1615,7 @@ pub(crate) fn index_stream(
                     offset: frame.offset,
                     end: rows.get(pos + 1).map(|next| next.offset),
                     crc: Some(frame.crc),
+                    stream_crc: None,
                     oid: None,
                 };
                 let (kind, data) = pack.read(entry, &mut decode, OBJECT_LIMIT)?;
@@ -1568,7 +1648,10 @@ pub(crate) fn index_stream(
             }
         }
         if retry.len() == before {
-            return Err(Error::Malformed("cyclic or missing pack delta base"));
+            if stalled || local.is_none() {
+                return Err(Error::Malformed("cyclic or missing pack delta base"));
+            }
+            stalled = true;
         }
         pending = retry;
     }
@@ -1576,6 +1659,57 @@ pub(crate) fn index_stream(
         return Err(Error::Limit("pack delta resolution"));
     }
     drop(rows);
+    external.retain(|id| !entries.contains_key(id));
+    let mut digest = digest;
+    if !external.is_empty() {
+        use std::io::{Seek, Write};
+        let (dir, mut reader) = local.ok_or(Error::Malformed("thin pack without destination"))?;
+        let total = count + external.len();
+        if total > MAX_PACK_OBJECTS {
+            return Err(Error::Limit("thickened pack count"));
+        }
+        let mut output = dir.create_new(b"thick.lock", 0o600)?;
+        let mut sink = PackStream::start(&mut output, hash, total)?;
+        pack.file.rewind()?;
+        let mut original = super::loose::Checksum::new(hash);
+        let mut header = [0; PACK_HEADER as usize];
+        pack.file.read_exact(&mut header)?;
+        original.update(&header);
+        let mut left = end - PACK_HEADER;
+        while left > 0 {
+            check()?;
+            let len = left.min(scratch.len() as u64) as usize;
+            pack.file.read_exact(&mut scratch[..len])?;
+            original.update(&scratch[..len]);
+            sink.write_all(&scratch[..len])?;
+            left -= len as u64;
+        }
+        if original.finish()? != digest {
+            return Err(Error::Checksum("received pack changed"));
+        }
+        for id in external {
+            check()?;
+            let base = reader.read(id)?;
+            super::loose::verify(id, &base)?;
+            remaining = remaining
+                .checked_sub(base.data.len() as u64)
+                .ok_or(Error::Limit("inflated pack size"))?;
+            let mut record = Vec::new();
+            transfer::full_object_header(&mut record, base.kind, base.data.len());
+            crate::write::object::compress_at(&mut record, b"", &base.data, 1)?;
+            entries.insert(id, (offset, crc32fast::hash(&record)));
+            offset += record.len() as u64;
+            if offset + hash.byte_len() as u64 > MAX_STREAM_PACK {
+                return Err(Error::Limit("thickened pack size"));
+            }
+            sink.write_all(&record)?;
+        }
+        digest = sink.finish()?;
+        output.sync_all()?;
+        drop(output);
+        drop(pack);
+        dir.replace_worktree(b"thick.lock", b"pack")?;
+    }
     let index = transfer::encode_index(digest, &entries)?;
     if index.len() > super::odb::PACK_INDEX_LIMIT {
         return Err(Error::Limit("pack index size"));

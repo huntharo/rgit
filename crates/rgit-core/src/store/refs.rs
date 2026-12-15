@@ -14,8 +14,8 @@ use super::{
 
 const REF_LIMIT: usize = 4096;
 const SYMREF_LIMIT: usize = 64;
-const REF_COUNT_LIMIT: usize = 100_000;
-const PACKED_REFS_LIMIT: usize = 32 * 1024 * 1024;
+pub(crate) const REF_COUNT_LIMIT: usize = 100_000;
+pub(crate) const PACKED_REFS_LIMIT: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reference {
@@ -69,6 +69,17 @@ impl Repository {
         Ok(result)
     }
 
+    /// A negative probe avoids decoding and allocating every unrelated
+    /// packed ref when opening an ODB without replacement objects.
+    pub(crate) fn packed_may_have_prefix(&self, base: &[u8]) -> Result<bool, Error> {
+        let Some(bytes) = read_optional(self.shared(), b"packed-refs", PACKED_REFS_LIMIT)? else {
+            return Ok(false);
+        };
+        // A substring hit can be a false positive. Only the full ref
+        // parser can establish that it actually names a replacement.
+        Ok(bstr::ByteSlice::find(bytes.as_slice(), base).is_some())
+    }
+
     pub(crate) fn reference_names_and_ids(&self) -> Result<Vec<Reference>, Error> {
         self.query_refs(|_| true, false)
     }
@@ -89,15 +100,16 @@ impl Repository {
     /// (invalid loose names, unreadable values) reported beside them rather
     /// than failing the whole enumeration. Dangling symbolic refs are skipped.
     pub(crate) fn fsck_references(&self) -> Result<(Vec<Reference>, RefDefects), Error> {
-        self.list_references(false)
+        self.list_references(false, &mut BTreeMap::new(), &RefView::open(self)?)
     }
 
     pub(crate) fn list_references(
         &self,
         include_root: bool,
+        symbolic: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+        refs: &RefView<'_>,
     ) -> Result<(Vec<Reference>, RefDefects), Error> {
-        let refs = RefView::open(self)?;
-        let mut names: BTreeSet<_> = refs.packed.keys().cloned().collect();
+        let mut names = BTreeSet::new();
         let mut invalid = Vec::new();
         if include_root {
             let root =
@@ -153,8 +165,24 @@ impl Repository {
             .map(|name| (name, RefDefect::BadName))
             .collect();
         let mut result = Vec::new();
+        // Directory enumeration already tells us which names can have
+        // loose overrides. Only those names need filesystem resolution.
+        for (name, target) in &refs.packed {
+            if !names.contains(name) {
+                result.push(Reference {
+                    name: name.clone(),
+                    oid: target.oid,
+                    peeled: target.peeled,
+                });
+            }
+        }
         for name in names {
-            match refs.follow(&name) {
+            let mut symref = None;
+            let resolved = refs.follow_recording(&name, &mut symref);
+            if let Some(target) = symref {
+                symbolic.insert(name.clone(), target);
+            }
+            match resolved {
                 Ok(Some(target)) => result.push(Reference {
                     name,
                     oid: target.oid,
@@ -165,6 +193,7 @@ impl Repository {
                 Err(error) => defects.push((name, RefDefect::BadContent(error))),
             }
         }
+        result.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         defects.sort_by(|left, right| left.0.cmp(&right.0));
         Ok((result, defects))
     }
@@ -175,7 +204,7 @@ impl Repository {
         skip_dangling: bool,
     ) -> Result<Vec<RefAndSymref>, Error> {
         let refs = RefView::open(self)?;
-        let mut names: BTreeSet<_> = refs.packed.keys().cloned().collect();
+        let mut names = BTreeSet::new();
         if let Some(table) = &refs.table {
             names.extend(
                 table
@@ -199,6 +228,18 @@ impl Repository {
             }
         }
         let mut result = Vec::new();
+        for (name, target) in &refs.packed {
+            if !names.contains(name) && select(name) {
+                result.push((
+                    Reference {
+                        name: name.clone(),
+                        oid: target.oid,
+                        peeled: target.peeled,
+                    },
+                    None,
+                ));
+            }
+        }
         for name in names.into_iter().filter(|name| select(name)) {
             let mut symbolic = None;
             let target = match refs.follow_recording(&name, &mut symbolic) {
@@ -216,6 +257,7 @@ impl Repository {
                 symbolic,
             ));
         }
+        result.sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name));
         Ok(result)
     }
 
@@ -359,7 +401,13 @@ impl Repository {
     }
 
     pub(crate) fn head_reference(&self) -> Result<(Option<Vec<u8>>, Option<Oid>), Error> {
-        let refs = RefView::open(self)?;
+        self.head_in(&RefView::open(self)?)
+    }
+
+    pub(crate) fn head_in(
+        &self,
+        refs: &RefView<'_>,
+    ) -> Result<(Option<Vec<u8>>, Option<Oid>), Error> {
         match refs.value(b"HEAD")? {
             Some(Value::Direct(reference)) => Ok((None, Some(reference.oid))),
             Some(Value::Symbolic(target)) if target.starts_with(b"refs/heads/") => {
@@ -491,6 +539,24 @@ impl Repository {
             .ok_or(Error::Unsupported("no upstream configured for branch"))?;
         validate_name(&full)?;
         Ok(Some(full))
+    }
+
+    /// For a single HEAD lookup, defer loading packed refs until a
+    /// symbolic target is missing from loose storage. With no initial
+    /// packed metadata, replaced_packed loads even an existing snapshot.
+    pub(crate) fn head_view(&self) -> Result<RefView<'_>, Error> {
+        if self.format().reftable {
+            return self.open_ref_view();
+        }
+        crate::write::failpoint("inspect.refs-snapshot")?;
+        Ok(RefView {
+            repo: self,
+            packed: BTreeMap::new(),
+            packed_meta: None,
+            replaced_packed: OnceCell::new(),
+            kind: self.format().hash,
+            table: None,
+        })
     }
 
     pub(crate) fn open_ref_view(&self) -> Result<RefView<'_>, Error> {

@@ -45,8 +45,8 @@ pub fn discover(directory: impl AsRef<std::path::Path>) -> Result<Repository, Er
 }
 
 const MAX_METADATA: usize = 64 * 1024 * 1024;
-const MAX_OBJECTS: usize = 1_000_000;
-const MAX_EDGES: usize = 4_000_000;
+const MAX_OBJECTS: usize = crate::store::pack::MAX_PACK_OBJECTS;
+const MAX_EDGES: usize = MAX_OBJECTS * 4;
 
 #[cfg(test)]
 std::thread_local! {

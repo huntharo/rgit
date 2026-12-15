@@ -9,7 +9,7 @@ use crate::fsx::{Anchor, Kind};
 use super::{
     Error, HashKind, ObjectKind, Oid, loose,
     midx::Midx,
-    odb::{ObjectDatabase, ReadSession},
+    odb::{ObjectDatabase, PACK_INDEX_LIMIT, ReadSession},
     pack::{Index, check_pack_trailer, verify_index, wide, word},
     read_optional,
 };
@@ -20,8 +20,8 @@ const HASH_CACHE: u16 = 4;
 const LOOKUP_TABLE: u16 = 16;
 const PSEUDO_MERGES: u16 = 32;
 const MAX_BITMAP: usize = 64 * 1024 * 1024;
-const MAX_OBJECTS: usize = 1_000_000;
-const MAX_EDGES: usize = 4_000_000;
+const MAX_OBJECTS: usize = crate::store::pack::MAX_PACK_OBJECTS;
+const MAX_EDGES: usize = MAX_OBJECTS * 4;
 const MAX_SELECTED: usize = 32;
 
 #[cfg(test)]
@@ -183,13 +183,24 @@ pub(crate) fn encode(
         }
         previous = Some(reached);
     }
-    if midx {
-        // Zero is a valid name hash for an unknown name.
-        out.resize(out.len() + count * 4, 0);
+    Ok(Some(finish(
+        out,
+        checksum.kind(),
+        if midx { count } else { 0 },
+    )?))
+}
+
+/// The reader's file budget includes the optional name hashes and trailer.
+pub(super) fn finish(mut out: Vec<u8>, hash: HashKind, names: usize) -> Result<Vec<u8>, Error> {
+    let body = out.len() + names * 4;
+    if body + hash.byte_len() > MAX_BITMAP {
+        return Err(Error::Limit("bitmap file size"));
     }
-    let trailer = loose::checksum(checksum.kind(), out.as_slice())?;
+    // Zero is a valid name hash for an unknown name.
+    out.resize(body, 0);
+    let trailer = loose::checksum(hash, out.as_slice())?;
     out.extend_from_slice(trailer.as_bytes());
-    Ok(Some(out))
+    Ok(out)
 }
 
 pub(crate) type ObjectLinks = BTreeMap<Oid, (ObjectKind, Vec<(Oid, ObjectKind)>)>;
@@ -639,7 +650,7 @@ pub(crate) fn verify_all(objects: &Anchor, kind: HashKind) -> Result<usize, Erro
     };
     let BitmapFiles { pack, names } = files;
     let mut checked = 0;
-    let midx_name = match read_optional(&pack, b"multi-pack-index", MAX_BITMAP)? {
+    let midx_name = match read_optional(&pack, b"multi-pack-index", PACK_INDEX_LIMIT)? {
         Some(midx) => {
             let trailer = verify_index(kind, &midx)?.len();
             let id = Oid::from_bytes(kind, &midx[trailer..])?;
@@ -668,7 +679,7 @@ pub(crate) fn verify_all(objects: &Anchor, kind: HashKind) -> Result<usize, Erro
         };
         let id = super::oid_from_hex(kind, hex)?;
         let stem = &name[..name.len() - 7];
-        let Some(index) = read_optional(&pack, &[stem, b".idx"].concat(), MAX_BITMAP)? else {
+        let Some(index) = read_optional(&pack, &[stem, b".idx"].concat(), PACK_INDEX_LIMIT)? else {
             continue;
         };
         let bytes = read_optional(&pack, &name, MAX_BITMAP)?
@@ -716,7 +727,7 @@ impl BitmapFiles {
         query: Query,
     ) -> Result<Option<Answer>, Error> {
         let Self { pack, names } = self;
-        if let Some(midx) = read_optional(&pack, b"multi-pack-index", MAX_BITMAP)? {
+        if let Some(midx) = read_optional(&pack, b"multi-pack-index", PACK_INDEX_LIMIT)? {
             let trailer = verify_index(kind, &midx)?.len();
             let id = Oid::from_bytes(kind, &midx[trailer..])?;
             let name = format!("multi-pack-index-{}.bitmap", crate::ObjectId::from(id));
@@ -773,7 +784,8 @@ impl BitmapFiles {
             {
                 continue;
             }
-            let Some(index) = read_optional(&pack, &[stem, b".idx"].concat(), MAX_BITMAP)? else {
+            let Some(index) = read_optional(&pack, &[stem, b".idx"].concat(), PACK_INDEX_LIMIT)?
+            else {
                 continue;
             };
             let Some(bytes) = read_optional(&pack, &name, MAX_BITMAP)? else {
@@ -792,5 +804,21 @@ impl BitmapFiles {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitmap_size_includes_name_hashes_and_checksum() {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let names = (MAX_BITMAP - hash.byte_len()) / 4;
+            assert!(matches!(
+                finish(vec![0], hash, names),
+                Err(Error::Limit("bitmap file size"))
+            ));
+        }
     }
 }

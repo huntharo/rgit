@@ -482,19 +482,22 @@ impl Repository {
 
     pub fn abbreviations(&self, length: Option<usize>) -> Result<Abbreviations, Error> {
         let configured = self.config_value("core.abbrev");
-        let length = length
-            .or_else(|| {
-                configured
-                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                    .and_then(|value| match value {
-                        "no" => Some(usize::MAX),
-                        number => number.parse::<usize>().ok(),
-                    })
-            })
-            .unwrap_or(7);
+        let length = length.or_else(|| {
+            configured
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|value| match value {
+                    "no" => Some(usize::MAX),
+                    number => number.parse::<usize>().ok(),
+                })
+        });
         let db = self.inner.object_database()?;
+        let mut session = crate::store::odb::ReadSession::new(db);
+        let length = match length {
+            Some(n) => n,
+            None => session.auto_abbrev()?,
+        };
         Ok(Abbreviations {
-            session: crate::store::odb::ReadSession::new(db),
+            session,
             loose: crate::store::odb::LoosePrefixes::default(),
             cache: HashMap::new(),
             length,

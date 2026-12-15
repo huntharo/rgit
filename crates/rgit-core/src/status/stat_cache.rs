@@ -66,6 +66,18 @@ impl StatPolicy {
     /// modification time is not older than the index's, are never trusted:
     /// a same-second write after the index was refreshed leaves them equal.
     pub(crate) fn unchanged(&self, entry: &EntryRef<'_>, meta: &Meta) -> bool {
+        self.unchanged_fields(entry, meta.kind, meta.len, meta.id, meta.mtime, meta.ctime)
+    }
+
+    pub(super) fn unchanged_fields(
+        &self,
+        entry: &EntryRef<'_>,
+        kind: Kind,
+        len: u64,
+        id: crate::fsx::FileId,
+        mtime: (i64, u32),
+        ctime: (i64, u32),
+    ) -> bool {
         let stat = &entry.stat;
         if entry.stage != 0 || entry.intent_to_add || *stat == Stat::default() {
             return false;
@@ -73,7 +85,7 @@ impl StatPolicy {
         if i64::from(stat.mtime.secs) >= self.index_seconds {
             return false;
         }
-        let kind_matches = match (entry.mode, meta.kind) {
+        let kind_matches = match (entry.mode, kind) {
             (0o100644 | 0o100755, Kind::File { executable }) => {
                 !self.filemode || executable == (entry.mode == 0o100755)
             }
@@ -83,25 +95,22 @@ impl StatPolicy {
         };
         // The index stores the low 32 bits, as C Git does.
         let truncated = |seconds: i64| seconds as u32;
-        if !kind_matches
-            || stat.size != meta.len as u32
-            || stat.mtime.secs != truncated(meta.mtime.0)
-        {
+        if !kind_matches || stat.size != len as u32 || stat.mtime.secs != truncated(mtime.0) {
             return false;
         }
         if self.minimal {
             return true;
         }
-        if stat.mtime.nsecs != meta.mtime.1 {
+        if stat.mtime.nsecs != mtime.1 {
             return false;
         }
         if self.trust_ctime
-            && (stat.ctime.secs != truncated(meta.ctime.0) || stat.ctime.nsecs != meta.ctime.1)
+            && (stat.ctime.secs != truncated(ctime.0) || stat.ctime.nsecs != ctime.1)
         {
             return false;
         }
         // Windows records neither field (Git for Windows stores zero).
-        cfg!(not(unix)) || (stat.ino == meta.id.index as u32 && stat.dev == meta.id.volume as u32)
+        cfg!(not(unix)) || (stat.ino == id.index as u32 && stat.dev == id.volume as u32)
     }
 }
 

@@ -391,7 +391,8 @@ fn http_config(roots: RootCerts) -> ureq::config::Config {
         .http_status_as_error(false)
         .proxy(None)
         .timeout_global(Some(Duration::from_secs(600)))
-        .timeout_per_read(Some(TIMEOUT))
+        // A server may be preparing a large pack without sideband progress.
+        .timeout_per_read(Some(Duration::from_secs(180)))
         .timeout_per_write(Some(TIMEOUT))
         .timeout_connect(Some(TIMEOUT))
         .timeout_resolve(Some(TIMEOUT))

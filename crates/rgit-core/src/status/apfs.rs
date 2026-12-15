@@ -163,6 +163,79 @@ impl Inspection {
         })
     }
 
+    /// Fetch the generation guard by directory while preserving the same
+    /// per-inspection entry budget as the serial path. Only matching stat
+    /// candidates and verified baselines will consult these observations.
+    pub(crate) fn preload<'p>(&mut self, parents: impl Iterator<Item = &'p [u8]>, workers: usize) {
+        if workers < 2 || self.remaining == 0 {
+            return;
+        }
+        let mut parents: Vec<_> = parents
+            .filter(|parent| !self.batches.contains_key(*parent))
+            .collect();
+        parents.sort_unstable();
+        parents.dedup();
+        if parents.len() < workers {
+            return;
+        }
+        let root = &self.root;
+        let budget = self.remaining / workers;
+        let io = crate::fsx::current_io_scope();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in parents.chunks(parents.len().div_ceil(workers)) {
+                let io = io.clone();
+                let work = move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    let mut remaining = budget;
+                    let mut batches = Vec::with_capacity(chunk.len());
+                    for &parent in chunk {
+                        if remaining == 0 {
+                            break;
+                        }
+                        let dir = if parent.is_empty() {
+                            Some(root.clone())
+                        } else {
+                            root.sub(parent).ok()
+                        };
+                        let entries = dir.and_then(|dir| batch(&dir, &mut remaining));
+                        batches.push((parent.to_vec(), entries));
+                    }
+                    (budget - remaining, batches)
+                };
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, work) {
+                    handles.push(handle);
+                }
+            }
+            for handle in handles {
+                if let Ok((count, batches)) = handle.join() {
+                    self.remaining -= count;
+                    self.batches.extend(batches);
+                }
+            }
+        });
+    }
+
+    /// Use the same anchored observation for both stat and generation
+    /// checks. Missing metadata still takes the no-follow lstat path.
+    pub(crate) fn stat_match(&self, trust: &super::Trust, entry: &EntryRef<'_>) -> Option<bool> {
+        let (parent, leaf) = parent_leaf(entry.path);
+        let (stat, _) = self.batches.get(parent)?.as_ref()?.get(leaf)?;
+        Some(trust.policy.unchanged_fields(
+            entry,
+            Kind::File {
+                executable: stat.executable,
+            },
+            stat.size,
+            crate::fsx::FileId {
+                volume: stat.dev as u64,
+                index: stat.ino.into(),
+            },
+            stat.mtime,
+            stat.ctime,
+        ))
+    }
+
     fn observed(&mut self, path: &[u8]) -> Option<(FileStat, Option<NonZeroU32>)> {
         let (parent, leaf) = parent_leaf(path);
         let entries = if let Some(entries) = self.batches.get(parent) {

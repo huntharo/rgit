@@ -481,7 +481,11 @@ impl Repository {
     }
 
     pub(crate) fn commit_id(&self, revision: &BStr) -> Result<ObjectId, Error> {
-        let refs = self.inner.open_ref_view()?;
+        let refs = if revision == b"HEAD".as_slice() {
+            self.inner.head_view()?
+        } else {
+            self.inner.open_ref_view()?
+        };
         let db = self.inner.object_database()?;
         let mut reader = crate::store::odb::ReadSession::new(&db);
         Ok(self

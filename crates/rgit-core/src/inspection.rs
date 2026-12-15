@@ -888,6 +888,29 @@ impl InspectionObjects {
         Ok(self.packed.replacement_oid(id.oid())? != id.oid())
     }
 
+    pub(crate) fn kind(&mut self, id: ObjectId) -> Result<ObjectKind, Error> {
+        let actual = self.packed.replacement_oid(id.oid())?;
+        if !self.fanout_absent(&actual.into())
+            && self
+                .loose_blooms
+                .as_ref()
+                .is_none_or(|blooms| blooms.may_contain(actual))
+        {
+            let mut name = actual.to_hex()?;
+            name.insert(2, b'/');
+            if self.objects.lstat(&name)?.is_some() {
+                return Ok(self.read(id)?.0);
+            }
+            self.loose_blooms
+                .get_or_insert_with(LooseShardBloomCache::new)
+                .populate_on_miss(&self.objects, actual);
+        }
+        if let Some(kind) = self.packed.packed_kind(actual)? {
+            return Ok(kind.into());
+        }
+        Ok(self.read(id)?.0)
+    }
+
     pub(crate) fn read(&mut self, id: ObjectId) -> Result<(ObjectKind, Vec<u8>), Error> {
         if id.is_empty_tree() {
             return Ok((ObjectKind::Tree, Vec::new()));

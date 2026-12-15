@@ -20,7 +20,7 @@ struct MonitorTrust {
 }
 
 pub(crate) struct Trust {
-    policy: StatPolicy,
+    pub(super) policy: StatPolicy,
     monitor: Option<MonitorTrust>,
     /// Folded paths from a precise monitor reply.
     reported: Option<HashSet<Vec<u8>>>,

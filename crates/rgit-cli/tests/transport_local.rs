@@ -942,3 +942,100 @@ fn fetching_from_shallow_source_requires_update_shallow_before_publication() -> 
     }
     Ok(())
 }
+
+#[test]
+fn orca_bulk_fetch_prepares_loose_shadows_before_atomic_publication() -> Result {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    init(root, "src", "sha1", "files", false)?;
+    let src = root.join("src");
+    commit(&src, "base")?;
+    git(root, &["clone", "src", "dst"])?;
+    let dst = root.join("dst");
+    let old = ref_id(&dst, "HEAD")?;
+    commit(&src, "next")?;
+    let new = ref_id(&src, "HEAD")?;
+    for i in 0..40 {
+        git(
+            &src,
+            &["update-ref", &format!("refs/heads/topic-{i}"), &new],
+        )?;
+        git(
+            &dst,
+            &[
+                "update-ref",
+                &format!("refs/remotes/origin/topic-{i}"),
+                &old,
+            ],
+        )?;
+    }
+    let names = ["for-each-ref", "--format=%(objectname) %(refname)"];
+    let before = git(&dst, &names)?.stdout;
+    let lock = dst.join(".git/refs/remotes/origin/topic-9.lock");
+    fs::write(&lock, b"another writer")?;
+    assert!(!rgit(&dst, &["fetch", "origin"])?.status.success());
+    assert_eq!(fs::read(&lock)?, b"another writer");
+    fs::remove_file(lock)?;
+    assert_eq!(git(&dst, &names)?.stdout, before);
+    #[cfg(debug_assertions)]
+    for phase in ["transport.atomic-packed-prepared", "transport.ref-logged"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+            .arg("-C")
+            .arg(&dst)
+            .args(["fetch", "origin"])
+            .env("RGIT_FAILPOINT", format!("{phase}:error"))
+            .output()?;
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(phase),
+            "{output:?}"
+        );
+        assert_eq!(git(&dst, &names)?.stdout, before);
+    }
+    run(&dst, &["fetch", "origin"])?;
+    let refs = git(&dst, &names)?.stdout;
+    for i in 0..40 {
+        let name = format!("refs/remotes/origin/topic-{i}");
+        assert!(String::from_utf8_lossy(&refs).contains(&format!("{new} {name}\n")));
+        assert!(!dst.join(".git").join(&name).exists());
+        let log = fs::read_to_string(dst.join(".git/logs").join(name))?;
+        assert!(
+            log.lines()
+                .last()
+                .is_some_and(|s| s.starts_with(&format!("{old} {new} ")))
+        );
+    }
+    git(&dst, &["fsck", "--strict"])?;
+    Ok(())
+}
+
+#[test]
+fn orca_packed_listing_uses_loose_overrides_and_name_only_formats() -> Result {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    init(root, "src", "sha1", "files", false)?;
+    let src = root.join("src");
+    commit(&src, "first")?;
+    let old = ref_id(&src, "HEAD")?;
+    commit(&src, "second")?;
+    let mut packed = String::from("# pack-refs with: sorted\n");
+    for i in 0..1000 {
+        packed.push_str(&format!("{old} refs/heads/topic-{i:04}\n"));
+    }
+    fs::write(src.join(".git/packed-refs"), packed)?;
+    git(&src, &["update-ref", "refs/heads/topic-0100", "HEAD"])?;
+    git(
+        &src,
+        &["symbolic-ref", "refs/heads/topic-0300", "refs/heads/main"],
+    )?;
+    support::same(&src, &["for-each-ref"])?;
+    fs::remove_file(src.join(".git/objects").join(&old[..2]).join(&old[2..]))?;
+    support::same(
+        &src,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(symref)",
+        ],
+    )?;
+    Ok(())
+}

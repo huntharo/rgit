@@ -126,7 +126,12 @@ impl<'a> Quarantine<'a> {
         validation: Validation<'_, 'r>,
         cancel: &Cancellation,
     ) -> Result<(Oid, Vec<&'r RemoteRef>), Error> {
-        let pack = crate::store::pack::index_stream(self.open_pack()?, hash, || {
+        let dir = self.anchor()?;
+        let bases = validation
+            .destination
+            .filter(|_| validation.follow_seed_tags)
+            .map(|db| (&dir, db));
+        let pack = crate::store::pack::index_received(self.open_pack()?, hash, bases, || {
             if cancel.is_cancelled() {
                 Err(io::Error::other("Git transport cancelled"))
             } else {
@@ -384,6 +389,10 @@ pub(super) struct Validation<'a, 'r> {
     pub destination: Option<&'a ObjectDatabase>,
     pub filter: Option<&'a Filter>,
     pub follow_seed_tags: bool,
+    /// Previously published, locally verified commit tips. Their parents
+    /// were already reachable before this fetch. Verify the tip and its
+    /// complete snapshot, without replaying its entire prior history.
+    pub common_tips: Option<&'a BTreeSet<Oid>>,
     pub wants: &'a BTreeSet<Oid>,
     /// Receives each validated commit's in-pack parent edges, which reflog
     /// classification uses before the pack becomes visible.
@@ -622,9 +631,23 @@ pub(super) fn validate_with_links<'r, T>(
                 Err(crate::store::Error::MissingObject(missing)) if missing == oid && optional => {
                     continue;
                 }
+                Err(crate::store::Error::MissingObject(missing))
+                    if missing == oid && validation.common_tips.is_some() =>
+                {
+                    return Err(Error::Protocol(
+                        "pack object points to a missing or mistyped object",
+                    ));
+                }
                 result => result?,
             };
-            let edges = scoped_links(hash, oid, &object, validation.boundaries)?;
+            let mut edges = scoped_links(hash, oid, &object, validation.boundaries)?;
+            if object.kind == ObjectKind::Commit
+                && validation
+                    .common_tips
+                    .is_some_and(|tips| tips.contains(&oid))
+            {
+                edges.retain(|(_, kind)| *kind != ObjectKind::Commit);
+            }
             graph.insert(oid, object.kind, edges)?;
         } else if !optional {
             return Err(Error::Protocol(
@@ -765,6 +788,7 @@ mod boundary_policy_matrix_audit {
                             destination: None,
                             filter: filtered.then_some(&Filter::BlobNone),
                             follow_seed_tags: false,
+                            common_tips: None,
                             wants: &wants,
                             ancestry: None,
                         };

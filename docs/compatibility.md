@@ -837,7 +837,12 @@ Explicit assume-unchanged and skip-worktree flags remain user opt-outs.
 
 The repository-local setting `rgit.trustStatCache=true` opts in to C Git's
 trade-off ([ADR-0008](decisions/0008-opt-in-status-stat-trust.md)).
-Status then trusts recorded stat data that matches and is not racily clean.
+Status and worktree diff can then trust matching, non-racy stat data.
+Large scans check regular files in directory-aligned batches. On APFS,
+a fresh index row with built-in text conversion can take the opt-in
+shortcut if the live generation is positive. A prior baseline still
+requires the stronger verification described above. Converted entries
+never seed a generation baseline.
 `core.trustctime` and `core.checkStat=minimal` apply. With a precise
 filesystem monitor reply and a decodable `FSMN` bitmap, status also trusts
 monitor-valid rows that the monitor did not report. In normal mode without
@@ -1631,9 +1636,25 @@ multiple source branches leave tracking unchanged. The config update uses
 the branch config lock after fetch publication. If it fails, fetched refs
 remain visible and the command can be retried.
 
-`fetch.negotiationAlgorithm=noop` omits previous tracking tips. With
-`skipping`, network fetch offers prior tracking tips. The client does
-not reproduce Git's adaptive history walk or packet scheduling.
+Network fetch offers verified previous branch tips by default. It
+prioritizes changed destinations and samples first parents at increasing
+distances with `fetch.negotiationAlgorithm=skipping`. The `noop` algorithm
+omits previous tracking tips. Protocol v2 can request a thin pack when
+it offers local bases. For larger sets it uses bounded acknowledgment
+rounds on servers advertising `wait-for-done`. A `ready` response bounds
+the final offer to that round. An unfiltered fetch into a partial clone
+requests full history for its wants, as does a fetch that discovers a
+missing parent during negotiation. Unchanged mapped tips are checked
+locally before writing `FETCH_HEAD`. The client does not
+reproduce Git's adaptive history walk or packet scheduling.
+
+Files-backend batches of at least 32 remote-tracking and tag updates
+without deletions use a single packed-refs rename to change logical
+values. Loose destinations are packed at their old values before cleanup.
+Both packed images must fit the reader limits of 100,000 entries and
+32 MiB before object publication.
+A failed fetch can leave additional reflog entries, as with loose refs.
+A retry checks the expected values again.
 
 `--prune` and `remote prune` remove stale destinations covered by a
 named remote's tracking refspecs. `remote prune -n` or `--dry-run` reports
@@ -1705,7 +1726,10 @@ Shallow boundaries are stored in the common Git directory as sorted full
 object IDs. Log, ancestry queries, fsck and GC treat those commits as roots.
 Fetch can set a new depth or request complete history. A shallow source may
 limit the available history. Smart HTTP, HTTPS and SSH negotiate shallow
-history using Git v2. Pack checksums, IDs, deltas and connectivity are verified
+history using Git v2. In a shallow clone, an interrupted fast-forward
+can be recovered with `merge --abort` or, once the index is installed,
+`merge --continue`. Recovery checks the journal and ancestry against the
+shallow boundary. Pack checksums, IDs, deltas and connectivity are verified
 before a transfer publishes refs. See [decision 0006](decisions/0006-transport-execution-trust.md)
 for publication order and interruption behavior.
 
@@ -1792,6 +1816,9 @@ protections still apply. Explicit mappings can target `refs/namespaces/`.
 mappings in a single local config update after acknowledgement. A local
 config failure leaves the remote result in place. Fast-forward-only pull
 accepts `--no-rebase` and needs only a reflog identity.
+A single-target `pull --ff-only` may integrate a shallow history when
+the target is unchanged or ancestry can be established without crossing
+a declared boundary. Grafts and replacements remain unsupported.
 
 Push prefers the configured push remote.
 `--porcelain` prints the destination URL and tab-separated per-ref results on
@@ -2409,7 +2436,18 @@ and abbreviated long option names are outside this slice.
 
 Tag choice uses reachable commit distance and date-ordered discovery
 within ten candidates.
-A configured numeric abbreviation is extended when required for uniqueness.
+Automatic history abbreviation estimates the length from the number of
+packed objects, with a minimum of seven digits. A configured numeric
+abbreviation is extended when required for uniqueness.
+
+Point reads of large physical indexes search the fanout and OID tables
+through anchored file handles. If all packs in a large standalone MIDX
+have physical indexes, these reads can use the latter directly. They
+check the selected pack trailer, record CRC and reconstructed object ID.
+Whole-index checksum, ordering, and reverse-map validation remain part of
+inventory and verification. Ref listings that request only names and
+direct IDs do not load objects. Type-only formatting can follow packed
+delta headers without reading the payload.
 
 Ignore and attribute diagnostics use repository-local sources. Global config,
 custom metadata paths, pathspec magic and embedded repository traversal are

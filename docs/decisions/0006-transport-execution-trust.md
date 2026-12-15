@@ -78,9 +78,19 @@ HTTPS agent.
 
 ## Publication and interruption
 
-Fetch and clone request a self-contained pack without `thin-pack`. Sideband
-data streams to a unique directory under the anchored object store. Before an
-index becomes visible, rgit verifies the pack trailer, decodes object and
+Protocol v2 fetch may request `thin-pack` when sending haves. After the
+original pack checksum is verified, unresolved reference deltas may use
+hash-checked bases from the destination's local object database. A private
+replacement streams the records with an updated count, appends each
+missing full base once, and writes a new checksum and complete index.
+The received body is checked again during copying. The replacement is
+synced and independently inspected before installation. A complete
+incremental fetch verifies each referenced local tip and its snapshot,
+ending the prior-history walk at already offered local commit tips.
+Shallow or filtered operations retain their separate connectivity rules.
+
+Sideband data streams to a unique directory under the anchored object store.
+Before an index becomes visible, rgit verifies the pack trailer, decodes object and
 delta data with size/depth bounds, computes object IDs and record CRCs, checks
 that object links and advertised tips have the expected types and targets, and
 constructs the v2 index. Gitlinks refer to external repositories and are not

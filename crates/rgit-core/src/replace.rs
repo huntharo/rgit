@@ -40,12 +40,12 @@ pub(crate) fn base() -> Result<Vec<u8>, Error> {
 }
 
 pub(crate) fn snapshot(repo: &store::Repository, base: &[u8]) -> Result<BTreeMap<Oid, Oid>, Error> {
-    // In files repos with no packed refs and no replacement directory, avoid
-    // opening a ref view or scanning unrelated refs on each ODB construction.
+    // Opening a full view for each reader dominates small queries when
+    // thousands of unrelated remote branches are packed.
     if !repo.format().reftable
         && let Some(directory) = base.strip_suffix(b"/")
         && repo.shared().lstat(directory)?.is_none()
-        && repo.shared().lstat(b"packed-refs")?.is_none()
+        && !repo.packed_may_have_prefix(base)?
     {
         return Ok(BTreeMap::new());
     }

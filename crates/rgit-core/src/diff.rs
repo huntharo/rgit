@@ -721,7 +721,8 @@ impl Repository {
                 let mut dirs = trust
                     .as_ref()
                     .map(|_| crate::status::DirCache::new(&anchor));
-                let mut checks = ContentChecks::new(&view, paths.is_empty() && trust.is_none());
+                let mut checks = ContentChecks::new(&view, paths.is_empty());
+                let parallel_stat = checks.parallel_stat(trust.as_ref());
                 for (pos, entry) in view
                     .iter()
                     .enumerate()
@@ -761,6 +762,9 @@ impl Repository {
                             if entry.stage == 0
                                 && entry.mode != GITLINK
                                 && let (Some(trust), Some(dirs)) = (&trust, &mut dirs)
+                                && (!parallel_stat
+                                    || !view.plain(pos)
+                                    || !matches!(entry.mode, 0o100644 | 0o100755))
                                 && trust.unchanged(pos, &entry, dirs)
                                 && worktree.stat_trust_safe(entry)?
                             {
@@ -1826,6 +1830,7 @@ pub(crate) struct ContentChecks<'a> {
     workers: usize,
     start: usize,
     rows: Vec<Result<Check, Error>>,
+    trust: Option<&'a crate::status::Trust>,
 }
 
 impl<'a> ContentChecks<'a> {
@@ -1849,6 +1854,7 @@ impl<'a> ContentChecks<'a> {
             workers,
             start: 0,
             rows: Vec::new(),
+            trust: None,
         }
     }
 
@@ -1928,18 +1934,90 @@ impl<'a> ContentChecks<'a> {
         }
     }
 
+    /// The caller retains its serial fallback for pathspecs, small
+    /// indexes, failpoints, and entries that are not plain regular files.
+    pub(crate) fn parallel_stat(&mut self, trust: Option<&'a crate::status::Trust>) -> bool {
+        self.trust = trust;
+        self.workers > 1 && trust.is_some()
+    }
+
+    fn stat_candidates(
+        &self,
+        reader: &mut WorktreeRead<'_>,
+        start: usize,
+        count: usize,
+    ) -> Vec<bool> {
+        let Some(trust) = self.trust else {
+            return Vec::new();
+        };
+        let anchor = reader.anchor;
+        let index = self.index;
+        #[cfg(target_os = "macos")]
+        let apfs = reader.apfs.as_mut().map(|apfs| {
+            apfs.preload(
+                (start..start + count)
+                    .filter(|&pos| {
+                        index.plain(pos) && matches!(index.mode(pos), 0o100644 | 0o100755)
+                    })
+                    .map(|pos| parent_dir(index.path(pos))),
+                self.workers,
+            );
+            &*apfs
+        });
+        let ranges = partition_index_by_dir(index, start, count, self.workers);
+        if ranges.len() > 1 {
+            crate::status::record_parallel_stat_batch();
+        }
+        let mut result = vec![false; count];
+        let io_scope = crate::fsx::current_io_scope();
+        std::thread::scope(|scope| {
+            let mut tail = result.as_mut_slice();
+            for (lo, hi) in ranges {
+                let (chunk, rest) = tail.split_at_mut(hi - lo);
+                tail = rest;
+                let io_scope = io_scope.clone();
+                let run = move || {
+                    let _guard = crate::fsx::enter_io_scope(io_scope);
+                    let mut dirs = crate::status::DirCache::new(anchor);
+                    for (i, clean) in chunk.iter_mut().enumerate() {
+                        let pos = start + lo + i;
+                        if index.plain(pos)
+                            && matches!(index.mode(pos), 0o100644 | 0o100755)
+                            && let Some(entry) = index.get(pos)
+                        {
+                            #[cfg(target_os = "macos")]
+                            if let Some(matches) = apfs.and_then(|a| a.stat_match(trust, &entry)) {
+                                *clean = matches || trust.monitor_clean(pos, entry.path);
+                                continue;
+                            }
+                            *clean = trust.unchanged(pos, &entry, &mut dirs);
+                        }
+                    }
+                };
+                if hi == count {
+                    run()
+                } else {
+                    // A failed spawn just leaves this range untrusted.
+                    let _ = std::thread::Builder::new().spawn_scoped(scope, run);
+                }
+            }
+        });
+        result
+    }
+
     fn fill(&mut self, reader: &mut WorktreeRead<'_>, start: usize) {
         self.start = start;
         self.rows.clear();
         let index = self.index;
         let end = index.len().min(start + Self::WINDOW);
+        let candidates = self.stat_candidates(reader, start, end - start);
         let mut pending_reads = 0usize;
         for position in start..end {
             let plan = if index.plain(position)
                 && matches!(index.mode(position), 0o100644 | 0o100755)
                 && let Some(entry) = index.get(position)
             {
-                reader.plan(entry)
+                reader.plan(entry, candidates.get(position - start) == Some(&true))
             } else {
                 Ok(Check::Serial(None))
             };
@@ -2475,7 +2553,7 @@ impl<'a> WorktreeRead<'a> {
     }
 
     #[cfg(target_os = "macos")]
-    fn is_raw(&mut self, path: &[u8]) -> Result<bool, Error> {
+    fn eligible_for_cache(&mut self, path: &[u8], require_raw: bool) -> Result<bool, Error> {
         crate::inspection::validate_path(path)?;
         self.ensure_metadata(path)?;
         // A missing tracked parent has no metadata to consult. Let the
@@ -2489,7 +2567,10 @@ impl<'a> WorktreeRead<'a> {
         Ok(!matches!(
             attrs.get(b"filter".as_slice()),
             Some(Attribute::Set | Attribute::Value(_))
-        ) && !crate::conversion::Conversion::new(self.conversion, &attrs)?.active())
+        ) && {
+            let conversion = crate::conversion::Conversion::new(self.conversion, &attrs)?;
+            !require_raw || !conversion.active()
+        })
     }
 
     pub(crate) fn stat_trust_safe(&mut self, entry: EntryRef<'_>) -> Result<bool, Error> {
@@ -2503,7 +2584,7 @@ impl<'a> WorktreeRead<'a> {
             {
                 return Ok(false);
             }
-            self.is_raw(entry.path)
+            self.eligible_for_cache(entry.path, false)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2512,7 +2593,11 @@ impl<'a> WorktreeRead<'a> {
         }
     }
 
-    fn plan(&mut self, entry: EntryRef<'_>) -> Result<Check, Error> {
+    fn plan(&mut self, entry: EntryRef<'_>, stat_matches: bool) -> Result<Check, Error> {
+        #[cfg(not(target_os = "macos"))]
+        if stat_matches {
+            return Ok(Check::Clean);
+        }
         let path = entry.path;
         if self.monitor.contains(path) {
             return Ok(Check::Serial(None));
@@ -2536,6 +2621,20 @@ impl<'a> WorktreeRead<'a> {
         let Ok(conversion) = crate::conversion::Conversion::new(self.conversion, &attrs) else {
             return Ok(Check::Serial(None));
         };
+        // The explicit stat opt-in covers a matching Git index even
+        // for built-in text conversion. Filters, monitor dirtiness and
+        // unsupported conversions have already gone to the serial path.
+        // A prior generation baseline must still pass the stronger raw
+        // content check below. Never seed one from a stat match.
+        #[cfg(target_os = "macos")]
+        if stat_matches
+            && self
+                .apfs
+                .as_mut()
+                .is_some_and(|apfs| apfs.permits_stat_trust(entry))
+        {
+            return Ok(Check::Clean);
+        }
         #[cfg(target_os = "macos")]
         let cacheable =
             !conversion.active() && self.apfs.as_ref().is_some_and(|apfs| apfs.candidate(entry));
@@ -2574,7 +2673,7 @@ impl<'a> WorktreeRead<'a> {
         #[cfg(target_os = "macos")]
         let cacheable = !refresh
             && self.apfs.as_ref().is_some_and(|apfs| apfs.candidate(entry))
-            && self.is_raw(entry.path)?;
+            && self.eligible_for_cache(entry.path, true)?;
         #[cfg(target_os = "macos")]
         if cacheable
             && self
@@ -2896,19 +2995,20 @@ fn refresh_stat(meta: Meta) -> Stat {
         secs: secs as u32,
         nsecs,
     };
-    let mut stat = Stat {
+    let stat = Stat {
         ctime: time(meta.ctime),
         mtime: time(meta.mtime),
         size: meta.len as u32,
         ..Stat::default()
     };
     #[cfg(unix)]
-    {
-        stat.dev = meta.id.volume as u32;
-        stat.ino = meta.id.index as u32;
-        stat.uid = meta.uid;
-        stat.gid = meta.gid;
-    }
+    let stat = Stat {
+        dev: meta.id.volume as u32,
+        ino: meta.id.index as u32,
+        uid: meta.uid,
+        gid: meta.gid,
+        ..stat
+    };
     stat
 }
 

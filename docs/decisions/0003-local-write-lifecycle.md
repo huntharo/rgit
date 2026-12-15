@@ -565,3 +565,19 @@ For files refs, `maintenance.run-locked` precedes all task effects and
 the same names. The audit also checks the intact preimages at
 `branch.before-delete`, `maintenance.clean-before-remove` and
 `pack-plumbing.before-loose` before retrying each command.
+
+## Bulk remote-tracking publication (PWR-781)
+
+Large set-only fetch transactions reuse the atomic files-ref preparation
+used by receive-pack. With HEAD, packed-refs and destination locks held,
+check every expected value before installing the verified objects. If
+loose refs shadow packed values, first publish the existing logical values
+in packed-refs. Reacquire the packed lock, compare the whole image, and
+check loose identities and lock ownership before unlinking. At
+`transport.atomic-packed-prepared` readers still see the original values.
+
+Append logs under the destination locks in batches of up to 32 edits.
+Sync each log and the directories of newly created logs before the final
+packed-refs rename. A failure at `transport.ref-logged` can leave logs
+ahead of the old values. The final rename makes all updated values visible
+together. Reftable keeps its existing manifest transaction.
