@@ -89,6 +89,7 @@ mod lifecycle;
 mod lifecycle_bare_init;
 mod lifecycle_concurrency;
 mod lifecycle_failpoints;
+mod lifecycle_scaling;
 mod lifecycle_write_gates;
 mod log_status_p1_matrix;
 mod ls_files_mainline_graph;
