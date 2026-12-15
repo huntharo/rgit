@@ -10,7 +10,7 @@ use rgit_core::{
     SimilarityOptions, diff_no_index_with_hash,
     diff_options::{
         ContentDiff, DiffAlgorithm, DiffFilter, Whitespace, WhitespaceError, WhitespaceRules,
-        moved::ColorMoved,
+        moved::{ColorMoved, ColorMovedWs},
     },
     diff_plumbing::RawDiff,
     log_show::HistoryDiff,
@@ -253,6 +253,11 @@ struct DiffOutput {
     color_moved: Option<String>,
     #[arg(long, overrides_with = "color_moved")]
     no_color_moved: bool,
+    /// Whitespace handling for --color-moved (no, ignore-space-at-eol, ignore-space-change, ignore-all-space, allow-indentation-change).
+    #[arg(long, value_name = "MODES", overrides_with = "no_color_moved_ws")]
+    color_moved_ws: Option<String>,
+    #[arg(long, overrides_with = "color_moved_ws")]
+    no_color_moved_ws: bool,
 }
 
 #[derive(Args)]
@@ -731,7 +736,44 @@ impl DiffArgs {
             {
                 return self.tree_listing(repo, source, &paths, depth.unwrap_or(-1), &request, out);
             }
-            let report = repo.diff_report(source, &paths, &request)?;
+            let report = match repo.diff_report(source, &paths, &request) {
+                Ok(report) => report,
+                Err(rgit_core::Error::UnsupportedCapability("combined conflict patches"))
+                    if summaries
+                        && !self.output.raw
+                        && !self.output.name_only
+                        && !self.output.name_status
+                        && !self.output.check =>
+                {
+                    let stats = repo.unmerged_diff_stats(source, &paths, &request)?;
+                    let patch_report = also_patch
+                        .then(|| {
+                            repo.diff_report(
+                                source,
+                                &paths,
+                                &DiffRequest {
+                                    style: HistoryDiff::Patch,
+                                    ..request
+                                },
+                            )
+                        })
+                        .transpose()?;
+                    if !self.output.quiet {
+                        self.print_unmerged_stats(&stats, out)?;
+                        if let Some(patch) = patch_report.as_ref()
+                            && !patch.diff.patch.is_empty()
+                        {
+                            out.write_all(b"\n")?;
+                            out.write_all(&patch.diff.patch)?;
+                        }
+                    }
+                    out.flush()?;
+                    return Ok(u8::from(
+                        (self.output.quiet || self.output.exit_code) && stats.different,
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            };
             let patch_report = also_patch
                 .then(|| {
                     repo.diff_report(
@@ -778,6 +820,14 @@ impl DiffArgs {
                 return Ok(129);
             }
         };
+        let moved_ws = match self.color_moved_ws(&settings) {
+            Ok(ws) => ws,
+            Err(error) => {
+                diagnostic!("error: {error}");
+                return Ok(129);
+            }
+        };
+        let palette = MovedPalette::from_settings(&settings);
         for (path, reason) in &report.conversion_warnings {
             crate::line_ending_warning(path, reason);
         }
@@ -795,9 +845,11 @@ impl DiffArgs {
             let color = color && word_diff.is_none();
             let moved = PatchColor {
                 mode: if color { moved } else { ColorMoved::No },
+                ws: moved_ws,
                 mask,
+                palette,
             };
-            self.print(&report, hash, repo.as_ref(), out, color, moved)?;
+            self.print(&report, hash, repo.as_ref(), out, color, &moved)?;
             let patch = match &patch_report {
                 Some(patch) => Some(patch.diff.patch.as_slice()),
                 None if !summaries && report.diff.stats.is_empty() => {
@@ -819,7 +871,7 @@ impl DiffArgs {
                     Some(mode) => {
                         out.write_all(&render_word_diff(patch, mode, request.content.algorithm))?
                     }
-                    None if color => colored_patch(out, patch, moved)?,
+                    None if color => colored_patch(out, patch, &moved)?,
                     None => out.write_all(patch)?,
                 }
             }
@@ -933,7 +985,12 @@ impl DiffArgs {
         if revisions.len() < 3 || self.selection.cached {
             return Ok(None);
         }
-        if !self.output.name_only && !self.output.name_status && request.style != HistoryDiff::Patch
+        let stat_only =
+            self.summaries.stat.is_some() || self.summaries.numstat || self.summaries.shortstat;
+        if !self.output.name_only
+            && !self.output.name_status
+            && !stat_only
+            && request.style != HistoryDiff::Patch
         {
             return Err("combined diffs support patch output only".into());
         }
@@ -954,6 +1011,60 @@ impl DiffArgs {
             }
             return Ok(Some(0));
         }
+        if stat_only {
+            let stats = repo.combined_tree_stats(
+                BStr::new(revisions[0].as_slice()),
+                &parents,
+                &paths,
+                &request.content,
+            )?;
+            let different = !stats.is_empty();
+            if !self.output.quiet {
+                if self.summaries.numstat {
+                    for stat in &stats {
+                        pretty::numstat_counts(out, stat)?;
+                        if self.output.nul {
+                            write_entry_path(out, &stat.path, true, false)?;
+                        } else {
+                            pretty::stat_path(out, stat.from.as_deref(), &stat.path)?;
+                            out.write_all(b"\n")?;
+                        }
+                    }
+                }
+                if self.summaries.stat.is_some() {
+                    let limits = self.stat_limits()?;
+                    pretty::diff_stat(
+                        out,
+                        &rgit_core::log_show::CommitDiff {
+                            patch: Vec::new(),
+                            stats: stats.clone(),
+                        },
+                        false,
+                        limits,
+                    )?;
+                }
+                if self.summaries.shortstat {
+                    pretty::shortstat(out, &stats)?;
+                }
+                if self.summaries.patch {
+                    let patch = repo.combined_tree_diff(
+                        BStr::new(revisions[0].as_slice()),
+                        &parents,
+                        &paths,
+                        !self.merges.combined || self.merges.cc,
+                        &request.content,
+                    )?;
+                    if !patch.is_empty() {
+                        out.write_all(b"\n")?;
+                        out.write_all(&patch)?;
+                    }
+                }
+            }
+            out.flush()?;
+            return Ok(Some(u8::from(
+                (self.output.quiet || self.output.exit_code) && different,
+            )));
+        }
         let patch = repo.combined_tree_diff(
             BStr::new(revisions[0].as_slice()),
             &parents,
@@ -966,6 +1077,152 @@ impl DiffArgs {
         Ok(Some(u8::from(
             (self.output.quiet || self.output.exit_code) && !patch.is_empty(),
         )))
+    }
+
+    fn stat_limits(&self) -> Result<pretty::StatLimits> {
+        let params = self
+            .summaries
+            .stat
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(|v| {
+                if v.is_empty() {
+                    Ok(None)
+                } else {
+                    v.parse::<usize>().map(Some)
+                }
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if params.len() > 3 {
+            return Err("invalid --stat parameters".into());
+        }
+        Ok(pretty::StatLimits {
+            width: self.summaries.stat_width.or(params[0]),
+            name: self
+                .summaries
+                .stat_name_width
+                .or(params.get(1).copied().flatten()),
+            graph: self.summaries.stat_graph_width,
+            count: self
+                .summaries
+                .stat_count
+                .or(params.get(2).copied().flatten()),
+        })
+    }
+
+    fn print_unmerged_stats(
+        &self,
+        stats: &rgit_core::combined_diff::UnmergedDiffStats,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        if stats.rows.is_empty() {
+            return Ok(());
+        }
+        if self.summaries.numstat {
+            for row in &stats.rows {
+                if row.unmerged {
+                    out.write_all(b"0\t0\t")?;
+                    if self.output.nul {
+                        write_entry_path(out, &row.path, true, false)?;
+                    } else {
+                        pretty::stat_path(out, None, &row.path)?;
+                        out.write_all(b"\n")?;
+                    }
+                } else if let Some(stat) = &row.stat {
+                    pretty::numstat_counts(out, stat)?;
+                    if self.output.nul {
+                        write_entry_path(out, &stat.path, true, false)?;
+                    } else {
+                        pretty::stat_path(out, stat.from.as_deref(), &stat.path)?;
+                        out.write_all(b"\n")?;
+                    }
+                }
+            }
+        }
+        let regular: Vec<rgit_core::log_show::FileStat> = stats
+            .rows
+            .iter()
+            .filter_map(|row| (!row.unmerged).then(|| row.stat.clone()).flatten())
+            .collect();
+        if self.summaries.stat.is_some() {
+            let mut display_paths = Vec::with_capacity(stats.rows.len());
+            for row in &stats.rows {
+                let mut rendered = Vec::new();
+                pretty::stat_path(&mut rendered, row.from.as_deref(), &row.path)?;
+                display_paths.push(rendered);
+            }
+            let max_name = display_paths.iter().map(Vec::len).max().unwrap_or(0);
+            let max_change = regular
+                .iter()
+                .map(|row| row.insertions + row.deletions)
+                .max()
+                .unwrap_or(0);
+            let count_width = max_change.to_string().len();
+            let graph_width = 80usize.saturating_sub(max_name + count_width + 6).max(1);
+            for (row, name) in stats.rows.iter().zip(&display_paths) {
+                out.write_all(b" ")?;
+                out.write_all(name)?;
+                for _ in 0..max_name.saturating_sub(name.len()) {
+                    out.write_all(b" ")?;
+                }
+                if row.unmerged {
+                    out.write_all(b" | Unmerged\n")?;
+                } else if let Some(stat) = &row.stat {
+                    if let Some((old_size, new_size)) = stat.binary_sizes {
+                        writeln!(out, " | Bin {old_size} -> {new_size} bytes")?;
+                    } else {
+                        let total = stat.insertions + stat.deletions;
+                        write!(out, " | {total:>count_width$}")?;
+                        if total > 0 {
+                            let scale = total.min(graph_width);
+                            let (plus, minus) = if total <= graph_width {
+                                (stat.insertions, stat.deletions)
+                            } else {
+                                let p = (stat.insertions * scale) / total;
+                                let m = scale - p;
+                                (p, m)
+                            };
+                            write!(out, " {}{}", "+".repeat(plus), "-".repeat(minus))?;
+                        }
+                        out.write_all(b"\n")?;
+                    }
+                }
+            }
+            if regular.is_empty() {
+                writeln!(out, " 0 files changed")?;
+            } else {
+                pretty::shortstat(out, &regular)?;
+            }
+        }
+        if self.summaries.shortstat {
+            if regular.is_empty() {
+                writeln!(out, " 0 files changed")?;
+            } else {
+                pretty::shortstat(out, &regular)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn color_moved_ws(
+        &self,
+        settings: &[rgit_core::store::config_stack::Setting],
+    ) -> Result<ColorMovedWs> {
+        if self.output.no_color_moved_ws {
+            return Ok(ColorMovedWs::default());
+        }
+        if let Some(ws) = &self.output.color_moved_ws {
+            return Ok(ColorMovedWs::parse(ws.as_bytes())?);
+        }
+        Ok(
+            match crate::external_git::setting(settings, b"diff", None, b"colormovedws") {
+                Some(setting) => {
+                    ColorMovedWs::parse(setting.entry.value.as_deref().unwrap_or(b"no"))?
+                }
+                None => ColorMovedWs::default(),
+            },
+        )
     }
 
     fn color_moved(
@@ -995,7 +1252,7 @@ impl DiffArgs {
         repo: Option<&Repository>,
         out: &mut impl Write,
         color: bool,
-        moved: PatchColor,
+        moved: &PatchColor,
     ) -> Result<()> {
         if self.output.check {
             return print_issues(out, report);
@@ -1084,35 +1341,7 @@ impl DiffArgs {
                     color,
                 )?;
             } else {
-                let params = self
-                    .summaries
-                    .stat
-                    .as_deref()
-                    .unwrap_or("")
-                    .split(',')
-                    .map(|v| {
-                        if v.is_empty() {
-                            Ok(None)
-                        } else {
-                            v.parse::<usize>().map(Some)
-                        }
-                    })
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                if params.len() > 3 {
-                    return Err("invalid --stat parameters".into());
-                }
-                let limits = pretty::StatLimits {
-                    width: self.summaries.stat_width.or(params[0]),
-                    name: self
-                        .summaries
-                        .stat_name_width
-                        .or(params.get(1).copied().flatten()),
-                    graph: self.summaries.stat_graph_width,
-                    count: self
-                        .summaries
-                        .stat_count
-                        .or(params.get(2).copied().flatten()),
-                };
+                let limits = self.stat_limits()?;
                 pretty::diff_stat(out, &report.diff, color, limits)?;
             }
         }
@@ -1147,21 +1376,78 @@ impl DiffArgs {
     }
 }
 
+/// Resolved ANSI styles for the 8 `color.diff.*Moved*` config slots.
+#[derive(Clone, Default)]
+struct MovedPalette {
+    old_moved: Option<Vec<u8>>,
+    new_moved: Option<Vec<u8>>,
+    old_moved_alt: Option<Vec<u8>>,
+    new_moved_alt: Option<Vec<u8>>,
+    old_moved_dimmed: Option<Vec<u8>>,
+    new_moved_dimmed: Option<Vec<u8>>,
+    old_moved_alt_dimmed: Option<Vec<u8>>,
+    new_moved_alt_dimmed: Option<Vec<u8>>,
+}
+
+impl MovedPalette {
+    fn from_settings(settings: &[rgit_core::store::config_stack::Setting]) -> Self {
+        let slot = |name: &[u8]| {
+            crate::external_git::setting(settings, b"color", Some(b"diff"), name)
+                .and_then(|s| s.entry.value.as_deref())
+                .and_then(rgit_core::store::config_query::color)
+        };
+        Self {
+            old_moved: slot(b"oldmoved"),
+            new_moved: slot(b"newmoved"),
+            old_moved_alt: slot(b"oldmovedalternative"),
+            new_moved_alt: slot(b"newmovedalternative"),
+            old_moved_dimmed: slot(b"oldmoveddimmed"),
+            new_moved_dimmed: slot(b"newmoveddimmed"),
+            old_moved_alt_dimmed: slot(b"oldmovedalternativedimmed"),
+            new_moved_alt_dimmed: slot(b"newmovedalternativedimmed"),
+        }
+    }
+
+    fn style(&self, moved: rgit_core::diff_options::moved::MovedLine) -> &[u8] {
+        let configured = match (moved.added, moved.alternative, moved.dimmed) {
+            (false, false, false) => self.old_moved.as_deref(),
+            (true, false, false) => self.new_moved.as_deref(),
+            (false, true, false) => self.old_moved_alt.as_deref(),
+            (true, true, false) => self.new_moved_alt.as_deref(),
+            (false, false, true) => self.old_moved_dimmed.as_deref(),
+            (true, false, true) => self.new_moved_dimmed.as_deref(),
+            (false, true, true) => self.old_moved_alt_dimmed.as_deref(),
+            (true, true, true) => self.new_moved_alt_dimmed.as_deref(),
+        };
+        configured.unwrap_or_else(|| crate::terminal::moved_color(moved))
+    }
+}
+
 /// Git resets the fragment color before a function name and paints the
 /// addition sign separately from the added text. Keep metadata and moved
 /// lines on the shared renderer.
-#[derive(Clone, Copy)]
 struct PatchColor {
     mode: ColorMoved,
+    ws: ColorMovedWs,
     mask: u8,
+    palette: MovedPalette,
 }
 
 pub(crate) fn history_patch(out: &mut impl Write, patch: &[u8], mode: ColorMoved) -> Result<()> {
-    colored_patch(out, patch, PatchColor { mode, mask: 1 })
+    colored_patch(
+        out,
+        patch,
+        &PatchColor {
+            mode,
+            ws: ColorMovedWs::default(),
+            mask: 1,
+            palette: MovedPalette::default(),
+        },
+    )
 }
 
-fn colored_patch(out: &mut impl Write, patch: &[u8], moved: PatchColor) -> Result<()> {
-    let colors = rgit_core::diff_options::moved::classify(patch, moved.mode);
+fn colored_patch(out: &mut impl Write, patch: &[u8], moved: &PatchColor) -> Result<()> {
+    let colors = rgit_core::diff_options::moved::classify_with_ws(patch, moved.mode, moved.ws);
     let mut in_hunk = false;
     let mut start = 0;
     let mut end = 0;
@@ -1198,7 +1484,7 @@ fn colored_patch(out: &mut impl Write, patch: &[u8], moved: PatchColor) -> Resul
                 b'-' => (2, b"\x1b[31m"),
                 _ => (4, b""),
             };
-            let color = style.map_or(normal, crate::terminal::moved_color);
+            let color = style.map_or(normal, |m| moved.palette.style(m));
             let paint = |out: &mut dyn Write, text: &[u8]| -> io::Result<()> {
                 out.write_all(color)?;
                 out.write_all(text)?;
