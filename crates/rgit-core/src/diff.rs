@@ -825,7 +825,7 @@ impl Repository {
                         && entry.stage == 0
                         && entry.mode != GITLINK
                     {
-                        worktree.ensure_metadata(entry.path)?;
+                        worktree.ensure_diff_metadata(entry.path)?;
                         let attrs = worktree.snapshot.attributes(entry.path)?;
                         if let Some(binary) = binary_attribute(attrs.get(b"diff".as_slice())) {
                             binary_overrides.insert(entry.path.to_vec(), binary);
@@ -2490,14 +2490,14 @@ impl<'a> WorktreeRead<'a> {
             .snapshot
             .read_listed_directory(handle, directory, listing)?
         {
-            self.index_attributes_fallback(directory)?;
+            self.index_attributes_fallback(directory, false)?;
         }
         Ok(())
     }
 
     /// Supply a missing worktree `.gitattributes` from the index, as the
     /// eager constructor does.
-    fn index_attributes_fallback(&mut self, directory: &[u8]) -> Result<(), Error> {
+    fn index_attributes_fallback(&mut self, directory: &[u8], missing: bool) -> Result<(), Error> {
         let Some(lazy) = &self.lazy else {
             return Ok(());
         };
@@ -2506,7 +2506,7 @@ impl<'a> WorktreeRead<'a> {
             return Ok(());
         };
         if self.snapshot.bytes(&path).is_none()
-            && crate::status::tracked_parents(self.anchor, &path, |_| Ok(()))?
+            && (missing || crate::status::tracked_parents(self.anchor, &path, |_| Ok(()))?)
         {
             let objects = match &mut self.objects {
                 Some(objects) => objects,
@@ -2516,6 +2516,21 @@ impl<'a> WorktreeRead<'a> {
             };
             let blob = diff_blob(objects, entry)?;
             self.snapshot.insert(path, blob.data);
+        }
+        Ok(())
+    }
+
+    /// A deletion still needs diff attributes. The anchored walk stops at
+    /// the first absent parent, so only index rules can apply below it.
+    fn ensure_diff_metadata(&mut self, path: &[u8]) -> Result<(), Error> {
+        self.ensure_metadata(path)?;
+        if !self.snapshot.is_scanned(parent_dir(path)) {
+            for (end, &byte) in path.iter().enumerate() {
+                if byte == b'/' && !self.snapshot.is_scanned(&path[..end]) {
+                    self.snapshot.record_absent_directory(&path[..end]);
+                    self.index_attributes_fallback(&path[..end], true)?;
+                }
+            }
         }
         Ok(())
     }
@@ -2574,7 +2589,7 @@ impl<'a> WorktreeRead<'a> {
             })?;
         }
         for ancestor in read {
-            self.index_attributes_fallback(&ancestor)?;
+            self.index_attributes_fallback(&ancestor, false)?;
         }
         if let Some(lazy) = &mut self.lazy {
             lazy.ensured.insert(directory.to_vec());

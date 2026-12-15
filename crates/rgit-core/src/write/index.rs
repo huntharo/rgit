@@ -3419,6 +3419,12 @@ impl MetadataSnapshot {
         self.scanned.contains(directory)
     }
 
+    /// An anchored walk established that this directory cannot contain
+    /// worktree metadata. Indexed attributes may still be supplied.
+    pub(crate) fn record_absent_directory(&mut self, directory: &[u8]) {
+        self.scanned.insert(directory.to_vec());
+    }
+
     /// `read_directory` through a held handle for `directory`. Returns
     /// whether the directory was newly read.
     #[cfg(unix)]

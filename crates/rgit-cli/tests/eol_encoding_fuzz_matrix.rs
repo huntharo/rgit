@@ -427,6 +427,30 @@ fn diff_nul_window_and_control_boundaries() -> Result {
     pair.observe()
 }
 
+#[test]
+fn diff_deleted_directory_uses_indexed_attributes() -> Result {
+    let pair = Pair::new("input", "native")?;
+    for root in pair.roots() {
+        fs::create_dir_all(root.join("gone/deep"))?;
+    }
+    pair.write(".gitattributes", b"*.bin binary\n")?;
+    pair.write("gone/deep/.gitattributes", b"*.dat binary\n")?;
+    for path in [
+        "gone/deep/root.bin",
+        "gone/deep/local.dat",
+        "gone/deep/plain",
+    ] {
+        pair.write(path, b"plain text\n")?;
+    }
+    pair.step(&["add", "."])?;
+    pair.step(&["commit", "-qm", "baseline"])?;
+    for root in pair.roots() {
+        fs::remove_dir_all(root.join("gone"))?;
+    }
+    pair.query(&["diff"])?;
+    pair.query(&["diff", "HEAD"])
+}
+
 fn workflow(auto: &str, eol: &str) -> Result {
     let pair = Pair::new(auto, eol)?;
     pair.write(
