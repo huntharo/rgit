@@ -148,6 +148,9 @@ impl Dirty {
     }
 
     pub(crate) fn contains(&self, path: &[u8]) -> bool {
+        if self.paths.is_empty() {
+            return false;
+        }
         if self.paths.contains(path) {
             return true;
         }

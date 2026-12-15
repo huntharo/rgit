@@ -452,7 +452,7 @@ impl ObjectDatabase {
             let Some(catalog) = catalog else {
                 return Ok(());
             };
-            pending.sort_by_key(|&pos| graph.id(pos));
+            graph.sort_by_id(&mut pending);
             pending.dedup();
             let mut budget = INDEX_BUDGET;
             let mut has_midx_only = false;

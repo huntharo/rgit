@@ -343,6 +343,17 @@ impl WalkGraph {
         (layer, pos as usize - self.layers[layer].start)
     }
 
+    /// Within one layer the positions are already in object ID order.
+    pub(crate) fn sort_by_id(&self, positions: &mut [u32]) {
+        if self.layers.len() == 1 {
+            positions.sort_unstable();
+        } else {
+            // Cache the keys once. Looking up the layer and copying its
+            // object ID at every comparison dominates split-graph counts.
+            positions.sort_by_cached_key(|&pos| self.id(pos));
+        }
+    }
+
     pub(crate) fn id(&self, pos: u32) -> Oid {
         let (layer, i) = self.local(pos);
         self.layers[layer].ids[i]

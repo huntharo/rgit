@@ -20,7 +20,7 @@ pub(super) fn align_with_anchors<T: Eq + Hash>(
     kind: DiffAlgorithm,
     preferred: &[bool],
 ) -> Vec<DiffOp> {
-    let mut intern = HashMap::new();
+    let mut intern = HashMap::with_capacity(old.len().max(new.len()).min(65536));
     let mut next = 0;
     let [old, new] = [old, new].map(|lines| {
         lines
@@ -135,7 +135,7 @@ fn align_range(
     };
     let exact = lines.old.len().saturating_mul(lines.new.len()) <= exact_limit;
     if matches!(kind, DiffAlgorithm::Myers | DiffAlgorithm::Minimal)
-        && (exact || small_edit_distance(lines, budget))
+        && (exact || small_edit_distance(lines.old, lines.new, budget).is_some())
     {
         myers(lines, ops);
         return;
@@ -200,21 +200,18 @@ fn align_range(
 
 /// The farthest matching diagonal at each distance gives a cheap exact
 /// fast path for large files containing only a handful of edits.
-fn small_edit_distance(lines: Lines<'_>, budget: &mut usize) -> bool {
-    if lines.old.len().abs_diff(lines.new.len()) > QUICK_DISTANCE {
-        return false;
+fn small_edit_distance<T: Eq>(before: &[T], after: &[T], budget: &mut usize) -> Option<usize> {
+    if before.len().abs_diff(after.len()) > QUICK_DISTANCE {
+        return None;
     }
-    let (old_end, new_end) = (lines.old.len() as isize, lines.new.len() as isize);
+    let (old_end, new_end) = (before.len() as isize, after.len() as isize);
     let mut frontier = [0; 2 * QUICK_DISTANCE + 3];
     let center = QUICK_DISTANCE + 1;
     for distance in 0..=QUICK_DISTANCE {
         let low = center - distance;
         let high = center + distance;
         for index in (low..=high).step_by(2) {
-            let Some(remaining) = budget.checked_sub(1) else {
-                return false;
-            };
-            *budget = remaining;
+            *budget = budget.checked_sub(1)?;
             let mut old =
                 if index == low || (index != high && frontier[index - 1] < frontier[index + 1]) {
                     frontier[index + 1]
@@ -224,22 +221,43 @@ fn small_edit_distance(lines: Lines<'_>, budget: &mut usize) -> bool {
             let mut new = old - (index as isize - center as isize);
             while (0..old_end).contains(&old)
                 && (0..new_end).contains(&new)
-                && lines.old[old as usize] == lines.new[new as usize]
+                && before[old as usize] == after[new as usize]
             {
-                let Some(remaining) = budget.checked_sub(1) else {
-                    return false;
-                };
-                *budget = remaining;
+                *budget = budget.checked_sub(1)?;
                 old += 1;
                 new += 1;
             }
             if old == old_end && new == new_end {
-                return true;
+                return Some(distance);
             }
             frontier[index] = old;
         }
     }
-    false
+    None
+}
+
+/// For a plain Myers diffstat only the shortest edit distance matters.
+/// Use the same bounded frontier as the full alignment. Large, similar
+/// blobs need no line interning, edit script or hunk grouping.
+pub(crate) fn quick_counts(before: &[u8], after: &[u8]) -> Option<(usize, usize)> {
+    // The history renderer also splits on bare CR. Let each caller use
+    // its own tokenizer when the two line conventions could differ.
+    if before.contains(&b'\r') || after.contains(&b'\r') {
+        return None;
+    }
+    let lines = |bytes: &[u8]| bytes.split_inclusive(|&b| b == b'\n').count();
+    if before.is_empty() || after.is_empty() {
+        return Some((lines(after), lines(before)));
+    }
+    if before.len().max(after.len()) < 64 * 1024 {
+        return None;
+    }
+    let [old, new] =
+        [before, after].map(|bytes| bytes.split_inclusive(|&b| b == b'\n').collect::<Vec<_>>());
+    let mut budget = (old.len() + new.len()).saturating_mul(32);
+    let distance = small_edit_distance(&old, &new, &mut budget)?;
+    let common = (old.len() + new.len() - distance) / 2;
+    Some((new.len() - common, old.len() - common))
 }
 
 fn myers(lines: Lines<'_>, ops: &mut Vec<DiffOp>) {
@@ -459,6 +477,31 @@ pub(super) fn shift_blocks(ops: &mut Vec<DiffOp>, old: &[&[u8]], new: &[&[u8]], 
 mod tests {
     use super::*;
     use similar::DiffTag;
+
+    #[test]
+    fn bounded_stat_counts_match_full_myers() {
+        let mut old = b"unchanged line\n".repeat(5000);
+        old.extend_from_slice(b"last");
+        for suffix in [b"".as_slice(), b"last\n", b"replacement\nlast", b"last"] {
+            let mut new = b"unchanged line\n".repeat(4998);
+            new.extend_from_slice(suffix);
+            for (a, b) in [(&old, &new), (&new, &old)] {
+                let edits = similar::TextDiff::from_lines(a.as_slice(), b.as_slice());
+                let mut counts = (0, 0);
+                for change in edits.iter_all_changes() {
+                    match change.tag() {
+                        similar::ChangeTag::Insert => counts.0 += 1,
+                        similar::ChangeTag::Delete => counts.1 += 1,
+                        similar::ChangeTag::Equal => {}
+                    }
+                }
+                assert_eq!(quick_counts(a, b), Some(counts));
+            }
+        }
+        assert_eq!(quick_counts(&old, b"short"), None);
+        assert_eq!(quick_counts(b"", b"a\rb"), None);
+        assert_eq!(quick_counts(b"a\nb", b""), Some((0, 2)));
+    }
 
     #[test]
     fn seeded_alignment_consumes_both_sides_and_reconstructs_new_lines() {

@@ -5,6 +5,10 @@ use super::{
     wide, word,
 };
 
+// At most 64 KiB per open point index. Pages are aligned within a
+// table so an OID or offset never straddles a page boundary.
+const PAGE_BYTES: usize = 4096;
+const MAX_PAGES: usize = 16;
 const START: usize = 8 + FANOUT_SIZE;
 
 pub(in crate::store) struct PointIndex {
@@ -12,8 +16,9 @@ pub(in crate::store) struct PointIndex {
     fanout: [usize; 257],
     pub(in crate::store) pack_hash: Oid,
     large: usize,
-    first_row: usize,
-    page: Vec<u8>,
+    pages: Vec<(usize, Vec<u8>)>,
+    #[cfg(test)]
+    page_reads: usize,
 }
 
 impl PointIndex {
@@ -66,8 +71,9 @@ impl PointIndex {
             fanout,
             pack_hash,
             large,
-            first_row: 0,
-            page: Vec::new(),
+            pages: Vec::new(),
+            #[cfg(test)]
+            page_reads: 0,
         })
     }
 
@@ -75,24 +81,43 @@ impl PointIndex {
         self.fanout[256]
     }
 
+    fn record(
+        &mut self,
+        table: usize,
+        rows: usize,
+        width: usize,
+        row: usize,
+    ) -> Result<&[u8], Error> {
+        if row >= rows {
+            return Err(Error::Malformed("pack index row"));
+        }
+        let per_page = PAGE_BYTES / width;
+        let first = row - row % per_page;
+        let at = table + first * width;
+        if let Some(pos) = self.pages.iter().position(|(key, _)| *key == at) {
+            self.pages[..=pos].rotate_right(1);
+        } else {
+            let mut data = if self.pages.len() == MAX_PAGES {
+                self.pages.pop().map(|(_, data)| data).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            data.resize((rows - first).min(per_page) * width, 0);
+            file_read_exact_at(&mut self.file, &mut data, at as u64)?;
+            #[cfg(test)]
+            {
+                self.page_reads += 1;
+            }
+            self.pages.insert(0, (at, data));
+        }
+        let start = (row - first) * width;
+        Ok(&self.pages[0].1[start..start + width])
+    }
+
     fn id(&mut self, row: usize) -> Result<Oid, Error> {
         let hash = self.pack_hash.kind();
-        let width = hash.byte_len();
-        if let Some(relative) = row.checked_sub(self.first_row)
-            && relative < self.page.len() / width
-        {
-            return Ok(Oid::from_bytes(
-                hash,
-                &self.page[relative * width..][..width],
-            )?);
-        }
-        let mut bytes = [0; 32];
-        file_read_exact_at(
-            &mut self.file,
-            &mut bytes[..width],
-            (START + row * width) as u64,
-        )?;
-        Ok(Oid::from_bytes(hash, &bytes[..width])?)
+        let bytes = self.record(START, self.count(), hash.byte_len(), row)?;
+        Ok(Oid::from_bytes(hash, bytes)?)
     }
 
     fn lower_bound(&mut self, id: Oid) -> Result<usize, Error> {
@@ -106,19 +131,13 @@ impl PointIndex {
             let fraction = u64::from(u16::from_be_bytes([bytes[1], bytes[2]]));
             let estimate = lo + (((hi - lo) as u64 * fraction) >> 16) as usize;
             let width = self.pack_hash.kind().byte_len();
-            let rows = 4096 / width;
-            let start = estimate.saturating_sub(rows / 2).max(lo);
-            let end = (start + rows).min(hi);
-            self.page.resize((end - start) * width, 0);
-            file_read_exact_at(
-                &mut self.file,
-                &mut self.page,
-                (START + start * width) as u64,
-            )?;
-            self.first_row = start;
-            if &self.page[..width] >= bytes {
+            let rows = PAGE_BYTES / width;
+            let page = estimate - estimate % rows;
+            let start = page.max(lo);
+            let end = (page + rows).min(hi);
+            if self.id(start)?.as_bytes() >= bytes {
                 hi = start;
-            } else if &self.page[self.page.len() - width..] < bytes {
+            } else if self.id(end - 1)?.as_bytes() < bytes {
                 lo = end;
             } else {
                 lo = start;
@@ -188,7 +207,16 @@ impl PointIndex {
                 if id.as_bytes() > &bytes[bytes.len() - width..] {
                     break;
                 }
-                let mut end = n;
+                // Consecutive graph IDs are often only a few rows apart.
+                // Bracket the next one from the previous lower bound before
+                // binary searching, without assuming uniform distribution.
+                let mut step = 1;
+                let mut end = (first + step).min(n);
+                while end < n && &bytes[(end - 1) * width..][..width] < id.as_bytes() {
+                    first = end;
+                    step *= 2;
+                    end = (first + step).min(n);
+                }
                 while first < end {
                     let mid = (first + end) / 2;
                     if &bytes[mid * width..][..width] < id.as_bytes() {
@@ -215,9 +243,7 @@ impl PointIndex {
             return Ok(None);
         }
         let start = START + self.count() * (id.kind().byte_len() + 4);
-        let mut buf = [0; 8];
-        file_read_exact_at(&mut self.file, &mut buf[..4], (start + row * 4) as u64)?;
-        let value = word(&buf, 0)?;
+        let value = word(self.record(start, self.count(), 4, row)?, 0)?;
         let offset = if value & LARGE == 0 {
             u64::from(value)
         } else {
@@ -225,17 +251,81 @@ impl PointIndex {
             if pos >= self.large / 8 {
                 return Err(Error::Malformed("pack index large offset index"));
             }
-            let at = start + self.count() * 4 + pos * 8;
-            file_read_exact_at(&mut self.file, &mut buf, at as u64)?;
-            wide(&buf, 0)?
+            let at = start + self.count() * 4;
+            wide(self.record(at, self.large / 8, 8, pos)?, 0)?
         };
         if offset < PACK_HEADER {
             return Err(Error::Malformed("pack index offset"));
         }
-        let crc = START + self.count() * id.kind().byte_len() + row * 4;
-        file_read_exact_at(&mut self.file, &mut buf[..4], crc as u64)?;
+        let crc = START + self.count() * id.kind().byte_len();
         let mut entry = Entry::from_offset(offset, Some(id));
-        entry.stream_crc = Some(word(&buf, 0)?);
+        entry.stream_crc = Some(word(self.record(crc, self.count(), 4, row)?, 0)?);
         Ok(Some(entry))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_point_queries_reuse_oid_crc_and_large_offset_pages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let dir = tempfile::tempdir()?;
+            let width = hash.byte_len();
+            let name = format!("pack-{}.idx", "00".repeat(width));
+            // 256 rows per fanout bucket, every offset in the 64-bit table.
+            let mut bytes = b"\xfftOc\0\0\0\x02".to_vec();
+            for bucket in 1..=256u32 {
+                bytes.extend_from_slice(&(bucket * 256).to_be_bytes());
+            }
+            let oid = |row: u32| {
+                let mut data = [0u8; 32];
+                data[..2].copy_from_slice(&(row as u16).to_be_bytes());
+                Oid::from_bytes(hash, &data[..width]).map_err(Error::from)
+            };
+            for row in 0..65536 {
+                bytes.extend_from_slice(oid(row)?.as_bytes());
+            }
+            for row in 0..65536u32 {
+                bytes.extend_from_slice(&row.to_be_bytes());
+            }
+            for row in 0..65536 {
+                bytes.extend_from_slice(&(LARGE | row).to_be_bytes());
+            }
+            for row in 0..65536u64 {
+                bytes.extend_from_slice(&((1u64 << 33) + row).to_be_bytes());
+            }
+            bytes.resize(bytes.len() + 2 * width, 0);
+            std::fs::write(dir.path().join(&name), bytes)?;
+            let anchor = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
+            let mut budget = 4 * 1024 * 1024;
+            let mut index = PointIndex::open(&anchor, name.as_bytes(), hash, &mut budget)?;
+            for rounds in [10, 100] {
+                for _ in 0..rounds {
+                    for row in [17, 2105, 65535] {
+                        let entry = index.find(oid(row)?)?.ok_or("missing row")?;
+                        assert_eq!(entry.stream_crc, Some(row));
+                        assert_eq!(entry.offset, (1u64 << 33) + u64::from(row));
+                    }
+                }
+                assert_eq!(index.page_reads, 12);
+            }
+            for row in (0..65536).step_by(769) {
+                assert!(index.find(oid(row)?)?.is_some());
+            }
+            let mut pending: Vec<u32> = (0..65536).step_by(17).collect();
+            let ids = pending
+                .iter()
+                .copied()
+                .map(oid)
+                .collect::<Result<Vec<_>, _>>()?;
+            index.mark_present(&mut pending, |pos| ids[pos as usize / 17])?;
+            assert!(pending.iter().all(|&pos| pos == u32::MAX));
+            assert_eq!(index.pages.len(), MAX_PAGES);
+            assert!(index.page_reads > MAX_PAGES);
+        }
+        Ok(())
     }
 }

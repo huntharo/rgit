@@ -198,13 +198,8 @@ fn expand_sources(
         gitdir: includes
             .then(|| repo.map(|repo| repo.git_dir().to_owned()))
             .flatten(),
-        branch: if includes {
-            repo.map(Repository::head_reference)
-                .transpose()?
-                .and_then(|(name, _)| name)
-        } else {
-            None
-        },
+        repo,
+        branch: None,
         includes,
         budget: &mut budget,
         match_budget: glob::budget(),
@@ -253,6 +248,8 @@ fn expand_sources(
 struct Loader<'a> {
     home: Option<PathBuf>,
     gitdir: Option<PathBuf>,
+    repo: Option<&'a Repository>,
+    // Resolve HEAD once across both passes, only for includeIf.onbranch.
     branch: Option<Vec<u8>>,
     includes: bool,
     budget: &'a mut usize,
@@ -371,6 +368,9 @@ impl Loader<'_> {
             return Ok(None);
         }
         if let Some(pattern) = test.strip_prefix(b"onbranch:") {
+            if let Some(repo) = self.repo.take() {
+                self.branch = repo.head_reference()?.0;
+            }
             let branch = self
                 .branch
                 .as_deref()

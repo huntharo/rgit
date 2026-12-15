@@ -255,6 +255,37 @@ impl TreeChanges {
         specs: &crate::pathspec::Pathspecs<'_>,
         trees: bool,
     ) -> Result<Changes, Error> {
+        self.walk(before, after, trees, |path| {
+            let leaf = specs.matches_in_tree(path)?;
+            Ok((leaf, leaf || specs.may_match_below(path)))
+        })
+    }
+
+    /// Porcelain diff selects files after comparison, using its own
+    /// wildcard and attribute semantics. Only prune impossible directories.
+    pub(crate) fn for_diff(
+        &mut self,
+        before: ObjectId,
+        after: ObjectId,
+        specs: &crate::pathspec::Pathspecs<'_>,
+        relative: &[u8],
+    ) -> Result<Changes, Error> {
+        self.walk(Some(before), after, false, |path| {
+            let below = path.starts_with(relative);
+            let ancestor = relative
+                .strip_prefix(path)
+                .is_some_and(|rest| rest.starts_with(b"/"));
+            Ok((below, (below || ancestor) && specs.may_select_within(path)))
+        })
+    }
+
+    fn walk(
+        &mut self,
+        before: Option<ObjectId>,
+        after: ObjectId,
+        trees: bool,
+        select: impl Fn(&[u8]) -> Result<(bool, bool), Error>,
+    ) -> Result<Changes, Error> {
         let hash = after.kind();
         let mut changes = Changes::new();
         let mut pending = vec![(Vec::new(), before, Some(after))];
@@ -291,9 +322,8 @@ impl TreeChanges {
                 }
                 let path = [prefix.as_slice(), &name].concat();
                 validate_path(&path)?;
-                let leaf = specs.matches_in_tree(&path)?;
-                let allowed = leaf || specs.may_match_below(&path);
-                if !allowed {
+                let (leaf, descend) = select(&path)?;
+                if !leaf && !descend {
                     continue;
                 }
                 let [old, new] = pair.map(|row| {
@@ -322,7 +352,7 @@ impl TreeChanges {
                     row.filter(|(_, mode)| *mode == rgit_kernel::tree::TreeMode::Tree)
                         .map(|(id, _)| id)
                 });
-                if old != new {
+                if descend && old != new {
                     let mut path = path;
                     path.push(b'/');
                     pending.push((path, old, new));
@@ -1359,7 +1389,11 @@ impl Repository {
         };
         let use_bloom = bloom_keys.is_some();
 
-        let refs = self.inner.open_ref_view()?;
+        let refs = if revisions.iter().all(|r| *r == b"HEAD".as_slice()) {
+            self.inner.head_view()?
+        } else {
+            self.inner.open_ref_view()?
+        };
         let resolve_pos = |raw: &[u8]| -> Result<Option<u32>, Error> {
             let name = if raw.is_empty() {
                 b"HEAD".as_slice()
@@ -2273,9 +2307,8 @@ pub(crate) fn render_history_diff(
                 });
             }
             HistoryDiff::Patch | HistoryDiff::Stat | HistoryDiff::StatPatch => {
-                let mut version = |entry: &IndexEntry| diff_blob(objects, entry);
-                let old = row.before.as_ref().map(&mut version).transpose()?;
-                let new = row.after.as_ref().map(&mut version).transpose()?;
+                let (old, new) =
+                    crate::diff::diff_blob_pair(objects, row.before.as_ref(), row.after.as_ref())?;
                 if matches!(style, HistoryDiff::Stat | HistoryDiff::StatPatch) {
                     let mut stat = file_stat(path.clone(), old.as_ref(), new.as_ref());
                     stat.from = rename.map(|r| r.from.clone());

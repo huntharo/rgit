@@ -911,7 +911,32 @@ impl InspectionObjects {
         Ok(self.read(id)?.0)
     }
 
+    /// A size hint for overlapping a substantial loose read with the other
+    /// side of a diff. The worker still opens and verifies the object normally.
+    pub(crate) fn large_loose(&mut self, id: ObjectId) -> Option<Anchor> {
+        if self.fanout_absent(&id)
+            || self
+                .loose_blooms
+                .as_ref()
+                .is_some_and(|b| !b.may_contain(id.oid()))
+            || self.is_replaced(id).ok()?
+        {
+            return None;
+        }
+        let path = crate::write::object::loose_rel(&id).ok()?;
+        let meta = self.objects.lstat(&path).ok()??;
+        (meta.len >= 512 * 1024).then(|| self.objects.clone())
+    }
+
     pub(crate) fn read(&mut self, id: ObjectId) -> Result<(ObjectKind, Vec<u8>), Error> {
+        let result = self.read_object(id)?;
+        if result.0 == ObjectKind::Tree {
+            crate::status::record_tree_read();
+        }
+        Ok(result)
+    }
+
+    fn read_object(&mut self, id: ObjectId) -> Result<(ObjectKind, Vec<u8>), Error> {
         if id.is_empty_tree() {
             return Ok((ObjectKind::Tree, Vec::new()));
         }

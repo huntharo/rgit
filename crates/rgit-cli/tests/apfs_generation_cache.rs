@@ -349,6 +349,11 @@ with mapped(os.O_RDONLY, 1):
         for args, expected in [(status, b" M tracked\0"), (diff, b"tracked\0"),
                                (head, b"tracked\0")]:
             run(args, expected)
+        # Disabling the baseline must not disable the live guard.
+        config("rgit.apfsGenCache", "off")
+        run(status, b" M tracked\0")
+        run(diff, b"tracked\0")
+        config("--unset", "rgit.apfsGenCache")
         # A plain Git index also detects the live edit.
         cache.unlink()
         run(status, b" M tracked\0")

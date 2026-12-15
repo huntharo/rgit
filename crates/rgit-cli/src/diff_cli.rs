@@ -361,6 +361,9 @@ impl DiffArgs {
             .map(os_bytes)
             .transpose()?;
         let mut request = DiffRequest {
+            dirstat_changes: dirstat
+                .as_ref()
+                .is_some_and(|d| d.mode == DirstatMode::Changes),
             relative: b"",
             pickaxe: rgit_core::history_filter::PickaxeOptions {
                 needle: self
