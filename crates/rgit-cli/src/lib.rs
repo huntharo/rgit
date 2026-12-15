@@ -640,14 +640,24 @@ struct CommitOptions {
 }
 
 #[derive(Args)]
-struct HistoryEditArgs {
-    operation: Option<String>,
-    revision: Option<OsString>,
+pub(crate) struct HistoryEditArgs {
+    pub(crate) operation: Option<String>,
+    pub(crate) revision: Option<OsString>,
     #[arg(long)]
-    dry_run: bool,
-    #[arg(long, value_parser = ["head"])]
-    update_refs: Option<String>,
-    path: Option<OsString>,
+    pub(crate) dry_run: bool,
+    #[arg(
+        long = "ref-action",
+        alias = "update-refs",
+        value_parser = ["head", "branches"]
+    )]
+    pub(crate) ref_action: Option<String>,
+    #[arg(short = 'm', long = "message", value_name = "MSG")]
+    pub(crate) messages: Vec<OsString>,
+    #[arg(long = "hunks", alias = "hunk", value_name = "SPEC")]
+    pub(crate) hunks: Option<String>,
+    #[arg(short = 'y', long = "yes", alias = "no-prompt")]
+    pub(crate) yes: bool,
+    pub(crate) paths: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -2605,65 +2615,7 @@ fn run_command(
             );
         }
         Command::Workflow(WorkflowCommand::History(args)) => {
-            use rgit_core::write::HistoryEdit;
-            let edit = match (args.operation.as_deref(), args.path.as_deref()) {
-                (None, _) => {
-                    writeln!(err, "error: need a subcommand")?;
-                    return Ok(129);
-                }
-                (Some(other), _) if !matches!(other, "reword" | "drop" | "split" | "fixup") => {
-                    writeln!(err, "error: unknown subcommand: `{other}'")?;
-                    return Ok(129);
-                }
-                (Some("drop"), None) => HistoryEdit::Drop,
-                (Some("fixup"), None) => HistoryEdit::Fixup,
-                (Some("reword"), None) => HistoryEdit::Reword,
-                (Some("split"), Some(path)) => {
-                    write!(
-                        err,
-                        "Split out {} as a separate commit [y/N]? ",
-                        path.to_string_lossy()
-                    )?;
-                    err.flush()?;
-                    let mut answer = String::new();
-                    io::BufRead::read_line(&mut runner::stdin(), &mut answer)?;
-                    if !matches!(answer.trim(), "y" | "Y" | "a") {
-                        return Ok(255);
-                    }
-                    HistoryEdit::Split(os_bytes(path)?.as_ref())
-                }
-                _ => {
-                    writeln!(
-                        err,
-                        "usage: rgit history (drop|fixup|reword) <commit> | split <commit> -- <path>"
-                    )?;
-                    return Ok(129);
-                }
-            };
-            let revision = args
-                .revision
-                .as_deref()
-                .ok_or("history requires a commit")?;
-            let settings = external_git::settings(&directory, Some(&repo), overrides)?;
-            let launcher = external_git::RebaseLauncher {
-                repo: &repo,
-                settings: &settings,
-                overrides,
-            };
-            let request = integration_request(&repo, &[])?;
-            let (name, new, old) = repo.edit_history(
-                os_bytes(revision)?.as_ref(),
-                edit,
-                &request,
-                &launcher,
-                args.dry_run,
-            )?;
-            if args.dry_run {
-                out.write_all(b"update ")?;
-                out.write_all(&name)?;
-                writeln!(out, " {new} {old}")?;
-            }
-            return Ok(0);
+            return history_cli::run_edit(out, err, &repo, &args, &directory, overrides);
         }
         Command::Workflow(WorkflowCommand::Rebase(args)) => {
             let request = integration_request(&repo, &[])?;

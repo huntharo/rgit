@@ -384,3 +384,167 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
     }
     Ok(Some(0))
 }
+
+fn format_message(parts: &[OsString]) -> Result<Option<Vec<u8>>> {
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let mut joined = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            joined.push(b'\n');
+        }
+        joined.extend_from_slice(os_bytes(part)?.as_ref());
+        if !joined.ends_with(b"\n") {
+            joined.push(b'\n');
+        }
+    }
+    Ok(Some(joined))
+}
+
+fn format_single_message(part: &OsString) -> Result<Vec<u8>> {
+    let mut msg = os_bytes(part)?.to_vec();
+    if !msg.ends_with(b"\n") {
+        msg.push(b'\n');
+    }
+    Ok(msg)
+}
+
+pub(crate) fn run_edit(
+    out: &mut impl Write,
+    err: &mut impl Write,
+    repo: &Repository,
+    args: &crate::HistoryEditArgs,
+    directory: &Path,
+    overrides: &[OsString],
+) -> Result<u8> {
+    use rgit_core::write::HistoryEdit;
+    let Some(op) = args.operation.as_deref() else {
+        writeln!(err, "error: need a subcommand")?;
+        return Ok(129);
+    };
+    if !matches!(op, "reword" | "drop" | "split" | "fixup" | "squash") {
+        writeln!(err, "error: unknown subcommand: `{op}'")?;
+        return Ok(129);
+    }
+    let joined_msg = format_message(&args.messages)?;
+    let mut split_paths = Vec::<Vec<u8>>::new();
+    let mut split_first_msg = None;
+    let mut split_second_msg = None;
+
+    let edit = match op {
+        "drop" => {
+            if !args.paths.is_empty() || args.hunks.is_some() || !args.messages.is_empty() {
+                writeln!(err, "usage: rgit history drop <commit>")?;
+                return Ok(129);
+            }
+            HistoryEdit::Drop
+        }
+        "fixup" => {
+            if !args.paths.is_empty() || args.hunks.is_some() || !args.messages.is_empty() {
+                writeln!(err, "usage: rgit history fixup <commit>")?;
+                return Ok(129);
+            }
+            HistoryEdit::Fixup
+        }
+        "reword" => {
+            if !args.paths.is_empty() || args.hunks.is_some() {
+                writeln!(err, "usage: rgit history reword <commit> [-m <msg>]")?;
+                return Ok(129);
+            }
+            match joined_msg.as_deref() {
+                Some(msg) => HistoryEdit::RewordWithMessage(msg),
+                None => HistoryEdit::Reword,
+            }
+        }
+        "squash" => {
+            if !args.paths.is_empty() || args.hunks.is_some() {
+                writeln!(
+                    err,
+                    "usage: rgit history squash <commit> [--ref-action=branches|head] [-m <msg>]"
+                )?;
+                return Ok(129);
+            }
+            HistoryEdit::Squash {
+                message: joined_msg.as_deref(),
+            }
+        }
+        "split" => {
+            if args.paths.is_empty() && args.hunks.is_none() {
+                writeln!(
+                    err,
+                    "usage: rgit history split <commit> [--hunks <spec>] [-m <msg>...] [-- <path>...]"
+                )?;
+                return Ok(129);
+            }
+            if args.messages.len() > 2 {
+                writeln!(err, "error: history split accepts at most two -m messages")?;
+                return Ok(129);
+            }
+            let interactive_single = args.paths.len() == 1
+                && args.hunks.is_none()
+                && args.messages.is_empty()
+                && !args.yes;
+            if interactive_single {
+                let path = &args.paths[0];
+                write!(
+                    err,
+                    "Split out {} as a separate commit [y/N]? ",
+                    path.to_string_lossy()
+                )?;
+                err.flush()?;
+                let mut answer = String::new();
+                std::io::BufRead::read_line(&mut crate::runner::stdin(), &mut answer)?;
+                if !matches!(answer.trim(), "y" | "Y" | "a") {
+                    return Ok(255);
+                }
+                HistoryEdit::Split(os_bytes(path)?.as_ref())
+            } else {
+                for path in &args.paths {
+                    split_paths.push(os_bytes(path)?.to_vec());
+                }
+                if let Some(first) = args.messages.first() {
+                    split_first_msg = Some(format_single_message(first)?);
+                }
+                if let Some(second) = args.messages.get(1) {
+                    split_second_msg = Some(format_single_message(second)?);
+                }
+                HistoryEdit::SplitSpec {
+                    paths: &split_paths,
+                    hunks: args.hunks.as_deref(),
+                    first_message: split_first_msg.as_deref(),
+                    second_message: split_second_msg.as_deref(),
+                }
+            }
+        }
+        _ => unreachable!(),
+    };
+    let revision = args
+        .revision
+        .as_deref()
+        .ok_or("history requires a commit")?;
+    let settings = crate::external_git::settings(directory, Some(repo), overrides)?;
+    let launcher = crate::external_git::RebaseLauncher {
+        repo,
+        settings: &settings,
+        overrides,
+    };
+    let request = crate::integration_request(repo, &[])?;
+    let update_branches = args.ref_action.as_deref() == Some("branches");
+    let updates = repo.edit_history_refs(
+        os_bytes(revision)?.as_ref(),
+        edit,
+        update_branches,
+        &request,
+        &launcher,
+        args.dry_run,
+    )?;
+    if args.dry_run {
+        for (name, new, old) in updates {
+            out.write_all(b"update ")?;
+            out.write_all(&name)?;
+            writeln!(out, " {new} {old}")?;
+        }
+    }
+    Ok(0)
+}

@@ -541,7 +541,7 @@ impl LocalRepository {
                 let (base, staged, chosen) =
                     (old_tree.get(path), source.get(path), target.get(path));
                 if base != chosen && staged != chosen {
-                    if staged != base {
+                    if staged != base && !options.merge {
                         return Err(WorkflowError::ChangedPath(path.clone()).into());
                     }
                     updates.insert(path.clone());
@@ -574,20 +574,41 @@ impl LocalRepository {
             overwrite_ignored,
             &db,
         )?;
+        let mut journal_target = None;
         if options.merge {
-            let conflicts =
-                checkout.merge_local(self, &source, &target, &paths, &db, &destination.label)?;
+            let conflicts = checkout.merge_local(
+                self,
+                &old_tree,
+                &source,
+                &target,
+                &paths,
+                &db,
+                &destination.label,
+            )?;
             if !conflicts.is_empty() {
                 next.retain(|entry| !conflicts.contains_key(entry.path));
+                let mut jt = target.clone();
+                let mut jt_modified = false;
                 for path in &paths {
                     if let Some(stages) = conflicts.get(path) {
                         for (stage, leaf) in (1..=3).zip(stages) {
-                            next.push(Entry {
-                                stage,
-                                ..entry(path, *leaf)
-                            });
+                            if let Some(leaf) = leaf {
+                                next.push(Entry {
+                                    stage,
+                                    ..entry(path, *leaf)
+                                });
+                            }
+                        }
+                        if !target.contains_key(path)
+                            && let Some(local_leaf) = stages[2]
+                        {
+                            jt.insert(path.clone(), local_leaf);
+                            jt_modified = true;
                         }
                     }
+                }
+                if jt_modified {
+                    journal_target = Some(jt);
                 }
                 next.sort_unstable_by_key(|entry| (entry.path, entry.stage));
             }
@@ -673,7 +694,7 @@ impl LocalRepository {
                     self,
                     (!detached_same).then_some((&old, old_id, &destination, message.as_slice())),
                     &paths,
-                    (&target, &checkout),
+                    (journal_target.as_ref().unwrap_or(&target), &checkout),
                     &snapshot,
                     Some(&bytes),
                 )?;

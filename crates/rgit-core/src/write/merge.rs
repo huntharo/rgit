@@ -656,10 +656,37 @@ impl Repository {
             )?;
         }
         let (head, old) = history.start()?;
-        let todo = revisions
-            .iter()
-            .map(|name| history.local.resolve_commit(name))
-            .collect::<Result<Vec<_>, _>>()?;
+        let has_range = revisions.iter().any(|rev| {
+            rev.starts_with(b"^")
+                || rev.windows(2).any(|w| w == b"..")
+                || rev.ends_with(b"^!")
+                || rev.ends_with(b"^@")
+                || rev.ends_with(b"^-")
+        });
+        let todo = if has_range {
+            let bstrs: Vec<&crate::BStr> = revisions.iter().map(|r| crate::BStr::new(*r)).collect();
+            let walk = crate::rev_list::RevListOptions {
+                order: crate::rev_list::Order::Topo,
+                reverse: kind == HistoryKind::CherryPick,
+                ..Default::default()
+            };
+            let list = self.rev_list(&bstrs, &walk, crate::GraphLimits::default())?;
+            if list.commits.is_empty() {
+                return Err(Error::UnsupportedHistory("empty commit set passed"));
+            }
+            if list.commits.len() > 10_000 {
+                return Err(WorkflowError::Limit("replay commits").into());
+            }
+            list.commits
+                .into_iter()
+                .map(|entry| entry.id.oid())
+                .collect()
+        } else {
+            revisions
+                .iter()
+                .map(|name| history.local.resolve_commit(name))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         for &commit in &todo {
             replay_change(&history.db, kind, commit, options.mainline)?;
         }
@@ -1546,9 +1573,19 @@ impl<'a> History<'a> {
                                 return Err(Error::UnsupportedHistory("duplicate rebase label"));
                             }
                         }
-                        Control::Reset(label) | Control::Merge { label, .. } => {
+                        Control::Reset(label) => {
                             if !labels.contains(label) {
                                 return Err(Error::UnsupportedHistory("unknown rebase label"));
+                            }
+                        }
+                        Control::Merge {
+                            labels: merge_labels,
+                            ..
+                        } => {
+                            for label in merge_labels {
+                                if !labels.contains(label) {
+                                    return Err(Error::UnsupportedHistory("unknown rebase label"));
+                                }
                             }
                         }
                         Control::Exec(command) => self.runner()?.validate_exec(command)?,
@@ -1925,10 +1962,16 @@ impl<'a> History<'a> {
             || self.repo.integration_bases(ancestor.into(), tip.into())? == [ancestor.into()])
     }
 
-    fn octopus_plan(&self, state: &State, ours: &Tree) -> Result<IntegrationPlan, Error> {
+    fn octopus_plan(
+        &self,
+        state: &State,
+        ours: &Tree,
+        merge_heads: &[Oid],
+        theirs_label: &[u8],
+    ) -> Result<IntegrationPlan, Error> {
         let mut merged = IntegrationPlan::clean(ours.clone());
         let mut tips = vec![state.current];
-        for &tip in &state.todo {
+        for &tip in merge_heads {
             let mut best = None;
             for &parent in &tips {
                 for base in self.repo.integration_bases(parent.into(), tip.into())? {
@@ -1954,7 +1997,7 @@ impl<'a> History<'a> {
                 &self.local.tree(best)?,
                 &merged.worktree,
                 &self.local.tree(Some(tip))?,
-                (&label, &state.label),
+                (&label, theirs_label),
                 Some(&merged.blobs),
                 state.strategy,
             )?;
@@ -1996,7 +2039,7 @@ impl<'a> History<'a> {
             self.clean_external_merge(&previous)?;
         }
         let deferred =
-            self.stop_before_commit && plan.second.is_some() && plan.plan.stages.is_empty();
+            self.stop_before_commit && !plan.merge_heads.is_empty() && plan.plan.stages.is_empty();
         self.install(state, plan, true)?;
         if deferred {
             return Ok(HistoryOutcome::Paused);
@@ -2149,7 +2192,8 @@ impl<'a> History<'a> {
             return Err(WorkflowError::ChangedPath(b"index".to_vec()).into());
         }
         let target = match state.control() {
-            Some(Control::Reset(label) | Control::Merge { label, .. }) => state.label_id(label)?,
+            Some(Control::Reset(label)) => state.label_id(label)?,
+            Some(Control::Merge { labels, .. }) => state.label_id(&labels[0])?,
             Some(Control::Break | Control::Exec(_) | Control::Label(_) | Control::UpdateRef(_))
             | None => state.todo[state.position],
         };
@@ -2173,122 +2217,156 @@ impl<'a> History<'a> {
             || reuse_pick
             || (state.kind == HistoryKind::Rebase && state.position == 0)
             || matches!(state.control(), Some(Control::Reset(_)));
-        let (plan, request, second) = if state.kind == HistoryKind::Merge && state.ours_strategy {
-            let mut request = self.request.clone();
-            request.message = state.message.clone();
-            (
-                IntegrationPlan::clean(ours.clone()),
-                Some(request),
-                Some(target),
-            )
-        } else if state.kind == HistoryKind::Merge && state.todo.len() > 1 {
-            let mut request = self.request.clone();
-            request.message = state.message.clone();
-            (
-                self.octopus_plan(state, &ours)?,
-                Some(request),
-                Some(target),
-            )
-        } else if moving {
-            (
-                IntegrationPlan::clean(self.local.tree(Some(target))?),
-                if state.replaying_root() && !reuse_pick {
-                    let change = replay_change(&self.db, state.kind, target, state.mainline)?;
-                    Some(self.replay_request(state, change)?)
-                } else {
-                    None
-                },
-                None,
-            )
-        } else {
-            let (base, theirs, request, second) = if state.kind == HistoryKind::Merge {
+        let (plan, request, merge_heads) =
+            if state.kind == HistoryKind::Merge && state.ours_strategy {
                 let mut request = self.request.clone();
                 request.message = state.message.clone();
-                (None, Some(target), request, Some(target))
+                (
+                    IntegrationPlan::clean(ours.clone()),
+                    Some(request),
+                    state.todo.clone(),
+                )
+            } else if state.kind == HistoryKind::Merge && state.todo.len() > 1 {
+                let mut request = self.request.clone();
+                request.message = state.message.clone();
+                (
+                    self.octopus_plan(state, &ours, &state.todo, &state.label)?,
+                    Some(request),
+                    state.todo.clone(),
+                )
             } else if let Some(Control::Merge {
-                label,
+                labels,
                 original,
                 edit,
             }) = state.control()
+                && labels.len() > 1
             {
+                let mut heads = Vec::with_capacity(labels.len());
+                for label in labels {
+                    heads.push(state.label_id(label)?);
+                }
                 let mut request = self.request.clone();
                 request.message = if let Some(original) = original {
                     let original = read_commit(&self.db, *original)?;
                     request.author = commit_author(&original.data)?;
                     commit_message(&original.data).to_vec()
                 } else {
-                    [b"Merge ".as_slice(), label, b"\n"].concat()
+                    [b"Merge ".as_slice(), &labels.join(&b' '), b"\n"].concat()
                 };
                 if *edit {
                     request.message = self.edited_message(&request.message)?;
                 }
-                (None, Some(target), request, Some(target))
+                let joined_label = labels.join(&b' ');
+                (
+                    self.octopus_plan(state, &ours, &heads, &joined_label)?,
+                    Some(request),
+                    heads,
+                )
+            } else if moving {
+                (
+                    IntegrationPlan::clean(self.local.tree(Some(target))?),
+                    if state.replaying_root() && !reuse_pick {
+                        let change = replay_change(&self.db, state.kind, target, state.mainline)?;
+                        Some(self.replay_request(state, change)?)
+                    } else {
+                        None
+                    },
+                    Vec::new(),
+                )
             } else {
-                let change = replay_change(&self.db, state.kind, target, state.mainline)?;
-                let (base, theirs) = (change.base, change.theirs);
-                (base, theirs, self.replay_request(state, change)?, None)
-            };
-            let (base, base_label, mut pending) = if second.is_some() {
-                self.base(state.current, target)?
-            } else {
-                let label = if state.kind == HistoryKind::Revert {
-                    replay_label(&self.db, HistoryKind::CherryPick, target)?
+                let (base, theirs, request, merge_heads) = if state.kind == HistoryKind::Merge {
+                    let mut request = self.request.clone();
+                    request.message = state.message.clone();
+                    (None, Some(target), request, vec![target])
+                } else if let Some(Control::Merge {
+                    labels,
+                    original,
+                    edit,
+                }) = state.control()
+                {
+                    let mut request = self.request.clone();
+                    request.message = if let Some(original) = original {
+                        let original = read_commit(&self.db, *original)?;
+                        request.author = commit_author(&original.data)?;
+                        commit_message(&original.data).to_vec()
+                    } else {
+                        [b"Merge ".as_slice(), &labels[0], b"\n"].concat()
+                    };
+                    if *edit {
+                        request.message = self.edited_message(&request.message)?;
+                    }
+                    (None, Some(target), request, vec![target])
                 } else {
-                    [
-                        b"parent of ".as_slice(),
-                        &replay_label(&self.db, HistoryKind::CherryPick, target)?,
-                    ]
-                    .concat()
+                    let change = replay_change(&self.db, state.kind, target, state.mainline)?;
+                    let (base, theirs) = (change.base, change.theirs);
+                    (
+                        base,
+                        theirs,
+                        self.replay_request(state, change)?,
+                        Vec::new(),
+                    )
                 };
-                (self.local.tree(base)?, label, Blobs::new())
-            };
-            let mut theirs = self.local.tree(theirs)?;
-            if state.rebase.fix_whitespace {
-                self.fix_whitespace(target, &base, &mut theirs, &mut pending)?;
-            }
-            let (base, theirs) = if let Some(prefix) = &self.subtree {
-                align_subtree(prefix, &ours, base, theirs)
-            } else if !state.rebase.subtree.is_empty() && second.is_none() {
-                let prefix = &state.rebase.subtree;
-                let shift = |tree: Tree| -> Tree {
-                    tree.into_iter()
-                        .map(|(name, leaf)| (join(prefix, &name), leaf))
-                        .collect()
+                let (base, base_label, mut pending) = if !merge_heads.is_empty() {
+                    self.base(state.current, target)?
+                } else {
+                    let label = if state.kind == HistoryKind::Revert {
+                        replay_label(&self.db, HistoryKind::CherryPick, target)?
+                    } else {
+                        [
+                            b"parent of ".as_slice(),
+                            &replay_label(&self.db, HistoryKind::CherryPick, target)?,
+                        ]
+                        .concat()
+                    };
+                    (self.local.tree(base)?, label, Blobs::new())
                 };
-                (shift(base), shift(theirs))
-            } else {
-                (base, theirs)
-            };
-            let theirs_label = if state.kind == HistoryKind::Merge {
-                state.label.clone()
-            } else if let Some(Control::Merge { label, .. }) = state.control() {
-                label.clone()
-            } else {
-                replay_label(&self.db, state.kind, target)?
-            };
-            let mut plan = IntegrationPlan::build(
-                self,
-                &base,
-                &ours,
-                &theirs,
-                (&base_label, &theirs_label),
-                (!pending.is_empty()).then_some(&pending),
-                state.strategy,
-            )?;
-            if state.rebase.fix_whitespace {
-                plan.blobs.append(&mut pending);
-            }
-            // Only a final conflict can reference a virtual base blob.
-            // The final worktree contains side entries or newly merged data.
-            if !pending.is_empty() {
-                for base in plan.stages.values().filter_map(|stages| stages.base) {
-                    if let Some(data) = pending.remove(&base.oid) {
-                        plan.blobs.insert(base.oid, data);
+                let mut theirs = self.local.tree(theirs)?;
+                if state.rebase.fix_whitespace {
+                    self.fix_whitespace(target, &base, &mut theirs, &mut pending)?;
+                }
+                let (base, theirs) = if let Some(prefix) = &self.subtree {
+                    align_subtree(prefix, &ours, base, theirs)
+                } else if !state.rebase.subtree.is_empty() && merge_heads.is_empty() {
+                    let prefix = &state.rebase.subtree;
+                    let shift = |tree: Tree| -> Tree {
+                        tree.into_iter()
+                            .map(|(name, leaf)| (join(prefix, &name), leaf))
+                            .collect()
+                    };
+                    (shift(base), shift(theirs))
+                } else {
+                    (base, theirs)
+                };
+                let theirs_label = if state.kind == HistoryKind::Merge {
+                    state.label.clone()
+                } else if let Some(Control::Merge { labels, .. }) = state.control() {
+                    labels[0].clone()
+                } else {
+                    replay_label(&self.db, state.kind, target)?
+                };
+                let mut plan = IntegrationPlan::build(
+                    self,
+                    &base,
+                    &ours,
+                    &theirs,
+                    (&base_label, &theirs_label),
+                    (!pending.is_empty()).then_some(&pending),
+                    state.strategy,
+                )?;
+                if state.rebase.fix_whitespace {
+                    plan.blobs.append(&mut pending);
+                }
+                // Only a final conflict can reference a virtual base blob.
+                // The final worktree contains side entries or newly merged data.
+                if !pending.is_empty() {
+                    for base in plan.stages.values().filter_map(|stages| stages.base) {
+                        if let Some(data) = pending.remove(&base.oid) {
+                            plan.blobs.insert(base.oid, data);
+                        }
                     }
                 }
-            }
-            (plan, Some(request), second)
-        };
+                (plan, Some(request), merge_heads)
+            };
         let mut paths = changed_paths(&ours, &plan.worktree);
         // Only the index carries unrelated staged changes. The checkout
         // delta, journal tree and published commit stay HEAD -> target.
@@ -2380,7 +2458,7 @@ impl<'a> History<'a> {
             plan,
             target,
             request,
-            second,
+            merge_heads,
         })
     }
 
@@ -2495,12 +2573,12 @@ impl<'a> History<'a> {
             plan,
             target,
             mut request,
-            second,
+            merge_heads,
         } = prepared;
         let conflict = !plan.stages.is_empty();
         let squash = state.squash;
-        let deferred = self.stop_before_commit && second.is_some();
-        let automatic = !conflict && !squash && !deferred && second.is_some();
+        let deferred = self.stop_before_commit && !merge_heads.is_empty();
+        let automatic = !conflict && !squash && !deferred && !merge_heads.is_empty();
         if automatic
             && self.merge_signoff
             && let Some(commit) = &mut request
@@ -2566,7 +2644,7 @@ impl<'a> History<'a> {
             None
         } else if let Some(request) = &request {
             let empty = worktree == tree_id(&self.db, state.current)?
-                && second.is_none()
+                && merge_heads.is_empty()
                 && !matches!(
                     state.action(state.position),
                     ReplayAction::Squash
@@ -2583,7 +2661,7 @@ impl<'a> History<'a> {
             } {
                 EmptyChoice::Drop => Some(state.current),
                 EmptyChoice::Keep => Some(
-                    self.write_commit(state, worktree, second, request)?
+                    self.write_commit(state, worktree, &merge_heads, request)?
                         .id
                         .oid(),
                 ),
@@ -2909,16 +2987,21 @@ impl<'a> History<'a> {
             request.message = read(&self.local.git, MESSAGE, LIMIT)?
                 .ok_or(WorkflowError::Malformed("MERGE_MSG"))?;
         }
-        let second = if let Some(Control::Merge {
-            label, original, ..
+        let merge_heads = if let Some(Control::Merge {
+            labels, original, ..
         }) = state.control()
         {
             if let Some(original) = original {
                 request.author = commit_author(&read_commit(&self.db, *original)?.data)?;
             }
-            Some(state.label_id(label)?)
+            labels
+                .iter()
+                .map(|label| state.label_id(label))
+                .collect::<Result<Vec<_>, _>>()?
+        } else if state.kind == HistoryKind::Merge {
+            state.todo.clone()
         } else {
-            (state.kind == HistoryKind::Merge).then(|| state.todo[state.position])
+            Vec::new()
         };
         for leaf in tree.values() {
             if leaf.mode != 0o160000 {
@@ -2934,7 +3017,7 @@ impl<'a> History<'a> {
         {
             return Err(Error::NothingToCommit);
         }
-        let (data, parent) = self.prepare_commit(state, plan.root.oid(), second, &request)?;
+        let (data, parent) = self.prepare_commit(state, plan.root.oid(), &merge_heads, &request)?;
         let mut data = data;
         if let Some(signer) = signer {
             signer.sign_commit(self.local.hash(), &mut data)?;
@@ -2984,10 +3067,10 @@ impl<'a> History<'a> {
         &self,
         state: &State,
         tree: Oid,
-        second: Option<Oid>,
+        merge_heads: &[Oid],
         request: &CommitRequest,
     ) -> Result<CommitOutcome, Error> {
-        let (data, parent) = self.prepare_commit(state, tree, second, request)?;
+        let (data, parent) = self.prepare_commit(state, tree, merge_heads, request)?;
         self.install_commit(state, tree, parent, &data)
     }
 
@@ -2995,7 +3078,7 @@ impl<'a> History<'a> {
         &self,
         state: &State,
         tree: Oid,
-        second: Option<Oid>,
+        merge_heads: &[Oid],
         request: &CommitRequest,
     ) -> Result<(Vec<u8>, Option<Oid>), Error> {
         let parent = if state.replaying_root() {
@@ -3006,13 +3089,13 @@ impl<'a> History<'a> {
             single_parent(&self.db, state.current)?
         };
         let mut data = [b"tree ".as_slice(), &direct(tree)?].concat();
-        let merge_heads = if state.kind == HistoryKind::Merge && second.is_some() {
+        let merge_heads = if state.kind == HistoryKind::Merge && !merge_heads.is_empty() {
             state.todo.as_slice()
         } else {
-            second.as_slice()
+            merge_heads
         };
         let mut first = parent;
-        if merge_heads.len() > 1 && !state.no_fast_forward {
+        if state.kind == HistoryKind::Merge && merge_heads.len() > 1 && !state.no_fast_forward {
             for &head in merge_heads {
                 if self.is_ancestor(state.current, head)? {
                     first = None;
@@ -3744,7 +3827,7 @@ struct Prepared {
     plan: IntegrationPlan,
     target: Oid,
     request: Option<CommitRequest>,
-    second: Option<Oid>,
+    merge_heads: Vec<Oid>,
 }
 
 struct IntegrationPlan {

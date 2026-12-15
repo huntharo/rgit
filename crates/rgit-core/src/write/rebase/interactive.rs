@@ -49,7 +49,7 @@ pub(in crate::write) enum Control {
     Reset(Vec<u8>),
     UpdateRef(Vec<u8>),
     Merge {
-        label: Vec<u8>,
+        labels: Vec<Vec<u8>>,
         original: Option<Oid>,
         edit: bool,
     },
@@ -76,7 +76,7 @@ impl Control {
                 out.extend_from_slice(name);
             }
             Self::Merge {
-                label,
+                labels,
                 original,
                 edit,
             } => {
@@ -86,7 +86,12 @@ impl Control {
                     out.extend_from_slice(&original.to_hex()?);
                     out.push(b' ');
                 }
-                out.extend_from_slice(label);
+                for (index, label) in labels.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b' ');
+                    }
+                    out.extend_from_slice(label);
+                }
             }
         }
         Ok(())
@@ -149,18 +154,26 @@ fn parse_line<'a>(
             Control::UpdateRef(arg.to_vec())
         }
         b"m" | b"merge" => {
-            let (label_arg, tail, original, edit) = if matches!(arg, b"-c" | b"-C") {
+            let (mut tail, original, edit) = if matches!(arg, b"-c" | b"-C") {
                 let (original, rest) = word(rest);
-                let (label, tail) = word(rest);
-                (label, tail, Some(resolve(original)?), arg == b"-c")
+                (rest, Some(resolve(original)?), arg == b"-c")
             } else {
-                (arg, rest, None, false)
+                (raw, None, false)
             };
-            if !tail.is_empty() && !tail.starts_with(b"#") {
+            let mut labels = Vec::new();
+            while !tail.is_empty() && !tail.starts_with(b"#") {
+                let (item, next) = word(tail);
+                labels.push(label(item)?);
+                if labels.len() > crate::write::merge::MAX_MERGE_HEADS {
+                    return Err(invalid());
+                }
+                tail = next;
+            }
+            if labels.is_empty() {
                 return Err(invalid());
             }
             Control::Merge {
-                label: label(label_arg)?,
+                labels,
                 original,
                 edit,
             }

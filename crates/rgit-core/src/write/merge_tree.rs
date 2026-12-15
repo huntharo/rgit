@@ -112,7 +112,8 @@ impl Repository {
         }
     }
 
-    /// Compare a two-parent resolution with a fresh merge plan. Keep all
+    /// Compare a merge commit's recorded tree against a fresh in-memory
+    /// re-merge of its parents (including 3+ parent octopus merges). Keep all
     /// virtual trees and blobs in memory, even for recursive merge bases.
     pub fn remerge_patch(&self, id: ObjectId, paths: &[Vec<u8>]) -> Result<Option<Vec<u8>>, Error> {
         use crate::diff::{DiffChange, Version, render_classified};
@@ -127,13 +128,13 @@ impl Repository {
             });
         }
         let commit = Commit::parse(&bytes, self.object_hash())?;
-        let [left, right] = commit.parents.as_slice() else {
-            if commit.parents.len() > 2 {
-                return Err(Error::UnsupportedCapability("octopus remerge diff"));
-            }
+        if commit.parents.len() < 2 {
             return Ok(None);
-        };
-        let mut side = |parent: ObjectId| -> Result<_, Error> {
+        }
+        if commit.parents.len() > super::merge::MAX_MERGE_HEADS + 1 {
+            return Err(WorkflowError::Limit("remerge octopus parents").into());
+        }
+        let side = |objects: &mut InspectionObjects, parent: ObjectId| -> Result<_, Error> {
             let data = objects.read(parent)?.1;
             let commit = Commit::parse(&data, self.object_hash())?;
             let label = [
@@ -143,26 +144,88 @@ impl Repository {
                 b")",
             ]
             .concat();
-            Ok((snapshot(self, &mut objects, commit.tree)?, label))
+            Ok((snapshot(self, objects, commit.tree)?, label))
         };
-        let bases = self.integration_bases(*left, *right)?;
-        let (left, ours) = side(*left)?;
-        let (right, theirs) = side(*right)?;
-        let mut virtuals = VirtualBases::default();
-        let (base, label) = virtuals.fold(self, &mut objects, bases, 1)?;
-        let plan = self.plan_merge(
-            &mut objects,
-            MergeInputs {
-                base,
-                left,
-                right,
-                ours: BStr::new(&ours),
-                theirs: BStr::new(&theirs),
-                base_label: &label,
-                depth: 0,
-            },
-            virtuals.blobs,
-        )?;
+        let plan = if let [left_id, right_id] = commit.parents.as_slice() {
+            let bases = self.integration_bases(*left_id, *right_id)?;
+            let (left, ours) = side(&mut objects, *left_id)?;
+            let (right, theirs) = side(&mut objects, *right_id)?;
+            let mut virtuals = VirtualBases::default();
+            let (base, label) = virtuals.fold(self, &mut objects, bases, 1)?;
+            self.plan_merge(
+                &mut objects,
+                MergeInputs {
+                    base,
+                    left,
+                    right,
+                    ours: BStr::new(&ours),
+                    theirs: BStr::new(&theirs),
+                    base_label: &label,
+                    depth: 0,
+                },
+                virtuals.blobs,
+            )?
+        } else {
+            let first = commit.parents[0];
+            let (mut current_tree, ours_label) = side(&mut objects, first)?;
+            let mut tips = vec![first];
+            let mut blobs = Pending::new();
+            let mut all_messages = Vec::new();
+            let mut all_conflicts = BTreeMap::new();
+            for &right_id in &commit.parents[1..] {
+                let mut candidates = Vec::new();
+                for &parent in &tips {
+                    for base in self.integration_bases(parent, right_id)? {
+                        if !candidates.contains(&base) {
+                            candidates.push(base);
+                        }
+                    }
+                }
+                let mut best = Vec::new();
+                for &candidate in &candidates {
+                    let mut dominated = false;
+                    for &other in &candidates {
+                        if other != candidate
+                            && self.integration_bases(candidate, other)? == [candidate]
+                        {
+                            dominated = true;
+                            break;
+                        }
+                    }
+                    if !dominated {
+                        best.push(candidate);
+                    }
+                }
+                let mut virtuals = VirtualBases::default();
+                let (base, base_label) = virtuals.fold(self, &mut objects, best, 1)?;
+                blobs.extend(virtuals.blobs);
+                let (right_tree, theirs_label) = side(&mut objects, right_id)?;
+                let step = self.plan_merge(
+                    &mut objects,
+                    MergeInputs {
+                        base,
+                        left: current_tree,
+                        right: right_tree,
+                        ours: BStr::new(&ours_label),
+                        theirs: BStr::new(&theirs_label),
+                        base_label: &base_label,
+                        depth: 0,
+                    },
+                    blobs,
+                )?;
+                current_tree = step.tree;
+                blobs = step.blobs;
+                all_conflicts.extend(step.conflicts);
+                all_messages.extend(step.messages);
+                tips.push(right_id);
+            }
+            MergePlan {
+                tree: current_tree,
+                conflicts: all_conflicts,
+                messages: all_messages,
+                blobs,
+            }
+        };
         let result = snapshot(self, &mut objects, commit.tree)?;
         let specs = crate::pathspec::Pathspecs::new(paths)?;
         let mut messages = BTreeMap::<_, Vec<u8>>::new();
