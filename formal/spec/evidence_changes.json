@@ -1,4 +1,20 @@
 {
+  "REQ-APFS-979": {
+    "revision_sha256": "a8bb0c169550819914580ada7fd307ba9acffa3e9e0c288766705b11db92e47d",
+    "reason": "PWR-792: Require live positive generations independently of whether a baseline exists."
+  },
+  "REQ-APFS-986": {
+    "revision_sha256": "f26f54e1e4fe361f0c608b28ecf5382f57b09ba93ec22d4bd078b9b060a0a4dc",
+    "reason": "PWR-792: Separate fresh-index leaf skips from reuse after a verified stat mismatch."
+  },
+  "REQ-APFS-990": {
+    "revision_sha256": "03d9740e8bebb0e34aafd0340cdcdc11f5877e04dbc044019193c8f32f16c7c2",
+    "reason": "PWR-792: Isolate generation invalidation after final unmap by disabling ctime checks."
+  },
+  "REQ-APFS-991": {
+    "revision_sha256": "105dbacd57cc45078a5a5dcdca163a5e3526a585285d5fcc462f26736e01bd44",
+    "reason": "PWR-792: Cover live writable mappings on a fresh index without a sidecar."
+  },
   "REQ-DAG-360": {
     "from": "RgitSpec.Queries.symmetric_range_excludes_common",
     "reason": "Compare revision results with independently computed ancestor sets.",
@@ -54,6 +70,18 @@
     "reason": "Exercise resolution and rebuild through real index commands.",
     "to": "crates/rgit-cli/tests/plumbing_and_reuc.rs::resolve_undo_records_interoperate_across_formats_and_index_versions"
   },
+  "REQ-IDX-971": {
+    "revision_sha256": "f00ebd488a75484431c1fd63b5e3fa18bc405623895572d87b3fc8a8ab7340c3",
+    "reason": "PWR-792: Apply Git stat checks by default and keep standard configuration coverage."
+  },
+  "REQ-IDX-972": {
+    "revision_sha256": "729663e0e0346f94cbeb6ceb1a98250bc112a5316ad01b42d3dc51a74a5c18ec",
+    "reason": "PWR-792: Require verification at the whole-second racy timestamp boundary by default."
+  },
+  "REQ-IDX-975": {
+    "revision_sha256": "9c07d2760cdef5638a04dd333e54305601c6fd0409b3565945d52cb03361c226",
+    "reason": "PWR-792: Exercise precise and full monitor replies under the ordinary status path."
+  },
   "REQ-MERGE-485": {
     "from": "RgitSpec.Merge.unedited_side_yields_other",
     "reason": "Compare strategy outcomes with Git on independently edited files.",
@@ -83,6 +111,42 @@
     "from": "RgitSpec.AlternatesAtomic.contributing_stores_are_bounded",
     "to": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::alternates_chain_nesting_cycles_and_syntax_match_git",
     "reason": "Traverse actual object-store chains through the depth boundary."
+  },
+  "REQ-PERF-780": {
+    "revision_sha256": "aca28b5688dcb493e4861b447b980d2c07053c5be5f212fece3fdf159d05ab9e",
+    "reason": "PWR-792: Measure directory reuse on racy rows that must read content."
+  },
+  "REQ-PERF-782": {
+    "revision_sha256": "20b20248b95b2b553090dbfc50230063edeffbaa91983723670af673fa093ce8",
+    "reason": "PWR-792: Check clean diff leaf skips and dirty-path detection under the default policy."
+  },
+  "REQ-PERF-783": {
+    "revision_sha256": "1066867e0b2e39044b837fe4a4d8af675baabfde8ffbc4db13268bfe2231c3e5",
+    "reason": "PWR-792: Exercise anchored fallback on stat mismatches with ctime checks disabled."
+  },
+  "REQ-PERF-784": {
+    "revision_sha256": "3d304598fbbb2802c2fb05ff814e9f4f4cebf9d3c4d4046efae8f915b7f307cd",
+    "reason": "PWR-792: Compare default and minimal stat checks to Git."
+  },
+  "REQ-PERF-810": {
+    "revision_sha256": "99c52c6d87c9ae4f57f794c8bd068cf8b68d4512d41ee406dac4ddbe778995ff",
+    "reason": "PWR-792: Run parallel parity checks under the standard Git stat policy."
+  },
+  "REQ-PERF-811": {
+    "revision_sha256": "150ac045af0c9a8bdefcb1735ec6b8815457abb424823513b610220971aa25f2",
+    "reason": "PWR-792: Force racy verification to measure single reads and bounded directory opens."
+  },
+  "REQ-PERF-813": {
+    "revision_sha256": "7df47c31a813057c85e7e3f36896fbc6e92fe59cd262aa17c25d4ed1bc07abbb",
+    "reason": "PWR-792: Exercise command-line precedence with the three Git stat settings."
+  },
+  "REQ-PERF-819": {
+    "revision_sha256": "1f7ec2691841f2c24c8c7695df1b2329deee0dc9f1d491f09095ce155bb609a9",
+    "reason": "PWR-792: Distinguish clean skips from racy same-size edits in both add paths."
+  },
+  "REQ-PERF-823": {
+    "revision_sha256": "c89a2ae55ce19ef777c2a1a4db925f9bc9adc84275809da9941d5bf500fd8d7c",
+    "reason": "PWR-792: Check parallel stat partitioning and fallback under the default policy."
   },
   "REQ-REFTABLE-007": {
     "from": "RgitSpec.RefMigration.source_selected_before_publish",

@@ -62,6 +62,9 @@ ID and statement and record the old theorem, new test and rationale under
 `from`, `to` and `reason` in `formal/spec/evidence_changes.json`. Review
 these entries as evidence reductions. They apply only to that exact
 proven-to-tested transition. No exemption permits dropping a tested row.
+For a deliberate revision of a tested contract, record the [exact one-way
+transition](../formal/spec/README.md) and its rationale. Review the statement
+and any in-file test rename together. All other evidence must stay unchanged.
 Use [the model bridge](../formal/spec/README.md) to compare bounded examples
 of path validation, DAG best bases, stage insertion and reftable behavior.
 
