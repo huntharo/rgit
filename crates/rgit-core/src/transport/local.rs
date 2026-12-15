@@ -310,7 +310,7 @@ impl SelectedPack {
         let mut blobs = BTreeSet::new();
         if let Some(rows) = bitmap {
             ids.extend(rows.into_iter().map(|(_, id)| id));
-        } else if known.is_empty() || boundaries.is_empty() {
+        } else if known.is_empty() || (boundaries.is_empty() && tags.is_empty()) {
             let excluded = super::push::have_closure(&mut reader, hash, known, cancel)?;
             let mut annotated = BTreeMap::<_, Vec<_>>::new();
             for tag in tags {
@@ -350,6 +350,8 @@ impl SelectedPack {
                 todo.extend(links.into_iter().map(|(id, kind)| (id, Some(kind))));
             }
         } else {
+            // With both haves and annotated tags, the caller's tag-aware
+            // walk must validate the active bitmap and carry the tags.
             return Ok(None);
         }
         if ids.len() > store::pack::MAX_PACK_OBJECTS {
