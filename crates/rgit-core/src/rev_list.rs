@@ -59,7 +59,11 @@ pub struct RevListOptions {
     pub boundary: bool,
     /// Report excluded parents of selected commits before the listing.
     pub objects_edge: bool,
+    /// Aggressively include explicit excluded tips and mark their trees negative.
+    pub objects_edge_aggressive: bool,
     pub filter: Option<ObjectFilter>,
+    /// Record objects omitted by `--filter` so the caller can print `~<oid>`.
+    pub filter_print_omitted: bool,
     pub missing: MissingAction,
     pub bisect: Option<BisectMode>,
     /// Include the bad tip and exclude good tips of an active bisection.
@@ -416,6 +420,8 @@ pub struct RevList {
     pub boundary: Vec<ObjectId>,
     /// Excluded parents of selected commits (`--objects-edge`).
     pub edges: Vec<ObjectId>,
+    /// Objects omitted by `--filter` when `--filter-print-omitted` is set.
+    pub omitted: Vec<ObjectId>,
     /// Objects found absent under `MissingAction::Print`.
     pub missing: Vec<ObjectId>,
 }
@@ -1319,6 +1325,7 @@ impl QueryWalk {
         self.objects.contains_local(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn list_objects(
         &mut self,
         pending: Vec<(ListedObject, bool)>,
@@ -1327,9 +1334,11 @@ impl QueryWalk {
         paths: &crate::pathspec::Pathspecs<'_>,
         options: &RevListOptions,
         absent: &mut Vec<ObjectId>,
+        mut omitted_out: Option<&mut Vec<ObjectId>>,
     ) -> Result<Vec<ListedObject>, Error> {
         let mut result = Vec::new();
         let mut depths = HashMap::<ObjectId, u64>::new();
+        let mut omitted_trees = HashSet::<ObjectId>::new();
         let mut stack = Vec::new();
         let max_depth = filter.and_then(|filter| filter.max_depth);
         let blob_limit = filter.and_then(|filter| filter.blob_limit);
@@ -1381,7 +1390,8 @@ impl QueryWalk {
                     });
                 }
                 let kind = item.kind;
-                let mut omit = !explicit && options.object_type.is_some_and(|k| k != kind);
+                let omit_by_type = !explicit && options.object_type.is_some_and(|k| k != kind);
+                let mut omit_by_filter = false;
                 match kind {
                     ObjectKind::Commit => {
                         return Err(store_corrupt("unexpected commit in object traversal"));
@@ -1424,10 +1434,19 @@ impl QueryWalk {
                         }
                     }
                     ObjectKind::Tree => {
-                        if let Some(limit) = max_depth {
-                            if depth >= limit && !explicit {
+                        let depth_omitted =
+                            max_depth.is_some_and(|limit| depth >= limit) && !explicit;
+                        if depth_omitted {
+                            if let Some(out) = omitted_out.as_deref_mut() {
+                                if !omitted_trees.insert(item.id) {
+                                    continue;
+                                }
+                                out.push(item.id);
+                                omit_by_filter = true;
+                            } else {
                                 continue;
                             }
+                        } else if max_depth.is_some() {
                             depths.insert(item.id, depth);
                         }
                         for entry in decode_tree(&data, self.hash)?.into_iter().rev() {
@@ -1439,10 +1458,23 @@ impl QueryWalk {
                                 }
                             };
                             let child_depth = depth + 1;
-                            if max_depth.is_some_and(|limit| child_depth >= limit)
-                                || blob_limit == Some(0) && entry.mode != TreeMode::Tree
-                            {
-                                continue;
+                            let child_id: ObjectId = entry.oid.into();
+                            let skip_by_depth = max_depth.is_some_and(|limit| child_depth >= limit);
+                            let skip_by_blob_none =
+                                blob_limit == Some(0) && entry.mode != TreeMode::Tree;
+                            if skip_by_depth || skip_by_blob_none {
+                                if let Some(out) = omitted_out.as_deref_mut() {
+                                    if seen.contains(&child_id) {
+                                        continue;
+                                    }
+                                    if child_kind == ObjectKind::Blob {
+                                        out.push(child_id);
+                                        continue;
+                                    }
+                                    // Descend omitted subtree so all nested trees and blobs are recorded.
+                                } else {
+                                    continue;
+                                }
                             }
                             let mut name = item.name.clone();
                             if !name.is_empty() {
@@ -1463,16 +1495,19 @@ impl QueryWalk {
                             stack.push((
                                 ListedObject {
                                     kind: child_kind,
-                                    id: entry.oid.into(),
+                                    id: child_id,
                                     name,
                                 },
                                 child_depth,
                                 false,
                             ));
                         }
+                        if depth_omitted {
+                            continue;
+                        }
                     }
                     ObjectKind::Blob => {
-                        omit |= !explicit
+                        omit_by_filter |= !explicit
                             && (blob_limit.is_some_and(|limit| data.len() as u64 >= limit)
                                 || max_depth.is_some_and(|limit| depth >= limit)
                                 || !sparse.is_empty() && {
@@ -1487,13 +1522,23 @@ impl QueryWalk {
                                 });
                     }
                 }
+                let omit = omit_by_type || omit_by_filter;
                 // A sparse filter can accept the same blob at another path.
                 // Still mark traversed trees even when suppressing their IDs.
                 if omit && kind == ObjectKind::Blob {
+                    if omit_by_filter && let Some(out) = omitted_out.as_deref_mut() {
+                        out.push(item.id);
+                    }
                     continue;
                 }
-                if seen.insert(item.id) && !omit {
-                    result.push(item);
+                if seen.insert(item.id) {
+                    if omit {
+                        if omit_by_filter && let Some(out) = omitted_out.as_deref_mut() {
+                            out.push(item.id);
+                        }
+                    } else {
+                        result.push(item);
+                    }
                 }
             }
             if options.in_commit_order && !provided {
@@ -1603,6 +1648,8 @@ impl Repository {
             || options.min_parents.is_some()
             || options.max_parents.is_some()
             || options.objects_edge
+            || options.objects_edge_aggressive
+            || options.filter_print_omitted
             || options.bisect_refs
             || options.bisect.is_some()
             || options.missing != MissingAction::Error
@@ -2280,6 +2327,7 @@ impl Repository {
                 ))));
             }
         }
+        let explicit_exclusions = exclusions.clone();
         let excluded = walk.reachable_set(exclusions, options.exclude_first_parent_only)?;
         let equivalent = if options.cherry != PatchEquivalence::Ignore
             && tips.iter().any(|tip| tip.side == Side::Left)
@@ -2327,8 +2375,9 @@ impl Repository {
         } else {
             Vec::new()
         };
-        // Edges are the excluded parents of selected commits. Their trees,
-        // not those of every excluded ancestor, bound an object walk.
+        // Edges are the excluded parents of selected commits. Under
+        // `--objects-edge-aggressive`, explicit excluded tips are also added
+        // as negative edges so their trees bound the positive object walk.
         let mut edges = Vec::new();
         if options.objects {
             let mut shown = HashSet::new();
@@ -2336,6 +2385,13 @@ impl Repository {
                 for parent in walk.parents_of(entry.id, false)? {
                     if excluded.contains_id(&walk.graph, parent) && shown.insert(parent) {
                         edges.push(parent);
+                    }
+                }
+            }
+            if options.objects_edge_aggressive {
+                for id in explicit_exclusions {
+                    if shown.insert(id) {
+                        edges.push(id);
                     }
                 }
             }
@@ -2465,6 +2521,7 @@ impl Repository {
             Vec::new()
         };
         missing.append(&mut walk.missing_commits);
+        let mut omitted = Vec::new();
         let objects = if options.objects {
             let mut seen = excluded.to_hash_set(&walk.graph);
             let mut negative: Vec<_> = negative_objects
@@ -2487,7 +2544,15 @@ impl Repository {
                 ..Default::default()
             };
             let paths = crate::pathspec::Pathspecs::with_attributes(&self.inner, &options.paths)?;
-            walk.list_objects(negative, &mut seen, None, &paths, &unfiltered, &mut ignored)?;
+            walk.list_objects(
+                negative,
+                &mut seen,
+                None,
+                &paths,
+                &unfiltered,
+                &mut ignored,
+                None,
+            )?;
             let mut positive: Vec<_> = objects.into_iter().map(|object| (object, true)).collect();
             for entry in &commits {
                 positive.push((
@@ -2504,6 +2569,7 @@ impl Repository {
                 .as_ref()
                 .map(|filter| CompiledFilter::compile(self, filter))
                 .transpose()?;
+            let collect_omitted = options.filter_print_omitted && compiled.is_some();
             walk.list_objects(
                 positive,
                 &mut seen,
@@ -2511,6 +2577,7 @@ impl Repository {
                 &paths,
                 options,
                 &mut missing,
+                collect_omitted.then_some(&mut omitted),
             )?
         } else {
             Vec::new()
@@ -2527,7 +2594,7 @@ impl Repository {
             }
             MissingAction::Error => {}
         }
-        if !options.objects_edge {
+        if !options.objects_edge && !options.objects_edge_aggressive {
             edges.clear();
         }
         if walk.rows != 0
@@ -2542,6 +2609,15 @@ impl Repository {
             let explicit: HashSet<_> = tips.iter().map(|t| t.id).collect();
             commits.retain(|c| !options.filter_provided_objects && explicit.contains(&c.id));
         }
+        if !omitted.is_empty() {
+            let emitted: HashSet<ObjectId> = commits
+                .iter()
+                .map(|c| c.id)
+                .chain(objects.iter().map(|o| o.id))
+                .collect();
+            let mut dedup = HashSet::new();
+            omitted.retain(|id| !emitted.contains(id) && dedup.insert(*id));
+        }
         Ok(RevList {
             graph_warning: None,
             object_ends: walk.object_ends,
@@ -2552,6 +2628,7 @@ impl Repository {
             objects,
             boundary,
             edges,
+            omitted,
             missing,
         })
     }

@@ -8187,6 +8187,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/w42_storage_maintenance.rs::incremental_midx_failpoint_crash_recovery_and_cas"
     },
+    "REQ-DAG-820": {
+      "statement": "Reference format %(describe) supports :tags, :abbrev=<n>, :match=<pattern>, and :exclude=<pattern> with cross-ref tag/walk caching and shared Abbreviations reuse across for-each-ref, refs list, branch --format, and tag --format matching C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_inspection_formats.rs::ref_format_describe_options_and_commands_match_c_git"
+    },
+    "REQ-DAG-821": {
+      "statement": "Reference format mailmap options (authorname:mailmap, authoremail:mailmap, committername:mailmap, committeremail:mailmap, taggername:mailmap, taggeremail:mailmap, plus :trim and :localpart combinations in any order) match C Git across for-each-ref, refs list, branch --format, and tag --format.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_inspection_formats.rs::ref_format_mailmap_atoms_and_combinations_match_c_git"
+    },
+    "REQ-DAG-822": {
+      "statement": "Combined merge diffs (--cc and -c) handle added, deleted, mode-changed, symlink, gitlink, and binary files with C Git headers (diff --cc / diff --combined, index a,b..c, new file mode, deleted file mode, mode ..., Binary files differ) and hunks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_inspection_formats.rs::combined_merge_diff_added_deleted_mode_symlink_binary_match_c_git"
+    },
+    "REQ-DAG-823": {
+      "statement": "Diffstat (--stat, --numstat, --shortstat) handles unmerged entries (Unmerged rows, 0/0 numstat, stage-2-vs-worktree deltas, 0 files changed) and gitlink submodule commit additions, updates, and deletions matching C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_inspection_formats.rs::diffstat_unmerged_and_gitlink_completeness_match_c_git"
+    },
+    "REQ-DAG-824": {
+      "statement": "Moved-line detection supports --color-moved-ws / diff.colorMovedWS (no, ignore-space-at-eol, ignore-space-change, ignore-all-space, allow-indentation-change, rejecting invalid combinations) and custom color.diff.*Moved* config slots matching C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_inspection_formats.rs::color_moved_ws_and_custom_moved_palette_match_c_git"
+    },
+    "REQ-DAG-825": {
+      "statement": "rev-list --filter-print-omitted emits ~<oid> for objects omitted by --filter (blob:none, blob:limit, tree:0, sparse:oid, object:type) while excluding objects emitted via another path, matching C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_inspection_formats.rs::rev_list_filter_print_omitted_matches_c_git"
+    },
+    "REQ-DAG-826": {
+      "statement": "rev-list --objects-edge-aggressive emits excluded parents and explicit negative tips as -<oid> edges and excludes their trees from the positive object walk matching C Git while keeping Wave 41 bitset and Bloom fast paths intact.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_inspection_formats.rs::rev_list_objects_edge_aggressive_matches_c_git"
+    },
+    "REQ-DAG-827": {
+      "statement": "Deterministic approxidate parsing (parse_approxidate_at with injected now) handles natural/relative phrases (now, today, yesterday, N <unit> ago, N.days.ago, last week/month/year, compound phrases), RFC 2822 dates, and YYYY-MM-DD HH:MM:SS / YYYY/MM/DD forms across --since/--until, reflog expire, gc --prune, and rev-parse --since/--until.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w42_inspection_formats.rs::approxidate_and_rfc2822_property_and_boundary_invariants"
+    },
     "REQ-MERGE-820": {
       "statement": "rebase --rebase-merges supports multi-parent octopus merge instructions (merge -C/-c <commit> <label1> <label2> ...) by sequentially merging all additional parents cleanly into a 3+-parent merge commit and refusing cleanly on conflict without corrupting index, worktree, refs, or journal.",
       "tier": "os_oracle",

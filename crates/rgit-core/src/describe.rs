@@ -31,6 +31,192 @@ struct Tag {
     renamed: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TagSetKey {
+    tags: bool,
+    patterns: Vec<Vec<u8>>,
+    exclude: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DescribeCacheKey {
+    tag_set: TagSetKey,
+    abbrev: Option<usize>,
+    commit: ObjectId,
+}
+
+/// Reusable describe state across multiple commits in one ref-format listing.
+/// Caches collected tag maps per `(tags, match, exclude)` set, reuses a single
+/// commit-graph walk, and memoizes formatted descriptions per commit.
+#[derive(Default)]
+pub(crate) struct DescribeCache {
+    walk: Option<QueryWalk>,
+    tag_sets: HashMap<TagSetKey, HashMap<ObjectId, Tag>>,
+    results: HashMap<DescribeCacheKey, Option<Vec<u8>>>,
+}
+
+impl DescribeCache {
+    pub(crate) fn describe_commit<F>(
+        &mut self,
+        repo: &Repository,
+        commit: ObjectId,
+        options: &crate::ref_format::DescribeAtom,
+        mut abbreviate: F,
+    ) -> Result<Option<Vec<u8>>, Error>
+    where
+        F: FnMut(ObjectId, Option<usize>) -> Result<String, Error>,
+    {
+        let tag_key = TagSetKey {
+            tags: options.tags,
+            patterns: options.patterns.clone(),
+            exclude: options.exclude.clone(),
+        };
+        let cache_key = DescribeCacheKey {
+            tag_set: tag_key.clone(),
+            abbrev: options.abbrev,
+            commit,
+        };
+        if let Some(cached) = self.results.get(&cache_key) {
+            return Ok(cached.clone());
+        }
+        if !self.tag_sets.contains_key(&tag_key) {
+            let pattern_refs: Vec<&BStr> = options.patterns.iter().map(BStr::new).collect();
+            let exclude_refs: Vec<&BStr> = options.exclude.iter().map(BStr::new).collect();
+            let collected = collect_tags(repo, false, options.tags, &pattern_refs, &exclude_refs)?;
+            self.tag_sets.insert(tag_key.clone(), collected);
+        }
+        let tag_map = &self.tag_sets[&tag_key];
+        let candidate = if let Some(tag) = tag_map.get(&commit) {
+            Some((tag, 0usize))
+        } else if tag_map.is_empty() {
+            None
+        } else {
+            if self.walk.is_none() {
+                self.walk = Some(QueryWalk::new(repo, GraphLimits::default())?);
+            }
+            let walk = self.walk.as_mut().ok_or(Error::PeelLimit)?;
+            nearest_tag(walk, commit, tag_map, 10)?
+        };
+        let formatted = match candidate {
+            Some((tag, distance)) => {
+                let mut name = tag.name.clone();
+                if tag.renamed || distance != 0 && options.abbrev != Some(0) {
+                    let short = if options.abbrev == Some(0) {
+                        commit.to_string()
+                    } else {
+                        abbreviate(commit, options.abbrev)?
+                    };
+                    name.extend_from_slice(format!("-{distance}-g{short}").as_bytes());
+                }
+                Some(name)
+            }
+            None => None,
+        };
+        self.results.insert(cache_key, formatted.clone());
+        Ok(formatted)
+    }
+}
+
+fn collect_tags(
+    repo: &Repository,
+    all: bool,
+    include_lightweight: bool,
+    patterns: &[&BStr],
+    exclude: &[&BStr],
+) -> Result<HashMap<ObjectId, Tag>, Error> {
+    let db = repo.inner.object_database()?;
+    let mut reader = ReadSession::new(&db);
+    let mut tags = HashMap::<ObjectId, Tag>::new();
+    let mut pattern_budget = glob::budget();
+    for reference in repo
+        .inner
+        .query_refs(|name| all || name.starts_with(b"refs/tags/"), true)?
+    {
+        let tag = reference.name.strip_prefix(b"refs/tags/");
+        let name = if all {
+            reference
+                .name
+                .strip_prefix(b"refs/")
+                .unwrap_or(&reference.name)
+        } else {
+            tag.unwrap_or(&reference.name)
+        };
+        let pattern_name = tag
+            .or_else(|| reference.name.strip_prefix(b"refs/heads/"))
+            .or_else(|| reference.name.strip_prefix(b"refs/remotes/"));
+        let mut matches = |patterns: &[&BStr]| -> Result<bool, Error> {
+            let Some(name) = pattern_name else {
+                return Ok(false);
+            };
+            for pattern in patterns {
+                pattern_budget = pattern_budget
+                    .checked_sub(pattern.len().saturating_mul(name.len() + 1))
+                    .ok_or(crate::store::Error::Limit("describe tag matching"))?;
+                if glob::wild(pattern, name, false, false) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if (!patterns.is_empty() && !matches(patterns)?) || matches(exclude)? {
+            continue;
+        }
+        let raw = reader.read(reference.oid)?;
+        let (name, date, priority) = if tag.is_some() && raw.kind == ObjectKind::Tag.kernel() {
+            let mut embedded = tag.unwrap_or_default();
+            let mut date = i64::MIN;
+            for line in raw
+                .data
+                .split(|&byte| byte == b'\n')
+                .take_while(|line| !line.is_empty())
+            {
+                if let Some(value) = line.strip_prefix(b"tag ") {
+                    embedded = value;
+                }
+                if let Some(tagger) = line.strip_prefix(b"tagger ") {
+                    date = Person::parse(tagger)?.seconds;
+                }
+            }
+            (embedded, Some(date), 2)
+        } else if tag.is_some() && (include_lightweight || all) {
+            (name, None, 1)
+        } else if all {
+            (name, None, 0)
+        } else {
+            continue;
+        };
+        let (target, object) = reader.peel(reference.oid, None)?;
+        if object.kind != ObjectKind::Commit.kernel() {
+            continue;
+        }
+        let renamed = priority == 2 && Some(name) != tag;
+        let name = if all && priority == 2 {
+            [b"tags/".as_slice(), name].concat()
+        } else {
+            name.to_vec()
+        };
+        let candidate = Tag {
+            name,
+            date,
+            priority,
+            renamed,
+        };
+        let entry = tags.entry(target.into());
+        match entry {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(candidate);
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry)
+                if (priority, date) > (entry.get().priority, entry.get().date) =>
+            {
+                entry.insert(candidate);
+            }
+            _ => {}
+        }
+    }
+    Ok(tags)
+}
+
 impl Repository {
     pub fn describe(
         &self,
@@ -56,98 +242,13 @@ impl Repository {
             return Err(Error::UnsupportedCapability("--long with --abbrev=0"));
         }
         let id = self.commit_id(revision.unwrap_or(BStr::new(b"HEAD")))?;
-        let db = self.inner.object_database()?;
-        let mut reader = ReadSession::new(&db);
-        let mut tags = HashMap::<ObjectId, Tag>::new();
-        let mut pattern_budget = glob::budget();
-        for reference in self
-            .inner
-            .query_refs(|name| options.all || name.starts_with(b"refs/tags/"), true)?
-        {
-            let tag = reference.name.strip_prefix(b"refs/tags/");
-            let name = if options.all {
-                reference
-                    .name
-                    .strip_prefix(b"refs/")
-                    .unwrap_or(&reference.name)
-            } else {
-                tag.unwrap_or(&reference.name)
-            };
-            let pattern_name = tag
-                .or_else(|| reference.name.strip_prefix(b"refs/heads/"))
-                .or_else(|| reference.name.strip_prefix(b"refs/remotes/"));
-            let mut matches = |patterns: &[&BStr]| -> Result<bool, Error> {
-                let Some(name) = pattern_name else {
-                    return Ok(false);
-                };
-                for pattern in patterns {
-                    pattern_budget = pattern_budget
-                        .checked_sub(pattern.len().saturating_mul(name.len() + 1))
-                        .ok_or(crate::store::Error::Limit("describe tag matching"))?;
-                    if glob::wild(pattern, name, false, false) {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            };
-            if (!options.patterns.is_empty() && !matches(options.patterns)?)
-                || matches(options.exclude)?
-            {
-                continue;
-            }
-            let raw = reader.read(reference.oid)?;
-            let (name, date, priority) = if tag.is_some() && raw.kind == ObjectKind::Tag.kernel() {
-                let mut embedded = tag.unwrap_or_default();
-                let mut date = i64::MIN;
-                for line in raw
-                    .data
-                    .split(|&byte| byte == b'\n')
-                    .take_while(|line| !line.is_empty())
-                {
-                    if let Some(value) = line.strip_prefix(b"tag ") {
-                        embedded = value;
-                    }
-                    if let Some(tagger) = line.strip_prefix(b"tagger ") {
-                        date = Person::parse(tagger)?.seconds;
-                    }
-                }
-                (embedded, Some(date), 2)
-            } else if tag.is_some() && (options.tags || options.all) {
-                (name, None, 1)
-            } else if options.all {
-                (name, None, 0)
-            } else {
-                continue;
-            };
-            let (target, object) = reader.peel(reference.oid, None)?;
-            if object.kind != ObjectKind::Commit.kernel() {
-                continue;
-            }
-            let renamed = priority == 2 && Some(name) != tag;
-            let name = if options.all && priority == 2 {
-                [b"tags/".as_slice(), name].concat()
-            } else {
-                name.to_vec()
-            };
-            let candidate = Tag {
-                name,
-                date,
-                priority,
-                renamed,
-            };
-            let entry = tags.entry(target.into());
-            match entry {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(candidate);
-                }
-                std::collections::hash_map::Entry::Occupied(mut entry)
-                    if (priority, date) > (entry.get().priority, entry.get().date) =>
-                {
-                    entry.insert(candidate);
-                }
-                _ => {}
-            }
-        }
+        let tags = collect_tags(
+            self,
+            options.all,
+            options.tags,
+            options.patterns,
+            options.exclude,
+        )?;
         let limit = options.candidates.unwrap_or(10).min(26);
         let exact = options.exact_match || limit == 0;
         let candidate = if let Some(tag) = tags.get(&id) {

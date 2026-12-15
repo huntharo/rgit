@@ -77,9 +77,23 @@ pub enum Role {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PersonPart {
     Whole,
-    Name,
-    Email { trim: bool, local: bool },
+    Name {
+        mailmap: bool,
+    },
+    Email {
+        trim: bool,
+        local: bool,
+        mailmap: bool,
+    },
     Date(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DescribeAtom {
+    pub tags: bool,
+    pub abbrev: Option<usize>,
+    pub patterns: Vec<Vec<u8>>,
+    pub exclude: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +132,7 @@ pub enum Field {
     Raw {
         size: bool,
     },
+    Describe(DescribeAtom),
     /// Colors are emitted only for terminals; plain listings drop them.
     Color,
 }
@@ -321,6 +336,41 @@ fn parse_trailers(option: Option<&str>) -> Result<trailers::Display, Error> {
     Ok(display)
 }
 
+fn parse_describe(option: Option<&str>) -> Result<DescribeAtom, Error> {
+    let mut atom = DescribeAtom::default();
+    let Some(option) = option else {
+        return Ok(atom);
+    };
+    for part in option.split(',') {
+        let (key, value) = match part.split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (part, None),
+        };
+        match key {
+            "tags" => atom.tags = parse_bool(value)?,
+            "abbrev" => {
+                let value = value.ok_or_else(|| usage("expected %(describe:abbrev=<number>)"))?;
+                let length = value.parse::<usize>().map_err(|_| {
+                    usage(format!(
+                        "non-negative integer expected '{value}' in %(describe:abbrev={value})"
+                    ))
+                })?;
+                atom.abbrev = Some(length);
+            }
+            "match" => {
+                let value = value.ok_or_else(|| usage("expected %(describe:match=<pattern>)"))?;
+                atom.patterns.push(value.as_bytes().to_vec());
+            }
+            "exclude" => {
+                let value = value.ok_or_else(|| usage("expected %(describe:exclude=<pattern>)"))?;
+                atom.exclude.push(value.as_bytes().to_vec());
+            }
+            _ => return Err(usage(format!("unrecognized %(describe) argument: {part}"))),
+        }
+    }
+    Ok(atom)
+}
+
 fn parse_person(role: Role, rest: &str, option: Option<&str>) -> Result<Field, Error> {
     let part = match rest {
         "" => {
@@ -330,21 +380,30 @@ fn parse_person(role: Role, rest: &str, option: Option<&str>) -> Result<Field, E
             PersonPart::Whole
         }
         "name" => {
-            if option.is_some() {
-                return Err(usage("unsupported person name option"));
+            let mut mailmap = false;
+            for value in option.into_iter().flat_map(|value| value.split(',')) {
+                match value {
+                    "mailmap" => mailmap = true,
+                    _ => return Err(usage(format!("unrecognized name option: {value}"))),
+                }
             }
-            PersonPart::Name
+            PersonPart::Name { mailmap }
         }
         "email" => {
-            let (mut trim, mut local) = (false, false);
+            let (mut trim, mut local, mut mailmap) = (false, false, false);
             for value in option.into_iter().flat_map(|value| value.split(',')) {
                 match value {
                     "trim" => trim = true,
                     "localpart" => local = true,
+                    "mailmap" => mailmap = true,
                     _ => return Err(usage(format!("unrecognized email option: {value}"))),
                 }
             }
-            PersonPart::Email { trim, local }
+            PersonPart::Email {
+                trim,
+                local,
+                mailmap,
+            }
         }
         "date" => {
             Date::parse(option)?;
@@ -426,6 +485,7 @@ impl Atom {
                 Some("size") => Field::Raw { size: true },
                 Some(value) => return Err(usage(format!("unrecognized %(raw) argument: {value}"))),
             },
+            "describe" => Field::Describe(parse_describe(option)?),
             "color" => {
                 if option.is_none() {
                     return Err(usage("expected format: %(color:<color>)"));
@@ -775,6 +835,8 @@ struct Context<'r> {
     ahead_behind: HashMap<(ObjectId, ObjectId), (usize, usize)>,
     bases: HashMap<String, ObjectId>,
     worktrees: Option<HashMap<Vec<u8>, Vec<u8>>>,
+    describe: crate::describe::DescribeCache,
+    mailmap: Option<crate::mailmap::Mailmap>,
     /// The effective configuration, including global and override scopes.
     config: Config,
 }
@@ -986,6 +1048,8 @@ impl Repository {
             ahead_behind: HashMap::new(),
             bases: HashMap::new(),
             worktrees: None,
+            describe: crate::describe::DescribeCache::default(),
+            mailmap: None,
             config: Config::from_entries(self.inner.config().entries().to_vec()),
         };
         let mut output = Vec::new();
@@ -1284,6 +1348,8 @@ impl Repository {
             ahead_behind: HashMap::new(),
             bases: HashMap::new(),
             worktrees: None,
+            describe: crate::describe::DescribeCache::default(),
+            mailmap: None,
             config,
         };
 
@@ -1747,6 +1813,31 @@ impl Context<'_> {
                     || self.head.as_deref() == Some(candidate.name.as_slice());
                 return Ok(if current { b"*" } else { b" " }.to_vec());
             }
+            Field::Describe(options) => {
+                let commit = if atom.deref {
+                    match self.peeled(candidate, row)? {
+                        Some((object, id)) if object.kind == ObjectKind::Commit => id,
+                        _ => return Ok(Vec::new()),
+                    }
+                } else {
+                    let direct = self.direct(candidate, row)?.kind;
+                    match self.peeled(candidate, row)? {
+                        Some((object, id)) if object.kind == ObjectKind::Commit => id,
+                        None if direct == ObjectKind::Commit => candidate.id,
+                        _ => return Ok(Vec::new()),
+                    }
+                };
+                if self.abbreviations.is_none() {
+                    self.abbreviations = Some(self.repo.abbreviations(None)?);
+                }
+                let abbreviations = self.abbreviations.as_mut().ok_or(Error::PeelLimit)?;
+                let described =
+                    self.describe
+                        .describe_commit(self.repo, commit, options, |id, len| {
+                            abbreviations.abbreviate_to(id, len.map(|n| n.max(4)))
+                        })?;
+                return Ok(described.unwrap_or_default());
+            }
             Field::Upstream(style) => return self.tracking_value(candidate, *style, false),
             Field::Push(style) => return self.tracking_value(candidate, *style, true),
             Field::Color => return Ok(Vec::new()),
@@ -1831,11 +1922,31 @@ impl Context<'_> {
                 let Ok(person) = Person::parse(raw) else {
                     return Ok(Vec::new());
                 };
+                let use_mailmap = matches!(
+                    part,
+                    PersonPart::Name { mailmap: true } | PersonPart::Email { mailmap: true, .. }
+                );
+                let (name, email) = if use_mailmap {
+                    if self.mailmap.is_none() {
+                        self.mailmap = Some(crate::mailmap::Mailmap::from_repo_config(
+                            self.repo,
+                            &self.config,
+                        )?);
+                    }
+                    let mapped = self
+                        .mailmap
+                        .as_ref()
+                        .ok_or(Error::PeelLimit)?
+                        .map_person(&person);
+                    (mapped.name.to_vec(), mapped.email.to_vec())
+                } else {
+                    (person.name.to_vec(), person.email.to_vec())
+                };
                 match part {
                     PersonPart::Whole => raw.to_vec(),
-                    PersonPart::Name => person.name.to_vec(),
-                    PersonPart::Email { trim, local } => {
-                        let mut email = person.email;
+                    PersonPart::Name { .. } => name,
+                    PersonPart::Email { trim, local, .. } => {
+                        let mut email = email.as_slice();
                         if *local {
                             email = email.split(|&b| b == b'@').next().unwrap_or(email);
                         }
@@ -1904,6 +2015,7 @@ impl Context<'_> {
             | Field::Head
             | Field::WorktreePath
             | Field::AheadBehind(_)
+            | Field::Describe(_)
             | Field::Upstream(_)
             | Field::Push(_)
             | Field::Color => Vec::new(),

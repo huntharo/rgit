@@ -758,7 +758,7 @@ fn rev_list_object_filters_and_their_composition_match_c_git() -> Result {
         );
         assert_eq!(stdout(&got), stdout(&want), "{args:?}");
     }
-    // Omitted-object reporting is still refused explicitly.
+    // Omitted-object reporting matches C Git (exact emitted lines + omitted OID set).
     let args = [
         "rev-list",
         "--objects",
@@ -766,8 +766,32 @@ fn rev_list_object_filters_and_their_composition_match_c_git() -> Result {
         "--filter-print-omitted",
         "v1",
     ];
+    let want = run(Tool::Git, expected.path(), &args)?;
     let got = run(Tool::Rgit, actual.path(), &args)?;
-    assert!(!got.status.success(), "{args:?}: {}", text(&got));
+    assert_eq!(
+        got.status.success(),
+        want.status.success(),
+        "{args:?}: {}",
+        text(&got)
+    );
+    fn split_omitted(out: &str) -> (Vec<&str>, std::collections::BTreeSet<&str>) {
+        let mut emitted = Vec::new();
+        let mut omitted = std::collections::BTreeSet::new();
+        for line in out.lines() {
+            if let Some(oid) = line.strip_prefix('~') {
+                omitted.insert(oid);
+            } else {
+                emitted.push(line);
+            }
+        }
+        (emitted, omitted)
+    }
+    let want_out = stdout(&want);
+    let got_out = stdout(&got);
+    let (want_emit, want_omit) = split_omitted(&want_out);
+    let (got_emit, got_omit) = split_omitted(&got_out);
+    assert_eq!(got_emit, want_emit, "{args:?} emitted");
+    assert_eq!(got_omit, want_omit, "{args:?} omitted");
     Ok(())
 }
 
