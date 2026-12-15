@@ -802,7 +802,7 @@ fn push_one(
                 .map(|u| u.new)
                 .filter(|id| !ObjectId::from(*id).is_null())
                 .collect::<BTreeSet<_>>();
-            let known = remote
+            let known: BTreeSet<_> = remote
                 .refs
                 .iter()
                 .filter_map(|r| r.id.map(ObjectId::oid))
@@ -813,15 +813,41 @@ fn push_one(
             {
                 None
             } else {
-                local::SelectedPack::select(repo, &wants, &known, &boundaries, &[], true, cancel)?
+                let delta = if known.is_empty() {
+                    None
+                } else {
+                    local_delta(repo, &destination, &wants, &known, cancel)?
+                };
+                match delta {
+                    Some(delta) => Some(LocalPack::Delta(delta)),
+                    None => local::SelectedPack::select(
+                        repo,
+                        &wants,
+                        &known,
+                        &boundaries,
+                        &[],
+                        true,
+                        cancel,
+                    )?
+                    .map(Box::new)
+                    .map(LocalPack::Selected),
+                }
             };
             let pack = if selected.is_none() {
                 push_pack(repo, &updates, &boundaries, true, options)?
             } else {
                 Vec::new()
             };
-            receive_local(&destination, &updates, selected, &pack, push.atomic, cancel)
-                .map(|acks| (acks, outcomes))
+            receive_local(
+                &destination,
+                &updates,
+                &remote.refs,
+                selected,
+                &pack,
+                push.atomic,
+                cancel,
+            )
+            .map(|acks| (acks, outcomes))
         }
     };
     let (mut acks, (mut reports, specs, mut statuses, tags)) = match transfer {
@@ -1249,10 +1275,164 @@ fn check_receiver(repo: &Repository) -> Result<(), Error> {
     Ok(())
 }
 
+enum LocalPack {
+    Selected(Box<local::SelectedPack>),
+    Delta(LocalDelta),
+}
+
+/// A small update can be selected by querying the receiver directly.
+/// Keep the decoded changes only up to a fixed budget. Larger transfers
+/// use the streaming compressed-record selector.
+pub(super) struct LocalDelta {
+    // Receiver tip -> authenticated ancestors encountered by the sender.
+    common: BTreeMap<Oid, BTreeSet<Oid>>,
+    hash: rgit_kernel::oid::HashKind,
+    objects: Vec<(Oid, crate::store::odb::Object)>,
+}
+
+impl LocalDelta {
+    pub(super) fn common_commits(&self) -> impl Iterator<Item = Oid> + '_ {
+        self.common.values().flatten().copied()
+    }
+
+    pub(super) fn write(
+        self,
+        out: &mut impl Write,
+        cancel: &Cancellation,
+    ) -> Result<Vec<u8>, Error> {
+        let sink = std::io::BufWriter::with_capacity(64 * 1024, out);
+        let stream = crate::store::pack::PackStream::start(sink, self.hash, self.objects.len())?;
+        let mut writer =
+            PackWriter::new(stream, wire::MAX_STREAM_PACK - self.hash.byte_len() as u64);
+        for (id, object) in self.objects {
+            cancel.check()?;
+            writer.add(id, object)?;
+        }
+        let (stream, _, entries) = writer.finish()?;
+        Ok(crate::store::pack::transfer::encode_index(
+            stream.finish()?,
+            &entries,
+        )?)
+    }
+}
+
+pub(super) fn local_delta(
+    source: &Repository,
+    destination: &Repository,
+    wants: &BTreeSet<Oid>,
+    haves: &BTreeSet<Oid>,
+    cancel: &Cancellation,
+) -> Result<Option<LocalDelta>, Error> {
+    let hash = source.object_hash();
+    if source.object_hash() != destination.object_hash()
+        || haves.is_empty()
+        || super::promisor::configured(&destination.inner)
+        || !shallow::read(destination, destination.inner.shared())?.is_empty()
+    {
+        return Ok(None);
+    }
+    let db = source.inner.local_object_database()?;
+    // Keep the bitmap selector responsible for covered and malformed maps.
+    if source.config_bool("pack.usebitmaps")? != Some(false)
+        && crate::store::bitmap::objects(
+            &source.inner.shared().sub(b"objects")?,
+            &db,
+            hash,
+            &wants.iter().copied().collect::<Vec<_>>(),
+            &haves.iter().copied().collect::<Vec<_>>(),
+            crate::store::bitmap::Query::Transfer,
+        )?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let mut reader = ReadSession::new(db);
+    let mut receiver = ReadSession::new(destination.inner.local_object_database()?);
+    let mut todo: Vec<_> = wants.iter().map(|&id| (id, None)).collect();
+    let mut seen = BTreeSet::new();
+    let mut objects = Vec::new();
+    let mut common = BTreeMap::<Oid, BTreeSet<Oid>>::new();
+    let mut ancestors = None;
+    let mut remaining = 8 * 1024 * 1024usize;
+    let mut edges = 0;
+    while let Some((id, kind)) = todo.pop() {
+        cancel.check()?;
+        if !seen.insert(id) {
+            continue;
+        }
+        // Membership only prunes the sender walk. The receiver must
+        // still authenticate omitted dependencies through quarantine.
+        if (haves.contains(&id) || kind.is_some()) && receiver.contains_local(id)? {
+            if haves.contains(&id) {
+                common.entry(id).or_default().insert(id);
+                continue;
+            }
+            if kind == Some(ObjectKind::Commit) {
+                // A sibling branch can join just behind an advertised tip.
+                // Prove each cutoff from receiver commit bytes, retaining the
+                // tip that must still be pinned when validating a push.
+                if ancestors.is_none() {
+                    let mut recent = BTreeMap::new();
+                    for &tip in haves.iter().take(8) {
+                        let mut current = tip;
+                        for _ in 0..16 {
+                            cancel.check()?;
+                            let Ok(object) = receiver.read(current) else {
+                                break;
+                            };
+                            if object.kind != ObjectKind::Commit {
+                                break;
+                            }
+                            let Some(parent) = crate::graph::commit_parents(&object.data, hash)?
+                                .first()
+                                .copied()
+                            else {
+                                break;
+                            };
+                            current = parent.oid();
+                            if recent.insert(current, tip).is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    ancestors = Some(recent);
+                }
+                if let Some(&tip) = ancestors.as_ref().and_then(|a| a.get(&id)) {
+                    common.entry(tip).or_default().insert(id);
+                    continue;
+                }
+            } else if matches!(kind, Some(ObjectKind::Tree | ObjectKind::Blob)) {
+                continue;
+            }
+        }
+        if objects.len() >= 4096 {
+            return Ok(None);
+        }
+        let object = reader.read(id)?;
+        let Some(next) = remaining.checked_sub(object.data.len()) else {
+            return Ok(None);
+        };
+        remaining = next;
+        let links = scoped_links(hash, id, &object, &Boundaries::new())?;
+        edges += links.len();
+        if edges > 65536 {
+            return Ok(None);
+        }
+        todo.extend(links.into_iter().map(|(id, kind)| (id, Some(kind))));
+        objects.push((id, object));
+    }
+    Ok(Some(LocalDelta {
+        hash,
+        objects,
+        common,
+    }))
+}
+
 fn receive_local(
     repo: &Repository,
     updates: &[ReceiveUpdate],
-    selected: Option<local::SelectedPack>,
+    advertised: &[RemoteRef],
+    selected: Option<LocalPack>,
     pack: &[u8],
     atomic: bool,
     cancel: &Cancellation,
@@ -1280,14 +1460,24 @@ fn receive_local(
         })
         .collect();
     let root = preflight(repo)?;
+    let mut pinned = Vec::new();
     let stage = if selected.is_none() && pack.is_empty() {
         None
     } else {
         let quarantine = Quarantine::new(&root)?;
         let mut file = quarantine.create_pack()?;
+        let mut bases = BTreeMap::new();
         let index = if let Some(selected) = selected {
-            let (hash, entries) = selected.write(&mut file, cancel)?;
-            Some(crate::store::pack::transfer::encode_index(hash, &entries)?)
+            Some(match selected {
+                LocalPack::Selected(selected) => {
+                    let (hash, entries) = selected.write(&mut file, cancel)?;
+                    crate::store::pack::transfer::encode_index(hash, &entries)?
+                }
+                LocalPack::Delta(mut delta) => {
+                    bases = std::mem::take(&mut delta.common);
+                    delta.write(&mut file, cancel)?
+                }
+            })
         } else {
             file.write_all(pack)?;
             None
@@ -1306,13 +1496,54 @@ fn receive_local(
             .collect();
         let required: Vec<_> = refs.iter().collect();
         let db = repo.inner.local_object_database()?;
-        // Only the old branch tips checked under the receiver's ref CAS
-        // are common. Verify their complete snapshots like a negotiated fetch.
-        let common_tips: BTreeSet<_> = updates
+        // Old branch tips are protected by the ref CAS. Other common
+        // histories need an explicit pin before trimming their parents.
+        let mut common_tips: BTreeSet<_> = updates
             .iter()
             .filter(|u| u.name.starts_with(b"refs/heads/") && !ObjectId::from(u.old).is_null())
             .map(|u| u.old)
             .collect();
+        // A new branch may fork directly from another published head.
+        // Pin only loose, direct heads actually encountered in the walk.
+        // A contested or packed head loses the optimization, never its lock.
+        if !bases.is_empty() && boundaries.is_empty() && !repo.inner.format().reftable {
+            for reference in advertised {
+                let Some(id) = reference.id else { continue };
+                let name = &reference.name;
+                if !bases.contains_key(&id.oid())
+                    || common_tips.contains(&id.oid())
+                    || !name.starts_with(b"refs/heads/")
+                    || reference.symref_target.is_some()
+                    || updates.iter().any(|u| u.name == *name)
+                    || common.lstat(name)?.is_none()
+                {
+                    continue;
+                }
+                let lock = match crate::write::LockFile::acquire_at(common, name) {
+                    Ok(lock) => lock,
+                    Err(crate::Error::Locked(_)) => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                if common.lstat(name)?.is_some()
+                    && repo.inner.symbolic_reference(name, false)?.is_none()
+                    && repo.inner.exact_ref_id(name)? == Some(id.oid())
+                {
+                    common_tips.insert(id.oid());
+                    pinned.push(lock);
+                    if pinned.len() == 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        // Trust only cutoffs proved from one of the protected branch
+        // tips. Quarantine still authenticates every cutoff's snapshot.
+        let verified = bases
+            .into_iter()
+            .filter(|(tip, _)| common_tips.contains(tip))
+            .flat_map(|(_, commits)| commits)
+            .collect::<Vec<_>>();
+        common_tips.extend(verified);
         let validation = Validation {
             required: &required,
             optional: &[],
@@ -1337,6 +1568,9 @@ fn receive_local(
     let _shallow_lock = shallow::Change::stage(repo, common, &boundaries, &boundaries)?;
     let publish_objects = || {
         cancel.check()?;
+        for lock in &pinned {
+            lock.confirm_ownership()?;
+        }
         if let Some((quarantine, pack_id)) = stage {
             quarantine.install(pack_id)?;
         }
