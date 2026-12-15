@@ -77,6 +77,7 @@ pub(crate) struct Format<'a> {
     color: Color,
     patch_color: bool,
     pub(crate) moved: rgit_core::diff_options::moved::ColorMoved,
+    pub(crate) show_parents: bool,
     children: HashMap<ObjectId, Vec<ObjectId>>,
     decoration_colors: DecorationColors,
     terminal: bool,
@@ -211,6 +212,7 @@ impl PrettyArgs {
             abbreviate_header: self.oneline && !self.no_abbrev_commit,
             abbreviation: self.abbrev,
             color: self.color.mode_from_settings(b"ui", &settings)?,
+            show_parents: false,
             children: HashMap::new(),
             moved: crate::external_git::setting(&settings, b"diff", None, b"colormoved")
                 .map(|s| {
@@ -459,7 +461,13 @@ pub(crate) fn history(
             }
             continue;
         }
-        let row = lanes.advance(entry.id, &entry.display_parents);
+        let row = lanes.advance(
+            entry.id,
+            entry
+                .graph_parents
+                .as_deref()
+                .unwrap_or(&entry.display_parents),
+        );
         if let Some(shift) = &row.shift {
             out.write_all(shift)?;
             out.write_all(b"\n")?;
@@ -641,11 +649,7 @@ fn metadata(
                     out.write_all(line)?;
                 }
             } else {
-                let parents = if entry.shallow || !entry.display_parents.is_empty() {
-                    &entry.display_parents
-                } else {
-                    &commit.parents
-                };
+                let parents = &entry.display_parents;
                 if parents.len() > 1 {
                     out.write_all(b"Merge:")?;
                     for &parent in parents {
@@ -774,9 +778,8 @@ fn template(
                 write!(out, "{}", format.short(commit.tree)?)?;
                 1
             }
-            [b'P' | b'p', ..] if entry.shallow => 1,
             [token @ (b'P' | b'p'), ..] => {
-                for (index, &parent) in commit.parents.iter().enumerate() {
+                for (index, &parent) in entry.display_parents.iter().enumerate() {
                     if index > 0 {
                         out.write_all(b" ")?;
                     }
@@ -1208,13 +1211,19 @@ struct DecorationColors {
 }
 
 fn finish_header(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> Result<()> {
-    if let Some(children) = format.children.get(&entry.id) {
-        for &child in children {
-            if format.abbreviate_header {
-                write!(out, " {}", format.short(child)?)?;
-            } else {
-                write!(out, " {child}")?;
-            }
+    let related = if format.show_parents {
+        &entry.display_parents
+    } else {
+        format
+            .children
+            .get(&entry.id)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    for &id in related {
+        if format.abbreviate_header {
+            write!(out, " {}", format.short(id)?)?;
+        } else {
+            write!(out, " {id}")?;
         }
     }
     if format.color.enabled() {

@@ -706,6 +706,7 @@ impl ChangeFilter {
 }
 
 struct Node {
+    shallow: bool,
     data: Vec<u8>,
     parents: Vec<ObjectId>,
     time: i64,
@@ -760,7 +761,10 @@ impl Repository {
         let mut pickaxe = ChangeFilter::compile(options)?;
         let common = self.common_anchor()?;
         let limits = GraphLimits::default();
-        let shallow = self.history_boundaries(&common, limits)?;
+        let mut overrides = self.parent_overrides(&common, limits)?;
+        // Loading each node consumes its graft. Keep this decision stable
+        // for the later changed-path Bloom check as well.
+        let stored_edges = overrides.is_empty();
         if limit == 0 {
             if options.follow || options.line_trace.is_some() {
                 let (tips, _) = self.log_tips(revisions, walk)?;
@@ -794,7 +798,7 @@ impl Repository {
             && !options.show_pulls
             && !walk.rewrite_merges()
             && options.line_trace.is_none()
-            && shallow.is_empty()
+            && stored_edges
             && self.config_bool("core.commitgraph")? != Some(false)
             && crate::replace::for_reads(&self.inner)?.is_empty()
             && let Some(entries) = self.history_walk_graph_fast(
@@ -848,7 +852,7 @@ impl Repository {
         {
             return self.history_lazy_odb_fast(
                 &tips,
-                &shallow,
+                overrides,
                 options,
                 &specs,
                 &mut objects,
@@ -879,11 +883,7 @@ impl Repository {
             let commit = Commit::parse(&data, self.object_hash())?;
             let time = commit.committer.seconds;
             let tree = commit.tree;
-            let parents = if shallow.contains(&id) {
-                Vec::new()
-            } else {
-                commit.parents
-            };
+            let parents = overrides.take_parents(id, commit.parents);
             edges = edges.saturating_add(parents.len());
             bytes = bytes.saturating_add(data.len());
             if nodes.len() >= limits.max_commits
@@ -896,6 +896,7 @@ impl Repository {
             nodes.insert(
                 id,
                 Node {
+                    shallow: overrides.is_shallow(id),
                     data,
                     parents,
                     time,
@@ -940,7 +941,7 @@ impl Repository {
         // path, shallow boundary, replacement object, or wildcard/magic specs.
         let bloom = if let Some(keys) = bloom_path_keys(&specs)
             && !options.follow
-            && shallow.is_empty()
+            && stored_edges
             && self.config_bool("core.commitgraph")? != Some(false)
             && self.config_bool("commitgraph.readchangedpaths")? != Some(false)
             && crate::replace::for_reads(&self.inner)?.is_empty()
@@ -1257,13 +1258,27 @@ impl Repository {
                                 Some(&mut abbreviations),
                             )?
                         };
+                        // Following one parent or excluding a range affects the
+                        // lanes, not the parent IDs in a commit header. Path
+                        // simplification rewrites those IDs only on request.
+                        let rewrite = walk.rewrite_merges()
+                            || (!paths.is_empty() && (options.graph || walk.include_parents));
+                        let display_parents = if rewrite {
+                            graph_parents(parents, &visible, &mut simplified)?
+                        } else {
+                            node.parents.clone()
+                        };
+                        let graph_parents =
+                            (options.graph && !rewrite && *parents != display_parents)
+                                .then(|| Box::from(parents.as_slice()));
                         entries.push(HistoryEntry {
                             id,
-                            shallow: shallow.contains(&id),
+                            shallow: node.shallow,
                             abbreviation: abbreviations.abbreviate(id)?,
                             source: tips[source].1.clone(),
                             data: node.data.clone(),
-                            display_parents: graph_parents(parents, &visible, &mut simplified)?,
+                            display_parents,
+                            graph_parents,
                             decorations: decorations.remove(&id).unwrap_or_default(),
                             files,
                             name_status: options.diff == HistoryDiff::NameStatus,
@@ -1319,11 +1334,12 @@ impl Repository {
                     .ok_or_else(|| store_corrupt("Missing boundary commit"))?;
                 entries.push(HistoryEntry {
                     id,
-                    shallow: shallow.contains(&id),
+                    shallow: node.shallow,
                     abbreviation: abbreviations.abbreviate(id)?,
                     source: Vec::new(),
                     data: node.data.clone(),
-                    display_parents: Vec::new(),
+                    display_parents: node.parents.clone(),
+                    graph_parents: None,
                     decorations: decorations.remove(&id).unwrap_or_default(),
                     files: Vec::new(),
                     name_status: false,
@@ -1686,17 +1702,11 @@ impl Repository {
                                     Some(&mut abbreviations),
                                 )?
                             };
-                            let display_parents = if paths.is_empty() {
-                                let mut out = Vec::with_capacity(follow.len());
-                                for &p in &follow {
-                                    if !excluded.contains(p) && !filter.too_old(graph.time(p)) {
-                                        let pid: ObjectId = graph.id(p).into();
-                                        if !out.contains(&pid) {
-                                            out.push(pid);
-                                        }
-                                    }
-                                }
-                                out
+                            let display_parents = if paths.is_empty() || !walk.include_parents {
+                                raw_parents
+                                    .iter()
+                                    .map(|&pos| graph.id(pos).into())
+                                    .collect()
                             } else {
                                 resolve_graph_display_parents(
                                     &graph,
@@ -1719,6 +1729,7 @@ impl Repository {
                                 source: tips[source].1.clone(),
                                 data,
                                 display_parents,
+                                graph_parents: None,
                                 decorations: decorations.remove(&id).unwrap_or_default(),
                                 files,
                                 name_status: options.diff == HistoryDiff::NameStatus,
@@ -1763,7 +1774,7 @@ impl Repository {
     fn history_lazy_odb_fast(
         &self,
         tips: &[LogTip],
-        shallow: &HashSet<ObjectId>,
+        mut overrides: crate::graph::ParentOverrides,
         options: &HistoryOptions<'_>,
         specs: &crate::pathspec::Pathspecs<'_>,
         objects: &mut InspectionObjects,
@@ -1794,11 +1805,7 @@ impl Repository {
             let commit = Commit::parse(&data, hash)?;
             let time = commit.committer.seconds;
             let tree = commit.tree;
-            let parents = if shallow.contains(&id) {
-                Vec::new()
-            } else {
-                commit.parents
-            };
+            let parents = overrides.take_parents(id, commit.parents);
             edges = edges.saturating_add(parents.len());
             bytes = bytes.saturating_add(data.len());
             if nodes.len() >= limits.max_commits
@@ -1810,6 +1817,7 @@ impl Repository {
             nodes.insert(
                 id,
                 Node {
+                    shallow: overrides.is_shallow(id),
                     data,
                     parents,
                     time,
@@ -1924,25 +1932,14 @@ impl Repository {
                                     Some(abbreviations),
                                 )?
                             };
-                        let mut display_parents = Vec::with_capacity(follow.len());
-                        for &p in follow {
-                            let include = if filter.since.is_some() {
-                                load(p, &mut nodes)?;
-                                !filter.too_old(nodes[&p].time)
-                            } else {
-                                true
-                            };
-                            if include && !display_parents.contains(&p) {
-                                display_parents.push(p);
-                            }
-                        }
                         entries.push(HistoryEntry {
                             id,
-                            shallow: shallow.contains(&id),
+                            shallow: nodes[&id].shallow,
                             abbreviation: abbreviations.abbreviate(id)?,
                             source: tips[source].1.clone(),
                             data: nodes[&id].data.clone(),
-                            display_parents,
+                            display_parents: all_parents.clone(),
+                            graph_parents: None,
                             decorations: decorations.remove(&id).unwrap_or_default(),
                             files,
                             name_status: options.diff == HistoryDiff::NameStatus,
@@ -1983,6 +1980,7 @@ impl Repository {
             return Ok(None);
         }
         let options = RevListOptions {
+            read_grafts: true,
             all: walk.all,
             branches: walk.branches,
             tags: walk.tags,

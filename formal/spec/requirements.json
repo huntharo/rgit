@@ -8331,6 +8331,30 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::shallow_three_way_recovers_interrupted_publication"
     },
+    "REQ-DAG-840": {
+      "statement": "Full and limited log and commit show honor grafted roots and parent substitutions in loose and packed SHA-1 and SHA-256 histories, with shallow cuts taking priority over grafts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::grafted_log_roots_replacements_and_shallow_precedence"
+    },
+    "REQ-DAG-841": {
+      "statement": "Grafted merges supply the ordered parents for log selection, graph lanes, merge headers, --parents and %P/%p. First-parent traversal preserves the other parent IDs in headers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::grafted_log_merge_selection_lanes_and_headers"
+    },
+    "REQ-DAG-842": {
+      "statement": "A stored merge grafted to a root displays no merge header or template parents. Raw commit headers and object bytes retain the original parent records.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::grafted_log_root_suppresses_stored_merge_header_but_preserves_raw"
+    },
+    "REQ-DAG-843": {
+      "statement": "Malformed graft records stop log and commit show with exit 128 and no partial output, including limited and graph walks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::grafted_log_rejects_malformed_records_before_output"
+    },
     "REQ-MERGE-820": {
       "statement": "rebase --rebase-merges supports multi-parent octopus merge instructions (merge -C/-c <commit> <label1> <label2> ...) by sequentially merging all additional parents cleanly into a 3+-parent merge commit and refusing cleanly on conflict without corrupting index, worktree, refs, or journal.",
       "tier": "os_oracle",
