@@ -2042,3 +2042,133 @@ fn rgit_stateless_services_round_trip_with_git_and_rgit_clients() -> Result {
     server.finish();
     Ok(())
 }
+
+#[test]
+fn orca_v2_incremental_thin_fetch_uses_verified_local_bases() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let src = fixture(hash)?;
+        let root = src.path();
+        let mut bytes = (0..8192)
+            .flat_map(|n: u32| n.wrapping_mul(2654435761).to_le_bytes())
+            .collect::<Vec<_>>();
+        fs::write(root.join("large"), &bytes)?;
+        git(root, &["add", "large"])?;
+        git(root, &["commit", "-m", "base"])?;
+        let old = String::from_utf8(git(root, &["rev-parse", "HEAD"])?.stdout)?;
+        git(root, &["clone", "--bare", ".", "server.git"])?;
+        let server = Server::new(root)?;
+        let dst = root.join("dst");
+        assert_rgit(root, &["clone", &server.url, "dst"])?;
+        *server.bundles.lock().unwrap() = Some(BundleFixture {
+            url: format!("{}/source.bundle", server.url),
+            contents: Vec::new(),
+            requests: Vec::new(),
+            fetches: Vec::new(),
+            pack_bytes: Vec::new(),
+            ignore_ranges: false,
+            rotate: false,
+        });
+        bytes[42] ^= 1;
+        fs::write(root.join("large"), &bytes)?;
+        git(root, &["commit", "-am", "change"])?;
+        git(root, &["push", "server.git", "main"])?;
+        assert_rgit(&dst, &["fetch", "origin"])?;
+        assert_eq!(git(&dst, &["show", "origin/main:large"])?.stdout, bytes);
+        git(&dst, &["fsck", "--strict"])?;
+        assert_rgit(&dst, &["fetch", "origin"])?;
+        {
+            let log = server.bundles.lock().unwrap();
+            let log = log.as_ref().ok_or("missing capture")?;
+            assert_eq!(log.fetches.len(), 1, "no pack request on second fetch");
+            let body = String::from_utf8_lossy(&log.fetches[0]);
+            assert!(
+                body.contains(&format!("have {}", old.trim())) && body.contains("thin-pack\n"),
+                "{body}"
+            );
+            assert!(
+                log.pack_bytes[0] < 4096,
+                "expected a delta against the local base"
+            );
+        }
+        server.finish();
+    }
+    Ok(())
+}
+
+#[test]
+fn orca_shallow_pull_noop_then_fast_forward() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let src = fixture(hash)?;
+        let root = src.path();
+        git(root, &["commit", "--allow-empty", "-m", "cut"])?;
+        git(root, &["clone", "--bare", ".", "server.git"])?;
+        let server = Server::new(root)?;
+        assert_rgit(root, &["clone", "--depth=1", &server.url, "shallow"])?;
+        let dst = root.join("shallow");
+        git(&dst, &["config", "user.name", "Test"])?;
+        git(&dst, &["config", "user.email", "test@example.com"])?;
+        let cut = fs::read(dst.join(".git/shallow"))?;
+        assert_rgit(&dst, &["pull", "--ff-only"])?;
+        fs::write(root.join("advanced"), "advance\n")?;
+        git(root, &["add", "advanced"])?;
+        git(root, &["commit", "-m", "advance"])?;
+        git(root, &["push", "server.git", "main"])?;
+        assert_rgit(&dst, &["pull", "--ff-only"])?;
+        assert_eq!(fs::read(dst.join("advanced"))?, b"advance\n");
+        assert_eq!(fs::read(dst.join(".git/shallow"))?, cut);
+        assert_eq!(git(&dst, &["rev-list", "--count", "HEAD"])?.stdout, b"2\n");
+        git(&dst, &["fsck", "--strict"])?;
+        server.finish();
+    }
+    Ok(())
+}
+
+#[test]
+fn orca_v2_multiple_rounds_repeat_wants_and_offer_more_history() -> Result {
+    let src = fixture("sha1")?;
+    let root = src.path();
+    for branch in ["other", "main"] {
+        git(root, &["checkout", branch])?;
+        for n in 0..17 {
+            git(
+                root,
+                &["commit", "--allow-empty", "-m", &format!("{branch}{n}")],
+            )?;
+        }
+    }
+    git(root, &["clone", "--bare", ".", "server.git"])?;
+    let server = Server::new(root)?;
+    let dst = root.join("dst");
+    assert_rgit(root, &["clone", &server.url, "dst"])?;
+    *server.bundles.lock().unwrap() = Some(BundleFixture {
+        url: format!("{}/source.bundle", server.url),
+        contents: Vec::new(),
+        requests: Vec::new(),
+        fetches: Vec::new(),
+        pack_bytes: Vec::new(),
+        ignore_ranges: false,
+        rotate: false,
+    });
+    for branch in ["other", "main"] {
+        git(root, &["checkout", branch])?;
+        git(root, &["commit", "--allow-empty", "-m", "advance"])?;
+    }
+    git(root, &["push", "server.git", "main", "other"])?;
+    assert_rgit(&dst, &["fetch", "origin"])?;
+    {
+        let log = server.bundles.lock().unwrap();
+        let log = log.as_ref().ok_or("missing capture")?;
+        assert_eq!(log.fetches.len(), 2);
+        let first = String::from_utf8_lossy(&log.fetches[0]);
+        let last = String::from_utf8_lossy(&log.fetches[1]);
+        assert_eq!(first.matches("have ").count(), 32);
+        assert_eq!(last.matches("have ").count(), 35);
+        assert_eq!(first.matches("want ").count(), 2);
+        assert_eq!(last.matches("want ").count(), 2);
+        assert!(!first.contains("0009done\n"));
+        assert!(last.contains("0009done\n"));
+    }
+    git(&dst, &["fsck", "--strict"])?;
+    server.finish();
+    Ok(())
+}

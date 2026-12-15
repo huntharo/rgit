@@ -1201,6 +1201,7 @@ impl Repository {
         let reftable = self.inner.transport_reftable()?;
         let mut previous: Option<&[u8]> = None;
         let mut log_paths = BTreeMap::new();
+        let mut common_anchors = None;
         for edit in edits {
             let name = edit.name.as_slice();
             if previous.is_some_and(|old| old >= name)
@@ -1218,8 +1219,11 @@ impl Repository {
                 self.check_object_id(id)?;
             }
             if message(edit).is_some() && reftable.is_none() {
-                let anchors = RefAnchors::open(self)?;
-                let targets = self.reflog_targets(&anchors, &location, false)?;
+                let anchors = match &common_anchors {
+                    Some(anchors) => anchors,
+                    None => common_anchors.insert(RefAnchors::open(self)?),
+                };
+                let targets = self.reflog_targets(anchors, &location, false)?;
                 for (shared, path) in &targets {
                     let root = if *shared {
                         &anchors.common
@@ -1349,6 +1353,59 @@ impl Repository {
             }
             publication.map_err(super::branch::boxed)?;
             return Ok(());
+        }
+        // Use the same old-value preparation and single-rename commit as
+        // atomic receive-pack. Keep small transactions and local branches
+        // on their existing path.
+        if edits.len() >= 32
+            && edits.iter().all(|edit| {
+                matches!(edit.action, RefAction::Set(_))
+                    && (edit.name.starts_with(b"refs/remotes/")
+                        || edit.name.starts_with(b"refs/tags/"))
+            })
+        {
+            return self.publish_packed_transaction(edits, publish_objects, || {
+                let Some(log) = transport_log else {
+                    return Ok(());
+                };
+                let anchor = self.inner.shared();
+                let mut directories = std::collections::BTreeSet::new();
+                for chunk in edits.chunks(32) {
+                    let mut files = Vec::new();
+                    for edit in chunk {
+                        let (Some(text), Some(targets), RefAction::Set(new)) =
+                            (message(edit), log_paths.get(&edit.name), edit.action)
+                        else {
+                            continue;
+                        };
+                        let old = expected_id(edit.expected)
+                            .unwrap_or_else(|| ObjectId::null(self.object_hash()));
+                        let line = reflog_line(
+                            old,
+                            new,
+                            &RefLog {
+                                committer: log.committer.clone(),
+                                message: text.clone(),
+                            },
+                        );
+                        for (_, path) in targets {
+                            create_ref_dirs(anchor, path)?;
+                            let (mut file, created) = anchor.open_append(path, 0o666)?;
+                            file.write_all(&line)?;
+                            files.push(file);
+                            if created && let Some(end) = path.iter().rposition(|&b| b == b'/') {
+                                directories.insert(&path[..end]);
+                            }
+                        }
+                    }
+                    sync_log_batch(&files)?;
+                }
+                for dir in directories {
+                    anchor.sub(dir)?.sync()?;
+                }
+                super::failpoint("transport.ref-logged")?;
+                Ok(())
+            });
         }
         let git = self.inner.git_anchor();
         let anchor = self.inner.shared();
@@ -1512,12 +1569,20 @@ impl Repository {
         edits: &[super::RefEdit],
         publish_objects: impl FnOnce() -> Result<(), crate::transport::Error>,
     ) -> Result<(), crate::transport::Error> {
-        use super::{RefAction, branch::Packed};
-        use crate::transport::Error as TransportError;
-
         if edits.len() <= 1 || self.inner.transport_reftable()?.is_some() {
             return self.publish_transport_refs(edits, true, publish_objects);
         }
+        self.publish_packed_transaction(edits, publish_objects, || Ok(()))
+    }
+
+    fn publish_packed_transaction(
+        &self,
+        edits: &[super::RefEdit],
+        publish_objects: impl FnOnce() -> Result<(), crate::transport::Error>,
+        publish_logs: impl FnOnce() -> Result<(), crate::transport::Error>,
+    ) -> Result<(), crate::transport::Error> {
+        use super::{RefAction, branch::Packed};
+        use crate::transport::Error as TransportError;
         let anchor = self.inner.shared();
         let hash = self.object_hash();
         let git = self.inner.git_anchor();
@@ -1656,6 +1721,7 @@ impl Repository {
                     "packed refs changed during atomic preparation",
                 ));
             }
+            let mut removed_from = std::collections::BTreeSet::new();
             for (index, name, observed) in loose {
                 locks[index].confirm_ownership()?;
                 if anchor.lstat(name)? != Some(observed) {
@@ -1664,10 +1730,20 @@ impl Repository {
                     ));
                 }
                 anchor.unlink(name)?;
-                sync_parent_dir(anchor, name)?;
+                if let Some(end) = name.iter().rposition(|&b| b == b'/') {
+                    removed_from.insert(&name[..end]);
+                }
+            }
+            for dir in removed_from {
+                anchor.sub(dir)?.sync()?;
             }
             super::failpoint("transport.atomic-packed-prepared")?;
         }
+        for lock in &locks {
+            lock.confirm_ownership()?;
+        }
+        packed_lock.confirm_ownership()?;
+        publish_logs()?;
         packed_lock.write_all(&after)?;
         packed_lock.sync_content()?;
         for lock in &locks {
@@ -1676,6 +1752,28 @@ impl Repository {
         packed_lock.publish_synced()?;
         Ok(())
     }
+}
+
+/// Bound both outstanding descriptors and synchronous flushes. Each log
+/// still reaches stable storage before the packed-refs publication.
+fn sync_log_batch(files: &[std::fs::File]) -> std::io::Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for chunk in files.chunks(files.len().div_ceil(4)) {
+            workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                chunk.iter().try_for_each(std::fs::File::sync_all)
+            })?);
+        }
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| std::io::Error::other("reflog sync worker failed"))??;
+        }
+        Ok(())
+    })
 }
 
 fn encode_atomic_packed(

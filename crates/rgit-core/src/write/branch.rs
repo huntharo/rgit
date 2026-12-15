@@ -719,7 +719,14 @@ impl LocalRepository {
     }
 
     pub(super) fn check_full_history(&self) -> Result<(), Error> {
+        self.check_history(false)
+    }
+
+    pub(super) fn check_history(&self, allow_shallow: bool) -> Result<(), Error> {
         for path in [b"shallow".as_slice(), b"info/grafts"] {
+            if allow_shallow && path == b"shallow" {
+                continue;
+            }
             if self.common.lstat(path)?.is_some() {
                 return Err(Error::UnsupportedHistory("shallow or grafted history"));
             }

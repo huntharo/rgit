@@ -586,6 +586,7 @@ fn retrieve(
                 destination: Some(&destination),
                 filter,
                 follow_seed_tags: false,
+                common_tips: None,
                 wants: &wants,
                 ancestry: None,
             },

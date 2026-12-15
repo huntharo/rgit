@@ -728,6 +728,7 @@ fn fetch_request(
     plan: &FetchRequest<'_>,
     include_tag: bool,
     options: &[Vec<u8>],
+    done: bool,
 ) -> Result<Vec<u8>, Error> {
     let FetchRequest {
         named: _,
@@ -747,7 +748,9 @@ fn fetch_request(
     if cap.wait_for_done {
         pktline::append(&mut request, b"wait-for-done\n")?;
     }
-    // Never request a thin pack. Only verified bundle tips are used as haves.
+    if !haves.is_empty() {
+        pktline::append(&mut request, b"thin-pack\n")?;
+    }
     pktline::append(&mut request, b"no-progress\n")?;
     pktline::append(&mut request, b"ofs-delta\n")?;
     if include_tag {
@@ -789,10 +792,6 @@ fn fetch_request(
             &[b"filter ".as_slice(), &filter.spec(), b"\n"].concat(),
         )?;
     }
-    for oid in haves {
-        let hex = oid.to_hex().map_err(crate::Error::from)?;
-        pktline::append(&mut request, &[b"have ", hex.as_slice(), b"\n"].concat())?;
-    }
     let named = named_wants(cap, plan);
     for name in named.keys() {
         ref_name(name)?;
@@ -806,7 +805,13 @@ fn fetch_request(
         let hex = oid.to_hex().map_err(crate::Error::from)?;
         pktline::append(&mut request, &[b"want ", hex.as_slice(), b"\n"].concat())?;
     }
-    pktline::append(&mut request, b"done\n")?;
+    for oid in haves {
+        let hex = oid.to_hex().map_err(crate::Error::from)?;
+        pktline::append(&mut request, &[b"have ", hex.as_slice(), b"\n"].concat())?;
+    }
+    if done {
+        pktline::append(&mut request, b"done\n")?;
+    }
     request.extend_from_slice(b"0000");
     Ok(request)
 }
@@ -819,7 +824,39 @@ pub(super) fn fetch(
     include_tag: bool,
     out: &mut impl Write,
 ) -> Result<Boundaries, Error> {
+    // Stateless rounds repeat the wants and the cumulative offered set.
+    // wait-for-done guarantees that a probe cannot start a pack response.
     let options = conn.server_options();
+    if matches!(discovery, Some(Protocol::V2 { .. })) && plan.haves.len() > 32 {
+        for limit in [32, 128, 256] {
+            if limit >= plan.haves.len() {
+                break;
+            }
+            let offered = plan.haves.iter().take(limit).copied().collect();
+            let probe = FetchRequest {
+                haves: &offered,
+                ..*plan
+            };
+            let ready = upload(
+                conn,
+                policy,
+                |ad| {
+                    let Advertisement::V2(cap) = &ad else {
+                        return Err(Error::Protocol("server changed negotiation protocol"));
+                    };
+                    if !cap.wait_for_done {
+                        return Ok(Upload::Complete(true));
+                    }
+                    let request = fetch_request(cap, &probe, include_tag, options, false)?;
+                    Ok(Upload::Request(ad, request))
+                },
+                |_, reader, input| acknowledgments(reader, input, plan.hash, &offered),
+            )?;
+            if ready {
+                break;
+            }
+        }
+    }
     upload(
         conn,
         policy,
@@ -831,7 +868,7 @@ pub(super) fn fetch(
                 return Err(Error::Protocol("server lost Git protocol v2 ref-in-want"));
             }
             let request = match &ad {
-                Advertisement::V2(cap) => fetch_request(cap, plan, include_tag, options)?,
+                Advertisement::V2(cap) => fetch_request(cap, plan, include_tag, options, true)?,
                 Advertisement::V0(legacy) => {
                     legacy_fetch_request(legacy, plan, include_tag, options)?
                 }
@@ -846,6 +883,40 @@ pub(super) fn fetch(
             }
         },
     )
+}
+
+fn acknowledgments(
+    reader: &mut Reader<'_>,
+    input: &mut (impl Read + ?Sized),
+    hash: HashKind,
+    offered: &BTreeSet<Oid>,
+) -> Result<bool, Error> {
+    if !matches!(
+        reader.packet(input)?,
+        Packet::Data(b"acknowledgments\n" | b"acknowledgments")
+    ) {
+        return Err(Error::Protocol("missing acknowledgment section"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut nak = false;
+    let mut ready = false;
+    loop {
+        match reader.packet(input)? {
+            Packet::Flush if nak || ready || !seen.is_empty() => return Ok(ready),
+            Packet::Data(line) if !ready => match line.strip_suffix(b"\n").unwrap_or(line) {
+                b"NAK" if !nak && seen.is_empty() => nak = true,
+                b"ready" if !nak => ready = true,
+                line if !nak && line.starts_with(b"ACK ") => {
+                    let oid = id(hash, &line[4..])?;
+                    if !offered.contains(&oid) || !seen.insert(oid) {
+                        return Err(Error::Protocol("unexpected negotiation acknowledgment"));
+                    }
+                }
+                _ => return Err(Error::Protocol("invalid negotiation acknowledgment")),
+            },
+            _ => return Err(Error::Protocol("incomplete negotiation acknowledgment")),
+        }
+    }
 }
 
 fn fetch_response(
@@ -1540,6 +1611,33 @@ mod tests {
         Ok(bytes)
     }
 
+    #[test]
+    fn orca_negotiation_rejects_unoffered_or_duplicate_ack() -> Result<(), Error> {
+        let cancel = Cancellation::default();
+        let tip = Oid::Sha1([1; 20]);
+        let offered = BTreeSet::from([tip]);
+        let ack = format!("ACK {}\n", crate::ObjectId::from(tip));
+        for (rows, expected) in [
+            (vec!["NAK\n"], Some(false)),
+            (vec![ack.as_str(), "ready\n"], Some(true)),
+            (vec![ack.as_str(), ack.as_str()], None),
+            (vec!["ACK 2222222222222222222222222222222222222222\n"], None),
+        ] {
+            let mut data = Vec::new();
+            pktline::append(&mut data, b"acknowledgments\n")?;
+            for row in rows {
+                pktline::append(&mut data, row.as_bytes())?;
+            }
+            data.extend_from_slice(b"0000");
+            let mut reader = Reader::new(&cancel);
+            assert_eq!(
+                acknowledgments(&mut reader, &mut data.as_slice(), HashKind::Sha1, &offered).ok(),
+                expected
+            );
+        }
+        Ok(())
+    }
+
     // upstream=t5703
     #[test]
     fn wanted_refs_must_match_the_discovery_snapshot() -> Result<(), Error> {
@@ -1627,7 +1725,7 @@ mod tests {
             haves: &empty,
         };
         let mut options = vec![b"mode=one".to_vec(), b"mode=two".to_vec()];
-        let request = fetch_request(&cap, &plan, false, &options)?;
+        let request = fetch_request(&cap, &plan, false, &options, true)?;
         let assert_order = |wire: &[u8], ordered: &[&[u8]]| {
             let mut tail = wire;
             for entry in ordered {
@@ -1662,7 +1760,7 @@ mod tests {
             hash: HashKind::Sha1,
             ..plan
         };
-        assert!(fetch_request(&cap, &wrong, false, &options).is_err());
+        assert!(fetch_request(&cap, &wrong, false, &options, true).is_err());
 
         let bare = advertisement(&[b"ls-refs\n", b"fetch\n"])?;
         let Advertisement::V2(cap) =

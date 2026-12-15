@@ -359,8 +359,21 @@ impl Repository {
         Ok(Self { inner })
     }
 
-    pub(crate) fn preflight_integration(&self, request: &CommitRequest) -> Result<(), Error> {
-        History::open_projected(self, request)?.start().map(|_| ())
+    pub(crate) fn preflight_integration(
+        &self,
+        request: &CommitRequest,
+        ff_only: bool,
+    ) -> Result<(), Error> {
+        let history = History::open_integration(self, request, ff_only)?;
+        if ff_only && self.is_shallow()? {
+            // A no-op never projects a tree. Check the operation state and
+            // index now, then let the normal fast-forward checkout protect
+            // affected paths once we know which tip was fetched.
+            history.start_head()?;
+            history.indexed(&IndexSnapshot::read(&history.local.git)?)?;
+            return Ok(());
+        }
+        history.start().map(|_| ())
     }
 
     pub(crate) fn integration_branch(&self) -> Result<Option<Vec<u8>>, Error> {
@@ -472,7 +485,11 @@ impl Repository {
         if targets.iter().any(|target| target.contains(&b'\n')) {
             return Err(Error::UnsupportedCapability("newline in merge target"));
         }
-        let mut history = History::open_projected(self, request)?;
+        let mut history = History::open_integration(
+            self,
+            request,
+            ff_only && targets.len() == 1 && settings.squash.is_none(),
+        )?;
         history.hooks = hooks;
         history.merge_signoff = settings.signoff;
         history.stop_before_commit = settings.no_commit && settings.squash.is_none();
@@ -1680,7 +1697,16 @@ impl<'a> History<'a> {
     }
 
     fn open_projected(repo: &'a Repository, request: &'a CommitRequest) -> Result<Self, Error> {
-        let mut history = Self::open(repo, request)?;
+        Self::open_integration(repo, request, false)
+    }
+
+    fn open_integration(
+        repo: &'a Repository,
+        request: &'a CommitRequest,
+        ff_only: bool,
+    ) -> Result<Self, Error> {
+        repo.refuse_unsupported_commit_config()?;
+        let mut history = Self::open_checked(repo, request, ff_only)?;
         history.enable_sparse()?;
         Ok(history)
     }
@@ -1713,6 +1739,10 @@ impl<'a> History<'a> {
     }
 
     fn open_local(repo: &Repository) -> Result<LocalRepository, Error> {
+        Self::open_local_checked(repo, false)
+    }
+
+    fn open_local_checked(repo: &Repository, ff_only: bool) -> Result<LocalRepository, Error> {
         let worktree = repo.work_dir().ok_or(Error::UnsupportedCapability(
             "integration requires a worktree",
         ))?;
@@ -1743,12 +1773,25 @@ impl<'a> History<'a> {
                 return Err(WorkflowError::Conflict(b"repository roots".to_vec()).into());
             }
         }
-        local.check_full_history()?;
+        local.check_history(ff_only)?;
+        if ff_only {
+            // Validate the cut even for identical tips. integration_bases
+            // treats declared shallow commits as roots.
+            repo.is_shallow()?;
+        }
         check_object_store(&local.common)?;
         Ok(local)
     }
 
     fn open_for_commit(repo: &'a Repository, request: &'a CommitRequest) -> Result<Self, Error> {
+        Self::open_checked(repo, request, false)
+    }
+
+    fn open_checked(
+        repo: &'a Repository,
+        request: &'a CommitRequest,
+        ff_only: bool,
+    ) -> Result<Self, Error> {
         repo.inspection_execution_policy()?;
         repo.refuse_unsupported_commit_encoding()?;
         validate_signature(&request.author)?;
@@ -1756,7 +1799,7 @@ impl<'a> History<'a> {
         if request.message.contains(&0) {
             return Err(WorkflowError::Malformed("integration message").into());
         }
-        let local = Self::open_local(repo)?;
+        let local = Self::open_local_checked(repo, ff_only)?;
         // Keep the configured promisor so checkout can batch missing blobs.
         // Integration always reads the actual history without replacements.
         if local.store.shared().id()? != local.common.id()? {

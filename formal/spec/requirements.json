@@ -8139,6 +8139,42 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/add_syscall_bloom_perf.rs::default_trust_stat_cache_false_detects_same_size_same_mtime_edits_seq_and_par"
     },
+    "REQ-PERF-820": {
+      "statement": "Default v2 fetch offers local commits, accepts thin deltas with verified local bases, installs a self-contained pack and skips repeat pack requests.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::orca_v2_incremental_thin_fetch_uses_verified_local_bases"
+    },
+    "REQ-PERF-821": {
+      "statement": "Bulk remote tracking updates preserve old values across packed preparation, respect foreign locks and sync reflogs before a single packed ref publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_local.rs::orca_bulk_fetch_prepares_loose_shadows_before_atomic_publication"
+    },
+    "REQ-PERF-822": {
+      "statement": "File-backed point and prefix lookups agree with physical indexes for both hash widths without materializing a reverse index. Automatic abbreviation scales with packed object count.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/odb.rs::orca_positional_index_and_auto_abbrev"
+    },
+    "REQ-PERF-823": {
+      "statement": "Opt-in stat checking partitions plain tracked files by directory, with content fallback and status and diff results matching Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::orca_parallel_stat_and_content_fallback_match_git"
+    },
+    "REQ-PERF-824": {
+      "statement": "Packed ref enumeration honors loose and symbolic overrides and renders direct object names without dereferencing their objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_local.rs::orca_packed_listing_uses_loose_overrides_and_name_only_formats"
+    },
+    "REQ-PERF-825": {
+      "statement": "Shallow fast-forward-only pull supports an unchanged tip and a verified descendant while preserving the cut for both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::orca_shallow_pull_noop_then_fast_forward"
+    },
     "REQ-OBJ-820": {
       "statement": "Native cruft pack writing (pack-objects --cruft and repack --cruft) writes standard Git .mtimes v1 sidecars (MTME magic, version 1, hash ID 1=SHA-1/2=SHA-256, big-endian u32 mtimes in pack-index OID order, pack checksum + file checksum) preserving loose and prior cruft mtimes and cross-verifying with C Git fsck --strict.",
       "tier": "os_oracle",

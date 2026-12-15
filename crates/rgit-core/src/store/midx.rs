@@ -77,6 +77,49 @@ impl Midx {
         Ok(Some(order))
     }
 
+    /// Check that the optional accelerator adds no unique pack. Do not
+    /// use its OID or offset tables for a physical-index lookup.
+    pub(super) fn covered_by_indexes(
+        dir: &Anchor,
+        hash: HashKind,
+        indexes: &BTreeSet<&[u8]>,
+    ) -> Result<bool, Error> {
+        use std::io::Read;
+        let (mut file, meta) = dir.open_read(b"multi-pack-index")?;
+        let mut header = [0; 36];
+        file.read_exact(&mut header)?;
+        if &header[..4] != b"MIDX"
+            || !matches!(header[4], 1 | 2)
+            || header[5] != hash_version(hash)
+            || header[7] != 0
+            || &header[12..16] != b"PNAM"
+            || meta.len > super::odb::PACK_INDEX_LIMIT as u64
+        {
+            return Ok(false);
+        }
+        let count = word(&header, 8)? as usize;
+        let start = wide(&header, 16)?;
+        let end = wide(&header, 28)?;
+        if header[6] == 0
+            || count > indexes.len()
+            || start != 24 + 12 * u64::from(header[6])
+            || end < start
+            || end - start > (count * 80 + 3) as u64
+            || end > meta.len
+        {
+            return Ok(false);
+        }
+        let mut bytes = vec![0; end as usize - header.len()];
+        file.read_exact(&mut bytes)?;
+        let names = parse_names(
+            &bytes[start as usize - header.len()..],
+            count,
+            header[4],
+            &mut 0,
+        )?;
+        Ok(names.iter().all(|name| indexes.contains(name.as_slice())))
+    }
+
     /// Verify the common four-chunk layout in one sequential pass for a
     /// single graph tip. Keep only the matching location. Other layouts,
     /// including large offsets and bitmap chunks, use the general reader.
@@ -778,8 +821,8 @@ pub(crate) fn encode_incremental_bitmap(
 ) -> Result<Option<Vec<u8>>, crate::Error> {
     const FULL_DAG: u16 = 1;
     const HASH_CACHE: u16 = 4;
-    const MAX_OBJECTS: usize = 1_000_000;
-    const MAX_EDGES: usize = 4_000_000;
+    const MAX_OBJECTS: usize = crate::store::pack::MAX_PACK_OBJECTS;
+    const MAX_EDGES: usize = MAX_OBJECTS * 4;
     const MAX_SELECTED: usize = 32;
 
     let hash = layer.checksum.kind();

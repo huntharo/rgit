@@ -1825,7 +1825,7 @@ impl Repository {
         {
             return Ok(None);
         }
-        let graph = match WalkGraph::load(&common.sub(b"objects")?, self.object_hash()) {
+        let graph = match WalkGraph::load_for_count(&common.sub(b"objects")?, self.object_hash()) {
             Ok(Some(graph)) => graph,
             Ok(None)
             | Err(

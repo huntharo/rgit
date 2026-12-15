@@ -208,6 +208,24 @@ struct WalkLayer {
 }
 
 impl WalkGraph {
+    /// For a bounded, unfiltered log the lazy commit heap is cheaper than
+    /// decoding a large graph (including all generation data) up front.
+    pub(crate) fn large_base(objects: &Anchor, hash: HashKind) -> Result<bool, Error> {
+        const LARGE: u64 = 1024 * 1024;
+        if let Some(meta) = objects.lstat(GRAPH)? {
+            return Ok(meta.len >= LARGE);
+        }
+        let Some(chain) = read_optional(objects, CHAIN, 128 * MAX_LAYERS)? else {
+            return Ok(false);
+        };
+        let Some(&first) = parse_chain(hash, &chain)?.first() else {
+            return Ok(false);
+        };
+        Ok(objects
+            .lstat(&layer_path(first))?
+            .is_some_and(|m| m.len >= LARGE))
+    }
+
     pub(crate) fn load(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
         Self::load_for_paths(objects, hash, &[])
     }
@@ -230,6 +248,21 @@ impl WalkGraph {
         hash: HashKind,
         paths: &[&[u8]],
     ) -> Result<Option<Self>, Error> {
+        Self::load_walk(objects, hash, paths, true)
+    }
+
+    /// Count traversals need only positions and parent lists. Verify each
+    /// layer normally but release dates and generation data after decoding.
+    pub(crate) fn load_for_count(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
+        Self::load_walk(objects, hash, &[], false)
+    }
+
+    fn load_walk(
+        objects: &Anchor,
+        hash: HashKind,
+        paths: &[&[u8]],
+        details: bool,
+    ) -> Result<Option<Self>, Error> {
         let mut graph = Self::default();
         let mut base = Graph::default();
         let mut links = 0usize;
@@ -240,9 +273,12 @@ impl WalkGraph {
                 return Err(Error::Limit("commit-graph links"));
             }
             let width = hash.byte_len();
-            let mut trees = Vec::with_capacity(layer.times.len() * width);
-            for row in layer.data.chunks_exact(width + 16) {
-                trees.extend_from_slice(&row[..width]);
+            let mut trees = Vec::new();
+            if details {
+                trees.reserve(layer.times.len() * width);
+                for row in layer.data.chunks_exact(width + 16) {
+                    trees.extend_from_slice(&row[..width]);
+                }
             }
             graph
                 .layer_of
@@ -254,7 +290,7 @@ impl WalkGraph {
             graph.data.push(WalkLayer {
                 unchanged,
                 parents: layer.parents,
-                times: layer.times,
+                times: if details { layer.times } else { Vec::new() },
                 trees,
             });
             if base.layers.is_empty() {
@@ -281,8 +317,10 @@ impl WalkGraph {
         graph.uses_v2 =
             !base.layers.is_empty() && base.layers.iter().all(|layer| layer.generation_data);
         graph.layers = base.layers;
-        graph.levels = base.levels;
-        graph.corrected = base.corrected;
+        if details {
+            graph.levels = base.levels;
+            graph.corrected = base.corrected;
+        }
         Ok(Some(graph))
     }
 

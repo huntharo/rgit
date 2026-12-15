@@ -1321,6 +1321,16 @@ impl Repository {
             None
         };
         let objects = common.sub(b"objects")?;
+        if limit <= 256
+            && paths.is_empty()
+            && walk.skip == 0
+            && !walk.has_ref_selectors()
+            && revisions.len() <= 1
+            && revisions.first().is_none_or(|r| *r == b"HEAD".as_slice())
+            && WalkGraph::large_base(&objects, self.object_hash())?
+        {
+            return Ok(None);
+        }
         let loaded = match &bloom_keys {
             Some(keys) => WalkGraph::load_for_paths(&objects, self.object_hash(), keys),
             None => WalkGraph::load(&objects, self.object_hash()),

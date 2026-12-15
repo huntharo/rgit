@@ -304,6 +304,7 @@ fn bad_record_crc_is_rejected_with_a_valid_index_digest() -> Result {
                     destination: None,
                     filter: None,
                     follow_seed_tags: false,
+                    common_tips: None,
                     wants: &[tip.oid()].into(),
                     ancestry: None,
                 },

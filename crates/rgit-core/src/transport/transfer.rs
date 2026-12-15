@@ -375,7 +375,12 @@ fn fetch_with_heads(
         }
     }
     let root = preflight(repo)?;
-    let local = local_refs(repo)?;
+    let local: BTreeMap<Vec<u8>, ObjectId> = repo
+        .inner
+        .reference_names_and_ids()?
+        .into_iter()
+        .map(|r| (r.name, r.oid.into()))
+        .collect();
     let specs = remote_name
         .as_deref()
         .map(|name| tracking_specs(repo, name))
@@ -486,7 +491,12 @@ fn fetch_with_heads(
             let integrated = Some(short) == branch;
             if integrated {
                 integration_target = Some(new);
-                fetch_ref = true;
+                // An unchanged tracking tip needs no new pack. The normal
+                // mapping below requests it when the destination changed.
+                fetch_ref |= !specs.iter().any(|spec| {
+                    spec.destination(&reference.name)
+                        .is_some_and(|name| local.get(&name) == Some(&new))
+                });
             }
             for spec in &specs {
                 if let Some(name) = spec.destination(&reference.name) {
@@ -561,7 +571,8 @@ fn fetch_with_heads(
             }
             let old = local.get(&name).copied();
             if !noop
-                && (peer.legacy() || (skipping && matches!(peer, Peer::Network(..))))
+                && (peer.legacy() || matches!(peer, Peer::Network(..)))
+                && reference.name.starts_with(b"refs/heads/")
                 && let Some(id) = old
             {
                 prior_tips.insert(id.oid());
@@ -680,7 +691,61 @@ fn fetch_with_heads(
         return Err(Error::Protocol("bundle seeding requires complete history"));
     }
     let mut haves = bundle_uri::seed(repo, &root, bundles, options, remote_name.as_deref())?;
-    haves.extend(prior_tips);
+    if !noop && !refs.is_empty() && matches!(peer, Peer::Network(..)) {
+        // Prefer the tips of changed branches. A new destination (or an
+        // explicit URL) can still share history with local branches.
+        let mut tips = updates
+            .values()
+            .filter_map(|e| match e.expected {
+                RefExpectation::MustEqual(id) if prior_tips.contains(&id.oid()) => Some(id.oid()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        if tips.is_empty()
+            || updates
+                .values()
+                .any(|e| matches!(e.expected, RefExpectation::MustNotExist))
+        {
+            tips.extend(
+                local
+                    .iter()
+                    .filter(|(name, _)| name.starts_with(b"refs/heads/"))
+                    .map(|(_, id)| id.oid()),
+            );
+            tips.extend(prior_tips.iter().copied().take(128));
+        }
+        let cuts = shallow::read(repo, repo.inner.shared())?;
+        let db = repo.inner.local_object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
+        // Walk first parents within a fixed work budget. Skipping
+        // progressively spaces the offers along each branch, while
+        // always including the previous tip. Respect local shallow cuts.
+        let mut pending: std::collections::VecDeque<_> =
+            tips.into_iter().take(512).map(|id| (id, 0usize)).collect();
+        let mut seen = BTreeSet::new();
+        while let Some((id, distance)) = pending.pop_front() {
+            if seen.len() >= 512 {
+                break;
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            let object = match reader.read(id) {
+                Ok(object) if object.kind == rgit_kernel::oid::ObjectKind::Commit => object,
+                Ok(_) | Err(crate::store::Error::MissingObject(_)) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if !skipping || distance == 0 || distance.is_power_of_two() {
+                haves.insert(id);
+            }
+            if distance < 31
+                && !cuts.contains(&id)
+                && let Some(parent) = crate::graph::commit_parents(&object.data, id.kind())?.first()
+            {
+                pending.push_back((parent.oid(), distance + 1));
+            }
+        }
+    }
     let tags = tag_differences(&local, &announced.refs);
     let log = (!prefetch)
         .then(|| -> Result<_, Error> {
@@ -963,6 +1028,7 @@ fn reflog_messages(
     let action = log.action;
     let mut messages = BTreeMap::new();
     let mut reader = None;
+    let mut local_parents = super::quarantine::Ancestry::new();
     for edit in updates.values() {
         let old = match edit.expected {
             RefExpectation::MustEqual(old) => old,
@@ -984,11 +1050,13 @@ fn reflog_messages(
             RefExpectation::MustNotExist => (FetchChangeKind::Created, b"storing head"),
             RefExpectation::MustEqual(_) if tag => (FetchChangeKind::TagUpdate, b"updating tag"),
             RefExpectation::MustEqual(old) => {
-                let db = match &mut reader {
-                    Some(db) => db,
-                    None => reader.insert(repo.inner.local_object_database()?),
+                let session = match &mut reader {
+                    Some(session) => session,
+                    None => reader.insert(crate::store::odb::ReadSession::new(
+                        repo.inner.local_object_database()?,
+                    )),
                 };
-                if descends(db, ancestry, old.oid(), new.oid())? {
+                if descends_with(session, ancestry, &mut local_parents, old.oid(), new.oid())? {
                     (FetchChangeKind::FastForward, b"fast-forward")
                 } else if log.require_ff.contains(&edit.name) {
                     return Err(Error::Rejected("non-fast-forward branch fetch"));
@@ -1017,8 +1085,23 @@ pub(super) fn descends(
     old: rgit_kernel::oid::Oid,
     new: rgit_kernel::oid::Oid,
 ) -> Result<bool, Error> {
+    descends_with(
+        &mut crate::store::odb::ReadSession::new(db),
+        ancestry,
+        &mut Default::default(),
+        old,
+        new,
+    )
+}
+
+fn descends_with<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
+    reader: &mut crate::store::odb::ReadSession<D>,
+    ancestry: &super::quarantine::Ancestry,
+    local: &mut super::quarantine::Ancestry,
+    old: rgit_kernel::oid::Oid,
+    new: rgit_kernel::oid::Oid,
+) -> Result<bool, Error> {
     const BUDGET: usize = 1_000_000;
-    let mut reader = crate::store::odb::ReadSession::new(db);
     let mut pending = vec![new];
     let mut seen = BTreeSet::new();
     while let Some(id) = pending.pop() {
@@ -1033,7 +1116,7 @@ pub(super) fn descends(
             // destination will require an explicit force in this case.
             return Ok(false);
         }
-        if let Some(parents) = ancestry.get(&id) {
+        if let Some(parents) = ancestry.get(&id).or_else(|| local.get(&id)) {
             pending.extend(parents.iter().copied());
             continue;
         }
@@ -1045,12 +1128,14 @@ pub(super) fn descends(
         if object.kind != rgit_kernel::oid::ObjectKind::Commit {
             return Ok(false);
         }
-        pending.extend(
-            super::quarantine::links(id.kind(), &object)?
-                .into_iter()
-                .filter(|(_, kind)| *kind == rgit_kernel::oid::ObjectKind::Commit)
-                .map(|(target, _)| target),
-        );
+        let parents: Vec<_> = crate::graph::commit_parents(&object.data, id.kind())?
+            .into_iter()
+            .map(ObjectId::oid)
+            .collect();
+        pending.extend(parents.iter().copied());
+        if local.len() < BUDGET {
+            local.insert(id, parents);
+        }
     }
     Ok(false)
 }
@@ -1353,7 +1438,8 @@ pub fn pull_checked(
             "signature verification requires a merge-based pull",
         ));
     }
-    repo.0.preflight_integration(request)?;
+    repo.0
+        .preflight_integration(request, policy == PullPolicy::FastForwardOnly)?;
     let local = repo.0.integration_branch()?;
     let setting = |key| {
         local.as_deref().and_then(|name| {
@@ -2332,6 +2418,7 @@ fn receive(
                 destination: None,
                 filter: None,
                 follow_seed_tags: false,
+                common_tips: None,
                 wants: &wants,
                 ancestry: None,
             },
@@ -2363,6 +2450,7 @@ fn receive(
                 destination: Some(&db),
                 filter: None,
                 follow_seed_tags: false,
+                common_tips: None,
                 wants: &wants,
                 ancestry: None,
             };
@@ -2433,6 +2521,7 @@ fn receive(
                 destination: None,
                 filter: None,
                 follow_seed_tags: false,
+                common_tips: None,
                 wants: &wants,
                 ancestry: None,
             },
@@ -2478,6 +2567,13 @@ fn receive(
             destination: destination.as_ref(),
             filter: plan.filter.map(|(filter, _)| filter),
             follow_seed_tags: !plan.haves.is_empty(),
+            common_tips: (plan.log.is_some()
+                && plan.depth == Depth::Keep
+                && available.is_empty()
+                && next.is_empty()
+                && plan.filter.is_none()
+                && matches!(peer, Peer::Network(..)))
+            .then_some(&plan.haves),
             wants: &wants,
             ancestry: Some(&ancestry),
         };

@@ -20,8 +20,8 @@ const HASH_CACHE: u16 = 4;
 const LOOKUP_TABLE: u16 = 16;
 const PSEUDO_MERGES: u16 = 32;
 const MAX_BITMAP: usize = 64 * 1024 * 1024;
-const MAX_OBJECTS: usize = 1_000_000;
-const MAX_EDGES: usize = 4_000_000;
+const MAX_OBJECTS: usize = crate::store::pack::MAX_PACK_OBJECTS;
+const MAX_EDGES: usize = MAX_OBJECTS * 4;
 const MAX_SELECTED: usize = 32;
 
 #[cfg(test)]

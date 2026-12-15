@@ -1180,8 +1180,12 @@ impl Repository {
         warnings: &mut Vec<RefWarning>,
     ) -> Result<Vec<Vec<u8>>, Error> {
         use crate::store::{Error as StoreError, refs::RefDefect};
+        let refs = crate::store::refs::RefView::open(&self.inner)?;
+        let mut symrefs = BTreeMap::new();
         let references = if matches!(query.source, RefSource::All) {
-            let (refs, defects) = self.inner.list_references(query.include_root)?;
+            let (refs, defects) =
+                self.inner
+                    .list_references(query.include_root, &mut symrefs, &refs)?;
             for (name, defect) in defects {
                 match defect {
                     RefDefect::BadName => warnings.push(RefWarning::BadName(name)),
@@ -1333,14 +1337,15 @@ impl Repository {
             .unwrap_or(true);
         // Keep the same packed-refs or reftable snapshot for every
         // tracking atom, including sort keys and rendered rows.
-        let refs = crate::store::refs::RefView::open(&self.inner)?;
-        let symrefs = refs.symbolic_targets(candidates.iter().map(|c| c.name.as_slice()))?;
+        if !matches!(query.source, RefSource::All) {
+            symrefs = refs.symbolic_targets(candidates.iter().map(|c| c.name.as_slice()))?;
+        }
         let mut context = Context {
             repo: self,
             objects,
             names,
             strict,
-            head: self.inner.head_reference()?.0,
+            head: self.inner.head_in(&refs)?.0,
             symrefs,
             refs: Some(refs),
             abbreviations: None,
@@ -1353,19 +1358,9 @@ impl Repository {
             config,
         };
 
-        let default_sort = [SortKey {
-            atom: Atom {
-                deref: false,
-                field: Field::RefName(Name::Full),
-            },
-            descending: false,
-            version: false,
-        }];
-        let sort = if query.sort.is_empty() {
-            &default_sort[..]
-        } else {
-            query.sort
-        };
+        // The comparator already uses the full reference name as its
+        // final tie-breaker. Avoid a duplicate key allocation per row.
+        let sort = query.sort;
         let mut rows = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             let mut loaded = RowObjects::default();
@@ -1743,6 +1738,14 @@ impl Context<'_> {
         row: &mut RowObjects,
     ) -> Result<Vec<u8>, Error> {
         match &atom.field {
+            Field::ObjectName(abbrev) if !atom.deref => return self.id_text(candidate.id, *abbrev),
+            Field::ObjectType if !atom.deref => {
+                let kind = match row.direct.as_ref() {
+                    Some(object) => object.kind,
+                    None => self.objects.kind(candidate.id)?,
+                };
+                return Ok(kind.as_str().as_bytes().to_vec());
+            }
             Field::RefName(style) => {
                 let mut value = match &candidate.label {
                     Some(label) => label.clone(),

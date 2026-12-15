@@ -634,3 +634,29 @@ fn repeated_config_overrides_follow_last_wins_and_case_insensitive_precedence() 
     assert!(err.is_err(), "invalid boolean override must error");
     Ok(())
 }
+
+#[test]
+fn orca_parallel_stat_and_content_fallback_match_git() -> Result {
+    let tmp = build_nested_repo(16, 40, true)?;
+    let root = tmp.path();
+    git(root, &["config", "rgit.trustStatCache", "true"])?;
+    fs::write(root.join("d05/sub/f0031.txt"), "changed\n")?;
+    fs::remove_file(root.join("d12/sub/f0007.txt"))?;
+    let repo = Repository::discover(root)?;
+    let (status, stats) = measure_status_perf(|| repo.status_report(StatusOptions::default()));
+    assert_eq!(
+        render_porcelain_v1(&status?)?.as_bytes(),
+        cgit_no_locks(root, &["status", "--porcelain=v1"])?
+    );
+    let (diff, checks) =
+        measure_status_perf(|| repo.diff_selected(DiffSource::IndexToWorktree, &[], true));
+    assert_eq!(
+        render_name_status(&diff?.0).as_bytes(),
+        cgit_no_locks(root, &["diff", "--name-status"])?
+    );
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+        assert_eq!(stats.parallel_stat_batches, 1);
+        assert_eq!(checks.parallel_stat_batches, 1);
+    }
+    Ok(())
+}
