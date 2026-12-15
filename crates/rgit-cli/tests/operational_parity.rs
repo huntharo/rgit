@@ -195,6 +195,10 @@ fn pack_and_midx_bitmaps_cross_read_both_hashes() -> Result {
                 #[cfg(windows)]
                 {
                     let mut permissions = fs::metadata(&path)?.permissions();
+                    #[expect(
+                        clippy::permissions_set_readonly_false,
+                        reason = "Windows read-only attribute"
+                    )]
                     permissions.set_readonly(false);
                     fs::set_permissions(&path, permissions)?;
                 }

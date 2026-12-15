@@ -255,6 +255,7 @@ fn update_refs_conflict_then_continue_skip_or_abort_matches_git() -> Result {
 }
 
 /// Removes comments and blank lines and replaces object ids with subjects.
+#[cfg(unix)]
 fn normalized_todo(raw: &str) -> Vec<String> {
     raw.lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
