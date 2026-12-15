@@ -2549,9 +2549,22 @@ fn receive(
     }
     let hash = repo.object_hash();
     let ancestry = std::cell::RefCell::new(super::quarantine::Ancestry::new());
-    let copied = if matches!(plan.copy_local_pack, Some(CopyPack::Wanted))
+    // For a complete, unfiltered local fetch a single physical pack may
+    // already be exactly the requested closure. Quarantine proves that
+    // every copied object is wanted before installing it.
+    let plain_local = plan.log.is_some()
+        && plan.depth == Depth::Keep
+        && previous.is_empty()
+        && plan.filter.is_none()
+        && plan.optional_tags.is_empty()
+        && matches!(peer, Peer::Local(..));
+    let copied = if (plain_local || matches!(plan.copy_local_pack, Some(CopyPack::Wanted)))
         && plan.haves.is_empty()
         && let Some(input) = peer.complete_pack()?
+        && (!plain_local
+            || matches!(&*peer, Peer::Local(source, _)
+            if source.config_bool("pack.usebitmaps")? == Some(false)
+                || crate::store::bitmap::BitmapFiles::open(&source.inner.shared().sub(b"objects")?)?.is_none()))
     {
         copy_pack(
             root,
@@ -2579,19 +2592,38 @@ fn receive(
     } else {
         let quarantine = Quarantine::new(root)?;
         let mut file = quarantine.create_pack()?;
-        let fetched = cancel.finish(peer.fetch(
-            &FetchRequest {
-                named: &plan.refs,
-                hash,
-                wants: &wants,
-                previous: &available,
-                depth: plan.depth,
-                filter: plan.filter.map(|(filter, _)| filter),
-                haves: &plan.haves,
-            },
-            &plan.optional_tags,
-            &mut file,
-        ))?;
+        let delta = if plain_local
+            && !plan.haves.is_empty()
+            && let Peer::Local(source, _) = &*peer
+            && !promisor::configured(&source.inner)
+            && shallow::read(source, source.inner.shared())?.is_empty()
+        {
+            super::push::local_delta(source, repo, &wants, &plan.haves, cancel)?
+        } else {
+            None
+        };
+        let fetched = if let Some(delta) = delta {
+            plan.haves.extend(delta.common_commits());
+            super::local::FetchedPack {
+                boundaries: shallow::Boundaries::new(),
+                negotiated: None,
+                index: Some(delta.write(&mut file, cancel)?),
+            }
+        } else {
+            cancel.finish(peer.fetch(
+                &FetchRequest {
+                    named: &plan.refs,
+                    hash,
+                    wants: &wants,
+                    previous: &available,
+                    depth: plan.depth,
+                    filter: plan.filter.map(|(filter, _)| filter),
+                    haves: &plan.haves,
+                },
+                &plan.optional_tags,
+                &mut file,
+            ))?
+        };
         let next = fetched.boundaries;
         if let Some(negotiated) = fetched.negotiated {
             plan.haves = negotiated;

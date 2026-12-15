@@ -28,7 +28,6 @@ use crate::{
 use super::{
     branch::{
         LocalRepository, WorkflowError, boxed, headers, join, missing, parents, parse_oid, read,
-        read_commit,
     },
     cow::{DonorFile, Donors},
     failpoint,
@@ -38,12 +37,64 @@ use super::{
 const INDEX_LIMIT: usize = 512 * 1024 * 1024;
 const DATA_LIMIT: usize = 512 * 1024 * 1024;
 
+/// An authenticated checkout tree can supply an unchanged directory to
+/// other sides of the same integration, including its already synced trees.
+#[derive(Default)]
+pub(super) struct TreeSnapshot {
+    pub(super) leaves: Tree,
+    directories: BTreeMap<Vec<u8>, Oid>,
+}
+
+impl TreeSnapshot {
+    /// Collapse each untouched subtree to its authenticated tree entry.
+    /// Invalidate every ancestor before sparse projection filters the delta.
+    pub(super) fn plan_result(
+        &self,
+        hash: HashKind,
+        result: &Tree,
+        changed: &BTreeSet<Vec<u8>>,
+    ) -> Result<super::commit::TreePlan, Error> {
+        let dirty: BTreeSet<_> = changed.iter().flat_map(|path| parents(path)).collect();
+        let mut files = Vec::new();
+        let mut skipped: Option<&[u8]> = None;
+        for (path, leaf) in result {
+            if skipped.is_some_and(|prefix| super::branch::is_parent(prefix, path)) {
+                continue;
+            }
+            if let Some((prefix, id)) = parents(path)
+                .filter(|prefix| !dirty.contains(prefix))
+                .find_map(|prefix| self.directories.get(prefix).map(|id| (prefix, *id)))
+            {
+                files.push((prefix, 0o040000, id.into()));
+                skipped = Some(prefix);
+            } else {
+                files.push((path.as_slice(), leaf.mode, leaf.oid.into()));
+            }
+        }
+        crate::Repository::plan_trees(hash, &files)
+    }
+}
+
 impl LocalRepository {
     pub(super) fn tree(&self, id: Option<Oid>) -> Result<Tree, Error> {
         let Some(id) = id else { return Ok(Tree::new()) };
         let db = self.store.object_database().map_err(boxed)?;
-        let data = read_commit(&db, id)?.data;
-        let mut header = headers(&data, b"tree ");
+        Ok(self
+            .snapshot_tree(&mut ReadSession::new(&db), id, None)?
+            .leaves)
+    }
+
+    pub(super) fn snapshot_tree(
+        &self,
+        reader: &mut ReadSession<&ObjectDatabase>,
+        id: Oid,
+        previous: Option<&TreeSnapshot>,
+    ) -> Result<TreeSnapshot, Error> {
+        let object = reader.read(id).map_err(boxed)?;
+        if object.kind != ObjectKind::Commit {
+            return Err(WorkflowError::Malformed("commit type").into());
+        }
+        let mut header = headers(&object.data, b"tree ");
         let root = parse_oid(
             self.hash(),
             header
@@ -54,11 +105,13 @@ impl LocalRepository {
             return Err(WorkflowError::Malformed("duplicate commit tree").into());
         }
         self.sync_object(id)?;
-        self.flatten_tree(&db, root)
+        self.walk_checkout_tree(reader, root, false, previous)
     }
 
     pub(super) fn flatten_tree(&self, db: &ObjectDatabase, root: Oid) -> Result<Tree, Error> {
-        self.walk_checkout_tree(&mut ReadSession::new(db), root, false)
+        Ok(self
+            .walk_checkout_tree(&mut ReadSession::new(db), root, false, None)?
+            .leaves)
     }
 
     fn walk_checkout_tree(
@@ -66,7 +119,9 @@ impl LocalRepository {
         reader: &mut ReadSession<&ObjectDatabase>,
         root: Oid,
         fresh: bool,
-    ) -> Result<Tree, Error> {
+        previous: Option<&TreeSnapshot>,
+    ) -> Result<TreeSnapshot, Error> {
+        let mut directories = BTreeMap::new();
         let mut leaves = BTreeMap::new();
         let mut pending = vec![(Vec::new(), root, 0)];
         let mut count = 0;
@@ -75,8 +130,30 @@ impl LocalRepository {
             if depth >= 128 || (!fresh && count >= 1_000_000) {
                 return Err(WorkflowError::Limit("checkout tree").into());
             }
-            self.sync_object(oid)?;
-            let object = reader.read(oid).map_err(boxed)?;
+            if let Some(old) = previous
+                && old.directories.get(&prefix) == Some(&oid)
+            {
+                let mut start = prefix;
+                if !start.is_empty() {
+                    start.push(b'/');
+                }
+                for (name, leaf) in old
+                    .leaves
+                    .range(start.clone()..)
+                    .take_while(|(name, _)| name.starts_with(&start))
+                {
+                    leaves.insert(name.clone(), *leaf);
+                    count += 1;
+                }
+                continue;
+            }
+            if !fresh {
+                directories.insert(prefix.clone(), oid);
+            }
+            let (object, loose) = reader.read_with_origin(oid).map_err(boxed)?;
+            if loose {
+                self.sync_object(oid)?;
+            }
             if object.kind != ObjectKind::Tree {
                 return Err(WorkflowError::Malformed("tree type").into());
             }
@@ -109,7 +186,10 @@ impl LocalRepository {
         if !fresh {
             validate_names(self, leaves.keys().map(Vec::as_slice))?;
         }
-        Ok(leaves)
+        Ok(TreeSnapshot {
+            leaves,
+            directories,
+        })
     }
 
     /// Only for the private, unpublished destination of an unfiltered files
@@ -138,7 +218,9 @@ impl LocalRepository {
         if header.next().is_some() {
             return Err(WorkflowError::Malformed("duplicate commit tree").into());
         }
-        let target = self.walk_checkout_tree(&mut reader, root, true)?;
+        let target = self
+            .walk_checkout_tree(&mut reader, root, true, None)?
+            .leaves;
         if target.values().any(|leaf| leaf.mode == 0o160000) {
             return super::checkout_gitlink_clone(repo, id);
         }
@@ -1307,17 +1389,73 @@ impl Checkout {
                 rules.values().filter_map(|rule| rule.filter.as_ref()),
             )?;
         }
+        // A filter attribute with no driver is identity. Avoid reading,
+        // cloning and hashing the worktree twice for this common case.
+        if rules
+            .values()
+            .any(|rule| matches!(rule.filter, Some(Attribute::Value(_))))
+        {
+            let config = filter::checkout_config(&repo.store)?;
+            let drivers: BTreeSet<_> = config
+                .entries()
+                .iter()
+                .filter(|entry| entry.section.as_ref() == b"filter")
+                .filter_map(|entry| entry.subsection.as_deref())
+                .collect();
+            for rule in rules.values_mut() {
+                if let Some(Attribute::Value(name)) = &rule.filter
+                    && !drivers.contains(name.as_slice())
+                {
+                    rule.filter = None;
+                }
+            }
+        }
         let mut loaded = 0usize;
         let mut reader = ReadSession::new(db);
+        let mut retained = 0;
+        let mut verified = BTreeMap::new();
         for path in &paths {
-            let mut expected = content(&mut reader, source[path], &mut loaded)?;
+            let leaf = source[path];
+            let plain = rules.get(path).is_some_and(|rule| {
+                !rule.builtin.active() && !matches!(rule.filter, Some(Attribute::Value(_)))
+            });
+            if plain && let Some(&size) = verified.get(&leaf.oid) {
+                loaded = loaded.saturating_add(size);
+                if loaded > DATA_LIMIT {
+                    return Err(WorkflowError::Limit("checkout payloads").into());
+                }
+                let mut expected = Change::new(leaf, Vec::new());
+                expected.clean_worktree = Some((leaf.oid, size as u64));
+                self.clean.insert(path.clone(), expected);
+                continue;
+            }
+            let mut expected = content(&mut reader, leaf, &mut loaded)?;
+            if plain {
+                verified.insert(leaf.oid, expected.data.len());
+            }
             expected.emulate_link =
                 expected.leaf.mode == 0o120000 && !repo.store.settings().symlinks;
             if let Some(rule) = rules.get(path) {
                 prepare_clean(repo, wt, rule, path, &mut expected)?;
             }
+            // These paths are checked again under lock, never installed.
+            // Keep small preimages for direct comparison, then pin only
+            // the authenticated identity and length for regular files.
+            if !expected.is_symlink() {
+                if expected.clean_worktree.is_some()
+                    || retained + expected.data.len() > 4 * 1024 * 1024
+                {
+                    expected
+                        .clean_worktree
+                        .get_or_insert((expected.leaf.oid, expected.data.len() as u64));
+                    expected.data = Vec::new();
+                } else {
+                    retained += expected.data.len();
+                }
+            }
             self.clean.insert(path.clone(), expected);
         }
+        drop(reader);
         self.confirm(wt)
     }
 
@@ -1514,8 +1652,59 @@ impl Checkout {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
             }
         }
-        for (path, expected) in &self.clean {
-            if !self.was_missing(path) && !matches_content(wt, path, expected, self.trust_mode)? {
+        if self.clean.len() < 1024 || super::object::failpoint_active() {
+            return self.confirm_files(wt, self.clean.iter());
+        }
+        // A large integration can recheck the preimages several times.
+        // Parallelize read-only comparisons within each barrier. Join in
+        // path order before proceeding to the next publication step.
+        let entries: Vec<_> = self.clean.iter().collect();
+        let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let io = crate::fsx::current_io_scope();
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for chunk in entries.chunks(entries.len().div_ceil(lanes)) {
+                let io = io.clone();
+                workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    self.confirm_files(wt, chunk.iter().copied())
+                })?);
+            }
+            for worker in workers {
+                worker.join().map_err(|_| {
+                    Error::UnsupportedCapability("checkout comparison worker panicked")
+                })??;
+            }
+            Ok(())
+        })
+    }
+
+    fn confirm_files<'a>(
+        &self,
+        wt: &Anchor,
+        files: impl Iterator<Item = (&'a Vec<u8>, &'a Change)>,
+    ) -> Result<(), Error> {
+        #[cfg(unix)]
+        let mut parents = crate::fsx::DirCache::new(wt);
+        for (path, expected) in files {
+            if self.was_missing(path) {
+                continue;
+            }
+            #[cfg(unix)]
+            let held;
+            #[cfg(unix)]
+            let (wt, name) = if let Some(pos) = path.iter().rposition(|&b| b == b'/')
+                && !self.observed.contains_key(path)
+                && !super::object::failpoint_active()
+            {
+                held = parents.get_held(&path[..pos])?;
+                (&*held, &path[pos + 1..])
+            } else {
+                (wt, path.as_slice())
+            };
+            #[cfg(not(unix))]
+            let name = path.as_slice();
+            if !matches_content(wt, name, expected, self.trust_mode)? {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
             }
         }
@@ -2096,9 +2285,26 @@ fn matches_content(
                 return Ok(false);
             }
             if let Some((id, len)) = expected.clean_worktree {
-                let mut bytes = Vec::new();
-                file.take(len + 1).read_to_end(&mut bytes)?;
-                Ok(super::hash_object(id.kind(), crate::ObjectKind::Blob, &bytes)?.oid() == id)
+                let size = usize::try_from(len)
+                    .map_err(|_| WorkflowError::Limit("clean comparison bytes"))?;
+                let mut digest = crate::store::loose::Checksum::new(id.kind());
+                digest.update(
+                    &rgit_kernel::oid::ObjectHeader {
+                        kind: ObjectKind::Blob,
+                        size,
+                    }
+                    .encode()?,
+                );
+                let mut input = file.take(len + 1);
+                let mut buffer = vec![0; size.clamp(1, 64 * 1024)];
+                loop {
+                    let count = input.read(&mut buffer)?;
+                    if count == 0 {
+                        break;
+                    }
+                    digest.update(&buffer[..count]);
+                }
+                Ok(input.limit() == 1 && digest.finish()? == id)
             } else {
                 file_matches(file, &expected.data)
             }

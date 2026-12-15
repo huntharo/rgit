@@ -315,15 +315,71 @@ impl Repository {
             return Err(Error::UnmergedIndex);
         }
         let mut files = Vec::with_capacity(entries.len());
-        let mut checked = HashSet::new();
+        let mut checked = HashSet::with_capacity(entries.len());
+        let mut blobs = Vec::new();
         for entry in entries {
             check_index_entry(entry, hash)?;
             if !staged_objects.contains(&entry.id) && checked.insert(entry.id) {
-                self.require_kind(anchors, entry.id, ObjectKind::Blob)?;
+                blobs.push(entry.id);
             }
             files.push((entry.path.as_slice(), entry.mode, entry.id));
         }
+        self.check_staged_blobs(anchors, &blobs)?;
         Self::plan_with_existing(hash, &files, Some(anchors), existing)
+    }
+
+    /// A cache-tree certifies neither blob availability nor pack integrity.
+    /// Verify large indexes in parallel with one bounded reader per lane.
+    /// Keep the original anchors and report the first error in index order.
+    fn check_staged_blobs(&self, anchors: &RefAnchors, blobs: &[ObjectId]) -> Result<(), Error> {
+        if blobs.len() < 1024 || super::object::failpoint_active() {
+            for &id in blobs {
+                self.require_kind(anchors, id, ObjectKind::Blob)?;
+            }
+            return Ok(());
+        }
+        let objects = anchors.objects()?;
+        let common = &anchors.common;
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let io = crate::fsx::current_io_scope();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in blobs.chunks(blobs.len().div_ceil(workers)) {
+                let io = io.clone();
+                handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    let mut reader = super::object::WriteReader::default();
+                    for &id in chunk {
+                        let actual = match super::object::loose_header(objects, &id)? {
+                            Some((kind, _)) => kind,
+                            None => reader.read(common, id)?.kind.into(),
+                        };
+                        if actual != ObjectKind::Blob {
+                            return Err(Error::UnexpectedKind {
+                                expected: ObjectKind::Blob,
+                                actual,
+                            });
+                        }
+                    }
+                    Ok(crate::store::hotpath_counters())
+                })?);
+            }
+            for worker in handles {
+                let work = worker.join().map_err(|_| {
+                    Error::UnsupportedCapability("blob verification worker panicked")
+                })??;
+                crate::store::count_work(|total| {
+                    total.odb_opens += work.odb_opens;
+                    total.pack_catalog_opens += work.pack_catalog_opens;
+                    total.pack_verifies += work.pack_verifies;
+                    total.pack_verify_bytes += work.pack_verify_bytes;
+                    total.pack_record_reads += work.pack_record_reads;
+                    total.odb_blob_reads += work.odb_blob_reads;
+                    total.object_reads += work.object_reads;
+                });
+            }
+            Ok(())
+        })
     }
 
     /// Publish the tree batch and sync all loose copies before updating refs.
