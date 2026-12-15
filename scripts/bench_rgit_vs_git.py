@@ -474,7 +474,7 @@ STATUS_VARIANTS = {
     "status-v2-branch": ["status", "--porcelain=v2", "--branch"],
 }
 STATUS_CONFIG = ("core.fsmonitor", "core.untrackedcache", "core.trustctime", "core.checkstat",
-                 "index.version", "index.skiphash", "feature.manyfiles", "rgit.truststatcache",
+                 "index.version", "index.skiphash", "feature.manyfiles",
                  "rgit.apfsgencache")
 
 
@@ -535,9 +535,7 @@ def existing_repo_status(args):
 SYNTHETIC_CONFIGS = {
     "stock": {},
     "no-gen": {"rgit.apfsGenCache": "never"},
-    "trust": {"rgit.trustStatCache": "true", "core.untrackedCache": "true"},
-    "monitor": {"rgit.trustStatCache": "true", "core.untrackedCache": "true",
-                "core.fsmonitor": "true"},
+    "monitor": {"core.untrackedCache": "true", "core.fsmonitor": "true"},
 }
 
 
@@ -632,7 +630,7 @@ def main():
     parser.add_argument("--synthetic-files", type=int,
                         help="measure status on a generated worktree with this many files")
     parser.add_argument("--synthetic-configs", nargs="+", choices=tuple(SYNTHETIC_CONFIGS),
-                        default=("stock", "trust", "monitor"))
+                        default=("stock", "monitor"))
     args = parser.parse_args()
     if not hasattr(os, "wait4"):
         parser.error("per-child peak RSS requires Unix wait4")

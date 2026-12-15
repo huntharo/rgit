@@ -676,9 +676,8 @@ they drop it, and under `keep` or no setting they keep it. When a write
 adds or removes a tracked path, every cached directory from the root to
 that path's parent is marked invalid and its untracked list cleared, so Git
 rescans exactly those directories. A cache rgit cannot decode is replaced
-by a fresh one. By default rgit's status scans the whole worktree. Under
-`rgit.trustStatCache=true` it reuses the cache as described below, and the
-directories these writers invalidated are rescanned.
+by a fresh one. Normal status reuses the cache as described below and
+rescans directories these writers invalidated.
 
 Differences: `--test-untracked-cache` runs rgit's own six directory-mtime
 checks in a scratch directory named `.rgit-mtime-test-*`; the failure report
@@ -817,41 +816,44 @@ That reader accepts exactly what the owned reader accepts. For indexes of
 diff resolve their comparison trees. Index-to-worktree diff borrows paths
 from the slab and keeps owned rows for changed paths, conflict stages and
 explicit copy searches. On large unrestricted worktree diffs, up to four
-workers prefetch bounded batches of no-follow stat data. File contents are
-still read and verified, including edits made through shared mappings.
+workers prefetch bounded batches of no-follow stat data and read files
+that need content verification.
 Nothing derived from the index is used unless the checksum
 matches, and a mismatch is reported before structural errors.
 Status, diff and listing never refresh or write an index, store a Git blob, or
 acquire an index lock. Tests snapshot repository and worktree bytes around inspection;
 those snapshots do not detect same-byte rewrites or metadata-only touches.
 
-By default, status and worktree diff verify tracked content. On APFS they
-can reuse a positive write generation bound to previously verified bytes.
-The per-worktree `rgit-apfs-gen` sidecar uses lock-then-rename publication,
-with the C Git index left intact. A missing baseline, an unavailable or
-changed generation, or an ambiguous observation falls back to the content
-read. `rgit.apfsGenCache=never` disables the sidecar. Native tests cover
-closed-descriptor writable shared mappings, including final unmap.
-Explicit assume-unchanged and skip-worktree flags remain user opt-outs.
-[ADR-0010](decisions/0010-apfs-mmap-detection.md) describes the baseline.
+Status, worktree diff and ordinary `add` use the Git index stat cache.
+A matching stage-zero entry can skip a content read when its mtime in
+whole seconds precedes the index mtime. Equal or later mtimes are racy
+and cannot establish a stat match. Checks include type, size, mtime,
+ctime, Unix device and inode, and the executable bit. `core.fileMode=false`
+ignores the executable bit and `core.trustctime=false` ignores ctime.
+`core.checkStat=minimal` limits the metadata comparison to size and
+whole-second mtime while retaining type and mode checks. As in Git, edits
+that preserve the compared fields may go undetected. Git for Windows
+records creation time for ctime, so an in-place rewrite can preserve it.
 
-The repository-local setting `rgit.trustStatCache=true` opts in to C Git's
-trade-off ([ADR-0008](decisions/0008-opt-in-status-stat-trust.md)).
-Status and worktree diff can then trust matching, non-racy stat data.
-Large scans check regular files in directory-aligned batches. On APFS,
-a fresh index row with built-in text conversion can take the opt-in
-shortcut if the live generation is positive. A prior baseline still
-requires the stronger verification described above. Converted entries
-never seed a generation baseline.
-`core.trustctime` and `core.checkStat=minimal` apply. With a precise
-filesystem monitor reply and a decodable `FSMN` bitmap, status also trusts
-monitor-valid rows that the monitor did not report. In normal mode without
-`--ignored`, it reuses the `UNTR` untracked cache when its identity,
-exclude sources and directory list still match. It rescans directories
+On macOS APFS, a stat or monitor match for a regular file also requires a
+positive live write generation. A fresh C Git index needs no sidecar or
+initial content scan. A writable shared mapping forces a read even when
+all stat fields match. After final unmap, ctime normally advances. An
+existing `rgit-apfs-gen` baseline also checks the generation when ctime
+is ignored. Status and worktree diff can seed a baseline when a stat
+mismatch leads to verification of unchanged raw bytes. A stat match
+alone never seeds one. `rgit.apfsGenCache=false` or `never` disables
+sidecar reads and writes while retaining the live guard.
+[ADR-0010](decisions/0010-apfs-mmap-detection.md) describes the evidence
+and per-worktree publication protocol.
+
+With a precise filesystem monitor reply and a decodable `FSMN` bitmap,
+status and worktree diff can skip monitor-valid rows that the monitor
+did not report. In normal mode without `--ignored`, status reuses the
+`UNTR` untracked cache when its identity, exclude sources and directory
+list still match. It rescans directories
 that are reported or whose stat data changed. A changed `.gitignore` falls
-back to the full walk. On APFS a live writable shared mapping forces a
-content read even under this setting. On other filesystems, a mapping
-that preserves size, times and inode can escape the opt-in stat check.
+back to the full walk. `-uno` skips the untracked walk entirely.
 Status leaves the index and its extensions intact. rgit
 connects to the builtin monitor daemon by the socket's absolute path. When
 `.git/fsmonitor--daemon.ipc` is longer than the platform's Unix socket path
@@ -970,7 +972,10 @@ Differences from C Git:
   config mirrors C Git's probes (filemode, symlinks, ignorecase,
   precomposeunicode) but writes no hooks, description or `info/exclude`.
   The default branch is `master` because global `init.defaultBranch` is not read.
-- `add` hashes every selected file. Regular files larger than
+- `add` skips matching non-racy tracked files after the stat and APFS
+  checks above. Active conversions, filters, conflicts and explicit
+  transformations such as `--renormalize` require verification.
+  Regular files larger than
   `core.bigFileThreshold` (default 512 MiB) with no active conversion or
   filter stream into a pack. Files at the threshold, smaller files and
   converted content use the buffered path. Repository diffs classify
@@ -1111,10 +1116,10 @@ Unix such errors are typed: `RefPublishedUnsyncedError` and
 inside the original directory, which its name no longer reaches; the state is
 uncertain). None of them reports the update as not made.
 
-Native macOS APFS tests extend the live and final-unmap shared-mapping gates to
-the write path: bytes written through a closed-descriptor `MAP_SHARED` mapping,
-with mtime and ctime preserved, are staged and committed by a fresh `rgit add`
-and `rgit commit`. Same-second edits after `add` remain visible to `status` and
+Native macOS APFS tests check that `rgit add` and `rgit commit` capture
+edits through a closed-descriptor `MAP_SHARED` mapping both while live
+(unchanged mtime and ctime) and after final unmap (advanced ctime).
+Same-second edits after `add` remain visible to `status` and
 the next `add`. Crash durability on power loss is not tested.
 
 ## Working-tree conversion (experimental)
@@ -3729,8 +3734,8 @@ names. Pack maintenance, fsck, and push transfer the original object bytes.
 
 `status` and worktree `diff` use filesystem monitor paths to validate the
 metadata of reported dirty paths during refresh. Clean and unreported
-paths are read through the anchored worktree scan when no verified APFS
-baseline or opt-in stat shortcut applies (see [Index, status and
+paths use the Git stat cache, monitor validity and APFS generation
+checks described in [Index, status and
 diffs](#index-status-and-diffs)). The builtin daemon closes its connection
 after replying. On macOS the client tolerates the resulting `EINVAL` when it
 re-arms its read deadline. Built-in mode

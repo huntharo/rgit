@@ -1373,6 +1373,7 @@ fn readonly_inspection_snapshot_includes_no_lazy_apfs_writes() -> Result {
             .open(fx.repo().join("top"))?
             .set_modified(UNIX_EPOCH + Duration::from_secs(1_500_000_000))?;
         git(&fx.repo(), &["add", "top"])?;
+        crate::apfs_generation_cache::change_ctime(&fx.repo().join("top"))?;
         let sidecar = fx.git_dir().join("rgit-apfs-gen");
         assert!(!sidecar.exists());
         let baseline = snapshot(&fx.repo())?;

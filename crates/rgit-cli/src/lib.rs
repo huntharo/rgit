@@ -6265,63 +6265,62 @@ mod tests {
             );
         }
 
-        // Default (unset) stays in ADR-0008 Content mode.
-        let (out_default, c_default) = rgit_core::diff_plumbing::measure_worktree_io(|| {
-            run_cli(&["status", "--porcelain=v1"])
-        });
-        assert_eq!(out_default.status_code, 0);
-        assert!(out_default.stdout.is_empty());
-        assert_eq!(c_default.file_reads, total);
-
-        let (out_add_default, c_add_default) =
-            rgit_core::diff_plumbing::measure_worktree_io(|| run_cli(&["add", "-u"]));
-        assert_eq!(out_add_default.status_code, 0);
-        assert!(
-            c_add_default.file_opens >= total,
-            "default Content-mode add -u must open tracked files: {c_add_default:?}"
-        );
-
-        // CLI `-c rgit.trustStatCache=true` skips clean reads in status, diff, and add -u.
         for args in [
-            &["-c", "rgit.trustStatCache=true", "status", "--porcelain=v1"][..],
-            &["-c", "rgit.trustStatCache=true", "diff", "--name-status"],
+            &["status", "--porcelain=v1"][..],
+            &["diff", "--name-status"],
+            &["add", "-u"],
         ] {
             let (out, counts) = rgit_core::diff_plumbing::measure_worktree_io(|| run_cli(args));
-            assert_eq!(
-                out.status_code,
-                0,
-                "{args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert!(out.stdout.is_empty(), "{args:?}");
+            assert_eq!(out.status_code, 0, "{args:?}: {:?}", out.stderr);
+            assert!(out.stdout.is_empty());
             assert_eq!(counts.file_reads, 0, "{args:?}: {counts:?}");
         }
-        let (out_add_false, c_add_false) = rgit_core::diff_plumbing::measure_worktree_io(|| {
-            run_cli(&["-c", "rgit.trustStatCache=false", "add", "-u"])
-        });
-        assert_eq!(out_add_false.status_code, 0);
-        let (out_add_fast, c_add_fast) = rgit_core::diff_plumbing::measure_worktree_io(|| {
-            run_cli(&["-c", "rgit.trustStatCache=true", "add", "-u"])
-        });
-        assert_eq!(out_add_fast.status_code, 0);
-        assert!(
-            c_add_fast.file_opens + total <= c_add_false.file_opens,
-            "add -u with -c rgit.trustStatCache=true should skip all clean file opens: fast={c_add_fast:?}, false={c_add_false:?}"
-        );
 
-        // Repeated `-c` overrides honor last-wins & case-insensitive key precedence.
-        let (out_last_wins, c_last_wins) = rgit_core::diff_plumbing::measure_worktree_io(|| {
-            run_cli(&[
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = root.join("dir/f00.txt");
+            fs::write(&file, b"changed 0\n")?;
+            File::options()
+                .write(true)
+                .open(&file)?
+                .set_times(FileTimes::new().set_modified(past))?;
+            for (key, last) in [
+                ("core.trustctime=false", "CORE.TRUSTCTIME=true"),
+                ("core.checkStat=minimal", "core.checkstat=default"),
+            ] {
+                for args in [
+                    &["status", "--porcelain=v1"][..],
+                    &["diff", "--name-status"],
+                ] {
+                    let mut options = vec!["-c", key];
+                    options.extend_from_slice(args);
+                    let out = run_cli(&options);
+                    assert_eq!(out.status_code, 0);
+                    assert!(out.stdout.is_empty(), "{options:?}");
+                    options.splice(2..2, ["-c", last]);
+                    let out = run_cli(&options);
+                    assert_eq!(out.status_code, 0);
+                    assert!(!out.stdout.is_empty(), "{options:?}");
+                }
+                assert_eq!(run_cli(&["-c", key, "add", "-u"]).status_code, 0);
+                assert_eq!(
+                    run_cli(&["status", "--porcelain=v1"]).stdout,
+                    b" M dir/f00.txt\n"
+                );
+            }
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+            let out = run_cli(&[
                 "-c",
-                "rgit.trustStatCache=true",
+                "core.checkStat=minimal",
                 "-c",
-                "rgit.truststatcache=false",
+                "core.fileMode=false",
                 "status",
                 "--porcelain=v1",
-            ])
-        });
-        assert_eq!(out_last_wins.status_code, 0);
-        assert_eq!(c_last_wins.file_reads, total);
+            ]);
+            assert_eq!(out.status_code, 0);
+            assert!(out.stdout.is_empty());
+        }
         Ok(())
     }
 }

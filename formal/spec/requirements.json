@@ -3205,16 +3205,16 @@
       "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::native_apfs_rerere_autoupdate_stages_live_and_final_unmapped_resolution"
     },
     "REQ-IDX-971": {
-      "statement": "With rgit.trustStatCache, status trusts matching non-racy stat data as C Git does, honoring core.trustctime and core.checkStat; by default it reads tracked content.",
+      "statement": "Status skips clean non-racy rows using Git stat data, honoring core.trustctime, core.checkStat and core.fileMode.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/status_trust.rs::stat_cache_trust_is_opt_in_and_follows_git"
+      "rust_symbol": "crates/rgit-cli/tests/status_trust.rs::stat_cache_follows_git"
     },
     "REQ-IDX-972": {
-      "statement": "Under stat-cache trust, an entry whose modification time is not older than the index is read, so a same-second edit is reported.",
+      "statement": "A stat match cannot suppress verification when the row mtime is at or after the index mtime in whole seconds.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/status_trust.rs::racily_clean_entries_are_read_under_trust"
+      "rust_symbol": "crates/rgit-cli/tests/status_trust.rs::racily_clean_entries_are_read"
     },
     "REQ-IDX-973": {
       "statement": "Status with untracked files hidden never descends into worktree directories.",
@@ -3229,7 +3229,7 @@
       "rust_symbol": "crates/rgit-cli/tests/status_trust.rs::untracked_cache_follows_git_as_it_goes_stale"
     },
     "REQ-IDX-975": {
-      "statement": "Under stat-cache trust, status trusts monitor-valid rows that a precise monitor reply does not report and rereads reported paths, directories and full-scan replies, matching C Git.",
+      "statement": "Status reuses monitor-valid rows absent from a precise reply and checks reported paths, directories and full-scan replies against C Git.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/status_trust.rs::precise_monitor_replies_are_trusted_like_git"
@@ -4426,7 +4426,7 @@
       "rust_symbol": "crates/rgit-cli/tests/status.rs::native_shared_mmap_final_unmap_with_closed_mapper_fd"
     },
     "REQ-APFS-979": {
-      "statement": "Default status and diff may skip tracked APFS content only when the evidence binds the current filesystem object and write generation to previously verified bytes.",
+      "statement": "APFS status and worktree diff require a live positive generation for regular-file stat or monitor matches. An existing baseline must also match verified content identity, metadata and generation.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::native_readonly_and_writable_maps_use_the_correct_paths"
@@ -4444,7 +4444,7 @@
       "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::bulk_observations_match_held_file_metadata"
     },
     "REQ-APFS-986": {
-      "statement": "Default status and index-to-worktree and HEAD-to-worktree diff reuse a verified baseline without opening tracked leaves in both object formats.",
+      "statement": "Status and index-to-worktree and HEAD-to-worktree diff skip clean non-racy APFS leaves on fresh C Git indexes and reuse verified baselines after stat mismatches in both object formats.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::both_hash_formats_reuse_per_worktree_baselines_without_leaf_opens"
@@ -4468,13 +4468,13 @@
       "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::native_readonly_and_writable_maps_use_the_correct_paths"
     },
     "REQ-APFS-990": {
-      "statement": "A restored nonzero generation after final unmap cannot hide a dirty mapped edit from default status and worktree diff.",
+      "statement": "After final unmap, the changed APFS generation invalidates an existing baseline even with core.trustctime=false.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::native_readonly_and_writable_maps_use_the_correct_paths"
     },
     "REQ-APFS-991": {
-      "statement": "The explicit status stat-trust opt-in checks live APFS write generations even for a C Git index without a baseline.",
+      "statement": "Status and worktree diff detect live writable APFS mappings on a C Git index without a baseline, including O_RDWR mappings with read-only protection.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::native_readonly_and_writable_maps_use_the_correct_paths"
@@ -7900,10 +7900,10 @@
       "rust_symbol": "crates/rgit-core/src/transport/wire.rs::scaling_fragmented_ingest"
     },
     "REQ-PERF-780": {
-      "statement": "Default Content-mode status and worktree diff reuse anchored directory descriptors (O(dirs) opens) and eliminate per-file ancestor and leaf lstat syscalls across serial and parallel inspection paths.",
+      "statement": "Racy status and worktree diff rows reuse anchored directory descriptors with O(directories) opens and avoid redundant leaf stat calls.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::status_and_diff_content_mode_reuse_dirs_and_avoid_per_file_lstats"
+      "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::racy_status_and_diff_reuse_dirs_and_avoid_per_file_lstats"
     },
     "REQ-PERF-781": {
       "statement": "Regular-file content reads in status and diff complete in one read call per unchanged regular file (including empty files) while reusing buffers and draining short or concurrently growing reads to EOF.",
@@ -7912,19 +7912,19 @@
       "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::regular_file_reads_complete_in_single_read_and_handle_empty_and_large"
     },
     "REQ-PERF-782": {
-      "statement": "Worktree diff honors opt-in rgit.trustStatCache=true by skipping content reads for clean non-racy tracked files while still detecting modified, racy, mode-changed, symlink-replaced, and deleted entries.",
+      "statement": "Worktree diff skips clean non-racy files while detecting modified, racy, mode-changed, symlink-replaced and deleted entries.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::diff_trust_stat_cache_skips_clean_reads_and_detects_dirty_racy_and_mode_changes"
+      "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::diff_stat_cache_skips_clean_reads_and_detects_dirty_racy_and_mode_changes"
     },
     "REQ-PERF-783": {
-      "statement": "Default rgit.trustStatCache=false preserves ADR-0008 byte verification for same-size same-mtime edits and ADR-0004 anchored symlink and special-file boundaries in both status and diff.",
+      "statement": "With core.trustctime=false, status and diff skip matching non-racy rows, read size mismatches and preserve ADR-0004 anchored symlink and special-file boundaries.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::default_content_mode_preserves_adr0008_and_anchored_symlink_boundaries"
+      "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::stat_matches_and_mismatches_preserve_anchored_symlink_boundaries"
     },
     "REQ-PERF-784": {
-      "statement": "Status and diff match C Git across clean, dirty, mode-change, symlink, typechange, racy, deleted, and nested subdirectory fixtures in both default Content mode and opt-in trustStatCache mode.",
+      "statement": "Status and diff match C Git for clean, dirty, mode-change, symlink, typechange, racy, deleted and nested paths with default and minimal stat checks.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::status_and_diff_match_c_git_across_clean_dirty_symlink_mode_racy_and_subdirs"
@@ -8080,16 +8080,16 @@
       "rust_symbol": "crates/rgit-core/tests/blame_revwalk_perf.rs::multi_item_abbreviation_reuses_single_view_across_commands"
     },
     "REQ-PERF-810": {
-      "statement": "Directory-aligned parallel Content-mode status and diff over >=512 tracked files produce 100% byte-identical output to sequential mode and C Git across clean, modified, deleted, mode-changed, symlink-swapped, CRLF and untracked fixtures, with zero worker spawns below threshold.",
+      "statement": "Directory-aligned parallel status and diff match sequential output and C Git across clean, modified, deleted, mode-changed, symlink-swapped, CRLF and untracked fixtures, with zero worker spawns below 512 rows.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::parallel_content_mode_status_and_diff_match_sequential_and_c_git"
+      "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::parallel_status_and_diff_match_sequential_and_c_git"
     },
     "REQ-PERF-811": {
-      "statement": "Parallel Content-mode status and diff preserve bounded O(D) DirCache directory opens, single-read scratch buffer reuse per worker, and ADR-0008 default Content verification.",
+      "statement": "Parallel status and diff keep directory opens bounded by directory count and read each racy regular file once, detecting same-size edits even with core.trustctime=false.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::parallel_content_mode_preserves_bounded_dir_opens_and_single_read_reuse"
+      "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::parallel_racy_inspection_preserves_bounded_dir_opens_and_single_read_reuse"
     },
     "REQ-PERF-812": {
       "statement": "The compact L1 2-probe Bloom filter over tracked index paths and directory prefixes has 0% false negatives and eliminates IndexView binary-search probes on untracked files and directories.",
@@ -8098,10 +8098,10 @@
       "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::index_bloom_filter_eliminates_untracked_index_probes_with_zero_false_negatives"
     },
     "REQ-PERF-813": {
-      "statement": "CLI -c config overrides (including rgit.trustStatCache=true and core.fileMode=false) take highest precedence over repository and worktree configuration for status, diff, and add -u while preserving default rgit.trustStatCache=false when unset.",
+      "statement": "CLI -c overrides for core.checkStat, core.trustctime and core.fileMode take precedence over repository settings in status, worktree diff and add -u.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::config_overrides_enable_trust_stat_cache_for_status_diff_and_add"
+      "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::stat_config_overrides_apply_to_status_diff_and_add"
     },
     "REQ-PERF-814": {
       "statement": "Repeated CLI -c config overrides follow Git last-wins and case-insensitive key precedence across Repository config lookups and restore previous state on scope exit.",
@@ -8134,10 +8134,10 @@
       "rust_symbol": "crates/rgit-core/tests/add_syscall_bloom_perf.rs::adr0003_durability_and_all_add_failpoints_preserved"
     },
     "REQ-PERF-819": {
-      "statement": "With the ADR-0008 default rgit.trustStatCache=false, add -u detects same-size and same-mtime content edits under both sequential (< 512 files) and parallel (>= 512 files) verification paths.",
+      "statement": "With core.trustctime=false, sequential and parallel add -u skip matching non-racy rows and detect same-size edits with restored mtime when the index timestamp is equal.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/tests/add_syscall_bloom_perf.rs::default_trust_stat_cache_false_detects_same_size_same_mtime_edits_seq_and_par"
+      "rust_symbol": "crates/rgit-core/tests/add_syscall_bloom_perf.rs::racy_add_detects_same_size_same_mtime_edits_seq_and_par"
     },
     "REQ-PERF-820": {
       "statement": "Default v2 fetch offers local commits, accepts thin deltas with verified local bases, installs a self-contained pack and skips repeat pack requests.",
@@ -8158,7 +8158,7 @@
       "rust_symbol": "crates/rgit-core/src/store/odb.rs::orca_positional_index_and_auto_abbrev"
     },
     "REQ-PERF-823": {
-      "statement": "Opt-in stat checking partitions plain tracked files by directory, with content fallback and status and diff results matching Git.",
+      "statement": "Parallel stat checks partition plain tracked files by directory, with content fallback and status and diff results matching Git.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::orca_parallel_stat_and_content_fallback_match_git"

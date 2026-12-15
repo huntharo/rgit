@@ -183,12 +183,16 @@ mod native {
             commit(root, "baseline")?;
             let index = fs::read(root.join(".git/index"))?;
             let cache = root.join(".git/rgit-apfs-gen");
+            // A clean stat match needs no baseline. Change ctime on both
+            // copies so the first inspection verifies the indexed bytes.
+            edit(root, clean)?;
             inspect(root, false, 0)?;
             let original = fs::read(&cache)?;
             let other = tempfile::tempdir()?;
             init(other.path(), hash, "files")?;
             edit(other.path(), clean)?;
             commit(other.path(), "other")?;
+            edit(other.path(), clean)?;
             inspect(other.path(), false, 0)?;
             let foreign = fs::read(other.path().join(".git/rgit-apfs-gen"))?;
             assert_ne!(original, foreign);

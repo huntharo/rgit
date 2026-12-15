@@ -199,10 +199,7 @@ fn unchanged_add_update_writes_and_syncs_zero_objects() -> Result {
         assert_eq!(counts.get("add-worktree-read").copied().unwrap_or(0), total);
     }
 
-    // 3. With `rgit.trustStatCache=true` and strictly non-racy timestamps
-    //    (files 30s old, index 10s old), `add -u` skips opening/reading clean
-    //    files altogether.
-    git(&root, &["config", "rgit.trustStatCache", "true"])?;
+    // 3. Non-racy rows skip all content reads (files 30s old, index 10s old).
     set_past_mtime(&root.join(".git/index"), 10)?;
     let (ok, res, counts) = spawn_counted("add-u", &root, None)?;
     assert!(ok, "child failed");
@@ -267,6 +264,8 @@ fn batch_add_deduplicates_directory_syncs_and_reads_once() -> Result {
         "test fixture must share at least one fan-out dir to verify dedup"
     );
 
+    // Force content verification for every row, even across a clock tick.
+    set_past_mtime(&root.join(".git/index"), 3600)?;
     let (ok, res, counts) = spawn_counted("add-u", &root, None)?;
     assert!(ok, "child failed");
     assert_eq!(res, format!("ok staged={modified_count} removed=0"));
@@ -313,13 +312,12 @@ fn batch_add_deduplicates_directory_syncs_and_reads_once() -> Result {
     assert!(!has_temp_objects(&root.join(".git"))?);
     fsck(&root)?;
 
-    // Also verify `rgit.trustStatCache=true` only reads the newly modified files.
+    // Once non-racy, only the newly modified files need content reads.
     for rel in &paths {
         set_past_mtime(&root.join(rel), 30)?;
     }
     git(&root, &["update-index", "--refresh"])?;
     set_past_mtime(&root.join(".git/index"), 10)?;
-    git(&root, &["config", "rgit.trustStatCache", "true"])?;
     let second_batch = 10usize;
     for rel in paths.iter().take(second_batch) {
         fs::write(root.join(rel), format!("second-edit-{rel}\n"))?;
@@ -331,12 +329,12 @@ fn batch_add_deduplicates_directory_syncs_and_reads_once() -> Result {
         assert_eq!(
             counts.get("add-worktree-read").copied().unwrap_or(0),
             second_batch,
-            "trustStatCache=true reads ONLY the modified files: {counts:?}"
+            "add -u reads ONLY the modified files: {counts:?}"
         );
         assert_eq!(
             counts.get("add-blob-hash").copied().unwrap_or(0),
             second_batch,
-            "trustStatCache=true hashes ONLY the modified files: {counts:?}"
+            "add -u hashes ONLY the modified files: {counts:?}"
         );
         assert!(
             counts.get("obj-objects-sync").copied().unwrap_or(0) <= 1,
@@ -352,10 +350,15 @@ fn batch_add_deduplicates_directory_syncs_and_reads_once() -> Result {
 /// unique directories rather than tracked file count.
 #[test]
 fn prepare_add_reuses_directory_handles_across_siblings() -> Result {
-    let measure = |files_per_dir: usize| -> Result<(BTreeMap<String, usize>, Vec<u8>)> {
+    let measure = |files_per_dir: usize, racy: bool| -> Result<BTreeMap<String, usize>> {
         let temp = tempdir()?;
         let root = temp.path().join("repo");
         let paths = build_tracked_repo(&root, 2, files_per_dir)?;
+        for rel in &paths {
+            set_past_mtime(&root.join(rel), 60)?;
+        }
+        git(&root, &["update-index", "--refresh"])?;
+        set_past_mtime(&root.join(".git/index"), if racy { 120 } else { 10 })?;
         for rel in paths.iter().take(5) {
             fs::write(root.join(rel), format!("sibling-edit-{rel}\n"))?;
         }
@@ -363,29 +366,32 @@ fn prepare_add_reuses_directory_handles_across_siblings() -> Result {
         assert!(ok, "child failed");
         assert_eq!(res, "ok staged=5 removed=0");
         fsck(&root)?;
-        let stage = git(&root, &["ls-files", "--stage"])?.stdout;
-        Ok((counts, stage))
+        if cfg!(debug_assertions) {
+            let reads = if racy { paths.len() } else { 5 };
+            assert_eq!(counts.get("add-worktree-read").copied().unwrap_or(0), reads);
+            assert_eq!(counts.get("add-prepared-blob").copied().unwrap_or(0), 5);
+        }
+        Ok(counts)
     };
 
-    let (small, _) = measure(20)?;
-    let (large, _) = measure(200)?;
-
-    if cfg!(debug_assertions) {
-        assert_eq!(small.get("add-worktree-read").copied().unwrap_or(0), 40);
-        assert_eq!(large.get("add-worktree-read").copied().unwrap_or(0), 400);
-        assert_eq!(small.get("add-prepared-blob").copied().unwrap_or(0), 5);
-        assert_eq!(large.get("add-prepared-blob").copied().unwrap_or(0), 5);
-    }
-    // Under `--features failpoints`, `fsx` also emits exact `sub` (directory
-    // open) counts: a 10x increase in sibling files across the same 2 dirs
-    // must keep directory opens bounded rather than scaling 10x with files.
-    if cfg!(all(feature = "failpoints", debug_assertions)) {
-        let small_subs = small.get("sub").copied().unwrap_or(0);
-        let large_subs = large.get("sub").copied().unwrap_or(0);
-        assert!(
-            large_subs <= small_subs + 12,
-            "dir opens scaled with file count instead of unique dirs: small={small_subs} large={large_subs}"
-        );
+    for racy in [false, true] {
+        let small = measure(20, racy)?;
+        let large = measure(200, racy)?;
+        // Under `--features failpoints`, `fsx` also emits exact `sub` (directory
+        // open) counts: a 10x increase in sibling files across the same 2 dirs
+        // must keep directory opens bounded rather than scaling 10x with files.
+        if cfg!(all(feature = "failpoints", debug_assertions)) {
+            let small_subs = small.get("sub").copied().unwrap_or(0);
+            let large_subs = large.get("sub").copied().unwrap_or(0);
+            eprintln!(
+                "add -u racy={racy}: directory opens for 40/400 files: {small_subs}/{large_subs}"
+            );
+            assert!(small_subs > 0);
+            assert!(
+                large_subs <= small_subs + 12,
+                "dir opens scaled with file count instead of unique dirs: small={small_subs} large={large_subs}"
+            );
+        }
     }
     Ok(())
 }

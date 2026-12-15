@@ -1,4 +1,4 @@
-//! `rgit.trustStatCache` shortcuts (stat data, filesystem monitor replies,
+//! Git shortcuts (stat data, filesystem monitor replies,
 //! the untracked cache and `-uno`) compared with independent C Git, plus
 //! failpoint evidence that each shortcut skips the work it claims to skip.
 //!
@@ -121,7 +121,39 @@ fn commit_all(root: &Path) -> Result {
 const STATUS: &[&str] = &["status", "--porcelain=v1"];
 
 #[test]
-fn stat_cache_trust_is_opt_in_and_follows_git() -> Result {
+fn clean_rows_skip_leaf_opens_even_with_obsolete_setting_disabled() -> Result {
+    let fixture = repository()?;
+    let root = fixture.path();
+    write(root, "file", b"clean\n")?;
+    set_mtime(
+        &root.join("file"),
+        SystemTime::now() - Duration::from_secs(3600),
+    )?;
+    commit_all(root)?;
+    let check = || -> Result {
+        for args in [
+            STATUS,
+            &["diff", "--name-only"],
+            &["diff", "HEAD", "--name-only"],
+        ] {
+            assert_eq!(
+                rgit_ok(root, args, Some("inspect.before-leaf-open:error"))?,
+                cgit(root, args)?
+            );
+        }
+        Ok(())
+    };
+    check()?;
+    // Reconstruct the retired key only in this regression fixture.
+    let obsolete = concat!("rgit.trust", "StatCache");
+    cgit(root, &["config", obsolete, "false"])?;
+    check()?;
+    assert!(rgit_ok(root, &["add", "-u"], Some("add.before-leaf-open:error"))?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn stat_cache_follows_git() -> Result {
     let fixture = repository()?;
     let root = fixture.path();
     write(root, "dir/file", b"aaaa\n")?;
@@ -140,17 +172,6 @@ fn stat_cache_trust_is_opt_in_and_follows_git() -> Result {
     // C Git trusts the matching, non-racy stat data.
     let expected = cgit(root, STATUS)?;
     assert_eq!(expected, b"");
-    // The default reads content and sees the edit.
-    assert_eq!(rgit_ok(root, STATUS, None)?, b" M dir/file\n");
-    assert!(
-        !rgit_at(root, STATUS, Some("inspect.before-leaf-open:error"))?
-            .status
-            .success(),
-        "the default must read tracked content"
-    );
-
-    cgit(root, &["config", "rgit.trustStatCache", "true"])?;
-    assert_eq!(rgit_ok(root, STATUS, None)?, expected);
     // Trusted rows are never opened.
     assert_eq!(
         rgit_ok(root, STATUS, Some("inspect.before-leaf-open:error"))?,
@@ -172,7 +193,7 @@ fn stat_cache_trust_is_opt_in_and_follows_git() -> Result {
 }
 
 #[test]
-fn racily_clean_entries_are_read_under_trust() -> Result {
+fn racily_clean_entries_are_read() -> Result {
     let fixture = repository()?;
     let root = fixture.path();
     write(root, "file", b"aaaa\n")?;
@@ -182,7 +203,6 @@ fn racily_clean_entries_are_read_under_trust() -> Result {
     set_mtime(&root.join("file"), future)?;
     commit_all(root)?;
     cgit(root, &["config", "core.trustctime", "false"])?;
-    cgit(root, &["config", "rgit.trustStatCache", "true"])?;
     rewrite_keeping_mtime(&root.join("file"), b"bbbb\n")?;
     let expected = cgit(root, STATUS)?;
     assert_eq!(expected, b" M file\n");
@@ -199,19 +219,16 @@ fn untracked_files_no_never_walks() -> Result {
     write(root, "u/v/w", b"w\n")?;
     write(root, "a/new/deep", b"deep\n")?;
     let uno = ["status", "--porcelain=v1", "-uno"];
-    for trust in ["false", "true"] {
-        cgit(root, &["config", "rgit.trustStatCache", trust])?;
-        assert_eq!(
-            rgit_ok(root, &uno, Some("inspect.before-untracked-descend:error"))?,
-            cgit(root, &uno)?
-        );
-        assert!(
-            !rgit_at(root, STATUS, Some("inspect.before-untracked-descend:error"))?
-                .status
-                .success(),
-            "the walk must reach the failpoint"
-        );
-    }
+    assert_eq!(
+        rgit_ok(root, &uno, Some("inspect.before-untracked-descend:error"))?,
+        cgit(root, &uno)?
+    );
+    assert!(
+        !rgit_at(root, STATUS, Some("inspect.before-untracked-descend:error"))?
+            .status
+            .success(),
+        "the walk must reach the failpoint"
+    );
     Ok(())
 }
 
@@ -231,7 +248,6 @@ fn untracked_cache_follows_git_as_it_goes_stale() -> Result {
     write(root, "ign/i1", b"i\n")?;
     write(root, "c/only/one.log", b"o\n")?;
     cgit(root, &["config", "core.untrackedCache", "true"])?;
-    cgit(root, &["config", "rgit.trustStatCache", "true"])?;
     cgit_refresh(root, STATUS)?;
     cgit_refresh(root, STATUS)?;
     let index = fs::read(root.join(".git/index"))?;
@@ -329,8 +345,6 @@ fn precise_monitor_replies_are_trusted_like_git() -> Result {
     // The monitor reports nothing, so C Git trusts the valid rows.
     let expected = cgit(root, STATUS)?;
     assert_eq!(expected, b"");
-    assert_eq!(rgit_ok(root, STATUS, None)?, b" M sub/a\n");
-    cgit(root, &["config", "rgit.trustStatCache", "true"])?;
     assert_eq!(rgit_ok(root, STATUS, None)?, expected);
 
     // A reported path (or its directory) is read again.
@@ -360,7 +374,6 @@ fn daemon_reply_followed_by_close_is_used() -> Result {
     let fixture = monitored()?;
     let root = fixture.path();
     cgit(root, &["config", "core.fsmonitor", "true"])?;
-    cgit(root, &["config", "rgit.trustStatCache", "true"])?;
     let socket = root.join(".git/fsmonitor--daemon.ipc");
     let listener = UnixListener::bind(&socket)?;
     let rounds = 8;

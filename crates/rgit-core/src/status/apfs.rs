@@ -255,9 +255,9 @@ impl Inspection {
         entries.as_ref()?.get(leaf).copied()
     }
 
-    /// Guard the explicitly requested stat/monitor shortcut, including a
+    /// Guard stat and monitor matches, including a
     /// fresh C Git index with no generation baseline.
-    pub(crate) fn permits_stat_trust(&mut self, entry: EntryRef<'_>) -> bool {
+    pub(crate) fn permits_stat_match(&mut self, entry: EntryRef<'_>) -> bool {
         if validate_path(entry.path).is_err()
             || self.has_baseline(entry.path)
             || entry.stage != 0

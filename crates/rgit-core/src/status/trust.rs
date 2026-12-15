@@ -1,6 +1,4 @@
-//! Opt-in shortcuts for `rgit.trustStatCache`: stat data, precise filesystem
-//! monitor replies and the untracked cache. Each shortcut either proves its
-//! answer from recorded data or declines, and status falls back to reading.
+//! Git stat data, precise filesystem monitor replies and the untracked cache.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -98,7 +96,8 @@ impl Trust {
         {
             return true;
         }
-        matches!(dirs.lstat(entry.path), Ok(Some(meta)) if self.policy.unchanged(entry, &meta))
+        self.policy.candidate(entry)
+            && matches!(dirs.lstat(entry.path), Ok(Some(meta)) if self.policy.unchanged(entry, &meta))
     }
 
     /// Normal-mode untracked paths reconstructed from the untracked cache,

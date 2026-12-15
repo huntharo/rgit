@@ -6,11 +6,23 @@ them for default worktree inspection.
 
 ## Decision
 
-On APFS, default status, index-to-worktree diff and tree-to-worktree diff
-may reuse an observed write generation paired with previously verified
-content. An ordinary Git index carries stat data and a blob ID. A fresh
-nonzero generation alone cannot show whether a final-unmapped write
-occurred since Git recorded that blob.
+Status, worktree diff and add use Git stat data for non-racy entries.
+Status and worktree diff also use precise filesystem monitor replies.
+On macOS APFS, accepting either match for a regular file requires a
+positive live `ATTR_CMN_GEN_COUNT`, even with a fresh C Git index and
+no sidecar. This permits a clean first scan without opening every leaf.
+A zero or unavailable generation forces content verification. This
+includes a shared `PROT_READ` mapping from an `O_RDWR` descriptor.
+
+After final unmap the generation is positive again. The observed ctime
+advance invalidates an ordinary stat match with default Git settings.
+A verified baseline also catches a changed generation when ctime is
+ignored. Without a baseline, a positive generation alone cannot detect
+past writes if the configured stat checks or monitor miss the edit.
+
+Status and worktree diff can record a baseline when a stat mismatch
+leads to a content read that confirms the indexed bytes. A stat or
+monitor match alone never creates a baseline.
 
 For an eligible stage-zero regular file, rgit samples a positive generation
 on the same held descriptor it uses to read the file. It hashes the exact
@@ -24,7 +36,7 @@ index. They observe directory entries in chunks through an independent
 read descriptor opened relative to the held worktree directory. Each
 `getattrlistbulk` call returns names, object types and metadata, including
 `ATTR_CMN_GEN_COUNT`. The decoder checks framing, bounds and returned
-attribute masks. The fast path needs an exact byte name, a regular file,
+attribute masks. Reusing a baseline requires an exact byte name, a regular file,
 matching device, file ID, size and nanosecond timestamps, an executable
 bit consistent with current `core.filemode`, and the same positive
 generation. Each visited parent is batched at most
@@ -33,11 +45,12 @@ to descriptor-based content verification.
 
 The sidecar is `rgit-apfs-gen` in the per-worktree Git directory. Its
 versioned format has a SHA-256 checksum for accidental corruption and
-preserves native path bytes. The cache is optional derived data. Missing
-or invalid data, a held lock, racy timestamps, conflicts, filters and
+preserves native path bytes. The cache is optional derived data. Invalid data,
+a held lock, racy timestamps, conflicts, filters and
 conversion rules all decline generation reuse. A non-APFS observation
 also declines reuse. Set the repository-local `rgit.apfsGenCache=never`
-to disable baseline reads and writes. The default is `auto`.
+or `false` to disable baseline reads and writes. The live check remains
+active. The default is `auto`.
 
 Publication follows [ADR-0003](0003-local-write-lifecycle.md). The writer
 acquires `rgit-apfs-gen.lock` exclusively, compares the previous image
@@ -48,13 +61,6 @@ leave a lock that later readers respect. The cache transaction has no
 index or ref writes. The existing publication model covers CAS before
 publish and whole-image crash safety in `RgitSpec.WriteLifecycle`.
 The APFS ledger records the native evidence for this sidecar.
-
-The [stat-cache opt-in](0008-opt-in-status-stat-trust.md) also requires
-a positive APFS generation before trusting stat or monitor data, even
-with an ordinary C Git index and no sidecar. This guard catches a live
-writable mapping. With no historical baseline, the explicit opt-in
-retains its existing risks after final unmap. Linux and Windows retain
-their existing inspection policy.
 
 Darwin documents equality of nonzero write generations for the same
 filesystem object as evidence of identical data. `st_gen` is a distinct
@@ -125,7 +131,8 @@ with shared-host load.
 
 ## PWR-588 release measurements
 
-The before build was `bbdce3f`. Both builds used Rust 1.94.1 and default
+These historical builds verified all files on a cold scan. The before
+build was `bbdce3f`. Both builds used Rust 1.94.1 and default
 configuration on a shared Apple M5 Max running macOS 27.2.1 (26B131).
 The fixture used a C Git index and 8,000 tracked 4 KiB files with old mtimes
 in a single APFS directory. Each cell gives median elapsed milliseconds
@@ -153,7 +160,7 @@ unmapped median was 8.1× faster for status and 5.5× faster for diff.
   bytes and porcelain output.
 - `apfs_generation_cache` compares bulk attributes with an independent
   descriptor and uses `inspect.before-leaf-open` to prove zero tracked
-  leaf opens on warm status and diff. It covers both object formats,
+  leaf opens on clean C Git indexes and after baseline reuse. It covers both object formats,
   linked worktree isolation, read-only mappings, potential write mappings
   and live edits with closed descriptors, including after final unmap.
 - Cache recovery is tested with malformed, truncated and stale images, a

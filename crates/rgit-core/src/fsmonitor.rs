@@ -188,10 +188,6 @@ fn response(bytes: &[u8], version: u8) -> Option<Dirty> {
     Some(Dirty { paths })
 }
 
-pub(crate) fn refresh(repo: &Repository, git: &Anchor, token: Option<&Token>) -> Dirty {
-    precise(repo, git, token).unwrap_or_default()
-}
-
 /// The monitor's changed paths since `token`, or `None` when no monitor is
 /// configured, it is unavailable or untrusted, or it requests a full scan.
 pub(crate) fn precise(repo: &Repository, git: &Anchor, token: Option<&Token>) -> Option<Dirty> {
