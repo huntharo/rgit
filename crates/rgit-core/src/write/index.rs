@@ -24,7 +24,7 @@ mod large;
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::conversion::{Config as ConversionConfig, Conversion, has_crlf};
+use crate::conversion::{Config as ConversionConfig, Conversion, index_preserves_crlf};
 use crate::inspection::{IndexState, Stat, StoredEntry, Time};
 use crate::store::attributes::Attribute;
 
@@ -160,7 +160,8 @@ impl AddStatPolicy {
     fn read(
         repo: &Repository,
         index_modified: std::time::SystemTime,
-        config: AddConfig,
+        filemode: bool,
+        symlinks: bool,
     ) -> Result<Self, Error> {
         let index_seconds = match index_modified.duration_since(std::time::UNIX_EPOCH) {
             Ok(age) => i64::try_from(age.as_secs()).unwrap_or(i64::MAX),
@@ -173,8 +174,8 @@ impl AddStatPolicy {
             index_seconds,
             trust_ctime: repo.config_bool("core.trustctime")?.unwrap_or(true),
             minimal,
-            filemode: config.filemode,
-            symlinks: config.symlinks,
+            filemode,
+            symlinks,
         })
     }
 
@@ -215,6 +216,56 @@ impl AddStatPolicy {
         }
         cfg!(not(unix)) || stat.ino == meta.id.index as u32
     }
+}
+
+#[cfg(target_os = "macos")]
+fn stat_row(entry: &StoredEntry) -> crate::store::index::EntryRef<'_> {
+    crate::store::index::EntryRef {
+        path: &entry.path,
+        mode: entry.mode,
+        id: entry.id,
+        stage: entry.stage,
+        assume_valid: entry.assume_valid,
+        skip_worktree: entry.skip_worktree,
+        intent_to_add: entry.intent_to_add,
+        stat: entry.stat,
+    }
+}
+
+/// A plain checkout from the index leaves stat-clean files in their
+/// current worktree form, even if a new projection would change their EOL.
+pub(super) fn skip_stat_clean(
+    local: &super::LocalRepository,
+    state: &IndexState,
+    paths: &mut std::collections::BTreeSet<Vec<u8>>,
+) -> Result<(), Error> {
+    let repo = Repository {
+        inner: local.store.clone(),
+    };
+    let wt = local.workdir()?;
+    let policy = AddStatPolicy::read(
+        &repo,
+        state.modified,
+        repo.config_bool("core.filemode")?.unwrap_or(!cfg!(windows)),
+        repo.inner.settings().symlinks,
+    )?;
+    #[cfg(target_os = "macos")]
+    let mut apfs = crate::status::apfs::Inspection::new(&repo, wt, &local.git, state.modified);
+    for entry in &state.entries {
+        if !paths.contains(&entry.path)
+            || !matches!(entry.mode, 0o100644 | 0o100755)
+            || !policy.candidate(entry)
+            || !lstat_absent(wt, &entry.path)?.is_some_and(|meta| policy.unchanged(entry, &meta))
+        {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if !apfs.permits_stat_match(stat_row(entry)) {
+            continue;
+        }
+        paths.remove(&entry.path);
+    }
+    Ok(())
 }
 
 /// Paths are worktree-relative native bytes, sorted in index order.
@@ -939,7 +990,8 @@ impl Repository {
         let mut outcome = AddOutcome::default();
         let mut changes: BTreeMap<Vec<u8>, Change> = BTreeMap::new();
         let big_file_threshold = self.big_file_threshold()?;
-        let stat_policy = AddStatPolicy::read(self, state.modified, config)?;
+        let stat_policy =
+            AddStatPolicy::read(self, state.modified, config.filemode, config.symlinks)?;
         let candidates: Vec<(&[u8], bool)> = selected
             .iter()
             .map(|path| (path.as_slice(), true))
@@ -1916,7 +1968,6 @@ fn verify_candidates_chunk(
         let has_filter = attributes.contains_key(b"filter".as_slice());
 
         if let Some(entry) = candidate
-            && !conversion.active()
             && !has_filter
             && ctx.stat_policy.unchanged(entry, &before)
         {
@@ -1932,16 +1983,7 @@ fn verify_candidates_chunk(
                         ctx.state.modified,
                     )
                 });
-                let row = crate::store::index::EntryRef {
-                    path: &entry.path,
-                    mode: entry.mode,
-                    id: entry.id,
-                    stage: entry.stage,
-                    assume_valid: entry.assume_valid,
-                    skip_worktree: entry.skip_worktree,
-                    intent_to_add: entry.intent_to_add,
-                    stat: entry.stat,
-                };
+                let row = stat_row(entry);
                 apfs.unchanged(row, config.filemode) || apfs.permits_stat_match(row)
             };
             #[cfg(not(target_os = "macos"))]
@@ -2217,9 +2259,9 @@ fn verify_candidates_chunk(
                     "index conversion object is not a blob",
                 ));
             }
-            keep_crlf = has_crlf(&object.data);
+            keep_crlf = index_preserves_crlf(&object.data);
         }
-        let (canonical, warning) = conversion.clean(decoded, keep_crlf, true)?;
+        let (canonical, warning) = conversion.clean(decoded, keep_crlf, !config.renormalize)?;
         if let Some(warning) = warning {
             output.warnings.push((path.to_vec(), warning));
         }

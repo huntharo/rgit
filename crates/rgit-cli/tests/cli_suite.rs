@@ -64,6 +64,7 @@ mod diff_p1_batch2;
 mod diff_ranges_and_filter_transport;
 #[cfg(debug_assertions)]
 mod dst_crash_quarantine_audit;
+mod eol_encoding_fuzz_matrix;
 mod fast_io;
 mod fast_io_notes_anonymize_revlist;
 mod filter_drivers;

@@ -423,9 +423,9 @@ impl PatchPlan {
                                     .get(path)
                                     .filter(|index| index.mode != 0o120000)
                                     .map(|index| {
-                                        session
-                                            .read(index.oid)
-                                            .map(|object| crate::conversion::has_crlf(&object.data))
+                                        session.read(index.oid).map(|object| {
+                                            crate::conversion::index_preserves_crlf(&object.data)
+                                        })
                                     })
                                     .transpose()?
                                     .unwrap_or(false)
