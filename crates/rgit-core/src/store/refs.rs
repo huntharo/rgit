@@ -14,8 +14,8 @@ use super::{
 
 const REF_LIMIT: usize = 4096;
 const SYMREF_LIMIT: usize = 64;
-const REF_COUNT_LIMIT: usize = 100_000;
-const PACKED_REFS_LIMIT: usize = 32 * 1024 * 1024;
+pub(crate) const REF_COUNT_LIMIT: usize = 100_000;
+pub(crate) const PACKED_REFS_LIMIT: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reference {

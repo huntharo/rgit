@@ -400,6 +400,7 @@ fn fetch_with_heads(
         return Err(Error::Protocol("shallow fetch requires Git protocol v2"));
     }
     let mut prior_tips = BTreeSet::new();
+    let mut unchanged = BTreeMap::new();
     let mut sources = Vec::new();
     let mut refs = Vec::new();
     let mut optional_tags = Vec::new();
@@ -542,6 +543,7 @@ fn fetch_with_heads(
                 }
             }
         }
+        let mut matched_existing = false;
         for (name, force) in targets {
             if validate_refname(&name).is_err() {
                 return Err(Error::Protocol("invalid fetch destination"));
@@ -577,7 +579,9 @@ fn fetch_with_heads(
             {
                 prior_tips.insert(id.oid());
             }
-            if old != Some(new) {
+            if old == Some(new) {
+                matched_existing = true;
+            } else {
                 if name.starts_with(b"refs/tags/") && old.is_some() && !force {
                     rejected_tag = true;
                     continue;
@@ -596,6 +600,9 @@ fn fetch_with_heads(
         }
         if fetch_ref {
             refs.push(reference);
+        } else if matched_existing {
+            let branch = reference.name.starts_with(b"refs/heads/");
+            *unchanged.entry(new.oid()).or_insert(false) |= branch;
         }
     }
     if requested
@@ -661,6 +668,22 @@ fn fetch_with_heads(
             ));
         }
     }
+    // A matching ref alone cannot vouch for its target. Check only selected,
+    // unchanged mappings, sharing packed lookups in object-id order.
+    if !unchanged.is_empty() {
+        let db = repo.inner.local_object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
+        for (id, branch) in unchanged {
+            options.cancellation.check()?;
+            let kind = match reader.packed_kind(id)? {
+                Some(kind) => kind,
+                None => reader.read(id)?.kind,
+            };
+            if branch && kind != rgit_kernel::oid::ObjectKind::Commit {
+                return Err(Error::Protocol("branch reference does not name a commit"));
+            }
+        }
+    }
     let bundle_enabled = match options.bundle_uri {
         Some(enabled) => enabled,
         None => match &stack {
@@ -691,7 +714,11 @@ fn fetch_with_heads(
         return Err(Error::Protocol("bundle seeding requires complete history"));
     }
     let mut haves = bundle_uri::seed(repo, &root, bundles, options, remote_name.as_deref())?;
-    if !noop && !refs.is_empty() && matches!(peer, Peer::Network(..)) {
+    // An unfiltered peer can omit the entire closure of a have. A partial
+    // clone cannot promise that closure, even for a readable local commit.
+    if filter.is_none() && promisor::configured(&repo.inner) && matches!(peer, Peer::Network(..)) {
+        haves.clear();
+    } else if !noop && !refs.is_empty() && matches!(peer, Peer::Network(..)) {
         // Prefer the tips of changed branches. A new destination (or an
         // explicit URL) can still share history with local branches.
         let mut tips = updates
@@ -732,7 +759,12 @@ fn fetch_with_heads(
             }
             let object = match reader.read(id) {
                 Ok(object) if object.kind == rgit_kernel::oid::ObjectKind::Commit => object,
-                Ok(_) | Err(crate::store::Error::MissingObject(_)) => continue,
+                Ok(_) | Err(crate::store::Error::MissingObject(_)) => {
+                    // A previously offered child may depend on this commit.
+                    // Request full closure and disable common-tip cutoffs.
+                    haves.clear();
+                    break;
+                }
                 Err(e) => return Err(e.into()),
             };
             if !skipping || distance == 0 || distance.is_power_of_two() {
@@ -2549,6 +2581,9 @@ fn receive(
             &mut file,
         ))?;
         let next = fetched.boundaries;
+        if let Some(negotiated) = fetched.negotiated {
+            plan.haves = negotiated;
+        }
         if plan.depth == Depth::Keep
             && !plan.update_shallow
             && next.iter().any(|id| !previous.contains(id))
@@ -2567,7 +2602,8 @@ fn receive(
             destination: destination.as_ref(),
             filter: plan.filter.map(|(filter, _)| filter),
             follow_seed_tags: !plan.haves.is_empty(),
-            common_tips: (plan.log.is_some()
+            common_tips: (!plan.haves.is_empty()
+                && plan.log.is_some()
                 && plan.depth == Depth::Keep
                 && available.is_empty()
                 && next.is_empty()

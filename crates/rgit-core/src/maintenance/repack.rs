@@ -11,7 +11,7 @@ use crate::{
     inspection::store_corrupt,
     store::{
         bitmap, loose, midx,
-        odb::{Object, ObjectDatabase, PackInventory, ReadSession},
+        odb::{Object, ObjectDatabase, PACK_INDEX_LIMIT, PackInventory, ReadSession},
         pack::{
             transfer::encode_index,
             write::{HEADER, PackWriter},
@@ -315,7 +315,7 @@ impl<'a> Inputs<'a> {
         let mut midx = None;
         if storage.objects.lstat(b"pack")?.is_some() {
             let pack = storage.objects.sub(b"pack")?;
-            midx = crate::store::read_optional(&pack, MIDX, MAX_METADATA)?;
+            midx = crate::store::read_optional(&pack, MIDX, PACK_INDEX_LIMIT)?;
             let rebuilt: BTreeSet<_> = reader.rebuilt_indexes().collect();
             for index in packs.keys() {
                 for ext in [
@@ -384,7 +384,7 @@ impl<'a> Inputs<'a> {
         }
         let pack = storage.objects.sub(b"pack")?;
         let mut midx_lock = LockFile::acquire_at(&pack, MIDX)?;
-        if crate::store::read_optional(&pack, MIDX, MAX_METADATA)? != self.midx {
+        if crate::store::read_optional(&pack, MIDX, PACK_INDEX_LIMIT)? != self.midx {
             return Err(changed("multi-pack-index"));
         }
         self.confirm_packs(&pack)?;
@@ -537,7 +537,8 @@ impl<'a> Inputs<'a> {
                 .reader
                 .verified_single_pack(name)
                 .ok_or_else(|| changed("retained pack index"))?;
-            if crate::store::read_optional(&pack, name, MAX_METADATA)?.as_deref() != Some(index) {
+            if crate::store::read_optional(&pack, name, PACK_INDEX_LIMIT)?.as_deref() != Some(index)
+            {
                 return Err(changed("retained pack index"));
             }
             verify_pack_checksum(&pack, &sibling(name, b".pack"), *hash)?;
@@ -556,7 +557,7 @@ impl<'a> Inputs<'a> {
             lock.publish_replacing_readonly()?;
         }
         failpoint("maintenance.before-midx")?;
-        if crate::store::read_optional(&pack, MIDX, MAX_METADATA)? != self.midx {
+        if crate::store::read_optional(&pack, MIDX, PACK_INDEX_LIMIT)? != self.midx {
             return Err(changed("multi-pack-index"));
         }
         let _midx_guard = if let Some(bytes) = &midx {
@@ -565,7 +566,9 @@ impl<'a> Inputs<'a> {
                 // C Git can also take this lock. Reacquire and validate the
                 // new contents before unlinking any packs it might index.
                 let guard = LockFile::acquire_at(&pack, MIDX)?;
-                if crate::store::read_optional(&pack, MIDX, MAX_METADATA)?.as_ref() != Some(bytes) {
+                if crate::store::read_optional(&pack, MIDX, PACK_INDEX_LIMIT)?.as_ref()
+                    != Some(bytes)
+                {
                     return Err(changed("multi-pack-index"));
                 }
                 Some(guard)
@@ -724,7 +727,7 @@ impl<'a> Inputs<'a> {
         }
         let pack = storage.objects.sub(b"pack")?;
         let mut midx_lock = LockFile::acquire_at(&pack, MIDX)?;
-        if crate::store::read_optional(&pack, MIDX, MAX_METADATA)? != self.midx {
+        if crate::store::read_optional(&pack, MIDX, PACK_INDEX_LIMIT)? != self.midx {
             return Err(changed("multi-pack-index"));
         }
         self.confirm_packs(&pack)?;
@@ -885,14 +888,16 @@ impl<'a> Inputs<'a> {
             lock.publish_replacing_readonly()?;
         }
         failpoint("maintenance.before-midx")?;
-        if crate::store::read_optional(&pack, MIDX, MAX_METADATA)? != self.midx {
+        if crate::store::read_optional(&pack, MIDX, PACK_INDEX_LIMIT)? != self.midx {
             return Err(changed("multi-pack-index"));
         }
         let _midx_guard = if let Some(bytes) = &midx {
             midx_lock.publish_synced()?;
             if options.delete {
                 let guard = LockFile::acquire_at(&pack, MIDX)?;
-                if crate::store::read_optional(&pack, MIDX, MAX_METADATA)?.as_ref() != Some(bytes) {
+                if crate::store::read_optional(&pack, MIDX, PACK_INDEX_LIMIT)?.as_ref()
+                    != Some(bytes)
+                {
                     return Err(changed("multi-pack-index"));
                 }
                 Some(guard)
@@ -1230,7 +1235,7 @@ impl<'a> StagedPack<'a> {
         let old_pack = dir.lstat(&pack)?;
         if let Some(old) = old {
             return if old_pack.is_some()
-                && crate::store::read_optional(dir, &idx, MAX_METADATA)?.as_ref()
+                && crate::store::read_optional(dir, &idx, PACK_INDEX_LIMIT)?.as_ref()
                     == Some(&self.index)
                 && matches!(old.kind, Kind::File { .. })
             {

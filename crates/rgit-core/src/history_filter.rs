@@ -84,6 +84,19 @@ impl FilterOptions {
         })
     }
 
+    // A bounded output can still require scanning every commit when
+    // parent, date or content predicates reject rows.
+    fn selective(&self, walk: &RevListOptions) -> bool {
+        walk.merges
+            || walk.no_merges
+            || walk.min_parents.is_some()
+            || walk.max_parents.is_some()
+            || self.requires_commit()
+            || self.since.is_some()
+            || self.since_as_filter.is_some()
+            || self.until.is_some()
+    }
+
     pub(crate) fn requires_commit(&self) -> bool {
         !(self.author.is_empty() && self.committer.is_empty() && self.grep.is_empty())
     }
@@ -1324,6 +1337,8 @@ impl Repository {
         if limit <= 256
             && paths.is_empty()
             && walk.skip == 0
+            && !options.filters.selective(walk)
+            && pickaxe.is_none()
             && !walk.has_ref_selectors()
             && revisions.len() <= 1
             && revisions.first().is_none_or(|r| *r == b"HEAD".as_slice())
@@ -2457,6 +2472,42 @@ fn graph_parents(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_selective_logs_keep_graph_filtering() {
+        let mut walk = RevListOptions {
+            max_count: Some(1),
+            ..Default::default()
+        };
+        let filters = FilterOptions::default();
+        assert!(!filters.selective(&walk));
+        walk.merges = true;
+        assert!(filters.selective(&walk));
+        walk.merges = false;
+        walk.max_parents = Some(0);
+        assert!(filters.selective(&walk));
+        walk.max_parents = None;
+        for filter in [
+            FilterOptions {
+                since: Some(1),
+                ..Default::default()
+            },
+            FilterOptions {
+                since_as_filter: Some(1),
+                ..Default::default()
+            },
+            FilterOptions {
+                until: Some(1),
+                ..Default::default()
+            },
+            FilterOptions {
+                grep: vec![b"rare".to_vec()],
+                ..Default::default()
+            },
+        ] {
+            assert!(filter.selective(&walk));
+        }
+    }
 
     #[test]
     fn pickaxe_scans_each_blob_once_and_skips_equal_subtrees() -> Result<(), Error> {

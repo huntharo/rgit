@@ -33,6 +33,7 @@ enum Fault {
     Cancel(Cancellation),
     BasicAuth(bool),
     DropProtocol,
+    NegotiationReady,
 }
 
 struct BundleFixture {
@@ -320,6 +321,10 @@ fn serve(
     } else {
         Fault::None
     };
+    if let Fault::NegotiationReady = action {
+        assert!(!data.windows(9).any(|w| w == b"0009done\n"));
+        body = b"0014acknowledgments\n000aready\n0000".to_vec();
+    }
     if let Fault::Pack(pack) = &action {
         body = b"000dpackfile\n".to_vec();
         for chunk in pack.chunks(60_000) {
@@ -333,9 +338,11 @@ fn serve(
     socket.write_all(headers)?;
     write!(socket, "Content-Length: {}\r\n\r\n", body.len())?;
     match action {
-        Fault::None | Fault::Pack(_) | Fault::BasicAuth(_) | Fault::DropProtocol => {
-            socket.write_all(&body)?
-        }
+        Fault::None
+        | Fault::Pack(_)
+        | Fault::BasicAuth(_)
+        | Fault::DropProtocol
+        | Fault::NegotiationReady => socket.write_all(&body)?,
         Fault::Corrupt => {
             let pack = body
                 .windows(4)
@@ -2140,6 +2147,7 @@ fn orca_v2_multiple_rounds_repeat_wants_and_offer_more_history() -> Result {
     let server = Server::new(root)?;
     let dst = root.join("dst");
     assert_rgit(root, &["clone", &server.url, "dst"])?;
+    assert_rgit(root, &["clone", &server.url, "ready"])?;
     *server.bundles.lock().unwrap() = Some(BundleFixture {
         url: format!("{}/source.bundle", server.url),
         contents: Vec::new(),
@@ -2168,6 +2176,161 @@ fn orca_v2_multiple_rounds_repeat_wants_and_offer_more_history() -> Result {
         assert!(!first.contains("0009done\n"));
         assert!(last.contains("0009done\n"));
     }
+    git(&dst, &["fsck", "--strict"])?;
+    server.fault(Fault::NegotiationReady);
+    let ready = root.join("ready");
+    assert_rgit(&ready, &["fetch", "origin"])?;
+    {
+        let log = server.bundles.lock().unwrap();
+        let log = log.as_ref().ok_or("missing capture")?;
+        assert_eq!(log.fetches.len(), 4);
+        let first = String::from_utf8_lossy(&log.fetches[2]);
+        let last = String::from_utf8_lossy(&log.fetches[3]);
+        assert_eq!(first.matches("have ").count(), 32);
+        assert_eq!(
+            last.strip_suffix("0009done\n0000"),
+            first.strip_suffix("0000")
+        );
+    }
+    git(&ready, &["fsck", "--strict"])?;
+    server.finish();
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn orca_shallow_pull_recovers_each_fast_forward_phase() -> Result {
+    let src = fixture("sha1")?;
+    let root = src.path();
+    git(root, &["commit", "--allow-empty", "-m", "cut"])?;
+    git(root, &["clone", "--bare", ".", "server.git"])?;
+    let server = Server::new(root)?;
+    let cases = [
+        ("integration.before-checkout", "--abort"),
+        ("integration.after-index", "--abort"),
+        ("integration.after-index", "--continue"),
+        ("integration.after-ref", "--continue"),
+    ];
+    for i in 0..cases.len() {
+        assert_rgit(root, &["clone", "--depth=1", &server.url, &i.to_string()])?;
+    }
+    fs::write(root.join("advanced"), "advance\n")?;
+    git(root, &["add", "advanced"])?;
+    git(root, &["commit", "-m", "advance"])?;
+    git(root, &["push", "server.git", "main"])?;
+    let tip = git(root, &["rev-parse", "HEAD"])?.stdout;
+    for (i, (point, recovery)) in cases.into_iter().enumerate() {
+        let dst = root.join(i.to_string());
+        git(&dst, &["config", "user.name", "Test"])?;
+        git(&dst, &["config", "user.email", "test@example.com"])?;
+        let cut = fs::read(dst.join(".git/shallow"))?;
+        let before = git(&dst, &["rev-parse", "HEAD"])?.stdout;
+        let interrupted = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+            .arg("-C")
+            .arg(&dst)
+            .args(["pull", "--ff-only"])
+            .env("RGIT_FAILPOINT", format!("{point}:error"))
+            .output()?;
+        assert!(
+            !interrupted.status.success()
+                && String::from_utf8_lossy(&interrupted.stderr).contains(point),
+            "{interrupted:?}"
+        );
+        let journal = dst.join(".git/rgit-integration");
+        let original = fs::read_to_string(&journal)?;
+        if point == "integration.after-index" {
+            // A merge journal alone does not authorize shallow recovery.
+            let invalid = original.replacen("\n0 1 1\n", "\n0 1 0\n", 1);
+            assert_ne!(invalid, original);
+            fs::write(&journal, &invalid)?;
+            let refused = rgit(&dst, &["merge", recovery])?;
+            assert!(!refused.status.success());
+            assert_eq!(fs::read_to_string(&journal)?, invalid);
+            assert_eq!(git(&dst, &["rev-parse", "HEAD"])?.stdout, before);
+            fs::write(journal, original)?;
+        }
+        assert_rgit(&dst, &["merge", recovery])?;
+        let forward = recovery == "--continue";
+        assert_eq!(
+            &git(&dst, &["rev-parse", "HEAD"])?.stdout,
+            if forward { &tip } else { &before }
+        );
+        assert_eq!(dst.join("advanced").exists(), forward);
+        assert!(git(&dst, &["status", "--porcelain"])?.stdout.is_empty());
+        assert!(!dst.join(".git/rgit-integration").exists());
+        assert_eq!(fs::read(dst.join(".git/shallow"))?, cut);
+        git(&dst, &["fsck", "--strict"])?;
+    }
+    server.finish();
+    Ok(())
+}
+
+#[test]
+fn orca_unfiltered_second_remote_supplies_missing_promisor_blobs() -> Result {
+    let src = fixture("sha1")?;
+    let root = src.path();
+    git(root, &["clone", "--bare", ".", "server.git"])?;
+    git(
+        &root.join("server.git"),
+        &["config", "uploadpack.allowFilter", "true"],
+    )?;
+    let server = Server::new(root)?;
+    let dst = root.join("partial");
+    assert_rgit(
+        root,
+        &["clone", "--filter=blob:none", "-n", &server.url, "partial"],
+    )?;
+    git(&dst, &["remote", "add", "full", &server.url])?;
+    let missing = |rev: &str| -> Result<bool> {
+        let rows = git(&dst, &["rev-list", "--objects", "--missing=print", rev])?.stdout;
+        Ok(rows
+            .split(|b| *b == b'\n')
+            .any(|line| line.starts_with(b"?")))
+    };
+    assert!(missing("HEAD")?);
+    git(root, &["commit", "--allow-empty", "-m", "same tree"])?;
+    git(root, &["push", "server.git", "main"])?;
+    assert_rgit(&dst, &["fetch", "full"])?;
+    assert!(!missing("full/main")?);
+    server.finish();
+    Ok(())
+}
+
+#[test]
+fn orca_fetch_checks_selected_tips_and_repairs_a_known_history_gap() -> Result {
+    let src = fixture("sha1")?;
+    let root = src.path();
+    git(root, &["branch", "-D", "other"])?;
+    git(root, &["tag", "-d", "v1"])?;
+    git(root, &["commit", "--allow-empty", "-m", "second"])?;
+    git(root, &["clone", "--bare", ".", "server.git"])?;
+    git(root, &["clone", "--no-hardlinks", ".", "dst"])?;
+    let server = Server::new(root)?;
+    let dst = root.join("dst");
+    git(&dst, &["remote", "set-url", "origin", &server.url])?;
+    let loose = |rev: &str| -> Result<PathBuf> {
+        let hex = String::from_utf8(git(root, &["rev-parse", rev])?.stdout)?;
+        Ok(dst
+            .join(".git/objects")
+            .join(&hex[..2])
+            .join(hex[2..].trim()))
+    };
+    let tip = loose("HEAD")?;
+    let data = fs::read(&tip)?;
+    fs::remove_file(&tip)?;
+    let head = dst.join(".git/FETCH_HEAD");
+    fs::write(&head, b"unchanged\n")?;
+    assert!(!rgit(&dst, &["fetch", "origin"])?.status.success());
+    assert_eq!(fs::read(head)?, b"unchanged\n");
+    fs::write(tip, data)?;
+    fs::remove_file(loose("HEAD^")?)?;
+    git(root, &["commit", "--allow-empty", "-m", "third"])?;
+    git(root, &["push", "server.git", "main"])?;
+    assert_rgit(&dst, &["fetch", "origin"])?;
+    assert_eq!(
+        git(&dst, &["rev-list", "--count", "origin/main"])?.stdout,
+        b"3\n"
+    );
     git(&dst, &["fsck", "--strict"])?;
     server.finish();
     Ok(())

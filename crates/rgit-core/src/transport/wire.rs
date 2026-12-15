@@ -13,7 +13,7 @@ use rgit_kernel::{
 use super::{
     Cancellation, Error, RemoteRef, RemoteRefs, SshService as Service,
     client::Connection,
-    local::FetchRequest,
+    local::{FetchRequest, FetchedPack},
     shallow::{Boundaries, Depth},
 };
 
@@ -534,7 +534,10 @@ fn ls_request(cap: &Capabilities, filter: bool, options: &[Vec<u8>]) -> Result<V
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Protocol {
     Legacy,
-    V2 { ref_in_want: bool },
+    V2 {
+        ref_in_want: bool,
+        wait_for_done: bool,
+    },
 }
 
 enum Upload<T> {
@@ -636,6 +639,7 @@ pub(super) fn ls_refs(
                 parse_ls_refs(&cap, &reader.lines(stream)?)?,
                 Protocol::V2 {
                     ref_in_want: cap.ref_in_want,
+                    wait_for_done: cap.wait_for_done,
                 },
             ))
         },
@@ -823,11 +827,19 @@ pub(super) fn fetch(
     plan: &FetchRequest<'_>,
     include_tag: bool,
     out: &mut impl Write,
-) -> Result<Boundaries, Error> {
+) -> Result<FetchedPack, Error> {
     // Stateless rounds repeat the wants and the cumulative offered set.
     // wait-for-done guarantees that a probe cannot start a pack response.
     let options = conn.server_options();
-    if matches!(discovery, Some(Protocol::V2 { .. })) && plan.haves.len() > 32 {
+    let mut negotiated = None;
+    if matches!(
+        discovery,
+        Some(Protocol::V2 {
+            wait_for_done: true,
+            ..
+        })
+    ) && plan.haves.len() > 32
+    {
         for limit in [32, 128, 256] {
             if limit >= plan.haves.len() {
                 break;
@@ -845,24 +857,40 @@ pub(super) fn fetch(
                         return Err(Error::Protocol("server changed negotiation protocol"));
                     };
                     if !cap.wait_for_done {
-                        return Ok(Upload::Complete(true));
+                        return Ok(Upload::Complete(None));
                     }
                     let request = fetch_request(cap, &probe, include_tag, options, false)?;
                     Ok(Upload::Request(ad, request))
                 },
-                |_, reader, input| acknowledgments(reader, input, plan.hash, &offered),
+                |_, reader, input| acknowledgments(reader, input, plan.hash, &offered).map(Some),
             )?;
-            if ready {
-                break;
+            match ready {
+                Some(true) => {
+                    negotiated = Some(offered);
+                    break;
+                }
+                Some(false) => {}
+                None => break,
             }
         }
     }
-    upload(
+    // Stateless services need the cumulative offer that earned ready again
+    // with done. Do not expand it with unprobed history.
+    let plan = &FetchRequest {
+        haves: negotiated.as_ref().unwrap_or(plan.haves),
+        ..*plan
+    };
+    let boundaries = upload(
         conn,
         policy,
         |ad| {
-            if matches!(discovery, Some(Protocol::V2 { ref_in_want: true }))
-                && !plan.named.is_empty()
+            if matches!(
+                discovery,
+                Some(Protocol::V2 {
+                    ref_in_want: true,
+                    ..
+                })
+            ) && !plan.named.is_empty()
                 && !matches!(&ad, Advertisement::V2(cap) if cap.ref_in_want)
             {
                 return Err(Error::Protocol("server lost Git protocol v2 ref-in-want"));
@@ -882,7 +910,12 @@ pub(super) fn fetch(
                 Ok(plan.previous.clone())
             }
         },
-    )
+    )?;
+    Ok(FetchedPack {
+        boundaries,
+        negotiated,
+        index: None,
+    })
 }
 
 fn acknowledgments(

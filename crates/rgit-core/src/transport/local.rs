@@ -47,6 +47,9 @@ pub(super) struct FetchRequest<'a> {
 pub(super) struct FetchedPack {
     pub(super) boundaries: Boundaries,
     pub(super) index: Option<Vec<u8>>,
+    /// A server that signalled ready may have seen only a subset of the
+    /// planned offers. Only that subset can be used for connectivity.
+    pub(super) negotiated: Option<BTreeSet<Oid>>,
 }
 
 impl<'a> Peer<'a> {
@@ -193,12 +196,7 @@ impl<'a> Peer<'a> {
     ) -> Result<FetchedPack, Error> {
         match self {
             Self::Network(connection, policy, discovery) => {
-                let boundaries =
-                    wire::fetch(connection, policy, *discovery, plan, !tags.is_empty(), out)?;
-                Ok(FetchedPack {
-                    boundaries,
-                    index: None,
-                })
+                wire::fetch(connection, policy, *discovery, plan, !tags.is_empty(), out)
             }
             Self::Bundle(file, _, cancel) => {
                 cancel.check()?;
@@ -208,6 +206,7 @@ impl<'a> Peer<'a> {
                 }
                 Ok(FetchedPack {
                     boundaries: Boundaries::new(),
+                    negotiated: None,
                     index: None,
                 })
             }
@@ -236,6 +235,7 @@ impl<'a> Peer<'a> {
                     let index = store::pack::transfer::encode_index(hash, &entries)?;
                     return Ok(FetchedPack {
                         boundaries,
+                        negotiated: None,
                         index: Some(index),
                     });
                 }
@@ -257,6 +257,7 @@ impl<'a> Peer<'a> {
                 out.write_all(&pack)?;
                 Ok(FetchedPack {
                     boundaries,
+                    negotiated: None,
                     index: Some(index),
                 })
             }

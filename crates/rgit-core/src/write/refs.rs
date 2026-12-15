@@ -18,7 +18,10 @@ use std::io::{Read, Write};
 use rgit_kernel::object::reflog_message_byte;
 use rgit_kernel::write_plan::{self, Effect, ObjectAction, Publication};
 
-use crate::store::HashKind;
+use crate::store::{
+    HashKind,
+    refs::{PACKED_REFS_LIMIT, REF_COUNT_LIMIT},
+};
 
 use crate::fsx::{Anchor, Kind};
 use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
@@ -1424,7 +1427,7 @@ impl Repository {
             let mut packed_lock = self.inner.lock_ref(anchor, b"packed-refs")?;
             let hash = self.object_hash();
             let packed = Packed::parse(
-                crate::store::read_optional(anchor, b"packed-refs", 64 * 1024 * 1024)?
+                crate::store::read_optional(anchor, b"packed-refs", PACKED_REFS_LIMIT)?
                     .unwrap_or_default(),
                 hash,
             )?;
@@ -1611,7 +1614,7 @@ impl Repository {
             ));
         }
         let mut packed_lock = self.inner.lock_ref(anchor, b"packed-refs")?;
-        let packed_bytes = crate::store::read_optional(anchor, b"packed-refs", 64 * 1024 * 1024)?
+        let packed_bytes = crate::store::read_optional(anchor, b"packed-refs", PACKED_REFS_LIMIT)?
             .unwrap_or_default();
         let mut packed = Packed::parse(packed_bytes, hash)?.into_ids();
         let mut final_names: std::collections::BTreeSet<_> = self
@@ -1714,7 +1717,7 @@ impl Repository {
             packed_lock.sync_content()?;
             packed_lock.publish_synced()?;
             packed_lock = self.inner.lock_ref(anchor, b"packed-refs")?;
-            if crate::store::read_optional(anchor, b"packed-refs", 64 * 1024 * 1024)?.as_deref()
+            if crate::store::read_optional(anchor, b"packed-refs", PACKED_REFS_LIMIT)?.as_deref()
                 != Some(&before)
             {
                 return Err(TransportError::Protocol(
@@ -1779,10 +1782,15 @@ fn sync_log_batch(files: &[std::fs::File]) -> std::io::Result<()> {
 fn encode_atomic_packed(
     refs: &BTreeMap<Vec<u8>, rgit_kernel::oid::Oid>,
 ) -> Result<Vec<u8>, crate::transport::Error> {
+    if refs.len() > REF_COUNT_LIMIT {
+        return Err(crate::transport::Error::Protocol(
+            "atomic packed refs exceed count limit",
+        ));
+    }
     // Peels can be derived from the objects when the refs are advertised.
     let mut bytes = b"# pack-refs with: sorted\n".to_vec();
     for (name, id) in refs {
-        if bytes.len() + name.len() + id.as_bytes().len() * 2 + 2 > 64 * 1024 * 1024 {
+        if bytes.len() + name.len() + id.as_bytes().len() * 2 + 2 > PACKED_REFS_LIMIT {
             return Err(crate::transport::Error::Protocol(
                 "atomic packed refs exceed size limit",
             ));
@@ -2055,6 +2063,32 @@ fn verify_loose_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_images_must_fit_packed_ref_reader() -> Result<(), Box<dyn std::error::Error>> {
+        let id = rgit_kernel::oid::Oid::Sha1([42; 20]);
+        let mut refs: BTreeMap<_, _> = (0..REF_COUNT_LIMIT)
+            .map(|n| (format!("refs/remotes/o/{n}").into_bytes(), id))
+            .collect();
+        let bytes = encode_atomic_packed(&refs)?;
+        assert!(crate::store::refs::parse_packed(&bytes, HashKind::Sha1).is_ok());
+        refs.insert(b"refs/remotes/o/overflow".to_vec(), id);
+        assert!(matches!(
+            encode_atomic_packed(&refs),
+            Err(crate::transport::Error::Protocol(
+                "atomic packed refs exceed count limit"
+            ))
+        ));
+        refs.clear();
+        refs.insert(vec![b'x'; PACKED_REFS_LIMIT], id);
+        assert!(matches!(
+            encode_atomic_packed(&refs),
+            Err(crate::transport::Error::Protocol(
+                "atomic packed refs exceed size limit"
+            ))
+        ));
+        Ok(())
+    }
 
     /// A post-publication error of a kind this mapping does not know (for
     /// example one added to `after_publication` later) passes through

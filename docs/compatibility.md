@@ -1641,12 +1641,18 @@ prioritizes changed destinations and samples first parents at increasing
 distances with `fetch.negotiationAlgorithm=skipping`. The `noop` algorithm
 omits previous tracking tips. Protocol v2 can request a thin pack when
 it offers local bases. For larger sets it uses bounded acknowledgment
-rounds on servers advertising `wait-for-done`. The client does not
+rounds on servers advertising `wait-for-done`. A `ready` response bounds
+the final offer to that round. An unfiltered fetch into a partial clone
+requests full history for its wants, as does a fetch that discovers a
+missing parent during negotiation. Unchanged mapped tips are checked
+locally before writing `FETCH_HEAD`. The client does not
 reproduce Git's adaptive history walk or packet scheduling.
 
 Files-backend batches of at least 32 remote-tracking and tag updates
 without deletions use a single packed-refs rename to change logical
 values. Loose destinations are packed at their old values before cleanup.
+Both packed images must fit the reader limits of 100,000 entries and
+32 MiB before object publication.
 A failed fetch can leave additional reflog entries, as with loose refs.
 A retry checks the expected values again.
 
@@ -1720,7 +1726,10 @@ Shallow boundaries are stored in the common Git directory as sorted full
 object IDs. Log, ancestry queries, fsck and GC treat those commits as roots.
 Fetch can set a new depth or request complete history. A shallow source may
 limit the available history. Smart HTTP, HTTPS and SSH negotiate shallow
-history using Git v2. Pack checksums, IDs, deltas and connectivity are verified
+history using Git v2. In a shallow clone, an interrupted fast-forward
+can be recovered with `merge --abort` or, once the index is installed,
+`merge --continue`. Recovery checks the journal and ancestry against the
+shallow boundary. Pack checksums, IDs, deltas and connectivity are verified
 before a transfer publishes refs. See [decision 0006](decisions/0006-transport-execution-trust.md)
 for publication order and interruption behavior.
 

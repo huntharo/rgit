@@ -1075,7 +1075,9 @@ impl Repository {
             h.enable_sparse()?;
             h
         } else if kind == HistoryKind::Merge {
-            History::open_projected(self, request)?
+            // Defer the shallow check until the journal is loaded under
+            // the worktree guard. Grafts and replacements remain forbidden.
+            History::open_integration(self, request, true)?
         } else {
             History::open_for_commit(self, request)?
         };
@@ -1087,6 +1089,31 @@ impl Repository {
             .ok_or(Error::UnsupportedCapability(
                 "no matching rgit integration in progress",
             ))?;
+        if kind == HistoryKind::Merge && history.local.common.lstat(b"shallow")?.is_some() {
+            let [target] = state.todo.as_slice() else {
+                return Err(Error::UnsupportedHistory("shallow merge recovery"));
+            };
+            if !state.fast_forward
+                || state.no_fast_forward
+                || state.squash
+                || state.ours_strategy
+                || state.manual_merge_commit
+                || !history.is_ancestor(state.original, *target)?
+                || state.current
+                    != if state.position == 0 {
+                        state.original
+                    } else {
+                        *target
+                    }
+                || match state.phase {
+                    Phase::Publishing { result, .. } => result != *target,
+                    Phase::Stopped(_) | Phase::Paused(_) => true,
+                    Phase::Applying(_) | Phase::Ready => false,
+                }
+            {
+                return Err(Error::UnsupportedHistory("shallow merge recovery"));
+            }
+        }
         if kind == HistoryKind::Rebase {
             if matches!(state.phase, Phase::Stopped(_) | Phase::Paused(_)) {
                 let dir = history.local.git.sub(REBASE)?;

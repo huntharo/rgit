@@ -964,10 +964,7 @@ pub(crate) fn encode_incremental_bitmap(
         previous = Some(reached);
     }
     // Name-hash cache covers only objects introduced by this layer.
-    out.resize(out.len() + layer.oids.len() * 4, 0);
-    let trailer = super::loose::checksum(hash, out.as_slice())?;
-    out.extend_from_slice(trailer.as_bytes());
-    Ok(Some(out))
+    Ok(Some(super::bitmap::finish(out, hash, layer.oids.len())?))
 }
 
 #[cfg(test)]
