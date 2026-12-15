@@ -57,6 +57,33 @@ Choose output paths outside source data.
   The harness retains merge state, restores the first-parent files, applies the
   recorded changes and commits. Divergent merge exits stop the run.
 
+## Refresh packed Orca branches
+
+The public Orca fork advertised 21,620 branches and upstream advertised
+26,424 when pinned. Use the dedicated fetch benchmark to measure the
+cost of refreshing those namespaces. A lifecycle checkpoint only fetches
+the branches pushed during replay.
+
+```sh
+python3 "$bench" fetch-all --corpus orca --upstream-corpus orca-upstream --strict-ref
+python3 "$bench" fetch-all --local-repo /path/to/fork.git --upstream-repo /path/to/upstream.git
+```
+
+Allow space for both mirrors and two working copies. For repeat runs use
+local bare mirrors with the desired branches under `refs/heads/`. A normal
+clone may have only one local branch. The pins verify lineage. Branch tips
+can change over time, so the report records each namespace's actual count
+and SHA-256 digest.
+
+Git seeds both wildcard refspecs, sets main to track the origin branch,
+packs refs and copies the seed. The timed commands use local transport,
+with no pending changes. Compare the tracked branch, all origin branches
+and optionally both remotes in the packed branch refresh table. The harness
+checks every tracking ref and compares the object IDs and multiplicities
+in FETCH_HEAD. Add `--progress` to include the exact two-remote invocation
+`fetch --prune --progress --multiple origin upstream`. The baseline rgit
+build rejects that flag, so leave it off for comparable timings.
+
 ## Generate a synthetic workload
 
 ```sh

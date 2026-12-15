@@ -68,5 +68,25 @@
     "window_commits": 15,
     "checkpoint_every": 5,
     "notes": "First-parent window including merged histories"
+  },
+  {
+    "id": "orca",
+    "url": "https://github.com/huntharo/orca.git",
+    "ref": "refs/heads/main",
+    "checkpoint_oid": "88cbdfc64b2b8991fffe600baeb66b313161a539",
+    "default_mode": "window",
+    "window_commits": 5,
+    "checkpoint_every": 5,
+    "notes": "Large wildcard fetch workload. 21,620 advertised branches when pinned."
+  },
+  {
+    "id": "orca-upstream",
+    "url": "https://github.com/stablyai/orca.git",
+    "ref": "refs/heads/main",
+    "checkpoint_oid": "7eb422f3f26a8e7919a0c19d878c6a2608df3137",
+    "default_mode": "window",
+    "window_commits": 5,
+    "checkpoint_every": 5,
+    "notes": "Large wildcard fetch workload. 26,424 advertised branches when pinned."
   }
 ]

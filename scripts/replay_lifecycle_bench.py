@@ -147,6 +147,65 @@ class Run:
                 row["parity"]["notes"].append("porcelain output differs")
         return row
 
+    def fetch_all(self, source, upstream, ref):
+        """Refresh already packed wildcard namespaces against fixed local snapshots."""
+        first, second = self.work
+        first.mkdir(parents=True)
+        git(first, "init", "-b", "main")
+        git(first, "config", "gc.auto", "0")
+        expected = {}
+        snapshots = self.report["metadata"]["branches"] = {}
+        for name, remote in (("origin", source), ("upstream", upstream)):
+            if not remote:
+                continue
+            heads = git(
+                remote, "for-each-ref", "--format=%(refname:strip=2) %(objectname)", "refs/heads"
+            )
+            snapshots[name] = dict(
+                count=len(heads.splitlines()), sha256=hashlib.sha256(heads).hexdigest()
+            )
+            for line in heads.splitlines():
+                branch, oid = line.split()
+                expected[name.encode() + b"/" + branch] = oid
+            git(first, "remote", "add", name, str(remote))
+            git(first, "fetch", name)
+        branch = ref.removeprefix("refs/heads/")
+        git(first, "checkout", "-B", "main", "--track", "origin/" + branch)
+        git(first, "pack-refs", "--all")
+
+        def tracking(path):
+            rows = git(
+                path,
+                "for-each-ref",
+                "--format=%(refname:strip=2) %(objectname) %(symref)",
+                "refs/remotes",
+            )
+            return dict(line.split() for line in rows.splitlines() if len(line.split()) == 2)
+
+        if tracking(first) != expected:
+            raise Halt("incomplete wildcard seed")
+        shutil.copytree(first, second, symlinks=True)
+        cases = [("tracked branch", ["origin", ref]), ("origin wildcard", ["origin"])]
+        if upstream:
+            cases.append(("both wildcards", ["--multiple", "origin", "upstream"]))
+        for self.step, targets in cases:
+            for path in self.work:
+                (path / ".git/FETCH_HEAD").unlink(missing_ok=True)
+            flags = ["--progress"] if self.args.progress else []
+            row = self.pair("fetch", "--prune", *flags, *targets, fatal=False)
+            fetched_ids = []
+            for tool, path in zip(TOOLS, self.work):
+                if tracking(path) != expected:
+                    mismatch(row, tool + " tracking refs differ")
+                fetched = path / ".git/FETCH_HEAD"
+                lines = fetched.read_bytes().splitlines() if fetched.exists() else []
+                row[tool]["fetch_head_entries"] = len(lines)
+                fetched_ids.append(Counter(line.partition(b"\t")[0] for line in lines))
+                if not lines:
+                    mismatch(row, tool + " did not publish FETCH_HEAD")
+            if fetched_ids[0] != fetched_ids[1]:
+                mismatch(row, "FETCH_HEAD object IDs or multiplicities differ")
+
     def setup(self, source, base):
         for p in self.work:
             p.mkdir(parents=True)
@@ -637,6 +696,20 @@ def save(report, out, top):
         "Tool|Wall ms|User ms|System ms|CPU ms|Peak MiB",
         [[t, *v.values()] for t, v in s["totals"].items()],
     )
+    if report["metadata"].get("mode") == "fetch-all":
+        table(
+            "Packed branch refresh (ms)",
+            "Scope|Git|rgit|Ratio",
+            [
+                [
+                    r["step_label"],
+                    r["git"]["wall_ms"],
+                    r["rgit"]["wall_ms"],
+                    ratio(r["git"]["wall_ms"], r["rgit"]["wall_ms"]),
+                ]
+                for r in rows
+            ],
+        )
     table(
         "Families (ms)",
         "Command|Count|Git|rgit|Ratio|Delta|Git p50|Git p95|rgit p50|rgit p95",
@@ -681,6 +754,16 @@ def positive(x):
     return int(x)
 
 
+def check_pin(source, pin, ref, strict, meta):
+    tip = rev_or_none(source, pin)
+    if not tip or (
+        strict and (not rev_or_none(source, ref) or not ancestor(source, tip, rev(source, ref)))
+    ):
+        meta["history"] = "HISTORY_REWRITTEN"
+        raise Halt(f"HISTORY_REWRITTEN: {pin} missing or unreachable from {ref}")
+    return tip
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -690,13 +773,15 @@ def main():
     corpus = {
         e["id"]: e for e in json.loads(Path(__file__).with_name("replay_corpus.json").read_text())
     }
-    for name in ("replay", "verify-corpus", "synth", "report"):
+    for name in ("replay", "verify-corpus", "fetch-all", "synth", "report"):
         p = sub.add_parser(name)
         p.add_argument("--out", type=Path)
         p.add_argument("--top", type=positive, default=10)
         if name == "report":
             p.add_argument("input", type=Path)
             continue
+        p.add_argument("--syscalls", action="store_true")
+        p.add_argument("--rgit", default=str(ROOT / "target/release/rgit"))
         if name == "synth":
             p.add_argument("--shape", type=Path, required=True)
             p.add_argument("--scale", type=float, default=0.05)
@@ -708,6 +793,21 @@ def main():
             p.add_argument("--strict-ref", action="store_true")
             p.add_argument("--checkpoint")
             p.add_argument("--ref", default="HEAD")
+            if name == "fetch-all":
+                upstream = p.add_mutually_exclusive_group()
+                upstream.add_argument("--upstream-corpus", choices=corpus)
+                upstream.add_argument("--upstream-repo", type=Path)
+                p.add_argument("--progress", action="store_true")
+                p.set_defaults(
+                    base=None,
+                    last_n=None,
+                    full=False,
+                    ops="fetch",
+                    skip_ops="",
+                    max_commits=None,
+                    checkpoint_every=None,
+                )
+                continue
             g = p.add_mutually_exclusive_group()
             g.add_argument("--base")
             g.add_argument("--last-n", type=positive)
@@ -716,8 +816,6 @@ def main():
         p.add_argument("--checkpoint-every", type=positive)
         p.add_argument("--ops", default=",".join(OPS))
         p.add_argument("--skip-ops", default="")
-        p.add_argument("--syscalls", action="store_true")
-        p.add_argument("--rgit", default=str(ROOT / "target/release/rgit"))
     a = parser.parse_args()
     if a.command == "extract-shape":
         a.out.parent.mkdir(parents=True, exist_ok=True)
@@ -773,16 +871,14 @@ def main():
                 ref = entry.get("ref", a.ref)
                 strict = a.strict_ref
                 base, window = a.base, a.last_n
-                if not (base or window or a.full) and entry.get("default_mode") == "window":
+                if (
+                    a.command != "fetch-all"
+                    and not (base or window or a.full)
+                    and entry.get("default_mode") == "window"
+                ):
                     base, window = entry.get("window_base_oid"), entry.get("window_commits")
             meta.update(checkpoint=pin, ref=ref, strict_ref=strict)
-            tip = rev_or_none(source, pin)
-            if not tip or (
-                strict
-                and (not rev_or_none(source, ref) or not ancestor(source, tip, rev(source, ref)))
-            ):
-                meta["history"] = "HISTORY_REWRITTEN"
-                raise Halt(f"HISTORY_REWRITTEN: {pin} missing or unreachable from {ref}")
+            tip = check_pin(source, pin, ref, strict, meta)
             if git(source, "rev-parse", "--is-shallow-repository").strip() == b"true":
                 raise Halt("shallow source cannot establish complete lineage")
             if window:
@@ -799,7 +895,23 @@ def main():
                 meta["rgit"] = (
                     subprocess.check_output([a.rgit, "--version"], env=ENV).decode().strip()
                 )
-                Run(tmp, a, report).replay(source, tip, base)
+                run = Run(tmp, a, report)
+                if a.command == "fetch-all":
+                    upstream = a.upstream_repo.resolve() if a.upstream_repo else None
+                    if a.upstream_corpus:
+                        other = corpus[a.upstream_corpus]
+                        upstream = tmp / "upstream"
+                        git(tmp, "clone", "--mirror", other["url"], upstream)
+                        meta.update(
+                            upstream=other["id"], upstream_checkpoint=other["checkpoint_oid"]
+                        )
+                        check_pin(upstream, other["checkpoint_oid"], other["ref"], strict, meta)
+                    if ref == "HEAD":
+                        ref = git(source, "symbolic-ref", "HEAD").decode().strip()
+                    meta.update(ref=ref, mode="fetch-all", progress=a.progress, ops="fetch")
+                    run.fetch_all(source, upstream, ref)
+                else:
+                    run.replay(source, tip, base)
         except (Halt, ValueError, OSError, subprocess.CalledProcessError) as e:
             report["error"] = (
                 str(e) + " " + (getattr(e, "stderr", None) or b"").decode(errors="replace")

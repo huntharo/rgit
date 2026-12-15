@@ -81,6 +81,29 @@ class Replay(unittest.TestCase):
         for oid, pair in result["mapping"].items():
             self.assertEqual((pair["git"], pair["rgit"]), (oid, oid))
 
+    def test_packed_fetch(self):
+        upstream = self.root / "upstream"
+        git(self.root, "clone", "--bare", self.repo, upstream)
+        git(upstream, "branch", "upstream-only")
+        git(self.repo, "branch", "feature/a")
+        git(self.repo, "branch", "feature/b")
+        result = self.invoke("fetch-all", "--local-repo", self.repo, "--upstream-repo", upstream)
+        self.assertEqual(
+            [result["metadata"]["branches"][n]["count"] for n in ("origin", "upstream")], [3, 2]
+        )
+        for tool in bench.TOOLS:
+            self.assertEqual(
+                [r[tool]["fetch_head_entries"] for r in result["operations"]], [1, 3, 5]
+            )
+        self.assertEqual(
+            [r["argv_summary"] for r in result["operations"]],
+            [
+                ["fetch", "--prune", "origin", "refs/heads/main"],
+                ["fetch", "--prune", "origin"],
+                ["fetch", "--prune", "--multiple", "origin", "upstream"],
+            ],
+        )
+
     def test_window(self):
         self.fixture()
         before = git(self.repo, "show-ref")
