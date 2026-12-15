@@ -20,7 +20,13 @@ use crate::{
     write::{LockFile, failpoint, object::unique_suffix},
 };
 
-use super::{MAX_METADATA, MAX_OBJECTS, Storage, changed, check_file, loose_path};
+use super::{
+    MAX_METADATA, MAX_OBJECTS, Storage, changed, check_file, loose_path,
+    pack_plumbing::{
+        filter_cruft_by_expiration, mtime_u32, parse_cruft_expiration, publish_sidecar_at,
+        write_rev_index_configured,
+    },
+};
 
 const MIDX: &[u8] = b"multi-pack-index";
 const MAX_PACKS: usize = 96;
@@ -35,6 +41,8 @@ pub struct RepackOptions {
     /// new pack (`-l`). Without it, `-a` copies every reachable object that
     /// only an alternate holds, so the repository no longer depends on it.
     pub local: bool,
+    /// Override `pack.writeReverseIndex` (defaults to repository config, else `true`).
+    pub write_rev_index: Option<bool>,
 }
 
 impl Repository {
@@ -121,12 +129,12 @@ impl Repository {
 
     pub fn repack(&self, mut options: RepackOptions) -> Result<(), Error> {
         let storage = Storage::open(self)?;
-        storage.mutation_policy()?;
-        storage.deletion_policy(options.delete)?;
         options.write_bitmap |= self.config_bool("repack.writebitmaps")? == Some(true);
         if options.write_bitmap {
             options.all = true;
         }
+        repack_policy(&storage, !options.all && !options.write_midx)?;
+        storage.deletion_policy(options.delete)?;
         let input = Inputs::read(&storage)?;
         let mut selected: BTreeSet<_> = input
             .loose
@@ -135,7 +143,7 @@ impl Repository {
             .copied()
             .collect();
         if options.all {
-            selected.extend(&input.packed_ids);
+            selected.extend(input.non_cruft_packed_ids());
         }
         if storage.db.alternate_count() > 0 {
             if options.all && !options.local {
@@ -183,6 +191,59 @@ impl Repository {
             &selected,
             PackStrategy::default(),
             |_| options.delete,
+        )
+    }
+
+    /// Repack reachable objects into a normal pack and unreachable objects into
+    /// a separate cruft pack with a `.mtimes` v1 sidecar. When `expiration` is
+    /// given, unreachable objects whose mtime is `<= cutoff` (and not reachable
+    /// from a newer kept cruft object) are expired.
+    pub fn repack_cruft(
+        &self,
+        mut options: RepackOptions,
+        expiration: Option<&str>,
+    ) -> Result<(), Error> {
+        let cutoff = expiration
+            .map(parse_cruft_expiration)
+            .transpose()?
+            .flatten();
+        let storage = Storage::open(self)?;
+        storage.mutation_policy()?;
+        storage.deletion_policy(options.delete)?;
+        options.all = true;
+        options.write_bitmap |= self.config_bool("repack.writebitmaps")? == Some(true);
+        let shallow = storage.graph_policy()?;
+        let input = Inputs::read(&storage)?;
+        let reachable = storage.closure(storage.roots()?, &shallow, false, Default::default())?;
+        let mut reachable_ids: BTreeSet<Oid> = reachable
+            .links
+            .keys()
+            .filter(|id| {
+                !options.local || input.packed_ids.contains(id) || input.loose.contains_key(id)
+            })
+            .copied()
+            .collect();
+        if storage.db.alternate_count() > 0 && options.local {
+            options.write_bitmap = false;
+        }
+        // Keep objects already covered by `.keep` packs out of the new main pack.
+        for (name, rows) in &input.packs {
+            if input.pack_files.contains_key(&sibling(name, b".keep")) {
+                for id in rows.keys() {
+                    reachable_ids.remove(id);
+                }
+            }
+        }
+        input.run_cruft(
+            &storage,
+            options,
+            &reachable_ids,
+            cutoff,
+            PackStrategy {
+                known_links: Some(&reachable.links),
+                ..Default::default()
+            },
+            false,
         )
     }
 }
@@ -313,7 +374,10 @@ impl<'a> Inputs<'a> {
             Vec::new()
         };
         let transaction = LockFile::acquire_at(&storage.objects, b"rgit-maintenance")?;
-        storage.mutation_policy()?;
+        repack_policy(
+            storage,
+            !options.all && !options.write_midx && strategy.retire_only.is_none(),
+        )?;
         let created_pack_dir = storage.objects.mkdir(b"pack")?;
         if created_pack_dir {
             storage.objects.sync()?;
@@ -340,6 +404,10 @@ impl<'a> Inputs<'a> {
                 .then(|| (name.clone(), hash))
             })
         };
+        let write_rev = match options.write_rev_index {
+            Some(flag) => flag,
+            None => write_rev_index_configured(Some(storage.repo))?,
+        };
         let staged = if selected.is_empty() || retained.is_some() {
             None
         } else {
@@ -348,6 +416,8 @@ impl<'a> Inputs<'a> {
                 &pack,
                 selected,
                 strategy.aggressive,
+                write_rev,
+                None,
                 &mut self.reader,
             )?)
         };
@@ -471,6 +541,10 @@ impl<'a> Inputs<'a> {
                 return Err(changed("retained pack index"));
             }
             verify_pack_checksum(&pack, &sibling(name, b".pack"), *hash)?;
+            if write_rev && !self.pack_files.contains_key(&sibling(name, b".rev")) {
+                let rev = crate::store::pack::encode_reverse_from_index(storage.hash, index)?;
+                publish_sidecar_at(&pack, &sibling(name, b".rev"), &rev)?;
+            }
         }
         if let Some((lock, old)) = bitmap_lock.take()
             && let Some((name, _)) = &bitmap
@@ -533,6 +607,365 @@ impl<'a> Inputs<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Repack reachable objects into a normal pack and unreachable objects into
+    /// a separate cruft pack with `.mtimes` v1. Supersedes existing cruft packs
+    /// when `options.delete` is set.
+    pub(super) fn run_cruft(
+        mut self,
+        storage: &Storage<'_>,
+        options: RepackOptions,
+        reachable_selected: &BTreeSet<Oid>,
+        cutoff: Option<u32>,
+        strategy: PackStrategy<'_>,
+        prune_expired_loose: bool,
+    ) -> Result<(), Error> {
+        let mut kept_pack_ids = BTreeSet::new();
+        for (name, rows) in &self.packs {
+            if self.pack_files.contains_key(&sibling(name, b".keep"))
+                || Some(name.as_slice()) == strategy.keep
+            {
+                kept_pack_ids.extend(rows.keys().copied());
+            }
+        }
+
+        // Gather all local unreachable candidates and their newest mtime from
+        // loose files, existing cruft `.mtimes`, and retiring `.pack` files.
+        let mut cruft_mtimes: BTreeMap<Oid, u32> = BTreeMap::new();
+        for (&oid, meta) in &self.loose {
+            if !reachable_selected.contains(&oid) && !kept_pack_ids.contains(&oid) {
+                let ts = mtime_u32(meta.mtime.0);
+                cruft_mtimes
+                    .entry(oid)
+                    .and_modify(|prev| *prev = (*prev).max(ts))
+                    .or_insert(ts);
+            }
+        }
+        let pack_dir_opt = if storage.objects.lstat(b"pack")?.is_some() {
+            Some(storage.objects.sub(b"pack")?)
+        } else {
+            None
+        };
+        for (name, rows) in &self.packs {
+            if self.pack_files.contains_key(&sibling(name, b".keep"))
+                || Some(name.as_slice()) == strategy.keep
+            {
+                continue;
+            }
+            let existing_mtimes = pack_dir_opt
+                .as_ref()
+                .map(|dir| crate::store::pack::read_mtimes(dir, name, storage.hash))
+                .transpose()?
+                .flatten();
+            let fallback_ts = self
+                .pack_files
+                .get(&sibling(name, b".pack"))
+                .map_or(0, |meta| mtime_u32(meta.mtime.0));
+            for &oid in rows.keys() {
+                if reachable_selected.contains(&oid) || kept_pack_ids.contains(&oid) {
+                    continue;
+                }
+                let ts = existing_mtimes
+                    .as_ref()
+                    .and_then(|map| map.get(&oid).copied())
+                    .unwrap_or(fallback_ts);
+                cruft_mtimes
+                    .entry(oid)
+                    .and_modify(|prev| *prev = (*prev).max(ts))
+                    .or_insert(ts);
+            }
+        }
+
+        let mut expired_ids = BTreeSet::new();
+        if let Some(cutoff) = cutoff {
+            let before: BTreeSet<Oid> = cruft_mtimes.keys().copied().collect();
+            filter_cruft_by_expiration(storage.hash, &mut self.reader, &mut cruft_mtimes, cutoff)?;
+            expired_ids = before
+                .into_iter()
+                .filter(|id| !cruft_mtimes.contains_key(id))
+                .collect();
+        }
+        let cruft_selected: BTreeSet<Oid> = cruft_mtimes.keys().copied().collect();
+
+        if reachable_selected.len() + cruft_selected.len() > MAX_OBJECTS {
+            return Err(crate::store::Error::Limit("repack object count").into());
+        }
+        if reachable_selected.is_empty() && cruft_selected.is_empty() && self.packs.is_empty() {
+            if options.delete && prune_expired_loose && !expired_ids.is_empty() {
+                let transaction = LockFile::acquire_at(&storage.objects, b"rgit-maintenance")?;
+                transaction.confirm_ownership()?;
+                self.prune_expired_loose_files(storage, &expired_ids)?;
+            }
+            return Ok(());
+        }
+
+        let roots = if options.write_bitmap && storage.graph_policy()?.is_empty() {
+            storage
+                .refs()?
+                .into_iter()
+                .map(|(oid, _)| oid)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let write_rev = match options.write_rev_index {
+            Some(flag) => flag,
+            None => write_rev_index_configured(Some(storage.repo))?,
+        };
+        let transaction = LockFile::acquire_at(&storage.objects, b"rgit-maintenance")?;
+        repack_policy(
+            storage,
+            !options.all && !options.write_midx && strategy.retire_only.is_none(),
+        )?;
+        let created_pack_dir = storage.objects.mkdir(b"pack")?;
+        if created_pack_dir {
+            storage.objects.sync()?;
+        }
+        let pack = storage.objects.sub(b"pack")?;
+        let mut midx_lock = LockFile::acquire_at(&pack, MIDX)?;
+        if crate::store::read_optional(&pack, MIDX, MAX_METADATA)? != self.midx {
+            return Err(changed("multi-pack-index"));
+        }
+        self.confirm_packs(&pack)?;
+
+        let staged_main = if reachable_selected.is_empty() {
+            None
+        } else {
+            Some(StagedPack::encode(
+                storage,
+                &pack,
+                reachable_selected,
+                strategy.aggressive,
+                write_rev,
+                None,
+                &mut self.reader,
+            )?)
+        };
+        let staged_cruft = if cruft_selected.is_empty() {
+            None
+        } else {
+            Some(StagedPack::encode(
+                storage,
+                &pack,
+                &cruft_selected,
+                strategy.aggressive,
+                write_rev,
+                Some(&cruft_mtimes),
+                &mut self.reader,
+            )?)
+        };
+
+        let mut final_packs = self.packs.clone();
+        let main_idx = staged_main.as_ref().map(StagedPack::idx_name);
+        let cruft_idx = staged_cruft.as_ref().map(StagedPack::idx_name);
+        if let Some(staged) = &staged_main {
+            final_packs.insert(
+                staged.idx_name(),
+                staged
+                    .entries
+                    .iter()
+                    .map(|(&id, &(offset, _))| (id, offset))
+                    .collect(),
+            );
+        }
+        if let Some(staged) = &staged_cruft {
+            final_packs.insert(
+                staged.idx_name(),
+                staged
+                    .entries
+                    .iter()
+                    .map(|(&id, &(offset, _))| (id, offset))
+                    .collect(),
+            );
+        }
+        let mut retire = Vec::new();
+        if options.delete {
+            for name in self.packs.keys() {
+                if main_idx.as_ref() != Some(name)
+                    && cruft_idx.as_ref() != Some(name)
+                    && Some(name.as_slice()) != strategy.keep
+                    && !self.pack_files.contains_key(&sibling(name, b".keep"))
+                {
+                    final_packs.remove(name);
+                    retire.push(name);
+                }
+            }
+        }
+        if final_packs.len() > MAX_PACKS {
+            return Err(crate::store::Error::Limit("pack count").into());
+        }
+
+        let main_output = staged_main.as_ref().map(|s| (s.idx_name(), s.hash));
+        let mut bitmap = None;
+        let midx = if (options.write_midx || self.midx.is_some()) && !final_packs.is_empty() {
+            let mut bytes = midx::encode(storage.hash, &final_packs)?;
+            let preferred = main_output.as_ref().map(|(name, _)| name);
+            if let Some(name) = preferred.filter(|_| !roots.is_empty()) {
+                bytes = midx::encode_bitmapped(storage.hash, &final_packs, name)?;
+                let id = Oid::from_bytes(
+                    storage.hash,
+                    &bytes[bytes.len() - storage.hash.byte_len()..],
+                )?;
+                let parsed = midx::Midx::parse(storage.hash, bytes.clone(), MAX_PACKS)?;
+                if let Some(layout) = parsed.bitmap_layout(storage.hash, &pack, id)?
+                    && let Some(data) = bitmap::encode(
+                        &storage.db,
+                        id,
+                        &layout,
+                        &roots,
+                        true,
+                        strategy.known_links,
+                    )?
+                {
+                    let name = format!("multi-pack-index-{}.bitmap", ObjectId::from(id));
+                    bitmap = Some((name.into_bytes(), data));
+                }
+            }
+            Some(bytes)
+        } else {
+            if let Some((name, hash)) = main_output.as_ref().filter(|_| !roots.is_empty()) {
+                let pack_rows = final_packs
+                    .get(name)
+                    .ok_or_else(|| changed("output pack"))?;
+                let layout =
+                    bitmap::Layout::pack(pack_rows.iter().map(|(&id, &offset)| (id, offset)));
+                if let Some(data) = bitmap::encode(
+                    &storage.db,
+                    *hash,
+                    &layout,
+                    &roots,
+                    false,
+                    strategy.known_links,
+                )? {
+                    bitmap = Some((sibling(name, b".bitmap"), data));
+                }
+            }
+            None
+        };
+
+        let mut bitmap_lock = if let Some((name, bytes)) = &bitmap {
+            let mut lock = LockFile::acquire_at(&pack, name)?;
+            let old = crate::store::read_optional(&pack, name, MAX_METADATA)?;
+            lock.write_all(bytes)?;
+            lock.sync_content()?;
+            Some((lock, old))
+        } else {
+            None
+        };
+        if let Some(bytes) = &midx {
+            midx_lock.write_all(bytes)?;
+            midx_lock.sync_content()?;
+        }
+        if !created_pack_dir
+            && (staged_main.is_some()
+                || staged_cruft.is_some()
+                || midx.is_some()
+                || bitmap.is_some()
+                || options.delete && !self.loose.is_empty())
+        {
+            storage.objects.sync()?;
+        }
+        transaction.confirm_ownership()?;
+        self.confirm_packs(&pack)?;
+
+        if let Some(staged) = &staged_main {
+            staged.publish()?;
+        }
+        if let Some(staged) = &staged_cruft {
+            staged.publish()?;
+        }
+        if let Some((lock, old)) = bitmap_lock.take()
+            && let Some((name, _)) = &bitmap
+        {
+            failpoint("maintenance.before-bitmap")?;
+            if crate::store::read_optional(&pack, name, MAX_METADATA)? != old {
+                return Err(changed("bitmap index"));
+            }
+            lock.publish_replacing_readonly()?;
+        }
+        failpoint("maintenance.before-midx")?;
+        if crate::store::read_optional(&pack, MIDX, MAX_METADATA)? != self.midx {
+            return Err(changed("multi-pack-index"));
+        }
+        let _midx_guard = if let Some(bytes) = &midx {
+            midx_lock.publish_synced()?;
+            if options.delete {
+                let guard = LockFile::acquire_at(&pack, MIDX)?;
+                if crate::store::read_optional(&pack, MIDX, MAX_METADATA)?.as_ref() != Some(bytes) {
+                    return Err(changed("multi-pack-index"));
+                }
+                Some(guard)
+            } else {
+                None
+            }
+        } else {
+            Some(midx_lock)
+        };
+        failpoint("maintenance.before-prune")?;
+        for name in retire {
+            self.retire_pack(&pack, name, true)?;
+        }
+        if options.delete && !self.loose.is_empty() {
+            let mut read = ReadSession::new(&storage.db);
+            read.pack_inventory(false)?;
+            for (&id, &meta) in &self.loose {
+                let packed_now = reachable_selected.contains(&id)
+                    || cruft_selected.contains(&id)
+                    || kept_pack_ids.contains(&id);
+                if packed_now {
+                    let path = loose_path(id);
+                    if storage.objects.lstat(&path)? == Some(meta)
+                        && matches!(meta.kind, Kind::File { .. })
+                    {
+                        read.read_packed_local(id)?;
+                        let (dir, leaf) = path.split_at(2);
+                        let fan = storage.objects.sub(dir)?;
+                        let leaf = &leaf[1..];
+                        check_file(&fan, leaf, Some(meta))?;
+                        fan.unlink(leaf)?;
+                        fan.sync()?;
+                        failpoint("maintenance.loose-pruned")?;
+                    }
+                }
+            }
+            if prune_expired_loose && !expired_ids.is_empty() {
+                self.prune_expired_loose_files(storage, &expired_ids)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_expired_loose_files(
+        &self,
+        storage: &Storage<'_>,
+        expired_ids: &BTreeSet<Oid>,
+    ) -> Result<(), Error> {
+        for (&id, &meta) in &self.loose {
+            if !expired_ids.contains(&id) {
+                continue;
+            }
+            let path = loose_path(id);
+            if storage.objects.lstat(&path)? == Some(meta) && matches!(meta.kind, Kind::File { .. })
+            {
+                let (dir, leaf) = path.split_at(2);
+                let fan = storage.objects.sub(dir)?;
+                let leaf = &leaf[1..];
+                check_file(&fan, leaf, Some(meta))?;
+                fan.unlink(leaf)?;
+                fan.sync()?;
+                failpoint("maintenance.loose-pruned")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn non_cruft_packed_ids(&self) -> BTreeSet<Oid> {
+        self.packs
+            .iter()
+            .filter(|(name, _)| !self.pack_files.contains_key(&sibling(name, b".mtimes")))
+            .flat_map(|(_, rows)| rows.keys().copied())
+            .collect()
     }
 
     pub(super) fn pack_count(&self) -> usize {
@@ -642,9 +1075,13 @@ impl<'a> Inputs<'a> {
     }
 
     fn retire(&self, pack: &Anchor, name: &[u8]) -> Result<(), Error> {
+        self.retire_pack(pack, name, false)
+    }
+
+    fn retire_pack(&self, pack: &Anchor, name: &[u8], include_cruft: bool) -> Result<(), Error> {
         let lock = LockFile::acquire_at(pack, name)?;
         if pack.lstat(&sibling(name, b".keep"))?.is_some()
-            || pack.lstat(&sibling(name, b".mtimes"))?.is_some()
+            || (!include_cruft && pack.lstat(&sibling(name, b".mtimes"))?.is_some())
         {
             return Ok(());
         }
@@ -659,7 +1096,12 @@ impl<'a> Inputs<'a> {
         }
         check_file(pack, &data, self.pack_files.get(&data).copied())?;
         pack.unlink(&data)?;
-        for ext in [b".rev".as_slice(), b".bitmap"] {
+        let sidecars: &[&[u8]] = if include_cruft {
+            &[b".rev", b".bitmap", b".mtimes"]
+        } else {
+            &[b".rev", b".bitmap"]
+        };
+        for ext in sidecars {
             let sidecar = sibling(name, ext);
             if let Some(&meta) = self.pack_files.get(&sidecar) {
                 check_file(pack, &sidecar, Some(meta))?;
@@ -668,6 +1110,20 @@ impl<'a> Inputs<'a> {
         }
         pack.sync()
     }
+}
+
+fn repack_policy(storage: &Storage<'_>, allow_incremental_midx: bool) -> Result<(), Error> {
+    if !allow_incremental_midx {
+        return storage.mutation_policy();
+    }
+    if storage.objects.lstat(b"pack")?.is_some() {
+        for (name, _) in storage.objects.read_dir(b"pack")? {
+            if name.ends_with(b".promisor") {
+                return Err(Error::UnsupportedCapability("promisor packs"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn sibling(index: &[u8], extension: &[u8]) -> Vec<u8> {
@@ -697,6 +1153,8 @@ struct StagedPack<'a> {
     hash: Oid,
     entries: BTreeMap<Oid, (u64, u32)>,
     index: Vec<u8>,
+    reverse: Option<Vec<u8>>,
+    mtimes: Option<Vec<u8>>,
 }
 
 impl<'a> StagedPack<'a> {
@@ -705,6 +1163,8 @@ impl<'a> StagedPack<'a> {
         pack: &'a Anchor,
         selected: &BTreeSet<Oid>,
         aggressive: bool,
+        write_rev: bool,
+        cruft_mtimes: Option<&BTreeMap<Oid, u32>>,
         read: &mut ReadSession<&ObjectDatabase>,
     ) -> Result<Self, Error> {
         let name = format!(".rgit-pack-{}", unique_suffix()).into_bytes();
@@ -741,11 +1201,19 @@ impl<'a> StagedPack<'a> {
         if index.len() > 32 * 1024 * 1024 {
             return Err(crate::store::Error::Limit("pack index size").into());
         }
+        let reverse = write_rev
+            .then(|| crate::store::pack::encode_reverse(hash, &entries))
+            .transpose()?;
+        let mtimes = cruft_mtimes
+            .map(|times| crate::store::pack::encode_mtimes(hash, &entries, times))
+            .transpose()?;
         Ok(Self {
             temp,
             hash,
             entries,
             index,
+            reverse,
+            mtimes,
         })
     }
 
@@ -766,7 +1234,16 @@ impl<'a> StagedPack<'a> {
                     == Some(&self.index)
                 && matches!(old.kind, Kind::File { .. })
             {
-                verify_pack_checksum(dir, &pack, self.hash)
+                verify_pack_checksum(dir, &pack, self.hash)?;
+                if let Some(mtimes) = &self.mtimes {
+                    failpoint("maintenance.pack-before-mtimes")?;
+                    publish_sidecar_at(dir, &sibling(&idx, b".mtimes"), mtimes)?;
+                }
+                if let Some(reverse) = &self.reverse {
+                    failpoint("maintenance.pack-before-rev")?;
+                    publish_sidecar_at(dir, &sibling(&idx, b".rev"), reverse)?;
+                }
+                Ok(())
             } else {
                 Err(changed("existing pack index"))
             };
@@ -794,6 +1271,14 @@ impl<'a> StagedPack<'a> {
         #[cfg(unix)]
         dir.open_read(&pack)?.0.sync_all()?;
         dir.sync()?;
+        if let Some(mtimes) = &self.mtimes {
+            failpoint("maintenance.pack-before-mtimes")?;
+            publish_sidecar_at(dir, &sibling(&idx, b".mtimes"), mtimes)?;
+        }
+        if let Some(reverse) = &self.reverse {
+            failpoint("maintenance.pack-before-rev")?;
+            publish_sidecar_at(dir, &sibling(&idx, b".rev"), reverse)?;
+        }
         index_lock.write_all(&self.index)?;
         index_lock.sync_content()?;
         failpoint("maintenance.pack-before-index")?;
