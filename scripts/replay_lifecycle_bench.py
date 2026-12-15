@@ -50,6 +50,38 @@ def git(path, *args, data=None, env=ENV):
     )
 
 
+def local_mirror(source, first, fast):
+    """Only expose a private object store to checkout and maintenance."""
+    if fast and os.name == "posix" and source.stat().st_dev == first.stat().st_dev:
+        try:
+            # Let Git construct fresh refs and config. Never copy source hooks,
+            # locks, worktree pointers or config into a runnable repository.
+            with tempfile.TemporaryDirectory(dir=first.parent) as scratch:
+                staging = Path(scratch) / "mirror"
+                git(first, "clone", "--mirror", "--local", str(source), staging)
+                objects = staging / "objects"
+                if (objects / "info/alternates").exists():
+                    raise OSError("dependent object store")
+                private = Path(scratch) / "private"
+                # The staging links are read-only inputs. Break every link,
+                # including loose objects and mutable pack sidecars, before use.
+                if sys.platform == "darwin":
+                    commands.check_output(
+                        ["cp", "-cR", objects, private], env=ENV, stderr=subprocess.PIPE
+                    )
+                else:
+                    shutil.copytree(objects, private)
+                objects.rename(Path(scratch) / "links")
+                private.rename(objects)
+                staging.rename(first / ".git")
+                return "local"
+        except (OSError, subprocess.CalledProcessError):
+            if (first / ".git").exists():
+                raise
+    git(first, "clone", "--mirror", "--no-local", str(source), ".git")
+    return "transport"
+
+
 def rev(path, name="HEAD"):
     return git(path, "rev-parse", "--verify", "--end-of-options", name).decode().strip()
 
@@ -213,15 +245,22 @@ class Run:
         if base:
             # One mirror, copied after checkout, preserves all advertised refs and packs.
             first, second = self.work
-            git(first, "clone", "--mirror", "--no-local", str(source), ".git")
+            mirror = local_mirror(source, first, getattr(self.args, "fast_local_mirror", False))
             git(first, "--git-dir=.git", "config", "core.bare", "false")
             git(first, "config", "--remove-section", "remote.origin")
             git(first, "checkout", "-q", "--detach", base)
-            shutil.copytree(first, second, symlinks=True, dirs_exist_ok=True)
+            if mirror == "local" and sys.platform == "darwin":
+                # The second checkout can also share APFS extents, never inodes.
+                commands.check_output(
+                    ["cp", "-cR", str(first) + "/.", second], env=ENV, stderr=subprocess.PIPE
+                )
+            else:
+                shutil.copytree(first, second, symlinks=True, dirs_exist_ok=True)
             for p in self.work:
                 if rev(p) != base or git(p, "status", "--porcelain"):
                     raise Halt("dirty or incorrect window seed")
             self.report["seed"] = dict(
+                mirror=mirror,
                 base=base,
                 refs=len(git(first, "for-each-ref").splitlines()),
                 packs=len(list((first / ".git/objects/pack").glob("*.pack"))),
@@ -796,6 +835,9 @@ def main():
         else:
             g = p.add_mutually_exclusive_group(required=True)
             g.add_argument("--local-repo", type=Path)
+            if name == "replay":
+                p.add_argument("--fast-local-mirror", action="store_true",
+                               help="seed local replay windows without repacking")
             g.add_argument("--corpus", choices=corpus)
             p.add_argument("--strict-ref", action="store_true")
             p.add_argument("--checkpoint")
@@ -824,6 +866,8 @@ def main():
         p.add_argument("--ops", default=",".join(OPS))
         p.add_argument("--skip-ops", default="")
     a = parser.parse_args()
+    if getattr(a, "fast_local_mirror", False) and not a.local_repo:
+        parser.error("--fast-local-mirror requires --local-repo")
     if a.command != "report":
         commands.configure(a)
     if a.command == "extract-shape":

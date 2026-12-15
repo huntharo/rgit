@@ -65,26 +65,17 @@ impl BundleHeader {
     }
 }
 
-impl Repository {
-    pub fn create_bundle(&self, revisions: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
-        self.create_bundle_version(revisions, None)
-    }
+struct BundleSelection {
+    heads: BTreeMap<Vec<u8>, Oid>,
+    head_order: Vec<Vec<u8>>,
+    exclusions: Vec<Oid>,
+    max_count: Option<usize>,
+    filter: Option<Filter>,
+}
 
-    pub fn create_bundle_version(
-        &self,
-        revisions: &[Vec<u8>],
-        version: Option<u8>,
-    ) -> Result<Vec<u8>, Error> {
-        let common = self.common_anchor()?;
-        check_object_store(&common)?;
-        if common.lstat(b"shallow")?.is_some() {
-            return Err(Error::UnsupportedHistory(
-                "creating a bundle from shallow history",
-            ));
-        }
-        let db = self.inner.local_object_database()?;
-        let mut reader = ReadSession::new(&db);
-        let refs = self.references()?;
+impl Repository {
+    fn bundle_selection(&self, revisions: &[Vec<u8>]) -> Result<BundleSelection, Error> {
+        let mut refs: Option<Vec<Reference>> = None;
         let mut heads = BTreeMap::new();
         let mut head_order = Vec::new();
         let mut advertise = |name: Vec<u8>, id| {
@@ -94,46 +85,107 @@ impl Repository {
         };
         let mut exclusions = Vec::new();
         let mut filter = None;
-        for arg in revisions {
-            match arg.as_slice() {
-                b"--all" | b"--branches" | b"--tags" => {
-                    for reference in &refs {
-                        if arg == b"--all"
-                            || (arg == b"--branches" && reference.name.starts_with(b"refs/heads/"))
-                            || (arg == b"--tags" && reference.name.starts_with(b"refs/tags/"))
-                        {
-                            advertise(reference.name.clone(), reference.id.oid());
-                        }
-                    }
-                    if arg == b"--all"
-                        && let Some(id) = self.inner.head_id()?
-                    {
-                        advertise(b"HEAD".to_vec(), id);
+        let mut negative = false;
+        let mut max_count = None;
+        let mut selection = crate::rev_list::RefSelection::default();
+        let mut args = revisions.iter();
+        while let Some(arg) = args.next() {
+            if arg == b"--not" {
+                negative = !negative;
+                continue;
+            }
+            let mut parts = arg.splitn(2, |&byte| byte == b'=');
+            let flag = parts.next().unwrap_or_default();
+            let pattern = parts.next();
+            let namespace: Option<&[u8]> = match flag {
+                b"--exclude" if pattern.is_some() => {
+                    selection.exclude(pattern.unwrap_or_default());
+                    continue;
+                }
+                b"--all" if pattern.is_none() => Some(b""),
+                b"--glob" if pattern.is_some() => Some(b""),
+                b"--branches" => Some(b"refs/heads/"),
+                b"--tags" => Some(b"refs/tags/"),
+                b"--remotes" => Some(b"refs/remotes/"),
+                _ => None,
+            };
+            if let Some(namespace) = namespace {
+                for reference in selection.select(
+                    self,
+                    namespace,
+                    pattern.unwrap_or_default(),
+                    flag == b"--all",
+                )? {
+                    if negative {
+                        exclusions.push(reference.id.oid());
+                    } else {
+                        advertise(reference.name, reference.id.oid());
                     }
                 }
+                continue;
+            }
+            match arg.as_slice() {
                 arg if arg.starts_with(b"--filter=") => {
                     if filter.is_some() {
                         return Err(Error::UnsupportedCapability("multiple bundle filters"));
                     }
                     filter = Some(Filter::parse_simple(&arg[9..]).map_err(boxed)?);
                 }
+                arg if arg.starts_with(b"--max-count=")
+                    || arg.starts_with(b"-n")
+                    || (arg.starts_with(b"-") && arg.get(1).is_some_and(u8::is_ascii_digit)) =>
+                {
+                    let digits = if arg == b"-n" {
+                        args.next()
+                            .ok_or(Error::UnsupportedCapability(
+                                "missing bundle revision count",
+                            ))?
+                            .as_slice()
+                    } else {
+                        arg.strip_prefix(b"--max-count=")
+                            .or_else(|| arg.strip_prefix(b"-n"))
+                            .unwrap_or(&arg[1..])
+                    };
+                    max_count = Some(
+                        std::str::from_utf8(digits)
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .ok_or(Error::UnsupportedCapability("bundle revision count"))?,
+                    );
+                }
                 arg if arg.starts_with(b"-") => {
                     return Err(Error::UnsupportedCapability("bundle revision option"));
                 }
-                arg if arg.starts_with(b"^") => {
-                    exclusions.push(self.commit_id(BStr::new(&arg[1..]))?.oid());
-                }
                 arg => {
                     let mut name = arg;
-                    if let Some(index) = arg.windows(2).position(|bytes| bytes == b"..") {
-                        let left = &arg[..index];
-                        exclusions.push(self.commit_id(BStr::new(default_head(left)))?.oid());
-                        name = default_head(&arg[index + 2..]);
+                    let mut exclude = negative;
+                    if let Some(rest) = arg.strip_prefix(b"^") {
+                        exclude = !exclude;
+                        name = rest;
+                    } else if let Some(index) = arg.windows(2).position(|bytes| bytes == b"..") {
+                        let left = default_head(&arg[..index]);
+                        let right = default_head(&arg[index + 2..]);
+                        let (base, tip) = if negative {
+                            (right, left)
+                        } else {
+                            (left, right)
+                        };
+                        exclusions.push(self.resolve(BStr::new(base))?.oid());
+                        name = tip;
+                        exclude = false;
+                    }
+                    if exclude {
+                        exclusions.push(self.resolve(BStr::new(name))?.oid());
+                        continue;
                     }
                     let id = self.resolve(BStr::new(name))?.oid();
                     let full = if matches!(name, b"HEAD" | b"@") {
                         b"HEAD".to_vec()
                     } else {
+                        let refs = match &refs {
+                            Some(refs) => refs,
+                            None => refs.insert(self.references()?),
+                        };
                         [
                             b"".as_slice(),
                             b"refs/",
@@ -153,6 +205,40 @@ impl Repository {
                 }
             }
         }
+        Ok(BundleSelection {
+            heads,
+            head_order,
+            exclusions,
+            max_count,
+            filter,
+        })
+    }
+
+    pub fn create_bundle(&self, revisions: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+        self.create_bundle_version(revisions, None)
+    }
+
+    pub fn create_bundle_version(
+        &self,
+        revisions: &[Vec<u8>],
+        version: Option<u8>,
+    ) -> Result<Vec<u8>, Error> {
+        let common = self.common_anchor()?;
+        check_object_store(&common)?;
+        if common.lstat(b"shallow")?.is_some() {
+            return Err(Error::UnsupportedHistory(
+                "creating a bundle from shallow history",
+            ));
+        }
+        let db = self.inner.local_object_database()?;
+        let mut reader = ReadSession::new(&db);
+        let BundleSelection {
+            mut heads,
+            head_order,
+            exclusions,
+            max_count,
+            filter,
+        } = self.bundle_selection(revisions)?;
         let hash = self.object_hash();
         let version = version.unwrap_or(if hash == HashKind::Sha1 && filter.is_none() {
             2
@@ -164,15 +250,53 @@ impl Repository {
                 "bundle version for this object format or filter",
             ));
         }
-        exclusions.sort_unstable();
-        exclusions.dedup();
+        // Only commits at the boundary of the positive history are
+        // prerequisites. Excluding an unrelated tip must not omit blobs
+        // shared with that tip but absent from the receiver's history.
+        let mut boundary = Vec::new();
+        if !exclusions.is_empty() || max_count.is_some() {
+            let excluded_ids: BTreeSet<_> = exclusions.into_iter().collect();
+            heads.retain(|_, id| !excluded_ids.contains(id));
+            let mut commits = BTreeSet::new();
+            let mut specs = Vec::new();
+            for id in head_order.iter().filter_map(|name| heads.get(name)) {
+                let (target, object) = reader.peel(*id, None)?;
+                if object.kind == ObjectKind::Commit && commits.insert(target) {
+                    specs.push(ObjectId::from(target).to_string());
+                }
+            }
+            if !specs.is_empty() {
+                for id in excluded_ids {
+                    let (target, object) = reader.peel(id, None)?;
+                    if object.kind == ObjectKind::Commit {
+                        specs.push(format!("^{}", ObjectId::from(target)));
+                    }
+                }
+                let listing = self.rev_list(
+                    &specs
+                        .iter()
+                        .map(|s| BStr::new(s.as_bytes()))
+                        .collect::<Vec<_>>(),
+                    &crate::rev_list::RevListOptions {
+                        boundary: true,
+                        max_count,
+                        ..Default::default()
+                    },
+                    crate::GraphLimits::default(),
+                )?;
+                for commit in listing.commits {
+                    commits.remove(&commit.id.oid());
+                }
+                heads.retain(|_, id| !commits.contains(id));
+                boundary.extend(listing.boundary.into_iter().map(|id| id.oid()));
+            }
+        }
         let excluded = closure(
             hash,
             &mut reader,
-            exclusions.clone(),
+            boundary.clone(),
             &mut WalkChecks::default(),
         )?;
-        heads.retain(|_, id| !excluded.contains_key(id));
         if heads.is_empty() {
             return Err(store_corrupt("Cannot create an empty bundle"));
         }
@@ -192,8 +316,6 @@ impl Repository {
                 ..WalkChecks::default()
             },
         )?;
-        // A pack can reuse trees/blobs from any explicitly excluded commit.
-        // Advertise those commits even if they are outside the positive DAG.
         let mut output = if version == 2 {
             b"# v2 git bundle\n".to_vec()
         } else {
@@ -205,9 +327,7 @@ impl Repository {
         if let Some(filter) = filter {
             writeln!(output, "@filter={filter}")?;
         }
-        // Retaining the original exclusion roots also covers shared objects
-        // whose prerequisite commit is not an immediate parent of a tip.
-        for id in exclusions {
+        for id in boundary {
             // Git comments each prerequisite with its commit subject.
             let object = reader.read(id)?;
             let message = object
@@ -425,6 +545,29 @@ fn default_head(revision: &[u8]) -> &[u8] {
     }
 }
 
+#[derive(Debug)]
+pub enum CapabilityError {
+    Unknown(Vec<u8>),
+    Hash(Vec<u8>),
+}
+
+impl std::fmt::Display for CapabilityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unknown(value) => {
+                write!(f, "unknown capability '{}'", String::from_utf8_lossy(value))
+            }
+            Self::Hash(value) => write!(
+                f,
+                "unrecognized bundle hash algorithm: {}",
+                String::from_utf8_lossy(value)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CapabilityError {}
+
 fn parse_header(reader: &mut impl BufRead) -> Result<BundleHeader, Error> {
     let malformed = || store_corrupt("Malformed bundle header");
     let mut line = Vec::new();
@@ -454,7 +597,9 @@ fn parse_header(reader: &mut impl BufRead) -> Result<BundleHeader, Error> {
                 .iter()
                 .copied()
                 .position(capability_delimiter)
-                .ok_or_else(malformed)?;
+                .ok_or_else(|| {
+                    Error::Other(Box::new(CapabilityError::Unknown(capability.to_vec())))
+                })?;
             let (key, value) = (&capability[..separator], &capability[separator + 1..]);
             if key.is_empty()
                 || value.is_empty()
@@ -471,12 +616,20 @@ fn parse_header(reader: &mut impl BufRead) -> Result<BundleHeader, Error> {
                     hash = match value {
                         b"sha1" => HashKind::Sha1,
                         b"sha256" => HashKind::Sha256,
-                        _ => return Err(Error::UnsupportedCapability("bundle object format")),
+                        _ => {
+                            return Err(Error::Other(Box::new(CapabilityError::Hash(
+                                value.to_vec(),
+                            ))));
+                        }
                     };
                     explicit_hash = true;
                 }
                 b"filter" | b"object-format" => return Err(malformed()),
-                _ => return Err(Error::UnsupportedCapability("bundle capability")),
+                _ => {
+                    return Err(Error::Other(Box::new(CapabilityError::Unknown(
+                        capability.to_vec(),
+                    ))));
+                }
             }
             continue;
         }

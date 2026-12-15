@@ -71,17 +71,11 @@ impl Repository {
         options: ArchiveOptions,
     ) -> Result<Vec<u8>, Error> {
         validate_literal_paths(paths)?;
-        if !prefix.is_empty() {
-            let path = match (prefix.strip_suffix(b"/"), format) {
-                (Some(path), _) => path,
-                (None, ArchiveFormat::Zip) => prefix,
-                (None, ArchiveFormat::Tar | ArchiveFormat::TarGz) => {
-                    return Err(Error::UnsupportedCapability(
-                        "archive prefix must end in a slash",
-                    ));
-                }
-            };
-            validate_path(path)?;
+        // Preserve an explicit relative root in archive names, but validate
+        // every component below it, including literal prefix joins.
+        let relative = prefix.strip_prefix(b"./").unwrap_or(prefix);
+        if !relative.is_empty() {
+            validate_path(relative.strip_suffix(b"/").unwrap_or(relative))?;
         }
         let common = self.common_anchor()?;
         let id = self.resolve(revision)?;
@@ -178,11 +172,15 @@ impl Repository {
                     rules.remove(&name);
                 }
             }
-            let (selected, subtree) = selection.visit(&path, mode == TreeMode::Tree, subtree);
+            let (selected, subtree) = selection.visit(
+                &path,
+                matches!(mode, TreeMode::Tree | TreeMode::Gitlink),
+                subtree,
+            );
             if !selected {
                 continue;
             }
-            let tree_entry = mode == TreeMode::Tree;
+            let tree_entry = matches!(mode, TreeMode::Tree | TreeMode::Gitlink);
             let attrs = if ignored || path.is_empty() {
                 BTreeMap::new()
             } else {
@@ -212,7 +210,7 @@ impl Repository {
                         archive.entry(&directory, b'5', 0o755, b"", b"")?;
                     }
                 }
-                if tree_entry && !selection.specs.is_empty() {
+                if mode == TreeMode::Tree && !selection.specs.is_empty() {
                     let data = read_kind(&mut objects, id, ObjectKind::Tree)?;
                     for entry in decode_tree(&data, self.object_hash())?.into_iter().rev() {
                         let child = [path.as_slice(), b"/", entry.name].concat();
@@ -229,6 +227,9 @@ impl Repository {
                 continue;
             }
             let name = [prefix, &path].concat();
+            if !path.is_empty() && !prefix.is_empty() && !prefix.ends_with(b"/") {
+                validate_path(name.strip_prefix(b"./").unwrap_or(&name))?;
+            }
             if mode != TreeMode::Tree {
                 for (_, directory) in zip_directories.drain(..) {
                     archive.entry(&directory, b'5', 0o755, b"", b"")?;
@@ -306,11 +307,8 @@ impl Repository {
                     }
                     archive.entry(&name, b'2', 0o777, &target, b"")?;
                 }
-                TreeMode::Gitlink if matches!(format, ArchiveFormat::Zip) => {
-                    archive.entry(&[name.as_slice(), b"/"].concat(), b'5', 0o755, b"", b"")?;
-                }
                 TreeMode::Gitlink => {
-                    return Err(Error::UnsupportedCapability("archiving gitlinks"));
+                    archive.entry(&[name.as_slice(), b"/"].concat(), b'5', 0o755, b"", b"")?;
                 }
             }
         }

@@ -55,6 +55,21 @@ committed objects only. All writes to Git state happen in temporary repositories
 Keep reports private since paths, refs, IDs and diagnostics can identify a project.
 Choose output paths outside source data.
 
+For a large local window, use
+`python3 "$bench" replay --local-repo "$repo" --last-n 10 --fast-local-mirror`.
+The default remains `git clone --mirror --no-local`. The flag affects only
+local windows. Full replay has no mirror to accelerate.
+
+On the same POSIX filesystem, Git stages a local bare mirror with fresh
+configuration and read-only use of hardlinked objects. Before checkout,
+macOS clones the object directory with `cp -cR` for APFS copy-on-write.
+Other POSIX hosts make a private byte copy. Neither replay nor maintenance
+runs against shared inodes. This avoids repacking but can include unreachable
+objects. Allow space for two private copies. Cross-device, non-POSIX,
+alternate-backed or failed local copies use the default transport. Command
+deadlines still stop the run. The JSON field `seed.mirror` records `local`
+or `transport`.
+
 * Full replay starts with two empty repositories. Windows start with a mirror
   checkout copied at the base, including advertised refs and identical packs.
   This keeps repository scale but can include later objects, so window measurements

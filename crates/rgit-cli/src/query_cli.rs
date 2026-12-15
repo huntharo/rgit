@@ -420,6 +420,7 @@ pub fn run(
             };
             let revisions = operands(&args.revisions)?;
             if args.contains {
+                opts.validate_length()?;
                 let names = repo.revision_names(&rgit_core::name_rev::NameRevOptions {
                     tags: !args.all,
                     name_only: true,

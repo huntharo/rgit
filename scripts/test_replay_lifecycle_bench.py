@@ -1,5 +1,6 @@
 """Offline differential tests. Build target/release/rgit first."""
 
+import hashlib
 import json
 import os
 import time
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import replay_lifecycle_bench as bench
@@ -219,6 +221,91 @@ class Replay(unittest.TestCase):
                 ["fetch", "--prune", "--multiple", "origin", "upstream"],
             ],
         )
+
+    def snapshot(self):
+        return {
+            str(path.relative_to(self.repo)): (
+                path.lstat().st_mtime_ns,
+                os.readlink(path) if path.is_symlink() else
+                hashlib.sha256(path.read_bytes()).digest() if path.is_file() else None,
+            )
+            for path in self.repo.rglob("*")
+        }
+
+    @unittest.skipUnless(os.name == "posix", "POSIX staging")
+    def test_private_mirror(self):
+        self.check_private_mirror()
+
+    def check_private_mirror(self):
+        git(self.repo, "repack", "-ad")
+        (self.repo / "new").write_text("new")
+        self.commit("loose")
+        before = self.snapshot()
+        first = self.root / "first"
+        first.mkdir()
+        self.assertEqual(bench.local_mirror(self.repo, first, True), "local")
+        self.assertEqual(git(first, "show-ref"), git(self.repo, "show-ref"))
+        for obj in (first / ".git/objects").rglob("*"):
+            if obj.is_file():
+                self.assertFalse(obj.samefile(self.repo / obj.relative_to(first)))
+        git(first, "repack", "-ad")
+        git(first, "gc", "--prune=now")
+        self.assertEqual(before, self.snapshot())
+
+    def test_mirror_fallback(self):
+        before = self.snapshot()
+        first = self.root / "first"
+        first.mkdir()
+
+        def fail_local(path, *args):
+            if "--local" in args:
+                Path(args[-1]).mkdir()
+                raise OSError("cross-device link")
+            return git(path, *args)
+
+        with mock.patch.object(bench, "git", side_effect=fail_local):
+            self.assertEqual(bench.local_mirror(self.repo, first, True), "transport")
+        self.assertEqual(rev(first), self.base)
+        self.assertEqual(before, self.snapshot())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX staging")
+    def test_private_copy_failure(self):
+        git(self.repo, "repack", "-ad")
+        before = self.snapshot()
+        first = self.root / "first"
+        first.mkdir()
+        check_output = bench.commands.check_output
+
+        def fail_copy(argv, **kwargs):
+            if argv[0] == "cp":
+                Path(argv[-1]).mkdir()
+                raise subprocess.CalledProcessError(1, argv)
+            return check_output(argv, **kwargs)
+
+        with mock.patch.object(bench.sys, "platform", "darwin"), mock.patch.object(
+            bench.commands, "check_output", side_effect=fail_copy
+        ):
+            self.assertEqual(bench.local_mirror(self.repo, first, True), "transport")
+        self.assertEqual(set(self.root.iterdir()), {first, self.repo})
+        git(first, "gc")
+        self.assertEqual(before, self.snapshot())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX staging")
+    def test_posix_byte_copy(self):
+        with mock.patch.object(bench.sys, "platform", "linux"):
+            self.check_private_mirror()
+
+    def test_fast_window(self):
+        self.fixture()
+        git(self.repo, "repack", "-ad")
+        before = self.snapshot()
+        result = self.invoke(
+            "replay", "--local-repo", self.repo, "--fast-local-mirror",
+            "--base", self.base, "--ops", "status,repack,fsck", "--checkpoint-every", "2"
+        )
+        if os.name == "posix":
+            self.assertEqual(result["seed"]["mirror"], "local")
+        self.assertEqual(before, self.snapshot())
 
     def test_window(self):
         self.fixture()

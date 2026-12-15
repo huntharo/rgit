@@ -202,7 +202,16 @@ pub fn run(
         InvestigationCommand::Reflog(args) => reflog(directory, overrides, out, args)?,
         InvestigationCommand::Shortlog(args) => shortlog(directory, overrides, out, args)?,
         InvestigationCommand::Archive(args) => archive(directory, overrides, out, args)?,
-        InvestigationCommand::Bundle { command } => bundle(directory, out, command)?,
+        InvestigationCommand::Bundle { command } => match bundle(directory, out, command) {
+            Err(error)
+                if matches!(error.downcast_ref::<rgit_core::Error>(),
+                Some(rgit_core::Error::Other(cause)) if cause.is::<rgit_core::bundle::CapabilityError>()) =>
+            {
+                diagnostic!("error: {error}");
+                1
+            }
+            result => result?,
+        },
         InvestigationCommand::Bisect { command } => bisect(directory, overrides, out, command)?,
     };
     Ok(Some(status))

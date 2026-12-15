@@ -8667,6 +8667,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::large_tree_process_memory_is_bounded",
       "notes": "Uses Python resource.getrusage for an isolated CLI child. Other platforms run the deterministic counter checks."
+    },
+    "REQ-PARITY-840": {
+      "statement": "Archive emits a gitlink as an empty directory beneath a directory prefix.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w43_plumbing_porcelain_parity.rs::gitlink_directory"
+    },
+    "REQ-PARITY-841": {
+      "statement": "Tar accepts a literal prefix without a trailing slash.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w43_plumbing_porcelain_parity.rs::literal_prefix"
+    },
+    "REQ-PARITY-842": {
+      "statement": "Archive applies directory-only worktree export-ignore rules to gitlinks without including the prefix in the lookup.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w43_plumbing_porcelain_parity.rs::worktree_attributes"
+    },
+    "REQ-PARITY-843": {
+      "statement": "Commit archives expand identity, date, decoration and object placeholders and expand describe once per archive.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w43_plumbing_porcelain_parity.rs::substitution"
+    },
+    "REQ-PARITY-844": {
+      "statement": "Describe reports incompatible length and explicit revision options with Git diagnostics and exit status.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w43_plumbing_porcelain_parity.rs::describe_conflicts"
+    },
+    "REQ-PARITY-845": {
+      "statement": "Describe distinguishes a dirty worktree from a broken index when selecting marks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w43_plumbing_porcelain_parity.rs::describe_marks"
+    },
+    "REQ-PARITY-846": {
+      "statement": "Bundle creation expands branch, tag, remote and glob selectors in ref order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w43_plumbing_porcelain_parity.rs::bundle_selectors"
+    },
+    "REQ-PARITY-847": {
+      "statement": "Bundle creation supports negative revisions and polarity changes for named tips and ref sets.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w43_plumbing_porcelain_parity.rs::bundle_exclusions"
+    },
+    "REQ-PARITY-848": {
+      "statement": "Version three bundles preserve all-ref and explicit advertisements and support verification and filtered unbundle for both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w43_plumbing_porcelain_parity.rs::bundle_heads"
+    },
+    "REQ-PARITY-849": {
+      "statement": "Bundle readers reject unknown version three capabilities and hash algorithms before installation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w43_plumbing_porcelain_parity.rs::bundle_capabilities"
     }
   }
 }
