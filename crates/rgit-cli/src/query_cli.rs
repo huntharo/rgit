@@ -277,11 +277,17 @@ pub struct RevListObjects {
     /// List objects and mark excluded parents of selected commits with `-`.
     #[arg(long)]
     objects_edge: bool,
+    /// Like `--objects-edge`, plus include explicit excluded tips as negative edges.
+    #[arg(long)]
+    objects_edge_aggressive: bool,
     /// Omit objects: blob:none, blob:limit=<n>[kmg], tree:<depth>,
     /// sparse:oid=<blob-ish> or combine:<spec>+<spec>. Repeated filters
     /// combine, as in Git.
     #[arg(long, value_name = "SPEC")]
     filter: Vec<String>,
+    /// Print objects omitted by `--filter` prefixed with `~`.
+    #[arg(long)]
+    filter_print_omitted: bool,
     /// Print the storage size of the selected objects.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "", value_name = "FORMAT")]
     disk_usage: Option<String>,
@@ -587,7 +593,7 @@ fn rev_list(
     let Some(roots) = selectors::roots(repo, directory, overrides, args, count)? else {
         return Ok(129);
     };
-    let objects = args.objects || walk.objects_edge;
+    let objects = args.objects || walk.objects_edge || walk.objects_edge_aggressive;
     let cherry_mark = args.cherry_mark || order.cherry;
     if args.count && (args.left_right || cherry_mark) && objects {
         return Err("marked counting and --objects cannot be used together".into());
@@ -691,8 +697,10 @@ fn rev_list(
             .map(|value| os_bytes(value).map(|bytes| bytes.to_vec()))
             .collect::<Result<_>>()?,
         boundary: order.boundary,
-        objects_edge: walk.objects_edge,
+        objects_edge: walk.objects_edge || walk.objects_edge_aggressive,
+        objects_edge_aggressive: walk.objects_edge_aggressive,
         filter,
+        filter_print_omitted: walk.filter_print_omitted,
         missing,
         bisect_refs: walk.bisect,
         bisect: if walk.bisect_all {
@@ -992,6 +1000,11 @@ fn rev_list(
         }
     }
     write_objects(out, result.objects.len())?;
+    if walk.filter_print_omitted {
+        for id in &result.omitted {
+            writeln!(out, "~{id}")?;
+        }
+    }
     if walk.bisect_vars {
         writeln!(out, "------")?;
         return bisect_vars(out, result.bisect.as_ref());
@@ -1420,6 +1433,26 @@ fn rev_parse(
                 short = Some(Some(
                     std::str::from_utf8(&raw[8..])?.parse::<usize>()?.max(4),
                 ));
+                false
+            }
+            (true, raw) if raw.starts_with(b"--since=") || raw.starts_with(b"--after=") => {
+                let date = std::str::from_utf8(
+                    raw.strip_prefix(b"--since=")
+                        .or_else(|| raw.strip_prefix(b"--after="))
+                        .unwrap_or_default(),
+                )?;
+                let seconds = crate::history_cli::history_date(date)?;
+                writeln!(out, "--max-age={seconds}")?;
+                false
+            }
+            (true, raw) if raw.starts_with(b"--until=") || raw.starts_with(b"--before=") => {
+                let date = std::str::from_utf8(
+                    raw.strip_prefix(b"--until=")
+                        .or_else(|| raw.strip_prefix(b"--before="))
+                        .unwrap_or_default(),
+                )?;
+                let seconds = crate::history_cli::history_date(date)?;
+                writeln!(out, "--min-age={seconds}")?;
                 false
             }
             (true, raw) if raw != b"-" && raw.starts_with(b"-") => {

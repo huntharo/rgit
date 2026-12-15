@@ -435,6 +435,8 @@ impl crate::Repository {
                 .clamp(4, text.len());
             text[..len].to_owned()
         };
+        let hash = self.object_hash();
+        let null = crate::ObjectId::null(hash);
         let mut out = Vec::new();
         for path in all {
             let current = result.get(path);
@@ -445,26 +447,19 @@ impl crate::Repository {
             {
                 continue;
             }
-            let (Some(current), true) = (
-                current,
-                sides.iter().all(|side| {
-                    side.is_some_and(|entry| matches!(entry.mode, 0o100644 | 0o100755))
-                }),
-            ) else {
-                return Err(crate::Error::UnsupportedCapability(
-                    "combined diff of added, deleted or special files",
-                ));
+            let all_missing = sides.iter().all(Option::is_none);
+            let deleted = current.is_none();
+            let mut data = Vec::with_capacity(sides.len());
+            for side in &sides {
+                data.push(match side {
+                    Some(entry) => crate::diff::diff_blob(&mut objects, entry)?.data,
+                    None => Vec::new(),
+                });
+            }
+            let result_data = match current {
+                Some(entry) => crate::diff::diff_blob(&mut objects, entry)?.data,
+                None => Vec::new(),
             };
-            if !matches!(current.mode, 0o100644 | 0o100755) {
-                return Err(crate::Error::UnsupportedCapability(
-                    "combined diff of special files",
-                ));
-            }
-            let mut data = Vec::new();
-            for side in sides.iter().flatten() {
-                data.push(crate::diff::diff_blob(&mut objects, side)?.data);
-            }
-            let result_data = crate::diff::diff_blob(&mut objects, current)?.data;
             let binary = data
                 .iter()
                 .any(|side| content.is_binary(side, &result_data));
@@ -480,7 +475,13 @@ impl crate::Repository {
                     algorithm,
                 )
             };
-            if dense && !binary && hunks.is_empty() {
+            let mode_changed = match current {
+                Some(entry) => sides
+                    .iter()
+                    .any(|side| side.map_or(0, |e| e.mode) != entry.mode),
+                None => true,
+            };
+            if dense && !binary && hunks.is_empty() && !mode_changed && !all_missing && !deleted {
                 continue;
             }
             out.extend_from_slice(if dense {
@@ -492,32 +493,438 @@ impl crate::Repository {
             out.push(b'\n');
             let ids = sides
                 .iter()
-                .flatten()
-                .map(|side| abbreviate(side.id))
+                .map(|side| abbreviate(side.map_or(null, |entry| entry.id)))
                 .collect::<Vec<_>>()
                 .join(",");
-            writeln!(out, "index {ids}..{}", abbreviate(current.id))?;
-            if sides.iter().flatten().any(|side| side.mode != current.mode) {
+            writeln!(
+                out,
+                "index {ids}..{}",
+                abbreviate(current.map_or(null, |entry| entry.id))
+            )?;
+            if all_missing && let Some(entry) = current {
+                writeln!(out, "new file mode {:06o}", entry.mode)?;
+            } else if deleted {
                 let modes = sides
                     .iter()
-                    .flatten()
-                    .map(|side| format!("{:06o}", side.mode))
+                    .map(|side| format!("{:06o}", side.map_or(0, |entry| entry.mode)))
                     .collect::<Vec<_>>()
                     .join(",");
-                writeln!(out, "mode {modes}..{:06o}", current.mode)?;
+                writeln!(out, "deleted file mode {modes}")?;
+            } else if let Some(entry) = current
+                && mode_changed
+            {
+                let modes = sides
+                    .iter()
+                    .map(|side| format!("{:06o}", side.map_or(0, |e| e.mode)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                writeln!(out, "mode {modes}..{:06o}", entry.mode)?;
             }
             if binary {
                 out.extend_from_slice(b"Binary files differ\n");
                 continue;
             }
-            out.extend_from_slice(b"--- a/");
-            out.extend_from_slice(path);
-            out.extend_from_slice(b"\n+++ b/");
-            out.extend_from_slice(path);
-            out.push(b'\n');
+            if hunks.is_empty() {
+                continue;
+            }
+            if all_missing {
+                out.extend_from_slice(b"--- /dev/null\n");
+            } else {
+                out.extend_from_slice(b"--- a/");
+                out.extend_from_slice(path);
+                out.push(b'\n');
+            }
+            if deleted {
+                out.extend_from_slice(b"+++ /dev/null\n");
+            } else {
+                out.extend_from_slice(b"+++ b/");
+                out.extend_from_slice(path);
+                out.push(b'\n');
+            }
             out.extend_from_slice(&hunks);
         }
         Ok(out)
+    }
+
+    /// First-parent diffstat for combined merge revisions (`diff --cc --stat <merge> <p1> <p2>...`).
+    pub fn combined_tree_stats(
+        &self,
+        result: &crate::BStr,
+        parents: &[&crate::BStr],
+        paths: &[Vec<u8>],
+        content: &crate::diff_options::ContentDiff,
+    ) -> Result<Vec<crate::log_show::FileStat>, crate::Error> {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        if parents.len() < 2 || parents.len() > 32 {
+            return Err(crate::Error::UnsupportedCapability(
+                "combined diff needs two to 32 parents",
+            ));
+        }
+        crate::diff::validate_literal_paths(paths)?;
+        let common = self.common_anchor()?;
+        let tree =
+            |revision: &crate::BStr| -> Result<BTreeMap<Vec<u8>, crate::IndexEntry>, crate::Error> {
+                let id = self.resolve(revision)?;
+                Ok(self
+                    .tree_entries_at(&common, id)?
+                    .into_iter()
+                    .map(|entry| (entry.path.clone(), entry))
+                    .collect())
+            };
+        let result_tree = tree(result)?;
+        let parent_trees = parents
+            .iter()
+            .map(|parent| tree(parent))
+            .collect::<Result<Vec<_>, _>>()?;
+        let selected = |path: &[u8]| {
+            paths.is_empty()
+                || paths
+                    .iter()
+                    .any(|spec| crate::log_show::matches_path(spec, path))
+        };
+        let all: BTreeSet<&Vec<u8>> = result_tree
+            .keys()
+            .chain(parent_trees.iter().flat_map(|parent| parent.keys()))
+            .filter(|path| selected(path))
+            .collect();
+        let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+        let mut stats = Vec::new();
+        for path in all {
+            let current = result_tree.get(path);
+            let sides: Vec<_> = parent_trees.iter().map(|parent| parent.get(path)).collect();
+            if sides
+                .iter()
+                .any(|side| side.map(|e| (e.mode, e.id)) == current.map(|e| (e.mode, e.id)))
+            {
+                continue;
+            }
+            let old = match sides[0] {
+                Some(entry) => crate::diff::diff_blob(&mut objects, entry)?.data,
+                None => Vec::new(),
+            };
+            let new = match current {
+                Some(entry) => crate::diff::diff_blob(&mut objects, entry)?.data,
+                None => Vec::new(),
+            };
+            stats.push(compute_file_stat(path.clone(), None, &old, &new, content));
+        }
+        Ok(stats)
+    }
+
+    /// Compute diffstat rows for index/worktree diffs when unmerged entries are present.
+    pub fn unmerged_diff_stats(
+        &self,
+        source: crate::DiffSource<'_>,
+        paths: &[Vec<u8>],
+        request: &crate::DiffRequest<'_>,
+    ) -> Result<UnmergedDiffStats, crate::Error> {
+        use std::collections::BTreeMap;
+
+        let none_request = crate::DiffRequest {
+            style: crate::log_show::HistoryDiff::None,
+            raw: false,
+            check: false,
+            ..*request
+        };
+        let listing = self.diff_report(source, paths, &none_request)?;
+        if listing.entries.is_empty() {
+            return Ok(UnmergedDiffStats {
+                rows: Vec::new(),
+                different: listing.different,
+            });
+        }
+        let common = self.common_anchor()?;
+        let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+        let index = self.index_entries()?;
+        let mut stage0 = BTreeMap::<Vec<u8>, &crate::IndexEntry>::new();
+        let mut stages = BTreeMap::<Vec<u8>, [Option<&crate::IndexEntry>; 3]>::new();
+        for entry in &index {
+            if entry.stage == 0 {
+                if !entry.intent_to_add {
+                    stage0.insert(entry.path.clone(), entry);
+                }
+            } else if let Some(slot) = stages
+                .entry(entry.path.clone())
+                .or_default()
+                .get_mut(entry.stage.saturating_sub(1) as usize)
+            {
+                *slot = Some(entry);
+            }
+        }
+
+        let worktree_mode = matches!(source, crate::DiffSource::IndexToWorktree);
+        let baseline: BTreeMap<Vec<u8>, crate::IndexEntry> = match source {
+            crate::DiffSource::HeadToIndex => match self.resolve(crate::BStr::new(b"HEAD")) {
+                Ok(id) => self
+                    .tree_entries_at(&common, id)?
+                    .into_iter()
+                    .map(|entry| (entry.path.clone(), entry))
+                    .collect(),
+                Err(_) => BTreeMap::new(),
+            },
+            crate::DiffSource::TreeToIndex(rev) => {
+                let id = self.resolve(rev)?;
+                self.tree_entries_at(&common, id)?
+                    .into_iter()
+                    .map(|entry| (entry.path.clone(), entry))
+                    .collect()
+            }
+            crate::DiffSource::IndexToWorktree => BTreeMap::new(),
+            _ => {
+                return Err(crate::Error::UnsupportedCapability(
+                    "unmerged diffstat for non-index source",
+                ));
+            }
+        };
+
+        let worktree = if worktree_mode {
+            Some(self.worktree_anchor()?)
+        } else {
+            None
+        };
+        let mut wt_reader = if let Some(root) = &worktree {
+            Some(crate::diff::WorktreeRead::new(
+                self,
+                root,
+                &common,
+                &index,
+                std::iter::empty(),
+            )?)
+        } else {
+            None
+        };
+        let mut gitlink_probe = if worktree_mode {
+            Some(crate::submodule::worktree::GitlinkProbe::new(self, 0)?)
+        } else {
+            None
+        };
+
+        let full_path = |shown: &[u8]| -> Vec<u8> {
+            if request.relative.is_empty() {
+                shown.to_vec()
+            } else {
+                [request.relative, b"/", shown].concat()
+            }
+        };
+
+        let mut rows = Vec::new();
+        for change in &listing.entries {
+            let repo_path = full_path(&change.path);
+            if change.code == b'U' {
+                rows.push(UnmergedStatRow {
+                    path: change.path.clone(),
+                    from: None,
+                    unmerged: true,
+                    stat: None,
+                });
+                if worktree_mode
+                    && let Some(ours) = stages.get(&repo_path).and_then(|s| s[1])
+                    && let Some(root) = &worktree
+                {
+                    let old_blob = crate::diff::diff_blob(&mut objects, ours)?;
+                    let wt_data = read_worktree_bytes(root, &repo_path)?;
+                    if let Some((wt_mode, wt_bytes)) = wt_data {
+                        if wt_mode != ours.mode || wt_bytes != old_blob.data {
+                            let stat = compute_file_stat(
+                                change.path.clone(),
+                                None,
+                                &old_blob.data,
+                                &wt_bytes,
+                                &request.content,
+                            );
+                            rows.push(UnmergedStatRow {
+                                path: change.path.clone(),
+                                from: None,
+                                unmerged: false,
+                                stat: Some(stat),
+                            });
+                        }
+                    } else {
+                        let stat = compute_file_stat(
+                            change.path.clone(),
+                            None,
+                            &old_blob.data,
+                            &[],
+                            &request.content,
+                        );
+                        rows.push(UnmergedStatRow {
+                            path: change.path.clone(),
+                            from: None,
+                            unmerged: false,
+                            stat: Some(stat),
+                        });
+                    }
+                }
+                continue;
+            }
+            let from_repo = change
+                .rename
+                .as_ref()
+                .map(|r| full_path(&r.from))
+                .unwrap_or_else(|| repo_path.clone());
+            let from_shown = change.rename.as_ref().map(|r| r.from.clone());
+            if worktree_mode {
+                let old_entry = stage0.get(&from_repo).copied();
+                let old_blob = old_entry
+                    .map(|entry| crate::diff::diff_blob(&mut objects, entry))
+                    .transpose()?;
+                let old_bytes = old_blob.as_ref().map_or(&[][..], |v| v.data.as_slice());
+                let (new_bytes, same_gitlink) = if let Some(entry) = old_entry
+                    && entry.mode == 0o160000
+                {
+                    let mut same = false;
+                    let bytes = if let Some(probe) = gitlink_probe.as_mut() {
+                        let ignore = probe.ignore_for(
+                            &repo_path,
+                            request.ignore_submodules,
+                            crate::submodule::IgnoreSubmodules::Untracked,
+                        )?;
+                        match probe.observe(&repo_path, ignore)? {
+                            crate::submodule::worktree::GitlinkObservation::Populated(state) => {
+                                same = state.head == entry.id;
+                                format!("Subproject commit {}\n", state.head).into_bytes()
+                            }
+                            crate::submodule::worktree::GitlinkObservation::Missing => Vec::new(),
+                            _ => old_bytes.to_vec(),
+                        }
+                    } else {
+                        old_bytes.to_vec()
+                    };
+                    (bytes, same)
+                } else if let Some(reader) = wt_reader.as_mut()
+                    && let Some(entry) = old_entry
+                {
+                    let bytes = match reader.change(entry)? {
+                        Some((_, Some(version))) => version.data,
+                        Some((_, None)) => Vec::new(),
+                        None => old_bytes.to_vec(),
+                    };
+                    (bytes, false)
+                } else if let Some(root) = &worktree {
+                    (
+                        read_worktree_bytes(root, &repo_path)?
+                            .map(|(_, data)| data)
+                            .unwrap_or_default(),
+                        false,
+                    )
+                } else {
+                    (Vec::new(), false)
+                };
+                let mut stat = compute_file_stat(
+                    change.path.clone(),
+                    from_shown.clone(),
+                    old_bytes,
+                    &new_bytes,
+                    &request.content,
+                );
+                if same_gitlink {
+                    stat.insertions = 0;
+                    stat.deletions = 0;
+                }
+                rows.push(UnmergedStatRow {
+                    path: change.path.clone(),
+                    from: from_shown,
+                    unmerged: false,
+                    stat: Some(stat),
+                });
+            } else {
+                let old_entry = baseline.get(&from_repo).filter(|_| change.code != b'A');
+                let new_entry = stage0
+                    .get(&repo_path)
+                    .copied()
+                    .filter(|_| change.code != b'D');
+                let old_blob = old_entry
+                    .map(|entry| crate::diff::diff_blob(&mut objects, entry))
+                    .transpose()?;
+                let new_blob = new_entry
+                    .map(|entry| crate::diff::diff_blob(&mut objects, entry))
+                    .transpose()?;
+                let old_bytes = old_blob.as_ref().map_or(&[][..], |v| v.data.as_slice());
+                let new_bytes = new_blob.as_ref().map_or(&[][..], |v| v.data.as_slice());
+                let stat = compute_file_stat(
+                    change.path.clone(),
+                    from_shown.clone(),
+                    old_bytes,
+                    new_bytes,
+                    &request.content,
+                );
+                rows.push(UnmergedStatRow {
+                    path: change.path.clone(),
+                    from: from_shown,
+                    unmerged: false,
+                    stat: Some(stat),
+                });
+            }
+        }
+        Ok(UnmergedDiffStats {
+            rows,
+            different: listing.different,
+        })
+    }
+}
+
+/// One row of a diffstat output that may include unmerged entries.
+#[derive(Clone)]
+pub struct UnmergedStatRow {
+    pub path: Vec<u8>,
+    pub from: Option<Vec<u8>>,
+    pub unmerged: bool,
+    pub stat: Option<crate::log_show::FileStat>,
+}
+
+/// Diffstat result for index/worktree diffs containing unmerged entries.
+#[derive(Clone)]
+pub struct UnmergedDiffStats {
+    pub rows: Vec<UnmergedStatRow>,
+    pub different: bool,
+}
+
+fn compute_file_stat(
+    path: Vec<u8>,
+    from: Option<Vec<u8>>,
+    old: &[u8],
+    new: &[u8],
+    content: &crate::diff_options::ContentDiff,
+) -> crate::log_show::FileStat {
+    let binary = content.is_binary(old, new);
+    let mut row = crate::log_show::FileStat {
+        path,
+        from,
+        insertions: 0,
+        deletions: 0,
+        binary_sizes: binary.then_some((old.len(), new.len())),
+        unchanged_binary: binary && old == new,
+    };
+    if !binary && old != new {
+        let text = crate::diff_options::TextChanges::new(old, new, content);
+        text.count(&mut row);
+    }
+    row
+}
+
+fn read_worktree_bytes(
+    root: &crate::fsx::Anchor,
+    path: &[u8],
+) -> Result<Option<(u32, Vec<u8>)>, crate::Error> {
+    use std::io::Read;
+
+    let Some(meta) = root.lstat(path).map_err(crate::store::Error::from)? else {
+        return Ok(None);
+    };
+    match meta.kind {
+        crate::fsx::Kind::Symlink => {
+            let target = root.read_link(path).map_err(crate::store::Error::from)?;
+            Ok(Some((0o120000, target)))
+        }
+        crate::fsx::Kind::File { executable } => {
+            let (mut file, _) = root.open_read(path).map_err(crate::store::Error::from)?;
+            let mut data = Vec::with_capacity(usize::try_from(meta.len).unwrap_or(0));
+            file.read_to_end(&mut data)?;
+            let mode = if executable { 0o100755 } else { 0o100644 };
+            Ok(Some((mode, data)))
+        }
+        _ => Ok(None),
     }
 }
 
