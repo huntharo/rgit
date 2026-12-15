@@ -25,7 +25,7 @@ impl PointIndex {
     ) -> Result<Self, Error> {
         let (mut file, meta) = dir.open_read(name)?;
         if meta.len > (*budget).min(super::super::odb::PACK_INDEX_LIMIT) as u64 {
-            return Err(Error::Limit("pack index size"));
+            return Err(Error::Limit("repository file size"));
         }
         let len = meta.len as usize;
         *budget -= len;

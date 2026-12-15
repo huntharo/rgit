@@ -2995,19 +2995,20 @@ fn refresh_stat(meta: Meta) -> Stat {
         secs: secs as u32,
         nsecs,
     };
-    let mut stat = Stat {
+    let stat = Stat {
         ctime: time(meta.ctime),
         mtime: time(meta.mtime),
         size: meta.len as u32,
         ..Stat::default()
     };
     #[cfg(unix)]
-    {
-        stat.dev = meta.id.volume as u32;
-        stat.ino = meta.id.index as u32;
-        stat.uid = meta.uid;
-        stat.gid = meta.gid;
-    }
+    let stat = Stat {
+        dev: meta.id.volume as u32,
+        ino: meta.id.index as u32,
+        uid: meta.uid,
+        gid: meta.gid,
+        ..stat
+    };
     stat
 }
 

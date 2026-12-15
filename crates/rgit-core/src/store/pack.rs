@@ -547,7 +547,7 @@ impl Index {
     ) -> Result<Oid, Error> {
         let (mut file, meta) = dir.open_read(name)?;
         if meta.len > (*budget).min(super::odb::PACK_INDEX_LIMIT) as u64 {
-            return Err(Error::Limit("pack index size"));
+            return Err(Error::Limit("repository file size"));
         }
         *budget -= meta.len as usize;
         let width = kind.byte_len();
@@ -1708,7 +1708,7 @@ pub(crate) fn index_received(
         output.sync_all()?;
         drop(output);
         drop(pack);
-        dir.rename_replace(b"thick.lock", b"pack")?;
+        dir.replace_worktree(b"thick.lock", b"pack")?;
     }
     let index = transfer::encode_index(digest, &entries)?;
     if index.len() > super::odb::PACK_INDEX_LIMIT {
