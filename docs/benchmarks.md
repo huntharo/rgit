@@ -163,41 +163,39 @@ on a shallow `winget-pkgs` checkout at `581da306419`: 824,191 tracked files,
 cores), 32 GB, macOS 27.2.1 APFS and C Git `2.56.1-dev-pwrgit.2`.
 [Mega-repo testing](mega-repo-testing.md) gives the preparation steps and
 configurations. Each value is the median of fresh-process samples with
-`GIT_OPTIONAL_LOCKS=0`: three samples for the stock and stat-trust rows and
+`GIT_OPTIONAL_LOCKS=0`, with three samples without a monitor and
 five for the monitor rows. Wall time and CPU time (user plus system) are in
 seconds, and peak RSS is in MiB. "Before" is a build of `main` at `27f0bc1`,
 and "after" is this change on `5b11a1a`.
 
 | Configuration | Command | C Git wall / CPU / RSS | rgit before | rgit after wall / CPU / RSS |
 | --- | --- | ---: | ---: | ---: |
-| Stock | `status --porcelain=v1` | 15.46 / 33.51 / 307 | refused after 41.5 s, 36.4 CPU-s, 909 MiB | 160.09 / 121.69 / 840 |
-| Stock | `status --porcelain=v1 -uno` | 3.39 / 26.06 / 307 | refused after 47.3 s, 37.8 CPU-s, 909 MiB | 128.97 / 96.38 / 623 |
-| `rgit.trustStatCache` | `status --porcelain=v1` | 15.49 / 33.75 / 307 | refused | 53.45 / 38.74 / 840 |
-| `rgit.trustStatCache` | `status --porcelain=v1 -uno` | 3.46 / 27.99 / 307 | refused | 23.52 / 12.48 / 558 |
-| Trust + `core.fsmonitor` + `core.untrackedCache` | `status --porcelain=v1` | 0.183 / 0.176 / 353 | refused | 0.959 / 0.942 / 624 |
-| Trust + `core.fsmonitor` + `core.untrackedCache` | `status --porcelain=v1 -uno` | 0.116 / 0.111 / 353 | refused | 0.751 / 0.736 / 568 |
+| Historical full scan | `status --porcelain=v1` | 15.46 / 33.51 / 307 | refused after 41.5 s, 36.4 CPU-s, 909 MiB | 160.09 / 121.69 / 840 |
+| Historical full scan | `status --porcelain=v1 -uno` | 3.39 / 26.06 / 307 | refused after 47.3 s, 37.8 CPU-s, 909 MiB | 128.97 / 96.38 / 623 |
+| Git stat checks | `status --porcelain=v1` | 15.49 / 33.75 / 307 | refused | 53.45 / 38.74 / 840 |
+| Git stat checks | `status --porcelain=v1 -uno` | 3.46 / 27.99 / 307 | refused | 23.52 / 12.48 / 558 |
+| `core.fsmonitor` + `core.untrackedCache` | `status --porcelain=v1` | 0.183 / 0.176 / 353 | refused | 0.959 / 0.942 / 624 |
+| `core.fsmonitor` + `core.untrackedCache` | `status --porcelain=v1 -uno` | 0.116 / 0.111 / 353 | refused | 0.751 / 0.736 / 568 |
 
 Before this change, rgit refused the checkout at its 1,000,000-entry walk
-limit, even with `-uno`. Stock rgit verifies tracked content by reading and
-hashing every file, and it confirms each file's parent directory with an
-`lstat` from the worktree root before opening the file. That costs 3.6 times
-C Git's CPU time, most of it in the kernel, and the default stays strict ([ADR-0008](decisions/0008-opt-in-status-stat-trust.md)).
+limit, even with `-uno`. The historical full scan read and hashed every
+file. Current builds use Git stat checks with the additional
+[APFS generation guard](decisions/0010-apfs-mmap-detection.md).
 
-The steady-state configuration is the target. C Git's builtin monitor
-daemon watches the worktree. C Git maintains the `FSMN` token and the `UNTR`
-cache, and rgit reads them read-only with `rgit.trustStatCache=true`. There,
-rgit status uses 97.2% less CPU than stock C Git status (0.94 against
-33.51 CPU-s), and its wall time is 0.96 s against 15.5 s. C Git in the same
-configuration remains about 5.2 times faster. rgit's remaining costs are
+C Git's builtin monitor daemon watches the worktree. C Git maintains the
+`FSMN` token and the `UNTR` cache. rgit reads both without modifying the
+index. In this historical comparison, rgit status used 97.2% less CPU
+than stock C Git status (0.94 against
+33.51 CPU-s), and its wall time was 0.96 s against 15.5 s. C Git in the same
+configuration was about 5.2 times faster. rgit's remaining costs were
 decoding and validating the 124 MB index, checking the whole 282 MB pack's checksum when it opens the
 pack to read the HEAD commit, and validating the 10.9 MB untracked cache.
-Status output was identical to C Git in every stat-trust and monitor row
+Status output was identical to C Git in every stat and monitor row
 (`--require-same-output`).
 
-Stat trust without a monitor still lists and checks every directory and
-file. C Git's `-uno` refresh spreads `lstat` calls over threads, so its wall
-time is lower, though it uses more CPU than rgit. rgit walks on one thread,
-and each directory listing costs an extra `openat` in the directory reader.
+Without a monitor, the measured rgit build checked directories and files
+on one thread. C Git's `-uno` refresh spread `lstat` calls over threads,
+reducing wall time at the cost of higher CPU use.
 
 ```sh
 python3 scripts/bench_rgit_vs_git.py --existing-repo ~/github/winget-pkgs --status-only \
@@ -219,7 +217,7 @@ with `GIT_OPTIONAL_LOCKS=0`. Wall time and CPU time (user plus system) are in
 seconds, and peak RSS is in MiB from `wait4`. Status output was identical to
 C Git in every row (`--require-same-output`).
 
-### `winget-pkgs`, trust + `core.fsmonitor` + `core.untrackedCache`
+### `winget-pkgs`, `core.fsmonitor` + `core.untrackedCache`
 
 824,191 tracked files, a 134.6 MB v2 index and a 282 MB pack.
 
@@ -248,22 +246,22 @@ files per leaf directory under a three-level fanout, one packed commit,
 and a modified, a staged and two untracked paths. It is measured in place
 like `winget-pkgs`. The repository lives under `/tmp`, because rgit
 declines a monitor socket path over the platform limit (see
-[compatibility](compatibility.md#index-status-and-diffs)). "Stock" verifies
-content and is dominated by reading every file. Its before and after runs
+[compatibility](compatibility.md#index-status-and-diffs)). The historical full scan
+read every file. Its before and after runs
 used a longer temporary path, which does not affect that configuration.
 
 | Configuration | Command | C Git | rgit before | rgit after |
 | --- | --- | ---: | ---: | ---: |
-| Stock | `status --porcelain=v1` | 0.756 / 2.10 / 43 | 9.14 / 9.09 / 112 | 9.08 / 9.07 / 67.5 |
-| Stock | `status --porcelain=v1 -uno` | 0.162 / 1.43 / 43 | 8.28 / 8.28 / 84.0 | 8.33 / 8.30 / 44.9 |
-| `rgit.trustStatCache` | `status --porcelain=v1` | 0.637 / 2.75 / 47 | 1.33 / 1.33 / 114 | 1.25 / 1.26 / 70.0 |
-| `rgit.trustStatCache` | `status --porcelain=v1 -uno` | 0.173 / 1.63 / 47 | 0.571 / 0.568 / 82.3 | 0.523 / 0.535 / 43.6 |
-| Trust + monitor + untracked cache | `status --porcelain=v1` | 0.464 / 0.473 / 47 | 0.767 / 0.752 / 113 | 0.808 / 0.813 / 70.0 |
-| Trust + monitor + untracked cache | `status --porcelain=v1 -uno` | 0.030 / 0.018 / 47 | 0.081 / 0.067 / 82.3 | 0.039 / 0.041 / 42.5 |
+| Historical full scan | `status --porcelain=v1` | 0.756 / 2.10 / 43 | 9.14 / 9.09 / 112 | 9.08 / 9.07 / 67.5 |
+| Historical full scan | `status --porcelain=v1 -uno` | 0.162 / 1.43 / 43 | 8.28 / 8.28 / 84.0 | 8.33 / 8.30 / 44.9 |
+| Git stat checks | `status --porcelain=v1` | 0.637 / 2.75 / 47 | 1.33 / 1.33 / 114 | 1.25 / 1.26 / 70.0 |
+| Git stat checks | `status --porcelain=v1 -uno` | 0.173 / 1.63 / 47 | 0.571 / 0.568 / 82.3 | 0.523 / 0.535 / 43.6 |
+| Monitor + untracked cache | `status --porcelain=v1` | 0.464 / 0.473 / 47 | 0.767 / 0.752 / 113 | 0.808 / 0.813 / 70.0 |
+| Monitor + untracked cache | `status --porcelain=v1 -uno` | 0.030 / 0.018 / 47 | 0.081 / 0.067 / 82.3 | 0.039 / 0.041 / 42.5 |
 
 Peak RSS fell by 38% to 48% in every configuration. With the monitor, `-uno`
 is 2.1 times faster and within 9 ms of C Git. Elsewhere, wall time at this
-size is dominated by per-file `lstat` (trust) or content reads (stock),
+size is dominated by per-file `lstat` or full content reads,
 which this change does not alter. The full monitor row walks untracked
 directories because the generated untracked paths invalidate the cache.
 
@@ -364,9 +362,9 @@ worktree for changes after each add and reshare.
 The synthetic worktree had staged, modified and untracked paths. Its
 4,578,089-byte index crosses the [slab reader](decisions/0009-slab-index-reader.md)
 threshold for concurrent checksum verification. Both rgit configurations
-use that reader. The default primes a 4,949,939-byte APFS generation
-sidecar and checks directory entries with `getattrlistbulk`. The second
-run sets `rgit.apfsGenCache=never`, leaving the sidecar unused. Primer
+use that reader. The build measured here primed a 4,949,939-byte APFS generation
+sidecar and checked directory entries with `getattrlistbulk`. The second
+run set `rgit.apfsGenCache=never`, leaving the sidecar unused. Primer
 output matched C Git byte for byte in both configurations.
 
 | Operation (ms / MiB) | rgit default | rgit cache disabled | C Git alongside default | C Git alongside disabled |

@@ -1,6 +1,7 @@
 //! Deterministic syscall/operation counter and C Git parity tests for `status`
 //! and `diff` worktree inspection (PWR-756, REQ-PERF-780..784).
 
+#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::fs::{self, File, FileTimes};
 use std::path::Path;
@@ -56,7 +57,7 @@ fn build_nested_repo(
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     git(root, &["init", "-q", "-b", "main"])?;
-    // Disable APFS generation sidecar so macOS exercises the full Content
+    // Disable APFS generation sidecar so macOS exercises the content
     // verification and stat-cache paths deterministically.
     git(root, &["config", "rgit.apfsGenCache", "never"])?;
     let past = SystemTime::now() - Duration::from_secs(3600);
@@ -77,10 +78,14 @@ fn build_nested_repo(
 
 // REQ-PERF-780
 #[test]
-fn status_and_diff_content_mode_reuse_dirs_and_avoid_per_file_lstats() -> Result {
+fn racy_status_and_diff_reuse_dirs_and_avoid_per_file_lstats() -> Result {
     for (dirs, files_per_dir) in [(8, 8), (8, 40)] {
         let total_files = dirs * files_per_dir;
         let tmp = build_nested_repo(dirs, files_per_dir, true)?;
+        set_mtime(
+            &tmp.path().join(".git/index"),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+        )?;
         let repo = Repository::discover(tmp.path())?;
 
         // 1. status --porcelain (default UntrackedMode::Normal)
@@ -112,7 +117,7 @@ fn status_and_diff_content_mode_reuse_dirs_and_avoid_per_file_lstats() -> Result
         let (plumbing, c_plumbing) = measure_worktree_io(|| repo.diff_files(&[]));
         assert!(plumbing?.is_empty());
 
-        // Every mode in default Content verification must read all tracked files
+        // All rows are racy. Each command must read all tracked files
         // in exactly 1 read() call per regular file (not 2).
         for (label, counts) in [
             ("status-normal", c_status_normal),
@@ -170,6 +175,10 @@ fn regular_file_reads_complete_in_single_read_and_handle_empty_and_large() -> Re
     write_file(root, "b/large.txt", &vec![b'z'; 200 * 1024])?;
     git(root, &["add", "-A"])?;
     git(root, &["commit", "-q", "-m", "sizes"])?;
+    set_mtime(
+        &root.join(".git/index"),
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+    )?;
 
     let repo = Repository::discover(root)?;
     let (status, c_status) = measure_worktree_io(|| repo.status(UntrackedMode::None));
@@ -197,18 +206,17 @@ fn regular_file_reads_complete_in_single_read_and_handle_empty_and_large() -> Re
 
 // REQ-PERF-782
 #[test]
-fn diff_trust_stat_cache_skips_clean_reads_and_detects_dirty_racy_and_mode_changes() -> Result {
+fn diff_stat_cache_skips_clean_reads_and_detects_dirty_racy_and_mode_changes() -> Result {
     let tmp = build_nested_repo(8, 8, true)?;
     let root = tmp.path();
-    git(root, &["config", "rgit.trustStatCache", "true"])?;
 
-    // 1. Clean repo with rgit.trustStatCache=true: 0 worktree content reads!
+    // 1. Clean repo: 0 worktree content reads!
     let repo = Repository::discover(root)?;
     let (entries, counts) = measure_worktree_io(|| repo.diff_entries(false));
     assert!(entries?.is_empty());
     assert_eq!(
         counts.file_reads, 0,
-        "clean diff with trustStatCache=true must skip reading files: {counts:?}"
+        "clean diff must skip reading files: {counts:?}"
     );
     #[cfg(unix)]
     assert!(
@@ -223,7 +231,7 @@ fn diff_trust_stat_cache_skips_clean_reads_and_detects_dirty_racy_and_mode_chang
     assert!(head_diff?.0.is_empty());
     assert_eq!(
         head_counts.file_reads, 0,
-        "clean diff HEAD with trustStatCache=true must skip reading files: {head_counts:?}"
+        "clean diff HEAD must skip reading files: {head_counts:?}"
     );
 
     // 3. Modify 2 files: only those 2 files are read and reported.
@@ -280,7 +288,7 @@ fn diff_trust_stat_cache_skips_clean_reads_and_detects_dirty_racy_and_mode_chang
         "only the racily clean file should be read: {racy_counts:?}"
     );
 
-    // 6. Mode change, symlink replacement, and deletion are detected under trustStatCache=true.
+    // 6. Mode change, symlink replacement, and deletion are detected.
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -305,7 +313,7 @@ fn diff_trust_stat_cache_skips_clean_reads_and_detects_dirty_racy_and_mode_chang
 
 // REQ-PERF-783
 #[test]
-fn default_content_mode_preserves_adr0008_and_anchored_symlink_boundaries() -> Result {
+fn stat_matches_and_mismatches_preserve_anchored_symlink_boundaries() -> Result {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     git(root, &["init", "-q", "-b", "main"])?;
@@ -320,30 +328,32 @@ fn default_content_mode_preserves_adr0008_and_anchored_symlink_boundaries() -> R
     git(root, &["add", "-A"])?;
     git(root, &["commit", "-q", "-m", "base"])?;
 
-    // Rewrite same size with identical mtime: C Git's stat cache misses this,
-    // but rgit's default Content mode (ADR-0008) MUST verify bytes and see it.
+    // With ctime ignored, a same-size rewrite with restored mtime matches Git.
     rewrite_keeping_mtime(&root.join("dir/file.txt"), b"bbbb\n")?;
     assert_eq!(cgit_no_locks(root, &["diff", "--name-only"])?, b"");
+    let repo = Repository::discover(root)?;
+    let (status, counts) = measure_worktree_io(|| repo.status(UntrackedMode::None));
+    assert!(status?.is_empty());
+    assert_eq!(counts.file_reads, 0);
+    let (diff, counts) = measure_worktree_io(|| repo.diff_entries(false));
+    assert!(diff?.is_empty());
+    assert_eq!(counts.file_reads, 0);
 
-    for explicit_false in [false, true] {
-        if explicit_false {
-            git(root, &["config", "rgit.trustStatCache", "false"])?;
-        }
-        let repo = Repository::discover(root)?;
-        let (status, c_status) = measure_worktree_io(|| repo.status(UntrackedMode::None));
-        let status = status?;
-        assert_eq!(status.len(), 1);
-        assert_eq!(status[0].path, b"dir/file.txt");
-        assert_eq!(status[0].worktree, b'M');
-        assert_eq!(c_status.file_reads, 2);
-
-        let (diff, c_diff) = measure_worktree_io(|| repo.diff_entries(false));
-        let diff = diff?;
-        assert_eq!(diff.len(), 1);
-        assert_eq!(diff[0].path, b"dir/file.txt");
-        assert_eq!(diff[0].code, b'M');
-        assert_eq!(c_diff.file_reads, 2);
-    }
+    // A size mismatch still forces verification of just the edited file.
+    write_file(root, "dir/file.txt", b"longer\n")?;
+    set_mtime(&root.join("dir/file.txt"), past)?;
+    let (status, counts) = measure_worktree_io(|| repo.status(UntrackedMode::None));
+    let status = status?;
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].path, b"dir/file.txt");
+    assert_eq!(status[0].worktree, b'M');
+    assert_eq!(counts.file_reads, 1);
+    let (diff, counts) = measure_worktree_io(|| repo.diff_entries(false));
+    let diff = diff?;
+    assert_eq!(diff.len(), 1);
+    assert_eq!(diff[0].path, b"dir/file.txt");
+    assert_eq!(diff[0].code, b'M');
+    assert_eq!(counts.file_reads, 1);
 
     // Anchored boundary checks (ADR-0004): symlinked tracked parent and FIFO leaf
     // must still be refused explicitly without following or blocking.
@@ -481,8 +491,8 @@ fn status_and_diff_match_c_git_across_clean_dirty_symlink_mode_racy_and_subdirs(
     let expected_head_diff =
         String::from_utf8(cgit_no_locks(root, &["diff", "--name-status", "HEAD"])?)?;
 
-    for trust in ["false", "true"] {
-        git(root, &["config", "rgit.trustStatCache", trust])?;
+    for check_stat in ["default", "minimal"] {
+        git(root, &["config", "core.checkStat", check_stat])?;
         let repo = Repository::discover(root)?;
 
         let report = repo.status_report(StatusOptions {
@@ -504,7 +514,7 @@ fn status_and_diff_match_c_git_across_clean_dirty_symlink_mode_racy_and_subdirs(
         }
         assert_eq!(
             rendered_status, expected_status,
-            "status mismatch (trustStatCache={trust})"
+            "status mismatch (checkStat={check_stat})"
         );
 
         let diff_entries = repo.diff_entries(false)?;
@@ -514,7 +524,7 @@ fn status_and_diff_match_c_git_across_clean_dirty_symlink_mode_racy_and_subdirs(
             .collect();
         assert_eq!(
             rendered_diff, expected_diff,
-            "diff mismatch (trustStatCache={trust})"
+            "diff mismatch (checkStat={check_stat})"
         );
 
         let (head_entries, _) =
@@ -525,7 +535,7 @@ fn status_and_diff_match_c_git_across_clean_dirty_symlink_mode_racy_and_subdirs(
             .collect();
         assert_eq!(
             rendered_head_diff, expected_head_diff,
-            "diff HEAD mismatch (trustStatCache={trust})"
+            "diff HEAD mismatch (checkStat={check_stat})"
         );
     }
     Ok(())

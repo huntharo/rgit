@@ -1,4 +1,4 @@
-//! Deterministic performance, Bloom filter, parallel Content verification,
+//! Deterministic performance, Bloom filter, parallel content verification,
 //! CLI `-c` config override precedence, and C Git parity tests (PWR-774,
 //! REQ-PERF-810..814).
 
@@ -108,7 +108,7 @@ fn os_overrides(pairs: &[&str]) -> Vec<OsString> {
 
 // REQ-PERF-810
 #[test]
-fn parallel_content_mode_status_and_diff_match_sequential_and_c_git() -> Result {
+fn parallel_status_and_diff_match_sequential_and_c_git() -> Result {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     git(root, &["init", "-q", "-b", "main"])?;
@@ -116,13 +116,15 @@ fn parallel_content_mode_status_and_diff_match_sequential_and_c_git() -> Result 
     git(root, &["config", "core.autocrlf", "false"])?;
 
     let past = SystemTime::now() - Duration::from_secs(3600);
-    // 12 dirs * 54 files = 648 regular files (>= 512 parallel threshold) plus special cases.
+    // Keep 540 files racy so the mixed batch crosses the parallel content
+    // threshold even when C Git refreshes metadata during comparison.
+    let future = SystemTime::now() + Duration::from_secs(3600);
     for d in 0..12usize {
         for f in 0..54usize {
             let rel = format!("pkg{d:02}/src/file_{f:04}.rs");
             let body = format!("pub fn f_{d}_{f}() -> usize {{ {} }}\n", d * 100 + f);
             write_file(root, &rel, body.as_bytes())?;
-            set_mtime(&root.join(&rel), past)?;
+            set_mtime(&root.join(&rel), if d < 10 { future } else { past })?;
         }
     }
     // CRLF conversion coverage via .gitattributes (`*.crlf text`).
@@ -188,7 +190,7 @@ fn parallel_content_mode_status_and_diff_match_sequential_and_c_git() -> Result 
     let repo = Repository::discover(root)?;
     let multi_core = std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
 
-    // Parallel Content-mode status
+    // Parallel status
     let (par_status, par_status_perf) = measure_status_perf(|| {
         repo.status_report(StatusOptions {
             untracked: UntrackedMode::Normal,
@@ -197,7 +199,7 @@ fn parallel_content_mode_status_and_diff_match_sequential_and_c_git() -> Result 
     });
     let par_status = render_porcelain_v1(&par_status?)?;
 
-    // Sequential Content-mode status
+    // Sequential status
     let (seq_status, seq_status_perf) = measure_status_perf(|| {
         with_sequential_content_checks(|| {
             repo.status_report(StatusOptions {
@@ -214,14 +216,15 @@ fn parallel_content_mode_status_and_diff_match_sequential_and_c_git() -> Result 
     assert_eq!(seq_status_perf.parallel_content_workers, 0);
     if multi_core {
         assert!(
-            par_status_perf.parallel_content_batches >= 1
+            par_status_perf.parallel_stat_batches == 1
+                && par_status_perf.parallel_content_batches >= 1
                 && par_status_perf.parallel_content_workers >= 1
                 && par_status_perf.dir_aligned_partitions >= 1,
             "expected directory-aligned parallel status batch on multi-core host: {par_status_perf:?}"
         );
     }
 
-    // Parallel vs sequential Content-mode diff (IndexToWorktree + patch)
+    // Parallel vs sequential diff (IndexToWorktree + patch)
     let (par_diff, par_diff_perf) =
         measure_status_perf(|| repo.diff_selected(DiffSource::IndexToWorktree, &[], true));
     let (par_entries, par_patch) = par_diff?;
@@ -248,7 +251,8 @@ fn parallel_content_mode_status_and_diff_match_sequential_and_c_git() -> Result 
     assert_eq!(seq_diff_perf.parallel_content_workers, 0);
     if multi_core {
         assert!(
-            par_diff_perf.parallel_content_batches >= 1
+            par_diff_perf.parallel_stat_batches == 1
+                && par_diff_perf.parallel_content_batches >= 1
                 && par_diff_perf.parallel_content_workers >= 1,
             "expected parallel diff batch on multi-core host: {par_diff_perf:?}"
         );
@@ -278,13 +282,18 @@ fn parallel_content_mode_status_and_diff_match_sequential_and_c_git() -> Result 
 
 // REQ-PERF-811
 #[test]
-fn parallel_content_mode_preserves_bounded_dir_opens_and_single_read_reuse() -> Result {
+fn parallel_racy_inspection_preserves_bounded_dir_opens_and_single_read_reuse() -> Result {
     let dirs = 12usize;
     let files_per_dir = 55usize;
     let total_files = dirs * files_per_dir; // 660 files >= 512 threshold
     let tmp = build_nested_repo(dirs, files_per_dir, true)?;
     let root = tmp.path();
     git(root, &["config", "core.trustctime", "false"])?;
+    // Force every row down the content path regardless of wall-clock timing.
+    set_mtime(
+        &root.join(".git/index"),
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+    )?;
 
     let repo = Repository::discover(root)?;
     let multi_core = std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
@@ -352,14 +361,16 @@ fn parallel_content_mode_preserves_bounded_dir_opens_and_single_read_reuse() -> 
         }
     }
 
-    // ADR-0008 default invariant in parallel mode: a same-size same-mtime edit
-    // among 660 files MUST still be detected when rgit.trustStatCache is unset.
+    // Racy rows still reveal same-size edits even with ctime disabled.
     let target = "d07/sub/f0033.txt";
     let original = fs::read(root.join(target))?;
     let mut mutated = original.clone();
     mutated[0] = b'X';
     rewrite_keeping_mtime(&root.join(target), &mutated)?;
-    assert_eq!(cgit_no_locks(root, &["diff", "--name-only"])?, b"");
+    assert_eq!(
+        cgit_no_locks(root, &["diff", "--name-only"])?,
+        format!("{target}\n").as_bytes()
+    );
 
     let diff = repo.diff_entries(false)?;
     assert_eq!(diff.len(), 1);
@@ -460,90 +471,51 @@ fn index_bloom_filter_eliminates_untracked_index_probes_with_zero_false_negative
 
 // REQ-PERF-813
 #[test]
-fn config_overrides_enable_trust_stat_cache_for_status_diff_and_add() -> Result {
-    let dirs = 8usize;
-    let files_per_dir = 8usize;
-    let total_files = dirs * files_per_dir; // 64 files
-    let tmp = build_nested_repo(dirs, files_per_dir, true)?;
+fn stat_config_overrides_apply_to_status_diff_and_add() -> Result {
+    let tmp = build_nested_repo(8, 8, true)?;
     let root = tmp.path();
+    git(root, &["config", "core.checkStat", "default"])?;
+    let repo = Repository::discover(root)?;
+    // Only the nanoseconds differ. Minimal stat checks ignore this field.
+    let path = root.join("d00/sub/f0000.txt");
+    let modified = fs::metadata(&path)?.modified()?;
+    let nanos = modified
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .subsec_nanos();
+    set_mtime(
+        &path,
+        modified - Duration::from_nanos(u64::from(nanos))
+            + Duration::from_millis(if nanos < 500_000_000 { 750 } else { 250 }),
+    )?;
+    let overrides = os_overrides(&["core.checkStat=minimal"]);
+    let (status, io) = measure_worktree_io(|| {
+        with_config_overrides(&overrides, || repo.status(UntrackedMode::None))?
+    });
+    assert!(status?.is_empty());
+    assert_eq!(io.file_reads, 0);
+    let (diff, io) =
+        measure_worktree_io(|| with_config_overrides(&overrides, || repo.diff_entries(false))?);
+    assert!(diff?.is_empty());
+    assert_eq!(io.file_reads, 0);
+    let update = || {
+        repo.add_with_options(
+            &[],
+            AddOptions {
+                update: true,
+                ..AddOptions::default()
+            },
+        )
+    };
+    let (minimal, fast) = measure_worktree_io(|| with_config_overrides(&overrides, update)?);
+    assert!(minimal?.staged.is_empty());
+    let (normal, slow) = measure_worktree_io(update);
+    assert!(normal?.staged.is_empty());
+    assert!(slow.file_opens > fast.file_opens, "{slow:?} vs {fast:?}");
 
-    for explicit_false in [false, true] {
-        if explicit_false {
-            git(root, &["config", "rgit.trustStatCache", "false"])?;
-        }
-        let repo = Repository::discover(root)?;
-
-        // Default (unset or explicit false in .git/config) stays in ADR-0008 Content mode.
-        let (status_default, c_status_default) =
-            measure_worktree_io(|| repo.status(UntrackedMode::None));
-        assert!(status_default?.is_empty());
-        assert_eq!(c_status_default.file_reads, total_files);
-
-        let (diff_default, c_diff_default) = measure_worktree_io(|| repo.diff_entries(false));
-        assert!(diff_default?.is_empty());
-        assert_eq!(c_diff_default.file_reads, total_files);
-
-        let (add_default, c_add_default) = measure_worktree_io(|| {
-            repo.add_with_options(
-                &[],
-                AddOptions {
-                    update: true,
-                    ..AddOptions::default()
-                },
-            )
-        });
-        let _ = add_default?;
-        assert!(
-            c_add_default.file_opens >= total_files,
-            "default Content-mode add -u must open all tracked files: {c_add_default:?}"
-        );
-
-        // `-c rgit.trustStatCache=true` and valueless `-c rgit.trustStatCache`
-        // override `.git/config` for status, diff, and add -u -> skip clean reads!
-        for flag in ["rgit.trustStatCache=true", "rgit.trustStatCache"] {
-            let overrides = os_overrides(&[flag]);
-            let (status_fast, c_status_fast) = measure_worktree_io(|| {
-                with_config_overrides(&overrides, || repo.status(UntrackedMode::None))?
-            });
-            assert!(status_fast?.is_empty());
-            assert_eq!(
-                c_status_fast.file_reads, 0,
-                "explicit_false={explicit_false}, flag={flag}: status should skip clean reads: {c_status_fast:?}"
-            );
-
-            let (diff_fast, c_diff_fast) = measure_worktree_io(|| {
-                with_config_overrides(&overrides, || repo.diff_entries(false))?
-            });
-            assert!(diff_fast?.is_empty());
-            assert_eq!(
-                c_diff_fast.file_reads, 0,
-                "explicit_false={explicit_false}, flag={flag}: diff should skip clean reads: {c_diff_fast:?}"
-            );
-
-            let (add_fast, c_add_fast) = measure_worktree_io(|| {
-                with_config_overrides(&overrides, || {
-                    repo.add_with_options(
-                        &[],
-                        AddOptions {
-                            update: true,
-                            ..AddOptions::default()
-                        },
-                    )
-                })?
-            });
-            let _ = add_fast?;
-            assert!(
-                c_add_fast.file_opens + total_files <= c_add_default.file_opens,
-                "explicit_false={explicit_false}, flag={flag}: add -u should skip clean file opens (fast={c_add_fast:?}, default={c_add_default:?})"
-            );
-        }
-    }
-
-    // Dirty edit is still detected and read (exactly 1 file read) under `-c rgit.trustStatCache=true`.
+    // A size mismatch forces just one read even with minimal checks.
     let dirty_rel = "d03/sub/f0004.txt";
     write_file(root, dirty_rel, b"updated via edit\n")?;
     let repo = Repository::discover(root)?;
-    let overrides = os_overrides(&["rgit.trustStatCache=true"]);
     let (dirty_diff, c_dirty_diff) =
         measure_worktree_io(|| with_config_overrides(&overrides, || repo.diff_entries(false))?);
     let dirty_diff = dirty_diff?;
@@ -576,61 +548,22 @@ fn config_overrides_enable_trust_stat_cache_for_status_diff_and_add() -> Result 
 fn repeated_config_overrides_follow_last_wins_and_case_insensitive_precedence() -> Result {
     let dirs = 8usize;
     let files_per_dir = 8usize;
-    let total_files = dirs * files_per_dir;
     let tmp = build_nested_repo(dirs, files_per_dir, true)?;
     let root = tmp.path();
+    git(root, &["config", "core.trustctime", "true"])?;
     let repo = Repository::discover(root)?;
-
-    // 1. `-c rgit.trustStatCache=true -c rgit.truststatcache=false` -> stays Content mode!
-    let back_to_content = os_overrides(&["rgit.trustStatCache=true", "rgit.truststatcache=false"]);
-    let (status, c_status) = measure_worktree_io(|| {
-        with_config_overrides(&back_to_content, || repo.status(UntrackedMode::None))?
-    });
-    assert!(status?.is_empty());
-    assert_eq!(
-        c_status.file_reads, total_files,
-        "last-wins false override must stay in Content mode: {c_status:?}"
-    );
-    let (diff, c_diff) = measure_worktree_io(|| {
-        with_config_overrides(&back_to_content, || repo.diff_entries(false))?
-    });
-    assert!(diff?.is_empty());
-    assert_eq!(c_diff.file_reads, total_files);
-
-    // 2. `-c RGIT.TRUSTSTATCACHE=false -c rgit.TrustStatCache=true` -> StatCache mode!
-    let back_to_stat = os_overrides(&["RGIT.TRUSTSTATCACHE=false", "rgit.TrustStatCache=true"]);
-    let (status_fast, c_status_fast) = measure_worktree_io(|| {
-        with_config_overrides(&back_to_stat, || repo.status(UntrackedMode::None))?
-    });
-    assert!(status_fast?.is_empty());
-    assert_eq!(
-        c_status_fast.file_reads, 0,
-        "last-wins true override must enable StatCache mode: {c_status_fast:?}"
-    );
-
-    // 3. `.git/config` has `true`, CLI override `-c rgit.truststatcache=false` forces Content mode.
-    git(root, &["config", "rgit.trustStatCache", "true"])?;
-    let repo_true = Repository::discover(root)?;
-    let (_, c_repo_true) = measure_worktree_io(|| repo_true.status(UntrackedMode::None));
-    assert_eq!(c_repo_true.file_reads, 0);
-
-    let force_false = os_overrides(&["rgit.truststatcache=false"]);
-    let (status_forced, c_forced) = measure_worktree_io(|| {
-        with_config_overrides(&force_false, || repo_true.status(UntrackedMode::None))?
-    });
-    assert!(status_forced?.is_empty());
-    assert_eq!(
-        c_forced.file_reads, total_files,
-        "-c rgit.truststatcache=false must override .git/config=true: {c_forced:?}"
-    );
-
-    // 4. After scope exits, `.git/config` (`true`) applies again.
-    let (_, c_restored) = measure_worktree_io(|| repo_true.status(UntrackedMode::None));
-    assert_eq!(c_restored.file_reads, 0);
-
-    // 5. Invalid boolean value in `-c` propagates an error instead of falling back.
-    let invalid = os_overrides(&["rgit.trustStatCache=not-a-bool"]);
-    let err = with_config_overrides(&invalid, || repo_true.config_bool("rgit.trustStatCache"))?;
+    for (args, expected) in [
+        (&["core.trustctime", "CORE.TRUSTCTIME=false"][..], false),
+        (&["CORE.TRUSTCTIME=false", "core.trustCtime=true"], true),
+        (&["core.trustctime=false"], false),
+    ] {
+        let actual =
+            with_config_overrides(&os_overrides(args), || repo.config_bool("core.trustctime"))??;
+        assert_eq!(actual, Some(expected));
+        assert_eq!(repo.config_bool("core.trustctime")?, Some(true));
+    }
+    let invalid = os_overrides(&["core.trustctime=not-a-bool"]);
+    let err = with_config_overrides(&invalid, || repo.status(UntrackedMode::None))?;
     assert!(err.is_err(), "invalid boolean override must error");
     Ok(())
 }
@@ -639,7 +572,6 @@ fn repeated_config_overrides_follow_last_wins_and_case_insensitive_precedence() 
 fn orca_parallel_stat_and_content_fallback_match_git() -> Result {
     let tmp = build_nested_repo(16, 40, true)?;
     let root = tmp.path();
-    git(root, &["config", "rgit.trustStatCache", "true"])?;
     fs::write(root.join("d05/sub/f0031.txt"), "changed\n")?;
     fs::remove_file(root.join("d12/sub/f0007.txt"))?;
     let repo = Repository::discover(root)?;

@@ -773,6 +773,7 @@ fn foreign_and_damaged_sidecars_force_a_leaf_read_before_reuse() -> Result {
                 FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1500000000)),
             )?;
         git(path, &["update-index", "--refresh"])?;
+        crate::apfs_generation_cache::change_ctime(&path.join("tracked"))?;
         assert!(ok(rgit(path, &status)?)?.is_empty());
     }
     let sidecar = root.join(".git/rgit-apfs-gen");
@@ -806,6 +807,7 @@ fn foreign_and_damaged_sidecars_force_a_leaf_read_before_reuse() -> Result {
         .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1500000001)))?;
     git(&root, &["add", "tracked"])?;
     assert_eq!(git(&root, &["show", ":tracked"])?.stdout, b"new\n");
+    crate::apfs_generation_cache::change_ctime(&root.join("tracked"))?;
     let winner = ok(rgit(&root, &status)?)?;
     assert_eq!(winner, b"M  tracked\n");
     let image = fs::read(&sidecar)?;

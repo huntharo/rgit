@@ -466,6 +466,8 @@ fn native_apfs_diff_live_and_final_unmap() -> Result {
         git(root, &["add", "."])?;
         git(root, &["commit", "-qm", "baseline"])?;
         let index = fs::read(root.join(".git/index"))?;
+        let path = parent.join("f7");
+        crate::apfs_generation_cache::change_ctime(&path)?;
         assert!(success(rgit(root, &["status", "--porcelain", "-uno"])?)?.is_empty());
         let image = fs::read(root.join(".git/rgit-apfs-gen"))?;
         for args in DIFFS {
@@ -475,7 +477,6 @@ fn native_apfs_diff_live_and_final_unmap() -> Result {
                 .output()?;
             assert!(success(clean)?.is_empty());
         }
-        let path = parent.join("f7");
         let generation = || rgit_fs_macos::write_generation(File::open(&path)?.as_fd());
         let before = generation()?.ok_or("missing initial generation")?;
         let mut edit = Command::new("python3")

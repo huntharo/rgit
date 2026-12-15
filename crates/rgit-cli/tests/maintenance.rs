@@ -310,6 +310,10 @@ fn make_writable(path: &Path) -> Result {
         permissions.set_mode(permissions.mode() | 0o200);
     }
     #[cfg(windows)]
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "Windows read-only attribute"
+    )]
     permissions.set_readonly(false);
     fs::set_permissions(path, permissions)?;
     Ok(())

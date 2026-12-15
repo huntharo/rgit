@@ -687,28 +687,10 @@ impl Repository {
                         .map(EntryRef::to_index_entry),
                 )?;
                 worktree.enable_diff_warnings();
-                let verification = crate::status::Verification::read(self)?;
-                let trust = match verification {
-                    crate::status::Verification::StatCache => {
-                        let monitor = crate::fsmonitor::precise(self, &git, view.fsmonitor());
-                        let trust = crate::status::Trust::new(
-                            self,
-                            &view,
-                            monitor.as_ref(),
-                            worktree.ignorecase,
-                        )?;
-                        worktree.set_monitor(monitor.unwrap_or_default());
-                        Some(trust)
-                    }
-                    crate::status::Verification::Content => {
-                        worktree.set_monitor(crate::fsmonitor::refresh(
-                            self,
-                            &git,
-                            view.fsmonitor(),
-                        ));
-                        None
-                    }
-                };
+                let monitor = crate::fsmonitor::precise(self, &git, view.fsmonitor());
+                let trust =
+                    crate::status::Trust::new(self, &view, monitor.as_ref(), worktree.ignorecase)?;
+                worktree.set_monitor(monitor.unwrap_or_default());
                 let from_index = matches!(source, IndexToWorktree);
                 // Merge sorted baseline paths with borrowed index rows.
                 // Elide clean pairs on both sides, retaining copy sources
@@ -718,11 +700,9 @@ impl Repository {
                 let mut unstaged = Vec::new();
                 #[cfg(target_os = "macos")]
                 worktree.enable_apfs_cache(&git, view.modified());
-                let mut dirs = trust
-                    .as_ref()
-                    .map(|_| crate::status::DirCache::new(&anchor));
-                let mut checks = ContentChecks::new(&view, paths.is_empty());
-                let parallel_stat = checks.parallel_stat(trust.as_ref());
+                let mut dirs = crate::status::DirCache::new(&anchor);
+                let mut checks = ContentChecks::new(&view, &trust, paths.is_empty());
+                let parallel_stat = checks.parallel_stat();
                 for (pos, entry) in view
                     .iter()
                     .enumerate()
@@ -761,12 +741,11 @@ impl Repository {
                         None | Some(GitlinkObservation::Replaced) => {
                             if entry.stage == 0
                                 && entry.mode != GITLINK
-                                && let (Some(trust), Some(dirs)) = (&trust, &mut dirs)
                                 && (!parallel_stat
                                     || !view.plain(pos)
                                     || !matches!(entry.mode, 0o100644 | 0o100755))
-                                && trust.unchanged(pos, &entry, dirs)
-                                && worktree.stat_trust_safe(entry)?
+                                && trust.unchanged(pos, &entry, &mut dirs)
+                                && worktree.stat_match_safe(entry)?
                             {
                                 None
                             } else {
@@ -1830,7 +1809,7 @@ pub(crate) struct ContentChecks<'a> {
     workers: usize,
     start: usize,
     rows: Vec<Result<Check, Error>>,
-    trust: Option<&'a crate::status::Trust>,
+    trust: &'a crate::status::Trust,
 }
 
 impl<'a> ContentChecks<'a> {
@@ -1838,7 +1817,11 @@ impl<'a> ContentChecks<'a> {
     const PARALLEL_THRESHOLD: usize = 512;
     const MAX_WORKERS: usize = 4;
 
-    pub(crate) fn new(index: &'a IndexView, all_paths: bool) -> Self {
+    pub(crate) fn new(
+        index: &'a IndexView,
+        trust: &'a crate::status::Trust,
+        all_paths: bool,
+    ) -> Self {
         let workers = if all_paths
             && index.len() >= Self::PARALLEL_THRESHOLD
             && !failpoint_active()
@@ -1854,7 +1837,7 @@ impl<'a> ContentChecks<'a> {
             workers,
             start: 0,
             rows: Vec::new(),
-            trust: None,
+            trust,
         }
     }
 
@@ -1936,9 +1919,8 @@ impl<'a> ContentChecks<'a> {
 
     /// The caller retains its serial fallback for pathspecs, small
     /// indexes, failpoints, and entries that are not plain regular files.
-    pub(crate) fn parallel_stat(&mut self, trust: Option<&'a crate::status::Trust>) -> bool {
-        self.trust = trust;
-        self.workers > 1 && trust.is_some()
+    pub(crate) fn parallel_stat(&self) -> bool {
+        self.workers > 1
     }
 
     fn stat_candidates(
@@ -1947,9 +1929,7 @@ impl<'a> ContentChecks<'a> {
         start: usize,
         count: usize,
     ) -> Vec<bool> {
-        let Some(trust) = self.trust else {
-            return Vec::new();
-        };
+        let trust = self.trust;
         let anchor = reader.anchor;
         let index = self.index;
         #[cfg(target_os = "macos")]
@@ -2017,7 +1997,7 @@ impl<'a> ContentChecks<'a> {
                 && matches!(index.mode(position), 0o100644 | 0o100755)
                 && let Some(entry) = index.get(position)
             {
-                reader.plan(entry, candidates.get(position - start) == Some(&true))
+                reader.plan(entry, candidates[position - start])
             } else {
                 Ok(Check::Serial(None))
             };
@@ -2573,14 +2553,14 @@ impl<'a> WorktreeRead<'a> {
         })
     }
 
-    pub(crate) fn stat_trust_safe(&mut self, entry: EntryRef<'_>) -> Result<bool, Error> {
+    pub(crate) fn stat_match_safe(&mut self, entry: EntryRef<'_>) -> Result<bool, Error> {
         #[cfg(target_os = "macos")]
         {
             if self.monitor.contains(entry.path)
                 || !self
                     .apfs
                     .as_mut()
-                    .is_some_and(|apfs| apfs.permits_stat_trust(entry))
+                    .is_some_and(|apfs| apfs.permits_stat_match(entry))
             {
                 return Ok(false);
             }
@@ -2621,7 +2601,7 @@ impl<'a> WorktreeRead<'a> {
         let Ok(conversion) = crate::conversion::Conversion::new(self.conversion, &attrs) else {
             return Ok(Check::Serial(None));
         };
-        // The explicit stat opt-in covers a matching Git index even
+        // A matching Git index can skip the content read even
         // for built-in text conversion. Filters, monitor dirtiness and
         // unsupported conversions have already gone to the serial path.
         // A prior generation baseline must still pass the stronger raw
@@ -2631,7 +2611,7 @@ impl<'a> WorktreeRead<'a> {
             && self
                 .apfs
                 .as_mut()
-                .is_some_and(|apfs| apfs.permits_stat_trust(entry))
+                .is_some_and(|apfs| apfs.permits_stat_match(entry))
         {
             return Ok(Check::Clean);
         }
@@ -3468,7 +3448,8 @@ mod slab_diff_tests {
             );
             assert_eq!(visited, count);
             let mut reader = WorktreeRead::new_lazy(&repo, &root, &common, [])?;
-            let mut stats = ContentChecks::new(&view, true);
+            let trust = crate::status::Trust::new(&repo, &view, None, reader.ignorecase)?;
+            let mut stats = ContentChecks::new(&view, &trust, true);
             stats.workers = 2;
             let mut prefetched = 0;
             for row in 0..count {

@@ -13,6 +13,32 @@ import check_receipt
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_tested_revision_is_exact_and_one_way(self):
+        old = {"statement": "old", "status": "tested", "tier": "os_oracle",
+               "rust_symbol": "tests.rs::old_name", "test_callers": ["caller"]}
+        new = dict(old, statement="new", rust_symbol="tests.rs::new_name")
+
+        def revision(row):
+            return {"revision_sha256": spec.transition_digest("id", old, row),
+                    "reason": "change default behavior"}
+
+        change = revision(new)
+        spec.check_transitions({"id": old}, {"id": new}, {"id": change})
+        for before, after, record in [
+            (old, new, {}), (old, new, dict(change, reason=" ")),
+            (new, old, change), (old, dict(new, statement="other"), change),
+            (old, dict(new, rust_symbol="tests.rs::other"), change),
+            (new, dict(new, rust_symbol="tests.rs::other"), change),
+            (old, new, dict(change, revision_sha256=spec.transition_digest("other", old, new))),
+        ]:
+            with self.assertRaises(ValueError):
+                spec.check_transitions({"id": before}, {"id": after}, {"id": record})
+        # Even a fresh digest cannot waive these evidence checks.
+        for row in [{}, dict(new, status="specified"), dict(new, test_callers=[]),
+                    dict(new, rust_symbol="other.rs::new_name")]:
+            with self.assertRaises(ValueError):
+                spec.check_transitions({"id": old}, {"id": row}, {"id": revision(row)})
+
     def test_one_way_demotion(self):
         old = {"statement": "contract", "status": "proven", "lean_theorem": "P"}
         new = {"statement": "contract", "status": "tested", "rust_symbol": "test"}

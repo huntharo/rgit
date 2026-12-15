@@ -147,8 +147,7 @@ fn split_parent_leaf(path: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
-/// Opt-in stat-cache trust policy for `add` (`rgit.trustStatCache=true`),
-/// matching `status::stat_cache::StatPolicy` with strict non-racy checking.
+/// Git stat policy for ordinary staging. Explicit transformations always read content.
 struct AddStatPolicy {
     index_seconds: i64,
     trust_ctime: bool,
@@ -168,7 +167,7 @@ impl AddStatPolicy {
             Err(_) => i64::MIN,
         };
         let minimal = repo
-            .config_value("core.checkstat")
+            .config_cow("core.checkstat")
             .is_some_and(|value| value.eq_ignore_ascii_case(b"minimal"));
         Ok(Self {
             index_seconds,
@@ -179,14 +178,15 @@ impl AddStatPolicy {
         })
     }
 
+    fn candidate(&self, entry: &StoredEntry) -> bool {
+        entry.stage == 0
+            && !entry.intent_to_add
+            && entry.stat != Stat::default()
+            && i64::from(entry.stat.mtime.secs) < self.index_seconds
+    }
+
     fn unchanged(&self, entry: &StoredEntry, meta: &Meta) -> bool {
         let stat = &entry.stat;
-        if entry.stage != 0 || entry.intent_to_add || *stat == Stat::default() {
-            return false;
-        }
-        if i64::from(stat.mtime.secs) >= self.index_seconds {
-            return false;
-        }
         let kind_matches = match (entry.mode, meta.kind) {
             (0o100644 | 0o100755, Kind::File { executable }) => {
                 !self.filemode || executable == (entry.mode == 0o100755)
@@ -368,7 +368,6 @@ struct AddConfig {
     filemode: bool,
     ignorecase: bool,
     precompose: bool,
-    trust_stat_cache: bool,
     conversion: ConversionConfig,
     resolve_conflicts: bool,
     tracked_only: bool,
@@ -662,7 +661,6 @@ impl Repository {
             filemode: flag("core.fileMode", true)?,
             ignorecase: flag("core.ignoreCase", false)?,
             precompose: flag("core.precomposeUnicode", false)?,
-            trust_stat_cache: flag("rgit.truststatcache", false)?,
             conversion: ConversionConfig::read(&self.inner)?,
             intent_to_add: false,
             resolve_conflicts: false,
@@ -934,21 +932,7 @@ impl Repository {
         let mut outcome = AddOutcome::default();
         let mut changes: BTreeMap<Vec<u8>, Change> = BTreeMap::new();
         let big_file_threshold = self.big_file_threshold()?;
-        let stat_policy = if config.trust_stat_cache
-            && snapshot.is_some()
-            && !config.renormalize
-            && !config.resolved
-            && config.chmod.is_none()
-        {
-            Some(AddStatPolicy::read(self, state.modified, config)?)
-        } else {
-            None
-        };
-        #[cfg(target_os = "macos")]
-        let mut apfs_guard = stat_policy
-            .as_ref()
-            .map(|_| crate::status::apfs::Inspection::new(self, wt, anchors.git, state.modified));
-
+        let stat_policy = AddStatPolicy::read(self, state.modified, config)?;
         let candidates: Vec<(&[u8], bool)> = selected
             .iter()
             .map(|path| (path.as_slice(), true))
@@ -963,12 +947,14 @@ impl Repository {
             config,
             big_file_threshold,
             cache_blobs,
+            stat_policy,
+            #[cfg(target_os = "macos")]
+            apfs_guard: std::sync::Mutex::new(None),
         };
         let failpoint_active = super::object::failpoint_active();
         let allow_parallel = candidates.len() >= PARALLEL_ADD_THRESHOLD
             && !failpoint_active
             && !config.intent_to_add
-            && stat_policy.is_none()
             && !crate::filter::enabled();
         let workers = if allow_parallel {
             std::thread::available_parallelism()
@@ -994,9 +980,6 @@ impl Repository {
                             let res = verify_candidates_chunk(
                                 ctx_ref,
                                 chunk,
-                                None,
-                                #[cfg(target_os = "macos")]
-                                None,
                                 Some((chunk_idx, earliest_ref)),
                             );
                             if res.is_err() {
@@ -1005,14 +988,8 @@ impl Repository {
                             res
                         }));
                     }
-                    let first = verify_candidates_chunk(
-                        &verify_ctx,
-                        chunks[0],
-                        None,
-                        #[cfg(target_os = "macos")]
-                        None,
-                        Some((0, &earliest_err)),
-                    );
+                    let first =
+                        verify_candidates_chunk(&verify_ctx, chunks[0], Some((0, &earliest_err)));
                     if first.is_err() {
                         earliest_err.fetch_min(0, Ordering::Relaxed);
                     }
@@ -1055,14 +1032,7 @@ impl Repository {
                     }
                 }
             } else {
-                let worker = verify_candidates_chunk(
-                    &verify_ctx,
-                    &candidates,
-                    stat_policy.as_ref(),
-                    #[cfg(target_os = "macos")]
-                    apfs_guard.as_mut(),
-                    None,
-                )?;
+                let worker = verify_candidates_chunk(&verify_ctx, &candidates, None)?;
                 outcome.embedded = worker.embedded;
                 outcome.skipped = worker.skipped;
                 outcome.warnings = worker.warnings;
@@ -1071,14 +1041,7 @@ impl Repository {
                 }
             }
         } else {
-            let worker = verify_candidates_chunk(
-                &verify_ctx,
-                &candidates,
-                stat_policy.as_ref(),
-                #[cfg(target_os = "macos")]
-                apfs_guard.as_mut(),
-                None,
-            )?;
+            let worker = verify_candidates_chunk(&verify_ctx, &candidates, None)?;
             outcome.embedded = worker.embedded;
             outcome.skipped = worker.skipped;
             outcome.warnings = worker.warnings;
@@ -1512,6 +1475,9 @@ struct VerifyContext<'a> {
     config: AddConfig,
     big_file_threshold: usize,
     cache_blobs: bool,
+    stat_policy: AddStatPolicy,
+    #[cfg(target_os = "macos")]
+    apfs_guard: std::sync::Mutex<Option<crate::status::apfs::Inspection>>,
 }
 
 #[derive(Default)]
@@ -1782,8 +1748,6 @@ fn open_candidate_direct(
 fn verify_candidates_chunk(
     ctx: &VerifyContext<'_>,
     candidates: &[(&[u8], bool)],
-    stat_policy: Option<&AddStatPolicy>,
-    #[cfg(target_os = "macos")] mut apfs_guard: Option<&mut crate::status::apfs::Inspection>,
     abort_guard: Option<(usize, &AtomicUsize)>,
 ) -> Result<WorkerOutput, Error> {
     let wt = ctx.anchors.worktree;
@@ -1792,8 +1756,7 @@ fn verify_candidates_chunk(
     let mut read_buf = Vec::new();
     let mut cached_bytes = 0usize;
     let mut output = WorkerOutput::default();
-    let direct_open =
-        !super::object::failpoint_active() && !config.intent_to_add && stat_policy.is_none();
+    let direct_open = !super::object::failpoint_active() && !config.intent_to_add;
 
     for &(path, is_tracked) in candidates {
         if let Some((chunk_idx, earliest_err)) = abort_guard
@@ -1824,7 +1787,17 @@ fn verify_candidates_chunk(
         }
 
         let existing_mode = existing_entry.map(|entry| entry.mode);
-        let (opened_file, before, symlink) = if direct_open {
+        // Keep direct reads for new and racily clean files. Only rows that
+        // could match the index need a separate no-follow stat before open.
+        let candidate = existing_entry.filter(|entry| {
+            is_tracked
+                && !conflicted
+                && !config.renormalize
+                && !config.resolved
+                && config.chmod.is_none()
+                && ctx.stat_policy.candidate(entry)
+        });
+        let (opened_file, before, symlink) = if direct_open && candidate.is_none() {
             let expect_symlink = config.symlinks && existing_mode == Some(0o120000);
             match open_candidate_direct(
                 &mut dirs,
@@ -1928,17 +1901,23 @@ fn verify_candidates_chunk(
         };
         let has_filter = attributes.contains_key(b"filter".as_slice());
 
-        // Opt-in stat-cache trust (`rgit.trustStatCache=true`): skip reading
-        // provably unchanged, non-racy stage-0 tracked files.
-        if is_tracked
-            && !conflicted
+        if let Some(entry) = candidate
             && !conversion.active()
             && !has_filter
-            && let (Some(policy), Some(entry)) = (stat_policy, existing_entry)
-            && policy.unchanged(entry, &before)
+            && ctx.stat_policy.unchanged(entry, &before)
         {
             #[cfg(target_os = "macos")]
-            let stat_safe = apfs_guard.as_mut().is_some_and(|apfs| {
+            let stat_safe = {
+                // Share one bounded directory cache and one baseline image across workers.
+                let mut guard = ctx.apfs_guard.lock().unwrap_or_else(|e| e.into_inner());
+                let apfs = guard.get_or_insert_with(|| {
+                    crate::status::apfs::Inspection::new(
+                        ctx.repo,
+                        wt,
+                        ctx.anchors.git,
+                        ctx.state.modified,
+                    )
+                });
                 let row = crate::store::index::EntryRef {
                     path: &entry.path,
                     mode: entry.mode,
@@ -1949,8 +1928,8 @@ fn verify_candidates_chunk(
                     intent_to_add: entry.intent_to_add,
                     stat: entry.stat,
                 };
-                apfs.unchanged(row, config.filemode) || apfs.permits_stat_trust(row)
-            });
+                apfs.unchanged(row, config.filemode) || apfs.permits_stat_match(row)
+            };
             #[cfg(not(target_os = "macos"))]
             let stat_safe = true;
             if stat_safe {

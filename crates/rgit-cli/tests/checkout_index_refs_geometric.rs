@@ -80,6 +80,10 @@ pub(super) fn remove_fixture_file(path: &Path) -> Result {
     #[cfg(windows)]
     {
         let mut permissions = path.metadata()?.permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows read-only attribute"
+        )]
         permissions.set_readonly(false);
         fs::set_permissions(path, permissions)?;
     }

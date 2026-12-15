@@ -45,6 +45,21 @@ fn seed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     )
 }
 
+// Change ctime without changing Git mode, contents or the old mtime.
+// A subsequent clean content read can now seed a generation baseline.
+pub(super) fn change_ctime(path: &Path) -> Result {
+    use std::os::unix::fs::MetadataExt;
+    let stamp = || -> std::io::Result<_> {
+        let meta = fs::metadata(path)?;
+        Ok((meta.ctime(), meta.ctime_nsec()))
+    };
+    let before = stamp()?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
+    assert_ne!(stamp()?, before);
+    Ok(())
+}
+
 fn command(root: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rgit"));
     command
@@ -133,6 +148,12 @@ fn both_hash_formats_reuse_per_worktree_baselines_without_leaf_opens() -> Result
         git(path, &["add", "sub"])?;
         git(path, &["commit", "-qm", "add directory"])?;
         let index = fs::read(path.join(".git/index"))?;
+        for args in [STATUS, DIFF, HEAD] {
+            no_leaf_open(path, args, b"")?;
+        }
+        assert!(!path.join(CACHE).exists());
+        change_ctime(&path.join("tracked"))?;
+        change_ctime(&path.join("sub/file-0000"))?;
         if FAILPOINTS {
             use crate::lifecycle_support::crash::expect_injected;
             expect_injected(
@@ -164,6 +185,7 @@ fn both_hash_formats_reuse_per_worktree_baselines_without_leaf_opens() -> Result
         // Populate a non-racy, independent C Git index for the linked worktree.
         seed(&linked.join("tracked"), b"old line\n")?;
         git(&linked, &["add", "tracked"])?;
+        change_ctime(&linked.join("tracked"))?;
         clean(&linked, STATUS)?;
         assert!(path.join(".git/worktrees/linked/rgit-apfs-gen").is_file());
         assert_eq!(fs::read(path.join(CACHE))?, initial_cache);
@@ -197,6 +219,7 @@ fn native_readonly_and_writable_maps_use_the_correct_paths() -> Result {
     };
     let root = root.path();
     let index = fs::read(root.join(".git/index"))?;
+    change_ctime(&root.join("tracked"))?;
     clean(root, STATUS)?;
     let baseline = fs::read(root.join(CACHE))?;
     let tracked = root.join("tracked");
@@ -300,13 +323,13 @@ saved = cache.read_bytes()
 def config(*args):
     S.run(["git", "config", *args], capture_output=True, env=env, timeout=8, check=True)
 
-# Prove that the legacy stat opt-in can skip a clean APFS file before
-# checking that the same opt-in sees a live edit with an ordinary index.
+# Ignore the fixture's ctime change. Without a baseline, a positive live
+# generation now suffices. With a baseline, a generation change must win.
+config("core.trustctime", "false")
 cache.unlink()
-config("rgit.trustStatCache", "true")
-run(status, must_skip=True)
+for args in [status, diff, head]:
+    run(args, must_skip=True)
 assert not cache.exists()
-config("--unset", "rgit.trustStatCache")
 cache.write_bytes(saved)
 with mapped(os.O_RDONLY, 1):
     for args in [status, diff, head]:
@@ -314,6 +337,11 @@ with mapped(os.O_RDONLY, 1):
     # An O_RDWR / PROT_READ mapping may upgrade its protections later.
     with mapped(os.O_RDWR, 1):
         run(status, must_open=True)
+        cache.unlink()
+        for args in [status, diff, head]:
+            run(args, must_open=True)
+        assert not cache.exists()
+        cache.write_bytes(saved)
     before = stamp()
     with mapped(os.O_RDWR, 3) as address:
         C.memmove(address, b"new line\n", length)
@@ -321,12 +349,12 @@ with mapped(os.O_RDONLY, 1):
         for args, expected in [(status, b" M tracked\0"), (diff, b"tracked\0"),
                                (head, b"tracked\0")]:
             run(args, expected)
-        # The opt-in guard also works on a plain Git index with no cache.
+        # A plain Git index also detects the live edit.
         cache.unlink()
-        config("rgit.trustStatCache", "true")
         run(status, b" M tracked\0")
+        run(diff, b"tracked\0")
+        run(head, b"tracked\0")
         assert not cache.exists()
-        config("--unset", "rgit.trustStatCache")
         cache.write_bytes(saved)
     assert stamp() == before
     run(status, b" M tracked\0")
@@ -344,6 +372,7 @@ fn corrupt_stale_locked_and_readonly_cache_fall_back() -> Result {
     let root = root.path();
     let cache = root.join(CACHE);
     let lock = root.join(LOCK);
+    change_ctime(&root.join("tracked"))?;
     clean(root, STATUS)?;
     let baseline = fs::read(&cache)?;
     for bad in [
@@ -408,6 +437,25 @@ fn corrupt_stale_locked_and_readonly_cache_fall_back() -> Result {
 }
 
 #[test]
+fn add_checks_existing_generation_even_when_ctime_is_ignored() -> Result {
+    let Some(root) = fixture("sha1")? else {
+        return Ok(());
+    };
+    let root = root.path();
+    let tracked = root.join("tracked");
+    change_ctime(&tracked)?;
+    clean(root, STATUS)?;
+    assert!(root.join(CACHE).is_file());
+    git(root, &["config", "core.trustctime", "false"])?;
+    // Restore the exact indexed size and mtime. Only the baseline
+    // distinguishes this write from an ordinary stat match.
+    seed(&tracked, b"new line\n")?;
+    clean(root, &["add", "-u"])?;
+    assert_eq!(git(root, &["show", ":tracked"])?.stdout, b"new line\n");
+    Ok(())
+}
+
+#[test]
 fn current_filemode_policy_applies_to_a_cached_file() -> Result {
     let Some(root) = fixture("sha1")? else {
         return Ok(());
@@ -431,6 +479,7 @@ fn racy_and_converted_entries_do_not_reuse_a_baseline() -> Result {
         return Ok(());
     };
     let root = root.path();
+    change_ctime(&root.join("tracked"))?;
     clean(root, STATUS)?;
     if FAILPOINTS {
         use crate::lifecycle_support::crash::expect_injected;
@@ -458,13 +507,15 @@ fn racy_and_converted_entries_do_not_reuse_a_baseline() -> Result {
 
 fn verify_opt_out(root: &Path) -> Result {
     use crate::lifecycle_support::crash::expect_injected;
-    git(root, &["config", "rgit.apfsGenCache", "never"])?;
-    expect_injected(
-        &command(root, DIFF)
-            .env("RGIT_FAILPOINT", format!("{TRIPWIRE}:error"))
-            .output()?,
-        TRIPWIRE,
-    )?;
+    for value in ["false", "never"] {
+        git(root, &["config", "rgit.apfsGenCache", value])?;
+        expect_injected(
+            &command(root, DIFF)
+                .env("RGIT_FAILPOINT", format!("{TRIPWIRE}:error"))
+                .output()?,
+            TRIPWIRE,
+        )?;
+    }
     git(root, &["config", "--unset", "rgit.apfsGenCache"])?;
     Ok(())
 }
@@ -486,6 +537,7 @@ fn publication_crashes_leave_old_or_complete_images_and_preserve_index() -> Resu
         let root = root.path();
         let lock = root.join(LOCK);
         let cache = root.join(CACHE);
+        change_ctime(&root.join("tracked"))?;
         clean(root, STATUS)?;
         let old = fs::read(&cache)?;
         seed(&root.join("tracked"), b"new baseline content\n")?;
@@ -528,9 +580,11 @@ fn concurrent_publication_cannot_overwrite_the_winner() -> Result {
         return Ok(());
     };
     let root = root.path();
+    change_ctime(&root.join("tracked"))?;
     let stalled = Paused::spawn(&mut command(root, STATUS), "apfs-gen-cache.before-lock")?;
     seed(&root.join("second"), b"another file\n")?;
     git(root, &["add", "second"])?;
+    change_ctime(&root.join("second"))?;
     clean(root, DIFF)?;
     let winner = fs::read(root.join(CACHE))?;
     output(stalled.release()?, b"");
@@ -547,6 +601,7 @@ fn generation_sandwich_rejects_a_file_changed_during_the_read() -> Result {
         return Ok(());
     };
     let root = root.path();
+    change_ctime(&root.join("tracked"))?;
     let stalled = Paused::spawn(
         &mut command(root, STATUS),
         "apfs-gen-cache.after-pre-generation",

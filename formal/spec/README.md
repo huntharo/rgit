@@ -17,6 +17,14 @@ contracts. A reviewed change from a model theorem to an executable test
 requires an exact entry in [evidence_changes.json](evidence_changes.json).
 That exception cannot waive a later loss of the test.
 
+For an intentional change to a tested contract, review the statement and
+oracle diff against the base revision. Record a per-ID `reason` and
+`revision_sha256` in the same file. The checker hashes the ordered JSON
+array `[id, previous_row, current_row]` with sorted keys and compact separators
+using `transition_digest`. Only the statement and an optional test rename
+within the same Rust file may change. The record cannot authorize a reversal,
+a subsequent edit, or a change to fixture callers.
+
 Each ledger row records the requirement, evidence tier and status. A `proven`
 row refers to a Lean theorem over the model. A `tested` row names an
 existing Rust oracle. The checker verifies its source symbol. The repository's

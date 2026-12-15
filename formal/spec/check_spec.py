@@ -2,6 +2,7 @@
 """Validate requirement evidence and ask Lean to audit every named theorem."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -179,12 +180,34 @@ def verify_baseline(entries, base_ref):
     check_transitions(read_ledger(data), entries, changes)
 
 
+def transition_digest(req_id, previous, current):
+    """Bind a contract revision to one ID, both complete rows and their order."""
+    data = json.dumps([req_id, previous, current], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def tested_revision(req_id, previous, current, change):
+    # A revised contract may rename its oracle in place. Preserve all other
+    # evidence, including shared fixture callers, even with a matching digest.
+    if previous["status"] != "tested" or current.get("status") != "tested":
+        return False
+    old_file = previous["rust_symbol"].partition("::")[0]
+    new_file = current["rust_symbol"].partition("::")[0]
+    revised = dict(previous, statement=current["statement"], rust_symbol=current["rust_symbol"])
+    return (old_file == new_file and current == revised
+            and isinstance(change.get("reason"), str) and change["reason"].strip()
+            and change.get("revision_sha256") == transition_digest(req_id, previous, current))
+
+
 def check_transitions(baseline, entries, changes):
     for req_id, previous in baseline.items():
         if previous["status"] not in {"tested", "proven"}:
             continue
         current = entries.get(req_id, {})
+        change = changes.get(req_id, {})
         if current.get("statement") != previous["statement"]:
+            if tested_revision(req_id, previous, current, change):
+                continue
             raise ValueError(f"{req_id} removed or changed its contract")
         if (current.get("status") == previous["status"]
                 and all(current.get(field) == previous[field]
@@ -192,7 +215,6 @@ def check_transitions(baseline, entries, changes):
             continue
         # Explicit, one-way reviewed demotions only. A historical exception
         # cannot subsequently excuse dropping the test or changing its symbol.
-        change = changes.get(req_id, {})
         if (previous["status"] == "proven" and current.get("status") == "tested"
                 and change.get("from") == previous["lean_theorem"]
                 and change.get("to") == current["rust_symbol"]

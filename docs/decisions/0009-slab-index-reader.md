@@ -8,10 +8,10 @@ The owned index reader (`inspection::decode_index`) builds an `IndexEntry`
 with its own path allocation for every row. It also copies the `TREE`,
 `UNTR` and `FSMN` payloads. On the 824,191-file `winget-pkgs`
 [murder test case](../mega-repo-testing.md) the decoded index is several
-times larger than its 124 MB file. With `rgit.trustStatCache=true`, a
-filesystem monitor and the untracked cache, `status` took 0.96 s and peaked
-at 624 MiB. C Git took 0.18 s and peaked at 353 MiB. Wall time was dominated
-by three serial steps:
+times larger than its 124 MB file. With a filesystem monitor and the
+untracked cache, `status` took 0.96 s and peaked at 624 MiB. C Git took
+0.18 s and peaked at 353 MiB. Three serial steps dominated wall time.
+
 - hashing the index;
 - opening the pack to resolve `HEAD`;
 - preparing the untracked cache.
@@ -51,8 +51,9 @@ Read-only commands read the index through `store::index::IndexView`:
   rows for changes, conflicts and explicit copy searches. Tree-to-index diff
   merges sorted tree paths with borrowed index rows. Large unrestricted
   worktree diffs prefetch no-follow stats in windows of at most 8,192 rows
-  using up to four workers. The caller opens each file, checks its identity
-  and reads its content. Conversions and failpoints run in path order.
+  using up to four workers. Stat and monitor matches are subject to
+  [APFS generation checks](0010-apfs-mmap-detection.md). Remaining files
+  undergo anchored content verification. Failpoints run in path order.
   Split and sparse images go through owned decoding and expansion before
   the diff reads their rows.
 - **Integrity unchanged.** The index and the pack keep their full

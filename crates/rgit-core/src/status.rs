@@ -14,7 +14,7 @@ mod stat_cache;
 mod trust;
 mod untracked_cache;
 
-pub(crate) use stat_cache::{DirCache, Verification};
+pub(crate) use stat_cache::DirCache;
 pub(crate) use trust::Trust;
 
 /// Deterministic status/diff performance counters for regression tests.
@@ -168,8 +168,7 @@ pub struct TrackedStatus {
 }
 
 impl Repository {
-    /// Compare anchored content, reusing verified APFS generations when available.
-    /// Index stat data and monitor replies require the explicit stat-cache opt-in.
+    /// Compare the index and worktree using Git stat data and monitor replies.
     pub fn status(&self, untracked: UntrackedMode) -> Result<Vec<StatusEntry>, Error> {
         let report = self.status_report(StatusOptions {
             untracked,
@@ -244,14 +243,13 @@ impl Repository {
         let hash = self.object_hash();
         // Resolve HEAD's tree on this thread while a large index is hashed
         // and decoded on another; neither depends on the other.
-        let verification = Verification::read(self)?;
         // Index-only work runs beside the checksum; the untracked cache is
         // prepared only when it can answer this query.
         let ignorecase = match options.ignore_case {
             Some(value) => value,
             None => self.config_bool("core.ignorecase")?.unwrap_or(false),
         };
-        let untracked_cache = matches!(verification, Verification::StatCache)
+        let untracked_cache = filter.is_none()
             && matches!(options.untracked, UntrackedMode::Normal)
             && options.ignored == IgnoredMode::No;
         let slot = std::sync::OnceLock::new();
@@ -340,15 +338,7 @@ impl Repository {
         let monitor = crate::fsmonitor::precise(self, &git, index.fsmonitor());
         // Reported paths always recheck metadata while reading content.
         worktree.set_monitor(monitor.clone().unwrap_or_default());
-        let trust = match verification {
-            Verification::StatCache => Some(Trust::new(
-                self,
-                index,
-                monitor.as_ref(),
-                worktree.ignorecase,
-            )?),
-            Verification::Content => None,
-        };
+        let trust = Trust::new(self, index, monitor.as_ref(), worktree.ignorecase)?;
         // Classify untracked paths before opening any tracked file, so the
         // listing reflects the worktree as it stood when status began.
         let (untracked, ignored) = if matches!(options.untracked, UntrackedMode::None) {
@@ -357,24 +347,19 @@ impl Repository {
         } else {
             // The untracked cache records unfiltered collapsed directories,
             // so a pathspec always walks.
-            let cached = match &trust {
-                Some(trust)
-                    if matches!(options.untracked, UntrackedMode::Normal)
-                        && options.ignored == IgnoredMode::No
-                        && filter.is_none() =>
-                {
-                    trust.untracked_from_cache(
-                        self,
-                        &wt,
-                        &common,
-                        index,
-                        prepared
-                            .as_ref()
-                            .map(|prepared| (ignorecase, prepared.as_ref())),
-                        &mut worktree,
-                    )?
-                }
-                _ => None,
+            let cached = if untracked_cache {
+                trust.untracked_from_cache(
+                    self,
+                    &wt,
+                    &common,
+                    index,
+                    prepared
+                        .as_ref()
+                        .map(|prepared| (ignorecase, prepared.as_ref())),
+                    &mut worktree,
+                )?
+            } else {
+                None
             };
             match cached {
                 Some(untracked) => (untracked, BTreeSet::new()),
@@ -405,9 +390,7 @@ impl Repository {
                 }
             }
         };
-        // Only opt-in stat trust needs its own observations. The content
-        // pass shares WorktreeRead's parent cache with metadata lookups.
-        let mut dirs = trust.as_ref().map(|_| DirCache::new(&wt));
+        let mut dirs = DirCache::new(&wt);
         let mut conflicts = BTreeMap::new();
         let mut working_modes = BTreeMap::new();
         let mut added_versions = BTreeMap::new();
@@ -417,12 +400,11 @@ impl Repository {
             mode: 0,
             id: ObjectId::null(hash),
         };
-        let mut checks = ContentChecks::new(index, filter.is_none());
-        let parallel_stat = checks.parallel_stat(trust.as_ref());
+        let mut checks = ContentChecks::new(index, &trust, filter.is_none());
+        let parallel_stat = checks.parallel_stat();
         for position in 0..index.len() {
             // Most rows of a monitored worktree need no more than this.
             if cfg!(not(target_os = "macos"))
-                && let Some(trust) = &trust
                 && index.mode(position) != GITLINK
                 && index.plain(position)
                 && trust.monitor_clean(position, index.path(position))
@@ -480,12 +462,11 @@ impl Repository {
             }
             // Gitlinks are never trusted from stat data.
             if row.mode != GITLINK
-                && let (Some(trust), Some(dirs)) = (&trust, &mut dirs)
                 && (!parallel_stat
                     || !index.plain(position)
                     || !matches!(row.mode, 0o100644 | 0o100755))
-                && trust.unchanged(position, &row, dirs)
-                && worktree.stat_trust_safe(row)?
+                && trust.unchanged(position, &row, &mut dirs)
+                && worktree.stat_match_safe(row)?
             {
                 continue;
             }

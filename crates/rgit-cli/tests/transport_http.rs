@@ -31,6 +31,10 @@ enum Fault {
     Corrupt,
     Pack(Vec<u8>),
     Cancel(Cancellation),
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "only the Unix helper test sets this fault")
+    )]
     BasicAuth(bool),
     DropProtocol,
     NegotiationReady,

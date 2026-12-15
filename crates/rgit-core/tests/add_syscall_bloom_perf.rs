@@ -1,5 +1,5 @@
 //! Deterministic syscall, parallel verification, Bloom filter, ADR-0003
-//! failpoint, and ADR-0008 default-verification gates for `add` (PWR-775).
+//! failpoint, and stat-cache gates for `add` (PWR-775).
 
 use crate::common;
 
@@ -185,7 +185,15 @@ fn add_update_eliminates_redundant_stats_and_uses_single_read_buffer() -> Result
     let (ok, res, _) = spawn_counted("add-u", &root, None)?;
     assert!(ok, "warm-up failed: {res}");
 
-    // 1. All N files clean: 1 read syscall per file, 0 post-read `file.metadata()`
+    let force_racy = || -> Result {
+        fs::File::options()
+            .write(true)
+            .open(root.join(".git/index"))?
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))?;
+        Ok(())
+    };
+    force_racy()?;
+    // 1. All N files racily clean: 1 read syscall per file, 0 post-read `file.metadata()`
     //    calls, and O(D) lstats (not O(N))!
     let (ok, res, clean_counts) = spawn_counted("add-u", &root, None)?;
     assert!(ok, "clean add -u failed: {res}");
@@ -229,6 +237,7 @@ fn add_update_eliminates_redundant_stats_and_uses_single_read_buffer() -> Result
         );
     }
 
+    force_racy()?;
     // 2. N clean + K=15 dirty files: still 1 read() per file, post-read statx
     //    only on the K dirty files, and <= 1 lstat + <= 1 open_read per file.
     let dirty = 15usize;
@@ -559,11 +568,9 @@ fn adr0003_durability_and_all_add_failpoints_preserved() -> Result {
     Ok(())
 }
 
-/// REQ-PERF-819: `rgit.trustStatCache=false` (ADR-0008 default) still detects
-/// same-size/same-mtime content edits in `add -u` under both sequential
-/// (`< 512` files) and parallel (`>= 600` files) paths.
+/// REQ-PERF-819: Even with ctime ignored, racy timestamps force reads in both paths.
 #[test]
-fn default_trust_stat_cache_false_detects_same_size_same_mtime_edits_seq_and_par() -> Result {
+fn racy_add_detects_same_size_same_mtime_edits_seq_and_par() -> Result {
     let avail = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
 
     for (label, dirs, files_per_dir, expect_parallel) in [
@@ -610,13 +617,27 @@ fn default_trust_stat_cache_false_detects_same_size_same_mtime_edits_seq_and_par
             expected_oids.push((rel.clone(), oid));
         }
 
-        // Default `rgit.trustStatCache=false` MUST detect all 5 content edits!
+        // A non-racy match ignores ctime when configured. Verify that
+        // workers run the stat check and skip every clean leaf.
+        git(&root, &["config", "core.trustctime", "false"])?;
+        let (ok, res, clean) = spawn_counted("add-u", &root, None)?;
+        assert!(ok, "{label} add -u failed: {res}");
+        assert_eq!(res, "ok staged=0 removed=0 warnings=0");
+        if cfg!(debug_assertions) {
+            assert_eq!(clean.get("add-worktree-read").copied().unwrap_or(0), 0);
+        }
+
+        // Equality at the index timestamp is already racy.
+        fs::File::options()
+            .write(true)
+            .open(root.join(".git/index"))?
+            .set_modified(past)?;
         let (ok, res, counts) = spawn_counted("add-u", &root, None)?;
         assert!(ok, "{label} add -u failed: {res}");
         assert_eq!(
             res,
             format!("ok staged={edited} removed=0 warnings=0"),
-            "{label}: same-size/same-mtime edits must be detected under ADR-0008 default"
+            "{label}: same-size/same-mtime edits must be detected when the row is racy"
         );
         if cfg!(debug_assertions) {
             let workers = counts.get("add-parallel-workers").copied().unwrap_or(0);

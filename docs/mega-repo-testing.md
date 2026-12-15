@@ -38,12 +38,11 @@ run rewrites the index.
 
 ### Configurations
 
-1. **Stock.** No filesystem monitor and no untracked cache. rgit verifies
-   tracked content by default.
-2. **Stat trust.** `git config rgit.trustStatCache true` opts rgit in to
-   C Git's stat-cache trade-off ([ADR-0008](decisions/0008-opt-in-status-stat-trust.md)).
-   This setting does not affect C Git.
-3. **Monitor and untracked cache.** Enable C Git's builtin daemon and the
+Both tools use Git stat data. On APFS, rgit also checks the live write
+generation as described in [ADR-0010](decisions/0010-apfs-mmap-detection.md).
+
+1. **Stock.** No filesystem monitor or untracked cache.
+2. **Monitor and untracked cache.** Enable C Git's builtin daemon and the
    untracked cache, then let C Git refresh the index so that it records the
    `FSMN` token and `UNTR` data.
 

@@ -1,9 +1,4 @@
-//! Opt-in stat-cache trust for status (`rgit.trustStatCache`).
-//!
-//! Matching index stat fields cannot detect all changes through a shared
-//! mapping. Default inspection requires verified bytes or a matching APFS
-//! generation baseline. The explicit opt-in also permits non-racy stat
-//! data and precise monitor replies, subject to the Darwin mmap guard.
+//! Git index stat comparisons and anchored parent directory reuse.
 
 use std::time::SystemTime;
 
@@ -11,27 +6,6 @@ use crate::fsx::{Anchor, Kind, Meta};
 use crate::inspection::Stat;
 use crate::store::index::EntryRef;
 use crate::{Error, Repository};
-
-/// How status decides that a stage-zero tracked file is unchanged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Verification {
-    /// Verify tracked content, with verified APFS generation reuse.
-    Content,
-    /// Trust matching, non-racy stat data and precise monitor replies.
-    StatCache,
-}
-
-impl Verification {
-    pub(crate) fn read(repo: &Repository) -> Result<Self, Error> {
-        Ok(
-            if repo.config_bool("rgit.truststatcache")?.unwrap_or(false) {
-                Self::StatCache
-            } else {
-                Self::Content
-            },
-        )
-    }
-}
 
 /// Repository settings that decide whether recorded stat data still matches.
 pub(crate) struct StatPolicy {
@@ -62,6 +36,14 @@ impl StatPolicy {
         })
     }
 
+    /// Avoid even the stat syscall when the row will require a content read.
+    pub(super) fn candidate(&self, entry: &EntryRef<'_>) -> bool {
+        entry.stage == 0
+            && !entry.intent_to_add
+            && entry.stat != Stat::default()
+            && i64::from(entry.stat.mtime.secs) < self.index_seconds
+    }
+
     /// Whether `meta` proves `entry` unchanged. Racily clean entries, whose
     /// modification time is not older than the index's, are never trusted:
     /// a same-second write after the index was refreshed leaves them equal.
@@ -79,10 +61,7 @@ impl StatPolicy {
         ctime: (i64, u32),
     ) -> bool {
         let stat = &entry.stat;
-        if entry.stage != 0 || entry.intent_to_add || *stat == Stat::default() {
-            return false;
-        }
-        if i64::from(stat.mtime.secs) >= self.index_seconds {
+        if !self.candidate(entry) {
             return false;
         }
         let kind_matches = match (entry.mode, kind) {
