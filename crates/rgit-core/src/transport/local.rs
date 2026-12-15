@@ -172,6 +172,28 @@ impl<'a> Peer<'a> {
         Ok(())
     }
 
+    /// A v2 server receives client cuts as shallow lines, not as wants.
+    /// A complete local source can also fill disconnected cuts it actually
+    /// holds. Never start below a shallow source's own advertised history.
+    pub(super) fn unshallow_wants(
+        &self,
+        wants: &mut BTreeSet<Oid>,
+        previous: &Boundaries,
+    ) -> Result<(), Error> {
+        if let Self::Local(source, cancel) = self
+            && !source.is_shallow()?
+        {
+            let mut reader = ReadSession::new(source.inner.local_object_database()?);
+            for &id in previous {
+                cancel.check()?;
+                if reader.contains_local(id)? {
+                    wants.insert(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn complete_pack(&self) -> Result<Option<(File, Vec<u8>)>, Error> {
         let Self::Local(repo, cancel) = self else {
             return Ok(None);
@@ -463,11 +485,6 @@ pub(super) fn select_boundaries(
         let (id, object) = reader.peel(id, None)?;
         if object.kind == ObjectKind::Commit {
             pending.push_back((id, 1u32));
-        }
-    }
-    if depth == Depth::Complete {
-        for &id in previous {
-            pending.push_back((id, 1));
         }
     }
     let (cut, excluded) = match depth {

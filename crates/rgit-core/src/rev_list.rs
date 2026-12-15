@@ -529,8 +529,7 @@ impl CommitSet {
 
 pub(crate) struct QueryWalk {
     objects: InspectionObjects,
-    shallow: HashSet<ObjectId>,
-    grafts: HashMap<ObjectId, Vec<ObjectId>>,
+    overrides: crate::graph::ParentOverrides,
     missing: MissingAction,
     missing_commits: Vec<ObjectId>,
     missing_info: HashMap<ObjectId, (ObjectKind, Vec<u8>)>,
@@ -549,65 +548,19 @@ pub(crate) struct QueryWalk {
 
 impl QueryWalk {
     pub(crate) fn new(repo: &Repository, limits: GraphLimits) -> Result<Self, Error> {
-        Self::open(repo, limits, false)
+        Self::open(repo, limits, true)
     }
 
     fn open(repo: &Repository, limits: GraphLimits, accept_grafts: bool) -> Result<Self, Error> {
         let common = repo.common_anchor()?;
-        let (shallow, grafts) = if accept_grafts {
-            let shallow =
-                crate::graph::read_shallow_boundaries(&common, repo.object_hash(), limits)?;
-            let mut grafts = HashMap::new();
-            let mut edges = 0;
-            let limit = limits
-                .max_commits
-                .saturating_add(limits.max_parent_links)
-                .saturating_mul(66);
-            if let Some(bytes) = crate::store::read_optional(&common, b"info/grafts", limit)? {
-                let invalid = || Error::UnsupportedHistory("malformed commit grafts");
-                for line in bytes.split(|&c| c == b'\n').map(<[u8]>::trim_ascii) {
-                    if line.is_empty() || line.starts_with(b"#") {
-                        continue;
-                    }
-                    let mut ids = line
-                        .split(u8::is_ascii_whitespace)
-                        .filter(|s| !s.is_empty())
-                        .map(|part| {
-                            let id = ObjectId::from_hex(part).map_err(|_| invalid())?;
-                            if id.kind() != repo.object_hash() {
-                                return Err(invalid());
-                            }
-                            Ok(id)
-                        });
-                    let id = ids.next().ok_or_else(invalid)??;
-                    let mut parents = Vec::new();
-                    for parent in ids {
-                        edges += 1;
-                        if edges > limits.max_parent_links {
-                            return Err(Error::GraphLimit {
-                                resource: "graft parents",
-                                limit: limits.max_parent_links,
-                            });
-                        }
-                        parents.push(parent?);
-                    }
-                    if grafts.len() >= limits.max_commits {
-                        return Err(Error::GraphLimit {
-                            resource: "grafts",
-                            limit: limits.max_commits,
-                        });
-                    }
-                    grafts.entry(id).or_insert(parents);
-                }
-            }
-            (shallow, grafts)
+        let overrides = if accept_grafts {
+            repo.parent_overrides(&common, limits)?
         } else {
-            (repo.history_boundaries(&common, limits)?, HashMap::new())
+            crate::graph::ParentOverrides::shallow_only(repo.history_boundaries(&common, limits)?)
         };
         Ok(Self {
             objects: InspectionObjects::new(repo, &common)?,
-            shallow,
-            grafts,
+            overrides,
             missing: MissingAction::Error,
             missing_commits: Vec::new(),
             missing_info: HashMap::new(),
@@ -646,11 +599,7 @@ impl QueryWalk {
                     });
                 }
                 let commit = Commit::parse(&data, self.hash)?;
-                let parents = if self.shallow.contains(&id) {
-                    Vec::new()
-                } else {
-                    self.grafts.remove(&id).unwrap_or(commit.parents)
-                };
+                let parents = self.overrides.take_parents(id, commit.parents);
                 self.edges += parents.len();
                 if self.edges > self.limits.max_parent_links {
                     return Err(Error::GraphLimit {
@@ -1811,10 +1760,7 @@ impl Repository {
         }
         let common = self.common_anchor()?;
         if options.read_grafts {
-            if common.lstat(b"info/grafts")?.is_some_and(|m| m.len > 0)
-                || !crate::graph::read_shallow_boundaries(&common, self.object_hash(), limits)?
-                    .is_empty()
-            {
+            if self.has_history_overrides(&common, limits)? {
                 return Ok(None);
             }
         } else if !self.history_boundaries(&common, limits)?.is_empty() {
@@ -2076,8 +2022,7 @@ impl Repository {
             && filter
                 .as_ref()
                 .is_none_or(|(_, needs_commit)| !needs_commit)
-            && walk.shallow.is_empty()
-            && walk.grafts.is_empty()
+            && walk.overrides.is_empty()
             && self.config_bool("core.commitgraph")? != Some(false)
             && crate::replace::for_reads(&self.inner)?.is_empty()
         {

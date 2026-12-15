@@ -362,13 +362,13 @@ impl Repository {
     pub(crate) fn preflight_integration(
         &self,
         request: &CommitRequest,
-        ff_only: bool,
+        allow_shallow: bool,
     ) -> Result<(), Error> {
-        let history = History::open_integration(self, request, ff_only)?;
-        if ff_only && self.is_shallow()? {
+        let history = History::open_integration(self, request, allow_shallow)?;
+        if allow_shallow && self.is_shallow()? {
             // A no-op never projects a tree. Check the operation state and
-            // index now, then let the normal fast-forward checkout protect
-            // affected paths once we know which tip was fetched.
+            // index now, then let merge planning protect affected paths
+            // once we know which tip was fetched.
             history.start_head()?;
             history.indexed(&IndexSnapshot::read(&history.local.git)?)?;
             return Ok(());
@@ -488,7 +488,10 @@ impl Repository {
         let mut history = History::open_integration(
             self,
             request,
-            ff_only && targets.len() == 1 && settings.squash.is_none(),
+            targets.len() == 1
+                && settings.squash.is_none()
+                && settings.strategy != MergeStrategy::Ours
+                && !settings.allow_unrelated_histories,
         )?;
         history.hooks = hooks;
         history.merge_signoff = settings.signoff;
@@ -1090,29 +1093,7 @@ impl Repository {
                 "no matching rgit integration in progress",
             ))?;
         if kind == HistoryKind::Merge && history.local.common.lstat(b"shallow")?.is_some() {
-            let [target] = state.todo.as_slice() else {
-                return Err(Error::UnsupportedHistory("shallow merge recovery"));
-            };
-            if !state.fast_forward
-                || state.no_fast_forward
-                || state.squash
-                || state.ours_strategy
-                || state.manual_merge_commit
-                || !history.is_ancestor(state.original, *target)?
-                || state.current
-                    != if state.position == 0 {
-                        state.original
-                    } else {
-                        *target
-                    }
-                || match state.phase {
-                    Phase::Publishing { result, .. } => result != *target,
-                    Phase::Stopped(_) | Phase::Paused(_) => true,
-                    Phase::Applying(_) | Phase::Ready => false,
-                }
-            {
-                return Err(Error::UnsupportedHistory("shallow merge recovery"));
-            }
+            history.validate_shallow_merge(&state)?;
         }
         if kind == HistoryKind::Rebase {
             if matches!(state.phase, Phase::Stopped(_) | Phase::Paused(_)) {
@@ -1730,10 +1711,10 @@ impl<'a> History<'a> {
     fn open_integration(
         repo: &'a Repository,
         request: &'a CommitRequest,
-        ff_only: bool,
+        allow_shallow: bool,
     ) -> Result<Self, Error> {
         repo.refuse_unsupported_commit_config()?;
-        let mut history = Self::open_checked(repo, request, ff_only)?;
+        let mut history = Self::open_checked(repo, request, allow_shallow)?;
         history.enable_sparse()?;
         Ok(history)
     }
@@ -1769,7 +1750,10 @@ impl<'a> History<'a> {
         Self::open_local_checked(repo, false)
     }
 
-    fn open_local_checked(repo: &Repository, ff_only: bool) -> Result<LocalRepository, Error> {
+    fn open_local_checked(
+        repo: &Repository,
+        allow_shallow: bool,
+    ) -> Result<LocalRepository, Error> {
         let worktree = repo.work_dir().ok_or(Error::UnsupportedCapability(
             "integration requires a worktree",
         ))?;
@@ -1800,12 +1784,7 @@ impl<'a> History<'a> {
                 return Err(WorkflowError::Conflict(b"repository roots".to_vec()).into());
             }
         }
-        local.check_history(ff_only)?;
-        if ff_only {
-            // Validate the cut even for identical tips. integration_bases
-            // treats declared shallow commits as roots.
-            repo.is_shallow()?;
-        }
+        local.check_history(allow_shallow)?;
         check_object_store(&local.common)?;
         Ok(local)
     }
@@ -1817,7 +1796,7 @@ impl<'a> History<'a> {
     fn open_checked(
         repo: &'a Repository,
         request: &'a CommitRequest,
-        ff_only: bool,
+        allow_shallow: bool,
     ) -> Result<Self, Error> {
         repo.inspection_execution_policy()?;
         repo.refuse_unsupported_commit_encoding()?;
@@ -1826,7 +1805,7 @@ impl<'a> History<'a> {
         if request.message.contains(&0) {
             return Err(WorkflowError::Malformed("integration message").into());
         }
-        let local = Self::open_local_checked(repo, ff_only)?;
+        let local = Self::open_local_checked(repo, allow_shallow)?;
         // Keep the configured promisor so checkout can batch missing blobs.
         // Integration always reads the actual history without replacements.
         if local.store.shared().id()? != local.common.id()? {
@@ -2031,6 +2010,49 @@ impl<'a> History<'a> {
     fn is_ancestor(&self, ancestor: Oid, tip: Oid) -> Result<bool, Error> {
         Ok(ancestor == tip
             || self.repo.integration_bases(ancestor.into(), tip.into())? == [ancestor.into()])
+    }
+
+    // Revalidate the journal against the visible graph under the worktree
+    // guard. A changed fast-forward flag must never authorize publication.
+    fn validate_shallow_merge(&self, state: &State) -> Result<(), Error> {
+        let invalid = || Error::UnsupportedHistory("shallow merge recovery");
+        let [target] = state.todo.as_slice() else {
+            return Err(invalid());
+        };
+        let bases = self
+            .repo
+            .integration_bases(state.original.into(), (*target).into())?;
+        let forward = !state.no_fast_forward && bases == [state.original.into()];
+        if bases.is_empty()
+            || bases == [(*target).into()]
+            || forward != state.fast_forward
+            || state.squash
+            || state.ours_strategy
+            || (forward && state.manual_merge_commit)
+            || (state.position == 0 && state.current != state.original)
+        {
+            return Err(invalid());
+        }
+        let result = match state.phase {
+            Phase::Publishing { result, .. } => result,
+            Phase::Ready if state.position == 1 => state.current,
+            Phase::Paused(_) => return Err(invalid()),
+            Phase::Stopped(_) if forward => return Err(invalid()),
+            Phase::Stopped(_) | Phase::Applying(_) | Phase::Ready => return Ok(()),
+        };
+        if forward {
+            if result != *target {
+                return Err(invalid());
+            }
+        } else {
+            let commit = read_commit(&self.db, result)?;
+            if crate::graph::commit_parents(&commit.data, result.kind())?
+                != [state.original.into(), (*target).into()]
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
     }
 
     fn octopus_plan(
