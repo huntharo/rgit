@@ -341,8 +341,12 @@ fn last_modified_matches_c_git_across_recursive_depth_trees_merges_and_ranges() 
         &["merge", "--no-ff", "-q", "-m", "merge side", "side"],
     )?;
 
-    // Quoted path with embedded double-quote.
-    let c_quote = commit(root, &[("dir with \"quote\"/x.txt", b"q\n")], "quoted")?;
+    // Quoted path: embedded double-quote on Unix; non-ASCII UTF-8 on Windows NTFS (forbids `"`).
+    #[cfg(unix)]
+    let quoted_path = "dir with \"quote\"/x.txt";
+    #[cfg(not(unix))]
+    let quoted_path = "dir with \u{00e9}/x.txt";
+    let c_quote = commit(root, &[(quoted_path, b"q\n")], "quoted")?;
 
     let has_git_lm = git_supports(root, "last-modified");
     let cases: &[&[&str]] = &[
@@ -389,7 +393,7 @@ fn last_modified_matches_c_git_across_recursive_depth_trees_merges_and_ranges() 
         let recs = sorted_nul_records(&actual_z.stdout);
         assert!(recs.contains(&format!("{c2}\tdir/b.txt").into_bytes()));
         assert!(recs.contains(&format!("{side_c}\tside.txt").into_bytes()));
-        assert!(recs.contains(&format!("{c_quote}\tdir with \"quote\"/x.txt").into_bytes()));
+        assert!(recs.contains(&format!("{c_quote}\t{quoted_path}").into_bytes()));
     }
 
     // Verify conflict-resolution merge attributes modified file to merge commit.
