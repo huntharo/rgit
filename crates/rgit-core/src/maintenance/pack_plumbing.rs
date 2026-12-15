@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     path::Path,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use rgit_kernel::oid::{HashKind, ObjectKind, Oid};
@@ -26,13 +27,15 @@ use crate::{
         },
     },
     transport::quarantine::{Quarantine, links},
-    write::{LockFile, failpoint, object::check_object_store},
+    write::{LockFile, failpoint, object::check_object_store, reflog_expire::Expiry},
 };
 
 use super::{Storage, boxed, changed, check_file, lower_hex};
 
 const MAX_BUFFERED_PACK: u64 = 512 * 1024 * 1024;
 const MIDX: &[u8] = b"multi-pack-index";
+const MIDX_DIR: &[u8] = b"multi-pack-index.d";
+const MIDX_CHAIN: &[u8] = b"multi-pack-index-chain";
 
 /// Options for `multi-pack-index write`.
 #[derive(Clone, Debug, Default)]
@@ -40,6 +43,19 @@ pub struct MidxWriteOptions {
     /// Also write `multi-pack-index-<checksum>.bitmap`.
     pub bitmap: bool,
     /// The `pack-*.pack` or `pack-*.idx` name to prefer for duplicates.
+    pub preferred_pack: Option<Vec<u8>>,
+}
+
+/// Options for `multi-pack-index compact`.
+#[derive(Clone, Debug, Default)]
+pub struct MidxCompactOptions {
+    /// First layer checksum hex in the chain range to compact (inclusive).
+    pub from: Vec<u8>,
+    /// Last layer checksum hex in the chain range to compact (inclusive).
+    pub to: Vec<u8>,
+    /// Also write a reachability bitmap for the compacted layer.
+    pub bitmap: bool,
+    /// Optional `pack-*.pack` or `pack-*.idx` name to prefer for duplicates.
     pub preferred_pack: Option<Vec<u8>>,
 }
 
@@ -70,6 +86,10 @@ pub struct PackOptions {
     /// Zlib compression for newly encoded records. -1 selects the default.
     pub compression: Option<i32>,
     pub cruft: bool,
+    /// Optional approxidate expiration threshold for `--cruft`.
+    pub cruft_expiration: Option<String>,
+    /// Override `pack.writeReverseIndex` when publishing a pack to disk.
+    pub write_rev_index: Option<bool>,
     pub depth: Option<u32>,
     pub window: Option<usize>,
     pub revisions: bool,
@@ -94,11 +114,13 @@ pub struct PackOptions {
 const MAX_THIN_BASES: usize = 4_096;
 const MAX_THIN_BASE_BYTES: usize = 64 * 1024 * 1024;
 
-/// A generated pack and v2 index, ready for streams or anchored publication.
+/// A generated pack, v2 index, and optional `.mtimes` / `.rev` sidecars.
 pub struct EncodedPack {
     pub id: ObjectId,
     pub data: Vec<u8>,
     index: Vec<u8>,
+    mtimes: Option<Vec<u8>>,
+    reverse: Option<Vec<u8>>,
 }
 
 impl EncodedPack {
@@ -106,17 +128,44 @@ impl EncodedPack {
         self.data[8..12] == [0; 4]
     }
 
+    pub fn mtimes(&self) -> Option<&[u8]> {
+        self.mtimes.as_deref()
+    }
+
+    pub fn reverse(&self) -> Option<&[u8]> {
+        self.reverse.as_deref()
+    }
+
     pub fn publish(&self, base: &Path) -> Result<(), Error> {
         let mut stem = base.as_os_str().to_os_string();
         stem.push(format!("-{}", self.id));
         let mut pack_path = stem.clone();
         pack_path.push(".pack");
-        stem.push(".idx");
-        publish_pair(
+        let mut idx_path = stem.clone();
+        idx_path.push(".idx");
+        let mtimes_path = self.mtimes.as_ref().map(|_| {
+            let mut p = stem.clone();
+            p.push(".mtimes");
+            p
+        });
+        let rev_path = self.reverse.as_ref().map(|_| {
+            let mut p = stem.clone();
+            p.push(".rev");
+            p
+        });
+        publish_pack_files(
             Path::new(&pack_path),
-            Path::new(&stem),
+            Path::new(&idx_path),
             self.data.as_slice(),
             &self.index,
+            mtimes_path
+                .as_deref()
+                .zip(self.mtimes.as_deref())
+                .map(|(p, b)| (Path::new(p), b)),
+            rev_path
+                .as_deref()
+                .zip(self.reverse.as_deref())
+                .map(|(p, b)| (Path::new(p), b)),
         )
     }
 }
@@ -205,6 +254,29 @@ impl Repository {
         fix_thin: bool,
         offset_limit: Option<u32>,
     ) -> Result<ObjectId, Error> {
+        let write_rev = write_rev_index_configured(Some(self))?;
+        self.index_pack_stream_with_options(
+            input,
+            pack,
+            index,
+            strict,
+            fix_thin,
+            offset_limit,
+            write_rev,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_pack_stream_with_options(
+        &self,
+        input: impl Read,
+        pack: Option<&Path>,
+        index: Option<&Path>,
+        strict: bool,
+        fix_thin: bool,
+        offset_limit: Option<u32>,
+        write_rev: bool,
+    ) -> Result<ObjectId, Error> {
         let storage = Storage::open(self)?;
         preflight(&storage)?;
         if let Some(path) = pack {
@@ -241,13 +313,23 @@ impl Repository {
             }
         };
         result.index = reformat_index(result.hash, result.index, offset_limit)?;
+        let rev = write_rev
+            .then(|| store::pack::encode_reverse_from_index(storage.hash, &result.index))
+            .transpose()?;
         if let Some(pack) = pack {
             let default_idx = pack.with_extension("idx");
-            publish_pair(
+            let idx_path = index.unwrap_or(&default_idx);
+            let rev_path = rev
+                .as_ref()
+                .filter(|_| idx_path.extension().is_some_and(|ext| ext == "idx"))
+                .map(|_| idx_path.with_extension("rev"));
+            publish_pack_files(
                 pack,
-                index.unwrap_or(&default_idx),
+                idx_path,
                 stage.open_pack().map_err(boxed)?,
                 &result.index,
+                None,
+                rev_path.as_deref().zip(rev.as_deref()),
             )?;
         } else {
             storage.objects.mkdir(b"pack")?;
@@ -256,15 +338,35 @@ impl Repository {
                 let pack_dir = storage.objects.sub(b"pack")?;
                 let name = format!("pack-{}.pack", ObjectId::from(result.hash));
                 let (idx_dir, idx_name) = explicit(index)?;
-                publish_pair_at(
+                let rev_name = rev
+                    .as_ref()
+                    .and_then(|_| idx_name.strip_suffix(b".idx"))
+                    .map(|stem| [stem, b".rev"].concat());
+                publish_pack_files_at(
                     (&pack_dir, name.as_bytes()),
                     (&idx_dir, idx_name),
                     stage.open_pack().map_err(boxed)?,
                     &result.index,
+                    None,
+                    rev_name
+                        .as_deref()
+                        .zip(rev.as_deref())
+                        .map(|(rev_name, bytes)| (&idx_dir, rev_name, bytes)),
                 )?;
             } else {
                 stage.stage_index(&result.index).map_err(boxed)?;
-                stage.install(result.hash).map_err(boxed)?;
+                let pack_dir = storage.objects.sub(b"pack")?;
+                let rev_name = format!("pack-{}.rev", ObjectId::from(result.hash)).into_bytes();
+                stage
+                    .install_with(result.hash, false, || {
+                        if let Some(rev_bytes) = &rev {
+                            publish_sidecar_at(&pack_dir, &rev_name, rev_bytes).map_err(|err| {
+                                crate::transport::Error::Io(io::Error::other(err))
+                            })?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(boxed)?;
             }
         }
         Ok(result.hash.into())
@@ -460,25 +562,32 @@ impl Repository {
             .clone()
             .filter_map(|line| line.strip_prefix(b"^"))
             .peekable();
-        let mut ids: BTreeSet<_> = if options.stdin_packs || options.cruft {
-            self.stdin_pack_ids(
+        let (mut ids, cruft_mtimes): (BTreeSet<Oid>, Option<BTreeMap<Oid, u32>>) = if options
+            .stdin_packs
+            || options.cruft
+        {
+            self.stdin_pack_ids_and_mtimes(
                 args.split(|&byte| byte == b'\n')
                     .filter(|line| !line.is_empty()),
                 options.cruft,
+                options.cruft_expiration.as_deref(),
             )?
         } else if options.revisions || options.all {
             let revisions = lines.map(BStr::new).collect::<Vec<_>>();
-            self.pack_revision_ids(&revisions, &options)?
+            (self.pack_revision_ids(&revisions, &options)?, None)
         } else {
-            lines
-                .map(|line| {
-                    let id = ObjectId::from_hex(line)?;
-                    if id.kind() != self.object_hash() {
-                        return Err(Error::UnsupportedCapability("pack input object format"));
-                    }
-                    Ok(id.oid())
-                })
-                .collect::<Result<_, Error>>()?
+            (
+                lines
+                    .map(|line| {
+                        let id = ObjectId::from_hex(line)?;
+                        if id.kind() != self.object_hash() {
+                            return Err(Error::UnsupportedCapability("pack input object format"));
+                        }
+                        Ok(id.oid())
+                    })
+                    .collect::<Result<_, Error>>()?,
+                None,
+            )
         };
         let db = self.inner.object_database()?;
         let mut read = ReadSession::new(&db);
@@ -570,20 +679,35 @@ impl Repository {
         let (mut data, _, entries) = writer.finish()?;
         let id = loose::checksum(self.object_hash(), data.as_slice())?;
         data.extend_from_slice(id.as_bytes());
+        let index = encode_index_with_limit(id, &entries, options.offset_limit)?;
+        let mtimes = cruft_mtimes
+            .as_ref()
+            .map(|times| store::pack::encode_mtimes(id, &entries, times))
+            .transpose()?;
+        let write_rev = match options.write_rev_index {
+            Some(flag) => flag,
+            None => write_rev_index_configured(Some(self))?,
+        };
+        let reverse = write_rev
+            .then(|| store::pack::encode_reverse(id, &entries))
+            .transpose()?;
         Ok(EncodedPack {
             id: id.into(),
             data,
-            index: encode_index_with_limit(id, &entries, options.offset_limit)?,
+            index,
+            mtimes,
+            reverse,
         })
     }
 
-    fn stdin_pack_ids<'a>(
+    fn stdin_pack_ids_and_mtimes<'a>(
         &self,
         lines: impl Iterator<Item = &'a [u8]>,
         cruft: bool,
-    ) -> Result<BTreeSet<Oid>, Error> {
-        let db = self.inner.object_database()?;
-        let packs = ReadSession::new(&db).physical_pack_inventory(false)?;
+        cruft_expiration: Option<&str>,
+    ) -> Result<CruftSelection, Error> {
+        let storage = Storage::open(self)?;
+        let packs = ReadSession::new(&storage.db).physical_pack_inventory(false)?;
         // Resolve names against the anchored local inventory. Never open a path
         // supplied on stdin. Deduplicate names before enumerating pack rows.
         let mut selected = BTreeMap::new();
@@ -611,29 +735,88 @@ impl Repository {
                 .and_modify(|skip: &mut bool| *skip |= excluded)
                 .or_insert(excluded);
         }
+        if !cruft {
+            let mut ids = BTreeSet::new();
+            for (index, skip) in &selected {
+                if !skip {
+                    ids.extend(packs[index].keys().copied());
+                }
+            }
+            for (index, skip) in selected {
+                if skip {
+                    for id in packs[&index].keys() {
+                        ids.remove(id);
+                    }
+                }
+            }
+            return Ok((ids, None));
+        }
+
         // Cruft input lists retiring packs with '-' and surviving packs
         // without a prefix. Unlisted packs survive. Loose objects are
         // candidates unless already present in a surviving pack.
-        let mut ids = BTreeSet::new();
-        if cruft {
-            ids.extend(Storage::open(self)?.loose()?.into_keys());
-            for name in packs.keys() {
-                selected.entry(name.clone()).or_insert(true);
+        for name in packs.keys() {
+            selected.entry(name.clone()).or_insert(true);
+        }
+        let mut surviving = BTreeSet::new();
+        for (index, &skip) in &selected {
+            if skip {
+                surviving.extend(packs[index].keys().copied());
             }
         }
-        for (index, skip) in &selected {
-            if !skip {
-                ids.extend(packs[index].keys().copied());
+        let mut mtimes: BTreeMap<Oid, u32> = BTreeMap::new();
+        for (oid, meta) in storage.loose()? {
+            if !surviving.contains(&oid) {
+                let ts = mtime_u32(meta.mtime.0);
+                mtimes
+                    .entry(oid)
+                    .and_modify(|prev| *prev = (*prev).max(ts))
+                    .or_insert(ts);
             }
         }
+        let pack_dir = if storage.objects.lstat(b"pack")?.is_some() {
+            Some(storage.objects.sub(b"pack")?)
+        } else {
+            None
+        };
         for (index, skip) in selected {
             if skip {
-                for id in packs[&index].keys() {
-                    ids.remove(id);
+                continue;
+            }
+            let pack_mtimes = pack_dir
+                .as_ref()
+                .map(|dir| store::pack::read_mtimes(dir, &index, storage.hash))
+                .transpose()?
+                .flatten();
+            let fallback_mtime = pack_dir
+                .as_ref()
+                .and_then(|dir| {
+                    let pack_name = [&index[..index.len() - 4], b".pack"].concat();
+                    dir.lstat(&pack_name).ok().flatten()
+                })
+                .map_or(0, |meta| mtime_u32(meta.mtime.0));
+            for &oid in packs[&index].keys() {
+                if surviving.contains(&oid) {
+                    continue;
                 }
+                let ts = pack_mtimes
+                    .as_ref()
+                    .and_then(|map| map.get(&oid).copied())
+                    .unwrap_or(fallback_mtime);
+                mtimes
+                    .entry(oid)
+                    .and_modify(|prev| *prev = (*prev).max(ts))
+                    .or_insert(ts);
             }
         }
-        Ok(ids)
+        if let Some(expr) = cruft_expiration
+            && let Some(cutoff) = parse_cruft_expiration(expr)?
+        {
+            let mut reader = ReadSession::new(&storage.db);
+            filter_cruft_by_expiration(storage.hash, &mut reader, &mut mtimes, cutoff)?;
+        }
+        let ids: BTreeSet<Oid> = mtimes.keys().copied().collect();
+        Ok((ids, Some(mtimes)))
     }
 
     fn pack_revision_ids(
@@ -751,7 +934,7 @@ impl Repository {
     /// otherwise only the MIDX is written.
     pub fn write_multi_pack_index_with(&self, options: &MidxWriteOptions) -> Result<bool, Error> {
         let storage = Storage::open(self)?;
-        preflight(&storage)?;
+        preflight_midx(&storage)?;
         if storage.objects.lstat(b"pack")?.is_none() {
             return Ok(false);
         }
@@ -829,7 +1012,292 @@ impl Repository {
         }
         failpoint("pack-plumbing.before-midx")?;
         lock.publish_synced()?;
+        // If an incremental MIDX chain existed, retire it only after the
+        // standalone MIDX is durable.
+        if pack.lstat(MIDX_DIR)?.is_some() {
+            let midx_dir = pack.sub(MIDX_DIR)?;
+            if let Some(chain_meta) = midx_dir.lstat(MIDX_CHAIN)? {
+                let chain_lock = LockFile::acquire_at(&midx_dir, MIDX_CHAIN)?;
+                let old_layers = read_chain_hexes(&midx_dir, storage.hash)?;
+                check_file(&midx_dir, MIDX_CHAIN, Some(chain_meta))?;
+                chain_lock.confirm_ownership()?;
+                midx_dir.unlink(MIDX_CHAIN)?;
+                for hex in old_layers {
+                    unlink_layer_files(&midx_dir, &hex)?;
+                }
+                midx_dir.sync()?;
+            }
+        }
         Ok(bitmap.is_some())
+    }
+
+    /// Append a new incremental MIDX layer under `objects/pack/multi-pack-index.d/`
+    /// and atomically update `multi-pack-index-chain` under its lock with CAS.
+    /// Returns whether a reachability bitmap was written for the new layer.
+    pub fn write_multi_pack_index_incremental(
+        &self,
+        options: &MidxWriteOptions,
+    ) -> Result<bool, Error> {
+        let storage = Storage::open(self)?;
+        preflight_midx(&storage)?;
+        if storage.objects.lstat(b"pack")?.is_none() {
+            return Ok(false);
+        }
+        let pack = storage.objects.sub(b"pack")?;
+        let files = pack_files(&pack)?;
+        let rows = ReadSession::new(&storage.db).physical_pack_inventory(true)?;
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        if pack.mkdir(MIDX_DIR)? {
+            pack.sync()?;
+        }
+        let midx_dir = pack.sub(MIDX_DIR)?;
+        let (old_chain_meta, chain_hexes, existing_layers) =
+            read_existing_chain(&midx_dir, storage.hash)?;
+
+        let mut indexed_packs = BTreeSet::new();
+        let mut covered_oids = BTreeSet::new();
+        let mut base_objects = 0usize;
+        for layer in &existing_layers {
+            for name in layer.pack_names() {
+                indexed_packs.insert(name.clone());
+            }
+            for oid in layer.oids(storage.hash)? {
+                covered_oids.insert(oid);
+            }
+            base_objects = base_objects
+                .checked_add(layer.object_count())
+                .ok_or(store::Error::Limit("multi-pack-index object count"))?;
+        }
+        let new_packs: Vec<(Vec<u8>, &BTreeMap<Oid, u64>)> = rows
+            .iter()
+            .filter(|(name, _)| !indexed_packs.contains(*name))
+            .map(|(name, map)| (name.clone(), map))
+            .collect();
+        if new_packs.is_empty() {
+            return Ok(false);
+        }
+        if indexed_packs.len() + new_packs.len() > 96 {
+            return Err(store::Error::Limit("pack count").into());
+        }
+        let preferred = match &options.preferred_pack {
+            Some(name) => {
+                let index = normalize_pack_name(name);
+                if !new_packs.iter().any(|(pack_name, _)| *pack_name == index) {
+                    return Err(Error::UnsupportedCapability(
+                        "preferred pack is not an unindexed pack in this layer",
+                    ));
+                }
+                Some(index)
+            }
+            None if options.bitmap => new_packs
+                .iter()
+                .map(|(name, _)| name)
+                .min_by_key(|name| {
+                    let data = [&name[..name.len() - 4], b".pack"].concat();
+                    (files.get(&data).map(|meta| meta.mtime), (*name).clone())
+                })
+                .cloned(),
+            None => None,
+        };
+        let encoded = midx::encode_incremental_layer(
+            storage.hash,
+            &new_packs,
+            &covered_oids,
+            preferred.as_deref(),
+            options.bitmap || preferred.is_some(),
+            base_objects,
+        )?;
+        let bitmap_bytes = if options.bitmap
+            && storage.db.alternate_count() == 0
+            && storage.graph_policy()?.is_empty()
+        {
+            let roots: Vec<_> = storage.refs()?.into_iter().map(|(id, _)| id).collect();
+            let base_refs: Vec<&midx::Midx> = existing_layers.iter().collect();
+            midx::encode_incremental_bitmap(&storage.db, &encoded, &base_refs, &roots)?
+        } else {
+            None
+        };
+        let new_hex = encoded.checksum.to_hex()?;
+        let layer_name = midx_layer_filename(&new_hex);
+        let bitmap_name = midx_bitmap_filename(&new_hex);
+
+        let mut chain_lock = LockFile::acquire_at(&midx_dir, MIDX_CHAIN)?;
+        if pack_files(&pack)? != files {
+            return Err(changed("pack inventory"));
+        }
+        check_file(&midx_dir, MIDX_CHAIN, old_chain_meta)?;
+
+        // Publish layer file (and optional bitmap) synced before updating chain.
+        publish_sidecar_at(&midx_dir, &layer_name, &encoded.bytes)?;
+        if let Some(bm) = &bitmap_bytes {
+            failpoint("pack-plumbing.before-midx-bitmap")?;
+            publish_sidecar_at(&midx_dir, &bitmap_name, bm)?;
+        }
+        let mut new_chain = Vec::new();
+        for hex in &chain_hexes {
+            new_chain.extend_from_slice(hex);
+            new_chain.push(b'\n');
+        }
+        new_chain.extend_from_slice(&new_hex);
+        new_chain.push(b'\n');
+        chain_lock.write_all(&new_chain)?;
+        chain_lock.sync_content()?;
+        failpoint("pack-plumbing.midx-before-chain")?;
+        check_file(&midx_dir, MIDX_CHAIN, old_chain_meta)?;
+        chain_lock.publish_synced()?;
+
+        // Retire any superseded standalone MIDX after the chain is durable.
+        if let Some(standalone_meta) = pack.lstat(MIDX)? {
+            let standalone_lock = LockFile::acquire_at(&pack, MIDX)?;
+            check_file(&pack, MIDX, Some(standalone_meta))?;
+            standalone_lock.confirm_ownership()?;
+            pack.unlink(MIDX)?;
+            pack.sync()?;
+        }
+        Ok(bitmap_bytes.is_some())
+    }
+
+    /// Compact a contiguous range `[from..=to]` of layers in
+    /// `objects/pack/multi-pack-index.d/multi-pack-index-chain` into a single layer.
+    pub fn compact_multi_pack_index(&self, options: &MidxCompactOptions) -> Result<bool, Error> {
+        let storage = Storage::open(self)?;
+        preflight_midx(&storage)?;
+        if storage.objects.lstat(b"pack")?.is_none() {
+            return Err(Error::UnsupportedCapability("no pack directory"));
+        }
+        let pack = storage.objects.sub(b"pack")?;
+        if pack.lstat(MIDX_DIR)?.is_none() {
+            return Err(Error::UnsupportedCapability(
+                "no incremental multi-pack-index chain found",
+            ));
+        }
+        let midx_dir = pack.sub(MIDX_DIR)?;
+        let from_oid = parse_layer_oid(storage.hash, &options.from)?;
+        let to_oid = parse_layer_oid(storage.hash, &options.to)?;
+        let from_hex = from_oid.to_hex()?;
+        let to_hex = to_oid.to_hex()?;
+        if from_hex == to_hex {
+            return Err(Error::UnsupportedCapability(
+                "MIDX compaction endpoints must be unique",
+            ));
+        }
+
+        let files = pack_files(&pack)?;
+        let rows = ReadSession::new(&storage.db).physical_pack_inventory(true)?;
+        let (old_chain_meta, chain_hexes, existing_layers) =
+            read_existing_chain(&midx_dir, storage.hash)?;
+        if chain_hexes.is_empty() {
+            return Err(Error::UnsupportedCapability(
+                "no incremental multi-pack-index chain found",
+            ));
+        }
+        let from_idx = chain_hexes.iter().position(|hex| *hex == from_hex).ok_or(
+            Error::UnsupportedCapability("MIDX compaction start layer not found in chain"),
+        )?;
+        let to_idx = chain_hexes.iter().position(|hex| *hex == to_hex).ok_or(
+            Error::UnsupportedCapability("MIDX compaction end layer not found in chain"),
+        )?;
+        if from_idx > to_idx {
+            return Err(Error::UnsupportedCapability(
+                "MIDX compaction range is reversed",
+            ));
+        }
+
+        let mut excluded_oids = BTreeSet::new();
+        let mut base_objects = 0usize;
+        for layer in &existing_layers[..from_idx] {
+            for oid in layer.oids(storage.hash)? {
+                excluded_oids.insert(oid);
+            }
+            base_objects = base_objects
+                .checked_add(layer.object_count())
+                .ok_or(store::Error::Limit("multi-pack-index object count"))?;
+        }
+        let mut compacted_packs: Vec<(Vec<u8>, &BTreeMap<Oid, u64>)> = Vec::new();
+        for layer in &existing_layers[from_idx..=to_idx] {
+            for name in layer.pack_names() {
+                let pack_rows = rows
+                    .get(name)
+                    .ok_or(store::Error::Malformed("MIDX pack has no index"))?;
+                compacted_packs.push((name.clone(), pack_rows));
+            }
+        }
+        let preferred = match &options.preferred_pack {
+            Some(name) => {
+                let index = normalize_pack_name(name);
+                if !compacted_packs
+                    .iter()
+                    .any(|(pack_name, _)| *pack_name == index)
+                {
+                    return Err(Error::UnsupportedCapability(
+                        "preferred pack is not part of the compacted MIDX range",
+                    ));
+                }
+                Some(index)
+            }
+            None => None,
+        };
+        let encoded = midx::encode_incremental_layer(
+            storage.hash,
+            &compacted_packs,
+            &excluded_oids,
+            preferred.as_deref(),
+            options.bitmap || preferred.is_some(),
+            base_objects,
+        )?;
+        let bitmap_bytes = if options.bitmap
+            && storage.db.alternate_count() == 0
+            && storage.graph_policy()?.is_empty()
+        {
+            let roots: Vec<_> = storage.refs()?.into_iter().map(|(id, _)| id).collect();
+            let base_refs: Vec<&midx::Midx> = existing_layers[..from_idx].iter().collect();
+            midx::encode_incremental_bitmap(&storage.db, &encoded, &base_refs, &roots)?
+        } else {
+            None
+        };
+        let new_hex = encoded.checksum.to_hex()?;
+        let layer_name = midx_layer_filename(&new_hex);
+        let bitmap_name = midx_bitmap_filename(&new_hex);
+
+        let mut chain_lock = LockFile::acquire_at(&midx_dir, MIDX_CHAIN)?;
+        if pack_files(&pack)? != files {
+            return Err(changed("pack inventory"));
+        }
+        check_file(&midx_dir, MIDX_CHAIN, old_chain_meta)?;
+
+        // Publish compacted layer (and optional bitmap) before updating chain.
+        publish_sidecar_at(&midx_dir, &layer_name, &encoded.bytes)?;
+        if let Some(bm) = &bitmap_bytes {
+            failpoint("pack-plumbing.before-midx-bitmap")?;
+            publish_sidecar_at(&midx_dir, &bitmap_name, bm)?;
+        }
+
+        let mut new_chain_hexes = Vec::with_capacity(chain_hexes.len() - (to_idx - from_idx));
+        new_chain_hexes.extend(chain_hexes[..from_idx].iter().cloned());
+        new_chain_hexes.push(new_hex.clone());
+        new_chain_hexes.extend(chain_hexes[to_idx + 1..].iter().cloned());
+        let mut new_chain = Vec::new();
+        for hex in &new_chain_hexes {
+            new_chain.extend_from_slice(hex);
+            new_chain.push(b'\n');
+        }
+        chain_lock.write_all(&new_chain)?;
+        chain_lock.sync_content()?;
+        failpoint("pack-plumbing.midx-before-chain")?;
+        check_file(&midx_dir, MIDX_CHAIN, old_chain_meta)?;
+        chain_lock.publish_synced()?;
+
+        failpoint("pack-plumbing.midx-before-expire")?;
+        let keep: BTreeSet<&[u8]> = new_chain_hexes.iter().map(Vec::as_slice).collect();
+        for hex in &chain_hexes[from_idx..=to_idx] {
+            if !keep.contains(hex.as_slice()) {
+                unlink_layer_files(&midx_dir, hex)?;
+            }
+        }
+        midx_dir.sync()?;
+        Ok(bitmap_bytes.is_some())
     }
 
     pub fn verify_multi_pack_index(&self) -> Result<(), Error> {
@@ -896,6 +1364,18 @@ pub fn index_pack_file_with_limit(
     strict: bool,
     offset_limit: Option<u32>,
 ) -> Result<ObjectId, Error> {
+    let write_rev = write_rev_index_configured(repo)?;
+    index_pack_file_with_options(repo, pack, index, strict, offset_limit, write_rev)
+}
+
+pub fn index_pack_file_with_options(
+    repo: Option<&Repository>,
+    pack: &Path,
+    index: &Path,
+    strict: bool,
+    offset_limit: Option<u32>,
+    write_rev: bool,
+) -> Result<ObjectId, Error> {
     let (pack_dir, pack_name) = explicit(pack)?;
     let (dir, name) = explicit(index)?;
     if pack_dir.id()? == dir.id()? && pack_name.eq_ignore_ascii_case(name) {
@@ -907,11 +1387,19 @@ pub fn index_pack_file_with_limit(
     let old_index = dir.lstat(name)?;
     let mut result = decode_pack(file, repo, strict)?;
     result.index = reformat_index(result.hash, result.index, offset_limit)?;
+    let rev = (write_rev && name.ends_with(b".idx"))
+        .then(|| store::pack::encode_reverse_from_index(result.hash.kind(), &result.index))
+        .transpose()?;
     let mut lock = LockFile::acquire_at(&dir, name)?;
     lock.write_all(&result.index)?;
     lock.sync_content()?;
     check_file(&pack_dir, pack_name, Some(old_pack))?;
     check_file(&dir, name, old_index)?;
+    if let Some(rev_bytes) = &rev {
+        let rev_name = [&name[..name.len() - 4], b".rev"].concat();
+        failpoint("pack-plumbing.before-rev")?;
+        publish_sidecar_at(&dir, &rev_name, rev_bytes)?;
+    }
     failpoint("pack-plumbing.before-index")?;
     lock.publish_replacing_readonly()?;
     Ok(result.hash.into())
@@ -996,6 +1484,209 @@ fn preflight(storage: &Storage<'_>) -> Result<(), Error> {
     check_object_store(&storage.common)
 }
 
+fn preflight_midx(storage: &Storage<'_>) -> Result<(), Error> {
+    let special = || Error::UnsupportedCapability("symlink or special pack or alternates file");
+    match storage.objects.lstat(b"pack")? {
+        None => {}
+        Some(meta) if meta.kind == Kind::Dir => {
+            for (name, kind) in storage.objects.read_dir_types(b"pack")? {
+                if name.ends_with(b".promisor") {
+                    return Err(Error::UnsupportedCapability("promisor packs"));
+                }
+                if name == MIDX_DIR {
+                    if kind != Kind::Dir {
+                        return Err(special());
+                    }
+                    let midx_dir = storage.objects.sub(b"pack/multi-pack-index.d")?;
+                    for (_, child_kind) in midx_dir.read_dir_types(b"")? {
+                        if !matches!(child_kind, Kind::File { .. }) {
+                            return Err(special());
+                        }
+                    }
+                    continue;
+                }
+                let packed = [&b".idx"[..], b".pack", b".rev", b".mtimes"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+                    || name.starts_with(b"multi-pack-index");
+                if packed && !matches!(kind, Kind::File { .. }) {
+                    return Err(special());
+                }
+            }
+        }
+        Some(_) => return Err(special()),
+    }
+    match storage.objects.lstat(b"info/alternates")? {
+        None => Ok(()),
+        Some(meta) if matches!(meta.kind, Kind::File { .. }) => {
+            store::alternates::load(&storage.objects)
+                .map(drop)
+                .map_err(|error| match error {
+                    store::Error::Unsupported(_) => special(),
+                    error => error.into(),
+                })
+        }
+        Some(_) => Err(special()),
+    }
+}
+
+pub(super) fn write_rev_index_configured(repo: Option<&Repository>) -> Result<bool, Error> {
+    Ok(repo
+        .map(|repo| repo.config_bool("pack.writeReverseIndex"))
+        .transpose()?
+        .flatten()
+        .unwrap_or(true))
+}
+
+pub(super) fn mtime_u32(seconds: i64) -> u32 {
+    seconds.clamp(0, i64::from(u32::MAX)) as u32
+}
+
+pub(super) fn parse_cruft_expiration(value: &str) -> Result<Option<u32>, Error> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(boxed)?;
+    let now_seconds = i64::try_from(now.as_secs()).map_err(boxed)?;
+    Ok(match Expiry::parse(value, now_seconds)? {
+        Expiry::Never => None,
+        Expiry::All => Some(u32::MAX),
+        Expiry::Before(seconds) => Some(mtime_u32(seconds)),
+    })
+}
+
+/// Expire cruft candidates whose mtime is `<= cutoff` unless transitively
+/// reachable from a kept (`mtime > cutoff`) cruft candidate; rescued objects
+/// have their mtime bumped to `cutoff` to match Git's cruft semantics.
+pub(super) fn filter_cruft_by_expiration(
+    hash: HashKind,
+    reader: &mut ReadSession<&ObjectDatabase>,
+    mtimes: &mut BTreeMap<Oid, u32>,
+    cutoff: u32,
+) -> Result<(), Error> {
+    let mut kept = BTreeSet::new();
+    let mut worklist = Vec::new();
+    for (&oid, &ts) in mtimes.iter() {
+        if ts > cutoff {
+            kept.insert(oid);
+            worklist.push(oid);
+        }
+    }
+    let mut edges = 0usize;
+    while let Some(oid) = worklist.pop() {
+        let object = reader.read(oid)?;
+        for (target, _) in links(hash, &object).map_err(boxed)? {
+            edges += 1;
+            if edges > super::MAX_EDGES {
+                return Err(store::Error::Limit("cruft reachability links").into());
+            }
+            if mtimes.contains_key(&target) && kept.insert(target) {
+                if let Some(ts) = mtimes.get_mut(&target)
+                    && *ts < cutoff
+                {
+                    *ts = cutoff;
+                }
+                worklist.push(target);
+            }
+        }
+    }
+    mtimes.retain(|oid, _| kept.contains(oid));
+    Ok(())
+}
+
+fn normalize_pack_name(name: &[u8]) -> Vec<u8> {
+    let stem = name
+        .strip_suffix(b".pack")
+        .or_else(|| name.strip_suffix(b".idx"))
+        .unwrap_or(name);
+    [stem, b".idx"].concat()
+}
+
+fn midx_layer_filename(hex: &[u8]) -> Vec<u8> {
+    [b"multi-pack-index-".as_slice(), hex, b".midx"].concat()
+}
+
+fn midx_bitmap_filename(hex: &[u8]) -> Vec<u8> {
+    [b"multi-pack-index-".as_slice(), hex, b".bitmap"].concat()
+}
+
+fn parse_layer_oid(hash: HashKind, hex: &[u8]) -> Result<Oid, Error> {
+    let id =
+        ObjectId::from_hex(hex).map_err(|_| store::Error::Malformed("multi-pack-index hash"))?;
+    if id.kind() != hash {
+        return Err(store::Error::Malformed("multi-pack-index hash").into());
+    }
+    Ok(id.oid())
+}
+
+fn read_chain_hexes(midx_dir: &Anchor, hash: HashKind) -> Result<Vec<Vec<u8>>, Error> {
+    let Some(chain) = store::read_optional(midx_dir, MIDX_CHAIN, 96 * (hash.byte_len() * 2 + 1))?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut hexes = Vec::new();
+    for line in chain
+        .strip_suffix(b"\n")
+        .unwrap_or(&chain)
+        .split(|&b| b == b'\n')
+    {
+        if line.is_empty() {
+            return Err(store::Error::Malformed("multi-pack-index chain").into());
+        }
+        parse_layer_oid(hash, line)?;
+        hexes.push(line.to_vec());
+    }
+    Ok(hexes)
+}
+
+type CruftSelection = (BTreeSet<Oid>, Option<BTreeMap<Oid, u32>>);
+type ChainSnapshot = (Option<crate::fsx::Meta>, Vec<Vec<u8>>, Vec<midx::Midx>);
+
+fn read_existing_chain(midx_dir: &Anchor, hash: HashKind) -> Result<ChainSnapshot, Error> {
+    let meta = midx_dir.lstat(MIDX_CHAIN)?;
+    if meta.is_none() {
+        return Ok((None, Vec::new(), Vec::new()));
+    }
+    let hexes = read_chain_hexes(midx_dir, hash)?;
+    let mut remaining = store::odb::PACK_INDEX_LIMIT;
+    let mut packs_left = 96usize;
+    let mut layers = Vec::with_capacity(hexes.len());
+    for hex in &hexes {
+        let expected = parse_layer_oid(hash, hex)?;
+        let name = midx_layer_filename(hex);
+        let data = store::read_optional(midx_dir, &name, remaining)?
+            .ok_or(store::Error::Malformed("missing multi-pack-index layer"))?;
+        if !data.ends_with(expected.as_bytes()) {
+            return Err(store::Error::Checksum("multi-pack-index chain").into());
+        }
+        remaining -= data.len();
+        let layer = midx::Midx::parse(hash, data, packs_left)?;
+        packs_left = packs_left.saturating_sub(layer.pack_names().len());
+        layers.push(layer);
+    }
+    Ok((meta, hexes, layers))
+}
+
+fn unlink_layer_files(midx_dir: &Anchor, hex: &[u8]) -> Result<(), Error> {
+    for name in [midx_layer_filename(hex), midx_bitmap_filename(hex)] {
+        if midx_dir.lstat(&name)?.is_some() {
+            let _ = midx_dir.unlink(&name);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn publish_sidecar_at(dir: &Anchor, name: &[u8], bytes: &[u8]) -> Result<(), Error> {
+    let mut lock = LockFile::acquire_at(dir, name)?;
+    if let Some(existing) = store::read_optional(dir, name, store::odb::PACK_INDEX_LIMIT)?
+        && existing == bytes
+    {
+        return Ok(());
+    }
+    lock.write_all(bytes)?;
+    lock.sync_content()?;
+    lock.publish_replacing_readonly()
+}
+
 fn ingest(stage: &Quarantine<'_>, input: impl Read) -> Result<(), Error> {
     let mut file = stage.create_pack().map_err(boxed)?;
     if io::copy(&mut input.take(MAX_STREAM_PACK + 1), &mut file)? > MAX_STREAM_PACK {
@@ -1024,17 +1715,45 @@ fn open(path: &Path) -> Result<File, Error> {
     Ok(dir.open_read(name)?.0)
 }
 
-fn publish_pair(pack: &Path, index: &Path, data: impl Read, bytes: &[u8]) -> Result<(), Error> {
+fn publish_pack_files(
+    pack: &Path,
+    index: &Path,
+    data: impl Read,
+    bytes: &[u8],
+    mtimes: Option<(&Path, &[u8])>,
+    reverse: Option<(&Path, &[u8])>,
+) -> Result<(), Error> {
     let (pack_dir, pack_name) = explicit(pack)?;
     let (idx_dir, idx_name) = explicit(index)?;
-    publish_pair_at((&pack_dir, pack_name), (&idx_dir, idx_name), data, bytes)
+    let mtimes_at = mtimes
+        .map(|(path, content)| {
+            let (dir, name) = explicit(path)?;
+            Ok::<_, Error>((dir, name, content))
+        })
+        .transpose()?;
+    let rev_at = reverse
+        .map(|(path, content)| {
+            let (dir, name) = explicit(path)?;
+            Ok::<_, Error>((dir, name, content))
+        })
+        .transpose()?;
+    publish_pack_files_at(
+        (&pack_dir, pack_name),
+        (&idx_dir, idx_name),
+        data,
+        bytes,
+        mtimes_at.as_ref().map(|(d, n, c)| (d, *n, *c)),
+        rev_at.as_ref().map(|(d, n, c)| (d, *n, *c)),
+    )
 }
 
-fn publish_pair_at(
+fn publish_pack_files_at(
     (pack_dir, pack_name): (&Anchor, &[u8]),
     (idx_dir, idx_name): (&Anchor, &[u8]),
     mut data: impl Read,
     bytes: &[u8],
+    mtimes: Option<(&Anchor, &[u8], &[u8])>,
+    reverse: Option<(&Anchor, &[u8], &[u8])>,
 ) -> Result<(), Error> {
     if pack_dir.id()? == idx_dir.id()? && pack_name.eq_ignore_ascii_case(idx_name) {
         return Err(Error::UnsupportedCapability(
@@ -1076,6 +1795,14 @@ fn publish_pair_at(
                 return Err(changed("existing pack"));
             }
         }
+    }
+    if let Some((dir, name, content)) = mtimes {
+        failpoint("pack-plumbing.before-mtimes")?;
+        publish_sidecar_at(dir, name, content)?;
+    }
+    if let Some((dir, name, content)) = reverse {
+        failpoint("pack-plumbing.before-rev")?;
+        publish_sidecar_at(dir, name, content)?;
     }
     check_file(idx_dir, idx_name, old_index)?;
     failpoint("pack-plumbing.before-index")?;

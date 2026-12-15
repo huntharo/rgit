@@ -14,6 +14,7 @@ use crate::{
 
 use super::{
     Reachable, Storage, boxed,
+    pack_plumbing::{mtime_u32, parse_cruft_expiration},
     pack_refs::pack_refs,
     repack::{Inputs, PackStrategy, RepackOptions},
 };
@@ -32,6 +33,10 @@ pub struct GcOptions<'a> {
     pub aggressive: bool,
     pub prune: Prune<'a>,
     pub keep_largest_pack: bool,
+    /// Override `gc.cruftPacks` (`Some(true)` for `--cruft`, `Some(false)` for `--no-cruft`).
+    pub cruft: Option<bool>,
+    /// Explicit `--cruft-expiration=<approxidate>` override for cruft GC.
+    pub cruft_expiration: Option<&'a str>,
 }
 
 impl Repository {
@@ -95,6 +100,19 @@ pub(super) fn gc(
     };
     let graph = repo.config_bool("gc.writeCommitGraph")?.unwrap_or(true);
     let bitmap = repo.config_bool("repack.writeBitmaps")?.unwrap_or(true);
+    let use_cruft = match options.cruft {
+        Some(flag) => flag,
+        None => repo.config_bool("gc.cruftPacks")?.unwrap_or(false),
+    };
+    let cruft_cutoff = if use_cruft {
+        if let Some(expr) = options.cruft_expiration {
+            parse_cruft_expiration(expr)?
+        } else {
+            cutoff.map(|(seconds, _)| mtime_u32(seconds))
+        }
+    } else {
+        None
+    };
     let input = match auto_input {
         Some(input) => input,
         None => Inputs::read_visiting(storage, &mut observe)?,
@@ -111,52 +129,90 @@ pub(super) fn gc(
         graph && shallow.is_empty(),
         packed,
     )?;
-    let expired: BTreeSet<_> = input
-        .loose
-        .iter()
-        .filter_map(|(&id, meta)| cutoff.filter(|&cutoff| meta.mtime < cutoff).map(|_| id))
-        .collect();
-    let mut selected = input.packed_ids.clone();
-    // Like C Git's gc, keep objects that only an alternate holds external.
-    selected.extend(
-        reachable
-            .links
-            .keys()
-            .filter(|id| input.packed_ids.contains(id) || input.loose.contains_key(id))
-            .copied(),
-    );
-    // Preserve reachability if a concurrent writer names an expired object
-    // after the snapshot. Every removed loose name has a durable packed copy.
-    selected.extend(expired.iter().copied());
-    let keep = if options.keep_largest_pack {
-        input.largest_pack().map(|(name, rows)| {
-            selected.retain(|id| !rows.contains_key(id));
-            name
-        })
-    } else {
-        None
-    };
 
     guard.confirm_ownership()?;
     failpoint("maintenance.gc-before-repack")?;
-    input.run(
-        storage,
-        RepackOptions {
-            all: true,
-            delete: true,
-            write_midx: true,
-            write_bitmap: bitmap && storage.db.alternate_count() == 0,
-            local: true,
-        },
-        &selected,
-        PackStrategy {
-            keep: keep.as_deref(),
-            aggressive: options.aggressive,
-            known_links: Some(&reachable.links),
-            ..PackStrategy::default()
-        },
-        |id| reachable.links.contains_key(&id) || expired.contains(&id),
-    )?;
+    if use_cruft {
+        let mut reachable_selected: BTreeSet<_> = reachable
+            .links
+            .keys()
+            .filter(|id| input.packed_ids.contains(id) || input.loose.contains_key(id))
+            .copied()
+            .collect();
+        let keep = if options.keep_largest_pack {
+            input.largest_pack().map(|(name, rows)| {
+                reachable_selected.retain(|id| !rows.contains_key(id));
+                name
+            })
+        } else {
+            None
+        };
+        input.run_cruft(
+            storage,
+            RepackOptions {
+                all: true,
+                delete: true,
+                write_midx: true,
+                write_bitmap: bitmap && storage.db.alternate_count() == 0,
+                local: true,
+                write_rev_index: None,
+            },
+            &reachable_selected,
+            cruft_cutoff,
+            PackStrategy {
+                keep: keep.as_deref(),
+                aggressive: options.aggressive,
+                known_links: Some(&reachable.links),
+                ..PackStrategy::default()
+            },
+            true,
+        )?;
+    } else {
+        let expired: BTreeSet<_> = input
+            .loose
+            .iter()
+            .filter_map(|(&id, meta)| cutoff.filter(|&cutoff| meta.mtime < cutoff).map(|_| id))
+            .collect();
+        let mut selected = input.non_cruft_packed_ids();
+        // Like C Git's gc, keep objects that only an alternate holds external.
+        selected.extend(
+            reachable
+                .links
+                .keys()
+                .filter(|id| input.packed_ids.contains(id) || input.loose.contains_key(id))
+                .copied(),
+        );
+        // Preserve reachability if a concurrent writer names an expired object
+        // after the snapshot. Every removed loose name has a durable packed copy.
+        selected.extend(expired.iter().copied());
+        let keep = if options.keep_largest_pack {
+            input.largest_pack().map(|(name, rows)| {
+                selected.retain(|id| !rows.contains_key(id));
+                name
+            })
+        } else {
+            None
+        };
+        input.run(
+            storage,
+            RepackOptions {
+                all: true,
+                delete: true,
+                write_midx: true,
+                write_bitmap: bitmap && storage.db.alternate_count() == 0,
+                local: true,
+                write_rev_index: None,
+            },
+            &selected,
+            PackStrategy {
+                keep: keep.as_deref(),
+                aggressive: options.aggressive,
+                known_links: Some(&reachable.links),
+                ..PackStrategy::default()
+            },
+            |id| reachable.links.contains_key(&id) || expired.contains(&id),
+        )?;
+    }
     failpoint("maintenance.gc-after-repack")?;
     guard.confirm_ownership()?;
     repo.expire_maintenance_reflogs(&reflogs)?;

@@ -402,6 +402,7 @@ impl Repository {
         };
         if inventory_complete && !options.connectivity_only {
             reader.verify_reverse_indexes(|error| report.error(1, error.into()));
+            reader.verify_mtimes_files(|error| report.error(1, error.into()));
         }
         let pre_scanned = verify_packs && inventory_complete;
         if pre_scanned {
@@ -782,6 +783,10 @@ impl Repository {
             .objects
             .lstat(b"pack/multi-pack-index")
             .is_ok_and(|meta| meta.is_some())
+            || storage
+                .objects
+                .lstat(b"pack/multi-pack-index.d/multi-pack-index-chain")
+                .is_ok_and(|meta| meta.is_some())
         {
             report.auxiliary.push("multi-pack-index");
         }

@@ -1706,6 +1706,22 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         }
     }
 
+    /// Check optional `.mtimes` sidecars for each pack in the opened catalog.
+    pub(crate) fn verify_mtimes_files(&self, mut report: impl FnMut(Error)) {
+        if let Some(Some(catalog)) = &self.catalog {
+            for slot in &catalog.slots {
+                if let Err(error) = pack::verify_mtimes_with_index(
+                    &catalog.pack_dir,
+                    &slot.idx_name,
+                    catalog.hash,
+                    slot.index.as_deref(),
+                ) {
+                    report(error);
+                }
+            }
+        }
+    }
+
     pub(crate) fn rebuilt_indexes(&self) -> impl Iterator<Item = &[u8]> {
         self.catalog
             .iter()
@@ -2143,16 +2159,14 @@ impl Catalog {
         }
         super::bump_pack_catalog_opens();
         let pack_dir = objects.sub(b"pack")?;
-        let chain = read_optional(
-            &pack_dir,
-            b"multi-pack-index.d/multi-pack-index-chain",
-            PACK_LIMIT * (hash.byte_len() * 2 + 1),
-        )?;
         let mut midx = Vec::new();
-        if let Some(chain) = chain {
-            if !use_midx {
-                return Err(Error::Unsupported("incremental multi-pack-index"));
-            }
+        if use_midx
+            && let Some(chain) = read_optional(
+                &pack_dir,
+                b"multi-pack-index.d/multi-pack-index-chain",
+                PACK_LIMIT * (hash.byte_len() * 2 + 1),
+            )?
+        {
             let mut remaining = PACK_INDEX_LIMIT;
             let mut packs = PACK_LIMIT;
             for hex in chain

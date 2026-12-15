@@ -8,8 +8,8 @@ use clap::{Args, Subcommand};
 use rgit_core::{
     Error, Repository,
     maintenance::pack_plumbing::{
-        MidxWriteOptions, PackOptions, VerifiedRecord, index_pack_file_with_limit,
-        verify_index_pack, verify_pack_file,
+        MidxCompactOptions, MidxWriteOptions, PackOptions, VerifiedRecord,
+        index_pack_file_with_options, verify_index_pack, verify_pack_file,
     },
     rev_list::MissingAction,
     store::{self, HashKind},
@@ -70,7 +70,7 @@ pub(crate) struct IndexPack {
     verify: bool,
     #[arg(long, group = "verification", conflicts_with_all = ["stdin", "output", "strict"])]
     verify_stat_only: bool,
-    #[arg(long, requires = "verification", conflicts_with = "no_rev_index")]
+    #[arg(long, conflicts_with = "no_rev_index")]
     rev_index: bool,
     #[arg(long)]
     no_rev_index: bool,
@@ -105,7 +105,7 @@ pub(crate) struct UnpackObjects {
 
 #[derive(Args)]
 pub(crate) struct PackObjects {
-    #[arg(long, requires = "stdout", conflicts_with_all = ["revs", "all", "incremental", "stdin_packs", "filter", "missing"])]
+    #[arg(long, conflicts_with_all = ["revs", "all", "incremental", "stdin_packs", "filter", "missing"])]
     cruft: bool,
     #[arg(long, allow_negative_numbers = true)]
     depth: Option<i32>,
@@ -154,6 +154,8 @@ struct PackSelection {
     filter: Vec<String>,
     #[arg(long, requires = "revs")]
     missing: Option<String>,
+    #[arg(long, value_name = "time", requires = "cruft")]
+    cruft_expiration: Option<String>,
 }
 
 #[derive(Args)]
@@ -178,6 +180,7 @@ struct PackEncoding {
 #[derive(Subcommand)]
 pub(crate) enum MultiPackIndex {
     Write(Box<MidxWrite>),
+    Compact(Box<MidxCompact>),
     Verify,
 }
 
@@ -188,9 +191,45 @@ pub(crate) struct MidxWrite {
     bitmap: bool,
     #[arg(long, overrides_with = "bitmap")]
     no_bitmap: bool,
+    /// Append a new incremental MIDX layer under `multi-pack-index.d/`.
+    #[arg(long, overrides_with = "no_incremental")]
+    incremental: bool,
+    #[arg(long, overrides_with = "incremental")]
+    no_incremental: bool,
     /// Pack whose objects win duplicate selection and lead the bitmap order.
     #[arg(long, value_name = "pack")]
     preferred_pack: Option<std::ffi::OsString>,
+    /// Accepted for compatibility; rgit reports no progress.
+    #[arg(long = "progress", overrides_with = "_no_progress")]
+    _progress: bool,
+    #[arg(long = "no-progress")]
+    _no_progress: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct MidxCompact {
+    /// Compact incremental layers (accepted for C Git parity).
+    #[arg(long, overrides_with = "no_incremental")]
+    incremental: bool,
+    #[arg(long, overrides_with = "incremental")]
+    no_incremental: bool,
+    /// Also write a reachability bitmap for the compacted layer.
+    #[arg(long, overrides_with = "no_bitmap")]
+    bitmap: bool,
+    #[arg(long, overrides_with = "bitmap")]
+    no_bitmap: bool,
+    /// First layer hash in the chain range to compact (inclusive).
+    #[arg(long, value_name = "hash")]
+    incremental_from: Option<String>,
+    /// Last layer hash in the chain range to compact (inclusive).
+    #[arg(long, value_name = "hash")]
+    incremental_to: Option<String>,
+    /// Pack whose objects win duplicate selection within the compacted layer.
+    #[arg(long, value_name = "pack")]
+    preferred_pack: Option<std::ffi::OsString>,
+    /// Positional `<from> <to>` layer hashes (C Git syntax).
+    #[arg(value_name = "hash", num_args = 0..=2)]
+    range: Vec<String>,
     /// Accepted for compatibility; rgit reports no progress.
     #[arg(long = "progress", overrides_with = "_no_progress")]
     _progress: bool,
@@ -231,18 +270,26 @@ pub(crate) fn run(
             let limit = index_version(&args.index_version)?;
             let pack = args.pack.as_ref().map(|path| directory.join(path));
             let index = args.output.as_ref().map(|path| directory.join(path));
+            let reverse = resolve_write_rev_index(
+                repo.as_ref(),
+                directory,
+                overrides,
+                args.rev_index,
+                args.no_rev_index,
+            )?;
             if args.stdin {
                 let index = match &pack {
                     Some(pack) => Some(output_index(pack, index)?),
                     None => index,
                 };
-                let id = repository()?.index_pack_stream_with_limit(
+                let id = repository()?.index_pack_stream_with_options(
                     crate::runner::stdin(),
                     pack.as_deref(),
                     index.as_deref(),
                     args.strict,
                     args.fix_thin,
                     limit,
+                    reverse,
                 )?;
                 writeln!(out, "pack\t{id}")?;
             } else {
@@ -254,28 +301,6 @@ pub(crate) fn run(
                     let hash = repo
                         .as_ref()
                         .map_or(HashKind::Sha1, Repository::object_hash);
-                    let reverse = if args.rev_index || args.no_rev_index {
-                        args.rev_index
-                    } else {
-                        let settings = match &repo {
-                            Some(repo) => repo.config_stack(directory, None, true, overrides)?,
-                            None => {
-                                store::config_stack::load(directory, None, None, true, overrides)?
-                            }
-                        };
-                        settings
-                            .iter()
-                            .rev()
-                            .map(|setting| &setting.entry)
-                            .find(|e| {
-                                e.section.as_ref() == b"pack"
-                                    && e.subsection.is_none()
-                                    && e.name == b"writereverseindex"
-                            })
-                            .map(|e| e.boolean())
-                            .transpose()?
-                            .unwrap_or(true)
-                    };
                     let records = verify_index_pack(&pack, hash, reverse)?;
                     if args.verify_stat_only {
                         report_records(records, false, out)?;
@@ -286,7 +311,14 @@ pub(crate) fn run(
                 writeln!(
                     out,
                     "{}",
-                    index_pack_file_with_limit(repo.as_ref(), &pack, &index, args.strict, limit)?
+                    index_pack_file_with_options(
+                        repo.as_ref(),
+                        &pack,
+                        &index,
+                        args.strict,
+                        limit,
+                        reverse,
+                    )?
                 )?;
             }
         }
@@ -317,11 +349,15 @@ pub(crate) fn run(
                     })
                     .transpose()?,
             };
+            let write_rev_index =
+                resolve_write_rev_index(Some(repo), directory, overrides, false, false)?;
             let pack = repo.pack_objects(
                 crate::runner::stdin(),
                 PackOptions {
                     compression,
                     cruft: args.cruft,
+                    cruft_expiration: args.selection.cruft_expiration.clone(),
+                    write_rev_index: Some(write_rev_index),
                     depth: args.depth.map(|depth| depth.max(0) as u32),
                     window: args.window,
                     revisions: args.revs,
@@ -366,21 +402,92 @@ pub(crate) fn run(
                     .as_ref()
                     .map(|name| crate::os_bytes(name).map(|name| name.to_vec()))
                     .transpose()?;
-                let written = repository()?.write_multi_pack_index_with(&MidxWriteOptions {
+                let opts = MidxWriteOptions {
                     bitmap: args.bitmap && !args.no_bitmap,
                     preferred_pack,
-                })?;
-                if args.bitmap && !written {
+                };
+                let written = if args.incremental && !args.no_incremental {
+                    repository()?.write_multi_pack_index_incremental(&opts)?
+                } else {
+                    repository()?.write_multi_pack_index_with(&opts)?
+                };
+                if args.bitmap && !args.no_bitmap && !written {
                     diagnostic!(
                         "warning: no reachability bitmap written; the packs do not contain \
                          every object reachable from the refs"
                     );
                 }
             }
+            MultiPackIndex::Compact(args) => {
+                if args.no_incremental {
+                    return Err(
+                        "multi-pack-index compact requires an incremental MIDX chain".into(),
+                    );
+                }
+                let (from, to) = match (
+                    &args.incremental_from,
+                    &args.incremental_to,
+                    args.range.as_slice(),
+                ) {
+                    (Some(from), Some(to), []) => {
+                        (from.as_bytes().to_vec(), to.as_bytes().to_vec())
+                    }
+                    (None, None, [from, to]) => (from.as_bytes().to_vec(), to.as_bytes().to_vec()),
+                    _ => {
+                        return Err(
+                            "multi-pack-index compact requires --incremental-from=<hash> \
+                             --incremental-to=<hash> or <from> <to>"
+                                .into(),
+                        );
+                    }
+                };
+                let preferred_pack = args
+                    .preferred_pack
+                    .as_ref()
+                    .map(|name| crate::os_bytes(name).map(|name| name.to_vec()))
+                    .transpose()?;
+                let written = repository()?.compact_multi_pack_index(&MidxCompactOptions {
+                    from,
+                    to,
+                    bitmap: args.bitmap && !args.no_bitmap,
+                    preferred_pack,
+                })?;
+                if args.bitmap && !args.no_bitmap && !written {
+                    diagnostic!("warning: no reachability bitmap written for compacted MIDX layer");
+                }
+            }
             MultiPackIndex::Verify => repository()?.verify_multi_pack_index()?,
         },
     }
     Ok(Some(0))
+}
+
+fn resolve_write_rev_index(
+    repo: Option<&Repository>,
+    directory: &Path,
+    overrides: &[std::ffi::OsString],
+    rev_index: bool,
+    no_rev_index: bool,
+) -> Result<bool> {
+    if rev_index || no_rev_index {
+        return Ok(rev_index);
+    }
+    let settings = match repo {
+        Some(repo) => repo.config_stack(directory, None, true, overrides)?,
+        None => store::config_stack::load(directory, None, None, true, overrides)?,
+    };
+    Ok(settings
+        .iter()
+        .rev()
+        .map(|setting| &setting.entry)
+        .find(|e| {
+            e.section.as_ref() == b"pack"
+                && e.subsection.is_none()
+                && e.name == b"writereverseindex"
+        })
+        .map(|e| e.boolean())
+        .transpose()?
+        .unwrap_or(true))
 }
 
 fn output_index(pack: &Path, index: Option<PathBuf>) -> Result<PathBuf> {
