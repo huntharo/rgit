@@ -932,12 +932,14 @@ impl Repository {
             }
         }
         let need_ignore = !config.tracked_only || selection.lenient.iter().any(|&flag| flag);
-        metadata.prescan(wt, pathspecs, &tracked, config.tracked_only, need_ignore)?;
+        let listings =
+            metadata.prescan(wt, pathspecs, &tracked, config.tracked_only, need_ignore)?;
 
         // Expand pathspecs into tracked paths to refresh and new paths.
         let mut selected: BTreeSet<Vec<u8>> = BTreeSet::new();
         let mut fresh: BTreeSet<Vec<u8>> = BTreeSet::new();
         let mut expander = Expander {
+            listings,
             snapshot: &metadata,
             wt,
             state: &state,
@@ -998,7 +1000,18 @@ impl Repository {
             .chain(fresh.iter().map(|path| (path.as_slice(), false)))
             .collect();
         crate::store::count_work(|work| work.add_candidates += candidates.len());
+        // The CLI installs a thread-local launcher even when the complete
+        // configuration (including command overrides) defines no drivers.
+        // A named filter is then a pass-through. Actual drivers, including
+        // required filters, must remain on the launcher's thread.
+        let no_drivers = candidates.len() >= PARALLEL_ADD_THRESHOLD
+            && crate::filter::enabled()
+            && !crate::filter::checkout_config(&self.inner)?
+                .entries()
+                .iter()
+                .any(|entry| entry.section.as_ref() == b"filter");
         let verify_ctx = VerifyContext {
+            no_drivers,
             repo: self,
             anchors,
             state: &state,
@@ -1015,7 +1028,7 @@ impl Repository {
         let allow_parallel = candidates.len() >= PARALLEL_ADD_THRESHOLD
             && !failpoint_active
             && !config.intent_to_add
-            && !crate::filter::enabled();
+            && (!crate::filter::enabled() || no_drivers);
         let workers = if allow_parallel {
             std::thread::available_parallelism()
                 .map_or(1, std::num::NonZeroUsize::get)
@@ -1024,6 +1037,26 @@ impl Repository {
             1
         };
         if workers > 1 {
+            #[cfg(target_os = "macos")]
+            if !config.renormalize && !config.resolved && config.chmod.is_none() {
+                let mut inspection =
+                    crate::status::apfs::Inspection::new(self, wt, anchors.git, state.modified);
+                inspection.preload(
+                    state
+                        .entries
+                        .iter()
+                        .filter(|entry| {
+                            verify_ctx.stat_policy.candidate(entry)
+                                && selected.contains(&entry.path)
+                        })
+                        .map(|entry| split_parent_leaf(&entry.path).0),
+                    workers,
+                );
+                *verify_ctx
+                    .apfs_guard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(inspection);
+            }
             let chunks = partition_by_directory(&candidates, workers);
             if chunks.len() > 1 {
                 observe_io("add-parallel-workers", chunks.len());
@@ -1488,7 +1521,7 @@ fn check_spelling(
             }
         }
     }
-    if !config.ignorecase {
+    if !config.ignorecase || new.is_empty() {
         return Ok(());
     }
     let mut spellings: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
@@ -1532,6 +1565,7 @@ fn check_spelling(
 
 /// Shared read-only context passed to candidate verification workers.
 struct VerifyContext<'a> {
+    no_drivers: bool,
     repo: &'a Repository,
     anchors: &'a AddAnchors<'a>,
     state: &'a IndexState,
@@ -1955,7 +1989,8 @@ fn verify_candidates_chunk(
         } else {
             attributes = ctx.metadata.attributes(path)?;
             let attr = attributes.get(b"filter".as_slice());
-            if !crate::filter::enabled()
+            if !ctx.no_drivers
+                && !crate::filter::enabled()
                 && matches!(attr, Some(Attribute::Set | Attribute::Value(_)))
             {
                 return Err(refuse(AddRefusal::Conversion {
@@ -1965,7 +2000,7 @@ fn verify_candidates_chunk(
             }
             Conversion::new(config.conversion, &attributes)?
         };
-        let has_filter = attributes.contains_key(b"filter".as_slice());
+        let has_filter = !ctx.no_drivers && attributes.contains_key(b"filter".as_slice());
 
         if let Some(entry) = candidate
             && !has_filter
@@ -2231,7 +2266,7 @@ fn verify_candidates_chunk(
             ));
             continue;
         }
-        let data = read_buf.clone();
+        let data = std::mem::take(&mut read_buf);
         let clean_out = crate::filter::clean(
             &ctx.repo.inner,
             attributes.get(b"filter".as_slice()),
@@ -2403,7 +2438,10 @@ impl TrackedPathBloom {
     }
 }
 
+type Listings = HashMap<Vec<u8>, Vec<(Vec<u8>, Kind)>>;
+
 struct Expander<'a> {
+    listings: Listings,
     snapshot: &'a MetadataSnapshot,
     wt: &'a Anchor,
     state: &'a IndexState,
@@ -2687,7 +2725,11 @@ impl Expander<'_> {
         let mut pending = vec![spec.to_vec()];
         while let Some(directory) = pending.pop() {
             self.snapshot.check(&directory, true)?;
-            for (name, kind) in self.wt.read_dir_types(&directory)? {
+            let entries = match self.listings.remove(&directory) {
+                Some(entries) => entries,
+                None => self.wt.read_dir_types(&directory)?,
+            };
+            for (name, kind) in entries {
                 if directory.is_empty() && name == b".git" {
                     continue;
                 }
@@ -2738,7 +2780,7 @@ impl Expander<'_> {
                             }
                         }
                         crate::inspection::validate_path(&path)?;
-                        if has_git_marker(self.wt, &path)? {
+                        if !self.listings.contains_key(&path) && has_git_marker(self.wt, &path)? {
                             if self.selects(&path)? {
                                 self.fresh.insert(path);
                             }
@@ -3251,12 +3293,48 @@ impl MetadataSnapshot {
         tracked: &BTreeMap<Vec<u8>, Tracked>,
         tracked_only: bool,
         need_ignore: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<Listings, Error> {
         let mut dirs = WorktreeDirs::new(wt);
         let mut checked: HashMap<Vec<u8>, bool> = HashMap::new();
         self.read_directory_in(wt, b"", need_ignore)?;
         checked.insert(Vec::new(), true);
         let mut seen = 0usize;
+        let mut listings = Listings::new();
+        // The full add already enumerates every directory for metadata.
+        // Reuse a bounded prefix of these listings for expansion. Read each
+        // directory and metadata through the same held, no-follow handle.
+        let whole = !tracked_only && matches!(pathspecs, [root] if root.is_empty());
+        if whole {
+            let mut pending = vec![Vec::new()];
+            let mut budget = 8 * 1024 * 1024usize;
+            while let Some(directory) = pending.pop() {
+                let handle = dirs.get_held(&directory)?;
+                checked.insert(directory.clone(), true);
+                if !directory.is_empty() && has_git_marker(&handle, b"")? {
+                    self.read_directory_in(&handle, &directory, need_ignore)?;
+                    continue;
+                }
+                let entries = handle.read_dir_types(b"")?;
+                seen += entries.len();
+                if seen > 1_000_000 {
+                    return Err(Error::UnsupportedCapability(
+                        "worktree metadata preflight entry limit",
+                    ));
+                }
+                self.read_listed_directory(&handle, &directory, &entries)?;
+                let mut bytes = directory.len() + 128;
+                for (name, kind) in &entries {
+                    bytes += name.len() + 48;
+                    if *kind == Kind::Dir && !(directory.is_empty() && name == b".git") {
+                        pending.push(join(&directory, name));
+                    }
+                }
+                if bytes <= budget {
+                    budget -= bytes;
+                    listings.insert(directory, entries);
+                }
+            }
+        }
         for spec in pathspecs {
             if !self.read_ancestors_cached(&mut dirs, &mut checked, spec, true, need_ignore)? {
                 continue;
@@ -3271,7 +3349,8 @@ impl MetadataSnapshot {
             {
                 self.read_ancestors_cached(&mut dirs, &mut checked, path, false, need_ignore)?;
             }
-            if tracked_only
+            if whole
+                || tracked_only
                 || !spec.is_empty()
                     && !matches!(lstat_absent(wt, spec)?, Some(meta) if meta.kind == Kind::Dir)
             {
@@ -3305,7 +3384,7 @@ impl MetadataSnapshot {
                 }
             }
         }
-        Ok(())
+        Ok(listings)
     }
 
     /// Read the leading directories of `path` (and `path` itself when

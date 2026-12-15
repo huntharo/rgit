@@ -35,6 +35,7 @@ mod audit_parity_layout;
 mod audit_parity_local;
 mod audit_policy_matrix;
 mod bisect_filters_branch_base;
+mod blame_rename_parity;
 mod boundary_policy_matrix_audit;
 mod cgit_disk_lock_interop;
 mod checkout_index_refs_geometric;

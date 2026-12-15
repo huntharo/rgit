@@ -208,7 +208,7 @@ impl<W: Write> PackWriter<W> {
         {
             self.write_record(id, record.bytes())?;
         } else {
-            let mut bytes = Vec::with_capacity(record.bytes().len());
+            let mut bytes = Vec::with_capacity(48);
             // OFS distances are relative to this output, and peers
             // without ofs-delta must receive a base ID instead.
             if self.offset_deltas {
@@ -218,8 +218,7 @@ impl<W: Write> PackWriter<W> {
                 object_header(&mut bytes, 7, record.size);
                 bytes.extend_from_slice(base.as_bytes());
             }
-            bytes.extend_from_slice(record.data());
-            self.write_record(id, &bytes)?;
+            self.write_parts(id, &bytes, record.data())?;
         }
         Ok(Some(depth + 1))
     }
@@ -346,14 +345,26 @@ impl<W: Write> PackWriter<W> {
     }
 
     fn write_record(&mut self, id: Oid, record: &[u8]) -> Result<(), Error> {
+        self.write_parts(id, &[], record)
+    }
+
+    // Rebased delta headers are small. Stream the original compressed
+    // payload without copying it into a second record-sized allocation.
+    fn write_parts(&mut self, id: Oid, header: &[u8], record: &[u8]) -> Result<(), Error> {
         let end = self
             .offset
-            .checked_add(record.len() as u64)
+            .checked_add(header.len() as u64)
+            .and_then(|n| n.checked_add(record.len() as u64))
             .filter(|&end| end <= self.limit)
             .ok_or(crate::store::Error::Limit("pack size"))?;
+        let mut crc = crc32fast::Hasher::new();
+        if !header.is_empty() {
+            crc.update(header);
+            self.output.write_all(header)?;
+        }
+        crc.update(record);
         self.output.write_all(record)?;
-        self.entries
-            .insert(id, (self.offset, crc32fast::hash(record)));
+        self.entries.insert(id, (self.offset, crc.finalize()));
         self.offset = end;
         Ok(())
     }

@@ -8,7 +8,7 @@ use std::{
 };
 
 use rgit_kernel::tree::TreeMode;
-use similar::{Algorithm, DiffOp, capture_diff_slices};
+use similar::DiffOp;
 
 use crate::{
     BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
@@ -504,6 +504,15 @@ impl Repository {
                 return Err(Error::UnsupportedCapability("blame text conversion"));
             }
         }
+        let rename_limit = match self.config_cow("diff.renamelimit") {
+            None => 1000,
+            Some(raw) => match crate::store::config_query::parse_integer(&raw) {
+                Ok(0) => usize::MAX,
+                Ok(n) if n < 0 => 1000,
+                Ok(n) => usize::try_from(n).unwrap_or(usize::MAX),
+                Err(_) => return Err(Error::UnsupportedCapability("diff.renameLimit")),
+            },
+        };
         let common = self.common_anchor()?;
         let limits = GraphLimits::default();
         let shallow = self.history_boundaries(&common, limits)?;
@@ -944,8 +953,14 @@ impl Repository {
                 let candidate = match parent_file {
                     Some(entry) => Some((source.path.clone(), regular_file(entry)?)),
                     None => {
-                        let candidates =
-                            rename_candidates(&mut objects, tree, previous.tree, hash)?;
+                        let candidates = rename_candidates(
+                            &mut objects,
+                            tree,
+                            previous.tree,
+                            hash,
+                            file.id,
+                            rename_limit,
+                        )?;
                         renamed_file(&mut objects, &file, candidates, &mut byte_count)?
                     }
                 };
@@ -1389,11 +1404,17 @@ fn rename_candidates(
     child: ObjectId,
     parent: ObjectId,
     hash: crate::store::HashKind,
+    target: ObjectId,
+    limit: usize,
 ) -> Result<Vec<crate::IndexEntry>, Error> {
     if child == parent {
         return Ok(Vec::new());
     }
     let mut candidates = Vec::new();
+    // Even after exhausting the similarity budget, scan names and IDs
+    // for exact matches. Keep only the first in bytewise path order.
+    let mut exact: Option<crate::IndexEntry> = None;
+    let mut oversized = false;
     let mut pending = vec![(Vec::new(), Some(child), parent)];
     while let Some((dir, child_tree, parent_tree)) = pending.pop() {
         if child_tree == Some(parent_tree) {
@@ -1429,7 +1450,7 @@ fn rename_candidates(
                     .get(entry.name)
                     .is_none_or(|&(mode, _)| mode == TreeMode::Tree)
             {
-                candidates.push(crate::IndexEntry {
+                let candidate = crate::IndexEntry {
                     path: full,
                     id: parent_id,
                     mode: if entry.mode == TreeMode::Executable {
@@ -1441,9 +1462,24 @@ fn rename_candidates(
                     assume_unchanged: false,
                     skip_worktree: false,
                     intent_to_add: false,
-                });
+                };
+                if parent_id == target {
+                    if exact.as_ref().is_none_or(|old| candidate.path < old.path) {
+                        exact = Some(candidate);
+                    }
+                } else if !oversized && exact.is_none() {
+                    if candidates.len() == limit {
+                        oversized = true;
+                        candidates.clear();
+                    } else {
+                        candidates.push(candidate);
+                    }
+                }
             }
         }
+    }
+    if let Some(entry) = exact {
+        return Ok(vec![entry]);
     }
     candidates.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(candidates)
@@ -1457,9 +1493,6 @@ fn renamed_file(
 ) -> Result<Option<(Vec<u8>, ObjectId)>, Error> {
     if let Some(entry) = candidates.iter().find(|entry| entry.id == file.id) {
         return Ok(Some((entry.path.clone(), entry.id)));
-    }
-    if candidates.len() > 128 {
-        return Err(Error::UnsupportedHistory("blame rename candidate limit"));
     }
     let mut best = None;
     let mut score = 0usize;
@@ -1524,7 +1557,38 @@ fn read_file(
 /// changes ends where Git's compacted diff ends it. Insertions slide on the
 /// new side and deletions on the old side; both keep the alignment minimal.
 fn slide_down(mapping: &mut [Option<usize>], old: &[Cow<'_, [u8]>], new: &[Cow<'_, [u8]>]) {
-    // A new line `start` is unmatched and the next matched line repeats it.
+    fn compact(mapping: &mut [Option<usize>], keys: &[Cow<'_, [u8]>]) {
+        coalesce(mapping, keys);
+        // Keep the start of the current gap. Advancing the other end
+        // once per line avoids rescanning a long run of equal lines.
+        let mut start = 0;
+        for end in 0..mapping.len() {
+            if mapping[end].is_none() {
+                continue;
+            }
+            if start < end && keys[start] == keys[end] {
+                mapping[start] = mapping[end].take();
+            } else {
+                start = end;
+            }
+            start += 1;
+        }
+    }
+    compact(mapping, new);
+    let mut owner = vec![None; old.len()];
+    for (line, parent) in mapping.iter().enumerate() {
+        if let Some(parent) = parent {
+            owner[*parent] = Some(line);
+        }
+    }
+    compact(&mut owner, old);
+    for (parent, line) in owner.iter().enumerate() {
+        if let Some(line) = line {
+            mapping[*line] = Some(parent);
+        }
+    }
+    // Keep a repeated heading with its block when both possible
+    // insertion boundaries follow a blank separator.
     let mut start = 0;
     while start < mapping.len() {
         if mapping[start].is_some() {
@@ -1535,39 +1599,171 @@ fn slide_down(mapping: &mut [Option<usize>], old: &[Cow<'_, [u8]>], new: &[Cow<'
         while end < mapping.len() && mapping[end].is_none() {
             end += 1;
         }
-        if end < mapping.len() && new[start] == new[end] {
-            mapping[start] = mapping[end].take();
-            start += 1;
-        } else {
-            start = end;
+        if start >= 2
+            && end < mapping.len()
+            && mapping[start - 1].map(|k| k + 1) == mapping[end]
+            && new[start - 1] == new[end - 1]
+            && !new[start - 1].trim_ascii().is_empty()
+            && new[start - 2].trim_ascii().is_empty()
+            && new[end - 2].trim_ascii().is_empty()
+        {
+            mapping[end - 1] = mapping[start - 1].take();
+        }
+        start = end;
+    }
+}
+
+/// Git's zero-context line comparison leaves complete matching tail
+/// blocks outside hunk compaction. Keep the block's first (possibly
+/// partial) line in the comparison. This matters for repeated separators.
+fn fixed_tail(old: &File, new: &File) -> usize {
+    let blocks = old
+        .data
+        .rchunks_exact(1024)
+        .zip(new.data.rchunks_exact(1024))
+        .take_while(|(a, b)| a == b)
+        .count();
+    let boundary = new.data.len() - blocks * 1024;
+    new.lines.len() - new.lines.partition_point(|l| l.start <= boundary)
+}
+
+/// Find the crossing of the two shortest edit frontiers. Each diagonal
+/// holds the furthest old-line coordinate reached at this edit distance.
+/// Visit deletions first, reversing diagonal order on the return walk.
+fn crossing(old: &[usize], new: &[usize]) -> Result<(usize, usize), Error> {
+    let (n, m) = (old.len(), new.len());
+    let (mut front, mut back) = (vec![None; n + m + 3], vec![None; n + m + 3]);
+    for depth in 0..=(n + m).div_ceil(2) {
+        for reverse in [false, true] {
+            let (here, other) = if reverse {
+                (&mut back, &front)
+            } else {
+                (&mut front, &back)
+            };
+            // Inserts and deletes cannot exceed their respective file lengths.
+            let lo = depth.saturating_sub(n);
+            let hi = depth.min(m);
+            for step in lo..=hi {
+                let inserts = if reverse { hi - (step - lo) } else { step };
+                let slot = m + 1 + depth - 2 * inserts;
+                let mut x = if depth == 0 {
+                    0
+                } else {
+                    let delete = here[slot - 1].map(|x: usize| x + 1);
+                    let Some(x) = delete.max(here[slot + 1]) else {
+                        continue;
+                    };
+                    x
+                };
+                let Some(mut y) = (x + m + 1).checked_sub(slot) else {
+                    continue;
+                };
+                if x > n || y > m {
+                    continue;
+                }
+                while x < n
+                    && y < m
+                    && if reverse {
+                        old[n - 1 - x] == new[m - 1 - y]
+                    } else {
+                        old[x] == new[y]
+                    }
+                {
+                    x += 1;
+                    y += 1;
+                }
+                here[slot] = Some(x);
+                let opposite = n + m + 2 - slot;
+                if (n + m) % 2 != usize::from(reverse)
+                    && other[opposite].is_some_and(|end| end + x >= n)
+                {
+                    return Ok(if reverse { (n - x, m - y) } else { (x, y) });
+                }
+            }
         }
     }
-    // An old line is unmatched before a matched old line with equal content.
-    let mut owner = vec![None; old.len()];
-    for (line, parent) in mapping.iter().enumerate() {
-        if let Some(parent) = parent {
-            owner[*parent] = Some(line);
-        }
+    Err(store_corrupt("Blame alignment has no crossing"))
+}
+
+/// Remove lines with no possible partner before the Myers walk. Keep
+/// original line numbers so excluded lines remain part of each edit.
+fn match_middle(
+    old: &[Cow<'_, [u8]>],
+    new: &[Cow<'_, [u8]>],
+    front: usize,
+    back: usize,
+    mapping: &mut [Option<usize>],
+) -> Result<(), Error> {
+    if front + back == old.len().min(new.len()) {
+        return Ok(());
     }
+    let mut ids = HashMap::new();
+    for line in old.iter().chain(new) {
+        let next = ids.len();
+        ids.entry(line.as_ref()).or_insert(next);
+    }
+    let a: Vec<_> = old.iter().map(|l| ids[l.as_ref()]).collect();
+    let b: Vec<_> = new.iter().map(|l| ids[l.as_ref()]).collect();
+    let candidates = |lines: &[usize], others: &[usize]| {
+        let available: HashSet<_> = others.iter().copied().collect();
+        (front..lines.len() - back)
+            .filter(|&i| available.contains(&lines[i]))
+            .collect::<Vec<_>>()
+    };
+    let left = candidates(&a, &b);
+    let right = candidates(&b, &a);
+    let x: Vec<_> = left.iter().map(|&i| a[i]).collect();
+    let y: Vec<_> = right.iter().map(|&i| b[i]).collect();
+    let mut stack = vec![(0..x.len(), 0..y.len())];
+    while let Some((mut u, mut v)) = stack.pop() {
+        while !u.is_empty() && !v.is_empty() && x[u.start] == y[v.start] {
+            mapping[right[v.start]] = Some(left[u.start]);
+            u.start += 1;
+            v.start += 1;
+        }
+        while !u.is_empty() && !v.is_empty() && x[u.end - 1] == y[v.end - 1] {
+            u.end -= 1;
+            v.end -= 1;
+            mapping[right[v.end]] = Some(left[u.end]);
+        }
+        if u.is_empty() || v.is_empty() {
+            continue;
+        }
+        let (p, q) = crossing(&x[u.clone()], &y[v.clone()])?;
+        if (p, q) == (0, 0) || (p, q) == (u.len(), v.len()) {
+            return Err(store_corrupt("Blame alignment made no progress"));
+        }
+        let (i, j) = (u.start + p, v.start + q);
+        stack.push((i..u.end, j..v.end));
+        stack.push((u.start..i, v.start..j));
+    }
+    Ok(())
+}
+
+/// Coalesce adjacent edits if their entire intervening run can move to
+/// the other edge of the gap. Each run and each gap is visited once.
+fn coalesce(mapping: &mut [Option<usize>], lines: &[Cow<'_, [u8]>]) {
     let mut start = 0;
-    while start < owner.len() {
-        if owner[start].is_some() {
+    while start < mapping.len() {
+        if mapping[start].is_some() {
             start += 1;
             continue;
         }
         let mut end = start;
-        while end < owner.len() && owner[end].is_none() {
-            end += 1;
+        while end < mapping.len() && mapping[end].is_none() {
+            end += 1
         }
-        if end < owner.len() && old[start] == old[end] {
-            if let Some(line) = owner[end].take() {
-                mapping[line] = Some(start);
-                owner[start] = Some(line);
-            }
-            start += 1;
-        } else {
-            start = end;
+        let mut prior = start;
+        while prior > 0
+            && mapping[prior - 1].is_some()
+            && lines[prior - 1] == lines[end - start + prior - 1]
+        {
+            prior -= 1;
         }
+        if prior < start && prior > 0 && mapping[prior - 1].is_none() {
+            mapping[prior..end].rotate_left(start - prior);
+        }
+        start = end;
     }
 }
 
@@ -1581,13 +1777,15 @@ fn line_matches(
     let new_keys = new.keys(whitespace);
     let (a, b) = (old_keys.len(), new_keys.len());
     let mut mapping = vec![None; b];
-    let common = a.min(b);
+    let fixed = fixed_tail(old, new);
+    let common = a.min(b) - fixed;
     let front = (0..common)
         .take_while(|&i| old_keys[i] == new_keys[i])
         .count();
-    let back = (0..common - front)
-        .take_while(|&i| old_keys[a - i - 1] == new_keys[b - i - 1])
-        .count();
+    let back = fixed
+        + (fixed..a.min(b) - front)
+            .take_while(|&i| old_keys[a - i - 1] == new_keys[b - i - 1])
+            .count();
     for (i, slot) in mapping[..front].iter_mut().enumerate() {
         *slot = Some(i);
     }
@@ -1622,33 +1820,9 @@ fn line_matches(
         slide_down(&mut mapping, &old_keys, &new_keys);
         return Ok(mapping);
     }
-    // Align the reversed middle so equal-cost choices keep later old lines,
-    // deleting before inserting as Git's line diff does.
-    let old: Vec<&[u8]> = old_keys[front..a - back]
-        .iter()
-        .rev()
-        .map(AsRef::as_ref)
-        .collect();
-    let new: Vec<&[u8]> = new_keys[front..b - back]
-        .iter()
-        .rev()
-        .map(AsRef::as_ref)
-        .collect();
-    let (old_len, new_len) = (old.len(), new.len());
-    for op in capture_diff_slices(Algorithm::Myers, &old, &new) {
-        if let DiffOp::Equal {
-            old_index,
-            new_index,
-            len,
-        } = op
-        {
-            for offset in 0..len {
-                mapping[front + new_len - 1 - (new_index + offset)] =
-                    Some(front + old_len - 1 - (old_index + offset));
-            }
-        }
-    }
-    slide_down(&mut mapping, &old_keys, &new_keys);
+    match_middle(&old_keys, &new_keys, front, back, &mut mapping)?;
+    let mapping_head = &mut mapping[..b - fixed];
+    slide_down(mapping_head, &old_keys[..a - fixed], &new_keys[..b - fixed]);
     Ok(mapping)
 }
 
@@ -1672,6 +1846,54 @@ mod tests {
             .args(args)
             .output()?;
         assert!(output.status.success(), "{args:?}: {output:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_lines_preserve_a_longest_common_subsequence() -> Result<(), Error> {
+        // Exhaust every pair of binary strings up to five lines. Use a
+        // quadratic DP oracle independent of the bidirectional search.
+        let mut files = Vec::new();
+        for bits in 1u32..64 {
+            let mut data = Vec::new();
+            for i in 0..bits.ilog2() {
+                if bits & (1 << i) != 0 {
+                    data.push(b'x');
+                }
+                data.push(b'\n');
+            }
+            files.push(File::new(
+                ObjectId::empty_tree(crate::store::HashKind::Sha1),
+                data,
+            )?);
+        }
+        for a in &files {
+            for b in &files {
+                let mut lengths = [[0; 6]; 6];
+                for i in 0..a.lines.len() {
+                    for j in 0..b.lines.len() {
+                        lengths[i + 1][j + 1] = if a.line(i) == b.line(j) {
+                            lengths[i][j] + 1
+                        } else {
+                            lengths[i + 1][j].max(lengths[i][j + 1])
+                        };
+                    }
+                }
+                let matches = line_matches(a, b, false, DiffAlgorithm::Myers)?;
+                let mut next = 0;
+                assert_eq!(
+                    matches.iter().flatten().count(),
+                    lengths[a.lines.len()][b.lines.len()]
+                );
+                for (j, i) in matches.iter().enumerate() {
+                    if let Some(i) = i {
+                        assert!(*i >= next);
+                        assert_eq!(a.line(*i), b.line(j));
+                        next = *i + 1;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

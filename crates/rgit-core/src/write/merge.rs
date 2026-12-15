@@ -24,7 +24,8 @@ use super::{
     refs::{create_ref_dirs, format_signature},
     sparse_checkout::{SparsePaths, SparseWorking},
     switch::{
-        Checkout, IndexSnapshot, Leaf, Tree, encode_index, entry, indexed_gitlinks, validate_names,
+        Checkout, IndexSnapshot, Leaf, Tree, TreeSnapshot, encode_index, entry, indexed_gitlinks,
+        validate_names,
     },
 };
 
@@ -507,9 +508,32 @@ impl Repository {
                 candidates.push((id, name));
             }
         }
+        // A single pair of tips supplies both ancestry answers and the
+        // bases for three-way planning. Do not traverse the DAG three times.
+        if let [(id, _)] = candidates.as_slice() {
+            history.merge_bases = Some(
+                if old == *id
+                    || !self.is_shallow()?
+                        && crate::graph::commit_parents(
+                            &read_commit(&history.db, *id)?.data,
+                            self.object_hash(),
+                        )?
+                        .contains(&old.into())
+                {
+                    // For a direct fast-forward the parent edge alone proves
+                    // the unique best base. Never cross a declared shallow cut.
+                    vec![old.into()]
+                } else {
+                    self.integration_bases(old.into(), (*id).into())?
+                },
+            );
+        }
         let mut remaining = Vec::new();
         for &(id, name) in &candidates {
-            if history.is_ancestor(id, old)? {
+            if match &history.merge_bases {
+                Some(bases) => bases == &[ObjectId::from(id)],
+                None => history.is_ancestor(id, old)?,
+            } {
                 continue;
             }
             let mut redundant = false;
@@ -540,7 +564,14 @@ impl Repository {
         let ours_strategy = settings.strategy == MergeStrategy::Ours;
         if settings.strategy == MergeStrategy::Resolve {
             history.rename_threshold = Some(0);
-            if self.integration_bases(old.into(), first.into())?.len() > 1 {
+            if history.merge_bases.as_ref().map_or_else(
+                || {
+                    self.integration_bases(old.into(), first.into())
+                        .map(|bases| bases.len())
+                },
+                |bases| Ok(bases.len()),
+            )? > 1
+            {
                 return Err(Error::UnsupportedHistory(
                     "resolve with multiple merge bases",
                 ));
@@ -562,8 +593,13 @@ impl Repository {
                 "strategy requires a single merge head",
             ));
         }
-        let fast_forward =
-            remaining.len() == 1 && !no_ff && !ours_strategy && history.is_ancestor(old, first)?;
+        let fast_forward = remaining.len() == 1
+            && !no_ff
+            && !ours_strategy
+            && match &history.merge_bases {
+                Some(bases) => bases == &[ObjectId::from(old)],
+                None => history.is_ancestor(old, first)?,
+            };
         if !fast_forward && ff_only {
             return Err(Error::UnsupportedHistory("merge is not a fast-forward"));
         }
@@ -1418,6 +1454,7 @@ struct History<'a> {
     signer: Option<crate::signing::Signer<'a>>,
     trailer_config: Option<crate::trailers::Config>,
     sequence: Option<&'a dyn Runner>,
+    merge_bases: Option<Vec<ObjectId>>,
     // These choices apply only to initial planning. A stopped merge already
     // records the merged tree and can resume through normal conflict recovery.
     merge_signoff: bool,
@@ -1823,6 +1860,7 @@ impl<'a> History<'a> {
             trailer_config: None,
             sequence: None,
             merge_signoff: false,
+            merge_bases: None,
             stop_before_commit: false,
             allow_unrelated: false,
             rename_threshold: None,
@@ -1912,11 +1950,22 @@ impl<'a> History<'a> {
         )
     }
 
-    fn base(&self, left: Oid, right: Oid) -> Result<(Tree, Vec<u8>, Blobs), Error> {
-        let bases = self.repo.integration_bases(left.into(), right.into())?;
+    fn base(
+        &self,
+        left: Oid,
+        right: Oid,
+        reader: &mut crate::store::odb::ReadSession<&ObjectDatabase>,
+        ours: &TreeSnapshot,
+    ) -> Result<(Tree, Vec<u8>, Blobs), Error> {
+        let bases = match &self.merge_bases {
+            Some(bases) => bases.clone(),
+            None => self.repo.integration_bases(left.into(), right.into())?,
+        };
         match bases.as_slice() {
             [base] => Ok((
-                self.local.tree(Some(base.oid()))?,
+                self.local
+                    .snapshot_tree(reader, base.oid(), Some(ours))?
+                    .leaves,
                 abbrev(base.oid())?,
                 Blobs::new(),
             )),
@@ -2278,10 +2327,19 @@ impl<'a> History<'a> {
     fn prepare(&self, state: &State) -> Result<Prepared, Error> {
         self.local.check_head(&state.head(), Some(state.current))?;
         let snapshot = IndexSnapshot::read(&self.local.git)?;
-        let ours = self.base_tree(state)?;
+        let db = self.local.store.object_database().map_err(boxed)?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
+        let current = if state.kind == HistoryKind::Merge {
+            self.local.snapshot_tree(&mut reader, state.current, None)?
+        } else {
+            let mut current = TreeSnapshot::default();
+            current.leaves = self.base_tree(state)?;
+            current
+        };
+        let ours = &current.leaves;
         let staged = self.indexed(&snapshot)?;
         let carry = state.fast_forward && !state.squash;
-        if !carry && staged != ours {
+        if !carry && &staged != ours {
             return Err(WorkflowError::ChangedPath(b"index".to_vec()).into());
         }
         let target = match state.control() {
@@ -2323,7 +2381,7 @@ impl<'a> History<'a> {
                 let mut request = self.request.clone();
                 request.message = state.message.clone();
                 (
-                    self.octopus_plan(state, &ours, &state.todo, &state.label)?,
+                    self.octopus_plan(state, ours, &state.todo, &state.label)?,
                     Some(request),
                     state.todo.clone(),
                 )
@@ -2351,13 +2409,17 @@ impl<'a> History<'a> {
                 }
                 let joined_label = labels.join(&b' ');
                 (
-                    self.octopus_plan(state, &ours, &heads, &joined_label)?,
+                    self.octopus_plan(state, ours, &heads, &joined_label)?,
                     Some(request),
                     heads,
                 )
             } else if moving {
                 (
-                    IntegrationPlan::clean(self.local.tree(Some(target))?),
+                    IntegrationPlan::clean(
+                        self.local
+                            .snapshot_tree(&mut reader, target, Some(&current))?
+                            .leaves,
+                    ),
                     if state.replaying_root() && !reuse_pick {
                         let change = replay_change(&self.db, state.kind, target, state.mainline)?;
                         Some(self.replay_request(state, change)?)
@@ -2400,7 +2462,7 @@ impl<'a> History<'a> {
                     )
                 };
                 let (base, base_label, mut pending) = if !merge_heads.is_empty() {
-                    self.base(state.current, target)?
+                    self.base(state.current, target, &mut reader, &current)?
                 } else {
                     let label = if state.kind == HistoryKind::Revert {
                         replay_label(&self.db, HistoryKind::CherryPick, target)?
@@ -2413,12 +2475,19 @@ impl<'a> History<'a> {
                     };
                     (self.local.tree(base)?, label, Blobs::new())
                 };
-                let mut theirs = self.local.tree(theirs)?;
+                let mut theirs = match theirs {
+                    Some(id) => {
+                        self.local
+                            .snapshot_tree(&mut reader, id, Some(&current))?
+                            .leaves
+                    }
+                    None => Tree::new(),
+                };
                 if state.rebase.fix_whitespace {
                     self.fix_whitespace(target, &base, &mut theirs, &mut pending)?;
                 }
                 let (base, theirs) = if let Some(prefix) = &self.subtree {
-                    align_subtree(prefix, &ours, base, theirs)
+                    align_subtree(prefix, ours, base, theirs)
                 } else if !state.rebase.subtree.is_empty() && merge_heads.is_empty() {
                     let prefix = &state.rebase.subtree;
                     let shift = |tree: Tree| -> Tree {
@@ -2440,7 +2509,7 @@ impl<'a> History<'a> {
                 let mut plan = IntegrationPlan::build(
                     self,
                     &base,
-                    &ours,
+                    ours,
                     &theirs,
                     (&base_label, &theirs_label),
                     (!pending.is_empty()).then_some(&pending),
@@ -2460,12 +2529,17 @@ impl<'a> History<'a> {
                 }
                 (plan, Some(request), merge_heads)
             };
-        let mut paths = changed_paths(&ours, &plan.worktree);
+        let mut paths = changed_paths(ours, &plan.worktree);
+        let planned_trees = if state.kind == HistoryKind::Merge && !state.fast_forward {
+            Some(current.plan_result(self.local.hash(), &plan.worktree, &paths)?)
+        } else {
+            None
+        };
         // Only the index carries unrelated staged changes. The checkout
         // delta, journal tree and published commit stay HEAD -> target.
-        let overlay = if carry && staged != ours {
+        let overlay = if carry && &staged != ours {
             Some(IntegrationPlan::clean(fast_forward_index(
-                &ours,
+                ours,
                 staged,
                 &plan.worktree,
                 &paths,
@@ -2512,12 +2586,12 @@ impl<'a> History<'a> {
         }
         let mut checkout =
             if carry && request.is_none() && plan.blobs.is_empty() && plan.stages.is_empty() {
-                Checkout::fast_forward(&self.local, wt, &ours, &plan.worktree, &paths, &self.db)
+                Checkout::fast_forward(&self.local, wt, ours, &plan.worktree, &paths, &self.db)
             } else {
                 Checkout::with_blobs(
                     &self.local,
                     Some(wt),
-                    checkout_source.as_ref().unwrap_or(&ours),
+                    checkout_source.as_ref().unwrap_or(ours),
                     &plan.worktree,
                     &paths,
                     true,
@@ -2541,15 +2615,16 @@ impl<'a> History<'a> {
                 error
             })?;
         if !carry {
-            let visible = self.worktree_projection(&ours)?;
+            let visible = self.worktree_projection(ours)?;
             checkout.require_clean_tree(
                 &self.local,
                 wt,
-                visible.as_ref().unwrap_or(&ours),
+                visible.as_ref().unwrap_or(ours),
                 &self.db,
             )?;
         }
         Ok(Prepared {
+            planned_trees,
             checkout,
             snapshot,
             bytes,
@@ -2665,6 +2740,7 @@ impl<'a> History<'a> {
     fn install(&self, state: &mut State, prepared: Prepared, starting: bool) -> Result<(), Error> {
         let wt = self.local.workdir()?;
         let Prepared {
+            planned_trees,
             checkout,
             snapshot,
             bytes,
@@ -2738,6 +2814,9 @@ impl<'a> History<'a> {
         // checkout and recovery tree are exactly the already walked target.
         let worktree = if state.fast_forward && request.is_none() && !conflict {
             tree_id(&self.db, target)?
+        } else if let Some(trees) = planned_trees {
+            self.repo.write_planned_trees(&self.local.common, &trees)?;
+            trees.root.oid()
         } else {
             self.write_tree(&plan.worktree)?
         };
@@ -3925,6 +4004,7 @@ impl Error {
 }
 
 struct Prepared {
+    planned_trees: Option<super::commit::TreePlan>,
     checkout: Checkout,
     snapshot: IndexSnapshot,
     bytes: Vec<u8>,
