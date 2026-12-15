@@ -1,0 +1,72 @@
+[
+  {
+    "id": "rgit",
+    "url": "https://github.com/huntharo/rgit.git",
+    "ref": "refs/heads/main",
+    "checkpoint_oid": "5e5778aa2bad61121fe166d7ced7d3f301937fa9",
+    "default_mode": "window",
+    "window_commits": 15,
+    "checkpoint_every": 5,
+    "notes": "Signed squash commits"
+  },
+  {
+    "id": "gitoxide",
+    "url": "https://github.com/GitoxideLabs/gitoxide.git",
+    "ref": "refs/heads/main",
+    "checkpoint_oid": "820cd82794ad127ddfda379f2f1646a0648270c4",
+    "default_mode": "window",
+    "window_commits": 15,
+    "checkpoint_every": 5,
+    "notes": "First-parent window including merged histories"
+  },
+  {
+    "id": "ripgrep",
+    "url": "https://github.com/BurntSushi/ripgrep.git",
+    "ref": "refs/heads/master",
+    "checkpoint_oid": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+    "default_mode": "window",
+    "window_commits": 15,
+    "checkpoint_every": 5,
+    "notes": "First-parent window including merged histories"
+  },
+  {
+    "id": "tokio",
+    "url": "https://github.com/tokio-rs/tokio.git",
+    "ref": "refs/heads/master",
+    "checkpoint_oid": "c0187b1b035d88c25f42d1fc3e60011791ad8196",
+    "default_mode": "window",
+    "window_commits": 15,
+    "checkpoint_every": 5,
+    "notes": "First-parent window including merged histories"
+  },
+  {
+    "id": "ruff",
+    "url": "https://github.com/astral-sh/ruff.git",
+    "ref": "refs/heads/main",
+    "checkpoint_oid": "43a9eff1194e1c59bca1fc09a2a02178f18d95c6",
+    "default_mode": "window",
+    "window_commits": 15,
+    "checkpoint_every": 5,
+    "notes": "First-parent window including merged histories"
+  },
+  {
+    "id": "cpython",
+    "url": "https://github.com/python/cpython.git",
+    "ref": "refs/heads/main",
+    "checkpoint_oid": "b65e6f78f77843018b29ebd4f790712d0259af75",
+    "default_mode": "window",
+    "window_commits": 15,
+    "checkpoint_every": 5,
+    "notes": "First-parent window including merged histories"
+  },
+  {
+    "id": "TypeScript",
+    "url": "https://github.com/microsoft/TypeScript.git",
+    "ref": "refs/heads/main",
+    "checkpoint_oid": "5b5c3cf247c8da59b67ab5c97e5265fa2990fe45",
+    "default_mode": "window",
+    "window_commits": 15,
+    "checkpoint_every": 5,
+    "notes": "First-parent window including merged histories"
+  }
+]
