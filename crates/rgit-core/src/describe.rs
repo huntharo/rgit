@@ -217,6 +217,20 @@ fn collect_tags(
     Ok(tags)
 }
 
+impl DescribeOptions<'_> {
+    pub fn conflict(&self, explicit_revision: bool) -> Option<&'static str> {
+        if self.long && self.abbrev == Some(0) {
+            Some("options '--long' and '--abbrev=0' cannot be used together")
+        } else if explicit_revision && self.dirty.is_some() {
+            Some("option '--dirty' and commit-ishes cannot be used together")
+        } else if explicit_revision && self.broken.is_some() {
+            Some("option '--broken' and commit-ishes cannot be used together")
+        } else {
+            None
+        }
+    }
+}
+
 impl Repository {
     pub fn describe(
         &self,
@@ -232,14 +246,8 @@ impl Repository {
         revision: Option<&BStr>,
         options: &DescribeOptions<'_>,
     ) -> Result<Option<Vec<u8>>, Error> {
-        if options.broken.is_some() && revision.is_some() {
-            return Err(Error::UnsupportedCapability("--broken with a commit-ish"));
-        }
-        if options.dirty.is_some() && revision.is_some() {
-            return Err(Error::UnsupportedCapability("--dirty with a commit-ish"));
-        }
-        if options.long && options.abbrev == Some(0) {
-            return Err(Error::UnsupportedCapability("--long with --abbrev=0"));
+        if let Some(message) = options.conflict(revision.is_some()) {
+            return Err(Error::UnsupportedCapability(message));
         }
         let id = self.commit_id(revision.unwrap_or(BStr::new(b"HEAD")))?;
         let tags = collect_tags(

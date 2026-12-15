@@ -392,7 +392,7 @@ signature contract.
 | `reflog delete [--dry-run] [--verbose] [--rewrite] [--updateref] <ref>@{<ordinal>}...` | Select by newest-first ordinal, independent of age. Uses the expiry publication protocol. Selectors apply sequentially. After an interruption check the retained log before repeating a selector because ordinals shift. |
 | `shortlog [-s\|--summary] [-n\|--numbered] [-e\|--email] [-c\|--committer] [--group=author\|committer\|trailer:<key>] [<revision>...]` | Group selected commits by canonical author, committer or trailer values. Multiple groups count each value once per commit. Revisions accept history ranges and default to HEAD. |
 | `reflog expire [--expire=<time>] [--expire-unreachable=<time>] [--all] [--stale-fix] [--dry-run] [--rewrite] [--updateref] [<ref>...]` | Apply age, reachability and connectivity policies to native reflogs. Files publish under the ref and log locks. Standalone reftable publishes the log and any changed direct ref in one stack-list replacement. |
-| `bundle create [--version=<n>] <file> <revisions>...`, `bundle verify [-q] <file>`, `bundle list-heads\|unbundle <file> [<refname>...]` | Exchange v2 SHA-1 and v3 SHA-1 or SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `A..B` and excluded commits spelled `^base`. Verification checks the declared object format, prerequisite commits, pack checksum, delta bases and object links. Unbundle installs objects through quarantine without updating refs. Ref operands filter the printed advertisements by their full names. |
+| `bundle create [--version=<n>] <file> <revisions>...`, `bundle verify [-q] <file>`, `bundle list-heads\|unbundle <file> [<refname>...]` | Exchange v2 SHA-1 and v3 SHA-1 or SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `--remotes` (including namespace patterns), `--glob=<pattern>`, `--exclude=<pattern>`, `--max-count=N`, `-N`, `A..B`, `--not` and `^base`. Verification checks the declared object format, prerequisite commits, pack checksum, delta bases and object links. Unbundle installs objects through quarantine without updating refs. Ref operands filter the printed advertisements by their full names. |
 | `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] [--worktree-attributes] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees, omitting `export-ignore` paths and expanding `export-subst` placeholders. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
 | `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
 
@@ -438,7 +438,7 @@ Blame and shortlog apply mailmap by default and accept `--mailmap` and
 `--no-mailmap`. Archive selects attributes from the exported tree and
 `info/attributes`. With `--worktree-attributes` it reads only worktree
 `.gitattributes` files and `info/attributes`, without falling back to the
-tree or index, as C Git does. `export-ignore` (set or any value) omits a file
+tree or index, as C Git does. `export-ignore` (set only) omits a file
 or a whole directory, including directory-only patterns; an explicit path
 under an ignored entry still counts as matched and contributes no members.
 `export-subst` (set only) expands `$Format:<format>$` in commit and tag
@@ -446,12 +446,14 @@ archives after conversion and smudging; the format runs to the next `$`, even
 across lines, and tree archives are not substituted. Supported placeholders
 are `%H %h %T %t %P %p`, author and committer `n e N E l L d D i I t s`,
 `%d %D %s %f %b %B %e %n %% %m %x<hh>`, the `+`, `-` and space modifiers,
-colors (expanded to nothing) and reflog selectors (empty). Mailmap
+the first `%(describe)` in the archive, colors (expanded to nothing) and reflog selectors (empty). Mailmap
 placeholders read the worktree `.mailmap` and `mailmap.*` configuration but
 not command-line `-c` overrides. Relative and human dates, signature,
-layout, `%(describe)`, `%(decorate)` and `%(trailers)` placeholders are
+layout, options to `%(describe)`, `%(decorate)` and `%(trailers)` placeholders are
 refused before any output; other spellings stay literal, as in C Git.
-ZIP uses raw DEFLATE or stored data, Unix entry modes, the commit ID as its comment, and UTC DOS and extended timestamps. ZIP stores gitlinks as empty directories.
+ZIP uses raw DEFLATE or stored data, Unix entry modes, the commit ID as its comment, and UTC DOS and extended timestamps. Tar and ZIP store gitlinks as empty directories. A prefix ending in a slash
+creates a directory. An explicit `./` is preserved. Other safe prefixes are prepended literally to member names.
+Worktree directory rules match gitlinks before prefixing.
 Archive and bundle output is buffered and bounded. Bundle creation selects
 v3 for SHA-256, `--version=3`, or a supported filter. Supported filters are
 `blob:none`, `blob:limit=<bytes>`, and `tree:0`. Filtered unbundle installs a
@@ -2372,7 +2374,7 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 
 | Command | Supported surface |
 | --- | --- |
-| `describe [<commit-ish>...]` | Annotated tags by default, `--tags` for lightweight tags, and `--all` for refs in other namespaces. Supports `--match`, `--exclude`, `--first-parent`, `--always`, `--exact-match`, `--long`, `--abbrev=<n>`, and `--dirty[=<mark>]` for the implicit HEAD. |
+| `describe [<commit-ish>...]` | Annotated tags by default, `--tags` for lightweight tags, and `--all` for refs in other namespaces. Supports `--match`, `--exclude`, `--first-parent`, `--always`, `--exact-match`, `--long`, `--abbrev=<n>`, and `--dirty[=<mark>]` or `--broken[=<mark>]` for the implicit HEAD. Explicit commits conflict with these marks outside `--contains`. Combining `--long` with `--abbrev=0` exits 128. |
 | `name-rev [--tags] [--refs=<pattern>] [--exclude=<pattern>] [--name-only] [--always] [--all\|--stdin\|<commit-ish>...]` | Name reachable commits and named objects. Prefer tag names and then distance. Prefer first-parent expressions for a chosen ref. Equidistant refs and overlapping merge paths can yield a different valid name from C Git. `--all` lists in rgit revision-walk order. Stdin annotation recognizes full hexadecimal object IDs. Unknown names print `undefined`. |
 | `check-mailmap [--stdin] [<contact>...]` | Apply repository-root `.mailmap`, `mailmap.blob`, and `mailmap.file`, in order. Bare repositories default to `HEAD:.mailmap` for the blob. |
 | `interpret-trailers [--trailer <key>[=:]<value>] [--where <position>] [--if-exists <action>] [--if-missing <action>] [--only-trailers] [--only-input] [--unfold] [--parse] [--in-place] [<file>...]` | Read or edit the final trailer block and preserve any patch after the divider. In-place edits use a lock and atomic rename. External trailer commands are refused. |

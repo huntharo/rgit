@@ -5,7 +5,7 @@
 //! `%s %f %b %B %e`, `%n %% %m %x<hh>`, the `+`, `-` and space modifiers,
 //! colors (expanded to nothing) and reflog selectors (empty in an archive).
 //! Placeholders that would need unsupported machinery (relative or human
-//! dates, signatures, layout, describe, trailers) are refused; spellings that
+//! dates, signatures, layout, describe options, trailers) are refused; spellings that
 //! are not placeholders stay literal.
 
 use crate::{
@@ -21,6 +21,7 @@ pub(super) struct Substitution<'a> {
     id: ObjectId,
     data: Vec<u8>,
     abbreviations: Option<Abbreviations>,
+    described: bool,
     decorations: Option<Vec<Vec<u8>>>,
     mailmap: Option<Mailmap>,
 }
@@ -36,6 +37,7 @@ impl<'a> Substitution<'a> {
             id,
             data,
             abbreviations: None,
+            described: false,
             decorations: None,
             mailmap: None,
         }
@@ -248,6 +250,21 @@ impl<'a> Substitution<'a> {
             [b'g', b'd' | b'D' | b's' | b'n' | b'N' | b'e' | b'E', ..] => 2,
             [b'G', ..] | [b'w' | b'<' | b'>', b'(', ..] | [b'>', b'<' | b'>', b'(', ..] => {
                 return Err(unsupported());
+            }
+            token if token.starts_with(b"(describe)") => {
+                // Git permits one describe expansion across the whole archive.
+                if self.described {
+                    return Ok(None);
+                }
+                self.described = true;
+                let revision = self.id.to_string();
+                if let Some(description) = self.repo.try_describe(
+                    Some(crate::BStr::new(revision.as_bytes())),
+                    &Default::default(),
+                )? {
+                    out.extend_from_slice(&description);
+                }
+                b"(describe)".len()
             }
             [b'(', rest @ ..]
                 if [b"describe".as_slice(), b"decorate", b"trailers"]
