@@ -895,10 +895,23 @@ fn add_refuses_paths_that_need_unsupported_conversion() -> Result {
     let temp = tempdir()?;
     let root = committed_repo(&temp)?;
     git(&root, &["config", "core.autocrlf", "true"])?;
-    fs::write(root.join("new.txt"), b"a\r\n")?;
+    let path = root.join("new.txt");
+    fs::write(&path, b"a\r\n")?;
+    let set_mtime = |mtime| {
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(mtime)
+    };
+    // Make the first entry non-racy regardless of when the index is published.
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+    set_mtime(past)?;
     add(&Repository::discover(&root)?, &[b"new.txt"])?;
     assert_eq!(git(&root, &["cat-file", "-p", ":new.txt"])?.stdout, b"a\n");
     fs::write(root.join(".gitattributes"), b"new.txt -text\n")?;
+    // Changing attributes alone leaves the file's cached stat valid. Force
+    // ordinary add to reconsider the same bytes under the new -text rule.
+    set_mtime(past + std::time::Duration::from_secs(2))?;
     add(&Repository::discover(&root)?, &[b"new.txt"])?;
     assert_eq!(
         git(&root, &["cat-file", "-p", ":new.txt"])?.stdout,
