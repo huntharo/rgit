@@ -8427,6 +8427,81 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/w42_plumbing_commands.rs::init_db_delegates_to_init_with_full_flag_parity"
     },
+    "REQ-PARITY-830": {
+      "statement": "Across all nine core.autocrlf and core.eol combinations, add, add -u, renormalization, checkout and ls-files --eol agree with C Git for ten attribute cases, twenty payloads and four initial index states.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/eol_encoding_fuzz_matrix.rs::lattice",
+      "test_callers": [
+        "lattice_false",
+        "lattice_input",
+        "lattice_true"
+      ]
+    },
+    "REQ-PARITY-831": {
+      "statement": "UTF-8 passthrough, empty files, BOM-only files and generic and explicit-endian UTF-16 and UTF-32 stage and project the same bytes as native Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/eol_encoding_fuzz_matrix.rs::utf_bom_and_empty_blobs"
+    },
+    "REQ-PARITY-832": {
+      "statement": "Missing or prohibited BOMs, truncated UTF-32 and surrogate scalars fail staging without creating an index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/eol_encoding_fuzz_matrix.rs::invalid_wide_inputs_leave_index_intact"
+    },
+    "REQ-PARITY-833": {
+      "statement": "Checkout preserves foreign multiword ident expansions and uses native line endings for unknown core.eol values. Explicit renormalization collapses single-line keywords.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/eol_encoding_fuzz_matrix.rs::foreign_ident_and_unknown_eol"
+    },
+    "REQ-PARITY-834": {
+      "statement": "Ordinary add honors core.safecrlf rejection, warning and disabled modes while explicit renormalization bypasses the round-trip check.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/eol_encoding_fuzz_matrix.rs::safecrlf_and_explicit_renormalization"
+    },
+    "REQ-PARITY-835": {
+      "statement": "A CRLF in an indexed binary blob does not protect new automatic text from normalization during diff or staging.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/eol_encoding_fuzz_matrix.rs::binary_index_does_not_protect_crlf"
+    },
+    "REQ-PARITY-836": {
+      "statement": "Worktree diff and ls-files --eol agree with Git on NUL offsets around 8000 and 8192, control byte thresholds, bare CR and trailing Ctrl-Z.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/eol_encoding_fuzz_matrix.rs::diff_nul_window_and_control_boundaries"
+    },
+    "REQ-PARITY-837": {
+      "statement": "Changing attributes while retaining their mtime leaves stat-clean worktree files unstaged until explicit renormalization under each core.autocrlf mode.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/eol_encoding_fuzz_matrix.rs::same_mtime_attribute_flip"
+    },
+    "REQ-PARITY-838": {
+      "statement": "Each core.autocrlf mode preserves converted worktree bytes through checkout, restore, stash, hard reset, apply, switch, rebase, cherry-pick, fast-forward merge and linked worktree creation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/eol_encoding_fuzz_matrix.rs::workflow",
+      "test_callers": [
+        "workflow_false",
+        "workflow_input",
+        "workflow_true"
+      ]
+    },
+    "REQ-PARITY-839": {
+      "statement": "Seventy-two reproducible path histories compare Git exit codes, staged OIDs and blob bytes, worktree bytes, porcelain status, patches and EOL reports after randomized edits, attribute changes, partial staging and restore.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/eol_encoding_fuzz_matrix.rs::fuzz",
+      "test_callers": [
+        "seeded_false",
+        "seeded_input",
+        "seeded_true"
+      ]
+    },
     "REQ-PERF-826": {
       "statement": "Unix stat matching follows C Git across device changes and rechecks inode changes.",
       "tier": "os_oracle",

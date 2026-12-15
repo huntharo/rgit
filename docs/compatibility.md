@@ -1156,35 +1156,52 @@ stack, including `-c`. `ls-files --eol` displays explicit conversion
 attributes before configuration defaults. Legacy `crlf`, `-crlf` and
 `crlf=input` apply when `text` has no recognized action. `-text`
 suppresses `eol` and only lowercase `lf` and `crlf` select an ending. Automatic classification
-preserves binary content and respects pre-existing CRLF blobs in the index.
+preserves binary content and respects pre-existing CRLF in indexed text.
+An indexed binary blob does not protect new text from normalization.
+Automatic conversion and `ls-files --eol` classify the entire file, including
+NUL, bare CR and control-byte density. A final Ctrl-Z is exempt. Ordinary
+worktree patches instead look for NUL in the first 8,000 bytes of each
+side unless `diff` or `-diff` overrides detection. The built-in `binary`
+macro sets `-diff` and `-text`.
+
+Unrecognized `core.eol` values use the native ending. After a change to
+`.gitattributes`, ordinary add and index checkout can skip files whose
+non-racy index stat data still matches. Use `add --renormalize` to reprocess tracked files,
+including previously indexed CRLF text, without a round-trip check.
+Stash saves canonical blobs and checks the original bytes before cleanup.
 `core.safecrlf=true` rejects an irreversible line-ending conversion during
 staging, and `warn` reports the change while staging it. Worktree diff uses the
 same warning for a changed file when `core.safecrlf` is unset, true or warn.
 
 Encoding names are matched case-insensitively. The supported names are
 `UTF-8`, `UTF-8-BOM`, `UTF-16`, `UTF-16LE`, `UTF-16BE`,
-`UTF-16LE-BOM` and `UTF-16BE-BOM`. UTF-16 requires a BOM for the
-generic or BOM-marked variants and checks byte order on explicit-endian
-variants. The generic UTF-16 output BOM follows the platform convention.
-Some C Git builds lack names for the explicit BOM aliases. Malformed UTF,
-incorrect BOMs, and other encodings are refused. The built-in encoding
-codec runs in Rust. Configured filter drivers use the existing trusted
-launcher and its required-driver policy.
+`UTF-16LE-BOM`, `UTF-16BE-BOM`, `UTF-32`, `UTF-32LE` and `UTF-32BE`.
+Plain UTF-8 passes bytes through, including any BOM. Empty input stays
+empty in both directions. For nonempty files, generic UTF-16 and UTF-32
+require a BOM and accept either byte order. Explicit LE and BE names forbid
+a BOM unless the name ends in `-BOM`. Generic output follows native byte
+order on Linux and big-endian order on macOS and Windows. C Git builds
+can vary with their iconv implementation, including support for explicit
+BOM aliases. Malformed wide input, incorrect BOMs and unsupported encoding
+names are refused. The built-in encoding codec runs in Rust. Configured
+filter drivers use the existing trusted launcher and its required-driver
+policy.
 
 A set `ident` (not `ident=<value>`) applies to text and binary content.
 Check-in replaces each `$Id:<value>$` whose value stays on one line with
 `$Id$`; an unterminated or multi-line candidate is kept. Checkout replaces
 `$Id$` and each single-line `$Id:<value>$` with `$Id: <blob> $`, naming the
 canonical blob with 40 hexadecimal digits for SHA-1 or 64 for SHA-256. The
-keyword step runs after decoding and before line-ending normalization on
-check-in, and after line-ending expansion and before encoding on checkout.
-A file whose blob holds a foreign expansion therefore reads as modified after
-checkout, as in C Git. Sparse checkout still refuses paths with any active
+exception is a foreign expansion such as `$Id: one two $`, which checkout
+preserves. The keyword step runs after decoding and before line-ending
+normalization on check-in, and after line-ending expansion and before
+encoding on checkout. Cleaning a preserved expansion can still differ
+from the indexed blob. Sparse checkout still refuses paths with any active
 built-in conversion, including `ident`. rgit status re-cleans content, so a
 worktree file whose expanded keyword changed length but collapses to the
 indexed blob is clean; C Git reports it modified from the size change alone.
-`checkout -- <paths>` from the index rewrites the file but keeps the entry's
-previous stat data, so C Git may report an expanded file as modified until a
+When `checkout -- <paths>` rewrites a file from the index, it keeps the
+entry's previous stat data. C Git may report an expanded file as modified until a
 command such as `reset --hard` rewrites the index.
 
 With a configured filter, check-in sends working-tree bytes to the clean

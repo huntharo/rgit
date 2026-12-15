@@ -1902,11 +1902,17 @@ fn checkout_attributes(
             check(bytes)?;
             input.insert(name.clone(), bytes);
         }
-        let after = after.as_ref().or_else(|| {
-            (!source.contains_key(&name))
-                .then_some(before.as_ref())
-                .flatten()
-        });
+        // A path-limited restore leaves the local attribute file in
+        // place. Use that file (or its index fallback) for the projection.
+        let after = if !paths.contains(&name) && source.get(&name) == target.get(&name) {
+            before.as_ref()
+        } else {
+            after.as_ref().or_else(|| {
+                (!source.contains_key(&name))
+                    .then_some(before.as_ref())
+                    .flatten()
+            })
+        };
         if let Some(bytes) = after {
             check(bytes)?;
             output.insert(name, bytes);
@@ -1988,7 +1994,8 @@ fn prepare_clean(
     let len = input.len() as u64;
     let filtered = filter::clean(&repo.store, rule.filter.as_ref(), path, &input)?;
     let decoded = rule.builtin.encoding.decode(filtered.unwrap_or(input))?;
-    let keep = rule.builtin.automatic_crlf(&decoded) && crate::conversion::has_crlf(&expected.data);
+    let keep = rule.builtin.automatic_crlf(&decoded)
+        && crate::conversion::index_preserves_crlf(&expected.data);
     let canonical = rule.builtin.clean(decoded, keep, false)?.0;
     if canonical != expected.data {
         return Err(WorkflowError::ChangedPath(path.to_vec()).into());

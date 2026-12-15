@@ -424,6 +424,51 @@ impl Capture {
         Ok(())
     }
 
+    // Normalize before comparing trees or selecting hunks. Keep the original
+    // bytes for the under-lock worktree check, never as extra stored objects.
+    fn normalize(
+        &mut self,
+        repo: &LocalRepository,
+        rules: &super::switch::Projection,
+        index: &Tree,
+        db: &crate::store::odb::ObjectDatabase,
+        original: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Result<(), Error> {
+        let mut reader = crate::store::odb::ReadSession::new(db);
+        for (path, leaf) in &mut self.tree {
+            if leaf.mode == 0o120000 {
+                continue;
+            }
+            let Some(raw) = self.blobs.get(&leaf.oid) else {
+                continue;
+            };
+            let rule = rules.for_path(path)?;
+            if !rule.builtin.active() {
+                continue;
+            }
+            let decoded = rule.builtin.encoding.decode(raw.clone())?;
+            let keep = match index.get(path) {
+                Some(old) if rule.builtin.automatic_crlf(&decoded) => {
+                    crate::conversion::index_preserves_crlf(&reader.read(old.oid)?.data)
+                }
+                _ => false,
+            };
+            let clean = rule.builtin.clean(decoded, keep, false)?.0;
+            if clean != *raw {
+                self.size = (self.size - raw.len()).saturating_add(clean.len());
+                if self.size > CONTENT_LIMIT {
+                    return Err(WorkflowError::Limit("stash data").into());
+                }
+                original.insert(path.clone(), raw.clone());
+                leaf.oid = hash_object(repo.hash(), ObjectKind::Blob, &clean)?.oid();
+                self.blobs.entry(leaf.oid).or_insert(clean);
+            }
+        }
+        let saved: BTreeSet<_> = self.tree.values().map(|leaf| leaf.oid).collect();
+        self.blobs.retain(|oid, _| saved.contains(oid));
+        Ok(())
+    }
+
     fn install(&self, repo: &LocalRepository) -> Result<(), Error> {
         let mut installs = crate::write::object::WriteReader::default();
         for data in self.blobs.values() {
@@ -608,13 +653,14 @@ impl LocalRepository {
             }
         }
         let mut working = Capture::new();
+        let mut untouched = Tree::new();
         for entry in entries.entries {
             let path = &entry.path;
             let leaf = index[path];
             if (entry.skip_worktree && visibility.skipped.contains(path))
                 || !selected.contains(path)
             {
-                working.tree.insert(entry.path, leaf);
+                untouched.insert(entry.path, leaf);
             } else {
                 working.add(self, wt, path, Some(leaf), trust_mode)?;
             }
@@ -652,6 +698,19 @@ impl LocalRepository {
                 return Err(Error::Other(Box::new(StashPathspecNoMatch(unmatched))));
             }
         }
+        let rules = super::switch::Projection::read(
+            self,
+            wt,
+            &index,
+            &index,
+            &selected,
+            (&db, None),
+            false,
+        )?;
+        let mut original = BTreeMap::new();
+        working.normalize(self, &rules, &index, &db, &mut original)?;
+        extra.normalize(self, &rules, &index, &db, &mut original)?;
+        working.tree.extend(untouched);
         let restrict = |tree: &Tree| -> Tree {
             tree.iter()
                 .filter(|(path, _)| selected.contains(*path))
@@ -813,7 +872,11 @@ impl LocalRepository {
                 &checked_source,
                 &visibility.skipped,
                 trust_mode,
-                remaining.as_ref().map(|_| &working.blobs),
+                |path, oid| {
+                    original
+                        .get(path)
+                        .or_else(|| remaining.as_ref().and_then(|_| working.blobs.get(oid)))
+                },
             )
         };
         extra.install(self)?;
@@ -1122,11 +1185,6 @@ impl LocalRepository {
         let saved = self.tree(Some(entry.id))?;
         let extra = self.tree(extra)?;
         let modified = changed_paths(&base, &saved);
-        let trust_mode = self
-            .store
-            .config()
-            .boolean(b"core", b"filemode")?
-            .unwrap_or(!cfg!(windows));
         let conflict_style = match self
             .store
             .config()
@@ -1350,15 +1408,13 @@ impl LocalRepository {
         lock.confirm_ownership()?;
         stack.confirm(self)?;
         for path in &paths {
-            if !visible_source.contains_key(path) && wt.lstat(path)?.is_some() {
-                return Err(WorkflowError::ChangedPath(path.clone()).into());
-            }
-            if let Some(&leaf) = visible_source.get(path)
-                && !check_content(wt, path, leaf, &mut reader, trust_mode)?
-            {
+            if visible_source.contains_key(path) != wt.lstat(path)?.is_some() {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
             }
         }
+        // The clean checkout plan checks raw bytes against its preflight
+        // observation, including files whose projection differs from the blob.
+        plan.confirm(wt)?;
         plan.apply(wt, None)?;
         let finish = || {
             failpoint("stash.after-apply")?;
@@ -1553,14 +1609,14 @@ fn changed_paths(before: &Tree, after: &Tree) -> BTreeSet<Vec<u8>> {
         .collect()
 }
 
-fn validate_capture(
+fn validate_capture<'a>(
     wt: &Anchor,
     db: &crate::store::odb::ObjectDatabase,
     indexed: &Tree,
     source: &Tree,
     skipped: &BTreeSet<Vec<u8>>,
     trust_mode: bool,
-    captured: Option<&BTreeMap<Oid, Vec<u8>>>,
+    captured: impl Fn(&[u8], &Oid) -> Option<&'a Vec<u8>>,
 ) -> Result<(), Error> {
     let mut checker = crate::store::odb::ReadSession::new(db);
     for path in source
@@ -1568,7 +1624,7 @@ fn validate_capture(
         .chain(indexed.keys().filter(|path| !source.contains_key(*path)))
     {
         let unchanged = match source.get(path).filter(|_| !skipped.contains(path)) {
-            Some(&leaf) => match captured.and_then(|blobs| blobs.get(&leaf.oid)) {
+            Some(&leaf) => match captured(path, &leaf.oid) {
                 Some(data) => {
                     super::switch::check_captured_content(wt, path, leaf, data, trust_mode)?
                 }
