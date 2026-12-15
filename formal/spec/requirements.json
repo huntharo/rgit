@@ -8234,6 +8234,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/w42_inspection_formats.rs::approxidate_and_rfc2822_property_and_boundary_invariants"
+    },
+    "REQ-MERGE-820": {
+      "statement": "rebase --rebase-merges supports multi-parent octopus merge instructions (merge -C/-c <commit> <label1> <label2> ...) by sequentially merging all additional parents cleanly into a 3+-parent merge commit and refusing cleanly on conflict without corrupting index, worktree, refs, or journal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_history_merge_depth.rs::octopus_rebase_merges_replays_cleanly_and_refuses_conflicts_without_corruption"
+    },
+    "REQ-MERGE-821": {
+      "statement": "log --remerge-diff and show --remerge-diff sequentially re-merge 3+-parent octopus merge commits strictly in memory without writing loose objects, emitting empty diffs for clean octopus merges and exact resolution diffs for manually edited octopus merges.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w42_history_merge_depth.rs::remerge_diff_supports_octopus_merges_in_memory"
+    },
+    "REQ-MERGE-822": {
+      "statement": "rgit history squash <commit> [--ref-action=branches|head] [-m <msg>] squashes a non-root commit into its first parent, replays linear descendants, updates sibling branches pointing into the rewritten range under --ref-action=branches, and upholds ADR-0003 object-before-ref publication and failpoint retryability.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_history_merge_depth.rs::history_squash_replays_descendants_updates_sibling_branches_and_survives_failpoints"
+    },
+    "REQ-MERGE-823": {
+      "statement": "Non-interactive rgit history split <commit> [--hunks <spec>] [-m <msg>...] [-- <path>...] splits a commit by pathspec or 1-based hunk selection while preserving the exact cumulative tree across replayed descendants and refusing invalid, binary, or empty hunk splits before writing refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_history_merge_depth.rs::history_split_supports_pathspecs_hunk_specs_and_failpoint_durability"
+    },
+    "REQ-MERGE-824": {
+      "statement": "cherry-pick and revert expand revision ranges (A..B, ^A B) in C Git topological order (oldest-first for cherry-pick, newest-first for revert), refuse empty commit ranges before writes, and preserve explicit argument order when no range syntax is passed.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_history_merge_depth.rs::cherry_pick_and_revert_ranges_match_c_git_order_and_semantics"
+    },
+    "REQ-MERGE-825": {
+      "statement": "cherry-pick combines revision ranges with --empty=(drop|keep|stop) and --ff (fast-forwarding HEAD when the picked commit parent equals HEAD on a clean index/worktree) matching C Git across SHA-1 and SHA-256 with ADR-0003 failpoint recovery.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_history_merge_depth.rs::cherry_pick_range_empty_modes_and_ff_match_c_git_with_failpoints"
+    },
+    "REQ-MERGE-826": {
+      "statement": "checkout -m and switch -m handle staged modifications, delete/modify conflicts, and binary conflicts by recording accurate stages 1/2/3 without corrupting binary data and preserving worktree state through the checkout journal, and rgit commit cleanly commits resolved stash pop and stash apply conflicts once staged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_history_merge_depth.rs::checkout_merge_conflict_depth_and_post_stash_pop_conflict_commit"
+    },
+    "REQ-MERGE-827": {
+      "statement": "rgit patch-id [--stable|--unstable|--verbatim] hashes Git diff --cc and diff --combined unified merge patches across 2-parent and 3+-parent commits while preserving multi-column prefix bytes so differing parent columns never collide.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w42_history_merge_depth.rs::patch_id_handles_combined_merge_patches_without_prefix_collisions"
     }
   }
 }

@@ -1228,11 +1228,37 @@ fn stash(
             }
         }
         Some(StashCommand::Apply { index, stash }) => {
-            local.apply_stash(stash_selector(stash.as_deref())?, false, *index)?;
+            let (_, conflicts) = local.apply_stash_with_conflicts(
+                stash_selector(stash.as_deref())?,
+                false,
+                *index,
+            )?;
+            if !conflicts.is_empty() {
+                for path in &conflicts {
+                    writeln!(
+                        out,
+                        "CONFLICT (content): Merge conflict in {}",
+                        String::from_utf8_lossy(path)
+                    )?;
+                }
+                return Ok(1);
+            }
         }
         Some(StashCommand::Pop { index, stash }) => {
             let number = stash_selector(stash.as_deref())?;
-            if let Some(entry) = local.apply_stash(number, true, *index)? {
+            let (entry, conflicts) = local.apply_stash_with_conflicts(number, true, *index)?;
+            if !conflicts.is_empty() {
+                for path in &conflicts {
+                    writeln!(
+                        out,
+                        "CONFLICT (content): Merge conflict in {}",
+                        String::from_utf8_lossy(path)
+                    )?;
+                }
+                writeln!(out, "The stash entry is kept in case you need it again.")?;
+                return Ok(1);
+            }
+            if let Some(entry) = entry {
                 dropped(out, stash.as_deref(), number, &entry.id)?;
             }
         }

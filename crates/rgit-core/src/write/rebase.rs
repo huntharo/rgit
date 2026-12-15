@@ -813,8 +813,8 @@ pub(super) fn replay_graph(
     Ok(result)
 }
 
-/// Express a two-parent DAG using the existing resumable todo vocabulary.
-/// Only branch points and second parents need labels.
+/// Express a multi-parent DAG (including octopus merges) using the existing
+/// resumable todo vocabulary. Only branch points and non-first parents need labels.
 pub(super) fn merge_plan(
     graph: &[(Oid, Vec<Oid>)],
     base: Option<Oid>,
@@ -825,13 +825,13 @@ pub(super) fn merge_plan(
     let mut needed = BTreeSet::new();
     let mut previous = base;
     for (id, parents) in graph {
-        if parents.len() > 2 {
-            return Err(Error::UnsupportedHistory("rebase of octopus merge"));
+        if parents.len() > super::merge::MAX_MERGE_HEADS + 1 {
+            return Err(WorkflowError::Limit("rebase octopus merge parents").into());
         }
         if parents.first().copied() != previous {
             needed.extend(parents.first().copied());
         }
-        needed.extend(parents.get(1).copied());
+        needed.extend(parents.iter().skip(1).copied());
         previous = Some(*id);
     }
     let mut todo = Vec::new();
@@ -860,11 +860,15 @@ pub(super) fn merge_plan(
                 Control::Reset(labels.get(parent).ok_or_else(unknown)?.clone()),
             );
         }
-        if let Some(second) = parents.get(1) {
+        if parents.len() >= 2 {
+            let mut merge_labels = Vec::with_capacity(parents.len() - 1);
+            for parent in &parents[1..] {
+                merge_labels.push(labels.get(parent).ok_or_else(unknown)?.clone());
+            }
             control(
                 &mut todo,
                 Control::Merge {
-                    label: labels.get(second).ok_or_else(unknown)?.clone(),
+                    labels: merge_labels,
                     original: Some(*id),
                     edit: false,
                 },

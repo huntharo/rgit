@@ -89,6 +89,7 @@ pub struct SavedStash {
 enum StashError {
     BranchExists(Vec<u8>),
     IndexConflict,
+    MergeConflict(Vec<Vec<u8>>),
     NoSelection,
     RecoveredCheckout,
 }
@@ -103,6 +104,19 @@ impl std::fmt::Display for StashError {
             ),
             Self::NoSelection => write!(f, "No changes selected"),
             Self::IndexConflict => write!(f, "conflicts in index. Try without --index."),
+            Self::MergeConflict(paths) => {
+                for (index, path) in paths.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str("\n")?;
+                    }
+                    write!(
+                        f,
+                        "CONFLICT (content): Merge conflict in {}",
+                        String::from_utf8_lossy(path)
+                    )?;
+                }
+                Ok(())
+            }
             Self::RecoveredCheckout => write!(
                 f,
                 "an interrupted checkout was recovered instead; review the worktree and retry"
@@ -939,6 +953,18 @@ impl LocalRepository {
         self.apply_checked_stash(position, pop, restore_index, None)
     }
 
+    /// Apply or pop a stash entry, returning any merge-conflict paths recorded
+    /// in the index. When conflicts occur, the stash entry is retained even for
+    /// `pop == true`, matching C Git.
+    pub fn apply_stash_with_conflicts(
+        &self,
+        position: usize,
+        pop: bool,
+        restore_index: bool,
+    ) -> Result<(Option<SavedStash>, Vec<Vec<u8>>), Error> {
+        self.apply_checked_stash_inner(position, pop, restore_index, None)
+    }
+
     pub(super) fn apply_checked_stash(
         &self,
         position: usize,
@@ -946,24 +972,46 @@ impl LocalRepository {
         restore_index: bool,
         expected: Option<Oid>,
     ) -> Result<Option<SavedStash>, Error> {
+        let (dropped, conflicts) =
+            self.apply_checked_stash_inner(position, pop, restore_index, expected)?;
+        if !conflicts.is_empty() {
+            return Err(StashError::MergeConflict(conflicts).into());
+        }
+        Ok(dropped)
+    }
+
+    fn apply_checked_stash_inner(
+        &self,
+        position: usize,
+        pop: bool,
+        restore_index: bool,
+        expected: Option<Oid>,
+    ) -> Result<(Option<SavedStash>, Vec<Vec<u8>>), Error> {
         self.preflight()?;
         let stack = Stack::read(self)?;
         let (selected, entry) = stack.at(position)?;
         if expected.is_some_and(|id| entry.id != id) {
             return Err(WorkflowError::Conflict(REF.to_vec()).into());
         }
-        self.apply_entry(&stack, entry, restore_index)?;
+        let conflicts = self.apply_entry(&stack, entry, restore_index)?;
+        if !conflicts.is_empty() {
+            // Retain the stash entry on conflict, matching C Git.
+            return Ok((None, conflicts));
+        }
         // A concurrent push/drop changes the reflog snapshot. Refuse to drop
         // in that case, even if the chosen stash ID happens to be duplicated.
         if pop {
             failpoint("stash.pop-before-drop")?;
             self.drop_from_stack(&stack, Some(selected))?;
-            return Ok(Some(SavedStash {
-                id: entry.id.into(),
-                message: entry.message.clone(),
-            }));
+            return Ok((
+                Some(SavedStash {
+                    id: entry.id.into(),
+                    message: entry.message.clone(),
+                }),
+                Vec::new(),
+            ));
         }
-        Ok(None)
+        Ok((None, Vec::new()))
     }
 
     /// `stash branch`: check out a new branch at the stash's first parent,
@@ -1032,7 +1080,10 @@ impl LocalRepository {
         }
         let finish = || {
             failpoint("stash.branch-before-apply")?;
-            self.apply_entry(&stack, entry, true)?;
+            let conflicts = self.apply_entry(&stack, entry, true)?;
+            if !conflicts.is_empty() {
+                return Err(StashError::MergeConflict(conflicts).into());
+            }
             failpoint("stash.branch-before-drop")?;
             self.drop_from_stack(&stack, Some(selected))
         };
@@ -1051,7 +1102,7 @@ impl LocalRepository {
         stack: &Stack,
         entry: &LogEntry,
         restore_index: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<Vec<u8>>, Error> {
         let wt = self.workdir()?;
         let snapshot = IndexSnapshot::read(&self.git)?;
         let sparse = SparseWorking::for_local(self)?;
@@ -1070,6 +1121,16 @@ impl LocalRepository {
             .config()
             .boolean(b"core", b"filemode")?
             .unwrap_or(!cfg!(windows));
+        let conflict_style = match self
+            .store
+            .config()
+            .get(b"merge", None, b"conflictstyle")
+            .and_then(|entry| entry.value.as_deref())
+        {
+            None => rgit_kernel::merge::ConflictStyle::Merge,
+            Some(value) => rgit_kernel::merge::ConflictStyle::parse(value)
+                .ok_or(Error::UnsupportedCapability("merge.conflictStyle value"))?,
+        };
         let mut target = current.clone();
         let mut next_index = current.clone();
         if restore_index {
@@ -1087,20 +1148,105 @@ impl LocalRepository {
                 };
             }
         }
+        let mut merged_blobs = BTreeMap::<Oid, Vec<u8>>::new();
+        let mut conflicts = BTreeMap::<Vec<u8>, [Option<Leaf>; 3]>::new();
+        let mut loaded = 0usize;
         for path in &modified {
-            let old = base.get(path);
-            let new = saved.get(path);
-            let staged = current.get(path);
-            if staged != old && staged != new {
-                return Err(WorkflowError::ChangedPath(path.clone()).into());
-            }
-            if let Some(&leaf) = new {
-                target.insert(path.clone(), leaf);
-                if !restore_index && staged.is_none() && old.is_none() {
-                    next_index.insert(path.clone(), leaf);
+            let old = base.get(path).copied();
+            let new = saved.get(path).copied();
+            let staged = current.get(path).copied();
+            if staged == old || staged == new {
+                if let Some(leaf) = new {
+                    target.insert(path.clone(), leaf);
+                    if !restore_index && staged.is_none() && old.is_none() {
+                        next_index.insert(path.clone(), leaf);
+                    }
+                } else {
+                    target.remove(path);
                 }
-            } else {
-                target.remove(path);
+                continue;
+            }
+            // Three-way merge between stash base, current HEAD/index (Updated upstream),
+            // and stashed worktree (Stashed changes). Uncommitted local worktree edits
+            // are still checked and refused below before any write occurs.
+            match (old, staged, new) {
+                (old, Some(ours), Some(theirs))
+                    if matches!(ours.mode, 0o100644 | 0o100755)
+                        && ours.mode == theirs.mode
+                        && old.is_none_or(|leaf| leaf.mode == ours.mode) =>
+                {
+                    let old_bytes = match old {
+                        Some(leaf) => db.read(leaf.oid)?.data,
+                        None => Vec::new(),
+                    };
+                    let ours_bytes = db.read(ours.oid)?.data;
+                    let theirs_bytes = db.read(theirs.oid)?.data;
+                    loaded = loaded
+                        .saturating_add(old_bytes.len())
+                        .saturating_add(ours_bytes.len())
+                        .saturating_add(theirs_bytes.len());
+                    if loaded > CONTENT_LIMIT {
+                        return Err(WorkflowError::Limit("stash merge bytes").into());
+                    }
+                    let outcome = rgit_kernel::merge::merge_blob_styled_with_options(
+                        &old_bytes,
+                        &ours_bytes,
+                        &theirs_bytes,
+                        rgit_kernel::merge::MergeLabels {
+                            ours: b"Updated upstream",
+                            base: b"base",
+                            theirs: b"Stashed changes",
+                        },
+                        conflict_style,
+                        rgit_kernel::merge::BlobOptions::default(),
+                    )
+                    .map_err(|_| WorkflowError::Limit("three-way line matrix"))?;
+                    match outcome {
+                        rgit_kernel::merge::BlobPlan::Clean(data) => {
+                            let oid = hash_object(self.hash(), ObjectKind::Blob, &data)?.oid();
+                            merged_blobs.insert(oid, data);
+                            target.insert(
+                                path.clone(),
+                                Leaf {
+                                    oid,
+                                    mode: ours.mode,
+                                },
+                            );
+                        }
+                        rgit_kernel::merge::BlobPlan::Conflict(data) => {
+                            let oid = hash_object(self.hash(), ObjectKind::Blob, &data)?.oid();
+                            merged_blobs.insert(oid, data);
+                            target.insert(
+                                path.clone(),
+                                Leaf {
+                                    oid,
+                                    mode: ours.mode,
+                                },
+                            );
+                            conflicts.insert(path.clone(), [old, Some(ours), Some(theirs)]);
+                        }
+                        rgit_kernel::merge::BlobPlan::BinaryConflict => {
+                            conflicts.insert(path.clone(), [old, Some(ours), Some(theirs)]);
+                        }
+                    }
+                }
+                (old, Some(ours), None) => {
+                    // Stash deleted while upstream modified: keep upstream file in worktree
+                    // and record stages 1 and 2.
+                    conflicts.insert(path.clone(), [old, Some(ours), None]);
+                }
+                (old, None, Some(theirs)) => {
+                    // Upstream deleted while stash modified: write stashed file to worktree
+                    // and record stages 1 and 3.
+                    target.insert(path.clone(), theirs);
+                    conflicts.insert(path.clone(), [old, None, Some(theirs)]);
+                }
+                (old, staged, new) => {
+                    if let Some(leaf) = staged.or(new) {
+                        target.insert(path.clone(), leaf);
+                    }
+                    conflicts.insert(path.clone(), [old, staged, new]);
+                }
             }
         }
         for (path, &leaf) in &extra {
@@ -1122,25 +1268,77 @@ impl LocalRepository {
         for path in &paths {
             if skipped.contains(path) {
                 visible_source.remove(path);
-                if target.contains_key(path) {
+                if target.contains_key(path) || conflicts.contains_key(path) {
                     skipped.remove(path);
                 }
             }
         }
-        // Include a new index even if only an out-of-cone skip bit changed.
-        let index_changed = next_index != current
+        // Sync all blobs referenced by conflict stages before locking/publishing index (ADR-0003).
+        for stages in conflicts.values() {
+            for leaf in stages.iter().flatten() {
+                if leaf.mode != 0o160000 {
+                    self.sync_object(leaf.oid)?;
+                }
+            }
+        }
+        // Include a new index even if only an out-of-cone skip bit or conflict stages changed.
+        let index_changed = !conflicts.is_empty()
+            || next_index != current
             || entries
                 .entries
                 .iter()
                 .any(|entry| entry.skip_worktree != skipped.contains(&entry.path));
-        let plan = Checkout::new(self, Some(wt), &visible_source, &target, &paths, true, &db)?;
-        let lock = prepare_stash_index(
+        let plan = Checkout::with_blobs(
             self,
-            &snapshot,
-            sparse.as_ref(),
-            index_changed.then_some(&next_index),
-            &skipped,
+            Some(wt),
+            &visible_source,
+            &target,
+            &paths,
+            true,
+            (&db, (!merged_blobs.is_empty()).then_some(&merged_blobs)),
         )?;
+        let lock = if conflicts.is_empty() {
+            prepare_stash_index(
+                self,
+                &snapshot,
+                sparse.as_ref(),
+                index_changed.then_some(&next_index),
+                &skipped,
+            )?
+        } else {
+            let mut next_entries = Vec::new();
+            for (path, leaf) in &next_index {
+                if !conflicts.contains_key(path) {
+                    let mut row = super::switch::entry(path, *leaf);
+                    row.skip_worktree = skipped.contains(path);
+                    next_entries.push(row);
+                }
+            }
+            for (path, stages) in &conflicts {
+                for (stage, leaf) in (1u8..=3).zip(stages) {
+                    if let Some(leaf) = leaf {
+                        next_entries.push(rgit_kernel::index::Entry {
+                            stage,
+                            ..super::switch::entry(path, *leaf)
+                        });
+                    }
+                }
+            }
+            next_entries.sort_unstable_by_key(|entry| (entry.path, entry.stage));
+            let bytes = crate::index_ext::policy::finish_with(
+                &self.store,
+                &self.git,
+                snapshot.bytes(),
+                super::switch::encode_index(
+                    self.hash(),
+                    self.index_version(snapshot.bytes())?,
+                    &next_entries,
+                )?,
+                crate::SplitRequest::Config,
+                crate::UntrackedRequest::Config,
+            )?;
+            prepare_index_bytes(self, &snapshot, Some(&bytes))?
+        };
         failpoint("stash.before-apply")?;
         snapshot.confirm(&self.git)?;
         lock.confirm_ownership()?;
@@ -1168,7 +1366,7 @@ impl LocalRepository {
             stage: "stash application began; saved entry retained",
             source,
         })?;
-        Ok(())
+        Ok(conflicts.into_keys().collect())
     }
 
     pub fn drop_stash(&self, position: usize) -> Result<ObjectId, Error> {

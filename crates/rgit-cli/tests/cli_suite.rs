@@ -167,6 +167,7 @@ mod transport_submodule_refs_p3_matrix;
 mod tree_plumbing;
 
 mod tree_attrs_policy_p1_matrix;
+mod w42_history_merge_depth;
 mod w42_inspection_formats;
 mod w42_storage_maintenance;
 mod wave20b_audit;

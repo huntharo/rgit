@@ -32,5 +32,6 @@ mod status_diff_syscall_perf;
 mod store_conformance;
 mod symlinks_false;
 mod w42_cruft_rev_midx;
+mod w42_history_merge_depth;
 mod w42_inspection_formats;
 mod wave26_28_mbt;
