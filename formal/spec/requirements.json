@@ -8282,6 +8282,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/w42_history_merge_depth.rs::patch_id_handles_combined_merge_patches_without_prefix_collisions"
+    },
+    "REQ-PARITY-820": {
+      "statement": "rgit replay replays linear commit ranges purely in memory (bare-repository safe, zero worktree required) with --onto, --advance, --contained, and --ref-action=print|update across SHA-1/SHA-256 and files/reftable, exiting 1 on conflict without mutating refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_plumbing_commands.rs::replay_matches_c_git_across_bare_contained_advance_conflicts_and_backends"
+    },
+    "REQ-PARITY-821": {
+      "statement": "rgit last-modified resolves the last-modifying commit for each selected tree entry across -r/--recursive, -t/--show-trees, --max-depth, -z, merges, pathspecs, and bounded revision ranges with early exit and C Git parity.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_plumbing_commands.rs::last_modified_matches_c_git_across_recursive_depth_trees_merges_and_ranges"
+    },
+    "REQ-PARITY-822": {
+      "statement": "rgit annotate runs native blame in Git compatibility tabular format with full option parity (-L, -s, -w, -M, -C, --porcelain, --reverse, --contents, -e, -l, -t, --abbrev) matching C Git byte-for-byte.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_plumbing_commands.rs::annotate_matches_c_git_compat_and_blame_options"
+    },
+    "REQ-PARITY-823": {
+      "statement": "rgit prune-packed removes loose objects already stored in packfiles and cleans empty fanout directories under ADR-0004 anchored fsx and the maintenance lock, matching C Git -n/-q output while preserving unpacked loose objects and honoring extensions.preciousObjects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_plumbing_commands.rs::prune_packed_matches_c_git_and_preserves_unpacked_objects"
+    },
+    "REQ-PARITY-824": {
+      "statement": "rgit show-index parses pack .idx v2 streams from stdin with bounds and checksum validation, emitting <offset> <oid> (<crc32>) lines matching C Git inside and outside repositories across SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_plumbing_commands.rs::show_index_matches_c_git_inside_and_outside_repo_for_sha1_and_sha256"
+    },
+    "REQ-PARITY-825": {
+      "statement": "rgit unpack-file writes a blob's uncompressed bytes to a unique .merge_file_XXXXXX file in the invocation (-C) directory without clobbering existing files, prints its basename, and rejects non-blob objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_plumbing_commands.rs::unpack_file_writes_unique_blob_and_matches_c_git"
+    },
+    "REQ-PARITY-826": {
+      "statement": "rgit get-tar-commit-id extracts 40- or 64-hex commit OIDs from PAX global header comment= records written by git archive and rgit archive, printing <oid>\\n and exiting 0 when present or exiting 1 when absent or given non-tar input.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_plumbing_commands.rs::get_tar_commit_id_matches_c_git_for_sha1_sha256_and_absent"
+    },
+    "REQ-PARITY-827": {
+      "statement": "rgit init-db delegates to native rgit init with full flag parity (-q, --bare, -b, --object-format, --ref-format, --shared, <directory>) and refuses reinitialization of an existing repository.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_plumbing_commands.rs::init_db_delegates_to_init_with_full_flag_parity"
     }
   }
 }

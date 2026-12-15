@@ -3997,3 +3997,44 @@ These behaviors were found or confirmed by the clean-room audit in
   - `rgit patch-id [--stable|--unstable|--verbatim]` hashes Git `diff --cc`
     and `diff --combined` unified merge patches while preserving multi-column
     prefix bytes so differing parent columns never collide.
+
+## Native replay, last-modified, annotate, and standalone plumbing (PWR-776)
+
+- **`rgit replay (--onto <newbase> | --advance <branch>) [--contained] [--ref-action=update|print] <revision-range>...`**
+  Replays linear commit ranges purely in memory without touching any worktree or
+  index (safe in bare repositories) across SHA-1 and SHA-256 and both `files`
+  and `reftable` reference backends. Preserves original `author`, `encoding`,
+  and message, strips signatures on rewritten commits, reuses commits whose
+  parent does not move, keeps originally-empty commits, and drops commits whose
+  changes are already present on the new base. `--ref-action=print` (the default
+  when omitted) emits `update <refname> <new-oid> <old-oid>` lines on stdout
+  without mutating refs; `--ref-action=update` atomically publishes all updated
+  refs under ADR-0003 compare-and-swap locks. Merge commits in the range are
+  refused before any write, and tree-merge conflicts exit 1 without mutating any
+  ref.
+- **`rgit last-modified [-r|--recursive] [-t|--show-trees] [--max-depth=<n>] [-z] [<revision>] [--] [<pathspec>...]`**
+  Resolves the last-modifying commit for each selected entry in the target tree,
+  pruning unchanged subtrees and stopping as soon as every active path is
+  resolved. Supports merges (TREESAME simplification), bounded revision ranges
+  (prefixing boundary-resolved entries with `^`), trailing-slash directory
+  pathspecs, and NUL-delimited `-z` output.
+- **`rgit annotate`**
+  Delegates to native `blame` in Git's compatibility tabular format
+  (`<abbrev>\t(<author>\t<date>\t<lineno>)<line>`) with option parity (`-L`,
+  `-s`, `-w`, `-M`, `-C`, `--porcelain`, `--reverse`, `--contents`, `-e`, `-l`,
+  `-t`, `--abbrev`).
+- **Standalone plumbing commands:**
+  - `rgit prune-packed [-n|--dry-run] [-q|--quiet]`: removes loose objects
+    already stored in packfiles (and empty fanout directories) under ADR-0004
+    anchored `fsx` and the maintenance lock, refusing `extensions.preciousObjects`.
+  - `rgit show-index [--object-format=sha1|sha256]`: reads a pack `.idx` v2
+    stream from stdin with full bounds and checksum validation, emitting
+    `<offset> <oid> (<crc32>)` lines inside or outside a repository.
+  - `rgit unpack-file <blob>`: writes a blob's raw contents to a unique
+    `.merge_file_XXXXXX` file in the invocation (`-C`) directory and prints its
+    filename.
+  - `rgit get-tar-commit-id`: reads a tar archive from stdin, extracts a 40- or
+    64-hex commit OID from the PAX global header `comment=` record, prints
+    `<oid>\n` and exits 0 (or exits 1 when absent or not a tar).
+  - `rgit init-db`: compatibility alias for native `rgit init` with full flag
+    parity; refuses reinitialization of an existing repository.

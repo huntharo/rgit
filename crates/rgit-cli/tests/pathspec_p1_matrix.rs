@@ -520,21 +520,28 @@ fn bare_pathspecs() -> Result {
 
 // upstream=t3650
 #[test]
-fn replay_refuses_without_moving_refs() -> Result {
+fn replay_print_mode_does_not_move_refs() -> Result {
     let dir = fixture()?;
     let root = dir.path();
     let before = git(root, &["show-ref"])?;
-    let args = ["replay", "--onto=HEAD^", "HEAD^..HEAD"];
+    let args = [
+        "replay",
+        "--onto=HEAD^",
+        "--ref-action=print",
+        "HEAD^..HEAD",
+    ];
     let oracle = git_command(root).args(args).output()?;
-    if oracle.status.success() {
-        assert_eq!(before.stdout, git(root, &["show-ref"])?.stdout);
-    } else {
-        assert!(String::from_utf8_lossy(&oracle.stderr).contains("not a git command"));
-    }
     let actual = rgit(root, &args)?;
-    assert_eq!(actual.status.code(), Some(128));
-    assert_eq!(actual.stderr, b"fatal: git replay is not supported\n");
+    assert!(
+        actual.status.success(),
+        "rgit replay failed: {}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
     assert_eq!(before.stdout, git(root, &["show-ref"])?.stdout);
+    if oracle.status.success() {
+        assert_eq!(actual.stdout, oracle.stdout);
+        assert_eq!(before.stdout, git(root, &["show-ref"])?.stdout);
+    }
     Ok(())
 }
 

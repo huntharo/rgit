@@ -47,6 +47,58 @@ pub(crate) enum ObjectCommand {
     Mergetool(Box<MergetoolArgs>),
     /// Clean up message text, optionally stripping or adding comments.
     Stripspace(Box<Stripspace>),
+    /// Show the commit that last modified each path in a tree.
+    LastModified(Box<LastModifiedArgs>),
+    /// Annotate file lines with commit information (git blame -c compatibility).
+    Annotate(Box<crate::blame_cli::BlameArgs>),
+    /// Remove loose objects already present in a packfile.
+    PrunePacked(Box<PrunePackedArgs>),
+    /// Parse a pack .idx v2 stream from stdin.
+    ShowIndex(Box<ShowIndexArgs>),
+    /// Write a blob object to a temporary .merge_file_XXXXXX file.
+    UnpackFile(Box<UnpackFileArgs>),
+    /// Extract the commit ID from a tar archive created by git archive.
+    GetTarCommitId,
+}
+
+#[derive(Args)]
+pub struct LastModifiedArgs {
+    #[arg(short = 'r', long, overrides_with = "no_recursive")]
+    recursive: bool,
+    #[arg(long, overrides_with = "recursive")]
+    no_recursive: bool,
+    #[arg(short = 't', long, overrides_with = "no_show_trees")]
+    show_trees: bool,
+    #[arg(long, overrides_with = "show_trees")]
+    no_show_trees: bool,
+    #[arg(long, value_name = "N")]
+    max_depth: Option<usize>,
+    #[arg(short = 'z')]
+    nul: bool,
+    #[arg(skip)]
+    pub(crate) path_separator: bool,
+    operands: Vec<OsString>,
+    #[arg(last = true)]
+    paths: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub struct PrunePackedArgs {
+    #[arg(short = 'n', long)]
+    dry_run: bool,
+    #[arg(short = 'q', long)]
+    quiet: bool,
+}
+
+#[derive(Args)]
+pub struct ShowIndexArgs {
+    #[arg(long, value_name = "FORMAT")]
+    object_format: Option<String>,
+}
+
+#[derive(Args)]
+pub struct UnpackFileArgs {
+    blob: OsString,
 }
 
 #[derive(Args)]
@@ -621,6 +673,24 @@ pub fn run(
                 rgit_core::text_plumbing::stripspace(&input, args.strip_comments.then_some(comment))
             };
             out.write_all(&output)?;
+        }
+        ObjectCommand::LastModified(args) => {
+            return last_modified(directory, args, out).map(Some);
+        }
+        ObjectCommand::Annotate(args) => {
+            return crate::blame_cli::annotate(directory, overrides, out, args).map(Some);
+        }
+        ObjectCommand::PrunePacked(args) => {
+            return prune_packed(directory, args, out).map(Some);
+        }
+        ObjectCommand::ShowIndex(args) => {
+            return show_index(directory, args, out).map(Some);
+        }
+        ObjectCommand::UnpackFile(args) => {
+            return unpack_file(directory, args, out).map(Some);
+        }
+        ObjectCommand::GetTarCommitId => {
+            return get_tar_commit_id(out).map(Some);
         }
     }
     Ok(Some(0))
@@ -2325,4 +2395,153 @@ fn update_stream(
         repo.transact_refs(&edits, log, || Ok(true))?;
     }
     Ok(())
+}
+
+fn last_modified(directory: &Path, args: &LastModifiedArgs, out: &mut impl Write) -> Result<u8> {
+    let repo = Repository::discover_scripting(directory)?;
+    let prefix = worktree_prefix(&repo, directory)?;
+
+    let (raw_revs, raw_paths): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+        if args.path_separator || !args.paths.is_empty() {
+            (bytes(&args.operands)?, bytes(&args.paths)?)
+        } else if args.operands.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let ops = bytes(&args.operands)?;
+            let first = &ops[0];
+            let first_is_rev = first.starts_with(b"^")
+                || first.windows(2).any(|w| w == b"..")
+                || repo
+                    .object_data(BStr::new(first), ObjectKind::Commit)
+                    .is_ok();
+            if first_is_rev {
+                (vec![first.clone()], ops[1..].to_vec())
+            } else {
+                (Vec::new(), ops)
+            }
+        };
+
+    let mut normalized_paths = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        if prefix.is_empty() || raw.starts_with(b":") {
+            normalized_paths.push(raw);
+        } else if raw == b"." || raw == b"./" {
+            normalized_paths.push(prefix.clone());
+        } else {
+            let stripped = raw.strip_prefix(b"./").unwrap_or(&raw);
+            let mut joined = Vec::with_capacity(prefix.len() + stripped.len());
+            joined.extend_from_slice(&prefix);
+            joined.extend_from_slice(stripped);
+            normalized_paths.push(joined);
+        }
+    }
+
+    let options = rgit_core::last_modified::LastModifiedOptions {
+        recursive: args.recursive,
+        show_trees: args.show_trees,
+        max_depth: args.max_depth,
+        revisions: raw_revs,
+        paths: normalized_paths,
+    };
+    let entries = repo.last_modified(&options)?;
+    for entry in entries {
+        if entry.boundary {
+            out.write_all(b"^")?;
+        }
+        write!(out, "{}\t", entry.commit)?;
+        write_entry_path(out, &entry.path, args.nul, false)?;
+    }
+    Ok(0)
+}
+
+fn prune_packed(directory: &Path, args: &PrunePackedArgs, out: &mut impl Write) -> Result<u8> {
+    let repo = rgit_core::maintenance::discover(directory)?;
+    let report = repo.prune_packed(args.dry_run)?;
+    if args.dry_run {
+        let objects_dir = repo.common_dir().join("objects");
+        let display_dir = match objects_dir.strip_prefix(directory) {
+            Ok(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().replace('\\', "/"),
+            _ => objects_dir.to_string_lossy().replace('\\', "/"),
+        };
+        for rel_path in &report.paths {
+            out.write_all(b"rm -f ")?;
+            out.write_all(display_dir.as_bytes())?;
+            out.write_all(b"/")?;
+            out.write_all(rel_path)?;
+            out.write_all(b"\n")?;
+        }
+    }
+    let _ = args.quiet;
+    Ok(0)
+}
+
+fn show_index(directory: &Path, args: &ShowIndexArgs, out: &mut impl Write) -> Result<u8> {
+    use rgit_core::store::HashKind;
+    let hash = match args.object_format.as_deref() {
+        Some("sha1") => HashKind::Sha1,
+        Some("sha256") => HashKind::Sha256,
+        Some(other) => return Err(format!("unknown hash algorithm '{other}'").into()),
+        None => Repository::discover_scripting(directory)
+            .ok()
+            .map_or(HashKind::Sha1, |repo| repo.object_hash()),
+    };
+    let raw = stdin_bytes()?;
+    let entries = rgit_core::plumbing::parse_pack_index(&raw, hash)?;
+    for entry in entries {
+        writeln!(out, "{} {} ({:08x})", entry.offset, entry.id, entry.crc32)?;
+    }
+    Ok(0)
+}
+
+fn unpack_file(directory: &Path, args: &UnpackFileArgs, out: &mut impl Write) -> Result<u8> {
+    let repo = Repository::discover_scripting(directory)?;
+    let data = repo.read_blob(os_bytes(&args.blob)?)?;
+    let name = rgit_core::plumbing::write_unpack_file(directory, &data)?;
+    writeln!(out, "{name}")?;
+    Ok(0)
+}
+
+fn get_tar_commit_id(out: &mut impl Write) -> Result<u8> {
+    // A tar archive from `git archive` places its PAX global header in the
+    // first 512-byte header block followed by its data block(s). Read bounded
+    // prefix bytes so arbitrarily large archives do not need to be buffered.
+    const MAX_PAX_READ: usize = 1024 * 1024;
+    let mut stdin = crate::runner::stdin();
+    let mut buf = Vec::with_capacity(1024);
+    let mut header = [0u8; 512];
+    let mut filled = 0;
+    while filled < 512 {
+        let n = stdin.read(&mut header[filled..])?;
+        if n == 0 {
+            return Ok(1);
+        }
+        filled += n;
+    }
+    if header[156] != b'g' {
+        return Ok(1);
+    }
+    buf.extend_from_slice(&header);
+    // Read up to MAX_PAX_READ additional bytes to cover the PAX payload.
+    let mut chunk = [0u8; 4096];
+    let mut extra = 0usize;
+    while extra < MAX_PAX_READ {
+        let want = chunk.len().min(MAX_PAX_READ - extra);
+        let n = stdin.read(&mut chunk[..want])?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        extra += n;
+        // Fast path: once we have at least 1024 bytes, check if the PAX header
+        // is already complete so we do not read the entire archive payload.
+        if let Some(oid) = rgit_core::plumbing::tar_commit_id(&buf) {
+            writeln!(out, "{oid}")?;
+            return Ok(0);
+        }
+    }
+    if let Some(oid) = rgit_core::plumbing::tar_commit_id(&buf) {
+        writeln!(out, "{oid}")?;
+        return Ok(0);
+    }
+    Ok(1)
 }

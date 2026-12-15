@@ -420,4 +420,260 @@ impl Repository {
         }
         Ok(selected)
     }
+
+    /// Resolve `revision` and return its raw blob bytes, failing if it is not a
+    /// blob object.
+    pub fn read_blob(&self, revision: &BStr) -> Result<Vec<u8>, Error> {
+        let id = self.resolve(revision)?;
+        let object = ObjectReader::new(self)?.by_id(id)?;
+        if object.kind != ObjectKind::Blob {
+            return Err(Error::UnexpectedKind {
+                expected: ObjectKind::Blob,
+                actual: object.kind,
+            });
+        }
+        Ok(object.data)
+    }
+}
+
+/// Summary of loose objects eligible for (or removed by) `prune-packed`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrunePackedReport {
+    /// Object IDs of loose objects that are already stored in a pack.
+    pub removed: Vec<ObjectId>,
+    /// Loose object relative paths under `objects/` (e.g. `ab/cdef...`).
+    pub paths: Vec<Vec<u8>>,
+}
+
+/// One entry decoded from a pack `.idx` v2 stream (`rgit show-index`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackIndexEntry {
+    pub offset: u64,
+    pub id: ObjectId,
+    pub crc32: u32,
+}
+
+/// Parse and validate a pack `.idx` v2 stream, returning entries in index order.
+pub fn parse_pack_index(raw: &[u8], hash: HashKind) -> Result<Vec<PackIndexEntry>, Error> {
+    let width = hash.byte_len();
+    let fanout_start = 8usize;
+    let fanout_end = fanout_start + 256 * 4;
+    if raw.len() < fanout_end + 2 * width {
+        return Err(store_corrupt("pack index is truncated"));
+    }
+    if &raw[..4] != b"\xfftOc" {
+        return Err(Error::UnsupportedCapability(
+            "pack index format other than v2",
+        ));
+    }
+    let version = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if version != 2 {
+        return Err(Error::UnsupportedCapability(
+            "pack index format other than v2",
+        ));
+    }
+
+    // Verify trailing checksum over everything preceding the final hash digest.
+    let body_end = raw
+        .len()
+        .checked_sub(width)
+        .ok_or_else(|| store_corrupt("pack index trailer"))?;
+    let expected = crate::store::loose::checksum(hash, &raw[..body_end])?;
+    if expected.as_bytes() != &raw[body_end..] {
+        return Err(store::Error::Checksum("object index").into());
+    }
+
+    let mut fanout = [0u32; 256];
+    let mut prev = 0u32;
+    for (i, slot) in fanout.iter_mut().enumerate() {
+        let base = fanout_start + i * 4;
+        let val = u32::from_be_bytes([raw[base], raw[base + 1], raw[base + 2], raw[base + 3]]);
+        if val < prev {
+            return Err(store_corrupt("non-monotonic pack index fanout"));
+        }
+        *slot = val;
+        prev = val;
+    }
+
+    let count = usize::try_from(fanout[255])
+        .map_err(|_| store_corrupt("pack index object count overflow"))?;
+    if count > 16_777_216 {
+        return Err(store::Error::Limit("pack index object count").into());
+    }
+
+    let oids_start = fanout_end;
+    let crcs_start = count
+        .checked_mul(width)
+        .and_then(|n| oids_start.checked_add(n))
+        .ok_or_else(|| store_corrupt("pack index length overflow"))?;
+    let off32_start = count
+        .checked_mul(4)
+        .and_then(|n| crcs_start.checked_add(n))
+        .ok_or_else(|| store_corrupt("pack index length overflow"))?;
+    let off64_start = count
+        .checked_mul(4)
+        .and_then(|n| off32_start.checked_add(n))
+        .ok_or_else(|| store_corrupt("pack index length overflow"))?;
+    let trailer_len = 2 * width;
+    let fixed_len = off64_start
+        .checked_add(trailer_len)
+        .ok_or_else(|| store_corrupt("pack index length overflow"))?;
+    let extra_bytes = raw
+        .len()
+        .checked_sub(fixed_len)
+        .ok_or_else(|| store_corrupt("pack index is truncated"))?;
+    if !extra_bytes.is_multiple_of(8) {
+        return Err(store_corrupt("pack index large offset table misaligned"));
+    }
+    let large_count = extra_bytes / 8;
+
+    let mut entries = Vec::with_capacity(count);
+    let mut prev_oid: Option<&[u8]> = None;
+    for i in 0..count {
+        let oid_bytes = &raw[oids_start + i * width..oids_start + (i + 1) * width];
+        if let Some(prev) = prev_oid
+            && oid_bytes <= prev
+        {
+            return Err(store_corrupt("unsorted or duplicate OID in pack index"));
+        }
+        prev_oid = Some(oid_bytes);
+        let id = ObjectId::from(rgit_kernel::oid::Oid::from_bytes(hash, oid_bytes)?);
+        let c = crcs_start + i * 4;
+        let crc32 = u32::from_be_bytes([raw[c], raw[c + 1], raw[c + 2], raw[c + 3]]);
+        let o = off32_start + i * 4;
+        let off32 = u32::from_be_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+        let offset = if off32 & 0x8000_0000 == 0 {
+            u64::from(off32)
+        } else {
+            let idx = (off32 & 0x7fff_ffff) as usize;
+            if idx >= large_count {
+                return Err(store_corrupt("pack index large offset out of bounds"));
+            }
+            let b = off64_start + idx * 8;
+            u64::from_be_bytes([
+                raw[b],
+                raw[b + 1],
+                raw[b + 2],
+                raw[b + 3],
+                raw[b + 4],
+                raw[b + 5],
+                raw[b + 6],
+                raw[b + 7],
+            ])
+        };
+        entries.push(PackIndexEntry { offset, id, crc32 });
+    }
+    Ok(entries)
+}
+
+/// Extract a 40- or 64-hex commit OID from the PAX global header `comment=`
+/// record of a `git archive` / `rgit archive` tar stream.
+pub fn tar_commit_id(input: &[u8]) -> Option<ObjectId> {
+    if input.len() < 512 {
+        return None;
+    }
+    let header = &input[..512];
+    // Git writes a PAX global extended header (typeflag 'g') as the first block.
+    if header[156] != b'g' {
+        return None;
+    }
+    // Verify ustar tar checksum so non-tar binary input is rejected cleanly.
+    let stored_sum = parse_tar_octal(&header[148..156])?;
+    let mut unsigned_sum = 0u64;
+    let mut signed_sum = 0i64;
+    for (i, &b) in header.iter().enumerate() {
+        let byte = if (148..156).contains(&i) { b' ' } else { b };
+        unsigned_sum += u64::from(byte);
+        signed_sum += i64::from(byte as i8);
+    }
+    if stored_sum != unsigned_sum && Some(stored_sum) != u64::try_from(signed_sum).ok() {
+        return None;
+    }
+
+    let size = usize::try_from(parse_tar_octal(&header[124..136])?).ok()?;
+    let payload_end = 512usize.checked_add(size)?;
+    let payload = input.get(512..payload_end)?;
+
+    // Parse PAX records: `<len> <key>=<value>\n`
+    let mut rest = payload;
+    while !rest.is_empty() {
+        let space = rest.iter().position(|&b| b == b' ')?;
+        let len_str = std::str::from_utf8(&rest[..space]).ok()?;
+        let rec_len: usize = len_str.parse().ok()?;
+        if rec_len <= space + 1 || rec_len > rest.len() {
+            return None;
+        }
+        let record = &rest[space + 1..rec_len];
+        rest = &rest[rec_len..];
+        let record = record.strip_suffix(b"\n")?;
+        if let Some(value) = record.strip_prefix(b"comment=") {
+            let trimmed = value.strip_suffix(b"\n").unwrap_or(value);
+            if (trimmed.len() == 40 || trimmed.len() == 64)
+                && trimmed.iter().all(u8::is_ascii_hexdigit)
+                && let Ok(oid) = ObjectId::from_hex(trimmed)
+            {
+                return Some(oid);
+            }
+        }
+    }
+    None
+}
+
+fn parse_tar_octal(field: &[u8]) -> Option<u64> {
+    let trimmed: &[u8] = field.split(|&b| b == 0).next().unwrap_or(b"").trim_ascii();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let s = std::str::from_utf8(trimmed).ok()?;
+    u64::from_str_radix(s, 8).ok()
+}
+
+/// Write `data` to a uniquely named `.merge_file_XXXXXX` file in `directory`
+/// without overwriting any existing file, returning the created basename.
+pub fn write_unpack_file(directory: &std::path::Path, data: &[u8]) -> Result<String, Error> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const ALPHABET: &[u8; 62] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let pid = u64::from(std::process::id());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+
+    for attempt in 0..256u64 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        // SplitMix64 mixing for collision-free 6-char base62 suffix.
+        let mut x = nanos
+            .wrapping_add(pid.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .wrapping_add(seq.wrapping_mul(0xbf58_476d_1ce4_e5b9))
+            .wrapping_add(attempt.wrapping_mul(0x94d0_49bb_1331_11eb));
+        let mut name = String::from(".merge_file_");
+        for _ in 0..6 {
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^= x >> 31;
+            name.push(ALPHABET[(x as usize) % ALPHABET.len()] as char);
+        }
+        let path = directory.join(&name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(data)?;
+                file.flush()?;
+                return Ok(name);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(Error::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique .merge_file_XXXXXX filename",
+    )))
 }
