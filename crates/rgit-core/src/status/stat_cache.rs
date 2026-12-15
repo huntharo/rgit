@@ -144,7 +144,15 @@ impl<'a> DirCache<'a> {
         Ok(self.held.last().map_or(self.root, |(_, handle)| handle))
     }
 
+    // On Windows, retaining child handles can prevent an ancestor rename
+    // between the stat check and the subsequent worktree read.
+    #[cfg(not(unix))]
+    pub(crate) fn lstat(&mut self, path: &[u8]) -> Result<Option<Meta>, Error> {
+        self.root.lstat(path)
+    }
+
     /// No-follow metadata of a worktree path through its held parent.
+    #[cfg(unix)]
     pub(crate) fn lstat(&mut self, path: &[u8]) -> Result<Option<Meta>, Error> {
         let (directory, leaf) = match path.iter().rposition(|&byte| byte == b'/') {
             Some(end) => (&path[..end], &path[end + 1..]),
@@ -173,14 +181,28 @@ impl<'a> DirCache<'a> {
     }
 }
 
+#[cfg(unix)]
 fn is_emfile(error: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        error.raw_os_error() == Some(rustix::io::Errno::MFILE.raw_os_error())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = error;
-        false
+    error.raw_os_error() == Some(rustix::io::Errno::MFILE.raw_os_error())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Anchor, DirCache};
+    use crate::fsx::Root;
+
+    #[test]
+    fn lstat_retains_parents_only_on_unix() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        std::fs::create_dir_all(temp.path().join("dir/sub"))?;
+        std::fs::write(temp.path().join("dir/sub/file"), b"tracked")?;
+        let root = Anchor::open(temp.path(), Root::Worktree)?;
+        let mut dirs = DirCache::new(&root);
+        assert!(dirs.lstat(b"dir/sub/file")?.is_some());
+        #[cfg(unix)]
+        assert_eq!(dirs.held.len(), 2);
+        #[cfg(not(unix))]
+        assert!(dirs.held.is_empty());
+        Ok(())
     }
 }
