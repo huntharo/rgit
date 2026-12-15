@@ -489,3 +489,76 @@ impl SplitTab for [u8] {
         Some((&self[..tab], &self[tab + 1..]))
     }
 }
+
+/// Hide an in-place edit from every stat field except one. Both readers
+/// inspect the same checksummed index without refreshing it.
+#[cfg(unix)]
+#[test]
+fn device_change_is_trusted_but_inode_change_rechecks_content() -> Result {
+    let fixture = repository()?;
+    let root = fixture.path();
+    let path = root.join("file");
+    write(root, "file", b"aaaa\n")?;
+    set_mtime(&path, SystemTime::now() - Duration::from_secs(3600))?;
+    commit_all(root)?;
+    cgit(root, &["config", "core.trustctime", "false"])?;
+    rewrite_keeping_mtime(&path, b"bbbb\n")?;
+    let index = root.join(".git/index");
+    let original = fs::read(&index)?;
+    let end = original.len() - 20;
+    for (field, dirty) in [(16, false), (20, true)] {
+        let mut bytes = original.clone();
+        bytes[12 + field + 3] ^= 1;
+        let digest = crate::lifecycle_support::sha::sha1(&bytes[..end]);
+        bytes[end..].copy_from_slice(&digest);
+        fs::write(&index, &bytes)?;
+        for args in [STATUS, &["diff", "--name-only"]] {
+            let expected = cgit(root, args)?;
+            assert_eq!(!expected.is_empty(), dirty);
+            let tripwire = (!dirty).then_some("inspect.before-leaf-open:error");
+            assert_eq!(rgit_ok(root, args, tripwire)?, expected);
+        }
+        assert_eq!(fs::read(&index)?, bytes);
+        let tripwire = (!dirty).then_some("add.before-leaf-open:error");
+        rgit_ok(root, &["add", "-u"], tripwire)?;
+        assert_eq!(
+            !cgit(root, &["diff", "--cached", "--name-only"])?.is_empty(),
+            dirty
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cached_diff_rebuilds_missing_or_malformed_tree_extensions() -> Result {
+    let fixture = repository()?;
+    let root = fixture.path();
+    write(root, "stable/file", b"stable\n")?;
+    write(root, "changed/file", b"old\n")?;
+    commit_all(root)?;
+    write(root, "changed/file", b"new\n")?;
+    cgit_refresh(root, &["add", "changed/file"])?;
+    let args = ["diff", "--cached", "--name-status"];
+    let expected = cgit(root, &args)?;
+    assert_eq!(expected, b"M\tchanged/file\n");
+    let index = root.join(".git/index");
+    let original = fs::read(&index)?;
+    let at = original
+        .windows(4)
+        .position(|b| b == b"TREE")
+        .ok_or("expected cache tree")?;
+    let len = u32::from_be_bytes(original[at + 4..at + 8].try_into()?) as usize;
+    for malformed in [false, true] {
+        let mut bytes = original[..original.len() - 20].to_vec();
+        if malformed {
+            bytes[at + 8] = b'x'; // The root must have an empty name.
+        } else {
+            bytes.drain(at..at + 8 + len);
+        }
+        bytes.extend_from_slice(&crate::lifecycle_support::sha::sha1(&bytes));
+        fs::write(&index, &bytes)?;
+        assert_eq!(rgit_ok(root, &args, None)?, expected);
+        assert_eq!(fs::read(&index)?, bytes);
+    }
+    Ok(())
+}

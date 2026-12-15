@@ -88,8 +88,9 @@ impl StatPolicy {
         {
             return false;
         }
-        // Windows records neither field (Git for Windows stores zero).
-        cfg!(not(unix)) || (stat.ino == id.index as u32 && stat.dev == id.volume as u32)
+        // Git compares the inode on Unix. Device numbers can change on
+        // remount. APFS baseline identity still includes the device.
+        cfg!(not(unix)) || stat.ino == id.index as u32
     }
 }
 

@@ -9,7 +9,7 @@ use crate::{Error, IndexEntry, ObjectId, Rename, Repository};
 
 #[cfg(target_os = "macos")]
 pub(crate) mod apfs;
-mod cache_tree;
+pub(crate) mod cache_tree;
 mod stat_cache;
 mod trust;
 mod untracked_cache;
@@ -27,6 +27,8 @@ pub struct StatusPerfCounters {
     pub bloom_dir_queries: usize,
     pub bloom_dir_negatives: usize,
     pub index_dir_probes: usize,
+    pub attribute_lookups: usize,
+    pub tree_reads: usize,
     pub parallel_stat_batches: usize,
     pub parallel_content_batches: usize,
     pub parallel_content_workers: usize,
@@ -61,6 +63,14 @@ fn bump_status_perf(update: impl FnOnce(&mut StatusPerfCounters)) {
         update(&mut counts);
         STATUS_PERF_COUNTERS.set(Some(counts));
     }
+}
+
+pub(crate) fn record_attribute_lookup() {
+    bump_status_perf(|c| c.attribute_lookups += 1);
+}
+
+pub(crate) fn record_tree_read() {
+    bump_status_perf(|c| c.tree_reads += 1);
 }
 
 pub(crate) fn record_parallel_stat_batch() {
@@ -266,13 +276,7 @@ impl Repository {
             |index| {
                 // Without a usable `TREE` extension, hashing the index's
                 // trees is far cheaper than reading all of HEAD's.
-                let cache_tree = match index
-                    .extension(b"TREE")
-                    .and_then(|data| cache_tree::CacheTree::parse(data, hash))
-                {
-                    Some(cache_tree) => Ok(cache_tree),
-                    None => cache_tree::CacheTree::from_index(index, hash),
-                };
+                let cache_tree = cache_tree::CacheTree::for_index(index, hash);
                 let prepared = untracked_cache
                     .then(|| crate::status::untracked_cache::prepare(index, hash, ignorecase));
                 (cache_tree, prepared)
@@ -466,7 +470,7 @@ impl Repository {
                     || !index.plain(position)
                     || !matches!(row.mode, 0o100644 | 0o100755))
                 && trust.unchanged(position, &row, &mut dirs)
-                && worktree.stat_match_safe(row)?
+                && worktree.stat_match_safe(row)
             {
                 continue;
             }

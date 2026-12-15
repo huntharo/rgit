@@ -30,6 +30,16 @@ pub(crate) struct CacheTree<'a> {
 }
 
 impl<'a> CacheTree<'a> {
+    pub(crate) fn for_index(index: &'a IndexView, hash: HashKind) -> Result<Self, Error> {
+        match index
+            .extension(b"TREE")
+            .and_then(|data| Self::parse(data, hash))
+        {
+            Some(tree) => Ok(tree),
+            None => Self::from_index(index, hash),
+        }
+    }
+
     /// Parse the extension; malformed data yields `None` (no shortcut).
     pub(crate) fn parse(mut data: &'a [u8], hash: HashKind) -> Option<Self> {
         let mut nodes: Vec<Node<'a>> = Vec::new();

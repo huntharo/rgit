@@ -635,7 +635,7 @@ fn loose_names_bytes(id: &ObjectId) -> Result<([u8; 2], Vec<u8>), Error> {
     Ok(([hex[0], hex[1]], hex[2..].to_vec()))
 }
 
-fn loose_rel(id: &ObjectId) -> Result<Vec<u8>, Error> {
+pub(crate) fn loose_rel(id: &ObjectId) -> Result<Vec<u8>, Error> {
     let (fanout, name) = loose_names(id)?;
     Ok([fanout, b"/".to_vec(), name].concat())
 }

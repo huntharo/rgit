@@ -713,6 +713,11 @@ pub(crate) fn file_stat(path: Vec<u8>, old: Option<&Version>, new: Option<&Versi
     {
         stat.binary_sizes = Some((before.len(), after.len()));
         stat.unchanged_binary = before == after;
+    } else if let Some((insertions, deletions)) =
+        crate::diff_options::alignment::quick_counts(before, after)
+    {
+        stat.insertions = insertions;
+        stat.deletions = deletions;
     } else if before != after {
         for line in similar::TextDiff::from_lines(before, after).iter_all_changes() {
             match line.tag() {

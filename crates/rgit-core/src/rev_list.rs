@@ -1835,7 +1835,11 @@ impl Repository {
             ) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let refs = self.inner.open_ref_view()?;
+        let refs = if revisions.iter().all(|r| *r == b"HEAD".as_slice()) {
+            self.inner.head_view()?
+        } else {
+            self.inner.open_ref_view()?
+        };
         let resolve_pos = |raw: &[u8]| -> Result<Option<u32>, Error> {
             let name = if raw.is_empty() {
                 b"HEAD".as_slice()

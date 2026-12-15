@@ -213,7 +213,7 @@ impl AddStatPolicy {
         {
             return false;
         }
-        cfg!(not(unix)) || (stat.ino == meta.id.index as u32 && stat.dev == meta.id.volume as u32)
+        cfg!(not(unix)) || stat.ino == meta.id.index as u32
     }
 }
 
@@ -1477,7 +1477,7 @@ struct VerifyContext<'a> {
     cache_blobs: bool,
     stat_policy: AddStatPolicy,
     #[cfg(target_os = "macos")]
-    apfs_guard: std::sync::Mutex<Option<crate::status::apfs::Inspection>>,
+    apfs_guard: std::sync::Mutex<Option<crate::status::apfs::Inspection<'a>>>,
 }
 
 #[derive(Default)]
@@ -3437,6 +3437,7 @@ impl MetadataSnapshot {
     }
 
     pub(crate) fn attributes(&self, path: &[u8]) -> Result<BTreeMap<Vec<u8>, Attribute>, Error> {
+        crate::status::record_attribute_lookup();
         self.check(path, false)?;
         if self.attributes.is_empty() && self.info_attributes.is_none() {
             return Ok(BTreeMap::new());

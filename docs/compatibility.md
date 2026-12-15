@@ -828,7 +828,9 @@ Status, worktree diff and ordinary `add` use the Git index stat cache.
 A matching stage-zero entry can skip a content read when its mtime in
 whole seconds precedes the index mtime. Equal or later mtimes are racy
 and cannot establish a stat match. Checks include type, size, mtime,
-ctime, Unix device and inode, and the executable bit. `core.fileMode=false`
+ctime, Unix inode and the executable bit. Git's stat comparison ignores
+device numbers, which can change on remount. APFS generation baselines
+still require the same device and full file ID. `core.fileMode=false`
 ignores the executable bit and `core.trustctime=false` ignores ctime.
 `core.checkStat=minimal` limits the metadata comparison to size and
 whole-second mtime while retaining type and mode checks. As in Git, edits
@@ -864,10 +866,13 @@ no global excludes file, so it does not reuse a cache that consulted one.
 Stat comparisons include nanoseconds, so rgit can read a file that a
 seconds-only C Git build trusts.
 
-Status compares HEAD with the index through the `TREE` extension. It skips
-any directory whose cache-tree node equals HEAD's tree. Without a usable
-extension, it hashes the index's trees in memory and reads HEAD only where
-they differ.
+Status and cached diff compare the selected tree (HEAD by default) with
+the index through the `TREE` extension. They skip
+any directory whose cache-tree node equals the corresponding tree. Without
+a usable extension, they hash the index's trees in memory and read only
+differing directories. Tree-to-tree diff skips equal subtree IDs and
+directories outside the selected paths. With `--find-copies-harder`, an
+addition can require unchanged sources from the old tree.
 
 Builtin text/EOL/ident conversions and clean filters participate in worktree
 comparisons. Custom attributes/excludes paths are refused. Status inspects

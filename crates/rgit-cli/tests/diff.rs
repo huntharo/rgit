@@ -627,3 +627,90 @@ fn removed_intent_to_add_has_an_applicable_deletion_patch() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn pruned_tree_and_index_diffs_keep_copy_sources_and_type_changes() -> Result {
+    for (hash, refs) in [("sha1", "files"), ("sha256", "reftable")] {
+        let tmp = tempdir()?;
+        let root = tmp.path();
+        git(
+            root,
+            &[
+                "init",
+                "-b",
+                "main",
+                "--object-format",
+                hash,
+                "--ref-format",
+                refs,
+            ],
+        )?;
+        fs::create_dir(root.join("stable"))?;
+        fs::write(root.join("stable/source"), b"copy me\n")?;
+        fs::write(root.join("moved"), b"rename me\n")?;
+        fs::write(root.join("swap"), b"file\n")?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "before"])?;
+        fs::remove_file(root.join("swap"))?;
+        fs::create_dir(root.join("swap"))?;
+        fs::write(root.join("swap/child"), b"child\n")?;
+        fs::rename(root.join("moved"), root.join("swap/renamed"))?;
+        fs::copy(root.join("stable/source"), root.join("copy"))?;
+        git(root, &["add", "-A"])?;
+        for base in [vec!["--cached"], vec!["--cached", "HEAD"]] {
+            let mut args = vec!["diff", "--name-status", "-C", "--find-copies-harder"];
+            args.extend(base);
+            support::same(root, &args)?;
+        }
+        git(root, &["commit", "-qm", "after"])?;
+        git(root, &["repack", "-ad"])?;
+        for (a, b) in [("HEAD~1", "HEAD"), ("HEAD", "HEAD~1")] {
+            support::same(
+                root,
+                &["diff", "--name-status", "-C", "--find-copies-harder", a, b],
+            )?;
+            support::same(root, &["diff", "--name-status", a, b, "--", "swap/*"])?;
+            support::same(root, &["diff", "--relative=swap", "--name-status", a, b])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn large_loose_postimage_is_verified_against_a_packed_base() -> Result {
+    let tmp = init("sha1")?;
+    let root = tmp.path();
+    let mut seed = 19u32;
+    let mut bytes = Vec::new();
+    for _ in 0..16384 {
+        for _ in 0..80 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            bytes.push(b'!' + (seed % 90) as u8);
+        }
+        bytes.push(b'\n');
+    }
+    fs::write(root.join("large"), &bytes)?;
+    git(root, &["add", "large"])?;
+    git(root, &["commit", "-qm", "before"])?;
+    git(root, &["repack", "-ad"])?;
+    bytes[12345] = b'~';
+    fs::write(root.join("large"), &bytes)?;
+    git(root, &["commit", "-qam", "after"])?;
+    let id = String::from_utf8(git(root, &["rev-parse", "HEAD:large"])?.stdout)?;
+    let path = root
+        .join(".git/objects")
+        .join(&id[..2])
+        .join(id[2..].trim());
+    assert!(fs::metadata(&path)?.len() >= 512 * 1024);
+    let args = ["diff", "--stat", "HEAD~1", "HEAD"];
+    support::same(root, &args)?;
+    support::same(root, &["show", "--stat", "HEAD"])?;
+    let mut compressed = fs::read(&path)?;
+    compressed[8192] ^= 1;
+    fs::remove_file(&path)?;
+    fs::write(path, compressed)?;
+    assert!(!support::rgit(root, &args)?.status.success());
+    Ok(())
+}

@@ -8366,6 +8366,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/w42_plumbing_commands.rs::init_db_delegates_to_init_with_full_flag_parity"
+    },
+    "REQ-PERF-826": {
+      "statement": "Unix stat matching follows C Git across device changes and rechecks inode changes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/status_trust.rs::device_change_is_trusted_but_inode_change_rechecks_content"
+    },
+    "REQ-PERF-827": {
+      "statement": "Clean macOS inspection with a live generation skips per-file attributes and leaf opens with or without the optional baseline.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::clean_stat_plan_skips_attributes_and_leaf_opens"
+    },
+    "REQ-PERF-828": {
+      "statement": "Cached diff reads no shared trees and bounds reads by changed directory depth.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::cached_diff_skips_shared_index_ranges"
+    },
+    "REQ-PERF-829": {
+      "statement": "Tree diff skips equal and pathspec-excluded subtrees independently of unchanged width.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/status_diff_syscall_perf.rs::tree_diff_reads_only_changed_and_selected_ancestors"
+    },
+    "REQ-PERF-830": {
+      "statement": "Bounded positional pack-index pages reuse object IDs, CRCs and both offset tables across alternating lookups.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/pack/point.rs::repeated_point_queries_reuse_oid_crc_and_large_offset_pages"
+    },
+    "REQ-PERF-831": {
+      "statement": "Tree and cached comparisons preserve unchanged copy sources, renames and file-directory changes across files and reftable backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff.rs::pruned_tree_and_index_diffs_keep_copy_sources_and_type_changes"
+    },
+    "REQ-PERF-832": {
+      "statement": "The bounded Myers diffstat shortcut preserves insertion and deletion counts and defers ambiguous line endings to the full renderer.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/diff_options/alignment.rs::bounded_stat_counts_match_full_myers"
+    },
+    "REQ-PERF-833": {
+      "statement": "Overlapping large loose blob verification with packed base reads preserves diffstat output and rejects corrupt postimages.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff.rs::large_loose_postimage_is_verified_against_a_packed_base"
     }
   }
 }

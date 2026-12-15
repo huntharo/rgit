@@ -401,7 +401,7 @@ impl Repository {
     }
 
     pub(crate) fn head_reference(&self) -> Result<(Option<Vec<u8>>, Option<Oid>), Error> {
-        self.head_in(&RefView::open(self)?)
+        self.head_in(&self.head_view()?)
     }
 
     pub(crate) fn head_in(
@@ -606,7 +606,11 @@ impl Repository {
         revision: &[u8],
         reader: &mut ReadSession<&super::odb::ObjectDatabase>,
     ) -> Result<Oid, Error> {
-        let refs = RefView::open(self)?;
+        let refs = if revision.split(|&b| matches!(b, b'^' | b'~')).next() == Some(b"HEAD") {
+            self.head_view()?
+        } else {
+            RefView::open(self)?
+        };
         self.resolve_with_refs(revision, &refs, reader)
     }
 

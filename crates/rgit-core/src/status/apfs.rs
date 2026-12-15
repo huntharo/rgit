@@ -83,8 +83,9 @@ impl BeforeRead {
 
 type Entries = HashMap<Vec<u8>, (FileStat, Option<NonZeroU32>)>;
 
-pub(crate) struct Inspection {
-    root: Anchor,
+pub(crate) struct Inspection<'a> {
+    root: &'a Anchor,
+    dirs: crate::fsx::DirCache<'a>,
     cache: Option<Cache>,
     // Retain observations for the inspection. Sorted paths can revisit a
     // parent after a child, so caching only the last directory rescans wide
@@ -95,10 +96,10 @@ pub(crate) struct Inspection {
     permit_apfs_stat: bool,
 }
 
-impl Inspection {
+impl<'a> Inspection<'a> {
     pub(crate) fn new(
         repo: &Repository,
-        root: &Anchor,
+        root: &'a Anchor,
         git: &Anchor,
         modified: SystemTime,
     ) -> Self {
@@ -114,7 +115,8 @@ impl Inspection {
         // also declines the optional stat shortcut on APFS.
         let permit_apfs_stat = !enabled || cache.as_ref().is_some_and(|cache| cache.valid);
         Self {
-            root: root.clone(),
+            root,
+            dirs: crate::fsx::DirCache::new(root),
             cache,
             permit_apfs_stat,
             batches: HashMap::new(),
@@ -125,10 +127,6 @@ impl Inspection {
                 .and_then(|age| i64::try_from(age.as_secs()).ok())
                 .unwrap_or(i64::MIN),
         }
-    }
-
-    pub(crate) fn enabled(&self) -> bool {
-        self.cache.is_some()
     }
 
     fn has_baseline(&self, path: &[u8]) -> bool {
@@ -170,15 +168,17 @@ impl Inspection {
         if workers < 2 || self.remaining == 0 {
             return;
         }
-        let mut parents: Vec<_> = parents
-            .filter(|parent| !self.batches.contains_key(*parent))
-            .collect();
+        let mut parents: Vec<_> = parents.collect();
+        // Consecutive siblings usually dominate a window. Hash only the
+        // distinct parents and still coalesce revisits after a child.
+        parents.dedup();
+        parents.retain(|parent| !self.batches.contains_key(*parent));
         parents.sort_unstable();
         parents.dedup();
         if parents.len() < workers {
             return;
         }
-        let root = &self.root;
+        let root = self.root;
         let budget = self.remaining / workers;
         let io = crate::fsx::current_io_scope();
         std::thread::scope(|scope| {
@@ -187,18 +187,17 @@ impl Inspection {
                 let io = io.clone();
                 let work = move || {
                     let _guard = crate::fsx::enter_io_scope(io);
+                    let mut dirs = crate::fsx::DirCache::new(root);
                     let mut remaining = budget;
                     let mut batches = Vec::with_capacity(chunk.len());
                     for &parent in chunk {
                         if remaining == 0 {
                             break;
                         }
-                        let dir = if parent.is_empty() {
-                            Some(root.clone())
-                        } else {
-                            root.sub(parent).ok()
-                        };
-                        let entries = dir.and_then(|dir| batch(&dir, &mut remaining));
+                        let entries = dirs
+                            .get_held(parent)
+                            .ok()
+                            .and_then(|dir| batch(&dir, &mut remaining));
                         batches.push((parent.to_vec(), entries));
                     }
                     (budget - remaining, batches)
@@ -218,22 +217,33 @@ impl Inspection {
 
     /// Use the same anchored observation for both stat and generation
     /// checks. Missing metadata still takes the no-follow lstat path.
-    pub(crate) fn stat_match(&self, trust: &super::Trust, entry: &EntryRef<'_>) -> Option<bool> {
+    pub(crate) fn stat_match(
+        &self,
+        trust: &super::Trust,
+        pos: usize,
+        entry: &EntryRef<'_>,
+    ) -> Option<bool> {
         let (parent, leaf) = parent_leaf(entry.path);
-        let (stat, _) = self.batches.get(parent)?.as_ref()?.get(leaf)?;
-        Some(trust.policy.unchanged_fields(
-            entry,
-            Kind::File {
-                executable: stat.executable,
-            },
-            stat.size,
-            crate::fsx::FileId {
-                volume: stat.dev as u64,
-                index: stat.ino.into(),
-            },
-            stat.mtime,
-            stat.ctime,
-        ))
+        let (stat, generation) = self.batches.get(parent)?.as_ref()?.get(leaf)?;
+        if generation.is_none() || !self.permit_apfs_stat || !self.stat_eligible(entry) {
+            return Some(false);
+        }
+        Some(
+            trust.monitor_clean(pos, entry.path)
+                || trust.policy.unchanged_fields(
+                    entry,
+                    Kind::File {
+                        executable: stat.executable,
+                    },
+                    stat.size,
+                    crate::fsx::FileId {
+                        volume: stat.dev as u64,
+                        index: stat.ino.into(),
+                    },
+                    stat.mtime,
+                    stat.ctime,
+                ),
+        )
     }
 
     fn observed(&mut self, path: &[u8]) -> Option<(FileStat, Option<NonZeroU32>)> {
@@ -241,13 +251,12 @@ impl Inspection {
         let entries = if let Some(entries) = self.batches.get(parent) {
             entries
         } else {
-            // Resolve the parent from the worktree root when taking the
-            // batch. A separate metadata pass may hold an older directory
-            // after a concurrent rename.
+            // A separate metadata pass may hold a renamed directory. Recheck
+            // cached edges here, including when staging uses this guard.
             let directory = if parent.is_empty() {
                 Some(self.root.clone())
             } else {
-                self.root.sub(parent).ok()
+                self.dirs.get(parent).ok()
             };
             let entries = directory.and_then(|dir| batch(&dir, &mut self.remaining));
             self.batches.entry(parent.to_vec()).or_insert(entries)
@@ -255,14 +264,17 @@ impl Inspection {
         entries.as_ref()?.get(leaf).copied()
     }
 
+    fn stat_eligible(&self, entry: &EntryRef<'_>) -> bool {
+        entry.stage == 0
+            && !entry.intent_to_add
+            && !self.has_baseline(entry.path)
+            && validate_path(entry.path).is_ok()
+    }
+
     /// Guard stat and monitor matches, including a
     /// fresh C Git index with no generation baseline.
     pub(crate) fn permits_stat_match(&mut self, entry: EntryRef<'_>) -> bool {
-        if validate_path(entry.path).is_err()
-            || self.has_baseline(entry.path)
-            || entry.stage != 0
-            || entry.intent_to_add
-        {
+        if !self.stat_eligible(&entry) {
             return false;
         }
         let permit = self.permit_apfs_stat;

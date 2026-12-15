@@ -941,6 +941,7 @@ fn print_patch(
 ) -> Result<u8> {
     let filter = rgit_core::diff_options::DiffFilter::default();
     let request = rgit_core::DiffRequest {
+        dirstat_changes: false,
         relative: b"",
         pickaxe: Default::default(),
         style: rgit_core::log_show::HistoryDiff::Patch,

@@ -1156,6 +1156,12 @@ impl Pack {
                 super::odb::bump_pack_window_fill();
                 PackWindowCache::with_whole_pack(meta.len, buf)
             }
+            // Large positional indexes serve scattered object reads. Avoid
+            // fetching a full MiB for each unrelated commit or subtree.
+            None if point.is_some() => PackWindowCache {
+                window_size: 64 * 1024,
+                ..PackWindowCache::new(meta.len)
+            },
             None => PackWindowCache::new(meta.len),
         };
         let mut pack = Self {

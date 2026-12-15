@@ -540,3 +540,117 @@ fn status_and_diff_match_c_git_across_clean_dirty_symlink_mode_racy_and_subdirs(
     }
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn clean_stat_plan_skips_attributes_and_leaf_opens() -> Result {
+    use std::os::fd::AsFd;
+    let tmp = build_nested_repo(16, 40, true)?;
+    let root = tmp.path();
+    if !rgit_fs_macos::is_apfs(File::open(root)?.as_fd())? {
+        eprintln!("SKIP: live generation guard requires APFS");
+        return Ok(());
+    }
+    for setting in ["auto", "off"] {
+        git(root, &["config", "rgit.apfsGenCache", setting])?;
+        let repo = Repository::discover(root)?;
+        for status in [false, true] {
+            let inspect = |paths: &[Vec<u8>]| -> Result {
+                if status {
+                    assert!(
+                        repo.status_report_paths(
+                            StatusOptions {
+                                untracked: UntrackedMode::None,
+                                ..Default::default()
+                            },
+                            paths
+                        )?
+                        .tracked
+                        .is_empty()
+                    );
+                } else {
+                    assert!(
+                        repo.diff_selected(DiffSource::IndexToWorktree, paths, false)?
+                            .0
+                            .is_empty()
+                    );
+                }
+                Ok(())
+            };
+            // The IO scope counts repository metadata too. Compare with
+            // the same command selecting no tracked leaves.
+            let (result, fixed) = measure_worktree_io(|| inspect(&[b"absent".to_vec()]));
+            result?;
+            let ((result, perf), io) =
+                measure_worktree_io(|| rgit_core::measure_status_perf(|| inspect(&[])));
+            result?;
+            assert_eq!(perf.attribute_lookups, 0, "{setting}: {perf:?}");
+            assert_eq!(io.file_reads, 0, "{setting}: {io:?}");
+            assert_eq!(io.file_opens, fixed.file_opens, "{setting}: {io:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cached_diff_skips_shared_index_ranges() -> Result {
+    for width in [10, 100] {
+        let tmp = build_nested_repo(width, 1, true)?;
+        let root = tmp.path();
+        let repo = Repository::discover(root)?;
+        for staged in [false, true] {
+            if staged {
+                write_file(root, "d01/sub/f0000.txt", b"changed\n")?;
+                git(root, &["add", "d01"])?;
+            }
+            for source in [
+                DiffSource::HeadToIndex,
+                DiffSource::TreeToIndex(BStr::new(b"HEAD")),
+            ] {
+                let (diff, perf) =
+                    rgit_core::measure_status_perf(|| repo.diff_selected(source, &[], false));
+                let rows = diff?.0;
+                assert_eq!(rows.len(), usize::from(staged));
+                if staged {
+                    assert_eq!(rows[0].path, b"d01/sub/f0000.txt");
+                }
+                assert_eq!(
+                    perf.tree_reads,
+                    if staged { 3 } else { 0 },
+                    "{width}: {perf:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tree_diff_reads_only_changed_and_selected_ancestors() -> Result {
+    for width in [10, 100] {
+        let tmp = build_nested_repo(width, 1, true)?;
+        let root = tmp.path();
+        for d in ["d01", "d02"] {
+            write_file(root, &format!("{d}/sub/f0000.txt"), b"changed\n")?;
+        }
+        git(root, &["commit", "-qam", "two changes"])?;
+        let repo = Repository::discover(root)?;
+        let (left, right) = (BStr::new(b"HEAD~1"), BStr::new(b"HEAD"));
+        for source in [
+            DiffSource::Trees(left, right),
+            DiffSource::TreesById(repo.resolve(left)?, repo.resolve(right)?),
+        ] {
+            for (paths, count, reads) in [
+                (vec![], 2, 10),
+                (vec![b"d01".to_vec()], 1, 6),
+                (vec![b"d03".to_vec()], 0, 2),
+            ] {
+                let (diff, perf) =
+                    rgit_core::measure_status_perf(|| repo.diff_selected(source, &paths, false));
+                assert_eq!(diff?.0.len(), count);
+                assert_eq!(perf.tree_reads, reads, "{width}: {perf:?}");
+            }
+        }
+    }
+    Ok(())
+}

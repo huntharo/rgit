@@ -99,6 +99,8 @@ pub struct DiffRequest<'a> {
     pub content: ContentDiff<'a>,
     pub order: crate::diff_options::DiffOrder<'a>,
     pub filter: &'a DiffFilter,
+    /// Collect byte damage for --dirstat=changes.
+    pub dirstat_changes: bool,
     pub raw: bool,
     pub check: bool,
     /// Presentation of changed gitlinks in patches.
@@ -147,7 +149,7 @@ pub struct DiffReport {
     pub(crate) check_rules: crate::diff_options::WhitespaceRules,
     /// Per destination path, bytes removed from the source plus bytes added
     /// to the destination, ignoring moved chunks (`--dirstat=changes`).
-    /// Filled for statistics requests.
+    /// Filled when the request sets `dirstat_changes`.
     pub damage: Vec<(Vec<u8>, usize)>,
 }
 
@@ -384,6 +386,7 @@ impl Repository {
             source,
             paths,
             &DiffRequest {
+                dirstat_changes: false,
                 relative: b"",
                 pickaxe: Default::default(),
                 style,
@@ -436,6 +439,7 @@ impl Repository {
             DiffSource::TreesById(base, outcome.tree),
             &[],
             &DiffRequest {
+                dirstat_changes: false,
                 relative: b"",
                 pickaxe: Default::default(),
                 style: HistoryDiff::Stat,
@@ -463,6 +467,7 @@ impl Repository {
             source,
             paths,
             &DiffRequest {
+                dirstat_changes: false,
                 relative: b"",
                 pickaxe: Default::default(),
                 style: HistoryDiff::Patch,
@@ -623,13 +628,14 @@ impl Repository {
         let selected = |path: &[u8]| path.starts_with(request.relative) && selector.select(path);
         let common = self.common_anchor()?;
         let git = self.git_dir_anchor()?;
-        let tree = |rev: &crate::BStr| {
+        let hash = self.object_hash();
+        let resolve = |rev: &crate::BStr| {
             let bytes: &[u8] = rev.as_ref();
-            if bytes == crate::submodule::empty_tree(self.object_hash()).as_bytes() {
-                return Ok(Vec::new());
+            if bytes == crate::submodule::empty_tree(hash).as_bytes() {
+                Ok(ObjectId::empty_tree(hash))
+            } else {
+                self.resolve(rev)
             }
-            let id = self.resolve(rev)?;
-            self.tree_entries_at(&common, id)
         };
         let mut old;
         let new;
@@ -640,40 +646,68 @@ impl Repository {
         // Gitlink worktree state: (modified, untracked) by path.
         let mut dirty = BTreeMap::new();
         let mut probe = None;
-        if let Trees(left, right) = source {
-            old = match tree(left) {
-                Err(Error::UnexpectedKind {
-                    actual: ObjectKind::Blob,
-                    ..
-                }) if paths.is_empty() => {
-                    return self.blob_diff(&common, left, right, request);
+        if matches!(source, Trees(..) | TreesById(..)) {
+            let mut walk = crate::history_filter::TreeChanges::new(self)?;
+            let (left, right) = match source {
+                Trees(left, right) => {
+                    let left_id = resolve(left)?;
+                    let root = match walk.objects.tree_id(left_id, hash) {
+                        Err(Error::UnexpectedKind {
+                            actual: ObjectKind::Blob,
+                            ..
+                        }) if paths.is_empty() => {
+                            return self.blob_diff(&common, left, right, request);
+                        }
+                        result => result?,
+                    };
+                    (root, resolve(right)?)
                 }
-                result => result?,
+                TreesById(left, right) => (walk.objects.tree_id(left, hash)?, right),
+                _ => unreachable!(),
             };
-            new = tree(right)?;
-        } else if let TreesById(left, right) = source {
-            old = if left.is_empty_tree() {
-                Vec::new()
-            } else {
+            let right = walk.objects.tree_id(right, hash)?;
+            let rows = walk.for_diff(left, right, &specs, request.relative)?;
+            let mut before = Vec::new();
+            let mut after = Vec::new();
+            let mut added = false;
+            for row in rows.into_values() {
+                added |= row.before.is_none();
+                before.extend(row.before);
+                after.extend(row.after);
+            }
+            // Unchanged files are potential sources only for -C --find-copies-harder.
+            old = if added && request.similarity.copies_harder {
+                // Compute changes before adding unchanged copy sources.
+                legacy = Some(crate::status::staged_changes(&before, &after));
                 self.tree_entries_at(&common, left)?
+            } else {
+                before
             };
-            new = self.tree_entries_at(&common, right)?;
+            new = after;
         } else {
             self.inspection_execution_policy()?;
-            let (view, baseline) = self.read_index_view_with(&git, || match source {
-                IndexToWorktree => Ok(Vec::new()),
-                HeadToIndex if self.inner.format().reftable => Ok(self
-                    .inner
-                    .head_id()?
-                    .map(|oid| self.tree_entries_at(&common, oid.into()))
-                    .transpose()?
-                    .unwrap_or_default()),
-                HeadToIndex => self.head_entries(&git, &common),
-                TreeToIndex(rev) | TreeToWorktree(rev) => tree(rev),
-                Trees(_, _) | TreesById(_, _) => unreachable!("handled before reading the index"),
+            // Keep tree-to-worktree expansion overlapped with index decoding.
+            // Cached diffs need only the root until the index is available.
+            let (view, baseline) = self.read_index_view_with(&git, || -> Result<_, Error> {
+                let id = match source {
+                    IndexToWorktree => None,
+                    TreeToWorktree(rev) => {
+                        return Ok((self.tree_entries_at(&common, resolve(rev)?)?, None));
+                    }
+                    HeadToIndex => self.inner.head_id()?.map(ObjectId::from),
+                    TreeToIndex(rev) => Some(resolve(rev)?),
+                    Trees(..) | TreesById(..) => unreachable!("handled before reading the index"),
+                };
+                let Some(id) = id else {
+                    return Ok((Vec::new(), None));
+                };
+                let mut objects = InspectionObjects::new(self, &common)?;
+                let root = objects.tree_id(id, hash)?;
+                Ok((Vec::new(), Some((objects, root))))
             })?;
-            old = baseline?;
+            let (entries, baseline) = baseline?;
             if matches!(source, IndexToWorktree | TreeToWorktree(_)) {
+                old = entries;
                 let anchor = self.worktree_anchor()?;
                 // Share status's held-directory metadata walk. Opening each
                 // ancestor from the root for every leaf directory dominated
@@ -745,7 +779,7 @@ impl Repository {
                                     || !view.plain(pos)
                                     || !matches!(entry.mode, 0o100644 | 0o100755))
                                 && trust.unchanged(pos, &entry, &mut dirs)
-                                && worktree.stat_match_safe(entry)?
+                                && worktree.stat_match_safe(entry)
                             {
                                 None
                             } else {
@@ -854,14 +888,38 @@ impl Repository {
                 conversion_warnings = worktree.warnings.unwrap_or_default();
                 new = working;
             } else {
-                let staged = crate::status::staged_against_rows(&old, &view, 0..view.len());
+                use crate::status::cache_tree::{CacheTree, HeadView, head_view};
+                let mut head = match baseline {
+                    Some((mut objects, root)) => {
+                        let cache = CacheTree::for_index(&view, hash)?;
+                        head_view(&mut objects, root, hash, &view, Some(&cache))?
+                    }
+                    None => HeadView::empty(),
+                };
+                let staged = crate::status::staged_against_rows(
+                    &head.entries,
+                    &view,
+                    head.outside_shared(view.len()),
+                );
+                old = std::mem::take(&mut head.entries);
+                if request.similarity.copies_harder && staged.iter().any(|(_, code)| *code == b'A')
+                {
+                    old.extend(
+                        (0..view.len())
+                            .filter(|&pos| head.is_shared(pos))
+                            .filter_map(|pos| view.get(pos))
+                            .map(EntryRef::to_index_entry),
+                    );
+                }
                 new = staged
                     .iter()
                     .filter(|(path, _)| selected(path))
                     .filter_map(|(path, _)| view.stage_zero(path))
                     .chain(
-                        view.iter()
-                            .filter(|entry| entry.stage != 0 && selected(entry.path)),
+                        head.outside_shared(view.len())
+                            .filter(|&pos| view.stage(pos) != 0)
+                            .filter_map(|pos| view.get(pos))
+                            .filter(|entry| selected(entry.path)),
                     )
                     .map(EntryRef::to_index_entry)
                     .collect();
@@ -1119,15 +1177,13 @@ impl Repository {
                 continue;
             }
             if change.code != b'U' && (payload || inspect_lines) {
-                let old = old_entry
-                    .map(|entry| diff_blob(&mut objects, entry))
-                    .transpose()?;
-                let new = if let Some(version) = versions.remove(path) {
-                    Some(version)
+                let (old, new) = if let Some(version) = versions.remove(path) {
+                    (
+                        old_entry.map(|e| diff_blob(&mut objects, e)).transpose()?,
+                        Some(version),
+                    )
                 } else {
-                    new_entry
-                        .map(|entry| diff_blob(&mut objects, entry))
-                        .transpose()?
+                    diff_blob_pair(&mut objects, old_entry.copied(), new_entry.copied())?
                 };
                 if interactive
                     && request.content.is_binary(
@@ -1374,11 +1430,27 @@ pub(crate) fn report_pair(
     let old = pair.old.map_or(&[][..], |version| version.data.as_slice());
     let new = pair.new.map_or(&[][..], |version| version.data.as_slice());
     let binary = request.content.is_binary(old, new);
-    let text = (old != new && !binary).then(|| match pair.dissimilarity {
+    let counts = if request.style == HistoryDiff::Stat
+        && !request.check
+        && !binary
+        && old != new
+        && pair.dissimilarity.is_none()
+        && request.content.algorithm.unwrap_or_default()
+            == crate::diff_options::DiffAlgorithm::Myers
+        && request.content.whitespace == crate::diff_options::Whitespace::Exact
+        && !request.content.ignore_blank_lines
+        && request.content.anchors.is_empty()
+    {
+        crate::diff_options::alignment::quick_counts(old, new)
+    } else {
+        None
+    };
+    let text = (counts.is_none() && old != new && !binary).then(|| match pair.dissimilarity {
         Some(_) => TextChanges::rewrite(old, new),
         None => TextChanges::new(old, new, &request.content),
     });
-    let visible = status != b'M'
+    let visible = counts.is_some()
+        || status != b'M'
         || pair
             .old
             .zip(pair.new)
@@ -1401,12 +1473,17 @@ pub(crate) fn report_pair(
                 binary_sizes: binary.then_some((old.len(), new.len())),
                 unchanged_binary: binary && old == new,
             };
-            if let Some(text) = &text {
+            if let Some((insertions, deletions)) = counts {
+                row.insertions = insertions;
+                row.deletions = deletions;
+            } else if let Some(text) = &text {
                 text.count(&mut row);
             }
-            report
-                .damage
-                .push((pair.to.to_vec(), change_damage(old, new)));
+            if request.dirstat_changes {
+                report
+                    .damage
+                    .push((pair.to.to_vec(), change_damage(old, new)));
+            }
             report.diff.stats.push(row.clone());
             stat = Some(row);
         }
@@ -1655,6 +1732,44 @@ pub(crate) fn diff_blob(
     diff_blob_row(objects, entry.into())
 }
 
+/// Overlap inflation and verification of a large loose postimage with
+/// reading the base. Keep the pack session and error order on the caller.
+pub(crate) fn diff_blob_pair(
+    objects: &mut InspectionObjects,
+    old: Option<&IndexEntry>,
+    new: Option<&IndexEntry>,
+) -> Result<(Option<Version>, Option<Version>), Error> {
+    if let (Some(a), Some(b)) = (old, new)
+        && a.id != b.id
+        && matches!(a.mode, 0o100644 | 0o100755)
+        && matches!(b.mode, 0o100644 | 0o100755)
+        && !failpoint_active()
+        && !sequential_content_forced()
+        && let Some(anchor) = objects.large_loose(b.id)
+    {
+        let io = crate::fsx::current_io_scope();
+        let mut result = None;
+        let before = std::thread::scope(|scope| {
+            let _ = std::thread::Builder::new().spawn_scoped(scope, || {
+                let _guard = crate::fsx::enter_io_scope(io);
+                crate::store::odb::bump_loose_probe();
+                result = Some(crate::write::read_inspection_loose(&anchor, &b.id));
+            });
+            diff_blob(objects, a)
+        })?;
+        let after = match result.transpose()?.flatten() {
+            Some((kind, data)) => blob_version(b.into(), kind, data)?,
+            // Spawn failed or the loose object was packed meanwhile.
+            None => diff_blob(objects, b)?,
+        };
+        return Ok((Some(before), Some(after)));
+    }
+    Ok((
+        old.map(|e| diff_blob(objects, e)).transpose()?,
+        new.map(|e| diff_blob(objects, e)).transpose()?,
+    ))
+}
+
 fn diff_blob_row(objects: &mut InspectionObjects, entry: EntryRef<'_>) -> Result<Version, Error> {
     if entry.mode == crate::submodule::GITLINK {
         return Ok(Version {
@@ -1669,6 +1784,10 @@ fn diff_blob_row(objects: &mut InspectionObjects, entry: EntryRef<'_>) -> Result
         ));
     }
     let (actual, data) = objects.read(entry.id)?;
+    blob_version(entry, actual, data)
+}
+
+fn blob_version(entry: EntryRef<'_>, actual: ObjectKind, data: Vec<u8>) -> Result<Version, Error> {
     if actual != ObjectKind::Blob {
         return Err(Error::UnexpectedKind {
             expected: ObjectKind::Blob,
@@ -1680,6 +1799,15 @@ fn diff_blob_row(objects: &mut InspectionObjects, entry: EntryRef<'_>) -> Result
         id: entry.id,
         data,
     })
+}
+
+#[derive(Clone, Copy)]
+enum StatCheck {
+    Read,
+    Match,
+    // The same bulk observation proved both stat and generation.
+    #[cfg(target_os = "macos")]
+    Guarded,
 }
 
 /// A window of ordered results. Only the caller resolves attributes, invokes
@@ -1815,7 +1943,7 @@ pub(crate) struct ContentChecks<'a> {
 impl<'a> ContentChecks<'a> {
     const WINDOW: usize = 8192;
     const PARALLEL_THRESHOLD: usize = 512;
-    const MAX_WORKERS: usize = 4;
+    const MAX_WORKERS: usize = 8;
 
     pub(crate) fn new(
         index: &'a IndexView,
@@ -1872,7 +2000,7 @@ impl<'a> ContentChecks<'a> {
     }
 
     fn run_slice(
-        pass: &ContentPass<'_>,
+        pass: &ContentPass<'_, '_>,
         index: &IndexView,
         first: usize,
         rows: &mut [Result<Check, Error>],
@@ -1928,7 +2056,7 @@ impl<'a> ContentChecks<'a> {
         reader: &mut WorktreeRead<'_>,
         start: usize,
         count: usize,
-    ) -> Vec<bool> {
+    ) -> Vec<StatCheck> {
         let trust = self.trust;
         let anchor = reader.anchor;
         let index = self.index;
@@ -1948,7 +2076,7 @@ impl<'a> ContentChecks<'a> {
         if ranges.len() > 1 {
             crate::status::record_parallel_stat_batch();
         }
-        let mut result = vec![false; count];
+        let mut result = vec![StatCheck::Read; count];
         let io_scope = crate::fsx::current_io_scope();
         std::thread::scope(|scope| {
             let mut tail = result.as_mut_slice();
@@ -1966,11 +2094,17 @@ impl<'a> ContentChecks<'a> {
                             && let Some(entry) = index.get(pos)
                         {
                             #[cfg(target_os = "macos")]
-                            if let Some(matches) = apfs.and_then(|a| a.stat_match(trust, &entry)) {
-                                *clean = matches || trust.monitor_clean(pos, entry.path);
+                            if let Some(matches) =
+                                apfs.and_then(|a| a.stat_match(trust, pos, &entry))
+                            {
+                                if matches {
+                                    *clean = StatCheck::Guarded;
+                                }
                                 continue;
                             }
-                            *clean = trust.unchanged(pos, &entry, &mut dirs);
+                            if trust.unchanged(pos, &entry, &mut dirs) {
+                                *clean = StatCheck::Match;
+                            }
                         }
                     }
                 };
@@ -2083,17 +2217,17 @@ impl<'a> ContentChecks<'a> {
     }
 }
 
-struct ContentPass<'a> {
-    anchor: &'a Anchor,
+struct ContentPass<'a, 'root> {
+    anchor: &'root Anchor,
     repo: &'a Repository,
     replacements: bool,
     filemode: bool,
     warnings: bool,
     #[cfg(target_os = "macos")]
-    apfs: std::sync::Mutex<&'a mut Option<crate::status::apfs::Inspection>>,
+    apfs: std::sync::Mutex<&'a mut Option<crate::status::apfs::Inspection<'root>>>,
 }
 
-impl ContentPass<'_> {
+impl ContentPass<'_, '_> {
     fn check(
         &self,
         entry: EntryRef<'_>,
@@ -2227,7 +2361,7 @@ pub(crate) struct WorktreeRead<'a> {
     dirs: Option<crate::fsx::DirCache<'a>>,
     lazy: Option<LazyMetadata>,
     #[cfg(target_os = "macos")]
-    apfs: Option<crate::status::apfs::Inspection>,
+    apfs: Option<crate::status::apfs::Inspection<'a>>,
 }
 
 /// Directories whose attribute and ignore files are read on first use.
@@ -2512,16 +2646,13 @@ impl<'a> WorktreeRead<'a> {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn enable_apfs_cache(
-        &mut self,
-        git: &Anchor,
-        modified: std::time::SystemTime,
-    ) -> bool {
-        let inspection =
-            crate::status::apfs::Inspection::new(self.repo, self.anchor, git, modified);
-        let enabled = inspection.enabled();
-        self.apfs = Some(inspection);
-        enabled
+    pub(crate) fn enable_apfs_cache(&mut self, git: &Anchor, modified: std::time::SystemTime) {
+        self.apfs = Some(crate::status::apfs::Inspection::new(
+            self.repo,
+            self.anchor,
+            git,
+            modified,
+        ));
     }
 
     #[cfg(target_os = "macos")]
@@ -2533,7 +2664,7 @@ impl<'a> WorktreeRead<'a> {
     }
 
     #[cfg(target_os = "macos")]
-    fn eligible_for_cache(&mut self, path: &[u8], require_raw: bool) -> Result<bool, Error> {
+    fn eligible_for_cache(&mut self, path: &[u8]) -> Result<bool, Error> {
         crate::inspection::validate_path(path)?;
         self.ensure_metadata(path)?;
         // A missing tracked parent has no metadata to consult. Let the
@@ -2549,38 +2680,35 @@ impl<'a> WorktreeRead<'a> {
             Some(Attribute::Set | Attribute::Value(_))
         ) && {
             let conversion = crate::conversion::Conversion::new(self.conversion, &attrs)?;
-            !require_raw || !conversion.active()
+            !conversion.active()
         })
     }
 
-    pub(crate) fn stat_match_safe(&mut self, entry: EntryRef<'_>) -> Result<bool, Error> {
+    pub(crate) fn stat_match_safe(&mut self, entry: EntryRef<'_>) -> bool {
+        if self.monitor.contains(entry.path) {
+            return false;
+        }
+        // Disabling the sidecar keeps the live APFS guard. A verified
+        // baseline must still pass the raw-content eligibility checks.
         #[cfg(target_os = "macos")]
-        {
-            if self.monitor.contains(entry.path)
-                || !self
-                    .apfs
-                    .as_mut()
-                    .is_some_and(|apfs| apfs.permits_stat_match(entry))
-            {
-                return Ok(false);
-            }
-            self.eligible_for_cache(entry.path, false)
-        }
+        return self
+            .apfs
+            .as_mut()
+            .is_some_and(|apfs| apfs.permits_stat_match(entry));
         #[cfg(not(target_os = "macos"))]
-        {
-            let _ = entry;
-            Ok(true)
-        }
+        true
     }
 
-    fn plan(&mut self, entry: EntryRef<'_>, stat_matches: bool) -> Result<Check, Error> {
-        #[cfg(not(target_os = "macos"))]
-        if stat_matches {
-            return Ok(Check::Clean);
-        }
+    fn plan(&mut self, entry: EntryRef<'_>, stat: StatCheck) -> Result<Check, Error> {
         let path = entry.path;
         if self.monitor.contains(path) {
             return Ok(Check::Serial(None));
+        }
+        match stat {
+            #[cfg(target_os = "macos")]
+            StatCheck::Guarded => return Ok(Check::Clean),
+            StatCheck::Match if self.stat_match_safe(entry) => return Ok(Check::Clean),
+            StatCheck::Read | StatCheck::Match => {}
         }
         crate::inspection::validate_path(path)?;
         self.ensure_metadata(path)?;
@@ -2601,20 +2729,6 @@ impl<'a> WorktreeRead<'a> {
         let Ok(conversion) = crate::conversion::Conversion::new(self.conversion, &attrs) else {
             return Ok(Check::Serial(None));
         };
-        // A matching Git index can skip the content read even
-        // for built-in text conversion. Filters, monitor dirtiness and
-        // unsupported conversions have already gone to the serial path.
-        // A prior generation baseline must still pass the stronger raw
-        // content check below. Never seed one from a stat match.
-        #[cfg(target_os = "macos")]
-        if stat_matches
-            && self
-                .apfs
-                .as_mut()
-                .is_some_and(|apfs| apfs.permits_stat_match(entry))
-        {
-            return Ok(Check::Clean);
-        }
         #[cfg(target_os = "macos")]
         let cacheable =
             !conversion.active() && self.apfs.as_ref().is_some_and(|apfs| apfs.candidate(entry));
@@ -2653,7 +2767,7 @@ impl<'a> WorktreeRead<'a> {
         #[cfg(target_os = "macos")]
         let cacheable = !refresh
             && self.apfs.as_ref().is_some_and(|apfs| apfs.candidate(entry))
-            && self.eligible_for_cache(entry.path, true)?;
+            && self.eligible_for_cache(entry.path)?;
         #[cfg(target_os = "macos")]
         if cacheable
             && self
@@ -3119,6 +3233,7 @@ pub(crate) fn render_classified(
         display,
         change.code,
         &DiffRequest {
+            dirstat_changes: false,
             relative: b"",
             pickaxe: Default::default(),
             style,

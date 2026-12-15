@@ -1228,6 +1228,7 @@ fn request_pull(
     let (base_hex, end_hex) = (base.to_string(), end.to_string());
     let filter = DiffFilter::default();
     let request = |style| DiffRequest {
+        dirstat_changes: false,
         relative: b"",
         pickaxe: Default::default(),
         style,
