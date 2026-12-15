@@ -1,0 +1,137 @@
+# Replay a repository lifecycle
+
+This POSIX benchmark compares a release build of `rgit` with the Git on PATH.
+It needs Python 3.9+, Git, disk space for several copies of the repository,
+and a filesystem that supports symlinks and executable bits. Use trusted,
+complete SHA-1 repositories. Follow [local CPU checkout](local-cpu-checkout.md)
+for the build, tests and benchmark. With the granted CPU count in `N`, run
+
+```sh
+export RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N
+export RAYON_NUM_THREADS=$N TOKIO_WORKER_THREADS=$N
+cargo build --release --locked -p rgit-cli
+python3 -m unittest discover -s scripts -p 'test_replay_lifecycle_bench.py' -v
+bench=scripts/replay_lifecycle_bench.py
+```
+
+## Select the history
+
+Each public run downloads a fresh mirror. The [manifest](../scripts/replay_corpus.json)
+pins the checkpoint even if the branch advances. Use `--strict-ref` to also
+require reachability from the recorded ref. A missing pin, invalid base or
+failed ancestry check produces `HISTORY_REWRITTEN` and a nonzero exit.
+Check the upstream history before updating a pin. A missing object alone
+doesn't establish why it disappeared.
+
+```sh
+python3 "$bench" verify-corpus --corpus rgit --strict-ref
+python3 "$bench" replay --corpus rgit --strict-ref
+python3 "$bench" replay --corpus ripgrep --full --max-commits 25
+python3 "$bench" replay --local-repo . --last-n 15 --checkpoint-every 5
+repo=/path/to/large/repo
+python3 "$bench" replay --local-repo "$repo" \
+  --checkpoint "$(git -C "$repo" rev-parse HEAD)" \
+  --base "$(git -C "$repo" rev-parse HEAD~50)" --out .local/replay-reports/window
+```
+
+A local run defaults to full history through HEAD. The source supplies
+committed objects only. All writes to Git state happen in temporary repositories.
+Keep reports private since paths, refs, IDs and diagnostics can identify a project.
+Choose output paths outside source data.
+
+* Full replay starts with two empty repositories. Windows start with a mirror
+  checkout copied at the base, including advertised refs and identical packs.
+  This keeps repository scale but can include later objects, so window measurements
+  include existing-object reuse. The seed records ref and pack counts.
+* `--last-n N` uses the Nth first-parent ancestor as the exclusive base, or
+  full history if there are fewer ancestors. Merged branches can add more than
+  N commits. `--max-commits` truncates the oldest-first topological walk.
+* Each commit gets a ref under `refs/replay/`. Replay stages exact blob bytes,
+  modes, deletions and symlinks. Gitlink changes stop with a diagnostic.
+  Both implementations must reproduce the historical tree and the same commit.
+  Replay uses the raw message and both original identities and timestamps.
+  Extra headers such as signatures are omitted. The expected ID is recomputed
+  with the replayed parents when headers or parent IDs change.
+* A real no-commit merge precedes classification. A clean merge must reproduce
+  the recorded tree. Conflicts and historical edits require manual resolution.
+  The harness retains merge state, restores the first-parent files, applies the
+  recorded changes and commits. Divergent merge exits stop the run.
+
+## Refresh packed Orca branches
+
+The public Orca fork advertised 21,620 branches and upstream advertised
+26,424 when pinned. Use the dedicated fetch benchmark to measure the
+cost of refreshing those namespaces. A lifecycle checkpoint only fetches
+the branches pushed during replay.
+
+```sh
+python3 "$bench" fetch-all --corpus orca --upstream-corpus orca-upstream --strict-ref
+python3 "$bench" fetch-all --local-repo /path/to/fork.git --upstream-repo /path/to/upstream.git
+```
+
+Allow space for both mirrors and two working copies. For repeat runs use
+local bare mirrors with the desired branches under `refs/heads/`. A normal
+clone may have only one local branch. The pins verify lineage. Branch tips
+can change over time, so the report records each namespace's actual count
+and SHA-256 digest.
+
+Git seeds both wildcard refspecs, sets main to track the origin branch,
+packs refs and copies the seed. The timed commands use local transport,
+with no pending changes. Compare the tracked branch, all origin branches
+and optionally both remotes in the packed branch refresh table. The harness
+checks every tracking ref and compares the object IDs and multiplicities
+in FETCH_HEAD. Add `--progress` to include the exact two-remote invocation
+`fetch --prune --progress --multiple origin upstream`. The baseline rgit
+build rejects that flag, so leave it off for comparable timings.
+
+## Generate a synthetic workload
+
+```sh
+python3 "$bench" extract-shape --repo "$repo" --out .local/shape.json
+python3 "$bench" synth --shape .local/shape.json --seed 42 --scale 0.05
+```
+
+Extraction reads HEAD blobs and history, retaining counts, directory depths,
+allowlisted extension buckets, sizes rounded up through 4 MiB, NUL-based
+binary fraction, branch and tag counts, merge frequency and average path
+changes per commit. Unknown extensions collapse to `other`. No paths, object
+IDs, messages or file contents enter the profile. Aggregate statistics can
+still be identifying.
+
+Synthetic runs sample these distributions independently and scale file,
+commit, ref and touched-file counts. They use at least two files, four
+commits and one merge, with up to one merge per three changes. Sibling
+branches edit disjoint paths. The generator uses fixed timestamps and
+seeded synthetic bytes. It approximates workload shape, including ref
+growth, without reproducing directory names or exact correlations.
+
+## Read the report
+
+JSON and Markdown go to `.local/replay-reports/` by default. Re-rank saved
+observations or select checkpoint families with
+
+```sh
+python3 "$bench" report .local/replay-reports/window.json --top 20 --out .local/replay-reports/top
+python3 "$bench" replay --local-repo . --last-n 3 --ops status,log,grep,fsck
+python3 "$bench" replay --local-repo . --last-n 3 --skip-ops repack,commit-graph
+```
+
+Check errors and mismatches first. A nonzero replay exit can leave a partial
+report. Reads compare raw stdout digests. Writes check exit status and
+resulting state where applicable, recording presentation differences separately.
+Checkpoints run every K commits and at the last replayed commit. Blame prefers
+a recently changed small text file. Push uses a new branch per checkpoint so
+sibling tips cannot reject each other. Pull starts at the first parent or the
+root itself. Omitted push or fetch prerequisites use untimed Git setup.
+Both integrity checks use C Git `fsck --strict --no-dangling`. Dangling object
+listings from provisional merges are excluded. Any stderr fails the check.
+
+Totals cover paired commands, including integrity checks. Source inspection,
+generation, setup, ref bookkeeping, resolution and independent Git probes
+are outside the timers. Each pair runs Git first. The JSON records wait4 CPU,
+peak RSS, block I/O counts and wall time. Linux `--syscalls` adds strace
+summaries and tracing overhead. Avoid comparing traced with untraced runs.
+Family ratios divide total rgit wall time by Git time. Percentiles use nearest
+rank. Inspect both ratio and absolute delta rankings since short operations
+can have large ratios with little lifetime cost. Use the operation index to
+find the arguments, step, diagnostics and parity fields in JSON.
