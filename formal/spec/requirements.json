@@ -8271,6 +8271,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/w42_inspection_formats.rs::approxidate_and_rfc2822_property_and_boundary_invariants"
     },
+    "REQ-DAG-830": {
+      "statement": "Depth-one clients retain the cut on a no-op and advancing pull --ff-only, merge --ff-only after fetch, and match C Git after deepening and unshallowing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::local_depth_one_pull_and_merge_match_git"
+    },
+    "REQ-DAG-831": {
+      "statement": "Local file and smart HTTP v2 clients match C Git for clone --depth, absolute depth changes, relative deepening and unshallow, including the visible parent lists and shallow records.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::absolute_and_relative_depth_match_git_over_file_and_http_v2"
+    },
+    "REQ-DAG-832": {
+      "statement": "Deepening and unshallowing against a shallow source stop at the source boundary.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::shallow_source_caps_deepening"
+    },
+    "REQ-DAG-833": {
+      "statement": "Unshallow against a shallower source preserves disconnected client boundaries and does not require the source to supply absent commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::unshallow_does_not_request_cuts_absent_from_the_source"
+    },
+    "REQ-DAG-834": {
+      "statement": "Shallow roots suppress stored and commit-graph parents for merge-base, branch reachability filters, status ahead/behind, rev-list and log.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::stored_parents_beyond_the_cut_are_invisible"
+    },
+    "REQ-DAG-835": {
+      "statement": "Well-formed graft records replace stored parent edges for ancestry, branch reachability, ahead/behind and revision listing in both hash formats. A shallow boundary takes precedence.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::grafted_edges_override_stored_and_accelerated_parents"
+    },
+    "REQ-DAG-836": {
+      "statement": "Malformed graft records fail graph queries and revision listings before any partial output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::invalid_grafts_fail_before_output"
+    },
+    "REQ-DAG-837": {
+      "statement": "A three-way merge with a visible shallow base produces the same tree and ordered commit parents as C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::shallow_three_way_uses_visible_base"
+    },
+    "REQ-DAG-838": {
+      "statement": "A shallow merge with no visible common ancestor refuses before changing the index, worktree, branch or journal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::truncated_merge_refuses_before_writing"
+    },
+    "REQ-DAG-839": {
+      "statement": "Interrupted shallow three-way merges support abort before checkout and continue after index or ref publication, rechecking ancestry before recovery.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::shallow_three_way_recovers_interrupted_publication"
+    },
     "REQ-MERGE-820": {
       "statement": "rebase --rebase-merges supports multi-parent octopus merge instructions (merge -C/-c <commit> <label1> <label2> ...) by sequentially merging all additional parents cleanly into a 3+-parent merge commit and refusing cleanly on conflict without corrupting index, worktree, refs, or journal.",
       "tier": "os_oracle",

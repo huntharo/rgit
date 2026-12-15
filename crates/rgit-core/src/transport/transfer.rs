@@ -1482,7 +1482,7 @@ pub fn pull_checked(
         ));
     }
     repo.0
-        .preflight_integration(request, policy == PullPolicy::FastForwardOnly)?;
+        .preflight_integration(request, policy != PullPolicy::Rebase)?;
     let local = repo.0.integration_branch()?;
     let setting = |key| {
         local.as_deref().and_then(|name| {
@@ -2442,7 +2442,7 @@ fn receive(
         .filter_map(|reference| reference.id.map(ObjectId::oid))
         .collect();
     if plan.depth == Depth::Complete {
-        wants.extend(available.iter().copied());
+        peer.unshallow_wants(&mut wants, &available)?;
     }
     let complete = shallow::Boundaries::new();
     let copied = if let (Some(CopyPack::Local { hardlinks }), Peer::Local(source, _)) =

@@ -1840,9 +1840,14 @@ protections still apply. Explicit mappings can target `refs/namespaces/`.
 mappings in a single local config update after acknowledgement. A local
 config failure leaves the remote result in place. Fast-forward-only pull
 accepts `--no-rebase` and needs only a reflog identity.
-A single-target `pull --ff-only` may integrate a shallow history when
-the target is unchanged or ancestry can be established without crossing
-a declared boundary. Grafts and replacements remain unsupported.
+Single-target `pull --ff-only` and `merge --ff-only` accept unchanged or
+fast-forward tips in the visible history. A two-head merge, including
+`pull --no-rebase`, can use a shallow boundary itself as the common base.
+If the cut hides every base, the merge refuses before checkout. Recovery
+with `merge --continue` or `merge --abort` rechecks the visible ancestry
+and the parents of a pending merge commit. Shallow octopus merges, squash,
+the ours strategy, explicit unrelated histories and rebase remain unsupported.
+Integration still refuses grafts and replacements.
 
 Push prefers the configured push remote.
 `--porcelain` prints the destination URL and tab-separated per-ref results on
@@ -2296,11 +2301,10 @@ object/pack/delta decoding. Queries currently load the whole reachable graph,
 so even a simple query can cost O(V + E) and may reject unrelated corruption in
 that reachable history rather than stopping at the first sufficient answer.
 
-Merge-base accepts two inputs. Octopus and independent/fork-point queries are
-outside this surface. Merge-base refuses repositories with replacement refs
-or grafts even when a Git configuration would disable them. The explicit
-`rev-list` command accepts well-formed `info/grafts` records as described
-below. A plain merge-base may choose a different valid best base than C Git.
+Shallow boundaries and grafts disable commit-graph acceleration for
+ancestry queries, including `merge-base --is-ancestor` and `--independent`.
+The full walk uses the effective parents described below. A plain
+merge-base may choose a different valid best base than C Git.
 The independent oracle compares sets because traversal order is unspecified.
 
 Roots and shallow boundaries are loaded once per query. There is no claim of an
@@ -2437,9 +2441,12 @@ Bitmap listings can filter by object type, blob size or tree depth zero.
 Deeper tree filters use the path-aware object walk. Explicit roots survive
 filters unless `--filter-provided-objects` is set.
 
-For explicit `rev-list` queries, each valid `info/grafts` record replaces the
-listed commit's parents. Shallow boundaries take priority. Malformed records
-fail before output. Other ancestry operations retain their graft restrictions.
+For `merge-base`, branch reachability filters, ahead/behind counts and
+`rev-list`, each valid `info/grafts` record replaces the listed commit's
+parents. A lone ID makes a root. Shallow boundaries take priority even
+when the parent objects are available locally. Malformed records fail
+before output, whereas C Git can diagnose a bad record and continue.
+The separate `log` walker still refuses grafts.
 `--parents` displays effective edges. `--objects --no-object-names` emits IDs
 alone. `--pretty` and `--format` use the log formatter with rev-list headers,
 including `--oneline` and headerless templates via `--no-commit-header`.
@@ -3728,6 +3735,10 @@ The direct file transport handles upload options as opaque no-ops and honors
 and ISO dates. Shallow-exclude identifies a remote ref and can be combined
 with shallow-since. Normal fetch requires `--update-shallow` to introduce a
 boundary from a shallow source. Cut changes are compared under `shallow.lock`.
+An `--unshallow` request can leave the client shallow when the source is
+itself shallow. Protocol v2 advertises existing cuts separately from wanted
+tips. A local source can fill disconnected cuts only when it has the
+corresponding commits and complete history.
 Walkers and maintenance treat registered boundaries as roots.
 
 `log` and `show` accept repeated `--notes[=<ref>]`,

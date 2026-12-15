@@ -1,6 +1,6 @@
 //! Ancestry comes from parent edges. A verified commit-graph may only prune
 //! an `is_ancestor` walk below the ancestor's generation (decision 0002);
-//! every followed edge is still read from the commit object.
+//! shallow cuts and grafts always use the full walk with effective parents.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -92,7 +92,7 @@ impl Repository {
     /// generation is below the ancestor's cannot reach it. The walk reads
     /// parents from commit objects and stops using the graph (returns `None`)
     /// when a visited row disagrees with its object. An absent or disabled
-    /// graph, shallow history or replacement refs also return `None`.
+    /// graph, shallow history, grafts or replacement refs also return `None`.
     fn generation_is_ancestor(
         &self,
         ancestor: ObjectId,
@@ -101,7 +101,7 @@ impl Repository {
         on_mismatch: impl FnOnce(crate::store::Error) -> Result<(), Error>,
     ) -> Result<Option<bool>, Error> {
         let common = self.common_anchor()?;
-        if !self.history_boundaries(&common, limits)?.is_empty()
+        if self.has_history_overrides(&common, limits)?
             || !crate::replace::for_reads(&self.inner)?.is_empty()
         {
             return Ok(None);
@@ -338,8 +338,7 @@ impl Repository {
             return Ok(Vec::new());
         }
         let common = self.common_anchor()?;
-        let shallow = self.history_boundaries(&common, limits)?;
-        let walk_graph = if shallow.is_empty()
+        let walk_graph = if !self.has_history_overrides(&common, limits)?
             && self.config_bool("core.commitgraph")? != Some(false)
             && crate::replace::for_reads(&self.inner)?.is_empty()
         {
@@ -527,7 +526,7 @@ impl Repository {
 
     fn commit_graph(&self, roots: &[ObjectId], limits: GraphLimits) -> Result<Graph, Error> {
         let common = self.common_anchor()?;
-        let shallow = self.history_boundaries(&common, limits)?;
+        let mut overrides = self.parent_overrides(&common, limits)?;
         let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
         Graph::load(roots, limits, |id| {
             let (actual, data) = objects.read(id)?;
@@ -538,11 +537,7 @@ impl Repository {
                 });
             }
             let parents = commit_parents(&data, self.object_hash())?;
-            Ok(if shallow.contains(&id) {
-                Vec::new()
-            } else {
-                parents
-            })
+            Ok(overrides.take_parents(id, parents))
         })
     }
 
@@ -556,6 +551,77 @@ impl Repository {
         .is_empty())
     }
 
+    // A commit-graph or bitmap describes the stored edges only. A nonempty
+    // file forces the full walk, which validates every record before use.
+    pub(crate) fn has_history_overrides(
+        &self,
+        common: &crate::fsx::Anchor,
+        limits: GraphLimits,
+    ) -> Result<bool, Error> {
+        Ok(common
+            .lstat(b"info/grafts")?
+            .is_some_and(|meta| meta.len > 0)
+            || !read_shallow_boundaries(common, self.object_hash(), limits)?.is_empty())
+    }
+
+    pub(crate) fn parent_overrides(
+        &self,
+        common: &crate::fsx::Anchor,
+        limits: GraphLimits,
+    ) -> Result<ParentOverrides, Error> {
+        let hash = self.object_hash();
+        let shallow = read_shallow_boundaries(common, hash, limits)?;
+        let mut grafts = HashMap::new();
+        let mut edges = 0;
+        let limit = limits
+            .max_commits
+            .saturating_add(limits.max_parent_links)
+            .saturating_mul(66);
+        if let Some(bytes) = crate::store::read_optional(common, b"info/grafts", limit)? {
+            let invalid = || Error::UnsupportedHistory("malformed commit grafts");
+            for line in bytes.split(|&c| c == b'\n').map(<[u8]>::trim_ascii) {
+                if line.is_empty() || line.starts_with(b"#") {
+                    continue;
+                }
+                let mut ids = line
+                    .split(u8::is_ascii_whitespace)
+                    .filter(|s| !s.is_empty())
+                    .map(|part| {
+                        let id = ObjectId::from_hex(part).map_err(|_| invalid())?;
+                        if id.kind() != hash || id.is_null() {
+                            return Err(invalid());
+                        }
+                        Ok(id)
+                    });
+                let id = ids.next().ok_or_else(invalid)??;
+                let mut parents = Vec::new();
+                for parent in ids {
+                    edges += 1;
+                    if edges > limits.max_parent_links {
+                        return Err(Error::GraphLimit {
+                            resource: "graft parents",
+                            limit: limits.max_parent_links,
+                        });
+                    }
+                    let parent = parent?;
+                    if parent == id {
+                        return Err(invalid());
+                    }
+                    parents.push(parent);
+                }
+                if grafts.len() >= limits.max_commits {
+                    return Err(Error::GraphLimit {
+                        resource: "grafts",
+                        limit: limits.max_commits,
+                    });
+                }
+                grafts.entry(id).or_insert(parents);
+            }
+        }
+        Ok(ParentOverrides { shallow, grafts })
+    }
+
+    // Callers that only understand shallow cuts must still refuse grafts.
     pub(crate) fn history_boundaries(
         &self,
         common: &crate::fsx::Anchor,
@@ -568,6 +634,34 @@ impl Repository {
             return Err(Error::UnsupportedHistory("commit grafts"));
         }
         read_shallow_boundaries(common, self.object_hash(), limits)
+    }
+}
+
+pub(crate) struct ParentOverrides {
+    shallow: HashSet<ObjectId>,
+    grafts: HashMap<ObjectId, Vec<ObjectId>>,
+}
+
+impl ParentOverrides {
+    pub(crate) fn shallow_only(shallow: HashSet<ObjectId>) -> Self {
+        Self {
+            shallow,
+            grafts: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.shallow.is_empty() && self.grafts.is_empty()
+    }
+
+    /// Each walk interns a commit once. Move the graft into the node so
+    /// the walk never retains a second copy of its parent list.
+    pub(crate) fn take_parents(&mut self, id: ObjectId, stored: Vec<ObjectId>) -> Vec<ObjectId> {
+        if self.shallow.contains(&id) {
+            Vec::new()
+        } else {
+            self.grafts.remove(&id).unwrap_or(stored)
+        }
     }
 }
 

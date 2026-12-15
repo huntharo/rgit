@@ -731,13 +731,21 @@ impl LocalRepository {
     }
 
     pub(super) fn check_history(&self, allow_shallow: bool) -> Result<(), Error> {
-        for path in [b"shallow".as_slice(), b"info/grafts"] {
-            if allow_shallow && path == b"shallow" {
-                continue;
-            }
-            if self.common.lstat(path)?.is_some() {
-                return Err(Error::UnsupportedHistory("shallow or grafted history"));
-            }
+        if self
+            .common
+            .lstat(b"info/grafts")?
+            .is_some_and(|meta| meta.len > 0)
+        {
+            return Err(Error::UnsupportedHistory("commit grafts"));
+        }
+        // Validate the cut even when identical tips bypass ancestry checks.
+        let shallow = crate::graph::read_shallow_boundaries(
+            &self.common,
+            self.hash(),
+            crate::GraphLimits::default(),
+        )?;
+        if !allow_shallow && !shallow.is_empty() {
+            return Err(Error::UnsupportedHistory("shallow history"));
         }
         if !crate::replace::for_reads(&self.store)?.is_empty() {
             return Err(Error::UnsupportedHistory("replacement refs"));
