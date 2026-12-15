@@ -9,9 +9,9 @@ use rgit_kernel::commit_graph::{append_chunks, fanout, hash_version};
 use crate::fsx::Anchor;
 
 use super::{
-    Error, HashKind, Oid,
-    bitmap::Layout,
-    odb::PackInventory,
+    Error, HashKind, ObjectKind, Oid,
+    bitmap::{Layout, ewah::Bits},
+    odb::{ObjectDatabase, PackInventory, ReadSession},
     pack::{
         LARGE, PACK_HEADER, find_oid, object_count, oids_with_prefix, validate_oids, verify_index,
         wide, word,
@@ -32,6 +32,49 @@ pub(crate) struct Midx {
 impl Midx {
     pub(crate) fn pack_names(&self) -> &[Vec<u8>] {
         &self.names
+    }
+
+    pub(crate) fn object_count(&self) -> usize {
+        self.locations.len() / 8
+    }
+
+    pub(crate) fn oids(&self, hash: HashKind) -> Result<Vec<Oid>, Error> {
+        self.raw[self.oids.clone()]
+            .chunks_exact(hash.byte_len())
+            .map(|id| Ok(Oid::from_bytes(hash, id)?))
+            .collect()
+    }
+
+    /// Decode this layer's `RIDX` chunk as local OID-table row indices in bitmap
+    /// order, subtracting `base_objects` from each global entry.
+    pub(crate) fn reverse_order_with_base(
+        &self,
+        base_objects: usize,
+    ) -> Result<Option<Vec<usize>>, Error> {
+        let Some(range) = &self.reverse else {
+            return Ok(None);
+        };
+        let reverse = &self.raw[range.clone()];
+        let count = self.object_count();
+        if reverse.len() != count * 4 {
+            return Err(Error::Malformed("MIDX reverse index length"));
+        }
+        let mut seen = vec![false; count];
+        let mut order = Vec::with_capacity(count);
+        for entry in reverse.as_chunks::<4>().0 {
+            let global_row = word(entry, 0)? as usize;
+            let row = global_row
+                .checked_sub(base_objects)
+                .ok_or(Error::Malformed("MIDX reverse index position"))?;
+            let slot = seen
+                .get_mut(row)
+                .ok_or(Error::Malformed("MIDX reverse index position"))?;
+            if std::mem::replace(slot, true) {
+                return Err(Error::Malformed("duplicate MIDX reverse index position"));
+            }
+            order.push(row);
+        }
+        Ok(Some(order))
     }
 
     /// Verify the common four-chunk layout in one sequential pass for a
@@ -571,6 +614,317 @@ fn encode_version(
     let checksum = super::loose::checksum(hash, out.as_slice())?;
     out.extend_from_slice(checksum.as_bytes());
     Ok(out)
+}
+
+/// Encoded incremental MIDX layer ready for publication and optional bitmap generation.
+pub(crate) struct EncodedMidxLayer {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) checksum: Oid,
+    pub(crate) oids: Vec<Oid>,
+    /// Local OID-table row for each bitmap position in this layer (present when RIDX was emitted).
+    pub(crate) ridx_local_order: Option<Vec<usize>>,
+}
+
+/// Encode one incremental MIDX layer covering `packs` in their given order,
+/// omitting any OIDs already covered by earlier layers in the chain.
+pub(crate) fn encode_incremental_layer(
+    hash: HashKind,
+    packs: &[(Vec<u8>, &BTreeMap<Oid, u64>)],
+    excluded_oids: &BTreeSet<Oid>,
+    preferred: Option<&[u8]>,
+    write_ridx_btmp: bool,
+    base_objects: usize,
+) -> Result<EncodedMidxLayer, Error> {
+    if packs.is_empty() {
+        return Err(Error::Malformed("empty multi-pack-index layer"));
+    }
+    let sorted = packs.windows(2).all(|pair| pair[0].0 < pair[1].0);
+    let version = if sorted { 1 } else { 2 };
+    let mut locations: BTreeMap<Oid, (u32, u64)> = BTreeMap::new();
+    let mut names = Vec::new();
+    for ((name, rows), slot) in packs.iter().zip(0u32..) {
+        names.extend_from_slice(name);
+        names.push(0);
+        for (&oid, &offset) in *rows {
+            if excluded_oids.contains(&oid) {
+                continue;
+            }
+            if preferred == Some(name.as_slice()) {
+                locations.insert(oid, (slot, offset));
+            } else {
+                locations.entry(oid).or_insert((slot, offset));
+            }
+        }
+    }
+    names.resize(names.len().next_multiple_of(4), 0);
+    let oids_vec: Vec<Oid> = locations.keys().copied().collect();
+    let oids_raw: Vec<u8> = oids_vec
+        .iter()
+        .flat_map(|oid| oid.as_bytes().iter().copied())
+        .collect();
+    let fan = fanout(&oids_raw, hash.byte_len())?;
+    let use_large = locations
+        .values()
+        .any(|&(_, offset)| offset > u64::from(u32::MAX));
+    let mut offsets = Vec::with_capacity(locations.len() * 8);
+    let mut large = Vec::new();
+    for &(slot, offset) in locations.values() {
+        offsets.extend_from_slice(&slot.to_be_bytes());
+        let value = if use_large && offset >= (1 << 31) {
+            let row = (large.len() / 8) as u32;
+            large.extend_from_slice(&offset.to_be_bytes());
+            row | (1 << 31)
+        } else {
+            offset as u32
+        };
+        offsets.extend_from_slice(&value.to_be_bytes());
+    }
+    let mut chunks = vec![
+        (*b"PNAM", names.as_slice()),
+        (*b"OIDF", fan.as_slice()),
+        (*b"OIDL", oids_raw.as_slice()),
+        (*b"OOFF", offsets.as_slice()),
+    ];
+    if use_large {
+        chunks.push((*b"LOFF", large.as_slice()));
+    }
+    let mut reverse = Vec::new();
+    let mut bitmapped = Vec::new();
+    let mut ridx_local_order = None;
+    if write_ridx_btmp {
+        let preferred_slot = match preferred {
+            Some(target) => Some(
+                packs
+                    .iter()
+                    .position(|(name, _)| name.as_slice() == target)
+                    .ok_or(Error::Malformed("preferred bitmap pack"))? as u32,
+            ),
+            None => None,
+        };
+        let mut order: Vec<(usize, (u32, u64))> = locations.values().copied().enumerate().collect();
+        order.sort_unstable_by_key(|&(_, (slot, offset))| {
+            (
+                preferred_slot.is_some_and(|pref| slot != pref),
+                slot,
+                offset,
+            )
+        });
+        let mut ranges = vec![(0u32, 0u32); packs.len()];
+        let mut local_order = Vec::with_capacity(order.len());
+        for (local_pos, (local_row, (slot, _))) in order.into_iter().enumerate() {
+            let global_row = u32::try_from(
+                base_objects
+                    .checked_add(local_row)
+                    .ok_or(Error::Limit("multi-pack-index object count"))?,
+            )
+            .map_err(|_| Error::Limit("multi-pack-index object count"))?;
+            let global_pos = u32::try_from(
+                base_objects
+                    .checked_add(local_pos)
+                    .ok_or(Error::Limit("multi-pack-index object count"))?,
+            )
+            .map_err(|_| Error::Limit("multi-pack-index object count"))?;
+            reverse.extend_from_slice(&global_row.to_be_bytes());
+            local_order.push(local_row);
+            let (start, count) = &mut ranges[slot as usize];
+            if *count == 0 {
+                *start = global_pos;
+            }
+            *count += 1;
+        }
+        for (start, count) in ranges {
+            bitmapped.extend_from_slice(&start.to_be_bytes());
+            bitmapped.extend_from_slice(&count.to_be_bytes());
+        }
+        chunks.push((*b"RIDX", reverse.as_slice()));
+        chunks.push((*b"BTMP", bitmapped.as_slice()));
+        ridx_local_order = Some(local_order);
+    }
+    let mut out = vec![
+        b'M',
+        b'I',
+        b'D',
+        b'X',
+        version,
+        hash_version(hash),
+        chunks.len() as u8,
+        0,
+    ];
+    out.extend_from_slice(&(packs.len() as u32).to_be_bytes());
+    append_chunks(&mut out, &chunks);
+    if out.len() + hash.byte_len() > super::odb::PACK_INDEX_LIMIT {
+        return Err(Error::Limit("multi-pack-index size"));
+    }
+    let checksum = super::loose::checksum(hash, out.as_slice())?;
+    out.extend_from_slice(checksum.as_bytes());
+    Ok(EncodedMidxLayer {
+        bytes: out,
+        checksum,
+        oids: oids_vec,
+        ridx_local_order,
+    })
+}
+
+/// Encode a Git incremental MIDX reachability bitmap (`multi-pack-index-<checksum>.bitmap`).
+///
+/// The type bitmaps mark only the objects introduced by this layer at their global
+/// bitmap positions; each selected commit entry stores its global OID-table position
+/// and full transitive reachability bitmap across base layers plus this layer.
+pub(crate) fn encode_incremental_bitmap(
+    db: &ObjectDatabase,
+    layer: &EncodedMidxLayer,
+    base_layers: &[&Midx],
+    roots: &[Oid],
+) -> Result<Option<Vec<u8>>, crate::Error> {
+    const FULL_DAG: u16 = 1;
+    const HASH_CACHE: u16 = 4;
+    const MAX_OBJECTS: usize = 1_000_000;
+    const MAX_EDGES: usize = 4_000_000;
+    const MAX_SELECTED: usize = 32;
+
+    let hash = layer.checksum.kind();
+    let Some(layer_ridx) = &layer.ridx_local_order else {
+        return Ok(None);
+    };
+    let mut oid_to_bit: BTreeMap<Oid, usize> = BTreeMap::new();
+    let mut base_objects = 0usize;
+    for base in base_layers {
+        let Some(base_order) = base.reverse_order_with_base(base_objects)? else {
+            return Ok(None);
+        };
+        let base_oids = base.oids(hash)?;
+        for (local_pos, &local_row) in base_order.iter().enumerate() {
+            oid_to_bit.insert(base_oids[local_row], base_objects + local_pos);
+        }
+        base_objects = base_objects
+            .checked_add(base_oids.len())
+            .ok_or(Error::Limit("bitmap object count"))?;
+    }
+    let total_objects = base_objects
+        .checked_add(layer.oids.len())
+        .filter(|&n| n <= MAX_OBJECTS)
+        .ok_or(Error::Limit("bitmap object count"))?;
+    for (local_pos, &local_row) in layer_ridx.iter().enumerate() {
+        oid_to_bit.insert(layer.oids[local_row], base_objects + local_pos);
+    }
+
+    let mut types = std::array::from_fn::<_, 4, _>(|_| Bits::new(total_objects));
+    let mut read = ReadSession::new(db);
+    let mut links_cache: BTreeMap<Oid, Vec<Oid>> = BTreeMap::new();
+    let mut edges = 0usize;
+    for &id in &layer.oids {
+        let object = read.read(id)?;
+        let kind_slot = match object.kind {
+            ObjectKind::Commit => 0,
+            ObjectKind::Tree => 1,
+            ObjectKind::Blob => 2,
+            ObjectKind::Tag => 3,
+        };
+        types[kind_slot].set(oid_to_bit[&id]);
+        let children = crate::transport::object_links(hash, &object)
+            .map_err(|err| crate::Error::Other(Box::new(err)))?;
+        let mut child_ids = Vec::with_capacity(children.len());
+        for (child, _) in children {
+            if !oid_to_bit.contains_key(&child) {
+                return Ok(None);
+            }
+            edges += 1;
+            if edges > MAX_EDGES {
+                return Err(Error::Limit("bitmap graph edges").into());
+            }
+            child_ids.push(child);
+        }
+        links_cache.insert(id, child_ids);
+    }
+
+    let mut selected = BTreeSet::new();
+    for root in roots {
+        let (commit, _) = read.peel(*root, None)?;
+        if let Ok(local_row) = layer.oids.binary_search(&commit) {
+            let bit = oid_to_bit[&commit];
+            if types[0].has(bit) {
+                selected.insert(local_row);
+                if selected.len() == MAX_SELECTED {
+                    break;
+                }
+            }
+        }
+    }
+    if selected.is_empty() {
+        return Ok(None);
+    }
+
+    let mut out = b"BITM".to_vec();
+    out.extend_from_slice(&1u16.to_be_bytes());
+    let flags = FULL_DAG | HASH_CACHE;
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&(selected.len() as u32).to_be_bytes());
+    out.extend_from_slice(layer.checksum.as_bytes());
+    for bits in &types {
+        bits.encode(&mut out);
+    }
+    let mut previous: Option<Bits> = None;
+    for local_row in selected {
+        let mut pending = vec![layer.oids[local_row]];
+        let mut reached = Bits::new(total_objects);
+        while let Some(oid) = pending.pop() {
+            let Some(&bit) = oid_to_bit.get(&oid) else {
+                return Ok(None);
+            };
+            if reached.has(bit) {
+                continue;
+            }
+            reached.set(bit);
+            if let Some(children) = links_cache.get(&oid) {
+                pending.extend(children.iter().copied());
+            } else {
+                let object = read.read(oid)?;
+                let children = crate::transport::object_links(hash, &object)
+                    .map_err(|err| crate::Error::Other(Box::new(err)))?;
+                let mut child_ids = Vec::with_capacity(children.len());
+                for (child, _) in children {
+                    if !oid_to_bit.contains_key(&child) {
+                        return Ok(None);
+                    }
+                    edges += 1;
+                    if edges > MAX_EDGES {
+                        return Err(Error::Limit("bitmap graph edges").into());
+                    }
+                    child_ids.push(child);
+                }
+                pending.extend(child_ids.iter().copied());
+                links_cache.insert(oid, child_ids);
+            }
+        }
+        let mut full = Vec::new();
+        reached.encode(&mut full);
+        let mut delta = Vec::new();
+        if let Some(base) = &previous {
+            let mut difference = reached.clone();
+            difference.xor(base);
+            difference.encode(&mut delta);
+        }
+        let commit_pos = u32::try_from(
+            base_objects
+                .checked_add(local_row)
+                .ok_or(Error::Limit("bitmap object count"))?,
+        )
+        .map_err(|_| Error::Limit("bitmap object count"))?;
+        out.extend_from_slice(&commit_pos.to_be_bytes());
+        if !delta.is_empty() && delta.len() < full.len() {
+            out.extend_from_slice(&[1, 0]);
+            out.extend_from_slice(&delta);
+        } else {
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&full);
+        }
+        previous = Some(reached);
+    }
+    // Name-hash cache covers only objects introduced by this layer.
+    out.resize(out.len() + layer.oids.len() * 4, 0);
+    let trailer = super::loose::checksum(hash, out.as_slice())?;
+    out.extend_from_slice(trailer.as_bytes());
+    Ok(Some(out))
 }
 
 #[cfg(test)]

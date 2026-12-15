@@ -168,6 +168,7 @@ mod tree_plumbing;
 
 mod tree_attrs_policy_p1_matrix;
 mod w42_history_merge_depth;
+mod w42_storage_maintenance;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;

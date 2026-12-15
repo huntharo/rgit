@@ -2,6 +2,7 @@
 pub(crate) mod transfer;
 pub(crate) mod write;
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{BufRead, BufReader, Read},
     ops::Range,
@@ -213,6 +214,191 @@ pub(super) fn verify_reverse_with_index(
     {
         return Err(Error::Malformed("pack reverse index"));
     }
+    Ok(())
+}
+
+/// Encode a Git `.rev` v1 reverse index from pack entries keyed in `.idx` OID order.
+pub(crate) fn encode_reverse(
+    pack_hash: Oid,
+    entries: &BTreeMap<Oid, (u64, u32)>,
+) -> Result<Vec<u8>, Error> {
+    let kind = pack_hash.kind();
+    let count = entries.len();
+    let mut order: Vec<(u64, u32)> = entries
+        .values()
+        .enumerate()
+        .map(|(row, &(offset, _))| (offset, row as u32))
+        .collect();
+    order.sort_unstable_by_key(|&(offset, _)| offset);
+    encode_reverse_rows(
+        pack_hash,
+        order.into_iter().map(|(_, row)| row),
+        count,
+        kind,
+    )
+}
+
+/// Encode a Git `.rev` v1 reverse index directly from a validated v2 `.idx` image.
+pub(crate) fn encode_reverse_from_index(
+    kind: HashKind,
+    index_raw: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let index = Index::parse(kind, index_raw.to_vec())?;
+    encode_reverse_rows(
+        index.pack_hash,
+        index.by_offset.iter().copied(),
+        index.by_offset.len(),
+        kind,
+    )
+}
+
+fn encode_reverse_rows(
+    pack_hash: Oid,
+    rows: impl IntoIterator<Item = u32>,
+    count: usize,
+    kind: HashKind,
+) -> Result<Vec<u8>, Error> {
+    let width = kind.byte_len();
+    let total = 12usize
+        .checked_add(
+            count
+                .checked_mul(4)
+                .ok_or(Error::Limit("reverse index size"))?,
+        )
+        .and_then(|len| len.checked_add(width * 2))
+        .filter(|&len| len <= super::odb::PACK_INDEX_LIMIT)
+        .ok_or(Error::Limit("reverse index size"))?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"RIDX\0\0\0\x01");
+    out.extend_from_slice(&u32::from(rgit_kernel::commit_graph::hash_version(kind)).to_be_bytes());
+    for row in rows {
+        out.extend_from_slice(&row.to_be_bytes());
+    }
+    out.extend_from_slice(pack_hash.as_bytes());
+    let file_hash = checksum(kind, out.as_slice())?;
+    out.extend_from_slice(file_hash.as_bytes());
+    Ok(out)
+}
+
+/// Encode a Git `.mtimes` v1 cruft-pack sidecar in `.idx` OID-sorted order.
+pub(crate) fn encode_mtimes(
+    pack_hash: Oid,
+    entries: &BTreeMap<Oid, (u64, u32)>,
+    mtimes: &BTreeMap<Oid, u32>,
+) -> Result<Vec<u8>, Error> {
+    let kind = pack_hash.kind();
+    let width = kind.byte_len();
+    let total = 12usize
+        .checked_add(
+            entries
+                .len()
+                .checked_mul(4)
+                .ok_or(Error::Limit("pack mtimes size"))?,
+        )
+        .and_then(|len| len.checked_add(width * 2))
+        .filter(|&len| len <= super::odb::PACK_INDEX_LIMIT)
+        .ok_or(Error::Limit("pack mtimes size"))?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"MTME\0\0\0\x01");
+    out.extend_from_slice(&u32::from(rgit_kernel::commit_graph::hash_version(kind)).to_be_bytes());
+    for id in entries.keys() {
+        let mtime = mtimes.get(id).copied().unwrap_or(0);
+        out.extend_from_slice(&mtime.to_be_bytes());
+    }
+    out.extend_from_slice(pack_hash.as_bytes());
+    let file_hash = checksum(kind, out.as_slice())?;
+    out.extend_from_slice(file_hash.as_bytes());
+    Ok(out)
+}
+
+/// Parse and verify a `.mtimes` v1 sidecar against the expected pack hash and object count.
+pub(crate) fn parse_mtimes(
+    kind: HashKind,
+    raw: &[u8],
+    pack_hash: Oid,
+    count: usize,
+) -> Result<Vec<u32>, Error> {
+    let data = verify_index(kind, raw)?;
+    let end = 12usize
+        .checked_add(
+            count
+                .checked_mul(4)
+                .ok_or(Error::Malformed("pack mtimes length"))?,
+        )
+        .ok_or(Error::Malformed("pack mtimes length"))?;
+    if data.len() != end + kind.byte_len()
+        || &data[..8] != b"MTME\0\0\0\x01"
+        || word(data, 8)? != u32::from(rgit_kernel::commit_graph::hash_version(kind))
+        || &data[end..] != pack_hash.as_bytes()
+    {
+        return Err(Error::Malformed("pack mtimes"));
+    }
+    Ok(data[12..end]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| u32::from_be_bytes(*bytes))
+        .collect())
+}
+
+/// Read per-object mtimes from an optional `<stem>.mtimes` sidecar, keyed by OID.
+pub(crate) fn read_mtimes(
+    dir: &Anchor,
+    idx_name: &[u8],
+    kind: HashKind,
+) -> Result<Option<BTreeMap<Oid, u32>>, Error> {
+    let stem = idx_name
+        .strip_suffix(b".idx")
+        .ok_or(Error::Malformed("index name"))?;
+    let Some(raw) = super::read_optional(
+        dir,
+        &[stem, b".mtimes"].concat(),
+        super::odb::PACK_INDEX_LIMIT,
+    )?
+    else {
+        return Ok(None);
+    };
+    let idx_bytes = super::read_optional(dir, idx_name, super::odb::PACK_INDEX_LIMIT)?
+        .ok_or(Error::Malformed("missing forward index"))?;
+    let index = Index::parse(kind, idx_bytes)?;
+    let values = parse_mtimes(kind, &raw, index.pack_hash, index.object_count())?;
+    let mut map = BTreeMap::new();
+    for (row, mtime) in index.rows().zip(values) {
+        let (oid, _) = row?;
+        map.insert(oid, mtime);
+    }
+    Ok(Some(map))
+}
+
+/// Verify an optional `.mtimes` v1 sidecar against its pack index.
+pub(super) fn verify_mtimes_with_index(
+    dir: &Anchor,
+    name: &[u8],
+    kind: HashKind,
+    forward: Option<&Index>,
+) -> Result<(), Error> {
+    let stem = name
+        .strip_suffix(b".idx")
+        .ok_or(Error::Malformed("index name"))?;
+    let Some(raw) = super::read_optional(
+        dir,
+        &[stem, b".mtimes"].concat(),
+        super::odb::PACK_INDEX_LIMIT,
+    )?
+    else {
+        return Ok(());
+    };
+    let disk;
+    let index = match forward {
+        Some(index) => index,
+        None => {
+            let bytes = super::read_optional(dir, name, super::odb::PACK_INDEX_LIMIT)?
+                .ok_or(Error::Malformed("missing forward index"))?;
+            disk = Index::parse(kind, bytes)?;
+            &disk
+        }
+    };
+    parse_mtimes(kind, &raw, index.pack_hash, index.object_count())?;
     Ok(())
 }
 

@@ -8139,6 +8139,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/add_syscall_bloom_perf.rs::default_trust_stat_cache_false_detects_same_size_same_mtime_edits_seq_and_par"
     },
+    "REQ-OBJ-820": {
+      "statement": "Native cruft pack writing (pack-objects --cruft and repack --cruft) writes standard Git .mtimes v1 sidecars (MTME magic, version 1, hash ID 1=SHA-1/2=SHA-256, big-endian u32 mtimes in pack-index OID order, pack checksum + file checksum) preserving loose and prior cruft mtimes and cross-verifying with C Git fsck --strict.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w42_cruft_rev_midx.rs::cruft_pack_mtimes_v1_round_trip_and_c_git_interop"
+    },
+    "REQ-OBJ-821": {
+      "statement": "Cruft expiration (--cruft-expiration on pack-objects --cruft, repack --cruft, and gc --cruft / gc.cruftPacks) expires unreachable objects with mtime <= cutoff, rescues older unreachable objects transitively reachable from newer kept cruft objects (bumping rescued mtimes to cutoff), and preserves existing cruft packs during ordinary non-cruft repack and gc.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_storage_maintenance.rs::cruft_expiration_and_gc_cruft_packs_match_c_git"
+    },
+    "REQ-OBJ-822": {
+      "statement": "Native .rev v1 reverse index writing (RIDX magic, version 1, hash ID 1=SHA-1/2=SHA-256, big-endian u32 OID-index positions ordered by pack offset, pack checksum + file checksum) across index-pack, pack-objects, repack, and gc honors --[no-]rev-index and pack.writeReverseIndex (default true) and cross-verifies cleanly with C Git index-pack --verify --rev-index and fsck --strict.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w42_cruft_rev_midx.rs::reverse_index_v1_writing_and_c_git_interop"
+    },
+    "REQ-OBJ-823": {
+      "statement": "rgit multi-pack-index write --incremental [--bitmap] appends disjoint MIDX layers (multi-pack-index-<hash>.midx and optional incremental .bitmap) under objects/pack/multi-pack-index.d/ and atomically updates multi-pack-index-chain under multi-pack-index-chain.lock with CAS checks, cross-verifying with C Git multi-pack-index verify and fsck --strict on SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_storage_maintenance.rs::incremental_midx_write_with_and_without_bitmap_matches_c_git"
+    },
+    "REQ-OBJ-824": {
+      "statement": "rgit multi-pack-index compact --incremental-from=<hash> --incremental-to=<hash> (and C Git positional <from> <to>) compacts contiguous incremental MIDX layer ranges while preserving base-layer object offsets, pack ordering, optional bitmaps, and retiring superseded layers only after durable chain publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_storage_maintenance.rs::incremental_midx_compact_preserves_chain_and_matches_c_git"
+    },
+    "REQ-OBJ-825": {
+      "statement": "ODB reads, multi-pack-index verify, fsck, and Wave 41 sliding pack-window and delta-base caches interoperate seamlessly with both single-file and incremental MIDX chains, and fsck detects corrupt .mtimes, .rev, and incremental MIDX layer/chain files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w42_cruft_rev_midx.rs::incremental_midx_odb_reads_window_cache_and_corruption_detection"
+    },
+    "REQ-OBJ-826": {
+      "statement": "Cruft pack and .rev publication enforces ADR-0003 ordering (.pack -> .mtimes/.rev -> .idx synced before visibility), and failpoint crash-recovery tests across repack, pack-objects, and index-pack guarantee zero partial or corrupt visibility on interruption.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_storage_maintenance.rs::cruft_and_rev_failpoint_crash_recovery_preserves_visibility"
+    },
+    "REQ-OBJ-827": {
+      "statement": "Incremental MIDX write and compaction enforce ADR-0003 lock-then-rename with CAS on multi-pack-index-chain, and failpoint crash-recovery tests across bitmap, chain publication, and layer expiry boundaries guarantee atomic chain visibility and clean recovery.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w42_storage_maintenance.rs::incremental_midx_failpoint_crash_recovery_and_cas"
+    },
     "REQ-MERGE-820": {
       "statement": "rebase --rebase-merges supports multi-parent octopus merge instructions (merge -C/-c <commit> <label1> <label2> ...) by sequentially merging all additional parents cleanly into a 3+-parent merge commit and refusing cleanly on conflict without corrupting index, worktree, refs, or journal.",
       "tier": "os_oracle",
