@@ -1411,7 +1411,20 @@ fn readonly_inspection_confines_concurrent_path_swaps() -> Result {
 
     for hash in Hash::ALL {
         let mut fx = inspection_fixture(hash)?;
+        // Index an old mtime so both commands stat the nested path even
+        // when setup and inspection finish in the same second. A different
+        // old mtime forces a content read after the stat check (PWR-812).
+        let path = fx.repo().join("dir/sub/file");
+        let set_mtime = |seconds| {
+            fs::File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+        };
+        set_mtime(1_500_000_000)?;
+        git(&fx.repo(), &["add", "dir/sub/file"])?;
         fx.s.model.write(0, b"dir/sub/file", b"real v2\n")?;
+        set_mtime(1_500_000_002)?;
         // An unconfined status would miss the tracked change and report the
         // invented file. An unconfined diff would compare the wrong content.
         fx.decoy("redirect/sub/file", b"real v1\n")?;

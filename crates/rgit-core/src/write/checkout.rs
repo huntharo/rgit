@@ -1218,6 +1218,9 @@ impl LocalRepository {
                 );
             }
         }
+        if revision.is_none() && matches!(stage, CheckoutStage::Index) && !force {
+            super::index::skip_stat_clean(self, &input, &mut selected)?;
+        }
         // Re-open so the projection sees blobs written for re-created conflicts.
         let db = self.store.object_database()?;
         let count = recreated.len();

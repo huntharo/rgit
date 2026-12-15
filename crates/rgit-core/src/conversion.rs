@@ -92,12 +92,17 @@ impl Config {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum Width {
+    Utf16,
+    Utf32,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum Encoding {
     Bytes,
-    Utf8 {
-        bom: bool,
-    },
-    Utf16 {
+    Utf8Bom,
+    Wide {
+        width: Width,
         little: bool,
         bom: bool,
         either_bom: bool,
@@ -115,24 +120,29 @@ impl Encoding {
                 ));
             }
         };
-        let utf16 = |little, bom, either_bom| Self::Utf16 {
+        // Generic output follows the Git build's iconv convention. Input
+        // always takes its byte order from the file, including on checkout
+        // of a repository created on another platform.
+        let native = cfg!(all(target_os = "linux", target_endian = "little"));
+        let wide = |width, little, bom, either_bom| Self::Wide {
+            width,
             little,
             bom,
             either_bom,
         };
-        let code = code.to_ascii_uppercase();
-        Ok(match code.as_slice() {
-            b"UTF-8" | b"UTF8" => Self::Utf8 { bom: false },
-            b"UTF-8-BOM" => Self::Utf8 { bom: true },
-            b"UTF-16" => utf16(
-                cfg!(target_os = "linux") && cfg!(target_endian = "little"),
-                true,
-                true,
-            ),
-            b"UTF-16LE" => utf16(true, false, false),
-            b"UTF-16BE" => utf16(false, false, false),
-            b"UTF-16LE-BOM" => utf16(true, true, false),
-            b"UTF-16BE-BOM" => utf16(false, true, false),
+        use Width::{Utf16, Utf32};
+        Ok(match code.to_ascii_uppercase().as_slice() {
+            // Git bypasses transcoding (including validation) for UTF-8.
+            b"UTF-8" | b"UTF8" => Self::Bytes,
+            b"UTF-8-BOM" => Self::Utf8Bom,
+            b"UTF-16" => wide(Utf16, native, true, true),
+            b"UTF-16LE" => wide(Utf16, true, false, false),
+            b"UTF-16BE" => wide(Utf16, false, false, false),
+            b"UTF-16LE-BOM" => wide(Utf16, true, true, false),
+            b"UTF-16BE-BOM" => wide(Utf16, false, true, false),
+            b"UTF-32" => wide(Utf32, native, true, true),
+            b"UTF-32LE" => wide(Utf32, true, false, false),
+            b"UTF-32BE" => wide(Utf32, false, false, false),
             _ => {
                 return Err(Error::UnsupportedCapability(
                     "unsupported working-tree-encoding",
@@ -141,55 +151,74 @@ impl Encoding {
         })
     }
 
-    pub(crate) fn decode(self, bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
-        const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
+    pub(crate) fn decode(self, mut bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
+        if bytes.is_empty() {
+            return Ok(bytes);
+        }
         let invalid = || {
             Error::UnsupportedCapability("invalid working-tree-encoding input or byte order mark")
         };
         match self {
             Self::Bytes => Ok(bytes),
-            Self::Utf8 { bom } => {
-                let content = if bom {
-                    bytes.strip_prefix(UTF8_BOM).ok_or_else(invalid)?
-                } else {
-                    &bytes
-                };
+            Self::Utf8Bom => {
+                let content = bytes.strip_prefix(self.bom()).ok_or_else(invalid)?;
                 std::str::from_utf8(content).map_err(|_| invalid())?;
-                if bom { Ok(content.to_vec()) } else { Ok(bytes) }
+                bytes.drain(..self.bom().len());
+                Ok(bytes)
             }
-            Self::Utf16 {
+            Self::Wide {
+                width,
                 mut little,
                 bom,
                 either_bom,
             } => {
-                let marker = if bytes.starts_with(b"\xff\xfe") {
-                    Some(true)
-                } else if bytes.starts_with(b"\xfe\xff") {
-                    Some(false)
-                } else {
-                    None
-                };
-                let bytes = match (bom, marker) {
-                    (true, Some(order)) if either_bom || order == little => {
+                let (le, be) = width.markers();
+                let marked = bytes
+                    .strip_prefix(le)
+                    .map(|rest| (true, rest))
+                    .or_else(|| bytes.strip_prefix(be).map(|rest| (false, rest)));
+                let bytes = match (bom, marked) {
+                    (true, Some((order, rest))) if either_bom || order == little => {
                         little = order;
-                        &bytes[2..]
+                        rest
                     }
-                    (false, None) => &bytes,
+                    (false, None) => &bytes[..],
                     _ => return Err(invalid()),
                 };
-                let (words, remainder) = bytes.as_chunks::<2>();
-                if !remainder.is_empty() {
-                    return Err(invalid());
-                }
-                let text = char::decode_utf16(words.iter().map(|&raw| {
-                    if little {
-                        u16::from_le_bytes(raw)
-                    } else {
-                        u16::from_be_bytes(raw)
+                let text = match width {
+                    Width::Utf16 => {
+                        let (words, remainder) = bytes.as_chunks::<2>();
+                        if !remainder.is_empty() {
+                            return Err(invalid());
+                        }
+                        char::decode_utf16(words.iter().map(|&raw| {
+                            if little {
+                                u16::from_le_bytes(raw)
+                            } else {
+                                u16::from_be_bytes(raw)
+                            }
+                        }))
+                        .collect::<Result<String, _>>()
+                        .map_err(|_| invalid())?
                     }
-                }))
-                .collect::<Result<String, _>>()
-                .map_err(|_| invalid())?;
+                    Width::Utf32 => {
+                        let (words, remainder) = bytes.as_chunks::<4>();
+                        if !remainder.is_empty() {
+                            return Err(invalid());
+                        }
+                        words
+                            .iter()
+                            .map(|&raw| {
+                                char::from_u32(if little {
+                                    u32::from_le_bytes(raw)
+                                } else {
+                                    u32::from_be_bytes(raw)
+                                })
+                            })
+                            .collect::<Option<String>>()
+                            .ok_or_else(invalid)?
+                    }
+                };
                 Ok(text.into_bytes())
             }
         }
@@ -197,33 +226,36 @@ impl Encoding {
 
     fn bom(self) -> &'static [u8] {
         match self {
-            Self::Utf8 { bom: true } => b"\xef\xbb\xbf",
-            Self::Utf16 {
-                little: true,
+            Self::Utf8Bom => b"\xef\xbb\xbf",
+            Self::Wide {
+                width,
+                little,
                 bom: true,
                 ..
-            } => b"\xff\xfe",
-            Self::Utf16 {
-                little: false,
-                bom: true,
-                ..
-            } => b"\xfe\xff",
-            Self::Bytes | Self::Utf8 { bom: false } | Self::Utf16 { bom: false, .. } => b"",
+            } => {
+                let (le, be) = width.markers();
+                if little { le } else { be }
+            }
+            Self::Bytes | Self::Wide { bom: false, .. } => b"",
         }
     }
 
     fn encode(self, bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
-        if matches!(self, Self::Bytes) {
+        if bytes.is_empty() || matches!(self, Self::Bytes) {
             return Ok(bytes);
         }
         let text = std::str::from_utf8(&bytes).map_err(|_| {
             Error::UnsupportedCapability("working-tree-encoding requires a UTF-8 blob")
         })?;
-        Ok(match self {
-            Self::Bytes | Self::Utf8 { bom: false } => bytes,
-            Self::Utf8 { bom: true } => [self.bom(), bytes.as_slice()].concat(),
-            Self::Utf16 { little, .. } => {
-                let mut output = self.bom().to_vec();
+        let mut output = self.bom().to_vec();
+        match self {
+            Self::Bytes => return Ok(bytes),
+            Self::Utf8Bom => output.extend_from_slice(&bytes),
+            Self::Wide {
+                width: Width::Utf16,
+                little,
+                ..
+            } => {
                 for word in text.encode_utf16() {
                     output.extend_from_slice(&if little {
                         word.to_le_bytes()
@@ -231,9 +263,31 @@ impl Encoding {
                         word.to_be_bytes()
                     });
                 }
-                output
             }
-        })
+            Self::Wide {
+                width: Width::Utf32,
+                little,
+                ..
+            } => {
+                for word in text.chars().map(u32::from) {
+                    output.extend_from_slice(&if little {
+                        word.to_le_bytes()
+                    } else {
+                        word.to_be_bytes()
+                    });
+                }
+            }
+        }
+        Ok(output)
+    }
+}
+
+impl Width {
+    fn markers(self) -> (&'static [u8], &'static [u8]) {
+        match self {
+            Self::Utf16 => (b"\xff\xfe", b"\xfe\xff"),
+            Self::Utf32 => (b"\xff\xfe\0\0", b"\0\0\xfe\xff"),
+        }
     }
 }
 
@@ -492,6 +546,18 @@ pub(crate) fn collapse_ident(mut data: Vec<u8>) -> Vec<u8> {
     data
 }
 
+// A space after the colon followed by interior whitespace identifies a
+// foreign expansion. Leave it alone on checkout, but still collapse on add.
+fn foreign_ident(keyword: &[u8]) -> bool {
+    keyword.strip_prefix(b"$Id: ").is_some_and(|value| {
+        value
+            .iter()
+            .take(value.len().saturating_sub(2))
+            .take_while(|&&b| b != 0)
+            .any(|&b| matches!(b, b' ' | b'\t' | b'\r'))
+    })
+}
+
 /// Checkout: replace each `$Id$` and single-line `$Id:<value>$` with
 /// `$Id: <blob> $`.
 fn expand_ident(data: &[u8], blob: &[u8]) -> Vec<u8> {
@@ -505,6 +571,11 @@ fn expand_ident(data: &[u8], blob: &[u8]) -> Vec<u8> {
             expanded_keyword(rest)
         };
         if let Some(length) = length {
+            if foreign_ident(&rest[..length]) {
+                output.extend_from_slice(&rest[..length]);
+                index += length;
+                continue;
+            }
             output.extend_from_slice(b"$Id: ");
             output.extend_from_slice(blob);
             output.extend_from_slice(b" $");
@@ -515,6 +586,11 @@ fn expand_ident(data: &[u8], blob: &[u8]) -> Vec<u8> {
         }
     }
     output
+}
+
+/// Only a text blob can protect a pre-existing CRLF from automatic cleaning.
+pub(crate) fn index_preserves_crlf(data: &[u8]) -> bool {
+    TextStats::scan(data).automatic_crlf()
 }
 
 pub(crate) fn has_crlf(data: &[u8]) -> bool {

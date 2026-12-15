@@ -1158,35 +1158,52 @@ stack, including `-c`. `ls-files --eol` displays explicit conversion
 attributes before configuration defaults. Legacy `crlf`, `-crlf` and
 `crlf=input` apply when `text` has no recognized action. `-text`
 suppresses `eol` and only lowercase `lf` and `crlf` select an ending. Automatic classification
-preserves binary content and respects pre-existing CRLF blobs in the index.
+preserves binary content and respects pre-existing CRLF in indexed text.
+An indexed binary blob does not protect new text from normalization.
+Automatic conversion and `ls-files --eol` classify the entire file, including
+NUL, bare CR and control-byte density. A final Ctrl-Z is exempt. Ordinary
+worktree patches instead look for NUL in the first 8,000 bytes of each
+side unless `diff` or `-diff` overrides detection. The built-in `binary`
+macro sets `-diff` and `-text`.
+
+Unrecognized `core.eol` values use the native ending. After a change to
+`.gitattributes`, ordinary add and index checkout can skip files whose
+non-racy index stat data still matches. Use `add --renormalize` to reprocess tracked files,
+including previously indexed CRLF text, without a round-trip check.
+Stash saves canonical blobs and checks the original bytes before cleanup.
 `core.safecrlf=true` rejects an irreversible line-ending conversion during
 staging, and `warn` reports the change while staging it. Worktree diff uses the
 same warning for a changed file when `core.safecrlf` is unset, true or warn.
 
 Encoding names are matched case-insensitively. The supported names are
 `UTF-8`, `UTF-8-BOM`, `UTF-16`, `UTF-16LE`, `UTF-16BE`,
-`UTF-16LE-BOM` and `UTF-16BE-BOM`. UTF-16 requires a BOM for the
-generic or BOM-marked variants and checks byte order on explicit-endian
-variants. The generic UTF-16 output BOM follows the platform convention.
-Some C Git builds lack names for the explicit BOM aliases. Malformed UTF,
-incorrect BOMs, and other encodings are refused. The built-in encoding
-codec runs in Rust. Configured filter drivers use the existing trusted
-launcher and its required-driver policy.
+`UTF-16LE-BOM`, `UTF-16BE-BOM`, `UTF-32`, `UTF-32LE` and `UTF-32BE`.
+Plain UTF-8 passes bytes through, including any BOM. Empty input stays
+empty in both directions. For nonempty files, generic UTF-16 and UTF-32
+require a BOM and accept either byte order. Explicit LE and BE names forbid
+a BOM unless the name ends in `-BOM`. Generic output follows native byte
+order on Linux and big-endian order on macOS and Windows. C Git builds
+can vary with their iconv implementation, including support for explicit
+BOM aliases. Malformed wide input, incorrect BOMs and unsupported encoding
+names are refused. The built-in encoding codec runs in Rust. Configured
+filter drivers use the existing trusted launcher and its required-driver
+policy.
 
 A set `ident` (not `ident=<value>`) applies to text and binary content.
 Check-in replaces each `$Id:<value>$` whose value stays on one line with
 `$Id$`; an unterminated or multi-line candidate is kept. Checkout replaces
 `$Id$` and each single-line `$Id:<value>$` with `$Id: <blob> $`, naming the
 canonical blob with 40 hexadecimal digits for SHA-1 or 64 for SHA-256. The
-keyword step runs after decoding and before line-ending normalization on
-check-in, and after line-ending expansion and before encoding on checkout.
-A file whose blob holds a foreign expansion therefore reads as modified after
-checkout, as in C Git. Sparse checkout still refuses paths with any active
+exception is a foreign expansion such as `$Id: one two $`, which checkout
+preserves. The keyword step runs after decoding and before line-ending
+normalization on check-in, and after line-ending expansion and before
+encoding on checkout. Cleaning a preserved expansion can still differ
+from the indexed blob. Sparse checkout still refuses paths with any active
 built-in conversion, including `ident`. rgit status re-cleans content, so a
 worktree file whose expanded keyword changed length but collapses to the
 indexed blob is clean; C Git reports it modified from the size change alone.
-`checkout -- <paths>` from the index rewrites the file but keeps the entry's
-previous stat data, so C Git may report an expanded file as modified until a
+When `checkout -- <paths>` rewrites a file from the index, it keeps the
+entry's previous stat data. C Git may report an expanded file as modified until a
 command such as `reset --hard` rewrites the index.
 
 With a configured filter, check-in sends working-tree bytes to the clean
@@ -1842,9 +1859,14 @@ protections still apply. Explicit mappings can target `refs/namespaces/`.
 mappings in a single local config update after acknowledgement. A local
 config failure leaves the remote result in place. Fast-forward-only pull
 accepts `--no-rebase` and needs only a reflog identity.
-A single-target `pull --ff-only` may integrate a shallow history when
-the target is unchanged or ancestry can be established without crossing
-a declared boundary. Grafts and replacements remain unsupported.
+Single-target `pull --ff-only` and `merge --ff-only` accept unchanged or
+fast-forward tips in the visible history. A two-head merge, including
+`pull --no-rebase`, can use a shallow boundary itself as the common base.
+If the cut hides every base, the merge refuses before checkout. Recovery
+with `merge --continue` or `merge --abort` rechecks the visible ancestry
+and the parents of a pending merge commit. Shallow octopus merges, squash,
+the ours strategy, explicit unrelated histories and rebase remain unsupported.
+Integration still refuses grafts and replacements.
 
 Push prefers the configured push remote.
 `--porcelain` prints the destination URL and tab-separated per-ref results on
@@ -2298,11 +2320,10 @@ object/pack/delta decoding. Queries currently load the whole reachable graph,
 so even a simple query can cost O(V + E) and may reject unrelated corruption in
 that reachable history rather than stopping at the first sufficient answer.
 
-Merge-base accepts two inputs. Octopus and independent/fork-point queries are
-outside this surface. Merge-base refuses repositories with replacement refs
-or grafts even when a Git configuration would disable them. The explicit
-`rev-list` command accepts well-formed `info/grafts` records as described
-below. A plain merge-base may choose a different valid best base than C Git.
+Shallow boundaries and grafts disable commit-graph acceleration for
+ancestry queries, including `merge-base --is-ancestor` and `--independent`.
+The full walk uses the effective parents described below. A plain
+merge-base may choose a different valid best base than C Git.
 The independent oracle compares sets because traversal order is unspecified.
 
 Roots and shallow boundaries are loaded once per query. There is no claim of an
@@ -2439,9 +2460,12 @@ Bitmap listings can filter by object type, blob size or tree depth zero.
 Deeper tree filters use the path-aware object walk. Explicit roots survive
 filters unless `--filter-provided-objects` is set.
 
-For explicit `rev-list` queries, each valid `info/grafts` record replaces the
-listed commit's parents. Shallow boundaries take priority. Malformed records
-fail before output. Other ancestry operations retain their graft restrictions.
+For `merge-base`, branch reachability filters, ahead/behind counts and
+`rev-list`, each valid `info/grafts` record replaces the listed commit's
+parents. A lone ID makes a root. Shallow boundaries take priority even
+when the parent objects are available locally. Malformed records fail
+before output, whereas C Git can diagnose a bad record and continue.
+The separate `log` walker still refuses grafts.
 `--parents` displays effective edges. `--objects --no-object-names` emits IDs
 alone. `--pretty` and `--format` use the log formatter with rev-list headers,
 including `--oneline` and headerless templates via `--no-commit-header`.
@@ -3730,6 +3754,10 @@ The direct file transport handles upload options as opaque no-ops and honors
 and ISO dates. Shallow-exclude identifies a remote ref and can be combined
 with shallow-since. Normal fetch requires `--update-shallow` to introduce a
 boundary from a shallow source. Cut changes are compared under `shallow.lock`.
+An `--unshallow` request can leave the client shallow when the source is
+itself shallow. Protocol v2 advertises existing cuts separately from wanted
+tips. A local source can fill disconnected cuts only when it has the
+corresponding commits and complete history.
 Walkers and maintenance treat registered boundaries as roots.
 
 `log` and `show` accept repeated `--notes[=<ref>]`,

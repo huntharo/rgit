@@ -643,6 +643,7 @@ impl Repository {
         let mut unmerged_worktree = BTreeMap::<Vec<u8>, Option<Version>>::new();
         let mut legacy = None;
         let mut conversion_warnings = Vec::new();
+        let mut binary_overrides = BTreeMap::new();
         // Gitlink worktree state: (modified, untracked) by path.
         let mut dirty = BTreeMap::new();
         let mut probe = None;
@@ -816,6 +817,19 @@ impl Repository {
                             .is_some_and(|row| row.mode == entry.mode && row.id == entry.id)
                     {
                         continue;
+                    }
+                    // Reuse the conversion snapshot. The built-in binary
+                    // macro unsets diff independently of text conversion.
+                    if (payload || inspect_lines)
+                        && (change.is_some() || !from_index)
+                        && entry.stage == 0
+                        && entry.mode != GITLINK
+                    {
+                        worktree.ensure_diff_metadata(entry.path)?;
+                        let attrs = worktree.snapshot.attributes(entry.path)?;
+                        if let Some(binary) = binary_attribute(attrs.get(b"diff".as_slice())) {
+                            binary_overrides.insert(entry.path.to_vec(), binary);
+                        }
                     }
                     old.extend(before);
                     if entry.stage != 0 && matches!(source, TreeToWorktree(_)) {
@@ -1185,12 +1199,13 @@ impl Repository {
                 } else {
                     diff_blob_pair(&mut objects, old_entry.copied(), new_entry.copied())?
                 };
-                if interactive
-                    && request.content.is_binary(
+                let binary = binary_overrides.get(path).copied().unwrap_or_else(|| {
+                    request.content.is_binary(
                         old.as_ref().map_or(b"".as_slice(), |version| &version.data),
                         new.as_ref().map_or(b"".as_slice(), |version| &version.data),
                     )
-                {
+                });
+                if interactive && binary {
                     continue;
                 }
                 let display = change.rename.as_ref().map_or_else(
@@ -1225,7 +1240,10 @@ impl Repository {
                     display,
                     change.code,
                     request,
-                    headings.for_path(path)?,
+                    Some(PairAttributes {
+                        heading: headings.for_path(path)?,
+                        binary,
+                    }),
                     abbreviations.as_mut(),
                 )?;
                 // Only the recorded commit counts towards statistics; a
@@ -1418,18 +1436,34 @@ impl<'a> WhitespaceLookup<'a> {
     }
 }
 
+fn binary_attribute(attr: Option<&Attribute>) -> Option<bool> {
+    match attr {
+        Some(Attribute::Set) => Some(false),
+        Some(Attribute::Unset) => Some(true),
+        Some(Attribute::Value(_) | Attribute::Unspecified) | None => None,
+    }
+}
+
+pub(crate) struct PairAttributes<'a> {
+    heading: Option<&'a Heading>,
+    binary: bool,
+}
+
 pub(crate) fn report_pair(
     report: &mut DiffReport,
     pair: &DiffPair<'_>,
     display: Vec<u8>,
     status: u8,
     request: &DiffRequest<'_>,
-    heading: Option<&Heading>,
+    attrs: Option<PairAttributes<'_>>,
     mut abbreviations: Option<&mut crate::log_show::Abbreviations>,
 ) -> Result<Option<crate::log_show::FileStat>, Error> {
     let old = pair.old.map_or(&[][..], |version| version.data.as_slice());
     let new = pair.new.map_or(&[][..], |version| version.data.as_slice());
-    let binary = request.content.is_binary(old, new);
+    let PairAttributes { heading, binary } = attrs.unwrap_or_else(|| PairAttributes {
+        heading: None,
+        binary: request.content.is_binary(old, new),
+    });
     let counts = if request.style == HistoryDiff::Stat
         && !request.check
         && !binary
@@ -1497,7 +1531,7 @@ pub(crate) fn report_pair(
                         ..*pair
                     },
                     &request.content,
-                    PatchText::Default,
+                    PatchText::Default(None),
                     abbreviations.as_deref_mut(),
                 )?;
                 render_pair(
@@ -1508,7 +1542,7 @@ pub(crate) fn report_pair(
                         ..*pair
                     },
                     &request.content,
-                    PatchText::Default,
+                    PatchText::Default(None),
                     abbreviations.as_deref_mut(),
                 )?;
             } else {
@@ -1517,7 +1551,9 @@ pub(crate) fn report_pair(
                     pair,
                     &request.content,
                     text.as_ref()
-                        .map_or(PatchText::Default, |text| PatchText::Aligned(text, heading)),
+                        .map_or(PatchText::Default(Some(binary)), |text| {
+                            PatchText::Aligned(text, heading)
+                        }),
                     abbreviations,
                 )?;
             }
@@ -2454,14 +2490,14 @@ impl<'a> WorktreeRead<'a> {
             .snapshot
             .read_listed_directory(handle, directory, listing)?
         {
-            self.index_attributes_fallback(directory)?;
+            self.index_attributes_fallback(directory, false)?;
         }
         Ok(())
     }
 
     /// Supply a missing worktree `.gitattributes` from the index, as the
     /// eager constructor does.
-    fn index_attributes_fallback(&mut self, directory: &[u8]) -> Result<(), Error> {
+    fn index_attributes_fallback(&mut self, directory: &[u8], missing: bool) -> Result<(), Error> {
         let Some(lazy) = &self.lazy else {
             return Ok(());
         };
@@ -2470,7 +2506,7 @@ impl<'a> WorktreeRead<'a> {
             return Ok(());
         };
         if self.snapshot.bytes(&path).is_none()
-            && crate::status::tracked_parents(self.anchor, &path, |_| Ok(()))?
+            && (missing || crate::status::tracked_parents(self.anchor, &path, |_| Ok(()))?)
         {
             let objects = match &mut self.objects {
                 Some(objects) => objects,
@@ -2480,6 +2516,21 @@ impl<'a> WorktreeRead<'a> {
             };
             let blob = diff_blob(objects, entry)?;
             self.snapshot.insert(path, blob.data);
+        }
+        Ok(())
+    }
+
+    /// A deletion still needs diff attributes. The anchored walk stops at
+    /// the first absent parent, so only index rules can apply below it.
+    fn ensure_diff_metadata(&mut self, path: &[u8]) -> Result<(), Error> {
+        self.ensure_metadata(path)?;
+        if !self.snapshot.is_scanned(parent_dir(path)) {
+            for (end, &byte) in path.iter().enumerate() {
+                if byte == b'/' && !self.snapshot.is_scanned(&path[..end]) {
+                    self.snapshot.record_absent_directory(&path[..end]);
+                    self.index_attributes_fallback(&path[..end], true)?;
+                }
+            }
         }
         Ok(())
     }
@@ -2538,7 +2589,7 @@ impl<'a> WorktreeRead<'a> {
             })?;
         }
         for ancestor in read {
-            self.index_attributes_fallback(&ancestor)?;
+            self.index_attributes_fallback(&ancestor, false)?;
         }
         if let Some(lazy) = &mut self.lazy {
             lazy.ensured.insert(directory.to_vec());
@@ -3078,7 +3129,7 @@ impl<'a> WorktreeRead<'a> {
                 .objects
                 .insert(InspectionObjects::new(self.repo, self.common)?),
         };
-        Ok(crate::conversion::has_crlf(
+        Ok(crate::conversion::index_preserves_crlf(
             &diff_blob_row(objects, entry)?.data,
         ))
     }
@@ -3163,7 +3214,7 @@ pub(crate) fn render_change(
         output,
         &pair,
         &ContentDiff::default(),
-        PatchText::Default,
+        PatchText::Default(None),
         abbreviations,
     )
 }
@@ -3198,7 +3249,7 @@ pub(crate) fn render_line_trace(
 }
 
 enum PatchText<'a> {
-    Default,
+    Default(Option<bool>),
     Aligned(&'a TextChanges<'a>, Option<&'a Heading>),
     Traced(&'a [u8]),
 }
@@ -3367,7 +3418,12 @@ fn render_pair(
     } else {
         b"/dev/null"
     };
-    if options.is_binary(old_data, new_data) {
+    let binary = match text {
+        PatchText::Default(Some(binary)) => binary,
+        PatchText::Aligned(..) => false,
+        PatchText::Default(None) | PatchText::Traced(_) => options.is_binary(old_data, new_data),
+    };
+    if binary {
         if options.binary {
             return crate::patch_exchange::binary::write_patch(output, old_data, new_data);
         }
@@ -3390,7 +3446,7 @@ fn render_pair(
     match text {
         PatchText::Aligned(text, heading) => text.write_patch(output, heading, options)?,
         PatchText::Traced(hunks) => output.extend_from_slice(hunks),
-        PatchText::Default
+        PatchText::Default(_)
             if options.abbreviation.is_none()
                 && !options.suppress_blank_empty
                 && options.context == 3
@@ -3403,7 +3459,7 @@ fn render_pair(
                 hunk.to_writer(&mut *output)?;
             }
         }
-        PatchText::Default => {
+        PatchText::Default(_) => {
             TextChanges::new(old_data, new_data, options).write_patch(output, None, options)?
         }
     }
