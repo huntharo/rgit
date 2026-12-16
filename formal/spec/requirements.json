@@ -9154,6 +9154,18 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/pack_transfer_perf.rs::synced_pack_is_renamed_under_its_publication_lock"
     },
+    "REQ-WRITE-856": {
+      "statement": "Files pack-refs with no pruning finishes after publication even when a subsequent writer acquires packed-refs.lock, and an unchanged repeat preserves the foreign lock.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cgit_disk_lock_interop.rs::no_prune_finishes_when_next_writer_takes_packed_lock"
+    },
+    "REQ-PERF-855": {
+      "statement": "Within one files pack-refs operation, aliases of a commit and an annotated tag pointing to that commit require at most three object reads regardless of alias count.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/odb_pack_window_perf.rs::pack_refs_peels_shared_targets_once_per_transaction"
+    },
     "REQ-PERF-934": {
       "statement": "SHA-1 and SHA-256 graphs with corrected dates check both generation recurrences in one file-order pass and reject a cycle even with a valid checksum.",
       "tier": "os_oracle",

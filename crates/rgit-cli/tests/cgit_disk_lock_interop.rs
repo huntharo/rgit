@@ -735,3 +735,33 @@ fn files_and_packed_ref_timeouts() -> Result {
     }
     Ok(())
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn no_prune_finishes_when_next_writer_takes_packed_lock() -> Result {
+    use crate::lifecycle_support::crash::Paused;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    init(c, root, Hash::Sha1, "files")?;
+    c(root, &["config", "core.packedRefsTimeout", "0"])?;
+    let args = ["pack-refs", "--all", "--no-prune"];
+    let paused = Paused::spawn(&mut command(root, &args), "maintenance.refs-after-publish")?;
+    let holder = Holder::start(root, PACKED)?;
+    let published = fs::read(root.join(".git/packed-refs"))?;
+    let foreign = fs::read(root.join(".git").join(PACKED))?;
+    let output = paused.release()?;
+    assert!(output.status.success(), "{output:?}");
+    // Repeating the completed operation has no publication or prune work.
+    rust(root, &args)?;
+    // The same image still requires a locked comparison before pruning.
+    refused(
+        &root.join(".git").join(PACKED),
+        &mut command(root, &["pack-refs", "--all"]),
+    )?;
+    assert_eq!(fs::read(root.join(".git/packed-refs"))?, published);
+    assert_eq!(fs::read(root.join(".git").join(PACKED))?, foreign);
+    assert!(root.join(".git/refs/heads/main").is_file());
+    holder.release()?;
+    c(root, &["fsck", "--strict"])?;
+    Ok(())
+}

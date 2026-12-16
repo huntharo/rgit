@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::{collections::BTreeMap, io::Write};
 
 use crate::{
     Error, ObjectId,
@@ -120,6 +120,9 @@ fn pack_selected(
     let mut packed = b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
     let mut loose = Vec::new();
     let mut objects = ReadSession::new(&storage.db);
+    // Cache only IDs for this snapshot. Multiple refs can point to the
+    // same large object or annotated tag chain.
+    let mut peeled_ids = BTreeMap::new();
     for (name, value) in &values {
         if !name.starts_with(b"refs/")
             || [
@@ -152,7 +155,12 @@ fn pack_selected(
         write!(packed, "{id} ")?;
         packed.extend_from_slice(name);
         packed.push(b'\n');
-        let (peeled, _) = objects.peel(id.oid(), None)?;
+        let peeled = match peeled_ids.entry(id.oid()) {
+            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                *entry.insert(objects.peel(id.oid(), None)?.0)
+            }
+        };
         if peeled != id.oid() {
             writeln!(packed, "^{}", ObjectId::from(peeled))?;
         }
@@ -172,13 +180,17 @@ fn pack_selected(
     if options.no_prune {
         loose.clear();
     }
+    let publish = previous.as_deref() != Some(packed.as_slice());
+    if !publish && loose.is_empty() {
+        return Ok(());
+    }
     let mut guard = storage.repo.inner.lock_ref(root, PACKED)?;
     if read_optional(root, PACKED, MAX_METADATA)? != previous
         || storage.repo.inner.files_ref_values()? != values
     {
         return Err(changed("packed-refs"));
     }
-    if previous.as_deref() != Some(packed.as_slice()) {
+    if publish {
         guard.write_all(&packed)?;
         guard.sync_content()?;
         failpoint("maintenance.refs-before-publish")?;
@@ -187,6 +199,11 @@ fn pack_selected(
         }
         guard.publish_synced()?;
         failpoint("maintenance.refs-after-publish")?;
+        // A successor may already own the lock. Only pruning requires
+        // another locked comparison with our published snapshot.
+        if loose.is_empty() {
+            return Ok(());
+        }
         guard = storage.repo.inner.lock_ref(root, PACKED)?;
         if read_optional(root, PACKED, MAX_METADATA)?.as_deref() != Some(packed.as_slice()) {
             return Err(changed("packed-refs"));

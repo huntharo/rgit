@@ -345,7 +345,10 @@ for the task sequence. Standalone GC and prune respect a pre-existing
 maintenance lock. They do not acquire Git's live-process `gc.pid` lease.
 Run destructive maintenance with other writers stopped.
 Pack and ref children keep their separate publication locks. Packed refs
-are synced and published before loose refs are removed. Each loose ref is
+are synced and published before loose refs are removed. With no loose refs
+to prune, pack-refs skips locking an unchanged image and finishes at rename
+for a changed image. Pruning still requires a locked comparison of the
+published snapshot before removing any loose names. Each loose ref is
 checked under its own lock against the packed value and observed file
 identity. Every object removed from loose storage has a checked durable
 pack copy. Prefetch uses the same pack quarantine and expected-ref checks
