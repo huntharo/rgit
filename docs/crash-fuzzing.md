@@ -1,5 +1,8 @@
 # Crash and corruption differential audit
 
+For an agent-led campaign, use the
+[crash-fuzz audit skill](../.agents/skills/rgit-crash-fuzz-audit/SKILL.md).
+
 `scripts/crash_fuzz_harness.py` builds disposable C Git fixtures and runs the
 same write command with C Git and `rgit`. Each case starts from a fresh
 repository. The fixture includes hundreds of blobs, divergent branches, and
@@ -8,14 +11,15 @@ commits and writes changed-path Bloom data. The geometric repack fixture
 builds several small packs; restore rewrites a one-megabyte tracked file;
 annotated tag writes a 48 KiB message.
 The harness records a calibrated
-command duration, kill delay, whether the child was alive, and whether a file
-change was observed before `SIGKILL`. Only an alive process with an observed
-change counts as a mid-flight kill. An early exit or a kill before the first
-observed change remains visible in the JSON scorecard. Cases without a landed
+command duration, kill delay, whether the child was alive, and whether the
+post-kill file inventory changed. Only an alive process with a changed
+inventory counts as a mid-flight kill. This does not timestamp the exact disk
+write at the instant of `SIGKILL`. Early exits and kills with no observed
+change remain visible in the JSON scorecard. Cases without a landed
 kill are marked `missed_window`. A clean repository whose operation cannot
 be retried or aborted is marked `retry_failed`.
 
-Run with a release binary and a report directory outside the source tree:
+Run with a release binary and a report directory outside tracked source:
 
 ```sh
 python3 scripts/crash_fuzz_harness.py \
