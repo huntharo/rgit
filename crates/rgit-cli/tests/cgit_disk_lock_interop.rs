@@ -765,3 +765,48 @@ fn no_prune_finishes_when_next_writer_takes_packed_lock() -> Result {
     c(root, &["fsck", "--strict"])?;
     Ok(())
 }
+
+#[test]
+fn worktree_removal_excludes_live_guards_but_accepts_abandoned_ones() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    init(c, root, Hash::Sha1, "files")?;
+    c(root, &["worktree", "add", "--detach", "linked"])?;
+    let guard = root.join(".git/worktrees/linked/.guard-checkout-operation.rgit");
+    let owner = fs::File::create_new(&guard)?;
+    owner.try_lock()?;
+    let args = ["worktree", "remove", "--force", "linked"];
+    assert!(!command(root, &args).output()?.status.success());
+    assert!(guard.exists() && root.join("linked/base").exists());
+    drop(owner);
+    rust(root, &args)?;
+    assert!(!guard.exists() && !root.join("linked").exists());
+    Ok(())
+}
+
+#[test]
+fn worktree_head_contention_discards_tracked_lockfile_stage() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    init(c, root, Hash::Sha1, "files")?;
+    fs::write(root.join("Cargo.lock"), b"tracked")?;
+    c(root, &["add", "Cargo.lock"])?;
+    c(root, &["commit", "-qm", "track lockfile"])?;
+    let holder = Holder::start(root, "HEAD.lock")?;
+    refused(
+        &root.join(".git/HEAD.lock"),
+        &mut command(root, &["worktree", "add", "--detach", "linked"]),
+    )?;
+    for parent in [root.to_path_buf(), root.join(".git")] {
+        for entry in fs::read_dir(parent)? {
+            assert!(
+                !entry?
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".rgit-wt-")
+            );
+        }
+    }
+    assert!(!root.join("linked").exists());
+    holder.release()
+}

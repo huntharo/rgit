@@ -408,8 +408,8 @@ impl LocalRepository {
         let temporary = format!(".rgit-wt-{}", unique_suffix()).into_bytes();
         // Git and fsck enumerate every directory in worktrees, including
         // dot directories. Keep incomplete registrations out of that scan.
-        let mut admin_stage = Stage::new(&self.common, &temporary)?;
-        let mut wt_stage = Stage::new(&parent, &temporary)?;
+        let mut admin_stage = Stage::new(&self.common, &temporary, true)?;
+        let mut wt_stage = Stage::new(&parent, &temporary, false)?;
         let result = (|| {
             let wt = &wt_stage.dir;
             let admin = &admin_stage.dir;
@@ -629,6 +629,7 @@ impl LocalRepository {
             validate_link(wt, admin)?;
         }
         let mut admin_entries = list_for_removal(admin, true)?;
+        let _claims = claim_guards(admin, &admin_entries)?;
         let data_entries = wt
             .as_ref()
             .map(|wt| list_for_removal(wt, false))
@@ -716,6 +717,7 @@ impl LocalRepository {
                 drop(locked_lock);
                 drop(index_lock);
                 drop(table_lock);
+                drop(_claims);
                 if list_for_removal(admin, true)? != admin_entries {
                     return Err(WorkflowError::ChangedWorktree(path.clone()).into());
                 }
@@ -733,6 +735,8 @@ impl LocalRepository {
                 drop(index_lock);
                 drop(table_lock);
             }
+            #[cfg(windows)]
+            let _claims = claim_guards(&moved, &admin_entries)?;
             erase(&moved, &admin_entries)?;
             root.rmdir(&temporary)?;
             root.sync()
@@ -969,10 +973,11 @@ struct Stage<'a> {
     dir: Anchor,
     name: &'a [u8],
     published: bool,
+    admin: bool,
 }
 
 impl<'a> Stage<'a> {
-    fn new(parent: &'a Anchor, name: &'a [u8]) -> Result<Self, Error> {
+    fn new(parent: &'a Anchor, name: &'a [u8], admin: bool) -> Result<Self, Error> {
         if !parent.mkdir(name)? {
             return Err(WorkflowError::ChangedPath(name.to_vec()).into());
         }
@@ -981,6 +986,7 @@ impl<'a> Stage<'a> {
             dir: parent.sub(name)?,
             name,
             published: false,
+            admin,
         })
     }
 
@@ -1014,7 +1020,7 @@ impl Drop for Stage<'_> {
     fn drop(&mut self) {
         if !self.published
             && self.confirm().is_ok()
-            && let Ok(entries) = list_for_removal(&self.dir, true)
+            && let Ok(entries) = list_for_removal(&self.dir, self.admin)
             && erase(&self.dir, &entries).is_ok()
             && self.confirm().is_ok()
         {
@@ -1028,6 +1034,25 @@ struct Removal {
     path: Vec<u8>,
     id: FileId,
     directory: bool,
+}
+
+// Claim abandoned guards for the entire destructive phase. Merely
+// probing a guard would let another writer reuse the inode before erase.
+fn claim_guards<'a>(
+    admin: &'a Anchor,
+    entries: &[Removal],
+) -> Result<Vec<super::Advisory<'a>>, Error> {
+    entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .path
+                .rsplit(|&b| b == b'/')
+                .next()
+                .is_some_and(|leaf| leaf.starts_with(b".guard-"))
+        })
+        .map(|entry| super::Advisory::claim_existing(admin, &entry.path, entry.id))
+        .collect()
 }
 
 fn list_for_removal(root: &Anchor, admin: bool) -> Result<Vec<Removal>, Error> {

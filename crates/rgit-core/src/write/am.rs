@@ -713,6 +713,25 @@ impl Session<'_> {
         if self.local.git.sub(DIR)?.id()? != self.directory.id()? {
             return Err(changed(DIR));
         }
+        // The outer apply guard excludes new saves. Claim any abandoned
+        // private inodes before retiring the session so contention leaves
+        // the original state available for a retry.
+        let mut abandoned = Vec::new();
+        for (name, _) in self.directory.read_dir(b"")? {
+            match name.as_slice() {
+                MAIL | STATE | MESSAGE | APPLYING => continue,
+                b".guard-rgit-state" | b".guard-rgit-mail" => {}
+                other if private_stage(other) => {}
+                _ => return Err(changed(&name)),
+            }
+            let meta = self.directory.lstat(&name)?.ok_or_else(|| changed(&name))?;
+            let claim = super::Advisory::claim_existing(&self.directory, &name, meta.id)?;
+            abandoned.push((name, claim));
+        }
+        for (name, claim) in abandoned {
+            claim.confirm_ownership()?;
+            self.directory.unlink(&name)?;
+        }
         let retired = format!("rgit-am-finished-{}", unique_suffix());
         self.local.git.rename_noreplace(DIR, retired.as_bytes())?;
         self.local.git.sync()?;
@@ -726,6 +745,24 @@ impl Session<'_> {
         self.local.git.rmdir(retired.as_bytes())?;
         self.local.git.sync()
     }
+}
+
+// Match only the private staging convention from unique_suffix().
+fn private_stage(name: &[u8]) -> bool {
+    let Some(suffix) = name.strip_prefix(b".tmp-") else {
+        return false;
+    };
+    let mut fields = suffix.split(|&b| b == b'-');
+    let (Some(pid), Some(counter), Some(nanos), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    [pid, counter]
+        .iter()
+        .all(|field| !field.is_empty() && field.iter().all(u8::is_ascii_digit))
+        && !nanos.is_empty()
+        && nanos.iter().all(u8::is_ascii_hexdigit)
 }
 
 fn empty() -> Error {

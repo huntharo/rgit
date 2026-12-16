@@ -339,9 +339,16 @@ after the interrupted writer's stale locks have been removed. Checkout,
 reset, add, merge and rebase use the same guarded projection when they read the
 index. The underlying worktree and ref publication rules still apply.
 
+Worktree removal and pruning claim existing private guard inodes before
+retiring a registration. A live writer blocks removal. Worktree data stages
+may contain tracked `.lock` files, while administrative stages preserve locks.
+Mailbox completion claims abandoned private state files under the apply
+guard before retiring `rebase-apply`. Unknown files stop cleanup.
+
 Repository maintenance holds an advisory guard in the objects directory.
 Only `maintenance run` additionally holds Git's `objects/maintenance.lock`
-for the task sequence. Standalone GC and prune respect a pre-existing
+for the task sequence. GC verifies both guards before repack, publication,
+retirement, loose pruning and reflog expiry. Standalone GC and prune respect a pre-existing
 maintenance lock. They do not acquire Git's live-process `gc.pid` lease.
 Run destructive maintenance with other writers stopped.
 Pack and ref children keep their separate publication locks. Packed refs

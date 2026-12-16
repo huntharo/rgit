@@ -9160,6 +9160,30 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cgit_disk_lock_interop.rs::no_prune_finishes_when_next_writer_takes_packed_lock"
     },
+    "REQ-WRITE-857": {
+      "statement": "Worktree removal refuses a live checkout guard and can remove the registration after the holder exits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cgit_disk_lock_interop.rs::worktree_removal_excludes_live_guards_but_accepts_abandoned_ones"
+    },
+    "REQ-WRITE-858": {
+      "statement": "Worktree add cleans up a staged tracked lockfile when a foreign HEAD lock prevents publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cgit_disk_lock_interop.rs::worktree_head_contention_discards_tracked_lockfile_stage"
+    },
+    "REQ-WRITE-859": {
+      "statement": "Maintenance GC stops on replacement of the Git sentinel before repacking, pruning or expiring reflogs and preserves the replacement.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::maintenance_gc_refuses_replaced_git_sentinel"
+    },
+    "REQ-WRITE-918": {
+      "statement": "Mailbox abort preserves live private stages and cleans abandoned stages on retry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::am_abort_skip_and_manual_resolution_handle_a_stopped_series"
+    },
     "REQ-PERF-855": {
       "statement": "Within one files pack-refs operation, aliases of a commit and an annotated tag pointing to that commit require at most three object reads regardless of alias count.",
       "tier": "os_oracle",

@@ -646,7 +646,26 @@ fn am_abort_skip_and_manual_resolution_handle_a_stopped_series() -> Result {
         rg(root, &["am"], &mailbox, 128)?;
         assert!(root.join("first").exists());
         assert_eq!(rev(root, "HEAD^")?, diverged);
+        let session = root.join(".git/rebase-apply");
+        fs::write(session.join(".guard-rgit-state"), b"")?;
+        let temp = session.join(".tmp-123-4-abc");
+        fs::write(&temp, b"partial")?;
+        let owner = fs::File::open(&temp)?;
+        owner.try_lock()?;
+        rg(root, &["am", "--abort"], b"", 128)?;
+        assert!(session.join("rgit-state").is_file());
+        drop(owner);
+        assert_eq!(fs::read(&temp)?, b"partial");
         rg(root, &["am", "--abort"], b"", 0)?;
+        assert!(!session.exists());
+        for entry in fs::read_dir(root.join(".git"))? {
+            assert!(
+                !entry?
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("rgit-am-finished-")
+            );
+        }
         assert_eq!(rev(root, "HEAD")?, diverged);
         assert!(!root.join("first").exists());
         assert_eq!(

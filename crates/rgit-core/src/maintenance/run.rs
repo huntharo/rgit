@@ -2,7 +2,7 @@ use crate::{Error, Repository, store::config, transport, write::failpoint};
 
 use super::{
     Storage, boxed, commit_graph,
-    gc::{GcOptions, gc, integer},
+    gc::{GcGuards, GcOptions, gc, integer},
     pack_refs::pack_refs,
     repack::{Inputs, PackStrategy, RepackOptions},
 };
@@ -90,7 +90,10 @@ impl Repository {
                         auto: options.auto,
                         ..GcOptions::default()
                     },
-                    &guard,
+                    GcGuards {
+                        advisory: &guard,
+                        git: Some(&git_guard),
+                    },
                 )?,
                 Task::CommitGraph => {
                     // Git's maintenance task appends a split layer.

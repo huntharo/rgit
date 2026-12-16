@@ -258,6 +258,7 @@ impl Repository {
 
 #[derive(Default)]
 pub(super) struct PackStrategy<'a> {
+    pub gc: Option<super::gc::GcGuards<'a>>,
     pub aggressive: bool,
     pub keep: Option<&'a [u8]>,
     pub retire_only: Option<&'a BTreeSet<Vec<u8>>>,
@@ -547,6 +548,9 @@ impl<'a> Inputs<'a> {
             storage.objects.sync()?;
         }
         transaction.confirm_ownership()?;
+        if let Some(guard) = strategy.gc {
+            guard.confirm_ownership()?;
+        }
         // An additive pack without a manifest change needs only its own
         // publication locks. Retirement must exclude Git's MIDX writer.
         let mut midx_lock = (midx.is_some() || !retire.is_empty())
@@ -612,10 +616,16 @@ impl<'a> Inputs<'a> {
             midx_lock
         };
         failpoint("maintenance.before-prune")?;
+        if let Some(guard) = strategy.gc {
+            guard.confirm_ownership()?;
+        }
         for name in retire {
             self.retire(&pack, name)?;
         }
         drop(midx_guard);
+        if let Some(guard) = strategy.gc {
+            guard.confirm_ownership()?;
+        }
         if options.delete && !self.loose.is_empty() {
             // The verified pack was synced and its index has been published.
             // Reload the inventory before unlinking any loose names.
@@ -733,6 +743,9 @@ impl<'a> Inputs<'a> {
                 let transaction =
                     crate::write::Advisory::acquire(&storage.objects, b"rgit-maintenance")?;
                 transaction.confirm_ownership()?;
+                if let Some(guard) = strategy.gc {
+                    guard.confirm_ownership()?;
+                }
                 self.prune_expired_loose_files(storage, &expired_ids)?;
             }
             return Ok(());
@@ -897,6 +910,9 @@ impl<'a> Inputs<'a> {
             storage.objects.sync()?;
         }
         transaction.confirm_ownership()?;
+        if let Some(guard) = strategy.gc {
+            guard.confirm_ownership()?;
+        }
         // An additive pack without a manifest change needs only its own
         // publication locks. Retirement must exclude Git's MIDX writer.
         let mut midx_lock = (midx.is_some() || !retire.is_empty())
@@ -948,10 +964,16 @@ impl<'a> Inputs<'a> {
             midx_lock
         };
         failpoint("maintenance.before-prune")?;
+        if let Some(guard) = strategy.gc {
+            guard.confirm_ownership()?;
+        }
         for name in retire {
             self.retire_pack(&pack, name, true)?;
         }
         drop(midx_guard);
+        if let Some(guard) = strategy.gc {
+            guard.confirm_ownership()?;
+        }
         if options.delete && !self.loose.is_empty() {
             let mut read = ReadSession::new(&storage.db);
             read.pack_inventory(false)?;

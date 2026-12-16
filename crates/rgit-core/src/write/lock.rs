@@ -58,6 +58,29 @@ impl<'a> Advisory<'a> {
             Err(Error::AlreadyExists(_)) => (root.open_read(&name)?.0, false),
             Err(error) => return Err(error),
         };
+        Self::lock_inode(root, name, file, created)
+    }
+
+    /// Hold a known private inode through cleanup without creating a guard
+    /// or taking responsibility for unlinking it on drop.
+    pub(super) fn claim_existing(
+        root: &'a Anchor,
+        name: &[u8],
+        id: crate::fsx::FileId,
+    ) -> Result<Self, Error> {
+        let (file, meta) = root.open_read(name)?;
+        if meta.id != id {
+            return Err(Error::Locked(display(root, name)));
+        }
+        Self::lock_inode(root, name.to_vec(), file, false)
+    }
+
+    fn lock_inode(
+        root: &'a Anchor,
+        name: Vec<u8>,
+        file: File,
+        created: bool,
+    ) -> Result<Self, Error> {
         file.try_lock().map_err(|err| match err {
             std::fs::TryLockError::WouldBlock => Error::Locked(display(root, &name)),
             std::fs::TryLockError::Error(e) => Error::Io(e),
