@@ -666,11 +666,11 @@ impl Repository {
     ) -> Result<Option<AddOutcome>, Error> {
         use rgit_kernel::write_plan::{self, Effect, ObjectAction, Publication, Target};
 
-        let Some(prepared) = self.prepare_add(anchors, selection, config, sparse, true)? else {
+        let Some(mut prepared) = self.prepare_add(anchors, selection, config, sparse, true)? else {
             return Ok(None);
         };
         let hash = prepared.state.hash;
-        let expected = prepared
+        let snapshot_digest = prepared
             .snapshot
             .as_ref()
             .map(|bytes| crate::inspection::hash_bytes(hash, bytes).map(ObjectId::oid))
@@ -683,7 +683,14 @@ impl Repository {
                 actions.push(ObjectAction::Install(oid));
             }
         }
-        let effects = write_plan::plan(true, hash, &actions, Publication::Index { expected })?;
+        let effects = write_plan::plan(
+            true,
+            hash,
+            &actions,
+            Publication::Index {
+                expected: snapshot_digest,
+            },
+        )?;
         let mut packed = false;
         let mut loose_installed = false;
         let mut contents = None;
@@ -693,17 +700,25 @@ impl Repository {
             match effect {
                 Effect::Preflight => {
                     if prepared.changed {
-                        contents = Some(crate::index_ext::policy::finish_with(
-                            &self.inner,
-                            anchors.git,
-                            prepared
-                                .snapshot
-                                .as_deref()
-                                .filter(|_| prepared.policy_uses_snapshot),
-                            encode_add_index(&prepared.state)?,
-                            crate::SplitRequest::Config,
-                            crate::UntrackedRequest::Config,
-                        )?);
+                        use crate::index_ext::policy::{self, IndexPolicy};
+                        let policy = IndexPolicy::read(&self.inner)?;
+                        let snapshot = prepared.snapshot.as_deref();
+                        let edits = if !prepared.policy_uses_snapshot && policy.keeps_plain_image()
+                        {
+                            snapshot.and_then(|bytes| plain_index_edits(&prepared.state, bytes))
+                        } else {
+                            None
+                        };
+                        contents = Some(match edits {
+                            Some(edits) => AddImage::Edits(edits),
+                            None => AddImage::Full(policy::finish(
+                                anchors.git,
+                                hash,
+                                &policy,
+                                snapshot.filter(|_| prepared.policy_uses_snapshot),
+                                encode_add_index(&prepared.state)?,
+                            )?),
+                        });
                     }
                 }
                 Effect::InstallObject(oid) => {
@@ -764,12 +779,11 @@ impl Repository {
                     target: Target::Index,
                     expected,
                 } => {
-                    let current = read_index_bytes(anchors.git)?.map(|(bytes, _)| bytes);
-                    let actual = current
-                        .as_ref()
-                        .map(|bytes| crate::inspection::hash_bytes(hash, bytes).map(ObjectId::oid))
-                        .transpose()?;
-                    if actual != expected || current != prepared.snapshot {
+                    // The plan names the digest of this exact snapshot. Compare
+                    // every byte under lock without allocating a third image.
+                    if expected != snapshot_digest
+                        || !matches_index_snapshot(anchors.git, prepared.snapshot.as_deref())?
+                    {
                         return Ok(None);
                     }
                     if !prepared.changed {
@@ -781,7 +795,18 @@ impl Repository {
                     ..
                 } => {
                     let lock = lock.as_mut().ok_or_else(invalid_plan)?;
-                    lock.write_all(contents.as_deref().ok_or_else(invalid_plan)?)?;
+                    let image = match contents.take().ok_or_else(invalid_plan)? {
+                        AddImage::Full(image) => image,
+                        AddImage::Edits(edits) => {
+                            // Only now may the compared snapshot become the output buffer.
+                            let mut image = prepared.snapshot.take().ok_or_else(invalid_plan)?;
+                            for (offset, bytes) in edits {
+                                image[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                            }
+                            image
+                        }
+                    };
+                    lock.write_all(&image)?;
                     lock.sync_content()?;
                     super::failpoint("add.index-locked")?;
                 }
@@ -1411,6 +1436,72 @@ fn check_replaceable(
         }
     }
     Ok(())
+}
+
+enum AddImage {
+    Full(Vec<u8>),
+    Edits(Vec<(usize, Vec<u8>)>),
+}
+
+/// Encode a large plain v2 index in bounded batches. Keep just the
+/// differing batches until the original bytes have passed the locked
+/// comparison. A layout change or a large edit uses the full encoder.
+fn plain_index_edits(state: &IndexState, snapshot: &[u8]) -> Option<Vec<(usize, Vec<u8>)>> {
+    use rgit_kernel::index::{Version, encode_body};
+    if snapshot.len() < 1024 * 1024
+        || state.version != 2
+        || !snapshot.starts_with(b"DIRC\0\0\0\x02")
+        || !state.cache_tree.is_empty()
+        || !state.resolve_undo.is_empty()
+        || state.entries.iter().any(|row| row.stage != 0)
+    {
+        return None;
+    }
+    let end = snapshot.len().checked_sub(state.hash.byte_len())?;
+    let mut edits = Vec::new();
+    let mut retained = 0;
+    const HEADER_LEN: usize = 12;
+    if snapshot.get(8..HEADER_LEN)? != u32::try_from(state.entries.len()).ok()?.to_be_bytes() {
+        return None;
+    }
+    let mut offset = HEADER_LEN;
+    let mut previous: Option<&[u8]> = None;
+    for batch in state.entries.chunks(256) {
+        // The kernel checks order within each batch. Check the seams too.
+        if previous.is_some_and(|path| path >= batch[0].path.as_slice()) {
+            return None;
+        }
+        let entries = batch
+            .iter()
+            .map(StoredEntry::kernel_entry)
+            .collect::<Vec<_>>();
+        previous = Some(entries.last()?.path);
+        let body = encode_body(&entries, Version::V2, state.hash).ok()?;
+        let rows = body.get(HEADER_LEN..)?;
+        let next = offset.checked_add(rows.len())?;
+        if snapshot.get(offset..next)? != rows {
+            retained += rows.len();
+            if retained > 1024 * 1024 {
+                return None;
+            }
+            edits.push((offset, rows.to_vec()));
+        }
+        offset = next;
+    }
+    if offset != end {
+        return None;
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    for (offset, bytes) in &edits {
+        chunks.push(&snapshot[start..*offset]);
+        chunks.push(bytes.as_slice());
+        start = offset + bytes.len();
+    }
+    chunks.push(&snapshot[start..end]);
+    let checksum = crate::inspection::hash_chunks(state.hash, &chunks).ok()?;
+    edits.push((end, checksum.as_slice().to_vec()));
+    Some(edits)
 }
 
 fn encode_add_index(state: &IndexState) -> Result<Vec<u8>, Error> {
@@ -3952,26 +4043,48 @@ fn read_metadata_leaf(anchor: &Anchor, rel: &[u8]) -> Result<Option<Vec<u8>>, Er
     Ok(Some(bytes))
 }
 
+fn open_index(git: &Anchor) -> Result<Option<(fs::File, Meta)>, Error> {
+    match git.open_regular(b"index") {
+        Ok(crate::fsx::OpenRegular::File(file, meta)) => Ok(Some((file, meta))),
+        Ok(crate::fsx::OpenRegular::Missing) => Ok(None),
+        Ok(crate::fsx::OpenRegular::Other(_)) | Err(Error::UnsupportedCapability(_)) => Err(
+            Error::UnsupportedCapability("symlink or special index file"),
+        ),
+        Err(error) => Err(error),
+    }
+}
+
+fn matches_index_snapshot(git: &Anchor, snapshot: Option<&[u8]>) -> Result<bool, Error> {
+    let Some((mut file, _)) = open_index(git)? else {
+        return Ok(snapshot.is_none());
+    };
+    let Some(mut remaining) = snapshot else {
+        return Ok(false);
+    };
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let n = match file.read(&mut buffer) {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            return Ok(remaining.is_empty());
+        }
+        let Some(rest) = remaining.strip_prefix(&buffer[..n]) else {
+            return Ok(false);
+        };
+        remaining = rest;
+    }
+}
+
 /// Raw index bytes and modification time, read through the Git directory
 /// anchor (no-follow, non-blocking, regular files only); `None` if there is
 /// no index.
 pub(crate) fn read_index_bytes(
     git: &Anchor,
 ) -> Result<Option<(Vec<u8>, std::time::SystemTime)>, Error> {
-    let (mut file, meta) = match git.open_regular(b"index") {
-        Ok(crate::fsx::OpenRegular::File(file, meta)) => (file, meta),
-        Ok(crate::fsx::OpenRegular::Missing) => return Ok(None),
-        Ok(crate::fsx::OpenRegular::Other(_)) => {
-            return Err(Error::UnsupportedCapability(
-                "symlink or special index file",
-            ));
-        }
-        Err(Error::UnsupportedCapability(_)) => {
-            return Err(Error::UnsupportedCapability(
-                "symlink or special index file",
-            ));
-        }
-        Err(error) => return Err(error),
+    let Some((mut file, meta)) = open_index(git)? else {
+        return Ok(None);
     };
     let modified = if meta.mtime.0 >= 0 {
         std::time::UNIX_EPOCH + std::time::Duration::new(meta.mtime.0 as u64, meta.mtime.1)
@@ -4085,6 +4198,72 @@ impl Repository {
 
 #[cfg(test)]
 std::thread_local! {static PREFIX_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };}
+
+#[test]
+fn narrow_index_edits_match_full_encoding_across_batches() -> Result<(), Error> {
+    use crate::store::HashKind;
+    for hash in [HashKind::Sha1, HashKind::Sha256] {
+        let mut state = IndexState {
+            hash,
+            version: 2,
+            modified: std::time::UNIX_EPOCH,
+            fsmonitor: None,
+            resolve_undo: Default::default(),
+            cache_tree: Vec::new(),
+            entries: (0..4097)
+                .map(|n| StoredEntry {
+                    path: format!("{n:04}/{}", "x".repeat(200)).into_bytes(),
+                    id: ObjectId::null(hash),
+                    mode: 0o100644,
+                    stat: Stat::default(),
+                    stage: 0,
+                    assume_valid: false,
+                    skip_worktree: false,
+                    intent_to_add: false,
+                })
+                .collect(),
+        };
+        let mut image = encode_add_index(&state)?;
+        state.entries[255].stat.size = 12;
+        state.entries[256].mode = 0o100755;
+        state.entries[4096].id = crate::inspection::hash_bytes(hash, b"new")?;
+        let edits = plain_index_edits(&state, &image)
+            .ok_or(Error::Injected("fixed layout required a full image"))?;
+        assert_eq!(edits.len(), 4); // Three edited batches and the checksum.
+        for (offset, bytes) in edits {
+            image[offset..offset + bytes.len()].copy_from_slice(&bytes);
+        }
+        assert_eq!(image, encode_add_index(&state)?);
+        state.entries.swap(255, 256);
+        assert!(plain_index_edits(&state, &image).is_none());
+        state.entries.swap(255, 256);
+        state.entries[0].intent_to_add = true;
+        assert!(plain_index_edits(&state, &image).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn index_snapshot_comparison_checks_presence_every_chunk_and_eof() -> Result<(), Error> {
+    let dir = tempfile::tempdir()?;
+    let root = Anchor::open(dir.path(), crate::fsx::Root::GitDir)?;
+    let path = dir.path().join("index");
+    assert!(matches_index_snapshot(&root, None)?);
+    assert!(!matches_index_snapshot(&root, Some(&[]))?);
+    let mut bytes = vec![b'a'; 96 * 1024 + 1];
+    fs::write(&path, &bytes)?;
+    assert!(matches_index_snapshot(&root, Some(&bytes))?);
+    assert!(!matches_index_snapshot(&root, None)?);
+    assert!(!matches_index_snapshot(&root, Some(&bytes[1..]))?);
+    for i in [0, 32 * 1024, bytes.len() - 1] {
+        bytes[i] = b'b';
+        assert!(!matches_index_snapshot(&root, Some(&bytes))?);
+        bytes[i] = b'a';
+    }
+    bytes.push(b'a');
+    assert!(!matches_index_snapshot(&root, Some(&bytes))?);
+    Ok(())
+}
 
 #[test]
 fn scaling_dot_prefixes() -> Result<(), Error> {

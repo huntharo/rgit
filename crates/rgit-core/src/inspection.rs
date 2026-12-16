@@ -323,6 +323,10 @@ pub(crate) struct ResolveUndo {
 }
 
 impl ResolveUndo {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.records.is_empty() && self.conflicts.is_empty()
+    }
+
     pub(crate) fn decode(
         extensions: &[u8],
         hash: HashKind,

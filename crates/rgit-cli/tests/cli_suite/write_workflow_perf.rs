@@ -528,21 +528,11 @@ fn narrow_add_bounds_rss_on_long_index_paths() -> Result {
             .success()
     );
     fs::write(root.join("file"), b"updated")?;
-    let probe = r#"import resource, subprocess, sys
-subprocess.run(sys.argv[1:], check=True)
-print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // (1024 if sys.platform == 'darwin' else 1))"#;
-    let output = isolated(root, "python3")
-        .args(["-c", probe])
-        .arg(env!("CARGO_BIN_EXE_rgit"))
-        .args(["add", "file"])
-        .output()?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    assert_bounded_rss(root, &["add", "file"])?;
+    assert_eq!(
+        git(root, &["rev-parse", &format!(":{prefix}/32767")])?.stdout,
+        id.as_bytes()
     );
-    let kib = std::str::from_utf8(&output.stdout)?.trim().parse::<u64>()?;
-    assert!((1..64 * 1024).contains(&kib), "narrow add peak {kib} KiB");
     assert_eq!(git(root, &["show", ":file"])?.stdout, b"updated");
     Ok(())
 }
