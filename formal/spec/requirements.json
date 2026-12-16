@@ -8770,6 +8770,36 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::large_tree_process_memory_is_bounded"
     },
+    "REQ-PERF-900": {
+      "statement": "A stopped merge commit checks each distinct staged blob header, reads no blob bodies and touches at most four tree payloads for a one-file change across 16 to 64 packed directories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::small_delta_and_post_merge_commit"
+    },
+    "REQ-PERF-901": {
+      "statement": "A missing or non-blob staged object prevents merge publication without changing HEAD, index or MERGE_HEAD. Replacing the entry with a loose resolution permits a strict Git connectivity check.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::resolution_checks_all_staged_kinds_before_publication"
+    },
+    "REQ-PERF-902": {
+      "statement": "A commit from a 47,404-path fixture with one deletion checks 11,851 distinct staged IDs, reads no blob payloads and reads at most four tree payloads.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::orca_scale_commit"
+    },
+    "REQ-PERF-903": {
+      "statement": "On macOS and Linux a fresh post-merge commit process stays below 64 MiB peak RSS when a 64 MiB loose blob is staged after the stop.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::resolution_rss_excludes_staged_payload"
+    },
+    "REQ-PERF-904": {
+      "statement": "For one changed file among 16, 32 and 64 packed directories, detached checkout, deferred merge and local fast-forward pull each read at most ten trees and six blobs and write no trees.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::small_delta_and_post_merge_commit"
+    },
     "REQ-PARITY-840": {
       "statement": "Archive emits a gitlink as an empty directory beneath a directory prefix.",
       "tier": "os_oracle",

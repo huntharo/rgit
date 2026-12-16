@@ -8,9 +8,10 @@
 //! first object write; only lock contention or a concurrent reference move
 //! discovered at publication can leave new, unreferenced objects behind.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use rgit_kernel::object::identity_forbidden_byte;
+use rgit_kernel::tree::{self, TreeEntry, TreeMode};
 
 use super::branch::{boxed, is_parent};
 use crate::inspection::{StoredEntry, object_link};
@@ -316,108 +317,102 @@ impl Repository {
         }
         let mut files = Vec::with_capacity(entries.len());
         let mut checked = HashSet::with_capacity(entries.len());
-        let mut blobs = Vec::new();
+        let mut blobs = Vec::with_capacity(entries.len());
         for entry in entries {
             check_index_entry(entry, hash)?;
             if !staged_objects.contains(&entry.id) && checked.insert(entry.id) {
-                blobs.push(entry.id);
+                blobs.push((blobs.len(), entry.id));
             }
             files.push((entry.path.as_slice(), entry.mode, entry.id));
         }
-        self.check_staged_blobs(anchors, &blobs)?;
-        Self::plan_with_existing(hash, &files, Some(anchors), existing)
+        drop(checked);
+        self.check_staged_blobs(anchors, &mut blobs)?;
+        drop(blobs);
+        Self::plan_with_existing(hash, &files, existing.map(|_| anchors))
     }
 
-    /// Every staged ID needs an existence and kind check, including leaves
-    /// that match the parent. Keep one catalog and delta header cache for
-    /// the entire commit. Only independent loose files need worker lanes.
-    fn check_staged_blobs(&self, anchors: &RefAnchors, blobs: &[ObjectId]) -> Result<(), Error> {
-        if blobs.is_empty() {
-            return Ok(());
-        }
+    /// Group scattered pack lookups by index page. Each lane owns its
+    /// catalog and delta cache. Keep small packed batches on the existing
+    /// reader, and preserve index order for errors across lanes.
+    fn check_staged_blobs(
+        &self,
+        anchors: &RefAnchors,
+        blobs: &mut [(usize, ObjectId)],
+    ) -> Result<(), Error> {
         let common = &anchors.common;
         let mut reader = anchors.reader.borrow_mut();
-        let check = |actual| {
-            if actual == ObjectKind::Blob {
-                Ok(())
+        // Keep the existing four-way loose-file parallelism. Limit
+        // scattered packed reads to two catalogs, since each caches
+        // its own pack windows and delta headers.
+        let max_lanes = if blobs.len() < 1024 || super::object::failpoint_active() {
+            1
+        } else {
+            blobs.sort_unstable_by_key(|&(_, id)| id);
+            let session = reader.session(common, self.object_hash())?;
+            if blobs
+                .iter()
+                .filter(|(_, id)| session.may_be_loose(id.oid()))
+                .nth(1023)
+                .is_some()
+            {
+                4
+            } else if blobs.len() >= 8192 {
+                2
             } else {
-                Err(Error::UnexpectedKind {
-                    expected: ObjectKind::Blob,
-                    actual,
-                })
+                1
             }
         };
-        if blobs.len() < 1024 || super::object::failpoint_active() {
-            for &id in blobs {
-                check(reader.read_header(common, id)?.0)?;
-            }
-            return Ok(());
-        }
-        let session = reader.session(common, self.object_hash())?;
-        let (loose, mut packed): (Vec<_>, Vec<_>) = blobs
-            .iter()
-            .copied()
-            .enumerate()
-            .partition(|(_, id)| session.may_be_loose(id.oid()));
-        let mut first_error = None;
-        if !loose.is_empty() {
-            let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-            let io = crate::fsx::current_io_scope();
-            std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for chunk in loose.chunks(loose.len().div_ceil(workers)) {
-                    let io = io.clone();
-                    let db = session.shared_database();
-                    handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                        let _guard = crate::fsx::enter_io_scope(io);
-                        chunk
-                            .iter()
-                            .map(|&(_, id)| db.loose_header(id.oid()))
-                            .collect::<Vec<_>>()
-                    })?);
-                }
-                for (worker, ids) in handles
-                    .into_iter()
-                    .zip(loose.chunks(loose.len().div_ceil(workers)))
-                {
-                    let results = worker.join().map_err(|_| {
-                        Error::UnsupportedCapability("blob verification worker panicked")
-                    })?;
-                    crate::store::count_work(|w| w.loose_header_probes += results.len());
-                    for (&(index, id), result) in ids.iter().zip(results) {
-                        let status = match result {
-                            Ok(Some((kind, _))) => check(kind.into()),
-                            Ok(None) => {
-                                packed.push((index, id));
-                                continue;
-                            }
-                            Err(error) => Err(error.into()),
-                        };
-                        crate::store::count_work(|w| w.header_lookups += 1);
-                        if let Err(error) = status {
-                            first_error.get_or_insert((index, error));
-                        }
-                    }
-                }
-                Ok::<_, Error>(())
-            })?;
+        if max_lanes == 1 {
+            return check_blob_headers(blobs, |id| Ok(reader.read_header(common, id)?.0))
+                .map_err(|(_, error)| error);
         }
 
-        // Keep adjacent point-index pages hot without changing which
-        // failure wins when several entries are invalid.
-        packed.sort_unstable_by_key(|&(_, id)| id);
-        for (index, id) in packed {
-            if first_error.as_ref().is_some_and(|(i, _)| index >= *i) {
-                continue;
+        let db = reader
+            .session(common, self.object_hash())?
+            .shared_database();
+        let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(max_lanes));
+        let io = crate::fsx::current_io_scope();
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            let width = blobs.len().div_ceil(lanes);
+            let (local, remaining) = blobs.split_at(width);
+            for chunk in remaining.chunks(width) {
+                let io = io.clone();
+                let db = db.clone();
+                workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    let mut lane = crate::store::odb::ReadSession::new(db);
+                    let result =
+                        check_blob_headers(chunk, |id| Ok(lane.read_header(id.oid())?.0.into()));
+                    (result, crate::store::hotpath_counters())
+                })?);
             }
-            if let Err(error) = reader
-                .read_header(common, id)
-                .and_then(|(kind, _)| check(kind))
-            {
-                first_error = Some((index, error));
+            let mut first =
+                check_blob_headers(local, |id| Ok(reader.read_header(common, id)?.0)).err();
+            for worker in workers {
+                let (result, counts) = worker.join().map_err(|_| {
+                    Error::UnsupportedCapability("blob verification worker panicked")
+                })?;
+                crate::store::count_work(|w| {
+                    w.header_lookups += counts.header_lookups;
+                    w.loose_header_probes += counts.loose_header_probes;
+                    w.pack_headers += counts.pack_headers;
+                    w.delta_header_bytes += counts.delta_header_bytes;
+                    w.pack_catalog_opens += counts.pack_catalog_opens;
+                    w.pack_record_reads += counts.pack_record_reads;
+                    w.odb_blob_reads += counts.odb_blob_reads;
+                    w.object_reads += counts.object_reads;
+                    w.pack_verifies += counts.pack_verifies;
+                    w.pack_verify_bytes += counts.pack_verify_bytes;
+                });
+                if let Err((index, error)) = result
+                    && first.as_ref().is_none_or(|(i, _)| index < *i)
+                {
+                    first = Some((index, error));
+                }
             }
-        }
-        first_error.map_or(Ok(()), |(_, error)| Err(error))
+            first.map_or(Ok(()), |(_, error)| Err(error))
+        })
     }
 
     /// Publish the tree batch and sync all loose copies before updating refs.
@@ -1141,137 +1136,147 @@ impl Repository {
         hash: HashKind,
         files: &[(&[u8], u32, ObjectId)],
     ) -> Result<TreePlan, Error> {
-        Self::plan_with_existing(hash, files, None, None)
+        Self::plan_with_existing(hash, files, None)
     }
 
     pub(super) fn plan_with_existing(
         hash: HashKind,
         files: &[(&[u8], u32, ObjectId)],
-        anchors: Option<&RefAnchors>,
-        root: Option<ObjectId>,
+        reuse: Option<&RefAnchors>,
     ) -> Result<TreePlan, Error> {
         let mut plan = TreePlan {
             root: ObjectId::empty_tree(hash),
             objects: Vec::new(),
             seen: HashSet::new(),
         };
-        let mut stack = vec![TreeLevel::open(Vec::new(), anchors, root)?];
-        for (path, mode, id) in files {
-            let path: &[u8] = path;
-            let (directory, name) = match path.iter().rposition(|&byte| byte == b'/') {
-                Some(slash) => (&path[..slash], &path[slash + 1..]),
-                None => (&path[..0], path),
-            };
-            // Close levels that are not ancestors of (or equal to) `directory`.
+        let mut stack = vec![TreeLevel::default()];
+        for &(path, mode, id) in files {
+            let (directory, name) = split_name(path);
             while stack.len() > 1 {
-                let open = &stack[stack.len() - 1].path;
-                let inside = directory == open.as_slice()
-                    || (directory.starts_with(open) && directory.get(open.len()) == Some(&b'/'));
-                if inside {
+                let open = stack[stack.len() - 1].path;
+                if directory == open || is_parent(open, directory) {
                     break;
                 }
-                Self::close_level(hash, &mut stack, &mut plan)?;
+                Self::close_level(hash, &mut stack, &mut plan, reuse)?;
             }
-            // Open the remaining directory components.
             let open_len = stack[stack.len() - 1].path.len();
             if directory.len() > open_len {
                 let start = if open_len == 0 { 0 } else { open_len + 1 };
                 let mut offset = start;
                 for component in directory[start..].split(|&byte| byte == b'/') {
                     offset += component.len();
-                    let child = stack
-                        .last()
-                        .and_then(|level| level.children.get(component))
-                        .copied();
-                    stack.push(TreeLevel::open(
-                        directory[..offset].to_vec(),
-                        anchors,
-                        child,
-                    )?);
+                    stack.push(TreeLevel {
+                        path: &directory[..offset],
+                        ..Default::default()
+                    });
                     offset += 1;
                 }
             }
             let level = stack.len() - 1;
-            stack[level].items.push(TreeItem {
-                name: name.to_vec(),
-                mode: *mode,
-                id: *id,
+            stack[level].entries.push(TreeEntry {
+                name,
+                mode: crate::inspection::tree_mode(mode)?,
+                oid: id.oid(),
             });
         }
-        while stack.len() > 1 {
-            Self::close_level(hash, &mut stack, &mut plan)?;
+        while !stack.is_empty() {
+            Self::close_level(hash, &mut stack, &mut plan, reuse)?;
         }
-        let level = stack.pop().ok_or(Error::Injected("tree stack underflow"))?;
-        plan.root = Self::plan_tree_object(hash, level.items, level.existing, &mut plan)?;
         Ok(plan)
     }
 
     fn close_level(
         hash: HashKind,
-        stack: &mut Vec<TreeLevel>,
+        stack: &mut Vec<TreeLevel<'_>>,
         plan: &mut TreePlan,
+        reuse: Option<&RefAnchors>,
     ) -> Result<(), Error> {
-        let TreeLevel {
-            path,
-            items,
-            existing,
-            ..
-        } = stack.pop().ok_or(Error::Injected("tree stack underflow"))?;
-        let id = Self::plan_tree_object(hash, items, existing, plan)?;
-        let name = match path.iter().rposition(|&byte| byte == b'/') {
-            Some(slash) => path[slash + 1..].to_vec(),
-            None => path,
-        };
-        let parent = stack
-            .last_mut()
-            .ok_or(Error::Injected("tree stack underflow"))?;
-        parent.items.push(TreeItem {
-            name,
-            mode: 0o040000,
-            id,
-        });
-        Ok(())
-    }
-
-    fn plan_tree_object(
-        hash: HashKind,
-        items: Vec<TreeItem>,
-        existing: Option<ExistingTree>,
-        plan: &mut TreePlan,
-    ) -> Result<ObjectId, Error> {
-        use rgit_kernel::tree::{self, TreeEntry};
-
-        let mut entries: Vec<_> = items
-            .iter()
-            .map(|item| {
-                Ok::<_, Error>(TreeEntry {
-                    mode: crate::inspection::tree_mode(item.mode)?,
-                    name: &item.name,
-                    oid: item.id.oid(),
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        entries.sort_unstable_by(tree::compare);
-        // A TREE extension is a hint, never authority for staged content.
-        // Every leaf and child ID must match the authenticated tree.
-        if let Some(old) = existing
-            && tree::decode(&old.data, hash)? == entries
-        {
-            if plan.seen.insert(old.id) && old.loose {
-                // Batch publication also verifies and syncs pre-existing
-                // loose trees. Packed copies are already durable.
-                plan.objects.push((old.id, old.data));
-            }
-            return Ok(old.id);
+        let TreeLevel { path, mut entries } =
+            stack.pop().ok_or(Error::Injected("tree stack underflow"))?;
+        // Index order is already tree order for full paths. Some callers
+        // supply collapsed directories, whose names sort with a trailing /.
+        if !entries.is_sorted_by(|a, b| tree::compare(a, b).is_le()) {
+            entries.sort_unstable_by(tree::compare);
         }
-        crate::store::count_work(|work| work.tree_builds += 1);
         let data = crate::inspection::encode_tree(&entries, hash)?;
         let id = super::object::hash_object(hash, ObjectKind::Tree, &data)?;
-        if plan.seen.insert(id) {
-            plan.objects.push((id, data));
+        if let Some(parent) = stack.last_mut() {
+            parent.entries.push(TreeEntry {
+                name: split_name(path).1,
+                mode: TreeMode::Tree,
+                oid: id.oid(),
+            });
+        } else {
+            plan.root = id;
         }
-        Ok(id)
+        if !plan.seen.insert(id) {
+            return Ok(());
+        }
+
+        // The canonical ID above binds every staged name, mode and child.
+        // As in indexed_snapshot, a matching packed tree needs only a type
+        // check. A TREE extension is never authority for the staged bytes.
+        if let Some(anchors) = reuse
+            && !id.is_empty_tree()
+        {
+            let mut reader = anchors.reader.borrow_mut();
+            let session = reader.session(&anchors.common, hash)?;
+            let loose = (super::object::failpoint_active() || session.may_be_loose(id.oid()))
+                && super::object::check_loose_path(anchors.objects()?, &id)?.is_some();
+            if !loose && session.packed_kind(id.oid())? == Some(crate::store::ObjectKind::Tree) {
+                return Ok(());
+            }
+            // Loose trees must still be authenticated before any write,
+            // then verified and synced by the batch installer. Resolve
+            // reference deltas and alternates on the ordinary read path.
+            match reader.read_with_origin(&anchors.common, id) {
+                Ok((object, local)) if object.kind == crate::store::ObjectKind::Tree => {
+                    if local {
+                        plan.objects.push((id, data));
+                    }
+                    return Ok(());
+                }
+                Ok((object, _)) => {
+                    return Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Tree,
+                        actual: object.kind.into(),
+                    });
+                }
+                Err(Error::MissingObject(missing)) if missing == id => {}
+                Err(error) => return Err(error),
+            }
+        }
+        crate::store::count_work(|w| w.tree_builds += 1);
+        plan.objects.push((id, data));
+        Ok(())
     }
+}
+
+/// A matching parent or cache-tree never excuses an absent or non-blob leaf.
+pub(super) fn check_blob_headers(
+    entries: &[(usize, ObjectId)],
+    mut kind: impl FnMut(ObjectId) -> Result<ObjectKind, Error>,
+) -> Result<(), (usize, Error)> {
+    let mut first = None;
+    for &(index, id) in entries {
+        if first.as_ref().is_some_and(|(i, _)| index >= *i) {
+            continue;
+        }
+        match kind(id) {
+            Ok(ObjectKind::Blob) => {}
+            Ok(actual) => {
+                first = Some((
+                    index,
+                    Error::UnexpectedKind {
+                        expected: ObjectKind::Blob,
+                        actual,
+                    },
+                ))
+            }
+            Err(error) => first = Some((index, error)),
+        }
+    }
+    first.map_or(Ok(()), Err)
 }
 
 /// Tree objects computed from the index, bottom-up, not yet written.
@@ -1307,70 +1312,17 @@ fn check_index_entry(entry: &StoredEntry, hash: HashKind) -> Result<(), Error> {
     Ok(())
 }
 
-struct ExistingTree {
-    id: ObjectId,
-    data: Vec<u8>,
-    loose: bool,
+#[derive(Default)]
+struct TreeLevel<'a> {
+    path: &'a [u8],
+    entries: Vec<TreeEntry<'a>>,
 }
 
-struct TreeLevel {
-    path: Vec<u8>,
-    items: Vec<TreeItem>,
-    children: HashMap<Vec<u8>, ObjectId>,
-    existing: Option<ExistingTree>,
-}
-
-impl TreeLevel {
-    fn open(
-        path: Vec<u8>,
-        anchors: Option<&RefAnchors>,
-        id: Option<ObjectId>,
-    ) -> Result<Self, Error> {
-        let mut level = Self {
-            path,
-            items: Vec::new(),
-            children: HashMap::new(),
-            existing: None,
-        };
-        if let (Some(anchors), Some(id)) = (anchors, id)
-            && !id.is_empty_tree()
-        {
-            // Apply the same no-follow refusal as object installation even
-            // when an existing tree lets us skip publication altogether.
-            let mut reader = anchors.reader.borrow_mut();
-            if super::object::failpoint_active()
-                || reader
-                    .session(&anchors.common, id.kind())?
-                    .may_be_loose(id.oid())
-            {
-                super::object::check_loose_path(anchors.objects()?, &id)?;
-            }
-            let (object, loose) = match reader.read_with_origin(&anchors.common, id) {
-                Ok(value) => value,
-                Err(Error::MissingObject(missing)) if missing == id => return Ok(level),
-                Err(error) => return Err(error),
-            };
-            if object.kind == crate::store::ObjectKind::Tree {
-                for entry in rgit_kernel::tree::decode(&object.data, id.kind())? {
-                    if entry.mode == rgit_kernel::tree::TreeMode::Tree {
-                        level.children.insert(entry.name.to_vec(), entry.oid.into());
-                    }
-                }
-                level.existing = Some(ExistingTree {
-                    id,
-                    data: object.data,
-                    loose,
-                });
-            }
-        }
-        Ok(level)
+fn split_name(path: &[u8]) -> (&[u8], &[u8]) {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(i) => (&path[..i], &path[i + 1..]),
+        None => (&[], path),
     }
-}
-
-struct TreeItem {
-    name: Vec<u8>,
-    mode: u32,
-    id: ObjectId,
 }
 
 /// Refuse identities C Git could not parse back: `<`, `>`, newline or NUL in
