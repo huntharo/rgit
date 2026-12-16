@@ -194,3 +194,6 @@ mod wave8b_audit;
 mod workflow_ergonomics;
 mod worktree_checkout_p0_matrix;
 mod write_cli;
+
+#[path = "cli_suite/pack_transfer_perf.rs"]
+mod pack_transfer_perf;

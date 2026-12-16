@@ -537,15 +537,18 @@ fn validate_with_objects<'r, T>(
     validation: &Validation<'_, 'r>,
     followed: &mut Vec<&'r RemoteRef>,
     cancel: &Cancellation,
-    read_pack: impl FnOnce(&mut dyn FnMut(Oid, &Object) -> Result<(), Error>) -> Result<T, Error>,
+    read_pack: impl FnOnce(
+        &mut (dyn FnMut(Oid, &Object) -> Result<(), Error> + Send),
+    ) -> Result<T, Error>,
 ) -> Result<(T, Connectivity), Error> {
+    let boundaries = validation.boundaries;
     validate_with_links(hash, validation, followed, cancel, |visit| {
         read_pack(&mut |oid, object| {
             cancel.check()?;
             visit(
                 oid,
                 object.kind,
-                scoped_links(hash, oid, object, validation.boundaries)?,
+                scoped_links(hash, oid, object, boundaries)?,
             )
         })
     })

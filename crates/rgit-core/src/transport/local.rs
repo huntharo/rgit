@@ -393,6 +393,24 @@ impl SelectedPack {
         out: &mut impl Write,
         cancel: &Cancellation,
     ) -> Result<(Oid, store::pack::write::Entries), Error> {
+        self.encode(out, cancel, false)
+    }
+
+    /// The bytes and generated index stay private until validate_indexed.
+    pub(super) fn stage_push(
+        self,
+        file: &mut File,
+        cancel: &Cancellation,
+    ) -> Result<(Oid, store::pack::write::Entries), Error> {
+        self.encode(file, cancel, true)
+    }
+
+    fn encode(
+        self,
+        out: &mut impl Write,
+        cancel: &Cancellation,
+        quarantine: bool,
+    ) -> Result<(Oid, store::pack::write::Entries), Error> {
         use store::pack::{PackStream, write::PackWriter};
         let Self {
             mut reader,
@@ -418,7 +436,11 @@ impl SelectedPack {
                 .ok_or(Error::Protocol("transfer pack exceeds inflated size limit"))?;
             Ok::<_, Error>(())
         };
-        let reused = reader.reuse_selected(&ids, &mut writer, ofs_delta, &mut account)?;
+        let reused = if quarantine && ofs_delta {
+            reader.stage_selected(&ids, &mut writer, || cancel.check())?
+        } else {
+            reader.reuse_selected(&ids, &mut writer, ofs_delta, &mut account)?
+        };
         for &id in ids.difference(&reused) {
             let object = reader.read(id)?;
             account(id, &object)?;
