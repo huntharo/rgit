@@ -1210,7 +1210,7 @@ impl Pack {
             // Large positional indexes serve scattered object reads. Avoid
             // fetching a full MiB for each unrelated commit or subtree.
             None if point.is_some() => PackWindowCache {
-                window_size: 64 * 1024,
+                window_size: 8 * 1024,
                 ..PackWindowCache::new(meta.len)
             },
             None => PackWindowCache::new(meta.len),

@@ -548,6 +548,41 @@ impl ObjectDatabase {
         Ok(true)
     }
 
+    // Restrict concurrent metadata readers to small numbers of packs.
+    // Avoid replicating a full MIDX, a chain, or large in-memory indexes.
+    pub(crate) fn parallel_headers(&self) -> bool {
+        if self.promisor.is_some() || !self.alternates.is_empty() {
+            return false;
+        }
+        let Ok(dir) = self.objects.sub(b"pack") else {
+            return false;
+        };
+        let Ok(files) = dir.read_dir_types(b"") else {
+            return false;
+        };
+        let indexes = files
+            .iter()
+            .filter(|(name, _)| super::midx::valid_idx(name, self.kind))
+            .map(|(name, _)| name.as_slice())
+            .collect::<BTreeSet<_>>();
+        if indexes.is_empty()
+            || indexes.len() > 4
+            || !matches!(
+                dir.lstat(b"multi-pack-index.d/multi-pack-index-chain"),
+                Ok(None)
+            )
+        {
+            return false;
+        }
+        match dir.lstat(b"multi-pack-index") {
+            Ok(None) => true,
+            Ok(Some(meta)) if meta.len >= 1024 * 1024 => {
+                Midx::covered_by_indexes(&dir, self.kind, &indexes).unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+
     /// Number of reachable alternate object directories.
     pub(crate) fn alternate_count(&self) -> usize {
         self.alternates.len()
@@ -736,6 +771,7 @@ impl OdbSession<'_> {
 
 pub(crate) struct ReadSession<D> {
     verify_packs: bool,
+    pub(crate) long_walk: bool,
     stream_tip: bool,
     cached_tip: Option<(Oid, Object)>,
     loose_shards: Option<LooseShards>,
@@ -771,6 +807,7 @@ impl Resolved {
 /// count cap (`DELTA_CACHE_MAX_ENTRIES`) so peak RSS stays bounded.
 struct DeltaBaseCache {
     entries: HashMap<(usize, u64), (Resolved, u64)>,
+    recency: BTreeMap<u64, (usize, u64)>,
     bytes: usize,
     clock: u64,
     max_bytes: usize,
@@ -781,6 +818,7 @@ impl Default for DeltaBaseCache {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            recency: BTreeMap::new(),
             bytes: 0,
             clock: 0,
             max_bytes: DELTA_CACHE_MAX_BYTES,
@@ -794,6 +832,7 @@ impl DeltaBaseCache {
     fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            recency: BTreeMap::new(),
             bytes: 0,
             clock: 0,
             max_bytes,
@@ -804,6 +843,8 @@ impl DeltaBaseCache {
     fn get(&mut self, key: (usize, u64)) -> Option<Resolved> {
         if let Some((resolved, last_used)) = self.entries.get_mut(&key) {
             self.clock = self.clock.wrapping_add(1);
+            self.recency.remove(last_used);
+            self.recency.insert(self.clock, key);
             *last_used = self.clock;
             bump_delta_cache_hit();
             Some(resolved.clone())
@@ -820,6 +861,8 @@ impl DeltaBaseCache {
         }
         if let Some((existing, last_used)) = self.entries.get_mut(&key) {
             self.clock = self.clock.wrapping_add(1);
+            self.recency.remove(last_used);
+            self.recency.insert(self.clock, key);
             *last_used = self.clock;
             if existing.verified_oid.is_none() && value.verified_oid.is_some() {
                 existing.verified_oid = value.verified_oid;
@@ -827,12 +870,7 @@ impl DeltaBaseCache {
             return;
         }
         while self.bytes + len > self.max_bytes || self.entries.len() >= self.max_entries {
-            let Some(&evict_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, last_used))| *last_used)
-                .map(|(k, _)| k)
-            else {
+            let Some((_, evict_key)) = self.recency.pop_first() else {
                 return;
             };
             if let Some((old, _)) = self.entries.remove(&evict_key) {
@@ -841,6 +879,7 @@ impl DeltaBaseCache {
             }
         }
         self.clock = self.clock.wrapping_add(1);
+        self.recency.insert(self.clock, key);
         self.entries.insert(key, (value.clone(), self.clock));
         self.bytes += len;
     }
@@ -993,6 +1032,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             db,
             catalog: None,
             verify_packs: false,
+            long_walk: false,
             stream_tip: false,
             cached_tip: None,
             loose_shards: None,
@@ -1482,6 +1522,18 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         }
                         result => result?,
                     });
+                    if self.long_walk
+                        && let Some(Some(catalog)) = &mut self.catalog
+                    {
+                        let mut budget = 80 * 1024 * 1024;
+                        for point in catalog
+                            .slots
+                            .iter_mut()
+                            .filter_map(|slot| slot.point.as_mut())
+                        {
+                            point.allow_resident(&mut budget);
+                        }
+                    }
                 }
                 read(db, self.catalog.as_mut().and_then(Option::as_mut))
             })();
@@ -2654,18 +2706,23 @@ impl Catalog {
             }
             c
         };
+        // Incremental packs next to a large MIDX can be much smaller than
+        // the base. Keep those positional too, so opening a single tip
+        // need not build a reverse map and fault in MiB-sized windows.
+        let index_threshold = if large_midx { 256 * 1024 } else { THRESHOLD };
         for slot in &mut catalog.slots {
             if catalog
                 .pack_dir
                 .lstat(&slot.idx_name)?
-                .is_some_and(|m| m.len >= THRESHOLD)
+                .is_some_and(|m| m.len >= index_threshold)
             {
-                slot.point = Some(Box::new(pack::point::PointIndex::open(
+                let point = pack::point::PointIndex::open(
                     &catalog.pack_dir,
                     &slot.idx_name,
                     hash,
                     &mut catalog.index_budget,
-                )?));
+                )?;
+                slot.point = Some(Box::new(point));
             }
         }
         Ok(Some(catalog))

@@ -956,3 +956,95 @@ fn pack_window_delta_cache_and_bloom_preserve_corruption_and_c_git_parity() -> R
 
     Ok(())
 }
+
+#[test]
+fn default_ref_listing_batches_unique_headers_in_output_range() -> Result {
+    use rgit_core::ref_format::{Format, RefQuery, RefSource};
+    use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"])?;
+    let blobs = (0..4096)
+        .map(|i| (format!("f{i:04}"), format!("payload {i}").into_bytes()))
+        .collect::<Vec<_>>();
+    fast_import_blobs_commit(root, "main", &blobs, None, 1_700_100_000)?;
+    let ids = String::from_utf8(git(root, &["ls-tree", "--format=%(objectname)", "HEAD"])?)?;
+    let mut packed = String::from("# pack-refs with: sorted\n");
+    for (i, id) in ids.lines().enumerate() {
+        for suffix in ["a", "b"] {
+            packed.push_str(&format!("{id} refs/tags/t{i:04}{suffix}\n"));
+        }
+    }
+    fs::write(root.join(".git/packed-refs"), packed)?;
+    git(root, &["update-ref", "refs/tags/t0000a", "HEAD"])?;
+    let repo = Repository::discover(root)?;
+    let format = Format::parse("%(objectname) %(objecttype)\t%(refname)")?;
+    for count in [2, 4096, 8193] {
+        let expected = git(root, &["for-each-ref", &format!("--count={count}")])?;
+        reset_hotpath_counters();
+        let rows = repo.ref_rows(&RefQuery {
+            source: RefSource::All,
+            patterns: &[],
+            include_root: false,
+            exclude: &[],
+            start_after: None,
+            quote: None,
+            merged: &[],
+            no_merged: &[],
+            contains: &[],
+            no_contains: &[],
+            points_at: &[],
+            ignore_case: false,
+            sort: &[],
+            count: Some(count),
+            format: &format,
+            config_directory: None,
+            config_overrides: &[],
+        })?;
+        let counters = hotpath_counters();
+        let mut actual = Vec::new();
+        for mut line in rows {
+            actual.append(&mut line);
+            actual.push(b'\n');
+        }
+        assert_eq!(actual, expected);
+        let unique = expected
+            .split(|&b| b == b'\n')
+            .filter_map(|line| line.get(..40))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(counters.header_lookups, unique.len());
+        assert!(counters.pack_catalog_opens <= 6, "{counters:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tree_diff_uses_one_catalog_for_both_revisions_and_blobs() -> Result {
+    use rgit_core::{
+        DiffSource,
+        log_show::HistoryDiff,
+        store::{hotpath_counters, reset_hotpath_counters},
+    };
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"])?;
+    for body in ["before\n", "after\n"] {
+        fs::write(root.join("f"), body)?;
+        git(root, &["add", "f"])?;
+        git(root, &["commit", "-qm", "edit"])?;
+    }
+    git(root, &["repack", "-adq"])?;
+    let repo = Repository::discover(root)?;
+    reset_hotpath_counters();
+    let (changes, _) = repo.diff_with_options(
+        DiffSource::Trees(BStr::new(b"HEAD~1"), BStr::new(b"HEAD")),
+        &[],
+        HistoryDiff::Stat,
+        None,
+    )?;
+    let counters = hotpath_counters();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].path, b"f");
+    assert_eq!(counters.pack_catalog_opens, 1, "{counters:?}");
+    Ok(())
+}

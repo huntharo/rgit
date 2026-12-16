@@ -29,6 +29,8 @@ pub struct StatusPerfCounters {
     pub index_dir_probes: usize,
     pub attribute_lookups: usize,
     pub tree_reads: usize,
+    #[cfg(target_os = "macos")]
+    pub apfs_walk_batches: usize,
     pub parallel_stat_batches: usize,
     pub parallel_content_batches: usize,
     pub parallel_content_workers: usize,
@@ -368,9 +370,7 @@ impl Repository {
             match cached {
                 Some(untracked) => (untracked, BTreeSet::new()),
                 None => {
-                    let walk = walk_status(&wt, index.len(), |directory, handle, listing| {
-                        worktree.read_listed(handle, directory, listing)
-                    })?;
+                    let walk = walk_status(&wt, index.len(), &mut worktree)?;
                     if worktree.ignorecase {
                         untracked_paths_of(
                             (0..index.len()).map(|position| index.path(position)),
@@ -904,6 +904,11 @@ pub(crate) fn walk_into(
 
 type Listing = Vec<(Vec<u8>, Kind)>;
 
+#[cfg(target_os = "macos")]
+type WalkBatch = apfs::WalkBatch;
+#[cfg(not(target_os = "macos"))]
+type WalkBatch = ();
+
 #[allow(clippy::too_many_arguments)]
 fn record_listing(
     path: &[u8],
@@ -950,11 +955,13 @@ fn record_listing(
 fn walk_status(
     root: &Anchor,
     tracked: usize,
-    mut visit: impl FnMut(&[u8], &Anchor, &[(Vec<u8>, Kind)]) -> Result<(), Error>,
+    worktree: &mut WorktreeRead<'_>,
 ) -> Result<Vec<WalkEntry>, Error> {
     let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
     if tracked < 512 || lanes <= 1 || crate::diff::failpoint_active() {
-        return walk_worktree_with(root, visit);
+        return walk_worktree_with(root, |directory, handle, listing| {
+            worktree.read_listed(handle, directory, listing)
+        });
     }
     std::thread::scope(|scope| {
         use std::sync::mpsc::channel;
@@ -968,8 +975,12 @@ fn walk_status(
                 let _guard = crate::fsx::enter_io_scope(io);
                 for (parent, name) in jobs {
                     let listing = parent.sub(&name).and_then(|held| {
+                        #[cfg(target_os = "macos")]
+                        if let Some((listing, batch)) = apfs::listing(&held) {
+                            return Ok((held, listing, Some(batch)));
+                        }
                         let entries = held.read_dir_types(b"")?;
-                        Ok((held, entries))
+                        Ok((held, entries, None::<WalkBatch>))
                     });
                     if done.send(listing).is_err() {
                         break;
@@ -986,7 +997,7 @@ fn walk_status(
             root,
             root.read_dir_types(b"")?,
             &mut entries,
-            &mut visit,
+            &mut |directory, handle, listing| worktree.read_listed(handle, directory, listing),
             &|_, _| false,
             |child| children.push(child),
         )?;
@@ -1021,7 +1032,13 @@ fn walk_status(
                 active.push(child);
             }
             for (&child, (_, receive)) in active.iter().zip(&readers) {
-                let (held, listing) = receive.recv().map_err(|_| failed())??;
+                let (held, listing, batch) = receive.recv().map_err(|_| failed())??;
+                #[cfg(target_os = "macos")]
+                if let (Some(apfs), Some(batch)) = (&mut worktree.apfs, batch) {
+                    apfs.remember(&entries[child].path, batch);
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = batch;
                 if nested(&held, &listing)? {
                     entries[child].nested = true;
                     continue;
@@ -1033,7 +1050,9 @@ fn walk_status(
                     &held,
                     listing,
                     &mut entries,
-                    &mut visit,
+                    &mut |directory, handle, listing| {
+                        worktree.read_listed(handle, directory, listing)
+                    },
                     &|_, _| false,
                     |child| children.push(child),
                 )?;

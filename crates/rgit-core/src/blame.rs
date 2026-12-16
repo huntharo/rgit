@@ -517,12 +517,13 @@ impl Repository {
         let limits = GraphLimits::default();
         let shallow = self.history_boundaries(&common, limits)?;
         let mut objects = InspectionObjects::new(self, &common)?;
+        objects.expect_long_walk();
         let hash = self.object_hash();
         let use_bloom =
             !options.reverse && self.config_bool("commitgraph.readchangedpaths")? != Some(false);
         let mut commit_graph = if shallow.is_empty()
             && self.config_bool("core.commitgraph")? != Some(false)
-            && crate::replace::for_reads(&self.inner)?.is_empty()
+            && !objects.has_replacements()
         {
             WalkGraph::load_for_path(&common.sub(b"objects")?, hash, use_bloom.then_some(path))?
         } else {
@@ -610,6 +611,8 @@ impl Repository {
                 } else {
                     self.commit_id(BStr::new(b"HEAD"))?
                 }
+            } else if name == b"HEAD" {
+                objects.head_commit(self)?
             } else {
                 self.commit_id(BStr::new(name))?
             };
@@ -796,7 +799,6 @@ impl Repository {
             }
         }
         let mut origins = HashMap::new();
-        let mut tree_paths = HashMap::new();
         let mut steps = 0usize;
         while let Some((source, file, mut claims)) = pending.pop() {
             if claims.is_empty() {
@@ -935,21 +937,15 @@ impl Repository {
                     ));
                     continue;
                 }
-                let paths: &mut HashMap<Vec<u8>, Option<(TreeMode, ObjectId)>> =
-                    tree_paths.entry(previous.tree).or_default();
-                let parent_file = if let Some(&entry) = paths.get(&source.path) {
-                    entry
-                } else {
-                    let entry = find_tree_entry_cached(
-                        &mut objects,
-                        &mut tree_components,
-                        previous.tree,
-                        &source.path,
-                        hash,
-                    )?;
-                    paths.insert(source.path.clone(), entry);
-                    entry
-                };
+                // The component cache already memoizes this exact lookup,
+                // including misses, for each root and subtree.
+                let parent_file = find_tree_entry_cached(
+                    &mut objects,
+                    &mut tree_components,
+                    previous.tree,
+                    &source.path,
+                    hash,
+                )?;
                 let candidate = match parent_file {
                     Some(entry) => Some((source.path.clone(), regular_file(entry)?)),
                     None => {

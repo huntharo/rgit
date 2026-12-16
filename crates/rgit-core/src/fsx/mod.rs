@@ -317,6 +317,19 @@ impl Anchor {
         rgit_fs_macos::is_apfs(self.inner.fd())
     }
 
+    /// Consume a fresh directory stream once. The caller must own the
+    /// iteration offset. Relative opens through this anchor are unaffected.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn apfs_fresh_entries(
+        &self,
+        limit: usize,
+    ) -> Option<Vec<rgit_fs_macos::DirectoryEntry>> {
+        let entries = rgit_fs_macos::read_directory(self.inner.fd(), limit).ok()??;
+        #[cfg(all(feature = "failpoints", debug_assertions))]
+        observe_io("scan", entries.len() + 1);
+        Some(entries)
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn apfs_entries(
         &self,

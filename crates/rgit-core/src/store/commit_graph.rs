@@ -36,6 +36,7 @@ const OFFSET_MAX: u64 = (1 << 31) - 1;
 #[cfg(test)]
 std::thread_local! {
     /// Commit rows evaluated by generation computations (scaling oracle).
+    static VERIFIED_IN_FILE_ORDER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static ROWS_EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -347,6 +348,15 @@ impl WalkGraph {
     pub(crate) fn sort_by_id(&self, positions: &mut [u32]) {
         if self.layers.len() == 1 {
             positions.sort_unstable();
+        } else if self.layers.len() <= 4 && positions.is_sorted() {
+            // Bitsets yield a sorted run per layer. Stable sort can merge
+            // those runs while moving only positions, without allocating
+            // a second array of full object names.
+            let key = |pos| {
+                let (layer, row) = self.local(pos);
+                &self.layers[layer].ids[row]
+            };
+            positions.sort_by(|&left, &right| key(left).cmp(key(right)));
         } else {
             // Cache the keys once. Looking up the layer and copying its
             // object ID at every comparison dominates split-graph counts.
@@ -406,6 +416,29 @@ pub(crate) enum Source {
 }
 
 pub(crate) type BloomView<'a> = (&'a [u8], &'a [u8]);
+
+/// Both layers have already passed the sorted OID fanout check. Seek
+/// sparse increments by binary search and merge dense runs in one pass.
+fn overlaps(left: &[Oid], right: &[Oid]) -> bool {
+    let (short, long) = if left.len() < right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    if short.len() * 16 < long.len() {
+        return short.iter().any(|id| long.binary_search(id).is_ok());
+    }
+    let mut cursor = 0;
+    for id in short {
+        while cursor < long.len() && long[cursor] < *id {
+            cursor += 1;
+        }
+        if long.get(cursor) == Some(id) {
+            return true;
+        }
+    }
+    false
+}
 
 impl Graph {
     pub(crate) fn len(&self) -> usize {
@@ -510,13 +543,41 @@ impl Graph {
             .checked_sub(width)
             .ok_or(Error::Malformed("truncated commit-graph"))?;
         let (body, trailer) = raw.split_at(end);
-        let checksum = loose::checksum(hash, body)?;
-        if checksum.as_bytes() != trailer {
-            return Err(Error::Checksum("commit-graph"));
+        let checksum = Oid::from_bytes(hash, trailer)?;
+        let verify = || {
+            if loose::checksum(hash, body)? != checksum {
+                return Err(Error::Checksum("commit-graph"));
+            }
+            if expected.is_some_and(|id| id != checksum) {
+                return Err(Error::Checksum("commit-graph chain layer"));
+            }
+            Ok(())
+        };
+        if body.len() >= 1024 * 1024 {
+            return std::thread::scope(|scope| {
+                if let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, verify) {
+                    let decoded = self.decode_body(hash, body, checksum);
+                    worker
+                        .join()
+                        .map_err(|_| Error::Malformed("graph checksum worker failed"))??;
+                    decoded
+                } else {
+                    verify()?;
+                    self.decode_body(hash, body, checksum)
+                }
+            });
         }
-        if expected.is_some_and(|id| id != checksum) {
-            return Err(Error::Checksum("commit-graph chain layer"));
-        }
+        verify()?;
+        self.decode_body(hash, body, checksum)
+    }
+
+    fn decode_body<'a>(
+        &self,
+        hash: HashKind,
+        body: &'a [u8],
+        checksum: Oid,
+    ) -> Result<DecodedLayer<'a>, Error> {
+        let width = hash.byte_len();
         let Some(&[b'C', b'G', b'P', b'H', 1, version, count, bases]) = body.get(..8) else {
             return Err(Error::Malformed("commit-graph header"));
         };
@@ -558,7 +619,7 @@ impl Graph {
             .chunks_exact(width)
             .map(|id| Oid::from_bytes(hash, id))
             .collect::<Result<Vec<_>, _>>()?;
-        if ids.iter().any(|&id| self.position(id).is_some()) {
+        if self.layers.iter().any(|layer| overlaps(&layer.ids, &ids)) {
             return Err(Error::Malformed("duplicate commit-graph commit"));
         }
         let data = get(b"CDAT").ok_or(Error::Malformed("missing commit-graph CDAT"))?;
@@ -620,38 +681,53 @@ impl Graph {
         if used.contains(&false) {
             return Err(Error::Malformed("unused commit-graph EDGE entry"));
         }
-        let (levels, corrected) = self.evaluate(|i| rows.get(i), &times, start)?;
-        for (&level, row) in levels.iter().zip(data.chunks_exact(row_len)) {
-            if level.min(MAX_LEVEL) != u64::from(word(row, width + 8)? >> 2) {
-                return Err(Error::GenerationMismatch("commit-graph generation number"));
-            }
-        }
-        let generation_data = match get(b"GDA2") {
-            Some(offsets) => {
-                let wide_offsets = get(b"GDO2").unwrap_or_default();
-                if offsets.len() != count * 4 || wide_offsets.len() % 8 != 0 {
-                    return Err(Error::Malformed("commit-graph generation data size"));
+        let direct = get(b"GDA2").and_then(|offsets| {
+            self.checked_generations(
+                &rows,
+                &times,
+                data,
+                row_len,
+                offsets,
+                get(b"GDO2").unwrap_or_default(),
+            )
+        });
+        let (levels, corrected, generation_data) = if let Some((levels, corrected)) = direct {
+            (levels, corrected, true)
+        } else {
+            let (levels, corrected) = self.evaluate(|i| rows.get(i), &times, start)?;
+            for (&level, row) in levels.iter().zip(data.chunks_exact(row_len)) {
+                if level.min(MAX_LEVEL) != u64::from(word(row, width + 8)? >> 2) {
+                    return Err(Error::GenerationMismatch("commit-graph generation number"));
                 }
-                for (i, (&time, &expected)) in times.iter().zip(&corrected).enumerate() {
-                    let value = word(offsets, i * 4)?;
-                    let offset = if value & EDGE != 0 {
-                        let at = ((value & !EDGE) as usize)
-                            .checked_mul(8)
-                            .ok_or(Error::Malformed("commit-graph GDO2 position"))?;
-                        wide(wide_offsets, at)?
-                    } else {
-                        u64::from(value)
-                    };
-                    if time.checked_add(offset) != Some(expected) {
-                        return Err(Error::GenerationMismatch(
-                            "commit-graph corrected commit date",
-                        ));
+            }
+            let generation_data = match get(b"GDA2") {
+                Some(offsets) => {
+                    let wide_offsets = get(b"GDO2").unwrap_or_default();
+                    if offsets.len() != count * 4 || wide_offsets.len() % 8 != 0 {
+                        return Err(Error::Malformed("commit-graph generation data size"));
                     }
+                    for (i, (&time, &expected)) in times.iter().zip(&corrected).enumerate() {
+                        let value = word(offsets, i * 4)?;
+                        let offset = if value & EDGE != 0 {
+                            let at = ((value & !EDGE) as usize)
+                                .checked_mul(8)
+                                .ok_or(Error::Malformed("commit-graph GDO2 position"))?;
+                            wide(wide_offsets, at)?
+                        } else {
+                            u64::from(value)
+                        };
+                        if time.checked_add(offset) != Some(expected) {
+                            return Err(Error::GenerationMismatch(
+                                "commit-graph corrected commit date",
+                            ));
+                        }
+                    }
+                    true
                 }
-                true
-            }
-            None if get(b"GDO2").is_none() => false,
-            None => return Err(Error::Malformed("commit-graph GDO2 without GDA2")),
+                None if get(b"GDO2").is_none() => false,
+                None => return Err(Error::Malformed("commit-graph GDO2 without GDA2")),
+            };
+            (levels, corrected, generation_data)
         };
         Ok(DecodedLayer {
             layer: Layer {
@@ -667,6 +743,59 @@ impl Graph {
             levels,
             corrected,
         })
+    }
+
+    /// Check the two generation recurrences directly in file order. Every
+    /// parent must have strictly smaller level, which also proves acyclicity
+    /// (the row limit is below the saturation level). A discrepancy falls
+    /// back to the DFS for its precise structural or generation error.
+    fn checked_generations(
+        &self,
+        parents: &ParentRows,
+        times: &[u64],
+        data: &[u8],
+        stride: usize,
+        offsets: &[u8],
+        wide_offsets: &[u8],
+    ) -> Option<(Vec<u64>, Vec<u64>)> {
+        if offsets.len() != times.len() * 4 || !wide_offsets.len().is_multiple_of(8) {
+            return None;
+        }
+        let start = self.levels.len();
+        let mut levels = Vec::with_capacity(times.len());
+        let mut dates = Vec::with_capacity(times.len());
+        for (i, row) in data.chunks_exact(stride).enumerate() {
+            levels.push(u64::from(word(row, stride - 8).ok()? >> 2));
+            let value = word(offsets, i * 4).ok()?;
+            let offset = if value & EDGE == 0 {
+                u64::from(value)
+            } else {
+                wide(wide_offsets, ((value & !EDGE) as usize).checked_mul(8)?).ok()?
+            };
+            dates.push(times[i].checked_add(offset)?);
+        }
+        for (i, &time) in times.iter().enumerate() {
+            let mut level = 0;
+            let mut date = 0;
+            for &parent in parents.get(i) {
+                let p = parent as usize;
+                let (l, d) = if p < start {
+                    (self.levels[p], self.corrected[p])
+                } else {
+                    (levels[p - start], dates[p - start])
+                };
+                level = level.max(l);
+                date = date.max(d);
+            }
+            if levels[i] != level + 1 || dates[i] != corrected_date(date, time).ok()? {
+                return None;
+            }
+        }
+        #[cfg(test)]
+        ROWS_EVALUATED.set(ROWS_EVALUATED.get() + times.len());
+        #[cfg(test)]
+        VERIFIED_IN_FILE_ORDER.set(VERIFIED_IN_FILE_ORDER.get() + times.len());
+        Some((levels, dates))
     }
 
     /// Topological levels and corrected commit dates of new rows whose
@@ -1143,6 +1272,37 @@ mod tests {
                 "commit-graph corrected commit date"
             ))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn verified_levels_prove_acyclicity_in_one_pass() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            for n in [16, 160] {
+                let commits = chain(hash, &vec![42; n])?;
+                let mut raw = Graph::default().encode_layer(hash, &commits, true, None)?;
+                VERIFIED_IN_FILE_ORDER.set(0);
+                let graph = decode_single(hash, &raw)?;
+                assert_eq!(graph.corrected[n - 1], 42 + n as u64 - 1);
+                assert_eq!(VERIFIED_IN_FILE_ORDER.get(), n);
+                // Give the first row the last row as a parent. Recompute the
+                // checksum to force the reader to check the actual edges.
+                let at = raw
+                    .windows(4)
+                    .position(|w| w == b"CDAT")
+                    .ok_or(Error::Malformed("test chunk"))?;
+                let parent = wide(&raw, at + 4)? as usize + hash.byte_len();
+                raw[parent..parent + 4].copy_from_slice(&((n - 1) as u32).to_be_bytes());
+                let end = raw.len() - hash.byte_len();
+                let checksum = loose::checksum(hash, &raw[..end])?;
+                raw[end..].copy_from_slice(checksum.as_bytes());
+                assert!(matches!(
+                    decode_single(hash, &raw),
+                    Err(Error::Malformed("commit-graph cycle"))
+                ));
+                assert_eq!(VERIFIED_IN_FILE_ORDER.get(), n);
+            }
+        }
         Ok(())
     }
 
