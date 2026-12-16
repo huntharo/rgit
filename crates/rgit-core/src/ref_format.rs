@@ -1501,12 +1501,34 @@ impl Repository {
             context
                 .headers
                 .reserve(ids.len().saturating_sub(context.headers.len()));
-            for id in ids {
-                context.metadata(id)?;
-            }
+            ids.retain(|id| !context.headers.contains_key(id));
+            context.objects.batch_headers(&ids, &mut context.headers)?;
         }
-        let mut output = Vec::new();
+        let plain = query.quote.is_none()
+            && matches!(query.source, RefSource::All)
+            && matches!(query.format.nodes.as_slice(), [
+                Node::Atom(Atom { deref: false, field: Field::ObjectName(Abbrev::Full) }),
+                Node::Literal(space),
+                Node::Atom(Atom { deref: false, field: Field::ObjectType }),
+                Node::Literal(tab),
+                Node::Atom(Atom { deref: false, field: Field::RefName(Name::Full) }),
+            ] if space == b" " && tab == b"\t");
+        let mut output = Vec::with_capacity(rows.len().min(limit));
         for row in rows.into_iter().take(limit) {
+            if plain {
+                let id = row.candidate.id;
+                let mut line =
+                    Vec::with_capacity(id.as_bytes().len() * 2 + 8 + row.candidate.name.len());
+                for &byte in id.as_bytes() {
+                    line.extend_from_slice(&rgit_kernel::oid::hex_byte(byte));
+                }
+                line.push(b' ');
+                line.extend_from_slice(context.metadata(id)?.0.as_str().as_bytes());
+                line.push(b'\t');
+                line.extend_from_slice(&row.candidate.name);
+                output.push(line);
+                continue;
+            }
             let mut loaded = RowObjects::default();
             let mut line = Vec::new();
             if let Some(quote) = query.quote {

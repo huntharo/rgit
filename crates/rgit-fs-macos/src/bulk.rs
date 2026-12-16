@@ -94,9 +94,9 @@ pub fn read_directory(
             }
             let (record, next) = rest.split_at_checked(length).ok_or_else(malformed)?;
             rest = next;
-            if let Some(entry) = decode(record) {
-                entries.push(entry);
-            }
+            // A caller may use this as a complete directory listing. Never
+            // turn an unavailable name or attribute into an absent file.
+            entries.push(decode(record).ok_or_else(malformed)?);
         }
     }
 }

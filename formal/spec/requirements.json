@@ -8991,6 +8991,66 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/blame_compaction_parity.rs::compacted_origins_conserve_lines_and_order"
+    },
+    "REQ-PERF-925": {
+      "statement": "Point-index page reads plateau after promotion within the catalog budget. SHA-1 and SHA-256 offset and CRC lookups and mixed fanout coverage agree with generated records.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/pack/point.rs::repeated_point_queries_reuse_oid_crc_and_large_offset_pages"
+    },
+    "REQ-PERF-926": {
+      "statement": "Large slab reads verify checksums alongside decoding and perform zero analysis or publication on checksum failure.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/index/tests.rs::threaded_reader_matches_owned_reader_and_reports_checksum_first"
+    },
+    "REQ-PERF-927": {
+      "statement": "A negative packed replacement probe retains only bounded block overlap and finds a prefix split at any byte across block boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/refs.rs::replacement_probe_keeps_cross_block_matches"
+    },
+    "REQ-PERF-928": {
+      "statement": "Parallel APFS status can reuse one complete metadata listing per visited directory for tracked checks while status and diff preserve Git output for changed and deleted paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/status_diff_parallel_bloom_perf.rs::orca_parallel_stat_and_content_fallback_match_git"
+    },
+    "REQ-PERF-929": {
+      "statement": "Literal grep workers copy selected lines once from the search pass and open each path once, preserving Git binary output and line numbers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/grep_syscall_perf.rs::grep_literal_prefilter_skips_non_matching_files_with_exact_parity"
+    },
+    "REQ-PERF-930": {
+      "statement": "With GIT_OPTIONAL_LOCKS=0, status and worktree diff perform no optional APFS baseline publication even after a clean content verification.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::optional_locks_disabled_preserves_empty_cache"
+    },
+    "REQ-PERF-931": {
+      "statement": "Default ref formatting reads one header per distinct target within the output limit across packed and loose overrides, with at most six catalog opens.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/odb_pack_window_perf.rs::default_ref_listing_batches_unique_headers_in_output_range"
+    },
+    "REQ-PERF-932": {
+      "statement": "A tree diff resolves both revisions and the modified blobs from one pack catalog.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/odb_pack_window_perf.rs::tree_diff_uses_one_catalog_for_both_revisions_and_blobs"
+    },
+    "REQ-PERF-933": {
+      "statement": "A short HEAD log without a commit graph shares the tip reader with the history walk and uses at most two pack catalogs including abbreviations.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/blame_revwalk_perf.rs::log_max_count_reads_only_k_commits_with_exact_c_git_parity"
+    },
+    "REQ-PERF-934": {
+      "statement": "SHA-1 and SHA-256 graphs with corrected dates check both generation recurrences in one file-order pass and reject a cycle even with a valid checksum.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/commit_graph.rs::verified_levels_prove_acyclicity_in_one_pass"
     }
   }
 }

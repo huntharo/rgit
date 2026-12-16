@@ -553,10 +553,10 @@ Git 2.54 and 2.56, raw tree IDs use content detection alone.
 `grep -I` skips binary files and `-a` or `--text` searches all files as
 text. As an extension, `--binary-files=binary|without-match|text` selects
 the default, `-I` or `-a` behavior respectively. The last option wins.
-`--threads` and `grep.threads` select up to four workers. Zero asks for
-automatic sizing. Large worktree searches stream path batches in input
-order. Each worker queues at most one batch while building the next,
-targeting 4 MiB each. A single file's matches stay together and may exceed
+Positive `--threads` and `grep.threads` values select up to four workers.
+Zero asks for automatic sizing, up to 16 workers. Large worktree searches
+stream path batches in input order. Each worker queues at most three
+batches while building the next, targeting 2 MiB each. A single file's matches stay together and may exceed
 the target. Large individual files can instead split at line boundaries
 and combine matches before constructing context. `-L` disables this
 intra-file split for early termination. With redirected output, bare `-O`
@@ -861,12 +861,13 @@ paths retain byte ordering and conflict stages. Malformed paths fail.
 Read-only commands decode the index into one contiguous byte image with
 fixed-size row offsets ([ADR-0009](decisions/0009-slab-index-reader.md)).
 That reader accepts exactly what the owned reader accepts. For indexes of
-4 MiB or more it verifies the checksum on a helper thread while status and
-diff resolve their comparison trees. Index-to-worktree diff borrows paths
+4 MiB or more it verifies the checksum alongside row decoding while status
+and diff resolve their comparison trees. Analysis begins only after both
+checks succeed. Index-to-worktree diff borrows paths
 from the slab and keeps owned rows for changed paths, conflict stages and
-explicit copy searches. On large unrestricted worktree diffs, up to four
-workers prefetch bounded batches of no-follow stat data and read files
-that need content verification.
+explicit copy searches. Large unrestricted worktree diffs use up to 12
+workers for no-follow stat checks and content verification. APFS directory
+observations can be prefetched by up to 18 workers.
 Nothing derived from the index is used unless the checksum
 matches, and a mismatch is reported before structural errors.
 Status, diff and listing never refresh or write an index, store a Git blob, or
@@ -894,7 +895,11 @@ existing `rgit-apfs-gen` baseline also checks the generation when ctime
 is ignored. Status and worktree diff can seed a baseline when a stat
 mismatch leads to verification of unchanged raw bytes. A stat match
 alone never seeds one. `rgit.apfsGenCache=false` or `never` disables
-sidecar reads and writes while retaining the live guard.
+sidecar reads and writes while retaining the live guard. Setting
+`GIT_OPTIONAL_LOCKS=0` prevents sidecar publication and preserves existing
+baseline checks. On large worktrees status can reuse complete APFS directory
+observations from the untracked walk for the tracked scan. Incomplete
+listings fall back to ordinary directory enumeration.
 [ADR-0010](decisions/0010-apfs-mmap-detection.md) describes the evidence
 and per-worktree publication protocol.
 
@@ -2548,9 +2553,11 @@ through anchored file handles. If all packs in a large standalone MIDX
 have physical indexes, these reads can use the latter directly. They
 check the selected pack trailer, record CRC and reconstructed object ID.
 Whole-index checksum, ordering, and reverse-map validation remain part of
-inventory and verification. Ref listings that request only names and
-direct IDs do not load objects. Type-only formatting can follow packed
-delta headers without reading the payload.
+inventory and verification. Long blame walks can retain up to 80 MiB
+of hot positional index tables per catalog after repeated page misses.
+Ref listings that request only names and direct IDs do not load objects.
+Type-only formatting can follow packed delta headers without reading
+the payload. Large header batches can use up to six readers.
 
 Ignore and attribute diagnostics use repository-local sources. Global config,
 custom metadata paths, pathspec magic and embedded repository traversal are

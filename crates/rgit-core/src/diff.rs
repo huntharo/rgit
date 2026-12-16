@@ -629,10 +629,12 @@ impl Repository {
         let common = self.common_anchor()?;
         let git = self.git_dir_anchor()?;
         let hash = self.object_hash();
-        let resolve = |rev: &crate::BStr| {
+        let resolve = |rev: &crate::BStr, reader: Option<&mut InspectionObjects>| {
             let bytes: &[u8] = rev.as_ref();
             if bytes == crate::submodule::empty_tree(hash).as_bytes() {
                 Ok(ObjectId::empty_tree(hash))
+            } else if let Some(objects) = reader {
+                objects.resolve_revision(self, rev)
             } else {
                 self.resolve(rev)
             }
@@ -647,11 +649,12 @@ impl Repository {
         // Gitlink worktree state: (modified, untracked) by path.
         let mut dirty = BTreeMap::new();
         let mut probe = None;
+        let mut tree_objects = None;
         if matches!(source, Trees(..) | TreesById(..)) {
             let mut walk = crate::history_filter::TreeChanges::new(self)?;
             let (left, right) = match source {
                 Trees(left, right) => {
-                    let left_id = resolve(left)?;
+                    let left_id = resolve(left, Some(&mut walk.objects))?;
                     let root = match walk.objects.tree_id(left_id, hash) {
                         Err(Error::UnexpectedKind {
                             actual: ObjectKind::Blob,
@@ -661,13 +664,14 @@ impl Repository {
                         }
                         result => result?,
                     };
-                    (root, resolve(right)?)
+                    (root, resolve(right, Some(&mut walk.objects))?)
                 }
                 TreesById(left, right) => (walk.objects.tree_id(left, hash)?, right),
                 _ => unreachable!(),
             };
             let right = walk.objects.tree_id(right, hash)?;
             let rows = walk.for_diff(left, right, &specs, request.relative)?;
+            tree_objects = Some(walk.objects);
             let mut before = Vec::new();
             let mut after = Vec::new();
             let mut added = false;
@@ -693,10 +697,10 @@ impl Repository {
                 let id = match source {
                     IndexToWorktree => None,
                     TreeToWorktree(rev) => {
-                        return Ok((self.tree_entries_at(&common, resolve(rev)?)?, None));
+                        return Ok((self.tree_entries_at(&common, resolve(rev, None)?)?, None));
                     }
                     HeadToIndex => self.inner.head_id()?.map(ObjectId::from),
-                    TreeToIndex(rev) => Some(resolve(rev)?),
+                    TreeToIndex(rev) => Some(resolve(rev, None)?),
                     Trees(..) | TreesById(..) => unreachable!("handled before reading the index"),
                 };
                 let Some(id) = id else {
@@ -1024,7 +1028,10 @@ impl Repository {
         if changes.is_empty() && request.order.start.is_none() {
             return Ok(report);
         }
-        let mut objects = InspectionObjects::new(self, &common)?;
+        let mut objects = match tree_objects {
+            Some(objects) => objects,
+            None => InspectionObjects::new(self, &common)?,
+        };
         let mut whitespace = WhitespaceLookup::new(self, request)?;
         let mut abbreviations =
             if style == HistoryDiff::Patch && request.content.abbreviation.is_some() {
@@ -2098,14 +2105,19 @@ impl<'a> ContentChecks<'a> {
         let index = self.index;
         #[cfg(target_os = "macos")]
         let apfs = reader.apfs.as_mut().map(|apfs| {
-            apfs.preload(
-                (start..start + count)
-                    .filter(|&pos| {
-                        index.plain(pos) && matches!(index.mode(pos), 0o100644 | 0o100755)
-                    })
-                    .map(|pos| parent_dir(index.path(pos))),
-                self.workers,
-            );
+            // Amortize directory worker startup across eight content windows.
+            // Only metadata is prefetched. Payloads keep the smaller bound.
+            const PREFETCH: usize = ContentChecks::WINDOW * 8;
+            if start % PREFETCH < Self::WINDOW {
+                apfs.preload(
+                    (start..index.len().min(start.saturating_add(PREFETCH)))
+                        .filter(|&pos| {
+                            index.plain(pos) && matches!(index.mode(pos), 0o100644 | 0o100755)
+                        })
+                        .map(|pos| parent_dir(index.path(pos))),
+                    std::thread::available_parallelism().map_or(self.workers, |n| n.get().min(18)),
+                );
+            }
             &*apfs
         });
         let ranges = partition_index_by_dir(index, start, count, self.workers);
@@ -2397,7 +2409,7 @@ pub(crate) struct WorktreeRead<'a> {
     dirs: Option<crate::fsx::DirCache<'a>>,
     lazy: Option<LazyMetadata>,
     #[cfg(target_os = "macos")]
-    apfs: Option<crate::status::apfs::Inspection<'a>>,
+    pub(crate) apfs: Option<crate::status::apfs::Inspection<'a>>,
 }
 
 /// Directories whose attribute and ignore files are read on first use.

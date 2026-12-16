@@ -72,12 +72,17 @@ impl Repository {
     /// A negative probe avoids decoding and allocating every unrelated
     /// packed ref when opening an ODB without replacement objects.
     pub(crate) fn packed_may_have_prefix(&self, base: &[u8]) -> Result<bool, Error> {
-        let Some(bytes) = read_optional(self.shared(), b"packed-refs", PACKED_REFS_LIMIT)? else {
-            return Ok(false);
+        let (file, meta) = match self.shared().open_read(b"packed-refs") {
+            Ok(pair) => pair,
+            Err(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(err) => return Err(err.into()),
         };
-        // A substring hit can be a false positive. Only the full ref
-        // parser can establish that it actually names a replacement.
-        Ok(bstr::ByteSlice::find(bytes.as_slice(), base).is_some())
+        if meta.len > PACKED_REFS_LIMIT as u64 {
+            return Err(Error::Limit("repository file size"));
+        }
+        contains_prefix(file, base, meta.len as usize)
     }
 
     pub(crate) fn reference_names_and_ids(&self) -> Result<Vec<Reference>, Error> {
@@ -601,10 +606,10 @@ impl Repository {
         self.resolve_with(revision, &mut ReadSession::new(&db))
     }
 
-    pub(crate) fn resolve_with(
+    pub(crate) fn resolve_with<D: std::borrow::Borrow<super::odb::ObjectDatabase>>(
         &self,
         revision: &[u8],
-        reader: &mut ReadSession<&super::odb::ObjectDatabase>,
+        reader: &mut ReadSession<D>,
     ) -> Result<Oid, Error> {
         let refs = if revision.split(|&b| matches!(b, b'^' | b'~')).next() == Some(b"HEAD") {
             self.head_view()?
@@ -1256,4 +1261,52 @@ pub(crate) fn parse_packed(
         }
     }
     Ok(references)
+}
+
+/// Keep only the suffix needed for a prefix spanning two reads. A substring
+/// hit may be a false positive and still requires the full reference parser.
+fn contains_prefix(mut file: impl std::io::Read, base: &[u8], len: usize) -> Result<bool, Error> {
+    const BLOCK: usize = 128 * 1024;
+    let finder = bstr::Finder::new(base);
+    let mut buf = vec![0; len.clamp(1, BLOCK) + base.len().min(PACKED_REFS_LIMIT)];
+    let mut tail = 0;
+    let mut total = 0;
+    loop {
+        let read = file.read(&mut buf[tail..])?;
+        if read == 0 {
+            return Ok(false);
+        }
+        total += read;
+        if total > PACKED_REFS_LIMIT {
+            return Err(Error::Limit("repository file size"));
+        }
+        let end = tail + read;
+        if finder.find(&buf[..end]).is_some() {
+            return Ok(true);
+        }
+        tail = base.len().saturating_sub(1).min(end);
+        buf.copy_within(end - tail..end, 0);
+    }
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    #[test]
+    fn replacement_probe_keeps_cross_block_matches() -> Result<(), Error> {
+        let base = b"refs/replace/";
+        for blocks in [1, 2, 4] {
+            let boundary = blocks * 128 * 1024;
+            let mut bytes = vec![b'x'; boundary + base.len()];
+            assert!(!contains_prefix(bytes.as_slice(), base, bytes.len())?);
+            for split in 0..=base.len() {
+                let at = boundary - split;
+                bytes[at..at + base.len()].copy_from_slice(base);
+                assert!(contains_prefix(bytes.as_slice(), base, bytes.len())?);
+                bytes[at..at + base.len()].fill(b'x');
+            }
+        }
+        Ok(())
+    }
 }
