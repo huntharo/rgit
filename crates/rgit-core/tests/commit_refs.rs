@@ -613,6 +613,40 @@ fn missing_or_mistyped_objects_are_never_published() -> Result {
 }
 
 #[test]
+fn unchanged_blob_headers_are_checked_before_publication() -> Result {
+    for format in FORMATS {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let head = repo_with_commit(dir, format)?;
+        let id = rev(dir, "HEAD:a")?;
+        let loose = |hex: &str| dir.join(".git/objects").join(&hex[..2]).join(&hex[2..]);
+        write_file(dir, "new", "changed\n")?;
+        git(dir, &["add", "new"])?;
+        let index = read(dir.join(".git/index"))?;
+        let repo = Repository::discover(dir)?;
+        let saved = dir.join(".git/saved");
+        std::fs::rename(loose(&id), &saved)?;
+        assert!(
+            matches!(repo.commit(&request(b"missing")), Err(Error::MissingObject(missing)) if missing==oid(&id)?)
+        );
+        std::fs::write(loose(&id), read(loose(&head))?)?;
+        assert!(matches!(
+            repo.commit(&request(b"wrong kind")),
+            Err(Error::UnexpectedKind {
+                expected: rgit_core::ObjectKind::Blob,
+                actual: rgit_core::ObjectKind::Commit
+            })
+        ));
+        std::fs::remove_file(loose(&id))?;
+        std::fs::rename(saved, loose(&id))?;
+        assert_eq!(rev(dir, "HEAD")?, head);
+        assert_eq!(read(dir.join(".git/index"))?, index);
+        fsck(dir)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn packed_only_branch_is_shadowed_by_a_new_loose_ref() -> Result {
     for format in FORMATS {
         let temp = tempfile::tempdir()?;

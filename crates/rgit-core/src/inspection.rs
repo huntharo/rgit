@@ -888,27 +888,16 @@ impl InspectionObjects {
         Ok(self.packed.replacement_oid(id.oid())? != id.oid())
     }
 
-    pub(crate) fn kind(&mut self, id: ObjectId) -> Result<ObjectKind, Error> {
-        let actual = self.packed.replacement_oid(id.oid())?;
-        if !self.fanout_absent(&actual.into())
-            && self
-                .loose_blooms
-                .as_ref()
-                .is_none_or(|blooms| blooms.may_contain(actual))
-        {
-            let mut name = actual.to_hex()?;
-            name.insert(2, b'/');
-            if self.objects.lstat(&name)?.is_some() {
-                return Ok(self.read(id)?.0);
-            }
-            self.loose_blooms
-                .get_or_insert_with(LooseShardBloomCache::new)
-                .populate_on_miss(&self.objects, actual);
+    pub(crate) fn has_replacements(&self) -> bool {
+        self.packed.database().has_replacements()
+    }
+
+    pub(crate) fn header(&mut self, id: ObjectId) -> Result<(ObjectKind, u64), Error> {
+        if id.is_empty_tree() {
+            return Ok((ObjectKind::Tree, 0));
         }
-        if let Some(kind) = self.packed.packed_kind(actual)? {
-            return Ok(kind.into());
-        }
-        Ok(self.read(id)?.0)
+        let (kind, size) = self.packed.read_header(id.oid())?;
+        Ok((kind.into(), size))
     }
 
     /// A size hint for overlapping a substantial loose read with the other

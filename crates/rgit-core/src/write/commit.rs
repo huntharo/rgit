@@ -328,58 +328,96 @@ impl Repository {
         Self::plan_with_existing(hash, &files, Some(anchors), existing)
     }
 
-    /// A cache-tree certifies neither blob availability nor pack integrity.
-    /// Verify large indexes in parallel with one bounded reader per lane.
-    /// Keep the original anchors and report the first error in index order.
+    /// Every staged ID needs an existence and kind check, including leaves
+    /// that match the parent. Keep one catalog and delta header cache for
+    /// the entire commit. Only independent loose files need worker lanes.
     fn check_staged_blobs(&self, anchors: &RefAnchors, blobs: &[ObjectId]) -> Result<(), Error> {
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        let common = &anchors.common;
+        let mut reader = anchors.reader.borrow_mut();
+        let check = |actual| {
+            if actual == ObjectKind::Blob {
+                Ok(())
+            } else {
+                Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Blob,
+                    actual,
+                })
+            }
+        };
         if blobs.len() < 1024 || super::object::failpoint_active() {
             for &id in blobs {
-                self.require_kind(anchors, id, ObjectKind::Blob)?;
+                check(reader.read_header(common, id)?.0)?;
             }
             return Ok(());
         }
-        let objects = anchors.objects()?;
-        let common = &anchors.common;
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        let io = crate::fsx::current_io_scope();
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for chunk in blobs.chunks(blobs.len().div_ceil(workers)) {
-                let io = io.clone();
-                handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let _guard = crate::fsx::enter_io_scope(io);
-                    let mut reader = super::object::WriteReader::default();
-                    for &id in chunk {
-                        let actual = match super::object::loose_header(objects, &id)? {
-                            Some((kind, _)) => kind,
-                            None => reader.read(common, id)?.kind.into(),
+        let session = reader.session(common, self.object_hash())?;
+        let (loose, mut packed): (Vec<_>, Vec<_>) = blobs
+            .iter()
+            .copied()
+            .enumerate()
+            .partition(|(_, id)| session.may_be_loose(id.oid()));
+        let mut first_error = None;
+        if !loose.is_empty() {
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+            let io = crate::fsx::current_io_scope();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in loose.chunks(loose.len().div_ceil(workers)) {
+                    let io = io.clone();
+                    let db = session.shared_database();
+                    handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let _guard = crate::fsx::enter_io_scope(io);
+                        chunk
+                            .iter()
+                            .map(|&(_, id)| db.loose_header(id.oid()))
+                            .collect::<Vec<_>>()
+                    })?);
+                }
+                for (worker, ids) in handles
+                    .into_iter()
+                    .zip(loose.chunks(loose.len().div_ceil(workers)))
+                {
+                    let results = worker.join().map_err(|_| {
+                        Error::UnsupportedCapability("blob verification worker panicked")
+                    })?;
+                    crate::store::count_work(|w| w.loose_header_probes += results.len());
+                    for (&(index, id), result) in ids.iter().zip(results) {
+                        let status = match result {
+                            Ok(Some((kind, _))) => check(kind.into()),
+                            Ok(None) => {
+                                packed.push((index, id));
+                                continue;
+                            }
+                            Err(error) => Err(error.into()),
                         };
-                        if actual != ObjectKind::Blob {
-                            return Err(Error::UnexpectedKind {
-                                expected: ObjectKind::Blob,
-                                actual,
-                            });
+                        crate::store::count_work(|w| w.header_lookups += 1);
+                        if let Err(error) = status {
+                            first_error.get_or_insert((index, error));
                         }
                     }
-                    Ok(crate::store::hotpath_counters())
-                })?);
+                }
+                Ok::<_, Error>(())
+            })?;
+        }
+
+        // Keep adjacent point-index pages hot without changing which
+        // failure wins when several entries are invalid.
+        packed.sort_unstable_by_key(|&(_, id)| id);
+        for (index, id) in packed {
+            if first_error.as_ref().is_some_and(|(i, _)| index >= *i) {
+                continue;
             }
-            for worker in handles {
-                let work = worker.join().map_err(|_| {
-                    Error::UnsupportedCapability("blob verification worker panicked")
-                })??;
-                crate::store::count_work(|total| {
-                    total.odb_opens += work.odb_opens;
-                    total.pack_catalog_opens += work.pack_catalog_opens;
-                    total.pack_verifies += work.pack_verifies;
-                    total.pack_verify_bytes += work.pack_verify_bytes;
-                    total.pack_record_reads += work.pack_record_reads;
-                    total.odb_blob_reads += work.odb_blob_reads;
-                    total.object_reads += work.object_reads;
-                });
+            if let Err(error) = reader
+                .read_header(common, id)
+                .and_then(|(kind, _)| check(kind))
+            {
+                first_error = Some((index, error));
             }
-            Ok(())
-        })
+        }
+        first_error.map_or(Ok(()), |(_, error)| Err(error))
     }
 
     /// Publish the tree batch and sync all loose copies before updating refs.
@@ -1299,12 +1337,15 @@ impl TreeLevel {
         {
             // Apply the same no-follow refusal as object installation even
             // when an existing tree lets us skip publication altogether.
-            super::object::check_loose_path(anchors.objects()?, &id)?;
-            let (object, loose) = match anchors
-                .reader
-                .borrow_mut()
-                .read_with_origin(&anchors.common, id)
+            let mut reader = anchors.reader.borrow_mut();
+            if super::object::failpoint_active()
+                || reader
+                    .session(&anchors.common, id.kind())?
+                    .may_be_loose(id.oid())
             {
+                super::object::check_loose_path(anchors.objects()?, &id)?;
+            }
+            let (object, loose) = match reader.read_with_origin(&anchors.common, id) {
                 Ok(value) => value,
                 Err(Error::MissingObject(missing)) if missing == id => return Ok(level),
                 Err(error) => return Err(error),

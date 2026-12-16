@@ -621,13 +621,9 @@ impl Repository {
     }
 
     pub fn object_info(&self, revision: &BStr) -> Result<ObjectInfo, Error> {
-        let id = self.resolve(revision)?;
-        let (kind, data) =
-            inspection::InspectionObjects::new(self, &self.common_anchor()?)?.read(id)?;
-        Ok(ObjectInfo {
-            kind,
-            size: data.len() as u64,
-        })
+        let mut reader = plumbing::ObjectReader::new(self)?;
+        let id = reader.resolve_for_read(revision)?;
+        reader.info_by_id(id)
     }
 
     /// Read raw object data, peeling only when needed to obtain `kind`.

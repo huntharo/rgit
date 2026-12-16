@@ -8692,6 +8692,54 @@
       "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::large_tree_process_memory_is_bounded",
       "notes": "Uses Python resource.getrusage for an isolated CLI child. Other platforms run the deterministic counter checks."
     },
+    "REQ-PERF-860": {
+      "statement": "The SHA-1 and SHA-256 metadata reader matches full reads across mixed offset and reference delta chains while decoding at most twenty prefix bytes per delta.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/odb.rs::header_matches_mixed_delta_chains"
+    },
+    "REQ-PERF-861": {
+      "statement": "Header lookups reject malformed record framing, truncated varints, absent and mismatched bases, and delta cycles.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/odb.rs::headers_reject_cycles_bad_bases_and_truncation"
+    },
+    "REQ-PERF-862": {
+      "statement": "A previously resolved delta suffix still counts toward the depth limit of a subsequent header lookup.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/odb.rs::cached_headers_preserve_delta_depth_limit"
+    },
+    "REQ-PERF-863": {
+      "statement": "Metadata from multi-pack-index-only records matches the kinds and byte lengths returned by Git for both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/odb_pack_window_perf.rs::pack_window_delta_cache_and_bloom_preserve_corruption_and_c_git_parity"
+    },
+    "REQ-PERF-864": {
+      "statement": "Commit checks every distinct staged blob header with no blob payload reads and probes only the changed loose blob across a tenfold directory increase.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::incremental_write_and_transfer_budgets"
+    },
+    "REQ-PERF-865": {
+      "statement": "Sorting and rendering repeated ref targets require one header lookup per distinct ID with no packed payload reads. Direct object names need no object lookup.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/header_lookup_scaling.rs::ref_metadata_scales_with_distinct_ids"
+    },
+    "REQ-PERF-866": {
+      "statement": "Ref metadata uses known packed peels and reads only necessary tag bodies for unknown targets. Subject and contents fields match Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/header_lookup_scaling.rs::tag_peels_and_body_fields_read_only_needed_records"
+    },
+    "REQ-PERF-867": {
+      "statement": "Simple cat-file type, size and batch-check requests use header lookups across loose and packed SHA-1 and SHA-256 fixtures.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/header_lookup_scaling.rs::cat_file_metadata_skips_payload_reads"
+    },
     "REQ-PERF-870": {
       "statement": "On a packed five-commit advance, detached checkout and fast-forward pull with an up-to-date tracking ref keep tree reads bounded as unchanged directories grow tenfold.",
       "tier": "os_oracle",
@@ -8805,6 +8853,36 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/grep_syscall_perf.rs::grep_workers_stream_past_retention_limit_and_cancel"
+    },
+    "REQ-PARITY-860": {
+      "statement": "Blame keeps a trailing blank line with the parent when shifting the insertion would split a replacement.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/blame_compaction_parity.rs::replacement_keeps_the_trailing_blank"
+    },
+    "REQ-PARITY-861": {
+      "statement": "Blame excludes fixed matching tail blocks from Myers candidate selection when choosing an original line among repeated braces.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/blame_compaction_parity.rs::fixed_tail_cannot_choose_between_braces"
+    },
+    "REQ-PARITY-862": {
+      "statement": "Blame shifts an insertion across an equal separator to join the corresponding deletion even without a common suffix.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/blame_compaction_parity.rs::repeated_separator_moves_back_to_the_deletion"
+    },
+    "REQ-PARITY-863": {
+      "statement": "Blame keeps repeated multi-line headings with their blocks across blank-separated insertions and deletions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/blame_compaction_parity.rs::repeated_heading_stays_with_its_block"
+    },
+    "REQ-PARITY-864": {
+      "statement": "Blame emits each destination exactly once in order, preserves increasing parent origins with matching contents, and reports child lines at their own positions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/blame_compaction_parity.rs::compacted_origins_conserve_lines_and_order"
     }
   }
 }

@@ -984,6 +984,13 @@ impl BufRead for WindowReader<'_> {
     }
 }
 
+pub(super) struct RecordHeader {
+    pub kind: Kind,
+    pub size: usize,
+    /// Uncompressed source and result lengths, only for delta records.
+    pub delta: Option<(u64, u64)>,
+}
+
 pub(super) struct Pack {
     file: File,
     windows: PackWindowCache,
@@ -1397,6 +1404,54 @@ impl Pack {
         Ok(read_header(&mut &buf[..n], entry.offset, self.hash)?.0)
     }
 
+    /// Read a scattered record without filling a large payload window. Even
+    /// a SHA-256 reference and two ten-byte integers fit in the first read.
+    pub(super) fn header(
+        &mut self,
+        entry: Entry,
+        stream: &mut Option<Inflate>,
+    ) -> Result<RecordHeader, Error> {
+        super::count_work(|w| w.pack_headers += 1);
+        let len = self.record_len(entry)?;
+        let mut buf = [0; 128];
+        let n = len.min(buf.len() as u64) as usize;
+        if let Some(bytes) = self.windows.find_window(entry.offset).and_then(|i| {
+            let window = &self.windows.windows[i];
+            let start = (entry.offset - window.offset) as usize;
+            window.data.get(start..start + n)
+        }) {
+            buf[..n].copy_from_slice(bytes);
+        } else {
+            file_read_exact_at(&mut self.file, &mut buf[..n], entry.offset)?;
+        }
+        let mut input = &buf[..n];
+        let (kind, size) = read_header(&mut input, entry.offset, self.hash)?;
+        // CMF/FLG, at least one deflate block and the Adler-32 trailer.
+        if input.len() < 8
+            || input[0] & 15 != 8
+            || input[0] >> 4 > 7
+            || input[1] & 32 != 0
+            || !u16::from_be_bytes([input[0], input[1]]).is_multiple_of(31)
+        {
+            return Err(Error::Malformed("pack entry zlib header"));
+        }
+        let delta = if matches!(kind, Kind::Object(_)) {
+            None
+        } else {
+            let stream = stream.get_or_insert_with(|| Inflate::new(true, 15));
+            stream.reset(true);
+            // A dynamic Huffman table can extend past the positional read.
+            let mut rest = WindowReader {
+                file: &mut self.file,
+                windows: &mut self.windows,
+                pos: entry.offset + n as u64,
+                remaining: len.min(COMPRESSED_LIMIT as u64) - n as u64,
+            };
+            Some(delta_sizes(stream, size, input.chain(&mut rest))?)
+        };
+        Ok(RecordHeader { kind, size, delta })
+    }
+
     pub(super) fn record_kind(&mut self, entry: Entry) -> Result<Kind, Error> {
         let len = self.record_len(entry)?;
         let mut reader = WindowReader {
@@ -1745,6 +1800,56 @@ fn read_pack_header(input: &mut impl Read) -> Result<usize, Error> {
         return Err(Error::Unsupported("pack format other than v2"));
     }
     Ok(word(&header, 8)? as usize)
+}
+
+/// Decode at most two u64 varints. Never allocate according to either size.
+fn delta_sizes(
+    stream: &mut Inflate,
+    size: usize,
+    mut input: impl BufRead,
+) -> Result<(u64, u64), Error> {
+    let mut sizes = [0; 2];
+    for value in &mut sizes {
+        let mut shift = 0;
+        loop {
+            // A one-byte output buffer stops exactly at the target varint,
+            // even when the entire instruction stream fits in the input.
+            if stream.total_out() >= size as u64 {
+                return Err(Error::Malformed("truncated delta header"));
+            }
+            let mut byte = [0];
+            let before = stream.total_in();
+            let start = stream.total_out();
+            let status = stream
+                .decompress(input.fill_buf()?, &mut byte, InflateFlush::NoFlush)
+                .map_err(Error::Inflate)?;
+            let consumed = (stream.total_in() - before) as usize;
+            input.consume(consumed);
+            if status == Status::StreamEnd && stream.total_out() != size as u64 {
+                return Err(Error::Malformed("pack entry size"));
+            }
+            if stream.total_out() == start {
+                if consumed == 0 || status == Status::StreamEnd {
+                    return Err(Error::Malformed("truncated delta header"));
+                }
+                continue;
+            }
+            *value = codec::append_size_digit(*value, byte[0], shift)?;
+            if !codec::varint_continues(byte[0]) {
+                break;
+            }
+            shift += 7;
+        }
+    }
+    let [source, target] = sizes;
+    super::count_work(|w| w.delta_header_bytes += stream.total_out() as usize);
+    if target > OBJECT_LIMIT as u64 {
+        return Err(Error::Limit("delta result size"));
+    }
+    if target != 0 && stream.total_out() == size as u64 {
+        return Err(Error::Malformed("missing delta instructions"));
+    }
+    Ok((source, target))
 }
 
 fn read_header(input: &mut impl Read, offset: u64, hash: HashKind) -> Result<(Kind, usize), Error> {

@@ -423,10 +423,12 @@ each line. A single A implies B is HEAD. The starting revision must be an
 ancestor of B. This mode requires committed contents.
 
 Blame aligns raw byte lines using Myers diff, with deterministic ordering of
-merge parents. Among equal-cost alignments it keeps later parent lines and
-slides each changed group down past repeated lines, as Git's compacted diff
-does. Attribution may still differ in other ambiguous duplicate-line
-alignments.
+merge parents. For Myers, fixed matching tail blocks are excluded from
+candidate selection and hunk compaction. Across repeated lines, blame
+merges adjacent changes and prefers to keep insertions paired with deletions.
+For unpaired changes it favors the end of the comparison or boundaries
+after blank separators, breaking ties downward. Attribution can still
+differ from C Git on other ambiguous alignments and indentation heuristics.
 `-w` compares lines with all whitespace removed. `-M` moves the unexplained
 lines of a commit onto identical blocks anywhere in the parent's version
 when a block has at least the given number of alphanumeric bytes (default
@@ -1981,6 +1983,18 @@ See [decision 0006](decisions/0006-transport-execution-trust.md) for supported
 redirects, crash visibility, and pack and ref limits.
 
 ## Storage and object plumbing (experimental)
+
+Commit preflight checks the existence and kind of every distinct staged
+blob, including unchanged paths. It shares the object header reader with
+reference type and size atoms and simple `cat-file -t`, `-s` and
+`--batch-check` queries. Packed records supply their type and length
+directly. Delta records inherit their base kind and declare the source
+and result lengths in their compressed prefix. The reader checks source
+lengths, cycle, depth and instruction limits. A header lookup cannot detect
+damage confined to the payload or authenticate its object ID. Full reads,
+`verify-pack` and `fsck` retain their integrity checks. Commit still reads
+parent commits and reused trees in full and syncs loose copies before
+publishing the ref (PWR-829).
 
 | Invocation | Contract |
 | --- | --- |
