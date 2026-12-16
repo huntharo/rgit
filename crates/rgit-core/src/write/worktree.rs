@@ -406,7 +406,9 @@ impl LocalRepository {
         confirm_root(&parent)?;
         confirm_registry(&self.common, &registry)?;
         let temporary = format!(".rgit-wt-{}", unique_suffix()).into_bytes();
-        let mut admin_stage = Stage::new(&registry, &temporary)?;
+        // Git and fsck enumerate every directory in worktrees, including
+        // dot directories. Keep incomplete registrations out of that scan.
+        let mut admin_stage = Stage::new(&self.common, &temporary)?;
         let mut wt_stage = Stage::new(&parent, &temporary)?;
         let result = (|| {
             let wt = &wt_stage.dir;
@@ -570,12 +572,12 @@ impl LocalRepository {
                 publish_logged(lock)?;
             }
             confirm_registry(&self.common, &registry)?;
-            admin_stage.publish(&name)?;
+            admin_stage.publish(&registry, &name)?;
             failpoint("worktree.after-admin")?;
             if existing.is_some() {
                 parent.rmdir(&leaf)?;
             }
-            wt_stage.publish(&leaf)?;
+            wt_stage.publish(&parent, &leaf)?;
             confirm_root(&parent)?;
             confirm_registry(&self.common, &registry)?;
             Ok(())
@@ -994,12 +996,15 @@ impl<'a> Stage<'a> {
         Ok(())
     }
 
-    fn publish(&mut self, target: &[u8]) -> Result<(), Error> {
+    fn publish(&mut self, destination: &Anchor, target: &[u8]) -> Result<(), Error> {
         self.confirm()?;
-        self.parent.rename_noreplace(self.name, target)?;
+        self.parent.rename_to(self.name, destination, target)?;
         self.published = true;
-        if self.parent.sub(target)?.id()? != self.dir.id()? {
+        if destination.sub(target)?.id()? != self.dir.id()? {
             return Err(WorkflowError::ChangedPath(target.to_vec()).into());
+        }
+        if !std::ptr::eq(self.parent, destination) {
+            destination.sync()?;
         }
         self.parent.sync()
     }

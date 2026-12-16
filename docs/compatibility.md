@@ -3176,7 +3176,10 @@ unborn branch with an empty index and no reflog. Without `-b`, the path's
 final component names the branch. `--orphan` refuses a start commit and an
 existing branch. `worktree add --lock [--reason <text>]` writes the `locked`
 marker into the private registration before publication. Its default reason
-is `added with --lock`. `worktree prune [-n] [-v] [--expire <time>]` reports
+is `added with --lock`. Worktree add stages administrative files under the
+common directory, outside `worktrees/`, so an interrupted checkout cannot
+expose a partial reftable stack to either implementation's fsck. Publication
+uses a no-replace rename into the registry and syncs both directories. `worktree prune [-n] [-v] [--expire <time>]` reports
 removals on standard error and never removes a locked or present worktree.
 That invariant is proven as REQ-WRITE-375.
 

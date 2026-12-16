@@ -283,18 +283,20 @@ pub(crate) fn crash_with_input(
     }
     assert_eq!(locks(&dir)?, before);
     if args.starts_with(&["worktree", "add"]) {
-        // C Git examines HEAD even in a private registration. Preserve
-        // the dead writer's unpublished stage outside the registry for
-        // manual inspection before asking Git to validate published refs.
+        // No manual quarantine before either implementation reads refs.
         let registry = dir.join("worktrees");
         if registry.exists() {
-            for stage in fs::read_dir(registry)? {
-                let stage = stage?;
-                if stage.file_name().to_string_lossy().starts_with(".rgit-wt-") {
-                    fs::rename(stage.path(), dir.join(stage.file_name()))?;
-                }
+            for entry in fs::read_dir(registry)? {
+                assert!(
+                    !entry?
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".rgit-wt-")
+                );
             }
         }
+        let check = crate::support::rgit(root, &["fsck"])?;
+        assert!(check.status.success(), "{check:?}");
     }
     git(root, &["fsck", "--strict", "--no-dangling"])?;
     Ok(())

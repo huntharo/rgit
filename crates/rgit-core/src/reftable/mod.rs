@@ -263,17 +263,25 @@ impl Stack {
             return self.update_linked(local, changes, logs, checks, scripting, before_publish);
         }
         let dir = self.git.sub(DIR)?;
-        let list = read(&dir, LIST)?;
-        let plan = self.plan_from_list(&dir, &list, changes, logs, checks, scripting)?;
-        let lock = self.lock(&dir)?;
-        if read(&dir, LIST)? != list {
-            return Err(Error::ChangedStack);
+        // A competing writer can replace the manifest and prune our
+        // inputs during planning. Rebuild from scratch before any effect.
+        for _ in 0..64 {
+            let list = read(&dir, LIST)?;
+            let plan = match self.plan_from_list(&dir, &list, changes, logs, checks, scripting) {
+                Err(e) if reload_after(&e) && read(&dir, LIST)? != list => continue,
+                result => result?,
+            };
+            let lock = self.lock(&dir)?;
+            if read(&dir, LIST)? != list {
+                continue;
+            }
+            check_lock(&dir, &lock)?;
+            before_publish()?;
+            let Some(plan) = plan else { return Ok(None) };
+            publish(&dir, lock, &plan.prefix, plan.header, &plan.bytes)?;
+            return Ok(Some(plan.header.max));
         }
-        check_lock(&dir, &lock)?;
-        before_publish()?;
-        let Some(plan) = plan else { return Ok(None) };
-        publish(&dir, lock, &plan.prefix, plan.header, &plan.bytes)?;
-        Ok(Some(plan.header.max))
+        Err(Error::ChangedStack)
     }
 
     fn plan_update<'a>(
@@ -435,31 +443,39 @@ impl Stack {
         block_size: Option<usize>,
     ) -> Result<bool, Error> {
         let dir = self.git.sub(DIR)?;
-        let list = read(&dir, LIST)?;
-        let layers = self.load(&dir, &list)?;
-        if layers.len() < 2 {
-            return Ok(false);
-        }
-        let start = if auto {
-            let sizes: Vec<_> = layers.iter().map(|layer| layer.size).collect();
-            let Some(start) = geometric_suffix(&sizes) else {
-                return Ok(false);
+        // A competing writer can replace the manifest and prune our
+        // inputs during planning. Rebuild from scratch before any effect.
+        for _ in 0..64 {
+            let list = read(&dir, LIST)?;
+            let layers = match self.load(&dir, &list) {
+                Err(e) if reload_after(&e) && read(&dir, LIST)? != list => continue,
+                result => result?,
             };
-            start
-        } else {
-            0
-        };
-        let (prefix, inputs) = layers.split_at(start);
-        let tables: Vec<_> = inputs.iter().map(|layer| &layer.table).collect();
-        let compacted = merge(&tables)?.ok_or(Error::InvalidBatch)?;
-        let bytes = file::encode_with_limit(&compacted, block_size)?;
-        let lock = self.lock(&dir)?;
-        if read(&dir, LIST)? != list {
-            return Err(Error::ChangedStack);
+            if layers.len() < 2 {
+                return Ok(false);
+            }
+            let start = if auto {
+                let sizes: Vec<_> = layers.iter().map(|layer| layer.size).collect();
+                let Some(start) = geometric_suffix(&sizes) else {
+                    return Ok(false);
+                };
+                start
+            } else {
+                0
+            };
+            let (prefix, inputs) = layers.split_at(start);
+            let tables: Vec<_> = inputs.iter().map(|layer| &layer.table).collect();
+            let compacted = merge(&tables)?.ok_or(Error::InvalidBatch)?;
+            let bytes = file::encode_with_limit(&compacted, block_size)?;
+            let lock = self.lock(&dir)?;
+            if read(&dir, LIST)? != list {
+                continue;
+            }
+            let _inputs = lock_layers(&dir, inputs)?;
+            publish(&dir, lock, prefix, compacted.header, &bytes)?;
+            return Ok(true);
         }
-        let _inputs = lock_layers(&dir, inputs)?;
-        publish(&dir, lock, prefix, compacted.header, &bytes)?;
-        Ok(true)
+        Err(Error::ChangedStack)
     }
 
     /// Remove obsolete, unlisted tables under the list lock. Files ahead
