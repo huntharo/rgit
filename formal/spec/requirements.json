@@ -8692,6 +8692,36 @@
       "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::large_tree_process_memory_is_bounded",
       "notes": "Uses Python resource.getrusage for an isolated CLI child. Other platforms run the deterministic counter checks."
     },
+    "REQ-PERF-870": {
+      "statement": "On a packed five-commit advance, detached checkout and fast-forward pull with an up-to-date tracking ref keep tree reads bounded as unchanged directories grow tenfold.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::packed_subtree_pruning"
+    },
+    "REQ-PERF-871": {
+      "statement": "A divergent merge editing a single packed directory among 240 writes exactly the merged directory and root, preserves unrelated entries and passes Git strict fsck.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::packed_subtree_pruning"
+    },
+    "REQ-PERF-872": {
+      "statement": "Packed subtree reuse refuses an overlapping staged edit and a same-length dirty worktree file without changing HEAD or the index for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::packed_subtree_refusals_preserve_index_and_head"
+    },
+    "REQ-PERF-873": {
+      "statement": "On Unix a loose symlink shadowing an unchanged packed tree blocks checkout before HEAD or index publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::packed_subtree_refusals_preserve_index_and_head"
+    },
+    "REQ-PERF-874": {
+      "statement": "A detached checkout across a small change beside 96 MiB of repeated tracked content stays below 96 MiB peak process RSS on macOS and Linux.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::large_tree_process_memory_is_bounded"
+    },
     "REQ-PARITY-840": {
       "statement": "Archive emits a gitlink as an empty directory beneath a directory prefix.",
       "tier": "os_oracle",

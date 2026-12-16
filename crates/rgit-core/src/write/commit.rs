@@ -1106,7 +1106,7 @@ impl Repository {
         Self::plan_with_existing(hash, files, None, None)
     }
 
-    fn plan_with_existing(
+    pub(super) fn plan_with_existing(
         hash: HashKind,
         files: &[(&[u8], u32, ObjectId)],
         anchors: Option<&RefAnchors>,

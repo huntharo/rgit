@@ -437,6 +437,9 @@ print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // (1024 if sys.pla
     run(&["commit", "-m", "ours"])?;
     run(&["push", url, "main"])?;
     git(root, &["checkout", "-q", "topic"])?;
+    run(&["checkout", "--detach", "main"])?;
+    assert_eq!(fs::read(root.join("ours"))?, b"ours\n");
+    git(root, &["checkout", "-q", "topic"])?;
     run(&["pull", "--ff-only", url, "main"])?;
     assert_eq!(fs::read(root.join("ours"))?, b"ours\n");
     assert_eq!(fs::read(root.join("pad95"))?, vec![b'x'; 1024 * 1024]);
@@ -477,5 +480,137 @@ fn parallel_add_respects_required_driver_overrides() -> Result {
     let reject = rgit_subprocess(root, &["-c", "filter.fixture.required=true", "add", "-A"])?;
     assert!(!reject.status.success());
     assert_eq!(fs::read(root.join(".git/index"))?, index);
+    Ok(())
+}
+
+/// A packed five-commit advance and a true three-way merge. Only d0
+/// changes. The local tracking tip is current so pull measures integration
+/// without a separate incoming-pack connectivity walk.
+#[test]
+fn packed_subtree_pruning() -> Result {
+    let mut previous = BTreeMap::new();
+    for dirs in [24, 240] {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        git(root, &["init", "-b", "main"])?;
+        for i in 0..dirs {
+            let dir = root.join(format!("d{i}"));
+            fs::create_dir(&dir)?;
+            fs::write(dir.join("file"), format!("original {i}\n"))?;
+        }
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-m", "base"])?;
+        git(root, &["branch", "base"])?;
+        for i in 1..=5 {
+            fs::write(root.join("d0/file"), format!("advance {i}\n"))?;
+            git(root, &["commit", "-am", "advance"])?;
+        }
+        let remote = tempfile::tempdir()?;
+        let url = remote.path().to_str().ok_or("non-UTF8 path")?;
+        git(root, &["clone", "--bare", ".", url])?;
+        git(root, &["remote", "add", "origin", url])?;
+        git(root, &["update-ref", "refs/remotes/origin/main", "main"])?;
+        git(root, &["update-ref", "refs/remotes/origin/base", "base"])?;
+        git(root, &["checkout", "-qb", "ours", "base"])?;
+        fs::write(root.join("d0/other"), b"local\n")?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-m", "local"])?;
+        git(root, &["repack", "-ad"])?;
+        git(root, &["prune-packed"])?;
+        git(root, &["checkout", "-q", "base"])?;
+        let checkout = measured(root, &["checkout", "--detach", "main"]).0;
+        assert_eq!(fs::read(root.join("d0/file"))?, b"advance 5\n");
+        git(root, &["checkout", "-q", "base"])?;
+        let reuse = measured(root, &["merge", "--no-ff", "--no-commit", "main"]).0;
+        assert_eq!(reuse.tree_writes, 0);
+        assert_eq!(
+            git(root, &["write-tree"])?.stdout,
+            git(root, &["rev-parse", "main^{tree}"])?.stdout
+        );
+        git(root, &["reset", "--hard", "base"])?;
+        let pull = measured(root, &["pull", "--ff-only", "origin", "main"]).0;
+        assert_eq!(
+            git(root, &["rev-parse", "HEAD"])?.stdout,
+            git(root, &["rev-parse", "main"])?.stdout
+        );
+        git(root, &["checkout", "-q", "ours"])?;
+        let merge = measured(root, &["merge", "--no-ff", "--no-commit", "main"]).0;
+        assert_eq!(fs::read(root.join("d0/file"))?, b"advance 5\n");
+        assert_eq!(fs::read(root.join("d0/other"))?, b"local\n");
+        assert_eq!(fs::read(root.join("d1/file"))?, b"original 1\n");
+        assert_eq!(git(root, &["ls-files", "-u"])?.stdout, b"");
+        git(root, &["fsck", "--strict"])?;
+        for (name, work) in [("checkout", checkout), ("pull", pull), ("merge", merge)] {
+            eprintln!("{name} {dirs} directories {work:?}");
+            assert_eq!(work.tree_writes, if name == "merge" { 2 } else { 0 });
+            assert!(work.tree_builds <= 2);
+            assert!(work.odb_blob_reads <= 6, "{name} {work:?}");
+            assert!(work.odb_commit_reads <= 16, "{name} {work:?}");
+            assert!((1..=10).contains(&work.odb_tree_reads), "{name} {work:?}");
+            if let Some(small) = previous.insert(name, work.odb_tree_reads) {
+                assert!(
+                    work.odb_tree_reads <= small + 1,
+                    "{name} {small} -> {work:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn packed_subtree_refusals_preserve_index_and_head() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        git(
+            root,
+            &["init", "-b", "main", &format!("--object-format={hash}")],
+        )?;
+        for name in ["unchanged", "incoming"] {
+            fs::create_dir(root.join(name))?;
+            fs::write(root.join(name).join("file"), b"before\n")?;
+        }
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-m", "base"])?;
+        git(root, &["branch", "base"])?;
+        fs::write(root.join("incoming/file"), b"after\n")?;
+        git(root, &["commit", "-am", "target"])?;
+        git(root, &["checkout", "-q", "base"])?;
+        git(root, &["repack", "-ad"])?;
+        git(root, &["prune-packed"])?;
+        let unchanged = root.join("unchanged/file");
+        let refuse = |args: &[&str]| -> Result {
+            let head = git(root, &["rev-parse", "HEAD"])?.stdout;
+            let index = fs::read(root.join(".git/index"))?;
+            let out = crate::support::rgit(root, args)?;
+            assert!(!out.status.success(), "{args:?}");
+            assert_eq!(head, git(root, &["rev-parse", "HEAD"])?.stdout);
+            assert_eq!(index, fs::read(root.join(".git/index"))?);
+            Ok(())
+        };
+        // An equal size is not evidence of equal bytes, even outside the delta.
+        fs::write(&unchanged, b"edited\n")?;
+        refuse(&["merge", "--no-ff", "--no-commit", "main"])?;
+        assert_eq!(fs::read(&unchanged)?, b"edited\n");
+        git(root, &["restore", "unchanged/file"])?;
+        fs::write(root.join("incoming/file"), b"staged\n")?;
+        git(root, &["add", "incoming/file"])?;
+        refuse(&["checkout", "--detach", "main"])?;
+        assert_eq!(fs::read(root.join("incoming/file"))?, b"staged\n");
+        git(root, &["reset", "--hard", "HEAD"])?;
+        #[cfg(unix)]
+        {
+            let id = String::from_utf8(git(root, &["rev-parse", "HEAD:unchanged"])?.stdout)?;
+            let (fanout, name) = id.trim().split_at(2);
+            let dir = root.join(".git/objects").join(fanout);
+            fs::create_dir_all(&dir)?;
+            std::os::unix::fs::symlink(&unchanged, dir.join(name))?;
+            refuse(&["checkout", "--detach", "main"])?;
+            fs::remove_file(dir.join(name))?;
+        }
+        measured(root, &["checkout", "--detach", "main"]);
+        assert_eq!(fs::read(root.join("incoming/file"))?, b"after\n");
+    }
     Ok(())
 }

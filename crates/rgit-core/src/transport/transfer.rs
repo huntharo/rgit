@@ -605,6 +605,8 @@ fn fetch_with_heads(
             *unchanged.entry(new.oid()).or_insert(false) |= branch;
         }
     }
+    drop(tag_reader);
+    drop(tag_db);
     if requested
         .iter()
         .zip(found)
@@ -729,6 +731,18 @@ fn fetch_with_heads(
         // Local peers can select the exact difference in one pass. The
         // receiver still validates every omitted dependency before publishing.
         haves.extend(prior_tips.iter().copied().take(128));
+        if branch.is_some() {
+            // Pulling a new tracking branch can still share the current
+            // branch's history. Offer published local tips just as for a
+            // network peer, retaining the receiver's snapshot validation.
+            haves.extend(
+                local
+                    .iter()
+                    .filter(|(name, _)| name.starts_with(b"refs/heads/"))
+                    .map(|(_, id)| id.oid())
+                    .take(128),
+            );
+        }
     } else if !noop && !refs.is_empty() && matches!(peer, Peer::Network(..)) {
         // Prefer the tips of changed branches. A new destination (or an
         // explicit URL) can still share history with local branches.
@@ -2494,7 +2508,12 @@ fn receive(
                 destination: Some(&db),
                 filter: None,
                 follow_seed_tags: false,
-                common_tips: None,
+                // As for an incoming pack, verify the full snapshot
+                // of a published have but do not replay its prior history.
+                common_tips: (!plan.haves.is_empty()
+                    && matches!(peer, Peer::Local(..))
+                    && !promisor::configured(&repo.inner))
+                .then_some(&plan.haves),
                 wants: &wants,
                 ancestry: None,
             };
