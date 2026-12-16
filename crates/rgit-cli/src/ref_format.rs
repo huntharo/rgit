@@ -149,6 +149,9 @@ pub(crate) fn run(repo: &Repository, listing: &Listing<'_>, out: &mut impl Write
         };
         diagnostic!("warning: ignoring {kind} {}", BStr::new(&name));
     }
+    // Stdout is line buffered. Group adjacent records, including the
+    // newline, and propagate errors from the last partial buffer.
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, out);
     for row in rows {
         if filters.omit_empty && row.is_empty() {
             continue;
@@ -156,5 +159,6 @@ pub(crate) fn run(repo: &Repository, listing: &Listing<'_>, out: &mut impl Write
         out.write_all(&row)?;
         out.write_all(b"\n")?;
     }
+    out.flush()?;
     Ok(())
 }

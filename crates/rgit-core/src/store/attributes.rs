@@ -161,6 +161,20 @@ impl AttributeCache {
         repo: &Repository,
         path: &[u8],
         ordered: bool,
+        fallback: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>, Error>,
+    ) -> Result<(Attributes, Vec<Vec<u8>>), Error> {
+        self.query_with_parent(repo, path, ordered, None, fallback)
+    }
+
+    /// A worktree scanner may already hold the no-follow parent it used
+    /// to open this file. Only its own rules can use that handle. Ancestor
+    /// rules, missing-file index fallback and info precedence are unchanged.
+    pub(crate) fn query_with_parent(
+        &mut self,
+        repo: &Repository,
+        path: &[u8],
+        ordered: bool,
+        held: Option<&crate::fsx::Anchor>,
         mut fallback: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>, Error>,
     ) -> Result<(Attributes, Vec<Vec<u8>>), Error> {
         let directory = path.ends_with(b"/");
@@ -200,7 +214,13 @@ impl AttributeCache {
                     &mut byte_budget,
                     |budget| match repo.worktree.as_ref().filter(|_| !index_only) {
                         Some(worktree) => {
-                            match super::read_directory_file(worktree, &name, budget)? {
+                            let bytes = match held {
+                                Some(dir) if !path[start..].contains(&b'/') => {
+                                    read_optional(dir, b".gitattributes", budget)?
+                                }
+                                _ => super::read_directory_file(worktree, &name, budget)?,
+                            };
+                            match bytes {
                                 Some(bytes) => Ok(Some(bytes)),
                                 None => fallback(&name),
                             }

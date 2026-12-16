@@ -1885,12 +1885,12 @@ fn sequential_content_forced() -> bool {
 }
 
 #[cfg(all(feature = "failpoints", debug_assertions))]
-fn failpoint_active() -> bool {
+pub(crate) fn failpoint_active() -> bool {
     std::env::var_os("RGIT_FAILPOINT").is_some()
 }
 
 #[cfg(not(all(feature = "failpoints", debug_assertions)))]
-const fn failpoint_active() -> bool {
+pub(crate) const fn failpoint_active() -> bool {
     false
 }
 
@@ -1979,7 +1979,7 @@ pub(crate) struct ContentChecks<'a> {
 impl<'a> ContentChecks<'a> {
     const WINDOW: usize = 8192;
     const PARALLEL_THRESHOLD: usize = 512;
-    const MAX_WORKERS: usize = 8;
+    const MAX_WORKERS: usize = 12;
 
     pub(crate) fn new(
         index: &'a IndexView,

@@ -267,7 +267,13 @@ fn worker_count(query: &Query<'_>) -> usize {
     } else {
         query.threads
     };
-    threads.min(4)
+    // Each lane retains its own directory chain and bounded output queue.
+    // Extra lanes hide blocking worktree reads on wide checkouts.
+    if query.threads == 0 {
+        threads.min(12)
+    } else {
+        threads.min(4)
+    }
 }
 
 fn split_parent_leaf(path: &[u8]) -> (Option<&[u8]>, &[u8]) {
@@ -306,6 +312,16 @@ impl<'a> WorktreeDirCache<'a> {
         if let Some(stats) = stats {
             stats.dir_lookups.fetch_add(1, Ordering::Relaxed);
         }
+        // Sorted siblings belong to one read pass. Each new component is
+        // opened no-follow from its held parent, as for status and diff.
+        #[cfg(unix)]
+        let anchor = if directory.iter().filter(|&&b| b == b'/').count() < DIR_CACHE_LIMIT {
+            self.inner.get_held(directory)?.clone()
+        } else {
+            // Beyond the retained chain resolve the uncached suffix normally.
+            self.inner.get(directory)?
+        };
+        #[cfg(not(unix))]
         let anchor = self.inner.get(directory)?;
         if let Some(stats) = stats {
             let opens = record_dir_transition(&mut self.tracked_prefix, directory);
@@ -412,21 +428,17 @@ fn open_and_read_worktree_file(
     rel: &[u8],
     scratch: &mut Vec<u8>,
     stats: Option<&AtomicStats>,
-) -> Result<Option<usize>, Error> {
+) -> Result<Option<(usize, Anchor)>, Error> {
     let (parent_rel, leaf) = split_parent_leaf(rel);
-    let held_parent;
     let parent = match parent_rel {
         Some(dir) => match dirs.get(dir, stats) {
-            Ok(anchor) => {
-                held_parent = anchor;
-                &held_parent
-            }
+            Ok(anchor) => anchor,
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(None);
             }
             Err(error) => return Err(error),
         },
-        None => root,
+        None => root.clone(),
     };
     if let Some(stats) = stats {
         stats.file_opens.fetch_add(1, Ordering::Relaxed);
@@ -457,7 +469,7 @@ fn open_and_read_worktree_file(
         }
     };
     let len = read_regular_file(&mut file, meta.len, scratch, stats)?;
-    Ok(Some(len))
+    Ok(Some((len, parent)))
 }
 
 fn ensure_scratch_len(scratch: &mut Vec<u8>, min_len: usize, stats: Option<&AtomicStats>) {
@@ -585,29 +597,37 @@ struct DiffAttributes<'a> {
 }
 
 impl DiffAttributes<'_> {
-    fn binary(&mut self, query: &Query<'_>, path: &[u8], data: &[u8]) -> Result<bool, Error> {
+    fn binary(
+        &mut self,
+        query: &Query<'_>,
+        path: &[u8],
+        data: &[u8],
+        held: Option<&Anchor>,
+    ) -> Result<bool, Error> {
         if query.binary == Binary::Text {
             return Ok(false);
         }
         if let Some(repo) = self.source.repo {
-            let (attrs, _) = self.cache.query(&repo.inner, path, false, |name| {
-                let Some(entry) = self
-                    .source
-                    .index
-                    .and_then(|index| index.stage_zero(name))
-                    .filter(|entry| regular(entry.mode))
-                else {
-                    return Ok(None);
-                };
-                let objects = match &mut self.objects {
-                    Some(objects) => objects,
-                    None => self.objects.insert(Box::new(InspectionObjects::new(
-                        repo,
-                        &repo.common_anchor()?,
-                    )?)),
-                };
-                Ok(Some(blob(objects, entry.id)?))
-            })?;
+            let (attrs, _) =
+                self.cache
+                    .query_with_parent(&repo.inner, path, false, held, |name| {
+                        let Some(entry) = self
+                            .source
+                            .index
+                            .and_then(|index| index.stage_zero(name))
+                            .filter(|entry| regular(entry.mode))
+                        else {
+                            return Ok(None);
+                        };
+                        let objects = match &mut self.objects {
+                            Some(objects) => objects,
+                            None => self.objects.insert(Box::new(InspectionObjects::new(
+                                repo,
+                                &repo.common_anchor()?,
+                            )?)),
+                        };
+                        Ok(Some(blob(objects, entry.id)?))
+                    })?;
             match attrs.get(b"diff".as_slice()) {
                 Some(Attribute::Unset) => return Ok(true),
                 Some(Attribute::Set) => return Ok(false),
@@ -844,7 +864,7 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
                     }
                 } else if regular(entry.mode) && entry.stage == 0 && self.includes(&path)? {
                     let bytes = blob(&mut objects, entry.id)?;
-                    let binary = attrs.binary(self.query, &entry.path, &bytes)?;
+                    let binary = attrs.binary(self.query, &entry.path, &bytes, None)?;
                     self.file_with_scratch(revision, &path, &bytes, binary, &mut scratch)?;
                 }
             }
@@ -902,7 +922,7 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
                 }
             } else if regular(entry.mode) && entry.stage == 0 && self.includes(full_path)? {
                 let bytes = blob(&mut objects, entry.id)?;
-                let binary = attrs.binary(self.query, entry.path, &bytes)?;
+                let binary = attrs.binary(self.query, entry.path, &bytes, None)?;
                 self.file_with_scratch(revision, full_path, &bytes, binary, &mut scratch)?;
             }
         }
@@ -961,8 +981,10 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
             for lane in 0..workers {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 receivers.push(rx);
+                let io = crate::fsx::current_io_scope();
                 let assigned = batches.iter().skip(lane).step_by(workers);
                 handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
                     let mut scanner = scan.scanner();
                     for batch in assigned {
                         if !scanner.send_batch(batch, initial_budget, &tx) {
@@ -1071,7 +1093,7 @@ impl Scanner<'_> {
     ) -> Result<Option<Matches>, Error> {
         let scan = self.scan;
         let scratch = &mut self.scratch;
-        let Some(len) = open_and_read_worktree_file(
+        let Some((len, parent)) = open_and_read_worktree_file(
             scan.root,
             &mut self.dirs,
             rel,
@@ -1082,7 +1104,7 @@ impl Scanner<'_> {
             return Ok(None);
         };
         let data = &scratch.data[..len];
-        let binary = self.attrs.binary(scan.query, rel, data)?;
+        let binary = self.attrs.binary(scan.query, rel, data, Some(&parent))?;
         let result = match_file(
             scan.query,
             scan.patterns,
@@ -1486,7 +1508,7 @@ fn matches_in_file(
             query, patterns, data, binary, false, folded, states, budget, stats,
         );
     }
-    let workers = worker_count(query).min(data.len() / BLOCK);
+    let workers = worker_count(query).min(4).min(data.len() / BLOCK);
     if workers <= 1 {
         return scan(
             query, patterns, data, binary, false, folded, states, budget, stats,

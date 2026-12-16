@@ -8806,6 +8806,24 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/lifecycle_scaling.rs::large_tree_process_memory_is_bounded"
     },
+    "REQ-PERF-880": {
+      "statement": "Unix worktree grep reads each sibling once and keeps anchored ancestor stat work bounded as matching siblings grow from 10 to 100, with serial and parallel output matching Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/orca_perf_regression.rs::grep_sibling_io"
+    },
+    "REQ-PERF-881": {
+      "statement": "Incremental full staging matches Git's staged entries and diff statistics across edits, deletion, addition and text conversion. Parallel APFS staging avoids one extra leaf stat per clean file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/orca_perf_regression.rs::incremental_add_and_diff"
+    },
+    "REQ-PERF-882": {
+      "statement": "On native APFS, full staging across 512 unchanged siblings stages same-size shared mapping edits both live and after final unmap with the mapper descriptor closed.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/orca_perf_regression.rs::full_add_mapped_sibling"
+    },
     "REQ-PERF-890": {
       "statement": "A bitmap repack of one complete indexed pack visits each physical record once plus bounded root reads. An initial local push verifies both pack digests and bounds record reads by three per object plus four on the same full-record fixture.",
       "tier": "os_oracle",
