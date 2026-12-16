@@ -6,7 +6,7 @@ use crate::support;
 
 use std::{
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::TcpListener,
     path::PathBuf,
     process::Stdio,
@@ -28,6 +28,15 @@ use puressh::{
 };
 use rgit_core::transport::{self, Error, Options, PushRef, PushStatus, SshCredential};
 use support::{Result, fixture, git, git_command};
+
+fn retry_interrupted<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match action() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
 
 struct KeyAuth(Vec<u8>);
 
@@ -116,7 +125,7 @@ impl ExecStreamHandler for GitService {
             });
             let mut buffer = [0; 8192];
             loop {
-                let len = output.read(&mut buffer)?;
+                let len = retry_interrupted(|| output.read(&mut buffer))?;
                 if len == 0
                     || results
                         .send(ChannelEgress::Data(buffer[..len].to_vec()))
@@ -130,7 +139,7 @@ impl ExecStreamHandler for GitService {
             let _ = input_copy.join();
             Ok::<_, std::io::Error>(())
         })?;
-        let _ = child.wait()?;
+        let _ = retry_interrupted(|| child.wait())?;
         Ok(())
     }
 }
@@ -195,13 +204,15 @@ fn ssh_strict_host_verification_and_c_git_transport() -> Result {
                 while !stop.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((socket, _)) => {
-                            socket.set_nonblocking(false).unwrap();
-                            socket
-                                .set_read_timeout(Some(Duration::from_secs(10)))
-                                .unwrap();
+                            retry_interrupted(|| socket.set_nonblocking(false)).unwrap();
+                            retry_interrupted(|| {
+                                socket.set_read_timeout(Some(Duration::from_secs(10)))
+                            })
+                            .unwrap();
                             let _ = handle_session(socket, Arc::clone(&config));
                         }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2));
                         }
                         Err(error) => panic!("SSH fixture listener: {error}"),
