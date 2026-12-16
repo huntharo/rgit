@@ -4239,6 +4239,42 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_submodule_refs_p3_matrix.rs::notes_blob_reuse_and_lost_found"
     },
+    "REQ-TRANSPORT-850": {
+      "statement": "SSH socket and channel reads, writes and flushes retry interruptions and return short writes to the caller.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/ssh.rs::socket_and_channel_retry_interrupted_io"
+    },
+    "REQ-TRANSPORT-851": {
+      "statement": "Repeated SSH interruptions consume the original time budget. A retry receives only the remaining time and no attempt starts at expiry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/ssh.rs::interruptions_consume_the_original_deadline"
+    },
+    "REQ-TRANSPORT-852": {
+      "statement": "Cancellation stops interrupted in-process SSH operations before another attempt.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/ssh.rs::interruptions_stop_at_cancellation"
+    },
+    "REQ-TRANSPORT-853": {
+      "statement": "Only socket polls retry WouldBlock and TimedOut. Both in-process layers propagate broken pipes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/ssh.rs::only_socket_polls_retry_short_timeouts"
+    },
+    "REQ-TRANSPORT-854": {
+      "statement": "External SSH pipes retry interrupted reads, writes and flushes and report partial writes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/src/external_ssh.rs::pipes_retry_interrupted_io"
+    },
+    "REQ-TRANSPORT-855": {
+      "statement": "Cancellation stops external SSH pipe retries while cleanup can retry interrupted child waits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/src/external_ssh.rs::cancellation_stops_pipe_retries_but_allows_reaping"
+    },
     "REQ-TRANSPORT-900": {
       "statement": "Fetch follows ordinary object links and skips gitlinks. Incomplete history cannot replace tracking refs or FETCH_HEAD.",
       "tier": "os_oracle",
