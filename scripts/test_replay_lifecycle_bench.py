@@ -301,8 +301,13 @@ class Replay(unittest.TestCase):
         before = self.snapshot()
         result = self.invoke(
             "replay", "--local-repo", self.repo, "--fast-local-mirror",
-            "--base", self.base, "--ops", "status,repack,fsck", "--checkpoint-every", "2"
+            "--base", self.base, "--ops", "status,repack,fsck", "--checkpoint-every", "2",
+            "--native-fsck",
         )
+        checks = [row for row in result["operations"] if row["op_family"] == "fsck"]
+        self.assertTrue(checks)
+        for row in checks:
+            self.assertEqual(row["git_oracle"]["exit_code"], 0)
         if os.name == "posix":
             self.assertEqual(result["seed"]["mirror"], "local")
         self.assertEqual(before, self.snapshot())

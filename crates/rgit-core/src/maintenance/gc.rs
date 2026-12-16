@@ -162,7 +162,7 @@ pub(super) fn gc(
             PackStrategy {
                 keep: keep.as_deref(),
                 aggressive: options.aggressive,
-                known_links: Some(&reachable.links),
+                known_links: Some(crate::store::bitmap::Known::Reachable(&reachable.links)),
                 ..PackStrategy::default()
             },
             true,
@@ -207,7 +207,7 @@ pub(super) fn gc(
             PackStrategy {
                 keep: keep.as_deref(),
                 aggressive: options.aggressive,
-                known_links: Some(&reachable.links),
+                known_links: Some(crate::store::bitmap::Known::Reachable(&reachable.links)),
                 ..PackStrategy::default()
             },
             |id| reachable.links.contains_key(&id) || expired.contains(&id),

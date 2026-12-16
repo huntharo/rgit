@@ -18,6 +18,47 @@ use super::{
     },
 };
 
+pub(crate) fn read(
+    dir: &Anchor,
+    name: &[u8],
+    hash: HashKind,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, Error> {
+    super::pack::read_metadata(dir, name, limit, |header, len| {
+        let chunks = header[6] as usize;
+        let table_end = 12 + (chunks + 1) * 12;
+        if &header[..4] != b"MIDX"
+            || !matches!(header[4], 1 | 2)
+            || header[5] != hash_version(hash)
+            || header[7] != 0
+            || word(header, 8)? as usize > super::odb::PACK_LIMIT
+            || chunks < 4
+            || wide(header, 16)? != table_end as u64
+            || wide(header, table_end - 8)? != len - hash.byte_len() as u64
+        {
+            return Err(Error::Malformed("multi-pack-index header"));
+        }
+        let mut count = None;
+        let mut offsets = None;
+        for at in (12..table_end - 12).step_by(12) {
+            let size = wide(header, at + 16)?
+                .checked_sub(wide(header, at + 4)?)
+                .ok_or(Error::Malformed("multi-pack-index chunk boundaries"))?;
+            match &header[at..at + 4] {
+                b"OIDL" => count = Some(size / hash.byte_len() as u64),
+                b"OOFF" => offsets = Some(size),
+                _ => {}
+            }
+        }
+        if !count
+            .is_some_and(|n| n <= super::pack::MAX_PACK_OBJECTS as u64 && offsets == Some(n * 8))
+        {
+            return Err(Error::Malformed("multi-pack-index object tables"));
+        }
+        Ok(())
+    })
+}
+
 pub(crate) struct Midx {
     raw: Vec<u8>,
     fanout: Range<usize>,
@@ -362,7 +403,7 @@ impl Midx {
         } else {
             let name = format!("multi-pack-index-{}.rev", crate::ObjectId::from(checksum));
             let Some(raw) =
-                super::read_optional(pack, name.as_bytes(), super::odb::PACK_INDEX_LIMIT)?
+                super::read_optional(pack, name.as_bytes(), super::pack::MAX_ROW_SIDECAR)?
             else {
                 return Ok(None);
             };
@@ -583,6 +624,9 @@ fn encode_version(
             }
         }
     }
+    if locations.len() > super::pack::MAX_PACK_OBJECTS {
+        return Err(Error::Limit("multi-pack-index object count"));
+    }
     names.resize(names.len().next_multiple_of(4), 0);
     let oids = locations
         .keys()
@@ -700,6 +744,9 @@ pub(crate) fn encode_incremental_layer(
         }
     }
     names.resize(names.len().next_multiple_of(4), 0);
+    if locations.len() > super::pack::MAX_PACK_OBJECTS {
+        return Err(Error::Limit("multi-pack-index object count"));
+    }
     let oids_vec: Vec<Oid> = locations.keys().copied().collect();
     let oids_raw: Vec<u8> = oids_vec
         .iter()

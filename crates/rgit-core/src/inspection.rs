@@ -1395,6 +1395,49 @@ std::thread_local! {
     pub(crate) static DECODED_TREE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(unix)]
+fn unix_tree_entry<'a>(rest: &mut &'a [u8], kind: HashKind) -> Result<tree::TreeEntry<'a>, Error> {
+    let space = rest
+        .iter()
+        .position(|&byte| byte == b' ')
+        .ok_or(KernelError::InvalidTreeMode)?;
+    let raw_mode =
+        std::str::from_utf8(take(rest, space)?).map_err(|_| KernelError::InvalidTreeMode)?;
+    let mode = u32::from_str_radix(raw_mode, 8).map_err(|_| KernelError::InvalidTreeMode)?;
+    take(rest, 1)?;
+    let nul = rest
+        .iter()
+        .position(|&byte| byte == 0)
+        .ok_or(KernelError::Truncated)?;
+    let name = take(rest, nul)?;
+    if !valid_unix_component(name) {
+        return Err(Error::InvalidPath(name.to_vec()));
+    }
+    take(rest, 1)?;
+    let oid = Oid::from_bytes(kind, take(rest, kind.byte_len())?)?;
+    let entry = tree::TreeEntry {
+        mode: tree_mode(mode)?,
+        name,
+        oid,
+    };
+    Ok(entry)
+}
+
+pub(crate) fn next_tree_entry<'a>(
+    rest: &mut &'a [u8],
+    kind: HashKind,
+) -> Result<tree::TreeEntry<'a>, Error> {
+    match tree::parse_entry(rest, kind) {
+        Ok((entry, tail)) => {
+            *rest = tail;
+            Ok(entry)
+        }
+        #[cfg(unix)]
+        Err(KernelError::InvalidPath) => unix_tree_entry(rest, kind),
+        Err(err) => Err(err.into()),
+    }
+}
+
 pub(crate) fn decode_tree(data: &[u8], kind: HashKind) -> Result<Vec<tree::TreeEntry<'_>>, Error> {
     let entries = match tree::decode(data, kind) {
         Ok(entries) => entries,
@@ -1404,30 +1447,8 @@ pub(crate) fn decode_tree(data: &[u8], kind: HashKind) -> Result<Vec<tree::TreeE
             let mut entries = Vec::new();
             let mut names = BTreeSet::new();
             while !rest.is_empty() {
-                let space = rest
-                    .iter()
-                    .position(|&byte| byte == b' ')
-                    .ok_or(KernelError::InvalidTreeMode)?;
-                let raw_mode = std::str::from_utf8(take(&mut rest, space)?)
-                    .map_err(|_| KernelError::InvalidTreeMode)?;
-                let mode =
-                    u32::from_str_radix(raw_mode, 8).map_err(|_| KernelError::InvalidTreeMode)?;
-                take(&mut rest, 1)?;
-                let nul = rest
-                    .iter()
-                    .position(|&byte| byte == 0)
-                    .ok_or(KernelError::Truncated)?;
-                let name = take(&mut rest, nul)?;
-                if !valid_unix_component(name) {
-                    return Err(Error::InvalidPath(name.to_vec()));
-                }
-                take(&mut rest, 1)?;
-                let oid = Oid::from_bytes(kind, take(&mut rest, kind.byte_len())?)?;
-                let entry = tree::TreeEntry {
-                    mode: tree_mode(mode)?,
-                    name,
-                    oid,
-                };
+                let entry = next_tree_entry(&mut rest, kind)?;
+                let name = entry.name;
                 if !names.insert(name)
                     || entries
                         .last()

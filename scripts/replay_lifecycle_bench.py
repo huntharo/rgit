@@ -160,7 +160,8 @@ class Run:
         )
         for tool, work in zip(TOOLS, self.work):
             path = work.parent / "reader" if secondary else work
-            exe = "git" if tool == "git" or family == "fsck" else self.args.rgit
+            oracle = family == "fsck" and not self.args.native_fsck
+            exe = "git" if tool == "git" or oracle else self.args.rgit
             row[tool] = measure(path, [exe, *args], env, self.args.syscalls)
         self.report["operations"].append(row)
         a, b = row["git"], row["rgit"]
@@ -324,6 +325,13 @@ class Run:
             row = self.pair("fsck", "--strict", "--no-dangling", fatal=False)
             if any(row[t]["stderr"] for t in TOOLS):
                 mismatch(row, "fsck diagnostics")
+            if self.args.native_fsck:
+                # Keep the independent integrity check on rgit's output.
+                oracle = measure(self.work[1], ["git", *row["argv_summary"]], ENV, False)
+                row["git_oracle"] = oracle
+                if (oracle["exit_code"] or oracle["stderr"]
+                        or oracle["stdout_sha256"] != row["git"]["stdout_sha256"]):
+                    mismatch(row, "C Git fsck failed on rgit output")
 
     def verify_remote(self, row, directory, name, oid):
         for tool, p in zip(TOOLS, self.work):
@@ -863,6 +871,8 @@ def main():
             g.add_argument("--full", action="store_true")
         p.add_argument("--max-commits", type=positive)
         p.add_argument("--checkpoint-every", type=positive)
+        p.add_argument("--native-fsck", action="store_true",
+                       help="time native fsck and also check rgit output with C Git")
         p.add_argument("--ops", default=",".join(OPS))
         p.add_argument("--skip-ops", default="")
     a = parser.parse_args()
@@ -911,6 +921,7 @@ def main():
         checkpoint_every=a.checkpoint_every,
         ops=a.ops,
         skip_ops=a.skip_ops,
+        native_fsck=getattr(a, "native_fsck", False),
     )
     report = dict(metadata=meta, operations=[], mapping={}, checkpoints=[])
     with tempfile.TemporaryDirectory() as folder:

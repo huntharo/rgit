@@ -908,3 +908,175 @@ fn files_ref_reader_crosses_pack_refs_publication() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn changed_paths_cross_history_budget_and_match_git_at_truncation() -> Result {
+    use std::io::Write;
+    use std::process::Stdio;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    git(root, &["init", "-b", "main"])?;
+    // Select the same Bloom hash version on installations defaulting to v1.
+    git(root, &["config", "commitGraph.changedPathsVersion", "2"])?;
+    let mut child = git_command(root)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let mut input = std::io::BufWriter::new(child.stdin.take().ok_or("fast-import stdin")?);
+    write!(
+        input,
+        "blob\nmark :1\ndata 1\na\nblob\nmark :2\ndata 1\nb\n"
+    )?;
+    // 257 diffs of two 32k-entry trees exceed 16M cumulative rows.
+    // Alternating two snapshots keeps the fixture small. The last diff
+    // changes exactly 512 paths and must retain its full filter.
+    for i in 0..=258 {
+        writeln!(
+            input,
+            "commit refs/heads/main\ncommitter Test <test@example.org> {} +0000\ndata 1\nx",
+            1700000000 + i
+        )?;
+        let count = match i {
+            0 => 32_000,
+            258 => 512,
+            _ => 513,
+        };
+        // Put the changes last so the early cutoff still scans over
+        // 16 million rows across these comparisons.
+        for j in 32_000 - count..32_000 {
+            writeln!(input, "M 100644 :{} f{j:05}", 1 + i % 2)?;
+        }
+        writeln!(input)?;
+    }
+    writeln!(input, "done")?;
+    input.flush()?;
+    drop(input);
+    assert!(child.wait()?.success());
+    let args = ["commit-graph", "write", "--reachable", "--changed-paths"];
+    let graph = root.join(".git/objects/info/commit-graph");
+    ok(root, &args)?;
+    let actual = fs::read(&graph)?;
+    git(root, &["commit-graph", "verify"])?;
+    make_writable(&graph)?;
+    fs::remove_file(&graph)?;
+    git(root, &args)?;
+    let expected = fs::read(graph)?;
+    let offset = |graph: &[u8], name: &[u8]| -> Result<usize> {
+        let row = graph[8..]
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .take(graph[6] as usize)
+            .find(|row| &row[..4] == name)
+            .ok_or("missing graph chunk")?;
+        Ok(u64::from_be_bytes(row[4..12].try_into()?) as usize)
+    };
+    let bidx = offset(&actual, b"BIDX")?;
+    let data = offset(&actual, b"BDAT")?;
+    let mut start = 0;
+    let mut truncated = 0;
+    for row in actual[bidx..data].as_chunks::<4>().0 {
+        let end = u32::from_be_bytes(*row) as usize;
+        let filter = &actual[data + 12 + start..data + 12 + end];
+        if filter == [0xff] {
+            truncated += 1;
+        } else {
+            assert_eq!(filter.len(), 512 * 10 / 8);
+        }
+        start = end;
+    }
+    assert_eq!(truncated, 258);
+    assert_eq!(start, 258 + 640);
+    assert_eq!(data, offset(&expected, b"BDAT")?);
+    if expected[data..data + 4] == 1u32.to_be_bytes() {
+        // Older Git ignores the v2 setting. ASCII paths hash identically,
+        // so compare everything except the version word and SHA-1 trailer.
+        eprintln!("Git wrote Bloom v1. Comparing all offsets and filter bytes.");
+        assert!(actual[..data] == expected[..data]);
+        assert!(actual[data + 4..actual.len() - 20] == expected[data + 4..expected.len() - 20]);
+    } else {
+        assert!(actual == expected, "commit-graph bytes differ");
+    }
+    Ok(())
+}
+
+#[test]
+fn dense_repack_keeps_delta_bases_and_loose_objects() -> Result {
+    use std::{io::Write, process::Stdio};
+    let temp = fixture("sha1", "files")?.ok_or("files refs")?;
+    let root = temp.path();
+    let mut child = git_command(root)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let mut input = std::io::BufWriter::new(child.stdin.take().ok_or("fast-import stdin")?);
+    writeln!(
+        input,
+        "commit refs/heads/dense\ncommitter Test <test@example.org> 1700000000 +0000\ndata 1\nx"
+    )?;
+    let prefix = "abcdef".repeat(64);
+    for i in 0..4200 {
+        let body = format!("{prefix}{i}");
+        writeln!(
+            input,
+            "M 100644 inline file{i}\ndata {}\n{body}",
+            body.len()
+        )?;
+    }
+    writeln!(input, "\ndone")?;
+    input.flush()?;
+    drop(input);
+    assert!(child.wait()?.success());
+    git(root, &["repack", "-ad", "--window=10"])?;
+    // Force a second, overlapping input pack and a loose tail.
+    let mut pack = git_command(root)
+        .args([
+            "pack-objects",
+            "--revs",
+            "--quiet",
+            ".git/objects/pack/pack",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    pack.stdin
+        .take()
+        .ok_or("pack stdin")?
+        .write_all(b"refs/heads/dense\n")?;
+    assert!(pack.wait()?.success());
+    assert!(paths(root, "idx")?.len() >= 2);
+    orphan(root, "loose")?;
+    let before = ids(root)?;
+    ok(
+        root,
+        &["repack", "-ad", "--write-midx", "--write-bitmap-index"],
+    )?;
+    assert_eq!(paths(root, "idx")?.len(), 1);
+    assert_eq!(ids(root)?, before);
+    pack_oracle(root)?;
+    ok(root, &["fsck", "--strict", "--no-dangling"])?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn strict_fsck_accepts_literal_unix_tree_names() -> Result {
+    let temp = fixture("sha1", "files")?.ok_or("files refs")?;
+    let root = temp.path();
+    let dir = root.join(r"C:\literal\directory");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("child"), b"contents")?;
+    git(root, &["add", "-A"])?;
+    git(root, &["commit", "-qm", "literal directory"])?;
+    git(root, &["repack", "-ad"])?;
+    ok(
+        root,
+        &["commit-graph", "write", "--reachable", "--changed-paths"],
+    )?;
+    let args = ["fsck", "--strict", "--no-dangling"];
+    let expected = git(root, &args)?;
+    let actual = ok(root, &args)?;
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+    Ok(())
+}

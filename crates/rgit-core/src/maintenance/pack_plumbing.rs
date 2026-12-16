@@ -1318,7 +1318,7 @@ pub fn verify_pack_file(path: &Path, hash: HashKind) -> Result<Vec<VerifiedRecor
     let pack = path.with_extension("pack");
     let index = path.with_extension("idx");
     let (dir, name) = explicit(&index)?;
-    let raw = store::read_optional(&dir, name, store::odb::PACK_INDEX_LIMIT)?
+    let raw = store::pack::read_index(&dir, name, hash, store::odb::PACK_INDEX_LIMIT)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "pack index"))?;
     Ok(verify_pack(open(&pack)?, raw, hash)?
         .into_iter()
@@ -1653,7 +1653,7 @@ fn read_existing_chain(midx_dir: &Anchor, hash: HashKind) -> Result<ChainSnapsho
     for hex in &hexes {
         let expected = parse_layer_oid(hash, hex)?;
         let name = midx_layer_filename(hex);
-        let data = store::read_optional(midx_dir, &name, remaining)?
+        let data = store::midx::read(midx_dir, &name, hash, remaining)?
             .ok_or(store::Error::Malformed("missing multi-pack-index layer"))?;
         if !data.ends_with(expected.as_bytes()) {
             return Err(store::Error::Checksum("multi-pack-index chain").into());
@@ -1677,7 +1677,7 @@ fn unlink_layer_files(midx_dir: &Anchor, hex: &[u8]) -> Result<(), Error> {
 
 pub(super) fn publish_sidecar_at(dir: &Anchor, name: &[u8], bytes: &[u8]) -> Result<(), Error> {
     let mut lock = LockFile::acquire_at(dir, name)?;
-    if let Some(existing) = store::read_optional(dir, name, store::odb::PACK_INDEX_LIMIT)?
+    if let Some(existing) = store::read_optional(dir, name, bytes.len())?
         && existing == bytes
     {
         return Ok(());
@@ -1857,8 +1857,9 @@ fn count_packs(
             && matches!(files.get(&pack), Some(Kind::File { .. }))
             && matches!(files.get(&index), Some(Kind::File { .. }));
         if valid && ext == b".idx" {
-            let raw = store::read_optional(&dir, &index, store::odb::PACK_INDEX_LIMIT)?
-                .ok_or_else(|| changed("pack index"))?;
+            let raw =
+                store::pack::read_index(&dir, &index, storage.hash, store::odb::PACK_INDEX_LIMIT)?
+                    .ok_or_else(|| changed("pack index"))?;
             let ids = index_ids(storage.hash, raw)?;
             counts.packs += 1;
             counts.packed += ids.len();

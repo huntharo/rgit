@@ -154,7 +154,10 @@ Checkpoints run every K commits and at the last replayed commit. Blame prefers
 a recently changed small text file. Push uses a new branch per checkpoint so
 sibling tips cannot reject each other. Pull starts at the first parent or the
 root itself. Omitted push or fetch prerequisites use untimed Git setup.
-Both integrity checks use C Git `fsck --strict --no-dangling`. Dangling object
+By default both integrity checks use C Git `fsck --strict --no-dangling`.
+With `--native-fsck`, the timed pair compares Git and rgit. C Git also checks
+the rgit repository separately. Its result appears under `git_oracle` in the
+JSON and affects parity, while the totals cover only the pair. Dangling object
 listings from provisional merges are excluded. Any stderr fails the check.
 
 Totals cover paired commands, including integrity checks. Source inspection,

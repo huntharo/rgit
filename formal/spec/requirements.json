@@ -7257,6 +7257,48 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::combined_merge_resolution"
     },
+    "REQ-PARITY-910": {
+      "statement": "Pack index v2 size checks admit up to 16,777,216 objects for SHA-1 and SHA-256, including wide offsets, and reject inconsistent lengths or excessive counts before allocating tables.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/pack.rs::multi_million_index_layout_checks_count_and_wide_offsets"
+    },
+    "REQ-PARITY-911": {
+      "statement": "First-parent Bloom filters match Git across histories exceeding 16 million cumulative tree entries and truncate above 512 changed paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::changed_paths_cross_history_budget_and_match_git_at_truncation"
+    },
+    "REQ-PARITY-912": {
+      "statement": "The changed-path merge rejects truncated, unsorted or duplicate tree entries, including file and directory collisions separated by siblings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/commit_graph/bloom.rs::cursor_rejects_truncated_unsorted_and_duplicate_tree_entries"
+    },
+    "REQ-PARITY-913": {
+      "statement": "Large positional indexes open without loading object tables. An inconsistent file length or incompatible MIDX or bitmap header is refused before allocating the full file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/pack/point.rs::sparse_large_index_checks_lengths_before_reading_tables"
+    },
+    "REQ-PARITY-914": {
+      "statement": "Dense repack preserves objects from overlapping delta packs and loose inputs, with the resulting pack, MIDX and bitmap accepted by Git and native strict fsck.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::dense_repack_keeps_delta_bases_and_loose_objects"
+    },
+    "REQ-PARITY-915": {
+      "statement": "Strict fsck interns repeated link targets while retaining expected kinds and edge order. The link budget counts every edge and rejects overflow before extending the graph.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/fsck.rs::compact_links_keep_kind_conflicts_and_charge_repeated_edges"
+    },
+    "REQ-PARITY-916": {
+      "statement": "On Unix strict fsck and changed-path graph writing accept a literal directory name containing a colon and backslashes, as Git does.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::strict_fsck_accepts_literal_unix_tree_names"
+    },
     "REQ-ANNEAL-965": {
       "statement": "Only the HTTP, HTTPS and SSH tags permit a push. The Git daemon and unknown tags are read-only.",
       "tier": "anneal_mir",

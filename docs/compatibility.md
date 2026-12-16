@@ -2250,8 +2250,14 @@ another worktree's private refs; rgit retains them.
   with full contents or a previously emitted delta base. [Git pack format](https://git-scm.com/docs/gitformat-pack)
   `-a -d` preserves packs marked `.keep` and
   existing cruft packs. If an index already exists at `multi-pack-index`,
-  repack refreshes it. The object database's existing object, pack-count and
-  metadata read limits apply.
+  repack refreshes it. Pack and MIDX tables support up to 16,777,216
+  objects. The file budget accommodates SHA-256 names, 64-bit offsets and
+  reverse order. Forward indexes share a 2 GiB catalog budget. Large files
+  undergo header and length checks before the reader allocates their tables.
+  Bitmaps are capped at 256 MiB including optional name hashes and trailers.
+  Full pack verification in `fsck` stores four-byte references to distinct
+  targets and allows up to 256 million links. The smaller 67,108,864-link
+  budget still applies to name retention and the loose-object walk.
 - `repack -b` writes a v1 reachability bitmap for a complete pack. With
   `--write-midx` or an existing MIDX, it writes a bitmap for the new MIDX.
   `multi-pack-index write --bitmap` writes the same MIDX bitmap for the
@@ -2343,7 +2349,11 @@ another worktree's private refs; rgit retains them.
   the maintenance write boundary. Maintenance reads borrowed objects through
   alternates but never writes into an alternate store. Reachability bitmaps
   are not written while a pack borrows from alternates. Commit-graph
-  operations skip shallow repositories. Writes refuse grafts, replacement
+  operations skip shallow repositories. For changed paths, each commit is
+  compared to its first parent. More than 512 distinct paths including
+  directory prefixes produce an all-positive Bloom filter. Each comparison
+  allows up to 16 million tree rows and 64 MiB of changed path bytes.
+  Writes refuse grafts, replacement
   refs and timestamps outside the format's unsigned 34-bit range.
   `merge-base` and `rev-list` derive ancestry from commit parents. Ancestor
   checks (`merge-base --is-ancestor` and library callers) prune commits
