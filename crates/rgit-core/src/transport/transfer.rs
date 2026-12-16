@@ -2517,16 +2517,8 @@ fn receive(
                 wants: &wants,
                 ancestry: None,
             };
-            match super::quarantine::validate_objects(
-                repo.object_hash(),
-                &validation,
-                &BTreeMap::new(),
-                &mut Vec::new(),
-                cancel,
-            ) {
-                Ok(()) => wants.clear(),
-                Err(Error::Store(e)) if matches!(*e, crate::store::Error::MissingObject(_)) => {}
-                Err(e) => return Err(e),
+            if super::quarantine::destination_complete(repo.object_hash(), &validation, cancel)? {
+                wants.clear();
             }
         }
     }
