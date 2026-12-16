@@ -175,6 +175,26 @@ pub enum Node {
     },
 }
 
+impl Node {
+    fn uses(&self, needs: fn(&Field) -> bool) -> bool {
+        match self {
+            Self::Literal(_) => false,
+            Self::Atom(atom) => needs(&atom.field),
+            Self::If {
+                test,
+                then,
+                otherwise,
+                ..
+            } => test
+                .iter()
+                .chain(then)
+                .chain(otherwise)
+                .any(|node| node.uses(needs)),
+            Self::Align { body, .. } => body.iter().any(|node| node.uses(needs)),
+        }
+    }
+}
+
 /// A parsed `--format` string.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Format {
@@ -810,6 +830,7 @@ pub struct RefQuery<'a> {
 }
 
 struct Candidate {
+    peeled: Option<ObjectId>,
     name: Vec<u8>,
     /// Text substituted for every name atom (the detached HEAD row).
     label: Option<Vec<u8>>,
@@ -825,6 +846,8 @@ struct Loaded {
 struct Context<'r> {
     repo: &'r Repository,
     objects: InspectionObjects,
+    headers: HashMap<ObjectId, (ObjectKind, u64)>,
+    peels: HashMap<ObjectId, ObjectId>,
     names: BTreeSet<Vec<u8>>,
     strict: bool,
     head: Option<Vec<u8>>,
@@ -1024,10 +1047,12 @@ impl Repository {
         object: crate::signing::SignedObject,
     ) -> Result<Vec<u8>, Error> {
         let candidate = Candidate {
+            peeled: None,
             name: name.to_vec(),
             label: None,
             id: object.id,
         };
+        let header = (object.kind, object.data.len() as u64);
         let mut loaded = RowObjects {
             direct: Some(Loaded {
                 kind: object.kind,
@@ -1036,6 +1061,8 @@ impl Repository {
             peeled: None,
         };
         let mut context = Context {
+            headers: HashMap::from([(candidate.id, header)]),
+            peels: HashMap::new(),
             repo: self,
             objects: InspectionObjects::new(self, &self.common_anchor()?)?,
             names: BTreeSet::new(),
@@ -1080,6 +1107,7 @@ impl Repository {
                     .any(|pattern| wild(pattern, b"HEAD", query.ignore_case, false));
             if matched {
                 result.push(Candidate {
+                    peeled: None,
                     name: b"HEAD".to_vec(),
                     label: Some(self.detached_branch_label(head.into())?),
                     id: head.into(),
@@ -1157,6 +1185,7 @@ impl Repository {
             };
             if matched {
                 result.push(Candidate {
+                    peeled: reference.peeled.map(Into::into),
                     name: reference.name,
                     label: None,
                     id: reference.oid.into(),
@@ -1202,13 +1231,34 @@ impl Repository {
         } else {
             self.inner.references()?
         };
-        let names = references
-            .iter()
-            .map(|reference| reference.name.clone())
-            .collect();
+        // Only shortening needs all names, and only tracking needs the
+        // original ref snapshot while rendering. Avoid retaining two copies
+        // of every packed ref alongside the metadata cache in plain listings.
+        let uses = |needs: fn(&Field) -> bool| {
+            query.sort.iter().any(|key| needs(&key.atom.field))
+                || query.format.nodes.iter().any(|node| node.uses(needs))
+        };
+        let tracking = uses(|f| matches!(f, Field::Upstream(_) | Field::Push(_)));
+        let names = if uses(|f| {
+            matches!(
+                f,
+                Field::RefName(Name::Short)
+                    | Field::Symref(Name::Short)
+                    | Field::Upstream(Tracking::Name(Name::Short))
+                    | Field::Push(Tracking::Name(Name::Short))
+            )
+        }) {
+            references
+                .iter()
+                .map(|reference| reference.name.clone())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         let mut candidates = self.ref_candidates(query, references)?;
         let common = self.common_anchor()?;
         let mut objects = InspectionObjects::new(self, &common)?;
+        let mut headers = HashMap::new();
         let hash = self.object_hash();
 
         if !query.points_at.is_empty() {
@@ -1225,10 +1275,11 @@ impl Repository {
                     if hit {
                         break;
                     }
-                    let (kind, data) = objects.read(id)?;
-                    if kind != ObjectKind::Tag {
+                    if cached_header(&mut objects, &mut headers, id)?.0 != ObjectKind::Tag {
                         break;
                     }
+                    // --points-at also matches intermediate tags.
+                    let (_, data) = objects.read(id)?;
                     id = object_link(&data, b"object ", hash)?;
                     hit = targets.contains(&id);
                 }
@@ -1250,13 +1301,22 @@ impl Repository {
                 let mut id = candidate.id;
                 let mut commit = None;
                 for _ in 0..64 {
-                    let (kind, data) = objects.read(id)?;
-                    match kind {
+                    match cached_header(&mut objects, &mut headers, id)?.0 {
                         ObjectKind::Commit => {
                             commit = Some(id);
                             break;
                         }
-                        ObjectKind::Tag => id = object_link(&data, b"object ", hash)?,
+                        ObjectKind::Tag => {
+                            if id == candidate.id
+                                && let Some(peeled) = candidate.peeled
+                                && !objects.has_replacements()
+                            {
+                                id = peeled;
+                            } else {
+                                let (_, data) = objects.read(id)?;
+                                id = object_link(&data, b"object ", hash)?;
+                            }
+                        }
                         _ => break,
                     }
                 }
@@ -1341,13 +1401,15 @@ impl Repository {
             symrefs = refs.symbolic_targets(candidates.iter().map(|c| c.name.as_slice()))?;
         }
         let mut context = Context {
+            headers,
+            peels: HashMap::new(),
             repo: self,
             objects,
             names,
             strict,
             head: self.inner.head_in(&refs)?.0,
             symrefs,
-            refs: Some(refs),
+            refs: tracking.then_some(refs),
             abbreviations: None,
             trailer_config,
             ahead_behind: HashMap::new(),
@@ -1415,6 +1477,34 @@ impl Repository {
                 .then_with(|| left.candidate.name.cmp(&right.candidate.name))
         });
         let limit = query.count.filter(|&n| n != 0).unwrap_or(usize::MAX);
+        // Batch unconditional metadata in OID order so neighboring lookups
+        // reuse positional index pages. Never look past --count or speculate
+        // on conditional atoms.
+        if rows.len().min(limit) >= 1024
+            && query.format.nodes.iter().any(|node| {
+                matches!(
+                    node,
+                    Node::Atom(Atom {
+                        deref: false,
+                        field: Field::ObjectType | Field::ObjectSize { .. }
+                    })
+                )
+            })
+        {
+            let mut ids: Vec<_> = rows
+                .iter()
+                .take(limit)
+                .map(|row| row.candidate.id)
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            context
+                .headers
+                .reserve(ids.len().saturating_sub(context.headers.len()));
+            for id in ids {
+                context.metadata(id)?;
+            }
+        }
         let mut output = Vec::new();
         for row in rows.into_iter().take(limit) {
             let mut loaded = RowObjects::default();
@@ -1459,7 +1549,53 @@ struct RowObjects {
     peeled: Option<Option<(ObjectId, Loaded)>>,
 }
 
+fn cached_header(
+    objects: &mut InspectionObjects,
+    headers: &mut HashMap<ObjectId, (ObjectKind, u64)>,
+    id: ObjectId,
+) -> Result<(ObjectKind, u64), Error> {
+    use std::collections::hash_map::Entry;
+    match headers.entry(id) {
+        Entry::Occupied(entry) => Ok(*entry.get()),
+        Entry::Vacant(entry) => Ok(*entry.insert(objects.header(id)?)),
+    }
+}
+
 impl Context<'_> {
+    fn metadata(&mut self, id: ObjectId) -> Result<(ObjectKind, u64), Error> {
+        cached_header(&mut self.objects, &mut self.headers, id)
+    }
+
+    fn peeled_id(
+        &mut self,
+        candidate: &Candidate,
+        row: &mut RowObjects,
+    ) -> Result<Option<ObjectId>, Error> {
+        if let Some(&id) = self.peels.get(&candidate.id) {
+            return Ok(Some(id));
+        }
+        if self.metadata(candidate.id)?.0 != ObjectKind::Tag {
+            return Ok(None);
+        }
+        // A replacement at any intermediate tag invalidates the stored peel.
+        if let Some(id) = candidate.peeled
+            && !self.objects.has_replacements()
+        {
+            return Ok(Some(id));
+        }
+        let hash = self.repo.object_hash();
+        let mut id = object_link(&self.direct(candidate, row)?.data, b"object ", hash)?;
+        for _ in 0..64 {
+            if self.metadata(id)?.0 != ObjectKind::Tag {
+                self.peels.insert(candidate.id, id);
+                return Ok(Some(id));
+            }
+            let (_, data) = self.objects.read(id)?;
+            id = object_link(&data, b"object ", hash)?;
+        }
+        Err(Error::PeelLimit)
+    }
+
     fn direct<'a>(
         &mut self,
         candidate: &Candidate,
@@ -1467,6 +1603,7 @@ impl Context<'_> {
     ) -> Result<&'a Loaded, Error> {
         if row.direct.is_none() {
             let (kind, data) = self.objects.read(candidate.id)?;
+            self.headers.insert(candidate.id, (kind, data.len() as u64));
             row.direct = Some(Loaded { kind, data });
         }
         row.direct
@@ -1480,25 +1617,12 @@ impl Context<'_> {
         row: &'a mut RowObjects,
     ) -> Result<Option<(&'a Loaded, ObjectId)>, Error> {
         if row.peeled.is_none() {
-            let direct = self.direct(candidate, row)?;
-            let hash = self.repo.object_hash();
-            let value = if direct.kind == ObjectKind::Tag {
-                let mut id = object_link(&direct.data, b"object ", hash)?;
-                let mut loaded = None;
-                for _ in 0..64 {
-                    let (kind, data) = self.objects.read(id)?;
-                    if kind == ObjectKind::Tag {
-                        id = object_link(&data, b"object ", hash)?;
-                        continue;
-                    }
-                    loaded = Some((id, Loaded { kind, data }));
-                    break;
-                }
-                Some(loaded.ok_or(Error::PeelLimit)?)
+            row.peeled = Some(if let Some(id) = self.peeled_id(candidate, row)? {
+                let (kind, data) = self.objects.read(id)?;
+                Some((id, Loaded { kind, data }))
             } else {
                 None
-            };
-            row.peeled = Some(value);
+            });
         }
         Ok(row
             .peeled
@@ -1738,13 +1862,35 @@ impl Context<'_> {
         row: &mut RowObjects,
     ) -> Result<Vec<u8>, Error> {
         match &atom.field {
-            Field::ObjectName(abbrev) if !atom.deref => return self.id_text(candidate.id, *abbrev),
-            Field::ObjectType if !atom.deref => {
-                let kind = match row.direct.as_ref() {
-                    Some(object) => object.kind,
-                    None => self.objects.kind(candidate.id)?,
+            Field::ObjectName(_)
+            | Field::ObjectType
+            | Field::ObjectSize { .. }
+            | Field::Raw { size: true } => {
+                let id = if atom.deref {
+                    let Some(id) = self.peeled_id(candidate, row)? else {
+                        return Ok(Vec::new());
+                    };
+                    id
+                } else {
+                    candidate.id
                 };
-                return Ok(kind.as_str().as_bytes().to_vec());
+                if let Field::ObjectName(abbrev) = &atom.field {
+                    return self.id_text(id, *abbrev);
+                }
+                let (kind, size) = match &row.direct {
+                    Some(object) if !atom.deref => (object.kind, object.data.len() as u64),
+                    _ => self.metadata(id)?,
+                };
+                return Ok(match atom.field {
+                    Field::ObjectType => kind.as_str().as_bytes().to_vec(),
+                    Field::ObjectSize { disk: true } => self
+                        .objects
+                        .disk_size(id)?
+                        .unwrap_or_default()
+                        .to_string()
+                        .into_bytes(),
+                    _ => size.to_string().into_bytes(),
+                });
             }
             Field::RefName(style) => {
                 let mut value = match &candidate.label {
@@ -1847,27 +1993,17 @@ impl Context<'_> {
             _ => {}
         }
         let hash = self.repo.object_hash();
-        let (id, kind, data) = if atom.deref {
+        let (kind, data) = if atom.deref {
             match self.peeled(candidate, row)? {
-                Some((loaded, id)) => (id, loaded.kind, loaded.data.clone()),
+                Some((loaded, _)) => (loaded.kind, loaded.data.clone()),
                 None => return Ok(Vec::new()),
             }
         } else {
             let loaded = self.direct(candidate, row)?;
-            (candidate.id, loaded.kind, loaded.data.clone())
+            (loaded.kind, loaded.data.clone())
         };
         Ok(match &atom.field {
-            Field::ObjectName(abbrev) => self.id_text(id, *abbrev)?,
-            Field::ObjectType => kind.as_str().as_bytes().to_vec(),
-            Field::ObjectSize { disk: false } => data.len().to_string().into_bytes(),
-            Field::ObjectSize { disk: true } => self
-                .objects
-                .disk_size(id)?
-                .unwrap_or_default()
-                .to_string()
-                .into_bytes(),
             Field::Raw { size: false } => data,
-            Field::Raw { size: true } => data.len().to_string().into_bytes(),
             Field::Tree(abbrev) => {
                 if kind != ObjectKind::Commit {
                     return Ok(Vec::new());
@@ -2013,7 +2149,11 @@ impl Context<'_> {
                 };
                 trailers::display(contents, &self.trailer_config, display)
             }
-            Field::RefName(_)
+            Field::ObjectName(_)
+            | Field::ObjectType
+            | Field::ObjectSize { .. }
+            | Field::Raw { size: true }
+            | Field::RefName(_)
             | Field::Symref(_)
             | Field::Head
             | Field::WorktreePath

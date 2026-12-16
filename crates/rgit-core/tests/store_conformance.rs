@@ -463,7 +463,9 @@ fn loose_objects_files_refs_and_peeling() -> Result {
             (blob, ObjectKind::Blob, "blob"),
             (tag, ObjectKind::Tag, "tag"),
         ] {
-            let object = repo.object_database()?.read(id)?;
+            let db = repo.object_database()?;
+            let object = db.read(id)?;
+            assert_eq!(db.read_header(id)?, (kind, object.data.len() as u64));
             assert_eq!(object.kind, kind);
             assert_eq!(object.data, fixture.git(&["cat-file", name, &hex(id)?])?);
         }
@@ -614,8 +616,13 @@ fn git_gc_and_midx_with_both_delta_kinds_and_large_index_offsets() -> Result {
             ])?;
             repo.git(&["multi-pack-index", "verify"])?;
             assert!(repo.pack_dir().join("multi-pack-index").is_file());
+            let mut session = db.open_session();
             for &id in &ids {
                 let actual = db.read(id)?;
+                assert_eq!(
+                    session.read_header(id)?,
+                    (actual.kind, actual.data.len() as u64)
+                );
                 assert_eq!(actual.kind, ObjectKind::Blob);
                 assert_eq!(actual.data, repo.git(&["cat-file", "blob", &hex(id)?])?);
             }

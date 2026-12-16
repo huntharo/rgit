@@ -811,6 +811,7 @@ fn pack_window_delta_cache_and_bloom_preserve_corruption_and_c_git_parity() -> R
             let db = StoreRepository::discover(root)?.object_database()?;
             let mut session = db.open_session();
             for (hex, oid, kind, expected) in &expected_objects {
+                assert_eq!(session.read_header(*oid)?, (*kind, expected.len() as u64));
                 let obj = session.read(*oid)?;
                 assert_eq!(obj.kind, *kind, "{hash_name}: kind mismatch for {hex}");
                 assert_eq!(

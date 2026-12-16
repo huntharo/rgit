@@ -17,6 +17,7 @@ use super::sharing::Sharing;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rgit_kernel::oid::{self, HashKind, ObjectHeader};
@@ -570,10 +571,10 @@ fn install_loose(
     Ok(id)
 }
 
-/// One lazy, anchored session per preflight or add worker. Avoid opening
-/// alternates at all on the common all-loose/header-only path.
+/// One lazy, anchored session per preflight or add worker. Loose-file
+/// workers can borrow the database without opening more pack catalogs.
 #[derive(Default)]
-pub(super) struct WriteReader(Option<Box<ReadSession<ObjectDatabase>>>);
+pub(super) struct WriteReader(Option<Box<ReadSession<Arc<ObjectDatabase>>>>);
 
 impl WriteReader {
     pub(super) fn install(
@@ -599,14 +600,31 @@ impl WriteReader {
         common: &Anchor,
         id: ObjectId,
     ) -> Result<(crate::store::odb::Object, bool), Error> {
-        let reader = match &mut self.0 {
+        Ok(self
+            .session(common, id.kind())?
+            .read_with_origin(id.oid())?)
+    }
+
+    pub(super) fn session(
+        &mut self,
+        common: &Anchor,
+        hash: HashKind,
+    ) -> Result<&mut ReadSession<Arc<ObjectDatabase>>, Error> {
+        Ok(match &mut self.0 {
             Some(reader) => reader,
-            slot => slot.insert(Box::new(ReadSession::new(ObjectDatabase::open(
-                common,
-                id.kind(),
-            )?))),
-        };
-        Ok(reader.read_with_origin(id.oid())?)
+            slot => slot.insert(Box::new(ReadSession::new(Arc::new(ObjectDatabase::open(
+                common, hash,
+            )?)))),
+        })
+    }
+
+    pub(super) fn read_header(
+        &mut self,
+        common: &Anchor,
+        id: ObjectId,
+    ) -> Result<(ObjectKind, u64), Error> {
+        let (kind, size) = self.session(common, id.kind())?.read_header(id.oid())?;
+        Ok((kind.into(), size))
     }
 
     pub(super) fn present(&mut self, common: &Anchor, id: ObjectId) -> Result<bool, Error> {
@@ -825,7 +843,7 @@ impl LooseReader {
 }
 
 /// Kind and size of the loose copy of `id`, from its header only.
-pub(super) fn loose_header(
+pub(crate) fn loose_header(
     objects: &Anchor,
     id: &ObjectId,
 ) -> Result<Option<(ObjectKind, u64)>, Error> {

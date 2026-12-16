@@ -75,6 +75,7 @@ mod fsmonitor;
 mod g1_local;
 mod gdat_midx_bitmap_fsck;
 mod graph;
+mod header_lookup_scaling;
 mod history;
 mod history_diff_ergonomics;
 mod history_search_autosquash;

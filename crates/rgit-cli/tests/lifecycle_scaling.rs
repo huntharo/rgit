@@ -370,13 +370,24 @@ fn incremental_write_and_transfer_budgets() -> Result {
         assert_eq!(counts["add"].add_candidates, n);
         assert_eq!(counts["commit"].tree_builds, 2);
         assert_eq!(counts["commit"].tree_writes, 2);
-        assert!(counts["commit"].odb_blob_reads >= n - 1);
+        let commit = counts["commit"];
+        assert_eq!(commit.header_lookups, n, "{commit:?}");
+        assert_eq!(commit.odb_blob_reads, 0, "{commit:?}");
+        assert_eq!(commit.loose_header_probes, 1, "{commit:?}");
+        assert!(
+            commit.pack_headers >= n - 1 && commit.pack_headers <= n * 2,
+            "{commit:?}"
+        );
         assert!(counts["merge"].odb_tree_reads <= dirs + 12, "{counts:?}");
         assert_eq!(counts["merge"].tree_builds, 2);
         assert!(counts["merge"].tree_writes <= 2, "{counts:?}");
         assert!(counts["push"].odb_tree_reads <= dirs + 10, "{counts:?}");
         for (key, c) in counts {
-            let work = c.object_reads + c.pack_record_reads + c.add_candidates + c.tree_builds;
+            let work = c.object_reads
+                + c.pack_record_reads
+                + c.pack_headers
+                + c.add_candidates
+                + c.tree_builds;
             eprintln!("{key} {dirs} directories, {work} operations {c:?}");
             assert!(work > 0 && work <= n * 10 + 128, "{key} {c:?}");
             assert!(c.odb_opens < 40 && c.pack_catalog_opens < 32, "{key} {c:?}");
