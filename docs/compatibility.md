@@ -150,6 +150,18 @@ for complete repositories before fetching. It checks affected paths again
 against the fetched tree. Unrelated attribute rules do not require running a driver.
 A projected file requiring unsupported conversion still blocks checkout.
 
+### Staging and initial local push (PWR-851)
+
+When the index has a cache tree, `add` keeps directory IDs it can reproduce
+from the updated entries. A changed directory can have an invalid parent
+and valid children. `commit` still checks each distinct staged blob header
+and derives tree IDs from the staged entries before publishing objects.
+
+A local push may select a delta without its original packed base. Private
+staging can write the first selected object in full and reuse subsequent
+deltas against that object. The receiver checks object IDs, types, limits
+and connectivity before publishing the pack.
+
 ### Reusing unchanged trees (PWR-830)
 
 Branch checkout and merge can reconstruct directory IDs from stage-zero

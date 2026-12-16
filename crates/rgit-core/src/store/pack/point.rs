@@ -135,13 +135,31 @@ impl PointIndex {
             let page = estimate - estimate % rows;
             let start = page.max(lo);
             let end = (page + rows).min(hi);
-            if self.id(start)?.as_bytes() >= bytes {
+            // The entire estimated interval is in one page. Compare
+            // native hash bytes there without re-probing the page cache
+            // or constructing an OID at each binary search step.
+            self.record(START, self.count(), width, start)?;
+            let data = &self.pages[0].1;
+            let at = |row: usize| {
+                let offset = (row - page) * width;
+                &data[offset..offset + width]
+            };
+            if at(start) >= bytes {
                 hi = start;
-            } else if self.id(end - 1)?.as_bytes() < bytes {
+            } else if at(end - 1) < bytes {
                 lo = end;
             } else {
-                lo = start;
-                hi = end;
+                lo = start + 1;
+                hi = end - 1;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if at(mid) < bytes {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                return Ok(lo);
             }
         }
         while lo < hi {

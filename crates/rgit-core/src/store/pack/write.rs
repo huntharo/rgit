@@ -182,6 +182,13 @@ impl<W: Write> PackWriter<W> {
         Ok(())
     }
 
+    /// Immediately emit an authenticated full object as the new base of
+    /// a selected suffix of a delta chain. No external base enters the pack.
+    pub(in crate::store) fn write_base(&mut self, id: Oid, object: &Object) -> Result<(), Error> {
+        let record = self.full_record(object)?;
+        self.write_record(id, &record)
+    }
+
     pub(in crate::store) fn reuse_record(
         &mut self,
         id: Oid,
@@ -260,7 +267,7 @@ impl<W: Write> PackWriter<W> {
         Ok(())
     }
 
-    fn record(&mut self, id: Oid, object: Object) -> Result<(), Error> {
+    fn full_record(&mut self, object: &Object) -> Result<Vec<u8>, Error> {
         crate::store::count_work(|work| work.packed_objects += 1);
         let mut record = Vec::new();
         full_object_header(&mut record, object.kind, object.data.len());
@@ -272,6 +279,11 @@ impl<W: Write> PackWriter<W> {
             &mut self.compressor,
             &mut self.scratch,
         )?;
+        Ok(record)
+    }
+
+    fn record(&mut self, id: Oid, object: Object) -> Result<(), Error> {
+        let mut record = self.full_record(&object)?;
         let mut depth = 0;
         let bases = &mut self.bases[kind_order(object.kind)];
         if self.delta && (BLOCK * 2..=MAX_DELTA_INPUT).contains(&object.data.len()) {

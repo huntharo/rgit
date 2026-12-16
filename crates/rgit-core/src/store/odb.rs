@@ -770,6 +770,8 @@ impl Resolved {
 /// Enforces both a strict total-byte cap (`DELTA_CACHE_MAX_BYTES`) and an entry
 /// count cap (`DELTA_CACHE_MAX_ENTRIES`) so peak RSS stays bounded.
 struct DeltaBaseCache {
+    // Only bulk walks retain enough bases to justify an eviction index.
+    recency: Option<BTreeMap<u64, (usize, u64)>>,
     entries: HashMap<(usize, u64), (Resolved, u64)>,
     bytes: usize,
     clock: u64,
@@ -780,6 +782,7 @@ struct DeltaBaseCache {
 impl Default for DeltaBaseCache {
     fn default() -> Self {
         Self {
+            recency: None,
             entries: HashMap::new(),
             bytes: 0,
             clock: 0,
@@ -793,6 +796,7 @@ impl DeltaBaseCache {
     #[cfg(test)]
     fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
         Self {
+            recency: None,
             entries: HashMap::new(),
             bytes: 0,
             clock: 0,
@@ -804,6 +808,10 @@ impl DeltaBaseCache {
     fn get(&mut self, key: (usize, u64)) -> Option<Resolved> {
         if let Some((resolved, last_used)) = self.entries.get_mut(&key) {
             self.clock = self.clock.wrapping_add(1);
+            if let Some(order) = &mut self.recency {
+                order.remove(last_used);
+                order.insert(self.clock, key);
+            }
             *last_used = self.clock;
             bump_delta_cache_hit();
             Some(resolved.clone())
@@ -820,6 +828,10 @@ impl DeltaBaseCache {
         }
         if let Some((existing, last_used)) = self.entries.get_mut(&key) {
             self.clock = self.clock.wrapping_add(1);
+            if let Some(order) = &mut self.recency {
+                order.remove(last_used);
+                order.insert(self.clock, key);
+            }
             *last_used = self.clock;
             if existing.verified_oid.is_none() && value.verified_oid.is_some() {
                 existing.verified_oid = value.verified_oid;
@@ -827,12 +839,15 @@ impl DeltaBaseCache {
             return;
         }
         while self.bytes + len > self.max_bytes || self.entries.len() >= self.max_entries {
-            let Some(&evict_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, last_used))| *last_used)
-                .map(|(k, _)| k)
-            else {
+            let oldest = match &mut self.recency {
+                Some(order) => order.pop_first().map(|(_, key)| key),
+                None => self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (_, last_used))| *last_used)
+                    .map(|(&k, _)| k),
+            };
+            let Some(evict_key) = oldest else {
                 return;
             };
             if let Some((old, _)) = self.entries.remove(&evict_key) {
@@ -841,6 +856,9 @@ impl DeltaBaseCache {
             }
         }
         self.clock = self.clock.wrapping_add(1);
+        if let Some(order) = &mut self.recency {
+            order.insert(self.clock, key);
+        }
         self.entries.insert(key, (value.clone(), self.clock));
         self.bytes += len;
     }
@@ -1794,11 +1812,31 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         self.copy_selected::<_, crate::Error>(selected, writer, true, CopyChecks::Inventory)
     }
 
+    /// Reuse the full indexes needed for record copying during a large
+    /// reachability walk, avoiding random positional reads for every edge.
+    pub(crate) fn prepare_bulk_transfer(&mut self) -> Result<(), Error> {
+        self.with_catalog(|_, catalog| {
+            if let Some(catalog) = catalog {
+                // History revisits related directory deltas after walking
+                // unrelated subtrees. Keep bases across those visits, with
+                // independent byte and row caps and logarithmic eviction.
+                catalog.delta_cache = DeltaBaseCache {
+                    recency: Some(BTreeMap::new()),
+                    max_bytes: 96 * 1024 * 1024,
+                    max_entries: 65_536,
+                    ..Default::default()
+                };
+            }
+            Ok(())
+        })
+    }
+
     /// Plan in physical order before emitting anything, so a disappearing
     /// pack can restart catalog discovery without duplicating output. MIDX
     /// offsets alone cannot establish a CRC or an exact record boundary.
     fn reuse_plan(&mut self, selected: &BTreeSet<Oid>) -> Result<Vec<(usize, u64)>, Error> {
         let shards = self.shards();
+        let mut loose = LooseShardBloomCache::new();
         self.with_catalog(|db, catalog| {
             let mut plan = Vec::new();
             let Some(catalog) = catalog else {
@@ -1807,16 +1845,29 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if !db.replacements.is_empty() || catalog.slots.is_empty() {
                 return Ok(plan);
             }
+            if catalog.delta_cache.recency.is_some() {
+                // The physical copy no longer needs the walk's bases.
+                catalog.delta_cache = DeltaBaseCache::default();
+                for slot in &mut catalog.slots {
+                    if let Some(pack) = &mut slot.pack {
+                        pack.sequential_reads();
+                    }
+                }
+            }
             for &id in selected {
-                if !catalog.verified
-                    && shards.contains(id)
-                    && db
-                        .objects
-                        .lstat(&loose_path(id)?)
-                        .map_err(Error::from)?
-                        .is_some()
-                {
-                    continue;
+                if !catalog.verified && shards.contains(id) {
+                    // Fresh negative filters per plan. Unreadable or
+                    // oversized shards and all positives still use lstat.
+                    loose.populate_on_miss(&db.objects, id);
+                    if loose.may_contain(id)
+                        && db
+                            .objects
+                            .lstat(&loose_path(id)?)
+                            .map_err(Error::from)?
+                            .is_some()
+                    {
+                        continue;
+                    }
                 }
                 if let Some((slot, entry)) = catalog.lookup(id)?
                     && catalog.index(slot)?.is_some()
@@ -1910,6 +1961,25 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 let Some(&(base_slot, depth)) = reused.get(&base) else {
                     if selected.contains(&base) {
                         pending.entry(base).or_default().push((slot, offset));
+                    } else if matches!(checks, CopyChecks::Quarantine(_)) {
+                        // A branch cut can exclude a physical base but keep
+                        // many of its descendants. Reconstruct only the first
+                        // selected object, then reuse the compressed suffix.
+                        let resolved = Self::resolve_entry(
+                            Some(self.db.borrow()),
+                            catalog,
+                            slot,
+                            entry,
+                            BaseCache::Session,
+                            Some(&record),
+                            self.object_limit,
+                        )
+                        .map_err(Error::from)?;
+                        writer.write_base(id, &resolved.object)?;
+                        reused.insert(id, (slot, 0));
+                        if let Some(waiting) = pending.remove(&id) {
+                            plan.extend(waiting);
+                        }
                     }
                     continue;
                 };
@@ -2950,7 +3020,12 @@ impl Catalog {
                 slot.point.as_deref(),
             );
             slot.pack = Some(match pack {
-                Ok(pack) => pack,
+                Ok(mut pack) => {
+                    if self.delta_cache.recency.is_some() {
+                        pack.scattered_reads();
+                    }
+                    pack
+                }
                 Err(Error::Filesystem(crate::Error::Io(error)))
                     if error.kind() == std::io::ErrorKind::NotFound =>
                 {
@@ -3080,6 +3155,57 @@ mod tests {
     fn record(mut header: Vec<u8>, data: &[u8]) -> Result<Vec<u8>, crate::Error> {
         crate::write::object::compress_at(&mut header, &[], data, 1)?;
         Ok(header)
+    }
+
+    #[test]
+    fn selected_delta_suffix_reencodes_only_its_cut_base() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            for n in [10, 100] {
+                let root = tempfile::tempdir()?;
+                let id = |byte| loose::object_id(hash, ObjectKind::Blob, &[byte]);
+                let delta = |base: Oid, byte| {
+                    let mut header = vec![0x74];
+                    header.extend_from_slice(base.as_bytes());
+                    record(header, &[1, 1, 1, byte])
+                };
+                let mut rows = vec![
+                    (id(0)?, record(vec![0x31], &[0])?),
+                    (id(1)?, delta(id(0)?, 1)?),
+                ];
+                for byte in 2..=n + 1 {
+                    rows.push((id(byte)?, delta(id(1)?, byte)?));
+                }
+                let db = header_fixture(root.path(), hash, &rows)?;
+                let mut session = ReadSession::new(&db);
+                let selected = rows[1..].iter().map(|row| row.0).collect::<BTreeSet<_>>();
+                let file = std::fs::File::create(root.path().join("pack"))?;
+                let stream = pack::PackStream::start(file, hash, selected.len())?;
+                let mut writer = pack::write::PackWriter::new(stream, u64::MAX);
+                super::super::reset_hotpath_counters();
+                let copied =
+                    session.stage_selected(&selected, &mut writer, || Ok::<_, crate::Error>(()))?;
+                let (stream, _, entries) = writer.finish()?;
+                let digest = stream.finish()?;
+                assert_eq!(copied, selected);
+                assert_eq!(super::super::hotpath_counters().packed_objects, 1);
+                let index = pack::transfer::encode_index(digest, &entries)?;
+                let anchor = Anchor::open(root.path(), crate::fsx::Root::CommonDir)?;
+                let mut received = BTreeSet::new();
+                ReadSession::<&ObjectDatabase>::inspect_indexed_pack(
+                    &anchor,
+                    hash,
+                    index,
+                    |oid, object| {
+                        assert_eq!(oid, id(object.data[0])?);
+                        received.insert(oid);
+                        Ok::<_, Error>(())
+                    },
+                )?;
+                assert_eq!(received, selected);
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -3542,39 +3668,48 @@ mod tests {
 
     #[test]
     fn delta_base_cache_enforces_lru_byte_and_entry_caps() {
-        reset_odb_perf_counters();
-        let mut cache = DeltaBaseCache::with_limits(1024, 3);
-        let make = |byte: u8, len: usize| {
-            Resolved::from_verified(
-                Object {
-                    kind: ObjectKind::Blob,
-                    data: vec![byte; len],
-                },
-                None,
-            )
-        };
-        cache.insert((0, 10), &make(1, 300));
-        cache.insert((0, 20), &make(2, 300));
-        cache.insert((0, 30), &make(3, 300));
-        assert_eq!(cache.bytes, 900);
-        assert_eq!(cache.entries.len(), 3);
+        for indexed in [false, true] {
+            reset_odb_perf_counters();
+            let mut cache = DeltaBaseCache::with_limits(1024, 3);
+            cache.recency = indexed.then(BTreeMap::new);
+            let make = |byte: u8, len: usize| {
+                Resolved::from_verified(
+                    Object {
+                        kind: ObjectKind::Blob,
+                        data: vec![byte; len],
+                    },
+                    None,
+                )
+            };
+            cache.insert((0, 10), &make(1, 300));
+            cache.insert((0, 20), &make(2, 300));
+            cache.insert((0, 30), &make(3, 300));
+            assert_eq!(cache.bytes, 900);
+            assert_eq!(cache.entries.len(), 3);
 
-        // Touch (0, 10) so (0, 20) becomes LRU.
-        assert!(cache.get((0, 10)).is_some());
-        // Inserting 300 bytes exceeds both byte cap (1200 > 1024) and entry cap (3).
-        cache.insert((0, 40), &make(4, 300));
-        assert!(cache.bytes <= 1024);
-        assert!(cache.entries.len() <= 3);
-        assert!(cache.entries.contains_key(&(0, 10)));
-        assert!(!cache.entries.contains_key(&(0, 20)));
-        assert!(cache.entries.contains_key(&(0, 40)));
+            // Touch (0, 10) so (0, 20) becomes LRU.
+            assert!(cache.get((0, 10)).is_some());
+            // Inserting 300 bytes exceeds both byte cap (1200 > 1024) and entry cap (3).
+            cache.insert((0, 40), &make(4, 300));
+            assert!(cache.bytes <= 1024);
+            assert!(cache.entries.len() <= 3);
+            assert!(cache.entries.contains_key(&(0, 10)));
+            assert!(!cache.entries.contains_key(&(0, 20)));
+            assert!(cache.entries.contains_key(&(0, 40)));
 
-        // Oversized entry (> max_bytes) is rejected without evicting existing entries.
-        let before = cache.bytes;
-        cache.insert((0, 50), &make(5, 2048));
-        assert_eq!(cache.bytes, before);
-        assert!(!cache.entries.contains_key(&(0, 50)));
-        assert!(odb_perf_counters().delta_cache_evictions >= 1);
+            // Oversized entry (> max_bytes) is rejected without evicting existing entries.
+            let before = cache.bytes;
+            cache.insert((0, 50), &make(5, 2048));
+            assert_eq!(cache.bytes, before);
+            assert!(!cache.entries.contains_key(&(0, 50)));
+            assert!(odb_perf_counters().delta_cache_evictions >= 1);
+            if let Some(order) = &cache.recency {
+                assert_eq!(order.len(), cache.entries.len());
+                for (key, (_, clock)) in &cache.entries {
+                    assert_eq!(order.get(clock), Some(key));
+                }
+            }
+        }
     }
 
     #[test]

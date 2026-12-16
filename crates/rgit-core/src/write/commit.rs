@@ -295,40 +295,37 @@ impl Repository {
         anchors: &RefAnchors,
         parent: Option<ObjectId>,
     ) -> Result<TreePlan, Error> {
-        let index = self.read_index_anchored(&anchors.git)?;
-        self.plan_tree_from_entries(
-            anchors,
-            &index.entries,
-            &HashSet::new(),
-            index.cache_tree.first().copied().or(parent),
-        )
+        let index = self.read_index_view(&anchors.git)?;
+        let reuse = parent.is_some() || index.extension(b"TREE").is_some();
+        self.plan_tree_from_entries(anchors, index.iter(), &HashSet::new(), reuse)
     }
 
-    fn plan_tree_from_entries(
+    fn plan_tree_from_entries<'a>(
         &self,
         anchors: &RefAnchors,
-        entries: &[StoredEntry],
+        entries: impl Iterator<Item = crate::store::index::EntryRef<'a>> + Clone,
         staged_objects: &HashSet<ObjectId>,
-        existing: Option<ObjectId>,
+        reuse: bool,
     ) -> Result<TreePlan, Error> {
         let hash = self.object_hash();
-        if entries.iter().any(|entry| entry.stage != 0) {
+        if entries.clone().any(|entry| entry.stage != 0) {
             return Err(Error::UnmergedIndex);
         }
-        let mut files = Vec::with_capacity(entries.len());
-        let mut checked = HashSet::with_capacity(entries.len());
-        let mut blobs = Vec::with_capacity(entries.len());
+        let count = entries.size_hint().0;
+        let mut files = Vec::with_capacity(count);
+        let mut checked = HashSet::with_capacity(count);
+        let mut blobs = Vec::with_capacity(count);
         for entry in entries {
             check_index_entry(entry, hash)?;
             if !staged_objects.contains(&entry.id) && checked.insert(entry.id) {
                 blobs.push((blobs.len(), entry.id));
             }
-            files.push((entry.path.as_slice(), entry.mode, entry.id));
+            files.push((entry.path, entry.mode, entry.id));
         }
         drop(checked);
-        self.check_staged_blobs(anchors, &mut blobs)?;
-        drop(blobs);
-        Self::plan_with_existing(hash, &files, existing.map(|_| anchors))
+        self.check_staged_blobs(anchors, &mut blobs, || {
+            Self::plan_with_existing(hash, &files, reuse.then_some(anchors))
+        })
     }
 
     /// Group scattered pack lookups by index page. Each lane owns its
@@ -338,12 +335,12 @@ impl Repository {
         &self,
         anchors: &RefAnchors,
         blobs: &mut [(usize, ObjectId)],
-    ) -> Result<(), Error> {
+        plan: impl FnOnce() -> Result<TreePlan, Error>,
+    ) -> Result<TreePlan, Error> {
         let common = &anchors.common;
         let mut reader = anchors.reader.borrow_mut();
-        // Keep the existing four-way loose-file parallelism. Limit
-        // scattered packed reads to two catalogs, since each caches
-        // its own pack windows and delta headers.
+        // Partition sorted IDs so each worker touches only its own range
+        // of index pages. Keep loose-file opens bounded separately.
         let max_lanes = if blobs.len() < 1024 || super::object::failpoint_active() {
             1
         } else {
@@ -357,26 +354,29 @@ impl Repository {
             {
                 4
             } else if blobs.len() >= 8192 {
-                2
+                blobs.len().div_ceil(4096).min(6)
             } else {
                 1
             }
         };
         if max_lanes == 1 {
-            return check_blob_headers(blobs, |id| Ok(reader.read_header(common, id)?.0))
-                .map_err(|(_, error)| error);
+            check_blob_headers(blobs, |id| Ok(reader.read_header(common, id)?.0))
+                .map_err(|(_, error)| error)?;
+            drop(reader);
+            return plan();
         }
 
         let db = reader
             .session(common, self.object_hash())?
             .shared_database();
-        let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(max_lanes));
+        drop(reader);
+        let lanes = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().saturating_sub(1).clamp(1, max_lanes));
         let io = crate::fsx::current_io_scope();
         std::thread::scope(|scope| {
             let mut workers = Vec::new();
             let width = blobs.len().div_ceil(lanes);
-            let (local, remaining) = blobs.split_at(width);
-            for chunk in remaining.chunks(width) {
+            for chunk in blobs.chunks(width) {
                 let io = io.clone();
                 let db = db.clone();
                 workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
@@ -387,8 +387,11 @@ impl Repository {
                     (result, crate::store::hotpath_counters())
                 })?);
             }
-            let mut first =
-                check_blob_headers(local, |id| Ok(reader.read_header(common, id)?.0)).err();
+            // Reconstruct and authenticate trees on the original session
+            // while workers verify leaves. No writes occur here. A blob
+            // error retains priority over any speculative tree failure.
+            let trees = plan();
+            let mut first = None;
             for worker in workers {
                 let (result, counts) = worker.join().map_err(|_| {
                     Error::UnsupportedCapability("blob verification worker panicked")
@@ -411,7 +414,7 @@ impl Repository {
                     first = Some((index, error));
                 }
             }
-            first.map_or(Ok(()), |(_, error)| Err(error))
+            first.map_or(trees, |(_, error)| Err(error))
         })
     }
 
@@ -875,9 +878,13 @@ impl Repository {
             let objects = staged.blobs.iter().map(|blob| blob.id).collect();
             self.plan_tree_from_entries(
                 &anchors,
-                projected.as_deref().unwrap_or(&staged.state.entries),
+                projected
+                    .as_deref()
+                    .unwrap_or(&staged.state.entries)
+                    .iter()
+                    .map(super::index::stat_row),
                 &objects,
-                parent_tree,
+                parent_tree.is_some(),
             )?
         } else {
             self.plan_tree_from_index(&anchors, parent_tree)?
@@ -1149,6 +1156,7 @@ impl Repository {
             objects: Vec::new(),
             seen: HashSet::new(),
         };
+        let mut batch = TreeBatch::default();
         let mut stack = vec![TreeLevel::default()];
         for &(path, mode, id) in files {
             let (directory, name) = split_name(path);
@@ -1157,7 +1165,7 @@ impl Repository {
                 if directory == open || is_parent(open, directory) {
                     break;
                 }
-                Self::close_level(hash, &mut stack, &mut plan, reuse)?;
+                Self::close_level(hash, &mut stack, &mut plan, reuse, &mut batch)?;
             }
             let open_len = stack[stack.len() - 1].path.len();
             if directory.len() > open_len {
@@ -1180,7 +1188,10 @@ impl Repository {
             });
         }
         while !stack.is_empty() {
-            Self::close_level(hash, &mut stack, &mut plan, reuse)?;
+            Self::close_level(hash, &mut stack, &mut plan, reuse, &mut batch)?;
+        }
+        if let Some(anchors) = reuse {
+            batch.flush(hash, anchors, &mut plan)?;
         }
         Ok(plan)
     }
@@ -1190,6 +1201,7 @@ impl Repository {
         stack: &mut Vec<TreeLevel<'_>>,
         plan: &mut TreePlan,
         reuse: Option<&RefAnchors>,
+        batch: &mut TreeBatch,
     ) -> Result<(), Error> {
         let TreeLevel { path, mut entries } =
             stack.pop().ok_or(Error::Injected("tree stack underflow"))?;
@@ -1213,41 +1225,79 @@ impl Repository {
             return Ok(());
         }
 
-        // The canonical ID above binds every staged name, mode and child.
-        // As in indexed_snapshot, a matching packed tree needs only a type
-        // check. A TREE extension is never authority for the staged bytes.
-        if let Some(anchors) = reuse
-            && !id.is_empty_tree()
-        {
-            let mut reader = anchors.reader.borrow_mut();
-            let session = reader.session(&anchors.common, hash)?;
-            let loose = (super::object::failpoint_active() || session.may_be_loose(id.oid()))
-                && super::object::check_loose_path(anchors.objects()?, &id)?.is_some();
-            if !loose && session.packed_kind(id.oid())? == Some(crate::store::ObjectKind::Tree) {
-                return Ok(());
+        if let Some(anchors) = reuse {
+            batch.bytes += data.len();
+            batch.rows.push((id, data));
+            if batch.bytes >= 4 * 1024 * 1024
+                || batch.rows.len() >= 8192
+                || super::object::failpoint_active()
+            {
+                batch.flush(hash, anchors, plan)?;
             }
-            // Loose trees must still be authenticated before any write,
-            // then verified and synced by the batch installer. Resolve
-            // reference deltas and alternates on the ordinary read path.
-            match reader.read_with_origin(&anchors.common, id) {
-                Ok((object, local)) if object.kind == crate::store::ObjectKind::Tree => {
-                    if local {
-                        plan.objects.push((id, data));
-                    }
-                    return Ok(());
-                }
-                Ok((object, _)) => {
-                    return Err(Error::UnexpectedKind {
-                        expected: ObjectKind::Tree,
-                        actual: object.kind.into(),
-                    });
-                }
-                Err(Error::MissingObject(missing)) if missing == id => {}
-                Err(error) => return Err(error),
-            }
+        } else {
+            crate::store::count_work(|w| w.tree_builds += 1);
+            plan.objects.push((id, data));
         }
-        crate::store::count_work(|w| w.tree_builds += 1);
-        plan.objects.push((id, data));
+        Ok(())
+    }
+}
+
+/// Coalesce positional pack index reads without reordering publication.
+/// Every ID was reconstructed from canonical staged names, modes and IDs.
+#[derive(Default)]
+struct TreeBatch {
+    rows: Vec<(ObjectId, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl TreeBatch {
+    fn flush(
+        &mut self,
+        hash: HashKind,
+        anchors: &RefAnchors,
+        plan: &mut TreePlan,
+    ) -> Result<(), Error> {
+        let mut order: Vec<_> = (0..self.rows.len()).collect();
+        order.sort_unstable_by_key(|&i| self.rows[i].0);
+        let mut keep = vec![false; self.rows.len()];
+        let mut reader = anchors.reader.borrow_mut();
+        for i in order {
+            let id = self.rows[i].0;
+            if !id.is_empty_tree() {
+                let session = reader.session(&anchors.common, hash)?;
+                let loose = (super::object::failpoint_active() || session.may_be_loose(id.oid()))
+                    && super::object::check_loose_path(anchors.objects()?, &id)?.is_some();
+                if !loose && session.packed_kind(id.oid())? == Some(crate::store::ObjectKind::Tree)
+                {
+                    continue;
+                }
+                // Authenticate loose trees before any write, then verify
+                // and sync them again during batch installation.
+                match reader.read_with_origin(&anchors.common, id) {
+                    Ok((object, local)) if object.kind == crate::store::ObjectKind::Tree => {
+                        keep[i] = local;
+                        continue;
+                    }
+                    Ok((object, _)) => {
+                        return Err(Error::UnexpectedKind {
+                            expected: ObjectKind::Tree,
+                            actual: object.kind.into(),
+                        });
+                    }
+                    Err(Error::MissingObject(missing)) if missing == id => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            crate::store::count_work(|w| w.tree_builds += 1);
+            keep[i] = true;
+        }
+        plan.objects.extend(
+            self.rows
+                .drain(..)
+                .zip(keep)
+                .filter_map(|(row, keep)| keep.then_some(row)),
+        );
+        self.bytes = 0;
         Ok(())
     }
 }
@@ -1287,7 +1337,10 @@ pub(super) struct TreePlan {
 }
 
 /// Entries `write_tree_from_index` cannot represent are refused explicitly.
-fn check_index_entry(entry: &StoredEntry, hash: HashKind) -> Result<(), Error> {
+fn check_index_entry(
+    entry: crate::store::index::EntryRef<'_>,
+    hash: HashKind,
+) -> Result<(), Error> {
     if entry.intent_to_add {
         return Err(Error::UnsupportedCapability("intent-to-add index entries"));
     }

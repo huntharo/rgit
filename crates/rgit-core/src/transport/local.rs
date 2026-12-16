@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -295,7 +295,7 @@ impl<'a> Peer<'a> {
 pub(super) struct SelectedPack {
     reader: ReadSession<store::odb::ObjectDatabase>,
     ids: BTreeSet<Oid>,
-    blobs: BTreeSet<Oid>,
+    blobs: HashSet<ObjectId>,
     hash: HashKind,
     ofs_delta: bool,
 }
@@ -329,7 +329,7 @@ impl SelectedPack {
         };
         let mut reader = ReadSession::new(db);
         let mut ids = BTreeSet::new();
-        let mut blobs = BTreeSet::new();
+        let mut blobs = HashSet::new();
         if let Some(rows) = bitmap {
             ids.extend(rows.into_iter().map(|(_, id)| id));
         } else if known.is_empty() || (boundaries.is_empty() && tags.is_empty()) {
@@ -341,14 +341,20 @@ impl SelectedPack {
                 }
             }
             let mut todo: Vec<_> = wants.iter().map(|&id| (id, None)).collect();
+            // A tree edge can revisit the same ID many times. Keep
+            // membership independent of the output ordering and sort once.
+            let mut seen = HashSet::new();
             let mut edges = 0;
             let mut remaining = wire::MAX_STREAM_PACK;
             while let Some((id, kind)) = todo.pop() {
                 cancel.check()?;
-                if excluded.contains(&id) || !ids.insert(id) {
+                if excluded.contains(&id) || !seen.insert(ObjectId::from(id)) {
                     continue;
                 }
-                if ids.len() > store::pack::MAX_PACK_OBJECTS {
+                if seen.len() == 4096 && known.is_empty() {
+                    reader.prepare_bulk_transfer()?;
+                }
+                if seen.len() > store::pack::MAX_PACK_OBJECTS {
                     return Err(Error::Protocol("transfer pack exceeds object count limit"));
                 }
                 if let Some(tags) = annotated.remove(&id) {
@@ -357,7 +363,7 @@ impl SelectedPack {
                 // Blobs have no outgoing edges. Verify the type hint when
                 // encoding so a malformed tree cannot truncate the walk.
                 if kind == Some(ObjectKind::Blob) {
-                    blobs.insert(id);
+                    blobs.insert(id.into());
                     continue;
                 }
                 let object = reader.read(id)?;
@@ -371,6 +377,7 @@ impl SelectedPack {
                 }
                 todo.extend(links.into_iter().map(|(id, kind)| (id, Some(kind))));
             }
+            ids = seen.into_iter().map(ObjectId::oid).collect();
         } else {
             // With both haves and annotated tags, the caller's tag-aware
             // walk must validate the active bitmap and carry the tags.
@@ -428,7 +435,7 @@ impl SelectedPack {
         let mut remaining = wire::MAX_STREAM_PACK;
         let mut account = |id, object: &store::odb::Object| {
             cancel.check()?;
-            if object.kind != ObjectKind::Blob && blobs.contains(&id) {
+            if object.kind != ObjectKind::Blob && blobs.contains(&ObjectId::from(id)) {
                 return Err(Error::Protocol("transfer expected a blob"));
             }
             remaining = remaining
