@@ -524,12 +524,25 @@ covers C Git's Git-style mbox output. Multipart messages, copy patches, merge
 commits and empty commits are outside this slice. Reports and patch rendering
 can differ in whitespace and hunk selection.
 
-`grep -I` skips binary files and `-a` searches them as text. `--threads`
-and `grep.threads` select up to four workers for large files. Zero asks
-for automatic sizing. Workers split at line boundaries and combine matches
-in input order before constructing context. `-L` stays serial for early
-termination. With redirected output, bare `-O` prints matches. Requests
-that require an external file pager are refused.
+`grep` treats `-diff` and the built-in `binary` macro as binary, and
+`diff` as text even with embedded NULs. Unspecified `diff` (including
+`!diff`) and named drivers use the first 8,000 bytes for NUL detection.
+Worktree and `--cached` searches use worktree `.gitattributes` with
+index fallback. Commit searches use worktree rules without index fallback.
+Common `info/attributes` wins over per-directory rules. As observed with
+Git 2.54 and 2.56, raw tree IDs use content detection alone.
+
+`grep -I` skips binary files and `-a` or `--text` searches all files as
+text. As an extension, `--binary-files=binary|without-match|text` selects
+the default, `-I` or `-a` behavior respectively. The last option wins.
+`--threads` and `grep.threads` select up to four workers. Zero asks for
+automatic sizing. Large worktree searches stream path batches in input
+order. Each worker queues at most one batch while building the next,
+targeting 4 MiB each. A single file's matches stay together and may exceed
+the target. Large individual files can instead split at line boundaries
+and combine matches before constructing context. `-L` disables this
+intra-file split for early termination. With redirected output, bare `-O`
+prints matches. Requests that require an external file pager are refused.
 
 Basic grep expressions support literals, dot, brackets and ASCII classes,
 anchors, and repetition with `*`. Extended expressions add grouping,
