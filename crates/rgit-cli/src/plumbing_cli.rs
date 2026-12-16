@@ -289,15 +289,24 @@ pub struct CatFile {
     object: Option<OsString>,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum BinaryFiles {
+    Binary,
+    Text,
+    WithoutMatch,
+}
+
 #[derive(Args)]
 #[group(skip)]
 struct GrepScan {
     #[arg(short='P',long, overrides_with_all=["fixed_strings","extended_regexp","basic_regexp"])]
     perl_regexp: bool,
-    #[arg(short = 'a', long, overrides_with = "ignore_binary")]
+    #[arg(short = 'a', long, overrides_with_all = ["ignore_binary", "binary_files"])]
     text: bool,
-    #[arg(short = 'I', overrides_with = "text")]
+    #[arg(short = 'I', overrides_with_all = ["text", "binary_files"])]
     ignore_binary: bool,
+    #[arg(long, value_enum, overrides_with_all = ["text", "ignore_binary"])]
+    binary_files: Option<BinaryFiles>,
     #[arg(long, allow_negative_numbers = true)]
     threads: Option<i32>,
     #[arg(short='O',long,num_args=0..=1,require_equals=true,default_missing_value="")]
@@ -1560,9 +1569,11 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     }
     let query = Query {
         threads,
-        binary: if args.scan.text {
+        binary: if args.scan.text || matches!(args.scan.binary_files, Some(BinaryFiles::Text)) {
             rgit_core::grep::Binary::Text
-        } else if args.scan.ignore_binary {
+        } else if args.scan.ignore_binary
+            || matches!(args.scan.binary_files, Some(BinaryFiles::WithoutMatch))
+        {
             rgit_core::grep::Binary::Skip
         } else {
             rgit_core::grep::Binary::Report

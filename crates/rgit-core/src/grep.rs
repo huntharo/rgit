@@ -19,7 +19,11 @@ use crate::{
     fsx::{Anchor, Kind, Root},
     inspection::InspectionObjects,
     status::{UntrackedMode, untracked_paths, walk_worktree},
-    store::ignore::IgnoreCache,
+    store::{
+        attributes::{Attribute, AttributeCache},
+        ignore::IgnoreCache,
+        index::IndexView,
+    },
 };
 
 pub(crate) mod extended;
@@ -77,10 +81,11 @@ impl Matches {
         size_of::<Self>()
             .saturating_add(self.revision.capacity())
             .saturating_add(self.path.capacity())
+            .saturating_add(self.lines.capacity().saturating_mul(size_of::<Line>()))
             .saturating_add(
                 self.lines
                     .iter()
-                    .map(|line| size_of::<Line>().saturating_add(line.bytes.capacity()))
+                    .map(|line| line.bytes.capacity())
                     .sum::<usize>(),
             )
     }
@@ -112,6 +117,10 @@ pub struct WorktreeStats {
     pub buffer_allocs: usize,
     /// Files rejected by the whole-buffer literal pre-filter without line splitting.
     pub prefilter_skips: usize,
+    /// Paths scanned by scoped workers (excludes the caller).
+    pub worker_paths: usize,
+    /// Partial batches delivered because the retained output reached its limit.
+    pub worker_flushes: usize,
 }
 
 #[derive(Default)]
@@ -124,6 +133,8 @@ struct AtomicStats {
     read_calls: AtomicUsize,
     buffer_allocs: AtomicUsize,
     prefilter_skips: AtomicUsize,
+    worker_paths: AtomicUsize,
+    worker_flushes: AtomicUsize,
 }
 
 impl AtomicStats {
@@ -137,6 +148,8 @@ impl AtomicStats {
             read_calls: self.read_calls.load(Ordering::Relaxed),
             buffer_allocs: self.buffer_allocs.load(Ordering::Relaxed),
             prefilter_skips: self.prefilter_skips.load(Ordering::Relaxed),
+            worker_paths: self.worker_paths.load(Ordering::Relaxed),
+            worker_flushes: self.worker_flushes.load(Ordering::Relaxed),
         }
     }
 }
@@ -200,7 +213,7 @@ impl Repository {
                 },
             )?;
             paths.extend(others);
-            search.worktree(&root, paths)?;
+            search.worktree(&root, paths, Some(self))?;
         } else if query.revisions.is_empty() {
             search.repository(self, source, &[], None, &[], 0)?;
         } else {
@@ -226,7 +239,7 @@ pub fn no_index(
         .filter(|entry| matches!(entry.kind, Kind::File { .. }))
         .map(|entry| entry.path)
         .collect();
-    search.worktree(&root, paths)?;
+    search.worktree(&root, paths, None)?;
     Ok(search.found)
 }
 
@@ -417,6 +430,11 @@ fn open_and_read_worktree_file(
     };
     if let Some(stats) = stats {
         stats.file_opens.fetch_add(1, Ordering::Relaxed);
+        // Only the calling thread installs ACTIVE_STATS. Workers receive the
+        // same counters explicitly, so caller-side rescans cannot count here.
+        if ACTIVE_STATS.with_borrow(Option::is_none) {
+            stats.worker_paths.fetch_add(1, Ordering::Relaxed);
+        }
     }
     let (mut file, meta) = match parent.open_read(leaf) {
         Ok(opened) => opened,
@@ -532,55 +550,78 @@ fn read_rest_to_limit(
     }
 }
 
-/// Partition sorted paths into `workers` contiguous chunks, snapping boundaries
+/// Partition sorted paths into small contiguous batches, snapping boundaries
 /// to parent-directory transitions when nearby so workers rarely open the same
 /// directory twice.
-fn partition_by_dir<'a>(paths: &'a [&'a [u8]], workers: usize) -> Vec<&'a [&'a [u8]]> {
-    let workers = workers.min(paths.len() / 32).max(1);
-    if workers == 1 {
-        return vec![paths];
+fn partition_by_dir<'a>(mut paths: &'a [&'a [u8]]) -> Vec<&'a [&'a [u8]]> {
+    const TARGET: usize = PARALLEL_FILE_MIN / 2;
+    let mut batches = Vec::with_capacity(paths.len().div_ceil(TARGET));
+    while paths.len() >= PARALLEL_FILE_MIN {
+        let split = (TARGET * 3 / 4..=TARGET * 5 / 4)
+            .filter(|&i| parent_dir(paths[i]) != parent_dir(paths[i - 1]))
+            .min_by_key(|i| i.abs_diff(TARGET))
+            .unwrap_or(TARGET);
+        let (batch, rest) = paths.split_at(split);
+        batches.push(batch);
+        paths = rest;
     }
-    let mut chunks = Vec::with_capacity(workers);
-    let mut start = 0;
-    for chunk_idx in 0..workers {
-        let remaining_chunks = workers - chunk_idx;
-        if remaining_chunks == 1 {
-            if start < paths.len() {
-                chunks.push(&paths[start..]);
-            }
-            break;
-        }
-        let remaining_items = paths.len() - start;
-        let target = start + remaining_items.div_ceil(remaining_chunks);
-        let window = (remaining_items / remaining_chunks) / 4;
-        let low = target.saturating_sub(window).max(start + 1);
-        let high = target.saturating_add(window).min(paths.len() - 1);
-        let mut split = target;
-        let mut best_dist = usize::MAX;
-        for candidate in low..=high {
-            if parent_dir(paths[candidate]) != parent_dir(paths[candidate - 1]) {
-                let dist = candidate.abs_diff(target);
-                if dist < best_dist {
-                    best_dist = dist;
-                    split = candidate;
-                    if dist == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-        if split > start {
-            chunks.push(&paths[start..split]);
-            start = split;
-        }
-    }
-    chunks
+    batches.push(paths);
+    batches
 }
 
-struct WorkerOutcome {
+/// Each worker has a bounded rule cache. Missing worktree files consult only
+/// the matching stage-zero row, opening the object store lazily on the first hit.
+#[derive(Clone, Copy, Default)]
+struct AttributeSource<'a> {
+    repo: Option<&'a Repository>,
+    index: Option<&'a IndexView>,
+}
+
+#[derive(Default)]
+struct DiffAttributes<'a> {
+    source: AttributeSource<'a>,
+    cache: AttributeCache,
+    objects: Option<Box<InspectionObjects>>,
+}
+
+impl DiffAttributes<'_> {
+    fn binary(&mut self, query: &Query<'_>, path: &[u8], data: &[u8]) -> Result<bool, Error> {
+        if query.binary == Binary::Text {
+            return Ok(false);
+        }
+        if let Some(repo) = self.source.repo {
+            let (attrs, _) = self.cache.query(&repo.inner, path, false, |name| {
+                let Some(entry) = self
+                    .source
+                    .index
+                    .and_then(|index| index.stage_zero(name))
+                    .filter(|entry| regular(entry.mode))
+                else {
+                    return Ok(None);
+                };
+                let objects = match &mut self.objects {
+                    Some(objects) => objects,
+                    None => self.objects.insert(Box::new(InspectionObjects::new(
+                        repo,
+                        &repo.common_anchor()?,
+                    )?)),
+                };
+                Ok(Some(blob(objects, entry.id)?))
+            })?;
+            match attrs.get(b"diff".as_slice()) {
+                Some(Attribute::Unset) => return Ok(true),
+                Some(Attribute::Set) => return Ok(false),
+                None | Some(Attribute::Unspecified | Attribute::Value(_)) => {}
+            }
+        }
+        Ok(data[..data.len().min(8000)].find_byte(0).is_some())
+    }
+}
+
+struct WorkerBatch {
     matched: Vec<Matches>,
     work_used: usize,
-    stopped_at: usize,
+    last: bool,
     error: Option<Error>,
 }
 
@@ -671,6 +712,10 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
             let git = repo.git_dir_anchor()?;
             let index = repo.read_index_view(&git)?;
             let root = repo.worktree_anchor()?;
+            let source_attrs = AttributeSource {
+                repo: Some(repo),
+                index: Some(&index),
+            };
             let mut common: Option<Anchor> = None;
             let mut modules = None;
             let mut batch: Vec<&[u8]> = Vec::new();
@@ -695,7 +740,7 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
                     && self.specs.may_select_within(full_path)
                 {
                     if !batch.is_empty() {
-                        self.search_worktree_paths(&root, prefix, &batch)?;
+                        self.search_worktree_paths(&root, prefix, &batch, source_attrs)?;
                         batch.clear();
                     }
                     let modules = match &modules {
@@ -725,7 +770,7 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
                 }
             }
             if !batch.is_empty() {
-                self.search_worktree_paths(&root, prefix, &batch)?;
+                self.search_worktree_paths(&root, prefix, &batch, source_attrs)?;
             }
             return Ok(());
         }
@@ -736,6 +781,12 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
         let mut scratch = FileScratch::default();
         if let Some(id) = tree {
             let entries = repo.tree_entries_at(&common, id)?;
+            // Git supplies a path for driver selection on commit walks, but
+            // treats raw tree operands as anonymous blobs. Neither loads the index.
+            let mut attrs = DiffAttributes::default();
+            if self.query.binary != Binary::Text && objects.header(id)?.0 != ObjectKind::Tree {
+                attrs.source.repo = Some(repo);
+            }
             for group in entries.chunk_by(|a, b| a.path == b.path) {
                 let entry = &group[0];
                 let path = [prefix, &entry.path].concat();
@@ -793,7 +844,8 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
                     }
                 } else if regular(entry.mode) && entry.stage == 0 && self.includes(&path)? {
                     let bytes = blob(&mut objects, entry.id)?;
-                    self.file_with_scratch(revision, &path, &bytes, &mut scratch)?;
+                    let binary = attrs.binary(self.query, &entry.path, &bytes)?;
+                    self.file_with_scratch(revision, &path, &bytes, binary, &mut scratch)?;
                 }
             }
             return Ok(());
@@ -802,6 +854,13 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
         // Index (`--cached`) search using zero-copy IndexView.
         let git = repo.git_dir_anchor()?;
         let index = repo.read_index_view(&git)?;
+        let mut attrs = DiffAttributes {
+            source: AttributeSource {
+                repo: Some(repo),
+                index: Some(&index),
+            },
+            ..Default::default()
+        };
         let mut prev_path: Option<&[u8]> = None;
         let mut prefixed = Vec::new();
         for entry in index.iter() {
@@ -843,20 +902,26 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
                 }
             } else if regular(entry.mode) && entry.stage == 0 && self.includes(full_path)? {
                 let bytes = blob(&mut objects, entry.id)?;
-                self.file_with_scratch(revision, full_path, &bytes, &mut scratch)?;
+                let binary = attrs.binary(self.query, entry.path, &bytes)?;
+                self.file_with_scratch(revision, full_path, &bytes, binary, &mut scratch)?;
             }
         }
         Ok(())
     }
 
-    fn worktree(&mut self, root: &Anchor, paths: BTreeSet<Vec<u8>>) -> Result<(), Error> {
+    fn worktree(
+        &mut self,
+        root: &Anchor,
+        paths: BTreeSet<Vec<u8>>,
+        repo: Option<&Repository>,
+    ) -> Result<(), Error> {
         let mut selected: Vec<&[u8]> = Vec::new();
         for path in &paths {
             if self.includes(path)? {
                 selected.push(path.as_slice());
             }
         }
-        self.search_worktree_paths(root, &[], &selected)
+        self.search_worktree_paths(root, &[], &selected, AttributeSource { repo, index: None })
     }
 
     fn search_worktree_paths(
@@ -864,120 +929,76 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
         root: &Anchor,
         prefix: &[u8],
         paths: &[&[u8]],
+        source: AttributeSource<'_>,
     ) -> Result<(), Error> {
-        if paths.is_empty() {
-            return Ok(());
-        }
         crate::store::count_work(|work| work.grep_paths += paths.len());
+        let scan = WorktreeScan {
+            root,
+            prefix,
+            source,
+            query: self.query,
+            patterns: &self.patterns,
+            stats: self.stats.as_deref(),
+        };
         let workers = worker_count(self.query);
         if paths.len() < PARALLEL_FILE_MIN || workers <= 1 {
-            return self.search_worktree_serial(root, prefix, paths);
-        }
-        let chunks = partition_by_dir(paths, workers);
-        if chunks.len() <= 1 {
-            return self.search_worktree_serial(root, prefix, paths);
-        }
-        let query = self.query;
-        let patterns = &self.patterns;
-        let initial_budget = self.budget;
-        let stats = self.stats.as_deref();
-        // Drain results in path order while later workers are still scanning.
-        // The calling thread counts towards the worker cap. Large result sets
-        // continue in bounded batches without spawning intra-file workers.
-        let mut emit = |mut paths: &[&[u8]], mut outcome: WorkerOutcome| {
-            loop {
-                charge(&mut self.budget, outcome.work_used)?;
-                for matched in outcome.matched {
+            let mut scanner = scan.scanner();
+            for &rel in paths {
+                if let Some(matched) = scanner.file(rel, &mut self.budget, true)? {
                     (self.visit)(matched)?;
                     self.found = true;
                 }
-                if let Some(error) = outcome.error {
-                    return Err(error);
-                }
-                paths = &paths[outcome.stopped_at..];
-                if paths.is_empty() {
-                    return Ok(());
-                }
-                outcome =
-                    run_worktree_chunk(root, prefix, paths, query, patterns, self.budget, stats);
             }
-        };
+            return Ok(());
+        }
+        let batches = partition_by_dir(paths);
+        let workers = workers.min(batches.len());
+        let initial_budget = self.budget;
+        let failed = || Error::UnsupportedCapability("grep worker failed");
         std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(chunks.len() - 1);
-            for &chunk in &chunks[1..] {
+            let mut handles = Vec::with_capacity(workers);
+            let mut receivers = Vec::with_capacity(workers);
+            for lane in 0..workers {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                receivers.push(rx);
+                let assigned = batches.iter().skip(lane).step_by(workers);
                 handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                    run_worktree_chunk(root, prefix, chunk, query, patterns, initial_budget, stats)
+                    let mut scanner = scan.scanner();
+                    for batch in assigned {
+                        if !scanner.send_batch(batch, initial_budget, &tx) {
+                            break;
+                        }
+                    }
                 })?);
             }
-            let first = run_worktree_chunk(
-                root,
-                prefix,
-                chunks[0],
-                query,
-                patterns,
-                initial_budget,
-                stats,
-            );
-            let mut result = emit(chunks[0], first);
-            for (&chunk, handle) in chunks[1..].iter().zip(handles) {
-                let joined = handle.join();
-                result = result.and_then(|()| {
-                    emit(
-                        chunk,
-                        joined.map_err(|_| Error::UnsupportedCapability("grep worker failed"))?,
-                    )
-                });
+            // Each channel has one producer. Drain a whole path batch (including
+            // all partial deliveries) before advancing to the next lane.
+            let mut result = (|| {
+                for lane in (0..workers).cycle().take(batches.len()) {
+                    loop {
+                        let batch = receivers[lane].recv().map_err(|_| failed())?;
+                        charge(&mut self.budget, batch.work_used)?;
+                        for matched in batch.matched {
+                            (self.visit)(matched)?;
+                            self.found = true;
+                        }
+                        if let Some(error) = batch.error {
+                            return Err(error);
+                        }
+                        if batch.last {
+                            break;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            // Unblock every sender before joining, including on visitor errors.
+            drop(receivers);
+            for handle in handles {
+                result = result.and(handle.join().map_err(|_| failed()));
             }
             result
         })
-    }
-
-    fn search_worktree_serial(
-        &mut self,
-        root: &Anchor,
-        prefix: &[u8],
-        paths: &[&[u8]],
-    ) -> Result<(), Error> {
-        let mut dirs = WorktreeDirCache::new(root);
-        let mut scratch = FileScratch::default();
-        for &rel in paths {
-            self.visit_worktree_file(root, &mut dirs, prefix, rel, &mut scratch)?;
-        }
-        Ok(())
-    }
-
-    fn visit_worktree_file(
-        &mut self,
-        root: &Anchor,
-        dirs: &mut WorktreeDirCache<'_>,
-        prefix: &[u8],
-        rel: &[u8],
-        scratch: &mut FileScratch,
-    ) -> Result<(), Error> {
-        let stats = self.stats.as_deref();
-        let Some(len) = open_and_read_worktree_file(root, dirs, rel, &mut scratch.data, stats)?
-        else {
-            return Ok(());
-        };
-        let result = match_file(
-            self.query,
-            &self.patterns,
-            &[],
-            prefix,
-            rel,
-            &scratch.data[..len],
-            &mut scratch.folded,
-            &mut scratch.states,
-            &mut self.budget,
-            true,
-            stats,
-        )?;
-        scratch.trim_large_buffer();
-        if let Some(matched) = result {
-            (self.visit)(matched)?;
-            self.found = true;
-        }
-        Ok(())
     }
 
     fn file_with_scratch(
@@ -985,6 +1006,7 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
         revision: &[u8],
         path: &[u8],
         data: &[u8],
+        binary: bool,
         scratch: &mut FileScratch,
     ) -> Result<(), Error> {
         let stats = self.stats.as_deref();
@@ -995,6 +1017,7 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
             &[],
             path,
             data,
+            binary,
             &mut scratch.folded,
             &mut scratch.states,
             &mut self.budget,
@@ -1008,77 +1031,124 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
     }
 }
 
-fn run_worktree_chunk(
-    root: &Anchor,
-    prefix: &[u8],
-    chunk: &[&[u8]],
-    query: &Query<'_>,
-    patterns: &[Pattern],
-    initial_budget: usize,
-    stats: Option<&AtomicStats>,
-) -> WorkerOutcome {
-    let mut dirs = WorktreeDirCache::new(root);
-    let mut scratch = FileScratch::default();
-    let mut remaining = initial_budget;
-    let mut matched = Vec::new();
-    let mut retained = 0usize;
-    for (idx, &rel) in chunk.iter().enumerate() {
-        if retained >= WORKER_RETAIN_BYTES {
-            return WorkerOutcome {
-                matched,
-                work_used: initial_budget - remaining,
-                stopped_at: idx,
-                error: None,
-            };
-        }
-        match open_and_read_worktree_file(root, &mut dirs, rel, &mut scratch.data, stats) {
-            Ok(Some(len)) => {
-                let res = match_file(
-                    query,
-                    patterns,
-                    &[],
-                    prefix,
-                    rel,
-                    &scratch.data[..len],
-                    &mut scratch.folded,
-                    &mut scratch.states,
-                    &mut remaining,
-                    false,
-                    stats,
-                );
-                scratch.trim_large_buffer();
-                match res {
-                    Ok(Some(entry)) => {
-                        retained = retained.saturating_add(entry.estimated_bytes());
-                        matched.push(entry);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        return WorkerOutcome {
-                            matched,
-                            work_used: initial_budget - remaining,
-                            stopped_at: idx,
-                            error: Some(error),
-                        };
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                return WorkerOutcome {
-                    matched,
-                    work_used: initial_budget - remaining,
-                    stopped_at: idx,
-                    error: Some(error),
-                };
-            }
+#[derive(Clone, Copy)]
+struct WorktreeScan<'a> {
+    root: &'a Anchor,
+    prefix: &'a [u8],
+    source: AttributeSource<'a>,
+    query: &'a Query<'a>,
+    patterns: &'a [Pattern],
+    stats: Option<&'a AtomicStats>,
+}
+
+impl<'a> WorktreeScan<'a> {
+    fn scanner(self) -> Scanner<'a> {
+        Scanner {
+            scan: self,
+            dirs: WorktreeDirCache::new(self.root),
+            scratch: FileScratch::default(),
+            attrs: DiffAttributes {
+                source: self.source,
+                ..Default::default()
+            },
         }
     }
-    WorkerOutcome {
-        matched,
-        work_used: initial_budget - remaining,
-        stopped_at: chunk.len(),
-        error: None,
+}
+
+struct Scanner<'a> {
+    scan: WorktreeScan<'a>,
+    dirs: WorktreeDirCache<'a>,
+    scratch: FileScratch,
+    attrs: DiffAttributes<'a>,
+}
+
+impl Scanner<'_> {
+    fn file(
+        &mut self,
+        rel: &[u8],
+        budget: &mut usize,
+        intra_file: bool,
+    ) -> Result<Option<Matches>, Error> {
+        let scan = self.scan;
+        let scratch = &mut self.scratch;
+        let Some(len) = open_and_read_worktree_file(
+            scan.root,
+            &mut self.dirs,
+            rel,
+            &mut scratch.data,
+            scan.stats,
+        )?
+        else {
+            return Ok(None);
+        };
+        let data = &scratch.data[..len];
+        let binary = self.attrs.binary(scan.query, rel, data)?;
+        let result = match_file(
+            scan.query,
+            scan.patterns,
+            &[],
+            scan.prefix,
+            rel,
+            data,
+            binary,
+            &mut scratch.folded,
+            &mut scratch.states,
+            budget,
+            intra_file,
+            scan.stats,
+        );
+        scratch.trim_large_buffer();
+        result
+    }
+
+    fn send_batch(
+        &mut self,
+        paths: &[&[u8]],
+        initial_budget: usize,
+        tx: &std::sync::mpsc::SyncSender<WorkerBatch>,
+    ) -> bool {
+        let mut remaining = initial_budget;
+        let mut matched = Vec::new();
+        let mut retained = 0usize;
+        for (i, &rel) in paths.iter().enumerate() {
+            let mut error = None;
+            match self.file(rel, &mut remaining, false) {
+                Ok(Some(entry)) => {
+                    retained = retained.saturating_add(entry.estimated_bytes());
+                    matched.push(entry);
+                }
+                Ok(None) => {}
+                Err(err) => error = Some(err),
+            }
+            let last = i + 1 == paths.len();
+            // One queued and one in progress. Matches for a single file are
+            // indivisible and may exceed the target on their own.
+            if !last && error.is_none() && retained < WORKER_RETAIN_BYTES / 2 {
+                continue;
+            }
+            if !last
+                && error.is_none()
+                && let Some(stats) = self.scan.stats
+            {
+                stats.worker_flushes.fetch_add(1, Ordering::Relaxed);
+            }
+            let stop = error.is_some();
+            if tx
+                .send(WorkerBatch {
+                    matched: std::mem::take(&mut matched),
+                    work_used: initial_budget - remaining,
+                    last,
+                    error,
+                })
+                .is_err()
+                || stop
+            {
+                return false;
+            }
+            retained = 0;
+            remaining = initial_budget;
+        }
+        true
     }
 }
 
@@ -1090,6 +1160,7 @@ fn match_file(
     prefix: &[u8],
     rel: &[u8],
     data: &[u8],
+    binary: bool,
     folded: &mut Vec<u8>,
     states: &mut Vec<bool>,
     budget: &mut usize,
@@ -1101,8 +1172,6 @@ fn match_file(
             "grep input exceeds file size limit",
         ));
     }
-    let binary =
-        query.binary != Binary::Text && data[..data.len().min(8000)].find_byte(0).is_some();
     if binary && query.binary == Binary::Skip {
         return Ok(None);
     }
