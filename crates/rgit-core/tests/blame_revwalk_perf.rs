@@ -485,6 +485,14 @@ fn log_max_count_reads_only_k_commits_with_exact_c_git_parity() -> Result {
     let c = hotpath_counters();
     assert_eq!(format_entries(&entries)?, expected);
     assert!(
+        c.odb_opens <= 3,
+        "unexpected auxiliary history readers: {c:?}"
+    );
+    assert!(
+        c.pack_catalog_opens <= 2,
+        "HEAD opened a separate catalog: {c:?}"
+    );
+    assert!(
         c.pack_record_reads >= 10 && c.pack_record_reads <= 25,
         "log -n 10 without commit-graph must read O(K) pack records, got {c:?}"
     );

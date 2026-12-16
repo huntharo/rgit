@@ -589,6 +589,17 @@ fn orca_parallel_stat_and_content_fallback_match_git() -> Result {
     if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
         assert_eq!(stats.parallel_stat_batches, 1);
         assert_eq!(checks.parallel_stat_batches, 1);
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsFd;
+            if rgit_fs_macos::is_apfs(File::open(root)?.as_fd())? {
+                assert_eq!(
+                    stats.apfs_walk_batches, 32,
+                    "one observation per dNN and sub"
+                );
+                assert_eq!(checks.apfs_walk_batches, 0);
+            }
+        }
     }
     Ok(())
 }

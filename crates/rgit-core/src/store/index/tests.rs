@@ -590,8 +590,8 @@ fn checksum_failure<A, F>(loaded: Result<Loaded<A, F>, Error>) -> bool {
     )
 }
 
-/// Indexes above the threading threshold decode on a helper thread and run
-/// the analysis beside the checksum; damage is still reported as a checksum
+/// Indexes above the threading threshold decode alongside checksum verification.
+/// Damage is still reported as a checksum
 /// failure before any structural error, and no analysis escapes it.
 #[test]
 fn threaded_reader_matches_owned_reader_and_reports_checksum_first() -> TestResult {
@@ -637,7 +637,7 @@ fn threaded_reader_matches_owned_reader_and_reports_checksum_first() -> TestResu
         assert_eq!(overlapped, 7);
         assert_eq!(slot.get().map(IndexView::len), Some(paths.len()));
 
-        // A damaged trailer decodes and is analysed, but is refused.
+        // A damaged trailer must not publish a view or run analysis.
         let mut trailer = data.clone();
         let last = trailer.len() - 1;
         trailer[last] ^= 1;
@@ -648,9 +648,10 @@ fn threaded_reader_matches_owned_reader_and_reports_checksum_first() -> TestResu
             hash,
             SystemTime::UNIX_EPOCH,
             || (),
-            |view| view.len(),
+            |_| panic!("analyzed a corrupt index"),
         );
         assert!(checksum_failure(loaded), "v{version} damaged trailer");
+        assert!(slot.get().is_none());
 
         // A damaged header fails both checks; the checksum is reported.
         let mut header = data.clone();

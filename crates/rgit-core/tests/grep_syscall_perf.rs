@@ -371,6 +371,24 @@ fn grep_literal_prefilter_skips_non_matching_files_with_exact_parity() -> Result
         git_grep_stdout(root, &["-n", "needle_hit"])?
     );
 
+    let mut literal = base_query(&patterns);
+    literal.fixed = true;
+    literal.threads = 4;
+    let mut direct = Vec::new();
+    let (found, stats) = with_worktree_stats(|| {
+        repo.grep(&literal, Source::Worktree, |m| {
+            direct.push(m);
+            Ok(())
+        })
+    });
+    assert!(found?);
+    assert_eq!(stats.direct_lines, 3);
+    assert_eq!(stats.file_opens, 100);
+    assert_eq!(
+        format_lines(&direct, true, false),
+        git_grep_stdout(root, &["-F", "-n", "needle_hit"])?
+    );
+
     // Check parity across -w, -i, -v, -c, -l, -L, -I, -a, -B/-A, multiple -e, -E.
     type QueryCase = (&'static [&'static str], fn(&mut Query<'_>));
     let cases: &[QueryCase] = &[

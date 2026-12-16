@@ -67,6 +67,7 @@ fn command(root: &Path, args: &[&str]) -> Command {
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+        .env_remove("GIT_OPTIONAL_LOCKS")
         .env_remove("GIT_CONFIG_COUNT")
         .env_remove("GIT_CONFIG_PARAMETERS")
         .env_remove("RGIT_FAILPOINT");
@@ -260,6 +261,7 @@ length = file.stat().st_size
 env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
            GIT_CONFIG_COUNT="0")
 env.pop("GIT_CONFIG_PARAMETERS", None)
+env.pop("GIT_OPTIONAL_LOCKS", None)
 env.pop("RGIT_FAILPOINT", None)
 
 @contextmanager
@@ -296,6 +298,11 @@ cache = Path(".git/rgit-apfs-gen")
 if failpoints == "sandwich":
     import time
 
+    # Finish one writable mapping before sampling g1. The first writable
+    # open after rewriting the fixture can itself change ctime. Only the
+    # subsequent live mapping should occur between the two observations.
+    with mapped(os.O_RDWR, 3):
+        pass
     ready = Path(".git/ready")
     release = Path(".git/release")
     e = dict(env, RGIT_FAILPOINT="apfs-gen-cache.after-pre-generation:pause",
@@ -308,7 +315,7 @@ if failpoints == "sandwich":
                 time.sleep(0.01)
             before = stamp()
             with mapped(os.O_RDWR, 3):
-                assert stamp() == before
+                assert stamp() == before, (before, stamp())
                 release.touch()
                 stdout, stderr = child.communicate(timeout=8)
                 assert child.returncode == 0 and not stdout and not stderr, (stdout, stderr)
@@ -633,5 +640,27 @@ fn generation_sandwich_rejects_a_file_changed_during_the_read() -> Result {
     );
     clean(root, STATUS)?;
     no_leaf_open(root, DIFF, b"")?;
+    Ok(())
+}
+
+#[test]
+fn optional_locks_disabled_preserves_empty_cache() -> Result {
+    let Some(root) = fixture("sha1")? else {
+        return Ok(());
+    };
+    let path = root.path();
+    change_ctime(&path.join("tracked"))?;
+    for args in [STATUS, DIFF] {
+        output(
+            command(path, args)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .output()?,
+            b"",
+        );
+        assert!(!path.join(CACHE).exists());
+        assert!(!path.join(LOCK).exists());
+    }
+    clean(path, STATUS)?;
+    assert!(path.join(CACHE).exists());
     Ok(())
 }

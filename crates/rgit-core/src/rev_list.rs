@@ -1924,7 +1924,9 @@ impl Repository {
             }
         }
         if rows != 0 {
-            let db = self.inner.object_database()?;
+            // The count path admitted this walk only after checking that
+            // replacements are empty. Coverage tests physical IDs only.
+            let db = self.inner.raw_object_database()?;
             if !db.covers_graph_positions(&graph, &visited.set_positions())? {
                 return Ok(None);
             }

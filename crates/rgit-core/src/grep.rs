@@ -121,6 +121,8 @@ pub struct WorktreeStats {
     pub worker_paths: usize,
     /// Partial batches delivered because the retained output reached its limit.
     pub worker_flushes: usize,
+    /// Lines copied directly from the literal search without rescanning.
+    pub direct_lines: usize,
 }
 
 #[derive(Default)]
@@ -135,6 +137,7 @@ struct AtomicStats {
     prefilter_skips: AtomicUsize,
     worker_paths: AtomicUsize,
     worker_flushes: AtomicUsize,
+    direct_lines: AtomicUsize,
 }
 
 impl AtomicStats {
@@ -150,6 +153,7 @@ impl AtomicStats {
             prefilter_skips: self.prefilter_skips.load(Ordering::Relaxed),
             worker_paths: self.worker_paths.load(Ordering::Relaxed),
             worker_flushes: self.worker_flushes.load(Ordering::Relaxed),
+            direct_lines: self.direct_lines.load(Ordering::Relaxed),
         }
     }
 }
@@ -270,7 +274,7 @@ fn worker_count(query: &Query<'_>) -> usize {
     // Each lane retains its own directory chain and bounded output queue.
     // Extra lanes hide blocking worktree reads on wide checkouts.
     if query.threads == 0 {
-        threads.min(12)
+        threads.min(16)
     } else {
         threads.min(4)
     }
@@ -566,10 +570,11 @@ fn read_rest_to_limit(
 /// to parent-directory transitions when nearby so workers rarely open the same
 /// directory twice.
 fn partition_by_dir<'a>(mut paths: &'a [&'a [u8]]) -> Vec<&'a [&'a [u8]]> {
-    const TARGET: usize = PARALLEL_FILE_MIN / 2;
+    const TARGET: usize = PARALLEL_FILE_MIN / 4;
     let mut batches = Vec::with_capacity(paths.len().div_ceil(TARGET));
     while paths.len() >= PARALLEL_FILE_MIN {
-        let split = (TARGET * 3 / 4..=TARGET * 5 / 4)
+        // Keep medium-sized siblings together even with the smaller target.
+        let split = (TARGET * 3 / 4..=PARALLEL_FILE_MIN * 5 / 8)
             .filter(|&i| parent_dir(paths[i]) != parent_dir(paths[i - 1]))
             .min_by_key(|i| i.abs_diff(TARGET))
             .unwrap_or(TARGET);
@@ -979,7 +984,7 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
             let mut handles = Vec::with_capacity(workers);
             let mut receivers = Vec::with_capacity(workers);
             for lane in 0..workers {
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let (tx, rx) = std::sync::mpsc::sync_channel(3);
                 receivers.push(rx);
                 let io = crate::fsx::current_io_scope();
                 let assigned = batches.iter().skip(lane).step_by(workers);
@@ -1143,9 +1148,9 @@ impl Scanner<'_> {
                 Err(err) => error = Some(err),
             }
             let last = i + 1 == paths.len();
-            // One queued and one in progress. Matches for a single file are
+            // Three queued and one in progress. Matches for a single file are
             // indivisible and may exceed the target on their own.
-            if !last && error.is_none() && retained < WORKER_RETAIN_BYTES / 2 {
+            if !last && error.is_none() && retained < WORKER_RETAIN_BYTES / 4 {
                 continue;
             }
             if !last
@@ -1197,22 +1202,40 @@ fn match_file(
     if binary && query.binary == Binary::Skip {
         return Ok(None);
     }
-    let hits = matches_in_file(
-        query,
-        patterns,
-        data,
-        binary,
-        folded,
-        states,
-        budget,
-        allow_intra_file_threads,
-        stats,
-    )?;
+    let mut selected_lines = Vec::new();
+    let hits = if !allow_intra_file_threads
+        && query.before == 0
+        && query.after == 0
+        && let Some((needle, finder)) = single_literal(query, patterns)
+    {
+        scan_single_fixed(
+            query,
+            needle,
+            finder,
+            data,
+            binary,
+            false,
+            budget,
+            stats,
+            Some(&mut selected_lines),
+        )?
+    } else {
+        matches_in_file(
+            query,
+            patterns,
+            data,
+            binary,
+            folded,
+            states,
+            budget,
+            allow_intra_file_threads,
+            stats,
+        )?
+    };
     let count = hits.count;
     if (count == 0) != query.without_match {
         return Ok(None);
     }
-    let mut selected_lines = Vec::new();
     if !hits.indices.is_empty() {
         let mut spans = Vec::<(usize, usize)>::new();
         for &index in &hits.indices {
@@ -1297,6 +1320,7 @@ fn scan_single_fixed(
     need_lines: bool,
     budget: &mut usize,
     stats: Option<&AtomicStats>,
+    mut direct: Option<&mut Vec<Line>>,
 ) -> Result<Hits, Error> {
     if data.is_empty() {
         return Ok(Hits::default());
@@ -1323,6 +1347,7 @@ fn scan_single_fixed(
     let mut m = first;
     let mut line_start = 0usize;
     let mut line_idx = 0usize;
+    let mut previous = None;
     loop {
         let ls = data[line_start..m]
             .rfind_byte(b'\n')
@@ -1342,7 +1367,25 @@ fn scan_single_fixed(
             }
             if need_indices {
                 charge(budget, size_of::<usize>())?;
-                hits.indices.push(line_idx);
+                if let Some(output) = direct.as_deref_mut() {
+                    // The finder already identified the exact line. Preserve
+                    // the same work charges as the context span builder.
+                    if previous != Some(line_idx) {
+                        charge(budget, size_of::<(usize, usize)>())?;
+                    }
+                    previous = Some(line_idx + 1);
+                    if let Some(stats) = stats {
+                        stats.direct_lines.fetch_add(1, Ordering::Relaxed);
+                    }
+                    charge(budget, size_of::<Line>().saturating_add(line.len()))?;
+                    output.push(Line {
+                        number: line_idx + 1,
+                        selected: true,
+                        bytes: line.to_vec(),
+                    });
+                } else {
+                    hits.indices.push(line_idx);
+                }
             }
             if le == data.len() {
                 break;
@@ -1428,6 +1471,22 @@ fn prefilter_fixed_none(
     }))
 }
 
+fn single_literal<'a>(
+    query: &Query<'_>,
+    patterns: &'a [Pattern],
+) -> Option<(&'a [u8], &'a bstr::Finder<'static>)> {
+    if !query.invert
+        && !query.ignore_case
+        && let [Pattern::Fixed { needle, finder }] = patterns
+        && !needle.is_empty()
+        && !needle.contains(&b'\n')
+    {
+        Some((needle, finder))
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan(
     query: &Query<'_>,
@@ -1440,14 +1499,9 @@ fn scan(
     budget: &mut usize,
     stats: Option<&AtomicStats>,
 ) -> Result<Hits, Error> {
-    if !query.invert
-        && !query.ignore_case
-        && let [Pattern::Fixed { needle, finder }] = patterns
-        && !needle.is_empty()
-        && !needle.contains(&b'\n')
-    {
+    if let Some((needle, finder)) = single_literal(query, patterns) {
         return scan_single_fixed(
-            query, needle, finder, data, binary, need_lines, budget, stats,
+            query, needle, finder, data, binary, need_lines, budget, stats, None,
         );
     }
     if let Some(empty) = prefilter_fixed_none(query, patterns, data, need_lines, budget, stats)? {

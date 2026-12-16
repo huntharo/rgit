@@ -792,6 +792,7 @@ impl Repository {
             }
             return Ok(Vec::new());
         }
+        let mut objects = InspectionObjects::new(self, &common)?;
         if !topo
             && !require_children
             && !options.follow
@@ -805,7 +806,7 @@ impl Repository {
             && options.line_trace.is_none()
             && stored_edges
             && self.config_bool("core.commitgraph")? != Some(false)
-            && crate::replace::for_reads(&self.inner)?.is_empty()
+            && !objects.has_replacements()
             && let Some(entries) = self.history_walk_graph_fast(
                 &common,
                 revisions,
@@ -819,9 +820,25 @@ impl Repository {
         {
             return Ok(entries);
         }
-        let mut objects = InspectionObjects::new(self, &common)?;
-        let mut changes = TreeChanges::new(self)?;
-        let (tips, exclude) = self.log_tips(revisions, walk)?;
+        // All three readers inspect this same repository. Reuse the
+        // negative replacement snapshot for the auxiliary readers.
+        let replaced = objects.has_replacements();
+        let make_changes = || TreeChanges::new(self);
+        let mut changes = if replaced {
+            make_changes()?
+        } else {
+            crate::replace::without_objects(make_changes)?
+        };
+        let (tips, exclude) = if !walk.has_ref_selectors()
+            && (revisions.is_empty() || revisions.len() == 1 && revisions[0] == b"HEAD".as_slice())
+        {
+            (
+                vec![(objects.head_commit(self)?, b"HEAD".to_vec())],
+                Vec::new(),
+            )
+        } else {
+            self.log_tips(revisions, walk)?
+        };
         let selection = self.log_graph_selection(revisions, walk)?;
         if options.line_trace.is_some()
             && (tips.len() != 1
@@ -838,7 +855,12 @@ impl Repository {
         for (index, (tip, _)) in tips.iter().enumerate() {
             sources.entry(*tip).or_insert(index);
         }
-        let mut abbreviations = self.abbreviations(options.abbreviation)?;
+        let abbreviate = || self.abbreviations(options.abbreviation);
+        let mut abbreviations = if replaced {
+            abbreviate()?
+        } else {
+            crate::replace::without_objects(abbreviate)?
+        };
         if options.follow && tips.len() > 1 {
             return Err(Error::UnsupportedCapability(
                 "--follow requires one starting commit",
@@ -949,7 +971,7 @@ impl Repository {
             && stored_edges
             && self.config_bool("core.commitgraph")? != Some(false)
             && self.config_bool("commitgraph.readchangedpaths")? != Some(false)
-            && crate::replace::for_reads(&self.inner)?.is_empty()
+            && !replaced
         {
             match WalkGraph::load_for_paths(&common.sub(b"objects")?, self.object_hash(), &keys) {
                 Ok(graph) => graph,

@@ -5,7 +5,7 @@ use super::{
     wide, word,
 };
 
-// At most 64 KiB per open point index. Pages are aligned within a
+// The initial LRU holds at most 64 KiB per index. Pages align within a
 // table so an OID or offset never straddles a page boundary.
 const PAGE_BYTES: usize = 4096;
 const MAX_PAGES: usize = 16;
@@ -17,8 +17,9 @@ pub(in crate::store) struct PointIndex {
     pub(in crate::store) pack_hash: Oid,
     large_rows: usize,
     pages: Vec<(usize, Vec<u8>)>,
-    #[cfg(test)]
     page_reads: usize,
+    promote_len: usize,
+    resident: Vec<u8>,
 }
 
 impl PointIndex {
@@ -61,13 +62,25 @@ impl PointIndex {
             pack_hash,
             large_rows,
             pages: Vec::new(),
-            #[cfg(test)]
             page_reads: 0,
+            promote_len: 0,
+            resident: Vec::new(),
         })
     }
 
     pub(in crate::store) fn count(&self) -> usize {
         self.fanout[256]
+    }
+
+    /// A long walk can revisit every index page many times in random order.
+    /// Reserve from a catalog-wide allowance, but pay for the contiguous
+    /// tables only after the small LRU has sustained enough misses.
+    pub(in crate::store) fn allow_resident(&mut self, budget: &mut usize) {
+        let len = self.count() * (self.pack_hash.kind().byte_len() + 8) + self.large_rows * 8;
+        if len <= *budget {
+            self.promote_len = len;
+            *budget -= len;
+        }
     }
 
     fn record(
@@ -79,6 +92,22 @@ impl PointIndex {
     ) -> Result<&[u8], Error> {
         if row >= rows {
             return Err(Error::Malformed("pack index row"));
+        }
+        if self.promote_len != 0
+            && self.page_reads >= (self.promote_len / (PAGE_BYTES * 8)).max(128)
+        {
+            let mut tables = vec![0; self.promote_len];
+            file_read_exact_at(&mut self.file, &mut tables, START as u64)?;
+            self.resident = tables;
+            self.pages.clear();
+            self.promote_len = 0;
+        }
+        if !self.resident.is_empty() {
+            let offset = table - START + row * width;
+            return self
+                .resident
+                .get(offset..offset + width)
+                .ok_or(Error::Malformed("pack index row"));
         }
         let per_page = PAGE_BYTES / width;
         let first = row - row % per_page;
@@ -93,10 +122,7 @@ impl PointIndex {
             };
             data.resize((rows - first).min(per_page) * width, 0);
             file_read_exact_at(&mut self.file, &mut data, at as u64)?;
-            #[cfg(test)]
-            {
-                self.page_reads += 1;
-            }
+            self.page_reads += 1;
             self.pages.insert(0, (at, data));
         }
         let start = (row - first) * width;
@@ -112,6 +138,20 @@ impl PointIndex {
     fn lower_bound(&mut self, id: Oid) -> Result<usize, Error> {
         let first = id.as_bytes()[0] as usize;
         let (mut lo, mut hi) = (self.fanout[first], self.fanout[first + 1]);
+        // After promotion, compare borrowed names in place without
+        // re-entering the page cache or constructing intermediate OIDs.
+        if !self.resident.is_empty() {
+            let width = self.pack_hash.kind().byte_len();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if &self.resident[mid * width..][..width] < id.as_bytes() {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Ok(lo);
+        }
         // Hashes are usually close to uniformly distributed within the
         // first-byte bucket. Prefetch a small interval at the estimated
         // rank. Bounds, not the estimate, determine the actual answer.
@@ -168,7 +208,7 @@ impl PointIndex {
     pub(in crate::store) fn mark_present(
         &mut self,
         pending: &mut [u32],
-        id_at: impl Fn(u32) -> Oid,
+        id_at: impl Fn(u32) -> Oid + Sync,
     ) -> Result<(), Error> {
         if pending.len() <= 64 {
             for pos in pending {
@@ -181,15 +221,57 @@ impl PointIndex {
             return Ok(());
         }
         let width = self.pack_hash.kind().byte_len();
-        use std::io::{Read, Seek, SeekFrom};
-        self.file.seek(SeekFrom::Start(START as u64))?;
+        let count = self.count();
+        // Disjoint fanout ranges share the held index via positional reads.
+        // Each requested ID belongs to one range. No worker scans a second
+        // worker's rows, even with uneven bucket sizes.
+        #[cfg(unix)]
+        if pending.len() >= 4096 && count >= 65_536 {
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+            return std::thread::scope(|scope| {
+                let mut tasks = Vec::new();
+                let mut rest = pending;
+                let id_at = &id_at;
+                for i in 0..workers {
+                    let end = (i + 1) * 256 / workers;
+                    let split =
+                        rest.partition_point(|&pos| usize::from(id_at(pos).as_bytes()[0]) < end);
+                    let (ids, tail) = rest.split_at_mut(split);
+                    rest = tail;
+                    let rows = self.fanout[i * 256 / workers]..self.fanout[end];
+                    if ids.is_empty() || rows.is_empty() {
+                        continue;
+                    }
+                    let mut file = self.file.try_clone()?;
+                    tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                        Self::mark_rows(&mut file, rows, width, ids, id_at)
+                    })?);
+                }
+                for task in tasks {
+                    task.join()
+                        .map_err(|_| Error::Malformed("pack coverage worker failed"))??;
+                }
+                Ok(())
+            });
+        }
+        Self::mark_rows(&mut self.file, 0..count, width, pending, &id_at)
+    }
+
+    fn mark_rows(
+        file: &mut File,
+        rows: std::ops::Range<usize>,
+        width: usize,
+        pending: &mut [u32],
+        id_at: &impl Fn(u32) -> Oid,
+    ) -> Result<(), Error> {
         const ROWS: usize = 32_768;
-        let mut block = vec![0; width * ROWS];
+        let mut block = vec![0; width * ROWS.min(rows.len())];
         let mut positions = pending.iter_mut().peekable();
-        for row in (0..self.count()).step_by(ROWS) {
-            let n = (self.count() - row).min(ROWS);
+        let end = rows.end;
+        for row in rows.step_by(ROWS) {
+            let n = (end - row).min(ROWS);
             let bytes = &mut block[..n * width];
-            self.file.read_exact(bytes)?;
+            file_read_exact_at(file, bytes, (START + row * width) as u64)?;
             let mut first = 0;
             while let Some(pos) = positions.peek_mut() {
                 let id = id_at(**pos);
@@ -322,6 +404,7 @@ mod tests {
             for row in 0..65536u64 {
                 bytes.extend_from_slice(&((1u64 << 33) + row).to_be_bytes());
             }
+            let table_bytes = bytes.len() - START;
             bytes.resize(bytes.len() + 2 * width, 0);
             std::fs::write(dir.path().join(&name), bytes)?;
             let anchor = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
@@ -350,6 +433,39 @@ mod tests {
             assert!(pending.iter().all(|&pos| pos == u32::MAX));
             assert_eq!(index.pages.len(), MAX_PAGES);
             assert!(index.page_reads > MAX_PAGES);
+
+            // A wide, shuffled traversal pays for the tables once, but
+            // ordinary point readers keep their original page limit.
+            let mut budget = 4 * 1024 * 1024;
+            index.allow_resident(&mut budget);
+            assert_eq!(budget, 4 * 1024 * 1024 - table_bytes);
+            for passes in [1, 2, 4] {
+                for n in 0..passes * 1024 {
+                    let row = (n * 7919) % 65536;
+                    let entry = index.find(oid(row)?)?.ok_or("missing random row")?;
+                    assert_eq!(entry.stream_crc, Some(row));
+                    assert_eq!(entry.offset, (1u64 << 33) + u64::from(row));
+                }
+                assert_eq!(budget + index.resident.len(), 4 * 1024 * 1024);
+                assert!(index.page_reads < 400);
+                assert!(index.pages.is_empty());
+            }
+
+            // Cover every fanout boundary with a mix of hits and misses.
+            let mut positions = (0..8192).collect::<Vec<u32>>();
+            let queries = positions
+                .iter()
+                .map(|&n| {
+                    let mut data = [0u8; 32];
+                    data[..2].copy_from_slice(&((n * 8) as u16).to_be_bytes());
+                    data[2] = (n % 2) as u8;
+                    Oid::from_bytes(hash, &data[..width]).map_err(Error::from)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            index.mark_present(&mut positions, |pos| queries[pos as usize])?;
+            for (n, &pos) in positions.iter().enumerate() {
+                assert_eq!(pos, if n % 2 == 0 { u32::MAX } else { n as u32 });
+            }
         }
         Ok(())
     }

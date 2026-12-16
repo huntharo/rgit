@@ -506,7 +506,9 @@ impl Repository {
             .collect()
     }
 
-    fn resolve_commit_with_refs<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
+    pub(crate) fn resolve_commit_with_refs<
+        D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>,
+    >(
         &self,
         revision: &BStr,
         refs: &crate::store::refs::RefView<'_>,
