@@ -543,7 +543,8 @@ impl LocalRepository {
         };
         drop(reader);
         let old_tree = previous.map(|snapshot| snapshot.leaves).unwrap_or_default();
-        if receive.is_some() && source != old_tree {
+        let staged_overlay = source != old_tree;
+        if receive.is_some() && staged_overlay {
             return Err(Error::UnsupportedCapability(
                 "receive checkout requires a clean index",
             ));
@@ -555,16 +556,16 @@ impl LocalRepository {
                 .cloned()
                 .collect::<BTreeSet<_>>()
         } else {
-            let mut updates = BTreeSet::new();
-            for path in old_tree.keys().chain(target.keys()) {
-                let (base, staged, chosen) =
-                    (old_tree.get(path), source.get(path), target.get(path));
-                if base != chosen && staged != chosen {
-                    if staged != base && !options.merge {
+            let mut updates = super::switch::changed_paths(&old_tree, &target);
+            if staged_overlay {
+                for path in &updates {
+                    let staged = source.get(path);
+                    if staged != target.get(path) && staged != old_tree.get(path) && !options.merge
+                    {
                         return Err(WorkflowError::ChangedPath(path.clone()).into());
                     }
-                    updates.insert(path.clone());
                 }
+                updates.retain(|path| source.get(path) != target.get(path));
             }
             updates
         };
@@ -581,7 +582,11 @@ impl LocalRepository {
             Some(row)
         }));
         next.sort_unstable_by_key(|entry| entry.path);
-        validate_names(self, next.iter().map(|entry| entry.path))?;
+        // The target snapshot already passed name validation. Only a
+        // staged overlay can introduce new case or file/directory aliases.
+        if !force && staged_overlay {
+            validate_names(self, next.iter().map(|entry| entry.path))?;
+        }
         let paths = updates.difference(&visibility.outside).cloned().collect();
         let mut checkout = Checkout::branch(
             self,

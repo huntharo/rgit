@@ -24,8 +24,8 @@ use super::{
     refs::{create_ref_dirs, format_signature},
     sparse_checkout::{SparsePaths, SparseWorking},
     switch::{
-        Checkout, IndexSnapshot, Leaf, Tree, TreeSnapshot, encode_index, entry, indexed_gitlinks,
-        validate_names,
+        Checkout, IndexSnapshot, Leaf, Tree, TreeSnapshot, changed_paths, encode_index, entry,
+        indexed_gitlinks, validate_names,
     },
 };
 
@@ -2346,7 +2346,9 @@ impl<'a> History<'a> {
     fn prepare(&self, state: &State) -> Result<Prepared, Error> {
         self.local.check_head(&state.head(), Some(state.current))?;
         let snapshot = IndexSnapshot::read(&self.local.git)?;
-        let staged = self.indexed(&snapshot)?;
+        let mut input = self.decode(&snapshot)?;
+        let staged = indexed_gitlinks(&input.entries, self.sparse.is_some())?;
+        super::index::smudge_racy_entries(&mut input, snapshot.bytes().is_some());
         let mut reader = crate::store::odb::ReadSession::new(&self.db);
         let current = if state.kind == HistoryKind::Merge {
             self.local
@@ -2585,11 +2587,7 @@ impl<'a> History<'a> {
         } else {
             SparsePaths::default()
         };
-        let bytes = index_plan.index(
-            self.local.hash(),
-            self.local.index_version(snapshot.bytes())?,
-            &projection.skipped,
-        )?;
+        let bytes = index_plan.index(self.local.hash(), &input, &projection.skipped)?;
         if carry {
             // Generic checkout can recreate missing files. A missing tracked
             // input here is an overlapping unstaged deletion.
@@ -3140,14 +3138,7 @@ impl<'a> History<'a> {
         }
         let tree = self.indexed(&snapshot)?;
         self.repo.rerere_automatic()?;
-        let mut reader = crate::store::odb::ReadSession::new(&self.db);
-        for leaf in tree.values() {
-            if leaf.mode != 0o160000 {
-                blob(&mut reader, leaf.oid)?;
-                self.local.sync_object(leaf.oid)?;
-            }
-        }
-        validate_names(&self.local, tree.keys().map(Vec::as_slice))?;
+        self.check_resolution(&tree)?;
         let staged = self.write_tree(&tree)?;
         lock.confirm_ownership()?;
         snapshot.confirm(&self.local.git)?;
@@ -3159,6 +3150,41 @@ impl<'a> History<'a> {
         self.advance(state, None)?;
         drop(lock);
         Ok(())
+    }
+
+    fn check_resolution(&self, tree: &Tree) -> Result<(), Error> {
+        let mut seen = std::collections::HashSet::with_capacity(tree.len());
+        let mut blobs: Vec<_> = tree
+            .values()
+            .filter(|leaf| leaf.mode != 0o160000)
+            .map(|leaf| ObjectId::from(leaf.oid))
+            .filter(|id| seen.insert(*id))
+            .enumerate()
+            .collect();
+        drop(seen);
+        if blobs.len() >= 1024 && !super::object::failpoint_active() {
+            blobs.sort_unstable_by_key(|&(_, id)| id);
+        }
+        // Use the integration database so alternates and promised blobs
+        // retain the same lookup policy as checkout.
+        let mut reader = crate::store::odb::ReadSession::new(&self.db);
+        super::commit::check_blob_headers(&blobs, |id| Ok(reader.read_header(id.oid())?.0.into()))
+            .map_err(|(_, error)| error)?;
+        // Take the loose inventory after any promisor fetch. A Bloom hit
+        // is only a candidate. Never skip a loose copy shadowing a pack.
+        drop(reader);
+        let objects = self.local.common.sub(b"objects")?;
+        let mut inventory = crate::store::odb::ReadSession::new(&self.db);
+        let mut loose = BTreeSet::new();
+        for (_, id) in blobs {
+            if inventory.may_be_loose(id.oid())
+                && super::object::check_loose_path(&objects, &id)?.is_some()
+            {
+                loose.insert(id.oid());
+            }
+        }
+        self.local.sync_checkout_objects(loose)?;
+        validate_names(&self.local, tree.keys().map(Vec::as_slice))
     }
 
     fn commit_resolution(
@@ -3214,14 +3240,7 @@ impl<'a> History<'a> {
         } else {
             Vec::new()
         };
-        let mut reader = crate::store::odb::ReadSession::new(&self.db);
-        for leaf in tree.values() {
-            if leaf.mode != 0o160000 {
-                blob(&mut reader, leaf.oid)?;
-                self.local.sync_object(leaf.oid)?;
-            }
-        }
-        validate_names(&self.local, tree.keys().map(Vec::as_slice))?;
+        self.check_resolution(&tree)?;
         let plan = self.plan_tree(&tree, state.current)?;
         if matches!(state.kind, HistoryKind::CherryPick | HistoryKind::Revert)
             && !self.request.allow_empty
@@ -3267,12 +3286,8 @@ impl<'a> History<'a> {
             .map(|(path, leaf)| (path.as_slice(), leaf.mode, ObjectId::from(leaf.oid)))
             .collect();
         let anchors = super::refs::RefAnchors::open(self.repo)?;
-        Repository::plan_with_existing(
-            self.local.hash(),
-            &entries,
-            Some(&anchors),
-            Some(tree_id(&self.db, parent)?.into()),
-        )
+        tree_id(&self.db, parent)?;
+        Repository::plan_with_existing(self.local.hash(), &entries, Some(&anchors))
     }
 
     fn write_tree(&self, tree: &Tree) -> Result<Oid, Error> {
@@ -4291,10 +4306,10 @@ impl IntegrationPlan {
     fn index(
         &self,
         hash: rgit_kernel::oid::HashKind,
-        version: u8,
+        input: &crate::inspection::IndexState,
         skipped: &BTreeSet<Vec<u8>>,
     ) -> Result<Vec<u8>, Error> {
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(self.worktree.len());
         // A split rename retains a stage-1 entry at the source even
         // though no working file remains there.
         for (path, stages) in &self.stages {
@@ -4307,17 +4322,28 @@ impl IntegrationPlan {
                 }
             }
         }
+        // Keep the already smudged stat fields only for identical rows.
+        // Clearing every row forces the next checkout to read every file.
+        let mut prior = input.entries.iter().peekable();
         for (path, leaf) in &self.worktree {
             if !self.stages.contains_key(path) {
                 let mut row = entry(path, *leaf);
                 row.skip_worktree = skipped.contains(path);
+                while prior.next_if(|old| old.path < *path).is_some() {}
+                if let Some(old) = prior.next_if(|old| old.path == *path)
+                    && old.mode == leaf.mode
+                    && old.id.oid() == row.oid
+                    && old.skip_worktree == row.skip_worktree
+                {
+                    row.stat = old.kernel_entry().stat;
+                }
                 entries.push(row);
             }
         }
         if !self.stages.is_empty() {
             entries.sort_by(|a, b| a.path.cmp(b.path).then(a.stage.cmp(&b.stage)));
         }
-        encode_index(hash, version, &entries)
+        encode_index(hash, input.version, &entries)
     }
 }
 
@@ -4681,15 +4707,6 @@ fn apply_delta(index: &mut Tree, target: &Tree, delta: &BTreeSet<Vec<u8>>) {
             index.remove(path);
         }
     }
-}
-
-fn changed_paths(source: &Tree, target: &Tree) -> BTreeSet<Vec<u8>> {
-    source
-        .keys()
-        .chain(target.keys())
-        .filter(|path| source.get(*path) != target.get(*path))
-        .cloned()
-        .collect()
 }
 
 fn write_file(root: &Anchor, name: &[u8], bytes: &[u8]) -> Result<(), Error> {

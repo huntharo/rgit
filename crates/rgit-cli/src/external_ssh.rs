@@ -315,9 +315,31 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-struct ProcessSession {
-    input: Option<ChildStdin>,
-    output: Option<ChildStdout>,
+fn retry_interrupted<T>(
+    cancel: Option<&Cancellation>,
+    mut action: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    loop {
+        if cancel.is_some_and(Cancellation::is_cancelled) {
+            return Err(io::Error::other("SSH transport cancelled"));
+        }
+        match action() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+fn abort_child(child: &mut Child) -> io::Result<ExitStatus> {
+    // Cancellation must never interrupt cleanup or leave the child unreaped.
+    let _ = retry_interrupted(None, || child.kill());
+    retry_interrupted(None, || child.wait())
+}
+
+struct ProcessSession<I = ChildStdin, O = ChildStdout> {
+    input: Option<I>,
+    output: Option<O>,
+    cancel: Cancellation,
     abort: Sender<()>,
     waiter: Option<JoinHandle<io::Result<ExitStatus>>>,
 }
@@ -326,20 +348,23 @@ impl ProcessSession {
     fn start(mut command: Command, cancellation: Cancellation) -> io::Result<Self> {
         let (start, child) = mpsc::sync_channel::<Child>(0);
         let (abort, stop) = mpsc::channel();
+        let cancel = cancellation.clone();
         let waiter = thread::Builder::new()
             .name("rgit-ssh".into())
             .spawn(move || {
                 let mut child = child.recv().map_err(io::Error::other)?;
                 loop {
-                    if let Some(status) = child.try_wait()? {
-                        return Ok(status);
+                    match child.try_wait() {
+                        Ok(Some(status)) => return Ok(status),
+                        Ok(None) => {}
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(error) => return Err(error),
                     }
                     if cancellation.is_cancelled()
                         || stop.recv_timeout(Duration::from_millis(25))
                             != Err(RecvTimeoutError::Timeout)
                     {
-                        let _ = child.kill();
-                        return child.wait();
+                        return abort_child(&mut child);
                     }
                 }
             })?;
@@ -349,18 +374,20 @@ impl ProcessSession {
         let output = child.stdout.take();
         if let Err(error) = start.send(child) {
             let mut child = error.0;
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = abort_child(&mut child);
             return Err(io::Error::other("SSH child reaper stopped"));
         }
         Ok(Self {
             input,
             output,
+            cancel,
             abort,
             waiter: Some(waiter),
         })
     }
+}
 
+impl<I, O> ProcessSession<I, O> {
     fn wait(&mut self) -> io::Result<ExitStatus> {
         self.waiter
             .take()
@@ -370,28 +397,31 @@ impl ProcessSession {
     }
 }
 
-impl Read for ProcessSession {
+impl<I, O: Read> Read for ProcessSession<I, O> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.output
+        let output = self
+            .output
             .as_mut()
-            .ok_or_else(|| io::Error::other("SSH stdout closed"))?
-            .read(buf)
+            .ok_or_else(|| io::Error::other("SSH stdout closed"))?;
+        retry_interrupted(Some(&self.cancel), || output.read(buf))
     }
 }
 
-impl Write for ProcessSession {
+impl<I: Write, O> Write for ProcessSession<I, O> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.input
+        let input = self
+            .input
             .as_mut()
-            .ok_or_else(|| io::Error::other("SSH stdin closed"))?
-            .write(buf)
+            .ok_or_else(|| io::Error::other("SSH stdin closed"))?;
+        retry_interrupted(Some(&self.cancel), || input.write(buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.input
+        let input = self
+            .input
             .as_mut()
-            .ok_or_else(|| io::Error::other("SSH stdin closed"))?
-            .flush()
+            .ok_or_else(|| io::Error::other("SSH stdin closed"))?;
+        retry_interrupted(Some(&self.cancel), || input.flush())
     }
 }
 
@@ -408,7 +438,7 @@ impl SshSession for ProcessSession {
     }
 }
 
-impl Drop for ProcessSession {
+impl<I, O> Drop for ProcessSession<I, O> {
     fn drop(&mut self) {
         if self.waiter.is_some() {
             let _ = self.abort.send(());
@@ -420,6 +450,85 @@ impl Drop for ProcessSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Pipe {
+        attempts: usize,
+        cancel: Option<Cancellation>,
+    }
+
+    impl Pipe {
+        fn attempt(&mut self) -> io::Result<()> {
+            self.attempts += 1;
+            if self.attempts == 2
+                && let Some(cancel) = &self.cancel
+            {
+                cancel.cancel();
+            }
+            if self.attempts.is_multiple_of(3) {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::Interrupted.into())
+            }
+        }
+    }
+
+    impl Read for Pipe {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.attempt()?;
+            b"x".as_slice().read(buf)
+        }
+    }
+
+    impl Write for Pipe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.attempt()?;
+            assert_eq!(buf, b"ab");
+            Ok(1)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.attempt()
+        }
+    }
+
+    fn pipe_session() -> ProcessSession<Pipe, Pipe> {
+        ProcessSession {
+            input: Some(Pipe::default()),
+            output: Some(Pipe::default()),
+            cancel: Cancellation::default(),
+            abort: mpsc::channel().0,
+            waiter: None,
+        }
+    }
+
+    #[test]
+    fn pipes_retry_interrupted_io() {
+        let mut session = pipe_session();
+        let mut buf = [0];
+        let read = session.read(&mut buf);
+        let write = session.write(b"ab");
+        let flush = session.flush();
+        assert!(
+            matches!(read, Ok(1)) && matches!(write, Ok(1)) && flush.is_ok(),
+            "read {read:?}, write {write:?}, flush {flush:?}"
+        );
+        assert_eq!(&buf, b"x");
+    }
+
+    #[test]
+    fn cancellation_stops_pipe_retries_but_allows_reaping() {
+        let mut session = pipe_session();
+        let input = session.input.get_or_insert_default();
+        input.cancel = Some(session.cancel.clone());
+        let result = session.flush();
+        assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::Other));
+        assert_eq!(session.input.as_ref().map(|p| p.attempts), Some(2));
+
+        let mut wait = Pipe::default();
+        assert!(retry_interrupted(None, || wait.attempt()).is_ok());
+        assert_eq!(wait.attempts, 3);
+    }
 
     #[test]
     fn literal_commands_reject_control_bytes_and_del() {
