@@ -548,6 +548,41 @@ impl ObjectDatabase {
         Ok(true)
     }
 
+    // Restrict concurrent metadata readers to small numbers of packs.
+    // Avoid replicating a full MIDX, a chain, or large in-memory indexes.
+    pub(crate) fn parallel_headers(&self) -> bool {
+        if self.promisor.is_some() || !self.alternates.is_empty() {
+            return false;
+        }
+        let Ok(dir) = self.objects.sub(b"pack") else {
+            return false;
+        };
+        let Ok(files) = dir.read_dir_types(b"") else {
+            return false;
+        };
+        let indexes = files
+            .iter()
+            .filter(|(name, _)| super::midx::valid_idx(name, self.kind))
+            .map(|(name, _)| name.as_slice())
+            .collect::<BTreeSet<_>>();
+        if indexes.is_empty()
+            || indexes.len() > 4
+            || !matches!(
+                dir.lstat(b"multi-pack-index.d/multi-pack-index-chain"),
+                Ok(None)
+            )
+        {
+            return false;
+        }
+        match dir.lstat(b"multi-pack-index") {
+            Ok(None) => true,
+            Ok(Some(meta)) if meta.len >= 1024 * 1024 => {
+                Midx::covered_by_indexes(&dir, self.kind, &indexes).unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+
     /// Number of reachable alternate object directories.
     pub(crate) fn alternate_count(&self) -> usize {
         self.alternates.len()
@@ -736,6 +771,7 @@ impl OdbSession<'_> {
 
 pub(crate) struct ReadSession<D> {
     verify_packs: bool,
+    pub(crate) long_walk: bool,
     stream_tip: bool,
     cached_tip: Option<(Oid, Object)>,
     loose_shards: Option<LooseShards>,
@@ -770,9 +806,8 @@ impl Resolved {
 /// Enforces both a strict total-byte cap (`DELTA_CACHE_MAX_BYTES`) and an entry
 /// count cap (`DELTA_CACHE_MAX_ENTRIES`) so peak RSS stays bounded.
 struct DeltaBaseCache {
-    // Only bulk walks retain enough bases to justify an eviction index.
-    recency: Option<BTreeMap<u64, (usize, u64)>>,
     entries: HashMap<(usize, u64), (Resolved, u64)>,
+    recency: BTreeMap<u64, (usize, u64)>,
     bytes: usize,
     clock: u64,
     max_bytes: usize,
@@ -782,8 +817,8 @@ struct DeltaBaseCache {
 impl Default for DeltaBaseCache {
     fn default() -> Self {
         Self {
-            recency: None,
             entries: HashMap::new(),
+            recency: BTreeMap::new(),
             bytes: 0,
             clock: 0,
             max_bytes: DELTA_CACHE_MAX_BYTES,
@@ -796,8 +831,8 @@ impl DeltaBaseCache {
     #[cfg(test)]
     fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
         Self {
-            recency: None,
             entries: HashMap::new(),
+            recency: BTreeMap::new(),
             bytes: 0,
             clock: 0,
             max_bytes,
@@ -808,10 +843,8 @@ impl DeltaBaseCache {
     fn get(&mut self, key: (usize, u64)) -> Option<Resolved> {
         if let Some((resolved, last_used)) = self.entries.get_mut(&key) {
             self.clock = self.clock.wrapping_add(1);
-            if let Some(order) = &mut self.recency {
-                order.remove(last_used);
-                order.insert(self.clock, key);
-            }
+            self.recency.remove(last_used);
+            self.recency.insert(self.clock, key);
             *last_used = self.clock;
             bump_delta_cache_hit();
             Some(resolved.clone())
@@ -828,10 +861,8 @@ impl DeltaBaseCache {
         }
         if let Some((existing, last_used)) = self.entries.get_mut(&key) {
             self.clock = self.clock.wrapping_add(1);
-            if let Some(order) = &mut self.recency {
-                order.remove(last_used);
-                order.insert(self.clock, key);
-            }
+            self.recency.remove(last_used);
+            self.recency.insert(self.clock, key);
             *last_used = self.clock;
             if existing.verified_oid.is_none() && value.verified_oid.is_some() {
                 existing.verified_oid = value.verified_oid;
@@ -839,15 +870,7 @@ impl DeltaBaseCache {
             return;
         }
         while self.bytes + len > self.max_bytes || self.entries.len() >= self.max_entries {
-            let oldest = match &mut self.recency {
-                Some(order) => order.pop_first().map(|(_, key)| key),
-                None => self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, (_, last_used))| *last_used)
-                    .map(|(&k, _)| k),
-            };
-            let Some(evict_key) = oldest else {
+            let Some((_, evict_key)) = self.recency.pop_first() else {
                 return;
             };
             if let Some((old, _)) = self.entries.remove(&evict_key) {
@@ -856,9 +879,7 @@ impl DeltaBaseCache {
             }
         }
         self.clock = self.clock.wrapping_add(1);
-        if let Some(order) = &mut self.recency {
-            order.insert(self.clock, key);
-        }
+        self.recency.insert(self.clock, key);
         self.entries.insert(key, (value.clone(), self.clock));
         self.bytes += len;
     }
@@ -1011,6 +1032,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             db,
             catalog: None,
             verify_packs: false,
+            long_walk: false,
             stream_tip: false,
             cached_tip: None,
             loose_shards: None,
@@ -1500,6 +1522,18 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         }
                         result => result?,
                     });
+                    if self.long_walk
+                        && let Some(Some(catalog)) = &mut self.catalog
+                    {
+                        let mut budget = 80 * 1024 * 1024;
+                        for point in catalog
+                            .slots
+                            .iter_mut()
+                            .filter_map(|slot| slot.point.as_mut())
+                        {
+                            point.allow_resident(&mut budget);
+                        }
+                    }
                 }
                 read(db, self.catalog.as_mut().and_then(Option::as_mut))
             })();
@@ -1882,8 +1916,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 // History revisits related directory deltas after walking
                 // unrelated subtrees. Keep bases across those visits, with
                 // independent byte and row caps and logarithmic eviction.
+                catalog.bulk_transfer = true;
                 catalog.delta_cache = DeltaBaseCache {
-                    recency: Some(BTreeMap::new()),
                     max_bytes: 96 * 1024 * 1024,
                     max_entries: 65_536,
                     ..Default::default()
@@ -1907,7 +1941,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if !db.replacements.is_empty() || catalog.slots.is_empty() {
                 return Ok(plan);
             }
-            if catalog.delta_cache.recency.is_some() {
+            if catalog.bulk_transfer {
+                catalog.bulk_transfer = false;
                 // The physical copy no longer needs the walk's bases.
                 catalog.delta_cache = DeltaBaseCache::default();
                 for slot in &mut catalog.slots {
@@ -2655,6 +2690,7 @@ struct Catalog {
     verified: bool,
     decode: Option<pack::DecodeBuffers>,
     delta_cache: DeltaBaseCache,
+    bulk_transfer: bool,
 }
 
 impl Catalog {
@@ -2690,6 +2726,7 @@ impl Catalog {
             headers: HashMap::new(),
             header_stream: None,
             delta_cache: DeltaBaseCache::default(),
+            bulk_transfer: false,
         }
     }
 
@@ -2731,18 +2768,23 @@ impl Catalog {
             }
             c
         };
+        // Incremental packs next to a large MIDX can be much smaller than
+        // the base. Keep those positional too, so opening a single tip
+        // need not build a reverse map and fault in MiB-sized windows.
+        let index_threshold = if large_midx { 256 * 1024 } else { THRESHOLD };
         for slot in &mut catalog.slots {
             if catalog
                 .pack_dir
                 .lstat(&slot.idx_name)?
-                .is_some_and(|m| m.len >= THRESHOLD)
+                .is_some_and(|m| m.len >= index_threshold)
             {
-                slot.point = Some(Box::new(pack::point::PointIndex::open(
+                let point = pack::point::PointIndex::open(
                     &catalog.pack_dir,
                     &slot.idx_name,
                     hash,
                     &mut catalog.index_budget,
-                )?));
+                )?;
+                slot.point = Some(Box::new(point));
             }
         }
         Ok(Some(catalog))
@@ -2856,6 +2898,7 @@ impl Catalog {
             headers: HashMap::new(),
             header_stream: None,
             delta_cache: DeltaBaseCache::default(),
+            bulk_transfer: false,
         }))
     }
 
@@ -3082,7 +3125,7 @@ impl Catalog {
             );
             slot.pack = Some(match pack {
                 Ok(mut pack) => {
-                    if self.delta_cache.recency.is_some() {
+                    if self.bulk_transfer {
                         pack.scattered_reads();
                     }
                     pack
@@ -3735,47 +3778,42 @@ mod tests {
 
     #[test]
     fn delta_base_cache_enforces_lru_byte_and_entry_caps() {
-        for indexed in [false, true] {
-            reset_odb_perf_counters();
-            let mut cache = DeltaBaseCache::with_limits(1024, 3);
-            cache.recency = indexed.then(BTreeMap::new);
-            let make = |byte: u8, len: usize| {
-                Resolved::from_verified(
-                    Object {
-                        kind: ObjectKind::Blob,
-                        data: vec![byte; len],
-                    },
-                    None,
-                )
-            };
-            cache.insert((0, 10), &make(1, 300));
-            cache.insert((0, 20), &make(2, 300));
-            cache.insert((0, 30), &make(3, 300));
-            assert_eq!(cache.bytes, 900);
-            assert_eq!(cache.entries.len(), 3);
+        reset_odb_perf_counters();
+        let mut cache = DeltaBaseCache::with_limits(1024, 3);
+        let make = |byte: u8, len: usize| {
+            Resolved::from_verified(
+                Object {
+                    kind: ObjectKind::Blob,
+                    data: vec![byte; len],
+                },
+                None,
+            )
+        };
+        cache.insert((0, 10), &make(1, 300));
+        cache.insert((0, 20), &make(2, 300));
+        cache.insert((0, 30), &make(3, 300));
+        assert_eq!(cache.bytes, 900);
+        assert_eq!(cache.entries.len(), 3);
 
-            // Touch (0, 10) so (0, 20) becomes LRU.
-            assert!(cache.get((0, 10)).is_some());
-            // Inserting 300 bytes exceeds both byte cap (1200 > 1024) and entry cap (3).
-            cache.insert((0, 40), &make(4, 300));
-            assert!(cache.bytes <= 1024);
-            assert!(cache.entries.len() <= 3);
-            assert!(cache.entries.contains_key(&(0, 10)));
-            assert!(!cache.entries.contains_key(&(0, 20)));
-            assert!(cache.entries.contains_key(&(0, 40)));
+        // Touch (0, 10) so (0, 20) becomes LRU.
+        assert!(cache.get((0, 10)).is_some());
+        // Inserting 300 bytes exceeds both byte cap (1200 > 1024) and entry cap (3).
+        cache.insert((0, 40), &make(4, 300));
+        assert!(cache.bytes <= 1024);
+        assert!(cache.entries.len() <= 3);
+        assert!(cache.entries.contains_key(&(0, 10)));
+        assert!(!cache.entries.contains_key(&(0, 20)));
+        assert!(cache.entries.contains_key(&(0, 40)));
 
-            // Oversized entry (> max_bytes) is rejected without evicting existing entries.
-            let before = cache.bytes;
-            cache.insert((0, 50), &make(5, 2048));
-            assert_eq!(cache.bytes, before);
-            assert!(!cache.entries.contains_key(&(0, 50)));
-            assert!(odb_perf_counters().delta_cache_evictions >= 1);
-            if let Some(order) = &cache.recency {
-                assert_eq!(order.len(), cache.entries.len());
-                for (key, (_, clock)) in &cache.entries {
-                    assert_eq!(order.get(clock), Some(key));
-                }
-            }
+        // Oversized entry (> max_bytes) is rejected without evicting existing entries.
+        let before = cache.bytes;
+        cache.insert((0, 50), &make(5, 2048));
+        assert_eq!(cache.bytes, before);
+        assert!(!cache.entries.contains_key(&(0, 50)));
+        assert!(odb_perf_counters().delta_cache_evictions >= 1);
+        assert_eq!(cache.recency.len(), cache.entries.len());
+        for (key, (_, clock)) in &cache.entries {
+            assert_eq!(cache.recency.get(clock), Some(key));
         }
     }
 

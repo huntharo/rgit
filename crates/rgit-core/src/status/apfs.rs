@@ -129,6 +129,14 @@ impl<'a> Inspection<'a> {
         }
     }
 
+    pub(crate) fn remember(&mut self, path: &[u8], batch: WalkBatch) {
+        if batch.count <= self.remaining {
+            self.remaining -= batch.count;
+            self.batches.insert(path.to_vec(), Some(batch.entries));
+            super::bump_status_perf(|work| work.apfs_walk_batches += 1);
+        }
+    }
+
     fn has_baseline(&self, path: &[u8]) -> bool {
         self.cache
             .as_ref()
@@ -194,10 +202,16 @@ impl<'a> Inspection<'a> {
                         if remaining == 0 {
                             break;
                         }
-                        let entries = dirs
-                            .get_held(parent)
-                            .ok()
-                            .and_then(|dir| batch(&dir, &mut remaining));
+                        let entries = dirs.get_held(parent).ok().and_then(|dir| {
+                            if parent.is_empty() {
+                                return batch(&dir, &mut remaining);
+                            }
+                            // Sorted, distinct parents in a worker-local
+                            // cache. No other reader owns their offsets.
+                            let entries = dir.apfs_fresh_entries(remaining)?;
+                            remaining -= entries.len();
+                            observations(&dir, entries)
+                        });
                         batches.push((parent.to_vec(), entries));
                     }
                     (budget - remaining, batches)
@@ -347,7 +361,10 @@ impl<'a> Inspection<'a> {
     }
 
     pub(crate) fn finish(&mut self) {
-        if let Some(cache) = self.cache.take() {
+        if let Some(cache) = self.cache.take()
+            && crate::environment::var_os("GIT_OPTIONAL_LOCKS").as_deref()
+                != Some(std::ffi::OsStr::new("0"))
+        {
             // Optional state. A held lock, concurrent publication, or an
             // unwritable Git directory cannot invalidate inspection output.
             let _ = cache.publish();
@@ -365,9 +382,43 @@ fn batch(dir: &Anchor, remaining: &mut usize) -> Option<Entries> {
     if *remaining == 0 {
         return None;
     }
-    let dev = dir.meta().ok()?.id.volume as i32;
     let entries = dir.apfs_entries(*remaining).ok()??;
     *remaining -= entries.len();
+    observations(dir, entries)
+}
+
+pub(crate) struct WalkBatch {
+    count: usize,
+    entries: Entries,
+}
+
+/// Only a complete enumeration can replace read_dir_types. Darwin vnode
+/// types other than regular files, directories and links are uncommon and
+/// use the ordinary listing, as do unavailable or ambiguous observations.
+pub(super) fn listing(dir: &Anchor) -> Option<(super::Listing, WalkBatch)> {
+    let entries = dir.apfs_fresh_entries(8192)?;
+    let count = entries.len();
+    let mut listing = Vec::with_capacity(count);
+    for entry in &entries {
+        let kind = match entry.object_type {
+            1 => Kind::File { executable: false },
+            2 => Kind::Dir,
+            5 => Kind::Symlink,
+            _ => return None,
+        };
+        listing.push((entry.name.clone(), kind));
+    }
+    Some((
+        listing,
+        WalkBatch {
+            count,
+            entries: observations(dir, entries)?,
+        },
+    ))
+}
+
+fn observations(dir: &Anchor, entries: Vec<rgit_fs_macos::DirectoryEntry>) -> Option<Entries> {
+    let dev = dir.meta().ok()?.id.volume as i32;
     let mut out = Entries::with_capacity(entries.len());
     for entry in entries {
         if !entry.is_regular() || entry.device != dev {

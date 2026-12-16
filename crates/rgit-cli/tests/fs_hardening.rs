@@ -1378,11 +1378,14 @@ fn readonly_inspection_snapshot_includes_no_lazy_apfs_writes() -> Result {
         assert!(!sidecar.exists());
         let baseline = snapshot(&fx.repo())?;
         let status = || {
-            lifecycle_support::proc::run(fx.s.driver.command(&fx.repo()).args([
-                "status",
-                "--porcelain",
-                "-uall",
-            ]))
+            // Allow optional writes in both runs so the cache setting alone
+            // distinguishes the read-only fixture from the positive control.
+            lifecycle_support::proc::run(
+                fx.s.driver
+                    .command(&fx.repo())
+                    .env("GIT_OPTIONAL_LOCKS", "1")
+                    .args(["status", "--porcelain", "-uall"]),
+            )
         };
         ok(&status()?, "read-only inspection")?;
         assert_preserved(

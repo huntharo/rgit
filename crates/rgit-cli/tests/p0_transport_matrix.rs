@@ -350,7 +350,11 @@ fn pull_explicit_branch_preserves_diverged_checkout() -> Result {
         };
         assert!(!out.status.success(), "{out:?}");
         assert_eq!(id(&dir, "HEAD")?, before);
-        assert_eq!(id(&dir, "FETCH_HEAD")?, id(root, "HEAD")?);
+        assert_eq!(
+            id(&dir, "FETCH_HEAD")?,
+            id(root, "HEAD")?,
+            "{name} did not fetch before refusing the merge: {out:?}"
+        );
         assert_eq!(fs::read(dir.join("file.txt"))?, b"changed\n");
     }
     compare_stores(root)

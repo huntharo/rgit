@@ -801,6 +801,31 @@ impl InspectionObjects {
         })
     }
 
+    pub(crate) fn head_commit(&mut self, repo: &Repository) -> Result<ObjectId, Error> {
+        let refs = repo.inner.head_view()?;
+        Ok(repo
+            .resolve_commit_with_refs(crate::BStr::new(b"HEAD"), &refs, &mut self.packed)?
+            .into())
+    }
+
+    pub(crate) fn expect_long_walk(&mut self) {
+        self.packed.long_walk = true;
+    }
+
+    /// Resolve a revision through the same object reader that will walk
+    /// its tree. Index stages and revision:path use the full path resolver.
+    pub(crate) fn resolve_revision(
+        &mut self,
+        repo: &Repository,
+        revision: &crate::BStr,
+    ) -> Result<ObjectId, Error> {
+        let bytes: &[u8] = revision.as_ref();
+        if bytes.contains(&b':') {
+            return repo.resolve(revision);
+        }
+        Ok(repo.inner.resolve_with(bytes, &mut self.packed)?.into())
+    }
+
     /// Whether `id`'s fan-out directory was absent when first listed. An
     /// unreadable listing marks nothing absent.
     fn fanout_absent(&mut self, id: &ObjectId) -> bool {
@@ -898,6 +923,61 @@ impl InspectionObjects {
 
     pub(crate) fn has_replacements(&self) -> bool {
         self.packed.database().has_replacements()
+    }
+
+    /// Split sorted IDs into disjoint fanout ranges. Each worker owns its
+    /// positional cursors and loose shard filters. Join in ID order so the
+    /// first failing header remains the same as in the serial reader.
+    pub(crate) fn batch_headers(
+        &mut self,
+        ids: &[ObjectId],
+        headers: &mut std::collections::HashMap<ObjectId, (ObjectKind, u64)>,
+    ) -> Result<(), Error> {
+        let db = self.packed.database();
+        if ids.len() < 4096 || !db.parallel_headers() {
+            for &id in ids {
+                headers.insert(id, self.header(id)?);
+            }
+            return Ok(());
+        }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+        let io = crate::fsx::current_io_scope();
+        std::thread::scope(|scope| {
+            let mut tasks = Vec::new();
+            for chunk in ids.chunks(ids.len().div_ceil(workers)) {
+                let io = io.clone();
+                let read = move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    let mut session = ReadSession::new(db);
+                    let mut found = Vec::with_capacity(chunk.len());
+                    for &id in chunk {
+                        let header = if id.is_empty_tree() {
+                            (ObjectKind::Tree, 0)
+                        } else {
+                            let (kind, size) = session.read_header(id.oid())?;
+                            (kind.into(), size)
+                        };
+                        found.push((id, header));
+                    }
+                    Ok::<_, Error>((found, crate::store::hotpath_counters()))
+                };
+                tasks.push(std::thread::Builder::new().spawn_scoped(scope, read)?);
+            }
+            for task in tasks {
+                let (found, counts) = task
+                    .join()
+                    .map_err(|_| store_corrupt("header worker failed"))??;
+                crate::store::count_work(|work| {
+                    work.header_lookups += counts.header_lookups;
+                    work.pack_headers += counts.pack_headers;
+                    work.pack_catalog_opens += counts.pack_catalog_opens;
+                    work.loose_header_probes += counts.loose_header_probes;
+                    work.delta_header_bytes += counts.delta_header_bytes;
+                });
+                headers.extend(found);
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn header(&mut self, id: ObjectId) -> Result<(ObjectKind, u64), Error> {

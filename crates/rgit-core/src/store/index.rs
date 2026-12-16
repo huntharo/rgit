@@ -221,8 +221,7 @@ impl IndexView {
     /// `overlap` must not depend on the index; its result is returned even
     /// when the index is invalid. A decoded view is published to `slot`
     /// and passed to `analyze`, which for a large index runs on the helper
-    /// thread while the checksum is computed on another; its result is
-    /// returned only when the checksum matches.
+    /// thread after decoding and checksum verification have both succeeded.
     pub(crate) fn read_with<'v, R, A: Send, F: FnOnce(&'v IndexView) -> A + Send>(
         slot: &'v OnceLock<IndexView>,
         data: Vec<u8>,
@@ -232,7 +231,7 @@ impl IndexView {
         analyze: F,
     ) -> (Result<Loaded<A, F>, Error>, R) {
         if data.len() < PARALLEL_CHECKSUM {
-            let loaded = Self::load(slot, data, hash, modified, None, analyze);
+            let loaded = Self::load(slot, data, hash, modified, false, analyze);
             return (loaded, overlap());
         }
         let mut input = Some((data, analyze));
@@ -242,7 +241,7 @@ impl IndexView {
                 .name("rgit-index-decode".into())
                 .spawn_scoped(scope, move || {
                     let (data, analyze) = input.take()?;
-                    Some(Self::load(slot, data, hash, modified, Some(scope), analyze))
+                    Some(Self::load(slot, data, hash, modified, true, analyze))
                 });
             let overlapped = overlap();
             let loaded = decode.ok().map(|handle| {
@@ -255,51 +254,45 @@ impl IndexView {
         // Without a helper thread the input is still here: decode inline.
         let loaded = match (spawned, input) {
             (Some(loaded), _) => loaded,
-            (None, Some((data, analyze))) => Self::load(slot, data, hash, modified, None, analyze),
+            (None, Some((data, analyze))) => Self::load(slot, data, hash, modified, false, analyze),
             (None, None) => Err(store_corrupt("index reader thread failed")),
         };
         (loaded, overlapped)
     }
 
-    /// Decode `data`, publish the view, then verify the checksum (on a
-    /// helper thread when `scope` allows) while `analyze` runs. A checksum
-    /// mismatch is reported before any structural error.
-    fn load<'scope, 'env, 'v: 'scope, A, F: FnOnce(&'v IndexView) -> A>(
+    /// Start hashing before decoding the first row. The helper borrows the
+    /// same immutable slab. Join it before moving the bytes into the view,
+    /// preserving checksum error precedence even on malformed indexes.
+    fn load<'v, A, F: FnOnce(&'v IndexView) -> A>(
         slot: &'v OnceLock<IndexView>,
         data: Vec<u8>,
         hash: HashKind,
         modified: SystemTime,
-        scope: Option<&'scope std::thread::Scope<'scope, 'env>>,
+        parallel: bool,
         analyze: F,
     ) -> Result<Loaded<A, F>, Error> {
-        let parts = match Self::decode_parts(&data, hash, usize::MAX) {
-            Ok(parts) => parts,
-            Err(error) => {
-                verify_checksum(&data, hash)?;
-                return Err(error);
+        let parts = std::thread::scope(|scope| {
+            let checksum = if parallel {
+                std::thread::Builder::new()
+                    .name("rgit-index-checksum".into())
+                    .spawn_scoped(scope, || verify_checksum(&data, hash))
+                    .ok()
+            } else {
+                None
+            };
+            let parts = Self::decode_parts(&data, hash, usize::MAX);
+            match checksum {
+                Some(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| Err(store_corrupt("index checksum thread failed")))?,
+                None => verify_checksum(&data, hash)?,
             }
-        };
-        let view = match parts.finish(data, hash, modified) {
-            Decoded::View(view) => publish(slot, view)?,
-            Decoded::Sparse(bytes) => {
-                verify_checksum(&bytes, hash)?;
-                return Ok(Loaded::Sparse(bytes, analyze));
-            }
-        };
-        let checksum = scope.and_then(|scope| {
-            std::thread::Builder::new()
-                .name("rgit-index-checksum".into())
-                .spawn_scoped(scope, move || verify_checksum(&view.data, hash))
-                .ok()
-        });
-        let analysis = analyze(view);
-        match checksum {
-            Some(handle) => handle
-                .join()
-                .unwrap_or_else(|_| Err(store_corrupt("index checksum thread failed")))?,
-            None => verify_checksum(&view.data, hash)?,
+            parts
+        })?;
+        match parts.finish(data, hash, modified) {
+            Decoded::View(view) => Ok(Loaded::View(analyze(publish(slot, view)?))),
+            Decoded::Sparse(bytes) => Ok(Loaded::Sparse(bytes, analyze)),
         }
-        Ok(Loaded::View(analysis))
     }
 
     /// Verify the checksum, then decode.
@@ -759,38 +752,67 @@ impl Parts {
         let width = hash.byte_len();
         let stage =
             |row: Row| ((halfword(data, row.record as usize + STAT_LEN + width) >> 12) & 3) as u8;
-        let mut previous: Option<(&[u8], u8)> = None;
-        for &row in &self.rows {
-            let next = (self.path(data, row), stage(row));
-            if let Some((path, stage)) = previous
-                && (path > next.0 || (path == next.0 && (stage == 0 || stage >= next.1)))
-            {
-                return Err(KernelError::InvalidIndexOrder.into());
+        let order = || -> Result<(), Error> {
+            let mut previous: Option<(&[u8], u8)> = None;
+            for &row in &self.rows {
+                let next = (self.path(data, row), stage(row));
+                if let Some((path, stage)) = previous
+                    && (path > next.0 || (path == next.0 && (stage == 0 || stage >= next.1)))
+                {
+                    return Err(KernelError::InvalidIndexOrder.into());
+                }
+                previous = Some(next);
             }
-            previous = Some(next);
-        }
+            Ok(())
+        };
         if self.sparse {
-            // Tree rows are validated, and expanded, by the owned reader.
-            return Ok(());
+            return order();
         }
-        let mut components = ComponentCache::default();
-        for &row in &self.rows {
-            if !matches!(
-                word(data, row.record as usize + 24),
-                0o100644 | 0o100755 | 0o120000 | 0o160000
-            ) {
-                return Err(KernelError::InvalidIndexEntry.into());
+        let paths = || -> Result<(), Error> {
+            let mut components = ComponentCache::default();
+            for &row in &self.rows {
+                if !matches!(
+                    word(data, row.record as usize + 24),
+                    0o100644 | 0o100755 | 0o120000 | 0o160000
+                ) {
+                    return Err(KernelError::InvalidIndexEntry.into());
+                }
+                let path = self.path(data, row);
+                if !components.valid(path) {
+                    return Err(Error::InvalidPath(path.to_vec()));
+                }
             }
-            let path = self.path(data, row);
-            if !components.valid(path) {
-                return Err(Error::InvalidPath(path.to_vec()));
-            }
+            Ok(())
+        };
+        let conflicts = || -> Result<(), Error> {
+            crate::inspection::validate_sorted_rows(
+                self.rows
+                    .iter()
+                    .map(|&row| (self.path(data, row), stage(row))),
+            )?;
+            Ok(())
+        };
+        // Check paths alongside ordering and conflict detection, retaining
+        // serial error precedence. Conflict detection requires sorted rows.
+        if self.rows.len() >= 16_384 {
+            std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, paths);
+                order()?;
+                let checked = conflicts();
+                let valid = match worker {
+                    Ok(handle) => handle
+                        .join()
+                        .unwrap_or_else(|_| Err(store_corrupt("index validation thread failed"))),
+                    Err(_) => paths(),
+                };
+                valid?;
+                checked
+            })?;
+        } else {
+            order()?;
+            paths()?;
+            conflicts()?;
         }
-        crate::inspection::validate_sorted_rows(
-            self.rows
-                .iter()
-                .map(|&row| (self.path(data, row), stage(row))),
-        )?;
         let mut rest = data
             .get(self.extensions.0..self.extensions.1)
             .unwrap_or_default();
@@ -830,15 +852,14 @@ impl<'a> ComponentCache<'a> {
             return true;
         };
         let unchecked = match self.directory {
+            Some(previous) if previous == directory => return true,
             Some(previous) => {
                 let common = previous
                     .iter()
                     .zip(directory)
                     .take_while(|(a, b)| a == b)
                     .count();
-                if common == previous.len() && common == directory.len() {
-                    None
-                } else if common == previous.len() && directory.get(common) == Some(&b'/') {
+                if common == previous.len() && directory.get(common) == Some(&b'/') {
                     Some(&directory[common + 1..])
                 } else {
                     match directory[..common].iter().rposition(|&byte| byte == b'/') {
