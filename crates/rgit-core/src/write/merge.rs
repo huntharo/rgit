@@ -364,15 +364,19 @@ impl Repository {
         &self,
         request: &CommitRequest,
         allow_shallow: bool,
+        tracked_ff: bool,
     ) -> Result<(), Error> {
         let history = History::open_integration(self, request, allow_shallow)?;
-        if allow_shallow && self.is_shallow()? {
-            // A no-op never projects a tree. Check the operation state and
-            // index now, then let merge planning protect affected paths
-            // once we know which tip was fetched.
+        if tracked_ff || allow_shallow && self.is_shallow()? {
+            // The fetched target determines which paths can be overwritten.
+            // Use merge's overlap checks for those paths, including the
+            // under-lock recheck. Unrelated edits stay in the worktree.
             history.start_head()?;
-            history.indexed(&IndexSnapshot::read(&history.local.git)?)?;
-            return Ok(());
+            let index = history.decode(&IndexSnapshot::read(&history.local.git)?)?;
+            return super::switch::check_integration_index(
+                &index.entries,
+                history.sparse.is_some(),
+            );
         }
         history.start().map(|_| ())
     }
@@ -511,13 +515,15 @@ impl Repository {
         // A single pair of tips supplies both ancestry answers and the
         // bases for three-way planning. Do not traverse the DAG three times.
         if let [(id, _)] = candidates.as_slice() {
-            history.merge_bases = Some(
-                if old == *id || !self.is_shallow()? && history.nearby_ancestor(old, *id)? {
-                    vec![old.into()]
-                } else {
-                    self.integration_bases(old.into(), (*id).into())?
-                },
-            );
+            history.merge_bases = Some(if old == *id {
+                vec![old.into()]
+            } else if !self.is_shallow()?
+                && let Some(base) = history.nearby_base(old, *id)?
+            {
+                vec![base.into()]
+            } else {
+                self.integration_bases(old.into(), (*id).into())?
+            });
         }
         let mut remaining = Vec::new();
         for &(id, name) in &candidates {
@@ -1859,23 +1865,60 @@ impl<'a> History<'a> {
         })
     }
 
-    // A witnessed parent path proves the unique best base. Bound speculative
-    // work on diverged histories and defer every inconclusive case to the DAG.
-    fn nearby_ancestor(&self, ancestor: Oid, mut tip: Oid) -> Result<bool, Error> {
+    // A linear prefix on the incoming side totally orders its commits.
+    // If EVERY path from HEAD hits that prefix, the nearest such hit to
+    // the incoming tip dominates every common ancestor. An open frontier
+    // (including a side parent beyond the budget) needs the general DAG.
+    fn nearby_base(&self, head: Oid, mut tip: Oid) -> Result<Option<Oid>, Error> {
+        const LIMIT: usize = 32;
         let mut reader = crate::store::odb::ReadSession::new(&self.db);
-        for _ in 0..32 {
-            let object = reader.read(tip).map_err(boxed)?;
+        let mut parents = |id| {
+            let object = reader.read(id).map_err(boxed)?;
             if object.kind != KernelKind::Commit {
                 return Err(WorkflowError::Malformed("commit type").into());
             }
-            let parents = crate::graph::commit_parents(&object.data, self.local.hash())?;
-            if parents.contains(&ancestor.into()) {
-                return Ok(true);
+            crate::graph::commit_parents(&object.data, self.local.hash())
+        };
+        let mut chain = vec![tip];
+        let head_parents = parents(head)?;
+        for _ in 0..LIMIT {
+            let edges = parents(tip)?;
+            if edges.contains(&head.into()) {
+                return Ok(Some(head));
             }
-            let Some(first) = parents.first() else { break };
+            if chain.last() == Some(&tip)
+                && let [parent] = edges.as_slice()
+            {
+                chain.push(parent.oid());
+                if head_parents.as_slice() == edges.as_slice() {
+                    return Ok(Some(parent.oid()));
+                }
+            }
+            let Some(first) = edges.first() else { break };
             tip = first.oid();
         }
-        Ok(false)
+        let mut pending = vec![head];
+        let mut seen = BTreeSet::new();
+        let mut nearest = chain.len();
+        while let Some(id) = pending.pop() {
+            if let Some(rank) = chain.iter().position(|&node| node == id) {
+                nearest = nearest.min(rank);
+            } else if seen.insert(id) {
+                if seen.len() > LIMIT {
+                    return Ok(None);
+                }
+                let edges = if id == head {
+                    head_parents.clone()
+                } else {
+                    parents(id)?
+                };
+                if edges.is_empty() || pending.len() + edges.len() > LIMIT {
+                    return Ok(None);
+                }
+                pending.extend(edges.into_iter().map(|id| id.oid()));
+            }
+        }
+        Ok(chain.get(nearest).copied())
     }
 
     fn start(&self) -> Result<(Head, Oid), Error> {
@@ -2575,7 +2618,11 @@ impl<'a> History<'a> {
             None
         };
         let index_plan = overlay.as_ref().unwrap_or(&plan);
-        validate_names(&self.local, index_plan.worktree.keys().map(Vec::as_slice))?;
+        // snapshot_tree already validated every target name. Merging
+        // staged entries into that tree can introduce a fresh collision.
+        if !carry || overlay.is_some() {
+            validate_names(&self.local, index_plan.worktree.keys().map(Vec::as_slice))?;
+        }
         let wt = self.local.workdir()?;
         let projection = if self.sparse.is_some() {
             let all_paths: BTreeSet<_> = ours
@@ -2588,7 +2635,16 @@ impl<'a> History<'a> {
             SparsePaths::default()
         };
         let bytes = index_plan.index(self.local.hash(), &input, &projection.skipped)?;
-        if carry {
+        // As in a fast-forward, a clean two-head merge only replaces
+        // the planned delta. Keep whole-tree checks for conflicts, replay,
+        // sparse projection and squash, whose recovery sets differ.
+        let delta_only = carry
+            || (state.kind == HistoryKind::Merge
+                && !state.squash
+                && self.sparse.is_none()
+                && state.todo.len() == 1
+                && plan.stages.is_empty());
+        if delta_only {
             // Generic checkout can recreate missing files. A missing tracked
             // input here is an overlapping unstaged deletion.
             for path in &paths {
@@ -2641,7 +2697,7 @@ impl<'a> History<'a> {
                 }
                 error
             })?;
-        if !carry {
+        if !delta_only {
             let visible = self.worktree_projection(ours)?;
             checkout.require_clean_tree(
                 &self.local,

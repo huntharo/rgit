@@ -8878,6 +8878,36 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::small_delta_and_post_merge_commit"
     },
+    "REQ-PERF-915": {
+      "statement": "For 32, 64 and 128 packed directories, prior commits and unrelated remote refs, a prefetched fast-forward pull, detached checkout and nearby two-head merge preserve an unrelated edit and each read fewer than 24 commits, 16 trees and 12 blob payloads.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::nearby_fork_ignores_history_and_unrelated_refs"
+    },
+    "REQ-PERF-916": {
+      "statement": "An incremental local fetch and push stream the unchanged one MiB packed blob through verification. Corrupting the receiver's copy blocks fetch before tracking ref publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_streams_and_authenticates_common_blobs"
+    },
+    "REQ-PERF-917": {
+      "statement": "On macOS and Linux an incremental fetch and push across a common 64 MiB packed blob each use less than 64 MiB peak RSS and publish the expected tip.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_rss_excludes_common_payload"
+    },
+    "REQ-PERF-918": {
+      "statement": "A tracked fast-forward pull, merge and detached checkout refuse an overlapping local edit. Aborting a deferred merge restores the incoming path and preserves an unrelated local edit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::integration_rechecks_overlaps_and_abort_preserves_other_edits"
+    },
+    "REQ-PERF-919": {
+      "statement": "A 16-file checkout rejects an overlapping edit before replacement and otherwise publishes the target index and all expected files while preserving an unrelated edit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::multi_file_checkout_preserves_unrelated_edits_and_refuses_overlap"
+    },
     "REQ-PARITY-840": {
       "statement": "Archive emits a gitlink as an empty directory beneath a directory prefix.",
       "tier": "os_oracle",
