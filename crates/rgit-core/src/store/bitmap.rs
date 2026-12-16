@@ -88,44 +88,54 @@ fn slot(kind: ObjectKind) -> usize {
     }
 }
 
-// Intern forward references while the inventory authenticates each pack.
-// Each tree edge then costs four bytes, including repeated subtrees.
+// Assign each indexed ID a slot before verification. Workers can then
+// decode and translate links concurrently. Duplicate physical copies still
+// undergo full verification, but publish at most one graph row per ID.
 #[derive(Default)]
 pub(crate) struct Inventory {
     ids: HashMap<crate::ObjectId, u32>,
-    rows: Vec<Option<(ObjectKind, std::ops::Range<usize>)>>,
-    edges: Vec<u32>,
+    rows: Vec<std::sync::OnceLock<(ObjectKind, Vec<u32>)>>,
+    edges: std::sync::atomic::AtomicUsize,
 }
 
 impl Inventory {
-    fn intern(&mut self, id: Oid) -> Option<u32> {
-        if let Some(&i) = self.ids.get(&id.into()) {
-            return Some(i);
+    pub(super) fn new(packs: &super::odb::PackInventory) -> Result<Self, Error> {
+        let mut cache = Self::default();
+        for &id in packs.values().flat_map(|pack| pack.keys()) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = cache.ids.entry(id.into()) {
+                if cache.rows.len() == MAX_OBJECTS {
+                    return Err(Error::Limit("bitmap object count"));
+                }
+                slot.insert(cache.rows.len() as u32);
+                cache.rows.push(std::sync::OnceLock::new());
+            }
         }
-        if self.rows.len() == MAX_OBJECTS {
-            return None;
-        }
-        let row = self.rows.len() as u32;
-        self.rows.push(None);
-        self.ids.insert(id.into(), row);
-        Some(row)
+        Ok(cache)
     }
 
-    pub(crate) fn record(&mut self, id: Oid, object: &super::odb::Object) -> Option<()> {
-        let row = self.intern(id)? as usize;
-        if self.rows[row].is_some() {
+    pub(super) fn record(&self, id: Oid, object: &super::odb::Object) -> Option<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let row = &self.rows[*self.ids.get(&id.into())? as usize];
+        if row.get().is_some() {
             return Some(());
         }
-        let start = self.edges.len();
         let children = crate::transport::object_links(id.kind(), object).ok()?;
-        if children.len() > MAX_EDGES - start {
-            return None;
-        }
+        let mut links = Vec::with_capacity(children.len());
         for (child, _) in children {
-            let target = self.intern(child)?;
-            self.edges.push(target);
+            // A loose target will be resolved by the ordinary checked read.
+            links.push(*self.ids.get(&child.into())?);
         }
-        self.rows[row] = Some((object.kind, start..self.edges.len()));
+        let n = links.len();
+        if n != 0 {
+            self.edges
+                .try_update(Relaxed, Relaxed, |count| {
+                    count.checked_add(n).filter(|&total| total <= MAX_EDGES)
+                })
+                .ok()?;
+        }
+        if row.set((object.kind, links)).is_err() {
+            self.edges.fetch_sub(n, Relaxed);
+        }
         Some(())
     }
 }
@@ -169,12 +179,12 @@ pub(crate) fn encode(
         let (kind, children) = match known {
             Some(Known::Packed(cache))
                 if let Some(&cached) = cache.ids.get(&id.into())
-                    && let Some((kind, range)) = &cache.rows[cached as usize] =>
+                    && let Some((kind, links)) = cache.rows[cached as usize].get() =>
             {
-                if range.len() > MAX_EDGES - edges.len() {
+                if links.len() > MAX_EDGES - edges.len() {
                     return Err(Error::Limit("bitmap graph edges").into());
                 }
-                for &child in &cache.edges[range.clone()] {
+                for &child in links {
                     let target = remap[child as usize];
                     if target == u32::MAX {
                         return Ok(None);

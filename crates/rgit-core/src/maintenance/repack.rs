@@ -134,11 +134,13 @@ impl Repository {
         storage.deletion_policy(options.delete)?;
         // A missing or unparseable cache entry takes the ordinary checked read path.
         let mut known = bitmap::Inventory::default();
-        let input = Inputs::read_visiting(&storage, |id, object| {
-            if options.write_bitmap {
-                let _ = known.record(id, object);
-            }
-        })?;
+        let input = if options.write_bitmap {
+            Inputs::read_with(&storage, |reader| {
+                reader.pack_inventory_for_bitmap(&mut known)
+            })?
+        } else {
+            Inputs::read(&storage)?
+        };
         let mut selected: BTreeSet<_> = input
             .loose
             .keys()
@@ -281,13 +283,24 @@ impl<'a> Inputs<'a> {
         storage: &'a Storage<'_>,
         mut visit: impl FnMut(Oid, &Object) + Send,
     ) -> Result<Self, Error> {
-        let first = Self::inventory(storage, &mut visit)?;
+        Self::read_with(storage, |reader| {
+            reader.pack_inventory_visiting(true, &mut visit)
+        })
+    }
+
+    fn read_with(
+        storage: &'a Storage<'_>,
+        mut scan: impl FnMut(
+            &mut ReadSession<&'a ObjectDatabase>,
+        ) -> Result<PackInventory, crate::store::Error>,
+    ) -> Result<Self, Error> {
+        let first = Self::inventory(storage, &mut scan)?;
         if first.validate_loose(storage)? {
             return Ok(first);
         }
         // A cooperating Git process can repack between the snapshot and the
         // first open of a loose file. Restart from the packs it published.
-        let latest = Self::inventory(storage, &mut visit)?;
+        let latest = Self::inventory(storage, &mut scan)?;
         if !latest.validate_loose(storage)?
             || first
                 .loose
@@ -311,10 +324,12 @@ impl<'a> Inputs<'a> {
 
     fn inventory(
         storage: &'a Storage<'_>,
-        visit: impl FnMut(Oid, &Object) + Send,
+        scan: impl FnOnce(
+            &mut ReadSession<&'a ObjectDatabase>,
+        ) -> Result<PackInventory, crate::store::Error>,
     ) -> Result<Self, Error> {
         let mut reader = ReadSession::new(&storage.db);
-        let packs = reader.pack_inventory_visiting(true, visit)?;
+        let packs = scan(&mut reader)?;
         let packed_ids = packs
             .values()
             .flat_map(|rows| rows.keys().copied())

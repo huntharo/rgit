@@ -1649,6 +1649,23 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         })
     }
 
+    pub(crate) fn pack_inventory_for_bitmap(
+        &mut self,
+        cache: &mut super::bitmap::Inventory,
+    ) -> Result<PackInventory, Error> {
+        self.with_catalog(|db, mut catalog| {
+            let packs = Self::inventory(db, catalog.as_deref_mut(), false, false, |_, _| Ok(()))?;
+            *cache = super::bitmap::Inventory::new(&packs)?;
+            if let Some(catalog) = catalog {
+                Self::verify_inventory(db, catalog, true, |id, object| {
+                    let _ = cache.record(id, object);
+                    Ok(())
+                })?;
+            }
+            Ok(packs)
+        })
+    }
+
     pub(crate) fn pack_inventory_try_visiting<E: Send>(
         &mut self,
         verify: bool,
@@ -1809,33 +1826,50 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 .index(slot)?
                 .ok_or(Error::Malformed("MIDX pack has no index"))?;
             let rows = index.rows().collect::<Result<BTreeMap<_, _>, _>>()?;
-            if verify {
-                if parallel && Self::scan_parallel(catalog, slot, false, &mut visit)? {
-                    result.insert(name, rows);
-                    continue;
-                }
-                let entries = catalog.pack_order(slot)?;
-                let mut cache = catalog.delta_cache(slot, &entries)?;
-                for entry in entries {
-                    cache.current_offset = entry.offset;
-                    let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
-                    let verified = Self::resolve_entry(
-                        Some(db),
-                        catalog,
-                        slot,
-                        entry,
-                        BaseCache::Batch(&mut cache),
-                        None,
-                        OBJECT_LIMIT,
-                    )?;
-                    visit(id, &verified.object)?;
-                }
-            }
             result.insert(name, rows);
         }
         Midx::validate_layers(&catalog.midx, db.kind, &result)?;
-        catalog.verified = verify;
+        if verify {
+            let visit = std::sync::Mutex::new(&mut visit);
+            Self::verify_inventory(db, catalog, parallel, |id, object| {
+                let mut inspect = visit
+                    .lock()
+                    .map_err(|_| Error::Malformed("pack visitor failed"))?;
+                inspect(id, object)
+            })?;
+        }
         Ok(result)
+    }
+
+    fn verify_inventory(
+        db: &ObjectDatabase,
+        catalog: &mut Catalog,
+        parallel: bool,
+        visit: impl Fn(Oid, &Object) -> Result<(), Error> + Sync,
+    ) -> Result<(), CatalogError> {
+        for slot in 0..catalog.slots.len() {
+            if parallel && Self::scan_parallel(catalog, slot, false, &visit)? {
+                continue;
+            }
+            let entries = catalog.pack_order(slot)?;
+            let mut cache = catalog.delta_cache(slot, &entries)?;
+            for entry in entries {
+                cache.current_offset = entry.offset;
+                let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
+                let verified = Self::resolve_entry(
+                    Some(db),
+                    catalog,
+                    slot,
+                    entry,
+                    BaseCache::Batch(&mut cache),
+                    None,
+                    OBJECT_LIMIT,
+                )?;
+                visit(id, &verified.object)?;
+            }
+        }
+        catalog.verified = true;
+        Ok(())
     }
 
     /// Reuse records from the same opened catalog whose physical entries
@@ -2223,7 +2257,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         catalog: &mut Catalog,
         slot: usize,
         transfer: bool,
-        visit: impl FnMut(Oid, &Object) -> Result<(), E> + Send,
+        visit: impl Fn(Oid, &Object) -> Result<(), E> + Sync,
     ) -> Result<bool, E> {
         let index = catalog.slots[slot]
             .index
@@ -2253,7 +2287,6 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 }
             }
         }
-        let visit = std::sync::Mutex::new(visit);
         use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
         let next = AtomicUsize::new(0);
         let inflated = AtomicU64::new(0);
@@ -2295,10 +2328,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                             .into());
                         }
                     }
-                    let mut inspect = visit
-                        .lock()
-                        .map_err(|_| Error::Malformed("pack visitor failed"))?;
-                    inspect(id, &object.object)?;
+                    visit(id, &object.object)?;
                 }
             }
             Ok::<_, E>((
@@ -2357,7 +2387,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if index.object_count() > pack::MAX_PACK_OBJECTS {
             return Err(Error::Limit("indexed transfer pack object count").into());
         }
-        if !Self::scan_parallel(&mut catalog, 0, true, &mut visit)? {
+        let parallel = {
+            let visitor = std::sync::Mutex::new(&mut visit);
+            Self::scan_parallel(&mut catalog, 0, true, |id, object| {
+                let mut inspect = visitor
+                    .lock()
+                    .map_err(|_| Error::Malformed("pack visitor failed"))?;
+                inspect(id, object)
+            })?
+        };
+        if !parallel {
             Self::visit_index(None, &mut catalog, 0, index.entries_in_pack_order(), visit)?;
         }
         drop(catalog);
