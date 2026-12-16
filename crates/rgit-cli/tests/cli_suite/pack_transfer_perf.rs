@@ -288,3 +288,45 @@ fn synced_pack_is_renamed_under_its_publication_lock() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn initial_push_reuse_filters_absent_loose_copies_by_shard() -> Result {
+    use rgit_core::store::odb::{odb_perf_counters, reset_odb_perf_counters};
+    for n in [10, 100] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git(root, &["init", "-b", "main", "--object-format=sha1"])?;
+        for i in 0..n {
+            fs::write(root.join(format!("item{i}")), format!("{i}\n"))?;
+        }
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-m", "base"])?;
+        git(root, &["repack", "-ad", "--window=0"])?;
+        // A loose fanout directory alone cannot justify one lstat per
+        // selected object. All indexed blob IDs should be Bloom negatives.
+        for i in 0..256 {
+            fs::create_dir_all(root.join(format!(".git/objects/{i:02x}")))?;
+        }
+        let remote = tempfile::tempdir()?;
+        git(
+            remote.path(),
+            &["init", "--bare", "-b", "main", "--object-format=sha1"],
+        )?;
+        reset_odb_perf_counters();
+        let push = run(
+            root,
+            &[
+                "push",
+                remote.path().to_str().ok_or("non-UTF8 path")?,
+                "main",
+            ],
+        );
+        let work = odb_perf_counters();
+        assert!(work.loose_bloom_skips >= n, "{work:?}");
+        assert!(work.loose_probes <= 8, "{work:?}");
+        assert!(push.pack_record_reads <= 3 * (n + 2) + 4);
+        assert_eq!(push.pack_verifies, 2);
+        git(remote.path(), &["fsck", "--strict"])?;
+    }
+    Ok(())
+}

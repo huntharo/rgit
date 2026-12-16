@@ -122,6 +122,54 @@ impl<'a> CacheTree<'a> {
     /// stage-zero entries, as `write-tree` would, without storing objects.
     /// Directories holding conflicts or intent-to-add rows get no tree ID.
     pub(crate) fn from_index(index: &'a IndexView, hash: HashKind) -> Result<Self, Error> {
+        Self::from_rows(index.iter(), hash)
+    }
+
+    /// Keep only previously cached IDs independently reproduced from the
+    /// next staged rows. Invalid ancestors can still carry valid children.
+    pub(crate) fn retained(
+        entries: impl Iterator<Item = crate::store::index::EntryRef<'a>>,
+        previous: &[ObjectId],
+        hash: HashKind,
+    ) -> Result<Vec<u8>, Error> {
+        use std::io::Write;
+        let known: std::collections::HashSet<_> = previous.iter().copied().collect();
+        let tree = Self::from_rows(entries, hash)?;
+        let mut pending = vec![0];
+        let mut out = Vec::new();
+        while let Some(i) = pending.pop() {
+            let node = &tree.nodes[i];
+            let start = pending.len();
+            pending.extend(tree.children(i).map(|(_, child)| child));
+            // Git orders cache-tree siblings by length, then native bytes.
+            pending[start..].sort_unstable_by_key(|&child| {
+                let name = tree.nodes[child].name;
+                std::cmp::Reverse((name.len(), name))
+            });
+            let children = pending.len() - start;
+            out.extend_from_slice(node.name);
+            out.push(0);
+            if let Some((count, id)) = node.valid.filter(|(_, id)| known.contains(id)) {
+                writeln!(out, "{count} {children}")?;
+                out.extend_from_slice(id.as_bytes());
+            } else {
+                writeln!(out, "-1 {children}")?;
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn valid_ids(&self) -> Vec<ObjectId> {
+        self.nodes
+            .iter()
+            .filter_map(|node| node.valid.map(|(_, id)| id))
+            .collect()
+    }
+
+    fn from_rows(
+        entries: impl Iterator<Item = crate::store::index::EntryRef<'a>>,
+        hash: HashKind,
+    ) -> Result<Self, Error> {
         struct Level<'a> {
             path: &'a [u8],
             node: usize,
@@ -177,7 +225,9 @@ impl<'a> CacheTree<'a> {
             data: Vec::new(),
             valid: true,
         }];
-        for (position, entry) in index.iter().enumerate() {
+        let mut count = 0;
+        for (position, entry) in entries.enumerate() {
+            count += 1;
             let path = entry.path;
             let (directory, name) = match path.iter().rposition(|&byte| byte == b'/') {
                 Some(slash) => (&path[..slash], &path[slash + 1..]),
@@ -234,7 +284,7 @@ impl<'a> CacheTree<'a> {
         }
         while !stack.is_empty() {
             let next = nodes.len();
-            close(&mut stack, index.len(), hash, &mut nodes, next)?;
+            close(&mut stack, count, hash, &mut nodes, next)?;
         }
         Ok(Self { nodes })
     }

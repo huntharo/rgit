@@ -38,7 +38,7 @@ const SINGLE_BLOB_CACHE_LIMIT: usize = 4 * 1024 * 1024;
 const TOTAL_BLOB_CACHE_LIMIT: usize = 16 * 1024 * 1024;
 /// Minimum candidate count before spawning bounded verification workers.
 const PARALLEL_ADD_THRESHOLD: usize = 512;
-/// Upper bound on concurrent workers during `prepare_add` verification.
+/// Worker limit for ordinary staging batches.
 const PARALLEL_ADD_MAX_WORKERS: usize = 4;
 
 #[cfg(debug_assertions)]
@@ -147,7 +147,7 @@ fn split_parent_leaf(path: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
-fn stat_row(entry: &StoredEntry) -> crate::store::index::EntryRef<'_> {
+pub(super) fn stat_row(entry: &StoredEntry) -> crate::store::index::EntryRef<'_> {
     crate::store::index::EntryRef {
         path: &entry.path,
         mode: entry.mode,
@@ -388,6 +388,7 @@ enum Change {
 /// Everything decided in preflight, ready to publish.
 pub(super) struct Prepared {
     pub(super) snapshot: Option<Vec<u8>>,
+    policy_uses_snapshot: bool,
     pub(super) state: IndexState,
     /// Blobs to make durable before the index names them.
     pub(super) blobs: Vec<StagedBlob>,
@@ -665,11 +666,11 @@ impl Repository {
     ) -> Result<Option<AddOutcome>, Error> {
         use rgit_kernel::write_plan::{self, Effect, ObjectAction, Publication, Target};
 
-        let Some(prepared) = self.prepare_add(anchors, selection, config, sparse, true)? else {
+        let Some(mut prepared) = self.prepare_add(anchors, selection, config, sparse, true)? else {
             return Ok(None);
         };
         let hash = prepared.state.hash;
-        let expected = prepared
+        let snapshot_digest = prepared
             .snapshot
             .as_ref()
             .map(|bytes| crate::inspection::hash_bytes(hash, bytes).map(ObjectId::oid))
@@ -682,7 +683,14 @@ impl Repository {
                 actions.push(ObjectAction::Install(oid));
             }
         }
-        let effects = write_plan::plan(true, hash, &actions, Publication::Index { expected })?;
+        let effects = write_plan::plan(
+            true,
+            hash,
+            &actions,
+            Publication::Index {
+                expected: snapshot_digest,
+            },
+        )?;
         let mut packed = false;
         let mut loose_installed = false;
         let mut contents = None;
@@ -692,14 +700,25 @@ impl Repository {
             match effect {
                 Effect::Preflight => {
                     if prepared.changed {
-                        contents = Some(crate::index_ext::policy::finish_with(
-                            &self.inner,
-                            anchors.git,
-                            prepared.snapshot.as_deref(),
-                            encode_index(&prepared.state)?,
-                            crate::SplitRequest::Config,
-                            crate::UntrackedRequest::Config,
-                        )?);
+                        use crate::index_ext::policy::{self, IndexPolicy};
+                        let policy = IndexPolicy::read(&self.inner)?;
+                        let snapshot = prepared.snapshot.as_deref();
+                        let edits = if !prepared.policy_uses_snapshot && policy.keeps_plain_image()
+                        {
+                            snapshot.and_then(|bytes| plain_index_edits(&prepared.state, bytes))
+                        } else {
+                            None
+                        };
+                        contents = Some(match edits {
+                            Some(edits) => AddImage::Edits(edits),
+                            None => AddImage::Full(policy::finish(
+                                anchors.git,
+                                hash,
+                                &policy,
+                                snapshot.filter(|_| prepared.policy_uses_snapshot),
+                                encode_add_index(&prepared.state)?,
+                            )?),
+                        });
                     }
                 }
                 Effect::InstallObject(oid) => {
@@ -760,12 +779,11 @@ impl Repository {
                     target: Target::Index,
                     expected,
                 } => {
-                    let current = read_index_bytes(anchors.git)?.map(|(bytes, _)| bytes);
-                    let actual = current
-                        .as_ref()
-                        .map(|bytes| crate::inspection::hash_bytes(hash, bytes).map(ObjectId::oid))
-                        .transpose()?;
-                    if actual != expected || current != prepared.snapshot {
+                    // The plan names the digest of this exact snapshot. Compare
+                    // every byte under lock without allocating a third image.
+                    if expected != snapshot_digest
+                        || !matches_index_snapshot(anchors.git, prepared.snapshot.as_deref())?
+                    {
                         return Ok(None);
                     }
                     if !prepared.changed {
@@ -777,7 +795,18 @@ impl Repository {
                     ..
                 } => {
                     let lock = lock.as_mut().ok_or_else(invalid_plan)?;
-                    lock.write_all(contents.as_deref().ok_or_else(invalid_plan)?)?;
+                    let image = match contents.take().ok_or_else(invalid_plan)? {
+                        AddImage::Full(image) => image,
+                        AddImage::Edits(edits) => {
+                            // Only now may the compared snapshot become the output buffer.
+                            let mut image = prepared.snapshot.take().ok_or_else(invalid_plan)?;
+                            for (offset, bytes) in edits {
+                                image[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                            }
+                            image
+                        }
+                    };
+                    lock.write_all(&image)?;
                     lock.sync_content()?;
                     super::failpoint("add.index-locked")?;
                 }
@@ -808,6 +837,45 @@ impl Repository {
         Ok(Some(prepared.outcome))
     }
 
+    /// The slab reader validates the image without first allocating an
+    /// intermediate kernel entry for each path. Split/sparse indexes still
+    /// require the full reader. Only link and UNTR need the prior image in
+    /// index extension policy. The CAS always retains the complete image.
+    fn add_index(&self, git: &Anchor) -> Result<(IndexState, Option<Vec<u8>>, bool), Error> {
+        use crate::store::index::{Decoded, IndexView};
+        let Some((bytes, modified)) = read_index_bytes(git)? else {
+            return Ok((self.decode_read_index(None)?, None, false));
+        };
+        let hash = self.object_hash();
+        let view = match IndexView::read(bytes, hash, modified)? {
+            Decoded::Sparse(bytes) => {
+                return Ok((self.decode_index(&bytes, modified)?, Some(bytes), true));
+            }
+            Decoded::View(view) => view,
+        };
+        let entries = view.iter().map(|row| row.to_stored()).collect::<Vec<_>>();
+        let state = IndexState {
+            hash,
+            modified,
+            version: 2, // Replaced from config and the snapshot before staging.
+            fsmonitor: None,
+            resolve_undo: crate::inspection::ResolveUndo::decode(
+                view.extension_bytes(),
+                hash,
+                &entries,
+            )?,
+            cache_tree: view
+                .extension(b"TREE")
+                .and_then(|data| crate::status::cache_tree::CacheTree::parse(data, hash))
+                .map_or_else(Vec::new, |tree| tree.valid_ids()),
+            entries,
+        };
+        let untracked = crate::index_ext::extensions(view.extension_bytes())?
+            .iter()
+            .any(|(tag, _)| tag == b"UNTR");
+        Ok((state, Some(view.into_image()), untracked))
+    }
+
     fn prepare_add(
         &self,
         anchors: &AddAnchors,
@@ -820,18 +888,16 @@ impl Repository {
         let wt = anchors.worktree;
         // Decode exactly the bytes read through the Git directory anchor;
         // the index is never opened by path (a FIFO swapped in cannot block).
-        let read = read_index_bytes(anchors.git)?;
-        let mut state = self.decode_read_index(read.as_ref())?;
-        let snapshot = read.map(|(bytes, _)| bytes);
+        let (mut state, snapshot, policy_uses_snapshot) = self.add_index(anchors.git)?;
         state.version = self.index_write_version(snapshot.as_deref())?;
         // Like C Git, info/ is read from the common directory only. A
         // symlinked or special info/ is refused rather than read through
         // (or silently treated as absent).
         let (info_exclude, info_attributes) = read_info_metadata(anchors.common)?;
 
-        let mut tracked: BTreeMap<Vec<u8>, Tracked> = BTreeMap::new();
+        let mut tracked: BTreeMap<&[u8], Tracked> = BTreeMap::new();
         for (position, entry) in state.entries.iter().enumerate() {
-            let slot = tracked.entry(entry.path.clone()).or_default();
+            let slot = tracked.entry(&entry.path).or_default();
             if entry.stage == 0 {
                 slot.stage0 = Some(position);
             } else {
@@ -842,7 +908,7 @@ impl Repository {
         for row in selection.parent {
             // An absent index slot still counts as tracked for this invocation.
             // A missing worktree file remains absent in the published index.
-            tracked.entry(row.path.clone()).or_default();
+            tracked.entry(&row.path).or_default();
         }
         // Snapshot every metadata file a lookup can consult before use.
         let mut metadata = MetadataSnapshot::new(config.ignorecase, info_exclude, info_attributes);
@@ -861,11 +927,57 @@ impl Repository {
             }
         }
         let need_ignore = !config.tracked_only || selection.lenient.iter().any(|&flag| flag);
-        let listings =
-            metadata.prescan(wt, pathspecs, &tracked, config.tracked_only, need_ignore)?;
+        let stat_policy = crate::status::StatPolicy::read_with_modes(
+            self,
+            state.modified,
+            config.filemode,
+            config.symlinks,
+        )?;
+        let mut prescan =
+            || metadata.prescan(wt, pathspecs, &tracked, config.tracked_only, need_ignore);
+        #[cfg(not(target_os = "macos"))]
+        let listings = prescan()?;
+        #[cfg(target_os = "macos")]
+        let (listings, preloaded) = if state.entries.len() >= 8192
+            && matches!(pathspecs, [root] if root.is_empty())
+            && !config.tracked_only
+            && !super::object::failpoint_active()
+            && !config.intent_to_add
+            && !config.renormalize
+            && !config.resolved
+            && config.chmod.is_none()
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 12)
+        {
+            // The two scans are independent. A generation observation
+            // cannot prove a directory listing complete, and a listing
+            // never substitutes for positive live write evidence.
+            let io = crate::fsx::current_io_scope();
+            std::thread::scope(|scope| {
+                let task = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    prescan()
+                })?;
+                let mut inspection =
+                    crate::status::apfs::Inspection::new(self, wt, anchors.git, state.modified);
+                inspection.preload(
+                    state
+                        .entries
+                        .iter()
+                        .filter(|entry| stat_policy.candidate(&stat_row(entry)))
+                        .map(|entry| split_parent_leaf(&entry.path).0),
+                    8,
+                );
+                let listings = task
+                    .join()
+                    .map_err(|_| Error::UnsupportedCapability("metadata worker panicked"))??;
+                Ok::<_, Error>((listings, Some(inspection)))
+            })?
+        } else {
+            (prescan()?, None)
+        };
 
         // Expand pathspecs into tracked paths to refresh and new paths.
-        let mut selected: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut selected = Vec::new();
         let mut fresh: BTreeSet<Vec<u8>> = BTreeSet::new();
         let mut expander = Expander {
             listings,
@@ -885,9 +997,18 @@ impl Repository {
         for (spec, lenient) in pathspecs.iter().zip(selection.lenient) {
             expander.expand(spec, *lenient)?;
         }
+        drop(expander);
+        if pathspecs.len() > 1 {
+            selected.sort_unstable();
+            selected.dedup();
+        }
         if let Some(filter) = selection.filter {
             let mut hits = vec![false; filter.items().len()];
-            for path in selected.iter().chain(fresh.iter()) {
+            for path in selected
+                .iter()
+                .copied()
+                .chain(fresh.iter().map(Vec::as_slice))
+            {
                 filter.matches_marking(path, &mut hits)?;
             }
             if let Some(item) = filter.first_unmatched(&hits) {
@@ -921,15 +1042,9 @@ impl Repository {
         let mut outcome = AddOutcome::default();
         let mut changes: BTreeMap<Vec<u8>, Change> = BTreeMap::new();
         let big_file_threshold = self.big_file_threshold()?;
-        let stat_policy = crate::status::StatPolicy::read_with_modes(
-            self,
-            state.modified,
-            config.filemode,
-            config.symlinks,
-        )?;
         let candidates: Vec<(&[u8], bool)> = selected
             .iter()
-            .map(|path| (path.as_slice(), true))
+            .map(|&path| (path, true))
             .chain(fresh.iter().map(|path| (path.as_slice(), false)))
             .collect();
         crate::store::count_work(|work| work.add_candidates += candidates.len());
@@ -943,7 +1058,10 @@ impl Repository {
                 .entries()
                 .iter()
                 .any(|entry| entry.section.as_ref() == b"filter");
-        let verify_ctx = VerifyContext {
+        #[cfg(target_os = "macos")]
+        let needs_preload = preloaded.is_none();
+        let mut verify_ctx = VerifyContext {
+            cache_limit: TOTAL_BLOB_CACHE_LIMIT,
             no_drivers,
             repo: self,
             anchors,
@@ -955,7 +1073,7 @@ impl Repository {
             cache_blobs,
             stat_policy,
             #[cfg(target_os = "macos")]
-            apfs_guard: std::sync::Mutex::new(None),
+            apfs_guard: std::sync::RwLock::new(preloaded),
         };
         let failpoint_active = super::object::failpoint_active();
         let allow_parallel = candidates.len() >= PARALLEL_ADD_THRESHOLD
@@ -965,14 +1083,19 @@ impl Repository {
         let workers = if allow_parallel {
             std::thread::available_parallelism()
                 .map_or(1, std::num::NonZeroUsize::get)
-                .min(PARALLEL_ADD_MAX_WORKERS)
+                .min(if candidates.len() >= 8192 && state.entries.len() >= 8192 {
+                    12
+                } else {
+                    PARALLEL_ADD_MAX_WORKERS
+                })
         } else {
             1
         };
         // Stat collection does not invoke drivers. Even when a configured
         // driver keeps verification serial, batch the anchored observations.
         #[cfg(target_os = "macos")]
-        if candidates.len() >= PARALLEL_ADD_THRESHOLD
+        if needs_preload
+            && candidates.len() >= PARALLEL_ADD_THRESHOLD
             && !failpoint_active
             && !config.intent_to_add
             && !config.renormalize
@@ -988,19 +1111,22 @@ impl Repository {
                     .iter()
                     .filter(|entry| {
                         verify_ctx.stat_policy.candidate(&stat_row(entry))
-                            && selected.contains(&entry.path)
+                            && (matches!(pathspecs, [root] if root.is_empty())
+                                || selected.binary_search(&entry.path.as_slice()).is_ok())
                     })
                     .map(|entry| split_parent_leaf(&entry.path).0),
                 stat_workers,
             );
             *verify_ctx
                 .apfs_guard
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner()) = Some(inspection);
         }
         if workers > 1 {
             let chunks = partition_by_directory(&candidates, workers);
             if chunks.len() > 1 {
+                // Bound retained payloads across workers, even before join.
+                verify_ctx.cache_limit = TOTAL_BLOB_CACHE_LIMIT / chunks.len();
                 observe_io("add-parallel-workers", chunks.len());
                 let earliest_err = AtomicUsize::new(usize::MAX);
                 let io_scope = crate::fsx::current_io_scope();
@@ -1041,7 +1167,6 @@ impl Repository {
                     results
                 });
                 let mut filter_bytes = 0usize;
-                let mut cached_bytes = 0usize;
                 for result in outputs {
                     let worker = result?;
                     filter_bytes = filter_bytes.saturating_add(worker.filter_bytes);
@@ -1053,18 +1178,7 @@ impl Repository {
                     outcome.embedded.extend(worker.embedded);
                     outcome.skipped.extend(worker.skipped);
                     outcome.warnings.extend(worker.warnings);
-                    for (path, mut change) in worker.changes {
-                        if let Change::Stage { cached, .. } = &mut change
-                            && let Some(bytes) = cached.as_ref()
-                        {
-                            if cached_bytes.saturating_add(bytes.len()) <= TOTAL_BLOB_CACHE_LIMIT {
-                                cached_bytes += bytes.len();
-                            } else {
-                                *cached = None;
-                            }
-                        }
-                        changes.insert(path, change);
-                    }
+                    changes.extend(worker.changes);
                 }
             } else {
                 let worker = verify_candidates_chunk(&verify_ctx, &candidates, None)?;
@@ -1111,12 +1225,15 @@ impl Repository {
             prefix.push(b'/');
             displaced.extend(
                 tracked
-                    .range(prefix.clone()..)
+                    .range::<[u8], _>((
+                        std::ops::Bound::Included(prefix.as_slice()),
+                        std::ops::Bound::Unbounded,
+                    ))
                     .take_while(|(candidate, _)| candidate.starts_with(&prefix))
-                    .map(|(candidate, _)| candidate.clone()),
+                    .map(|(candidate, _)| candidate.to_vec()),
             );
             for victim in displaced {
-                let Some(slot) = tracked.get(&victim) else {
+                let Some(slot) = tracked.get(victim.as_slice()) else {
                     continue;
                 };
                 check_replaceable(&state, &victim, *slot, config.resolve_conflicts)?;
@@ -1127,10 +1244,13 @@ impl Repository {
         // Classify and drop no-op restages.
         changes.retain(|path, change| {
             let existing = tracked
-                .get(path)
+                .get(path.as_slice())
                 .and_then(|slot| slot.stage0)
                 .map(|position| &state.entries[position]);
-            if tracked.get(path).is_some_and(|slot| slot.conflicted) {
+            if tracked
+                .get(path.as_slice())
+                .is_some_and(|slot| slot.conflicted)
+            {
                 match change {
                     Change::Remove => outcome.removed.push(path.clone()),
                     Change::Stage { .. } => outcome.staged.push(path.clone()),
@@ -1213,6 +1333,7 @@ impl Repository {
         observe_io("add-prepared-blob", blobs.len());
         Ok(Some(Prepared {
             snapshot,
+            policy_uses_snapshot,
             state,
             blobs,
             outcome,
@@ -1317,6 +1438,91 @@ fn check_replaceable(
     Ok(())
 }
 
+enum AddImage {
+    Full(Vec<u8>),
+    Edits(Vec<(usize, Vec<u8>)>),
+}
+
+/// Encode a large plain v2 index in bounded batches. Keep just the
+/// differing batches until the original bytes have passed the locked
+/// comparison. A layout change or a large edit uses the full encoder.
+fn plain_index_edits(state: &IndexState, snapshot: &[u8]) -> Option<Vec<(usize, Vec<u8>)>> {
+    use rgit_kernel::index::{Version, encode_body};
+    if snapshot.len() < 1024 * 1024
+        || state.version != 2
+        || !snapshot.starts_with(b"DIRC\0\0\0\x02")
+        || !state.cache_tree.is_empty()
+        || !state.resolve_undo.is_empty()
+        || state.entries.iter().any(|row| row.stage != 0)
+    {
+        return None;
+    }
+    let end = snapshot.len().checked_sub(state.hash.byte_len())?;
+    let mut edits = Vec::new();
+    let mut retained = 0;
+    const HEADER_LEN: usize = 12;
+    if snapshot.get(8..HEADER_LEN)? != u32::try_from(state.entries.len()).ok()?.to_be_bytes() {
+        return None;
+    }
+    let mut offset = HEADER_LEN;
+    let mut previous: Option<&[u8]> = None;
+    for batch in state.entries.chunks(256) {
+        // The kernel checks order within each batch. Check the seams too.
+        if previous.is_some_and(|path| path >= batch[0].path.as_slice()) {
+            return None;
+        }
+        let entries = batch
+            .iter()
+            .map(StoredEntry::kernel_entry)
+            .collect::<Vec<_>>();
+        previous = Some(entries.last()?.path);
+        let body = encode_body(&entries, Version::V2, state.hash).ok()?;
+        let rows = body.get(HEADER_LEN..)?;
+        let next = offset.checked_add(rows.len())?;
+        if snapshot.get(offset..next)? != rows {
+            retained += rows.len();
+            if retained > 1024 * 1024 {
+                return None;
+            }
+            edits.push((offset, rows.to_vec()));
+        }
+        offset = next;
+    }
+    if offset != end {
+        return None;
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    for (offset, bytes) in &edits {
+        chunks.push(&snapshot[start..*offset]);
+        chunks.push(bytes.as_slice());
+        start = offset + bytes.len();
+    }
+    chunks.push(&snapshot[start..end]);
+    let checksum = crate::inspection::hash_chunks(state.hash, &chunks).ok()?;
+    edits.push((end, checksum.as_slice().to_vec()));
+    Some(edits)
+}
+
+fn encode_add_index(state: &IndexState) -> Result<Vec<u8>, Error> {
+    let mut image = encode_index(state)?;
+    if !state.cache_tree.is_empty() {
+        let tree = crate::status::cache_tree::CacheTree::retained(
+            state.entries.iter().map(stat_row),
+            &state.cache_tree,
+            state.hash,
+        )?;
+        let length = u32::try_from(tree.len())
+            .map_err(|_| Error::UnsupportedCapability("cache-tree size"))?;
+        image.truncate(image.len() - state.hash.byte_len());
+        image.extend_from_slice(b"TREE");
+        image.extend_from_slice(&length.to_be_bytes());
+        image.extend_from_slice(&tree);
+        image.extend_from_slice(crate::inspection::hash_bytes(state.hash, &image)?.as_slice());
+    }
+    Ok(image)
+}
+
 pub(super) fn encode_index(state: &IndexState) -> Result<Vec<u8>, Error> {
     let entries: Vec<_> = state
         .entries
@@ -1389,6 +1595,40 @@ fn apply_changes(
     intent_to_add: bool,
 ) {
     smudge_racy_entries(state, had_index);
+    // Ordinary edits preserve stage-zero row positions and path storage.
+    // Decide before mutation so a conflict or insertion takes the general
+    // replacement path with the original rows intact.
+    if changes.len() <= 128 {
+        let edits = changes
+            .iter()
+            .map(|(path, change)| {
+                let position = state
+                    .entries
+                    .binary_search_by(|entry| entry.path.cmp(path))
+                    .ok()?;
+                (state.entries[position].stage == 0 && !matches!(change, Change::Remove))
+                    .then_some((position, change))
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(edits) = edits {
+            for (position, change) in edits {
+                let entry = &mut state.entries[position];
+                match change {
+                    Change::RefreshStat { stat } => entry.stat = *stat,
+                    Change::Stage { mode, id, stat, .. } => {
+                        entry.mode = *mode;
+                        entry.id = *id;
+                        entry.stat = *stat;
+                        entry.assume_valid = false;
+                        entry.skip_worktree = false;
+                        entry.intent_to_add = intent_to_add;
+                    }
+                    Change::Remove => unreachable!(),
+                }
+            }
+            return;
+        }
+    }
     let mut needs_sort = false;
     state
         .entries
@@ -1455,7 +1695,7 @@ pub(super) fn smudge_racy_entries(state: &mut IndexState, had_index: bool) {
 /// existing spelling, and new names that are not precomposed (NFC).
 fn check_spelling(
     state: &IndexState,
-    tracked: &BTreeMap<Vec<u8>, Tracked>,
+    tracked: &BTreeMap<&[u8], Tracked>,
     changes: &BTreeMap<Vec<u8>, Change>,
     config: AddConfig,
 ) -> Result<(), Error> {
@@ -1476,59 +1716,66 @@ fn check_spelling(
     if !config.ignorecase || new.is_empty() {
         return Ok(());
     }
-    let mut spellings: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-    let mut record = |path: &[u8]| -> Result<(), Vec<u8>> {
-        let mut prefixes: Vec<&[u8]> = path
-            .iter()
+    // Only prefixes of new paths can produce an actionable conflict.
+    // Compare the old rows against that small set, reusing one scratch
+    // buffer rather than cloning every spelling in the index.
+    fn prefixes(path: &[u8]) -> impl Iterator<Item = usize> + '_ {
+        path.iter()
             .enumerate()
             .filter(|(_, byte)| **byte == b'/')
-            .map(|(offset, _)| &path[..offset])
-            .collect();
-        prefixes.push(path);
-        for prefix in prefixes {
-            let folded = prefix.to_ascii_lowercase();
-            match spellings.get(&folded) {
-                Some(existing) if existing.as_slice() != prefix => return Err(prefix.to_vec()),
-                Some(_) => {}
-                None => {
-                    spellings.insert(folded, prefix.to_vec());
-                }
+            .map(|(end, _)| end)
+            .chain(std::iter::once(path.len()))
+    }
+    let mut requested = HashMap::new();
+    let mut conflict = new.len();
+    for (position, path) in new.iter().enumerate() {
+        for end in prefixes(path) {
+            let prefix = &path[..end];
+            let (first, _) = requested
+                .entry(prefix.to_ascii_lowercase())
+                .or_insert((prefix, position));
+            if *first != prefix {
+                conflict = conflict.min(position);
             }
         }
-        Ok(())
-    };
+    }
+    let mut folded = Vec::new();
     for entry in &state.entries {
-        let path = &entry.path;
-        if changes
-            .get(path)
-            .is_some_and(|change| matches!(change, Change::Remove))
-        {
+        if matches!(changes.get(&entry.path), Some(Change::Remove)) {
             continue;
         }
-        let _ = record(path);
-    }
-    for path in new {
-        if record(path).is_err() {
-            return Err(refuse(AddRefusal::Spelling(path.clone())));
+        folded.clear();
+        folded.extend_from_slice(&entry.path);
+        folded.make_ascii_lowercase();
+        for end in prefixes(&entry.path) {
+            if let Some(&(spelling, position)) = requested.get(&folded[..end])
+                && spelling != &entry.path[..end]
+            {
+                conflict = conflict.min(position);
+            }
         }
+    }
+    if let Some(path) = new.get(conflict) {
+        return Err(refuse(AddRefusal::Spelling((*path).clone())));
     }
     Ok(())
 }
 
 /// Shared read-only context passed to candidate verification workers.
 struct VerifyContext<'a> {
+    cache_limit: usize,
     no_drivers: bool,
     repo: &'a Repository,
     anchors: &'a AddAnchors<'a>,
     state: &'a IndexState,
-    tracked: &'a BTreeMap<Vec<u8>, Tracked>,
+    tracked: &'a BTreeMap<&'a [u8], Tracked>,
     metadata: &'a MetadataSnapshot,
     config: AddConfig,
     big_file_threshold: usize,
     cache_blobs: bool,
     stat_policy: crate::status::StatPolicy,
     #[cfg(target_os = "macos")]
-    apfs_guard: std::sync::Mutex<Option<crate::status::apfs::Inspection<'a>>>,
+    apfs_guard: std::sync::RwLock<Option<crate::status::apfs::Inspection<'a>>>,
 }
 
 #[derive(Default)]
@@ -1858,7 +2105,7 @@ fn verify_candidates_chunk(
             && matches!(entry.mode, 0o100644 | 0o100755)
             && ctx
                 .apfs_guard
-                .lock()
+                .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .is_some_and(|apfs| {
@@ -1983,7 +2230,7 @@ fn verify_candidates_chunk(
             #[cfg(target_os = "macos")]
             let stat_safe = {
                 // Share one bounded directory cache and one baseline image across workers.
-                let mut guard = ctx.apfs_guard.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = ctx.apfs_guard.write().unwrap_or_else(|e| e.into_inner());
                 let apfs = guard.get_or_insert_with(|| {
                     crate::status::apfs::Inspection::new(
                         ctx.repo,
@@ -2134,7 +2381,7 @@ fn verify_candidates_chunk(
                 let cached = if needs_blob
                     && ctx.cache_blobs
                     && read_buf.len() <= SINGLE_BLOB_CACHE_LIMIT
-                    && cached_bytes.saturating_add(read_buf.len()) <= TOTAL_BLOB_CACHE_LIMIT
+                    && cached_bytes.saturating_add(read_buf.len()) <= ctx.cache_limit
                 {
                     cached_bytes += read_buf.len();
                     Some(read_buf.clone())
@@ -2216,7 +2463,7 @@ fn verify_candidates_chunk(
             let cached = if needs_blob
                 && ctx.cache_blobs
                 && read_buf.len() <= SINGLE_BLOB_CACHE_LIMIT
-                && cached_bytes.saturating_add(read_buf.len()) <= TOTAL_BLOB_CACHE_LIMIT
+                && cached_bytes.saturating_add(read_buf.len()) <= ctx.cache_limit
             {
                 cached_bytes += read_buf.len();
                 Some(read_buf.clone())
@@ -2307,7 +2554,7 @@ fn verify_candidates_chunk(
                 let cached = if needs_blob
                     && ctx.cache_blobs
                     && canonical.len() <= SINGLE_BLOB_CACHE_LIMIT
-                    && cached_bytes.saturating_add(canonical.len()) <= TOTAL_BLOB_CACHE_LIMIT
+                    && cached_bytes.saturating_add(canonical.len()) <= ctx.cache_limit
                 {
                     cached_bytes += canonical.len();
                     Some(canonical)
@@ -2414,16 +2661,16 @@ impl TrackedPathBloom {
 
 type Listings = HashMap<Vec<u8>, Vec<(Vec<u8>, Kind)>>;
 
-struct Expander<'a> {
+struct Expander<'a, 'paths> {
     listings: Listings,
     snapshot: &'a MetadataSnapshot,
     wt: &'a Anchor,
     state: &'a IndexState,
-    tracked: &'a BTreeMap<Vec<u8>, Tracked>,
+    tracked: &'a BTreeMap<&'paths [u8], Tracked>,
     tracked_bloom: Option<TrackedPathBloom>,
     config: AddConfig,
     sparse: Option<super::sparse_checkout::SparseMatcher<'a>>,
-    selected: &'a mut BTreeSet<Vec<u8>>,
+    selected: &'a mut Vec<&'paths [u8]>,
     fresh: &'a mut BTreeSet<Vec<u8>>,
     /// The whole pathspec list when it uses globs or magic.
     filter: Option<&'a Pathspecs<'a>>,
@@ -2466,7 +2713,7 @@ fn walk_base(item: &Pathspec) -> Vec<u8> {
         .map_or_else(Vec::new, |slash| pattern[..slash].to_vec())
 }
 
-impl Expander<'_> {
+impl Expander<'_, '_> {
     fn selects(&self, path: &[u8]) -> Result<bool, Error> {
         self.filter.map_or(Ok(true), |filter| filter.is_match(path))
     }
@@ -2481,26 +2728,32 @@ impl Expander<'_> {
             }
             prefix
         };
-        let exact = self.tracked.get(spec).map(|slot| (spec.to_vec(), *slot));
+        let exact = self
+            .tracked
+            .get_key_value(spec)
+            .map(|(&path, &slot)| (path, slot));
         let under = self
             .tracked
-            .range(prefix.clone()..)
+            .range::<[u8], _>((
+                std::ops::Bound::Included(prefix.as_slice()),
+                std::ops::Bound::Unbounded,
+            ))
             .take_while(|(path, _)| path.starts_with(&prefix))
-            .map(|(path, slot)| (path.clone(), *slot));
+            .map(|(&path, &slot)| (path, slot));
         for (path, slot) in exact.into_iter().chain(under) {
-            if !self.selects(&path)? {
+            if !self.selects(path)? {
                 continue;
             }
             if self
                 .sparse
                 .as_mut()
-                .map(|rules| rules.includes(&path))
+                .map(|rules| rules.includes(path))
                 .transpose()?
                 == Some(false)
                 && !slot.conflicted
             {
                 if path == spec {
-                    return Err(refuse(AddRefusal::SkipWorktree(path)));
+                    return Err(refuse(AddRefusal::SkipWorktree(path.to_vec())));
                 }
                 any_sparse = true;
                 continue;
@@ -2509,8 +2762,8 @@ impl Expander<'_> {
             if self.config.resolved && !slot.conflicted {
                 continue;
             }
-            check_replaceable(self.state, &path, slot, self.config.resolve_conflicts)?;
-            self.selected.insert(path);
+            check_replaceable(self.state, path, slot, self.config.resolve_conflicts)?;
+            self.selected.push(path);
         }
 
         let located = self.locate(spec)?;
@@ -2631,7 +2884,7 @@ impl Expander<'_> {
                 Kind::Dir => {}
                 _ => return Ok(Located::Missing),
             }
-            if let Some(slot) = self.tracked.get(&prefix)
+            if let Some(slot) = self.tracked.get(prefix.as_slice())
                 && let Some(position) = slot.stage0
                 && self.state.entries[position].mode == 0o160000
             {
@@ -2660,9 +2913,7 @@ impl Expander<'_> {
 
     fn ensure_bloom(&mut self) {
         if self.tracked_bloom.is_none() {
-            self.tracked_bloom = Some(TrackedPathBloom::build(
-                self.tracked.keys().map(Vec::as_slice),
-            ));
+            self.tracked_bloom = Some(TrackedPathBloom::build(self.tracked.keys().copied()));
         }
     }
 
@@ -2707,11 +2958,7 @@ impl Expander<'_> {
                 if directory.is_empty() && name == b".git" {
                     continue;
                 }
-                let mut path = directory.clone();
-                if !path.is_empty() {
-                    path.push(b'/');
-                }
-                path.extend_from_slice(&name);
+                let path = join(&directory, &name);
                 match kind {
                     Kind::Dir => {
                         if self
@@ -2743,7 +2990,10 @@ impl Expander<'_> {
                             prefix.push(b'/');
                             let wholly_untracked = !self
                                 .tracked
-                                .range(prefix.clone()..)
+                                .range::<[u8], _>((
+                                    std::ops::Bound::Included(prefix.as_slice()),
+                                    std::ops::Bound::Unbounded,
+                                ))
                                 .next()
                                 .is_some_and(|(tracked, _)| tracked.starts_with(&prefix));
                             if wholly_untracked
@@ -3264,7 +3514,7 @@ impl MetadataSnapshot {
         &mut self,
         wt: &Anchor,
         pathspecs: &[Vec<u8>],
-        tracked: &BTreeMap<Vec<u8>, Tracked>,
+        tracked: &BTreeMap<&[u8], Tracked>,
         tracked_only: bool,
         need_ignore: bool,
     ) -> Result<Listings, Error> {
@@ -3281,31 +3531,92 @@ impl MetadataSnapshot {
         if whole {
             let mut pending = vec![Vec::new()];
             let mut budget = 8 * 1024 * 1024usize;
-            while let Some(directory) = pending.pop() {
-                let handle = dirs.get_held(&directory)?;
-                checked.insert(directory.clone(), true);
+            let workers =
+                if tracked.len() >= PARALLEL_ADD_THRESHOLD && !super::object::failpoint_active() {
+                    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+                } else {
+                    1
+                };
+            let io = crate::fsx::current_io_scope();
+            let snapshot = std::sync::Mutex::new(&mut *self);
+            let scanned = AtomicUsize::new(0);
+            let scan = |dirs: &mut WorktreeDirs<'_>, directory: &[u8]| {
+                let handle = dirs.get_held(directory)?;
                 if !directory.is_empty() && has_git_marker(&handle, b"")? {
-                    self.read_directory_in(&handle, &directory, need_ignore)?;
-                    continue;
+                    snapshot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .read_directory_in(&handle, directory, need_ignore)?;
+                    return Ok::<_, Error>(None);
                 }
                 let entries = handle.read_dir_types(b"")?;
-                seen += entries.len();
-                if seen > 1_000_000 {
+                if scanned
+                    .fetch_add(entries.len(), Ordering::Relaxed)
+                    .saturating_add(entries.len())
+                    > 1_000_000
+                {
                     return Err(Error::UnsupportedCapability(
                         "worktree metadata preflight entry limit",
                     ));
                 }
-                self.read_listed_directory(&handle, &directory, &entries)?;
-                let mut bytes = directory.len() + 128;
-                for (name, kind) in &entries {
-                    bytes += name.len() + 48;
-                    if *kind == Kind::Dir && !(directory.is_empty() && name == b".git") {
-                        pending.push(join(&directory, name));
+                snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .read_listed_directory(&handle, directory, &entries)?;
+                Ok(Some(entries))
+            };
+            while !pending.is_empty() {
+                // Only fan out wide levels. Each worker reuses held ancestors,
+                // and all observations finish before expansion or staging.
+                let lanes = workers.min(pending.len().div_ceil(16));
+                let batch = if lanes == 1 {
+                    let directory = pending
+                        .pop()
+                        .ok_or(Error::Injected("empty directory batch"))?;
+                    let entries = scan(&mut dirs, &directory)?;
+                    vec![(directory, entries)]
+                } else {
+                    let paths = pending.split_off(pending.len().saturating_sub(256));
+                    std::thread::scope(|scope| {
+                        let mut tasks = Vec::new();
+                        for paths in paths.chunks(paths.len().div_ceil(lanes)) {
+                            let io = io.clone();
+                            let scan = &scan;
+                            tasks.push(std::thread::Builder::new().spawn_scoped(
+                                scope,
+                                move || {
+                                    let _guard = crate::fsx::enter_io_scope(io);
+                                    let mut dirs = WorktreeDirs::new(wt);
+                                    paths
+                                        .iter()
+                                        .map(|path| scan(&mut dirs, path))
+                                        .collect::<Result<Vec<_>, _>>()
+                                },
+                            )?);
+                        }
+                        let mut results = Vec::new();
+                        for task in tasks {
+                            results.extend(task.join().map_err(|_| {
+                                Error::UnsupportedCapability("directory scan worker panicked")
+                            })??);
+                        }
+                        Ok::<_, Error>(paths.iter().cloned().zip(results).collect::<Vec<_>>())
+                    })?
+                };
+                for (directory, entries) in batch {
+                    checked.insert(directory.clone(), true);
+                    let Some(entries) = entries else { continue };
+                    let mut bytes = directory.len() + 128;
+                    for (name, kind) in &entries {
+                        bytes += name.len() + 48;
+                        if *kind == Kind::Dir && !(directory.is_empty() && name == b".git") {
+                            pending.push(join(&directory, name));
+                        }
                     }
-                }
-                if bytes <= budget {
-                    budget -= bytes;
-                    listings.insert(directory, entries);
+                    if bytes <= budget {
+                        budget -= bytes;
+                        listings.insert(directory, entries);
+                    }
                 }
             }
         }
@@ -3318,7 +3629,10 @@ impl MetadataSnapshot {
                 prefix.push(b'/');
             }
             for (path, _) in tracked
-                .range(prefix.clone()..)
+                .range::<[u8], _>((
+                    std::ops::Bound::Included(prefix.as_slice()),
+                    std::ops::Bound::Unbounded,
+                ))
                 .take_while(|(path, _)| path.starts_with(&prefix))
             {
                 self.read_ancestors_cached(&mut dirs, &mut checked, path, false, need_ignore)?;
@@ -3729,26 +4043,48 @@ fn read_metadata_leaf(anchor: &Anchor, rel: &[u8]) -> Result<Option<Vec<u8>>, Er
     Ok(Some(bytes))
 }
 
+fn open_index(git: &Anchor) -> Result<Option<(fs::File, Meta)>, Error> {
+    match git.open_regular(b"index") {
+        Ok(crate::fsx::OpenRegular::File(file, meta)) => Ok(Some((file, meta))),
+        Ok(crate::fsx::OpenRegular::Missing) => Ok(None),
+        Ok(crate::fsx::OpenRegular::Other(_)) | Err(Error::UnsupportedCapability(_)) => Err(
+            Error::UnsupportedCapability("symlink or special index file"),
+        ),
+        Err(error) => Err(error),
+    }
+}
+
+fn matches_index_snapshot(git: &Anchor, snapshot: Option<&[u8]>) -> Result<bool, Error> {
+    let Some((mut file, _)) = open_index(git)? else {
+        return Ok(snapshot.is_none());
+    };
+    let Some(mut remaining) = snapshot else {
+        return Ok(false);
+    };
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let n = match file.read(&mut buffer) {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            return Ok(remaining.is_empty());
+        }
+        let Some(rest) = remaining.strip_prefix(&buffer[..n]) else {
+            return Ok(false);
+        };
+        remaining = rest;
+    }
+}
+
 /// Raw index bytes and modification time, read through the Git directory
 /// anchor (no-follow, non-blocking, regular files only); `None` if there is
 /// no index.
 pub(crate) fn read_index_bytes(
     git: &Anchor,
 ) -> Result<Option<(Vec<u8>, std::time::SystemTime)>, Error> {
-    let (mut file, meta) = match git.open_regular(b"index") {
-        Ok(crate::fsx::OpenRegular::File(file, meta)) => (file, meta),
-        Ok(crate::fsx::OpenRegular::Missing) => return Ok(None),
-        Ok(crate::fsx::OpenRegular::Other(_)) => {
-            return Err(Error::UnsupportedCapability(
-                "symlink or special index file",
-            ));
-        }
-        Err(Error::UnsupportedCapability(_)) => {
-            return Err(Error::UnsupportedCapability(
-                "symlink or special index file",
-            ));
-        }
-        Err(error) => return Err(error),
+    let Some((mut file, meta)) = open_index(git)? else {
+        return Ok(None);
     };
     let modified = if meta.mtime.0 >= 0 {
         std::time::UNIX_EPOCH + std::time::Duration::new(meta.mtime.0 as u64, meta.mtime.1)
@@ -3862,6 +4198,72 @@ impl Repository {
 
 #[cfg(test)]
 std::thread_local! {static PREFIX_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };}
+
+#[test]
+fn narrow_index_edits_match_full_encoding_across_batches() -> Result<(), Error> {
+    use crate::store::HashKind;
+    for hash in [HashKind::Sha1, HashKind::Sha256] {
+        let mut state = IndexState {
+            hash,
+            version: 2,
+            modified: std::time::UNIX_EPOCH,
+            fsmonitor: None,
+            resolve_undo: Default::default(),
+            cache_tree: Vec::new(),
+            entries: (0..4097)
+                .map(|n| StoredEntry {
+                    path: format!("{n:04}/{}", "x".repeat(200)).into_bytes(),
+                    id: ObjectId::null(hash),
+                    mode: 0o100644,
+                    stat: Stat::default(),
+                    stage: 0,
+                    assume_valid: false,
+                    skip_worktree: false,
+                    intent_to_add: false,
+                })
+                .collect(),
+        };
+        let mut image = encode_add_index(&state)?;
+        state.entries[255].stat.size = 12;
+        state.entries[256].mode = 0o100755;
+        state.entries[4096].id = crate::inspection::hash_bytes(hash, b"new")?;
+        let edits = plain_index_edits(&state, &image)
+            .ok_or(Error::Injected("fixed layout required a full image"))?;
+        assert_eq!(edits.len(), 4); // Three edited batches and the checksum.
+        for (offset, bytes) in edits {
+            image[offset..offset + bytes.len()].copy_from_slice(&bytes);
+        }
+        assert_eq!(image, encode_add_index(&state)?);
+        state.entries.swap(255, 256);
+        assert!(plain_index_edits(&state, &image).is_none());
+        state.entries.swap(255, 256);
+        state.entries[0].intent_to_add = true;
+        assert!(plain_index_edits(&state, &image).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn index_snapshot_comparison_checks_presence_every_chunk_and_eof() -> Result<(), Error> {
+    let dir = tempfile::tempdir()?;
+    let root = Anchor::open(dir.path(), crate::fsx::Root::GitDir)?;
+    let path = dir.path().join("index");
+    assert!(matches_index_snapshot(&root, None)?);
+    assert!(!matches_index_snapshot(&root, Some(&[]))?);
+    let mut bytes = vec![b'a'; 96 * 1024 + 1];
+    fs::write(&path, &bytes)?;
+    assert!(matches_index_snapshot(&root, Some(&bytes))?);
+    assert!(!matches_index_snapshot(&root, None)?);
+    assert!(!matches_index_snapshot(&root, Some(&bytes[1..]))?);
+    for i in [0, 32 * 1024, bytes.len() - 1] {
+        bytes[i] = b'b';
+        assert!(!matches_index_snapshot(&root, Some(&bytes))?);
+        bytes[i] = b'a';
+    }
+    bytes.push(b'a');
+    assert!(!matches_index_snapshot(&root, Some(&bytes))?);
+    Ok(())
+}
 
 #[test]
 fn scaling_dot_prefixes() -> Result<(), Error> {

@@ -85,6 +85,12 @@ pub(crate) fn git_worktree_path(path: &std::path::Path) -> Vec<u8> {
 }
 
 impl IndexPolicy {
+    /// True when a full, checksummed index without link or UNTR extensions
+    /// can be published unchanged under the configured policy.
+    pub(crate) fn keeps_plain_image(&self) -> bool {
+        self.split != Some(true) && self.untracked != Untracked::Enable && !self.skip_hash
+    }
+
     pub(crate) fn read(store: &store::Repository) -> Result<Self, Error> {
         let split = match setting(store, b"core", b"splitIndex") {
             Some((config, _)) => config.boolean(b"core", b"splitIndex")?,
