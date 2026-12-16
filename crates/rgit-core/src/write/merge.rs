@@ -512,16 +512,7 @@ impl Repository {
         // bases for three-way planning. Do not traverse the DAG three times.
         if let [(id, _)] = candidates.as_slice() {
             history.merge_bases = Some(
-                if old == *id
-                    || !self.is_shallow()?
-                        && crate::graph::commit_parents(
-                            &read_commit(&history.db, *id)?.data,
-                            self.object_hash(),
-                        )?
-                        .contains(&old.into())
-                {
-                    // For a direct fast-forward the parent edge alone proves
-                    // the unique best base. Never cross a declared shallow cut.
+                if old == *id || !self.is_shallow()? && history.nearby_ancestor(old, *id)? {
                     vec![old.into()]
                 } else {
                     self.integration_bases(old.into(), (*id).into())?
@@ -1868,10 +1859,35 @@ impl<'a> History<'a> {
         })
     }
 
+    // A witnessed parent path proves the unique best base. Bound speculative
+    // work on diverged histories and defer every inconclusive case to the DAG.
+    fn nearby_ancestor(&self, ancestor: Oid, mut tip: Oid) -> Result<bool, Error> {
+        let mut reader = crate::store::odb::ReadSession::new(&self.db);
+        for _ in 0..32 {
+            let object = reader.read(tip).map_err(boxed)?;
+            if object.kind != KernelKind::Commit {
+                return Err(WorkflowError::Malformed("commit type").into());
+            }
+            let parents = crate::graph::commit_parents(&object.data, self.local.hash())?;
+            if parents.contains(&ancestor.into()) {
+                return Ok(true);
+            }
+            let Some(first) = parents.first() else { break };
+            tip = first.oid();
+        }
+        Ok(false)
+    }
+
     fn start(&self) -> Result<(Head, Oid), Error> {
         let (head, id) = self.start_head()?;
         let index = IndexSnapshot::read(&self.local.git)?;
-        self.clean(&self.local.tree(Some(id))?, &index)?;
+        let staged = self.indexed(&index)?;
+        let tree = self.local.indexed_snapshot(
+            &mut crate::store::odb::ReadSession::new(&self.db),
+            id,
+            &staged,
+        )?;
+        self.clean_index(&tree.leaves, &staged)?;
         Ok((head, id))
     }
 
@@ -1928,8 +1944,11 @@ impl<'a> History<'a> {
     }
 
     fn clean(&self, tree: &Tree, index: &IndexSnapshot) -> Result<(), Error> {
-        let staged = self.indexed(index)?;
-        if &staged != tree {
+        self.clean_index(tree, &self.indexed(index)?)
+    }
+
+    fn clean_index(&self, tree: &Tree, staged: &Tree) -> Result<(), Error> {
+        if staged != tree {
             return Err(WorkflowError::ChangedPath(b"index".to_vec()).into());
         }
         let mut checkout = Checkout::new(
@@ -2327,17 +2346,17 @@ impl<'a> History<'a> {
     fn prepare(&self, state: &State) -> Result<Prepared, Error> {
         self.local.check_head(&state.head(), Some(state.current))?;
         let snapshot = IndexSnapshot::read(&self.local.git)?;
-        let db = self.local.store.object_database().map_err(boxed)?;
-        let mut reader = crate::store::odb::ReadSession::new(&db);
+        let staged = self.indexed(&snapshot)?;
+        let mut reader = crate::store::odb::ReadSession::new(&self.db);
         let current = if state.kind == HistoryKind::Merge {
-            self.local.snapshot_tree(&mut reader, state.current, None)?
+            self.local
+                .indexed_snapshot(&mut reader, state.current, &staged)?
         } else {
             let mut current = TreeSnapshot::default();
             current.leaves = self.base_tree(state)?;
             current
         };
         let ours = &current.leaves;
-        let staged = self.indexed(&snapshot)?;
         let carry = state.fast_forward && !state.squash;
         if !carry && &staged != ours {
             return Err(WorkflowError::ChangedPath(b"index".to_vec()).into());
@@ -2368,6 +2387,7 @@ impl<'a> History<'a> {
             || reuse_pick
             || (state.kind == HistoryKind::Rebase && state.position == 0)
             || matches!(state.control(), Some(Control::Reset(_)));
+        let mut other = TreeSnapshot::default();
         let (plan, request, merge_heads) =
             if state.kind == HistoryKind::Merge && state.ours_strategy {
                 let mut request = self.request.clone();
@@ -2477,9 +2497,8 @@ impl<'a> History<'a> {
                 };
                 let mut theirs = match theirs {
                     Some(id) => {
-                        self.local
-                            .snapshot_tree(&mut reader, id, Some(&current))?
-                            .leaves
+                        other = self.local.snapshot_tree(&mut reader, id, Some(&current))?;
+                        std::mem::take(&mut other.leaves)
                     }
                     None => Tree::new(),
                 };
@@ -2529,9 +2548,15 @@ impl<'a> History<'a> {
                 }
                 (plan, Some(request), merge_heads)
             };
+        drop(reader);
         let mut paths = changed_paths(ours, &plan.worktree);
         let planned_trees = if state.kind == HistoryKind::Merge && !state.fast_forward {
-            Some(current.plan_result(self.local.hash(), &plan.worktree, &paths)?)
+            let mut trees = current.plan_result(self.local.hash(), &plan.worktree, &paths)?;
+            // Either parent can supply the result, including a whole root
+            // for --no-ff. Both walks already synced their loose trees.
+            current.discard_existing(&mut trees);
+            other.discard_existing(&mut trees);
+            Some(trees)
         } else {
             None
         };
@@ -2550,12 +2575,16 @@ impl<'a> History<'a> {
         let index_plan = overlay.as_ref().unwrap_or(&plan);
         validate_names(&self.local, index_plan.worktree.keys().map(Vec::as_slice))?;
         let wt = self.local.workdir()?;
-        let all_paths = ours
-            .keys()
-            .chain(index_plan.worktree.keys())
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let projection = SparsePaths::classify(self.sparse.as_ref(), wt, &all_paths)?;
+        let projection = if self.sparse.is_some() {
+            let all_paths: BTreeSet<_> = ours
+                .keys()
+                .chain(index_plan.worktree.keys())
+                .cloned()
+                .collect();
+            SparsePaths::classify(self.sparse.as_ref(), wt, &all_paths)?
+        } else {
+            SparsePaths::default()
+        };
         let bytes = index_plan.index(
             self.local.hash(),
             self.local.index_version(snapshot.bytes())?,
@@ -3193,7 +3222,7 @@ impl<'a> History<'a> {
             }
         }
         validate_names(&self.local, tree.keys().map(Vec::as_slice))?;
-        let plan = self.plan_tree(&tree)?;
+        let plan = self.plan_tree(&tree, state.current)?;
         if matches!(state.kind, HistoryKind::CherryPick | HistoryKind::Revert)
             && !self.request.allow_empty
             && plan.root.oid() == tree_id(&self.db, state.current)?
@@ -3232,16 +3261,26 @@ impl<'a> History<'a> {
         Ok(outcome)
     }
 
-    fn plan_tree(&self, tree: &Tree) -> Result<super::commit::TreePlan, Error> {
+    fn plan_tree(&self, tree: &Tree, parent: Oid) -> Result<super::commit::TreePlan, Error> {
         let entries: Vec<_> = tree
             .iter()
             .map(|(path, leaf)| (path.as_slice(), leaf.mode, ObjectId::from(leaf.oid)))
             .collect();
-        Repository::plan_trees(self.local.hash(), &entries)
+        let anchors = super::refs::RefAnchors::open(self.repo)?;
+        Repository::plan_with_existing(
+            self.local.hash(),
+            &entries,
+            Some(&anchors),
+            Some(tree_id(&self.db, parent)?.into()),
+        )
     }
 
     fn write_tree(&self, tree: &Tree) -> Result<Oid, Error> {
-        let plan = self.plan_tree(tree)?;
+        let parent = self
+            .local
+            .head_oid(&self.local.head()?)?
+            .ok_or(Error::UnsupportedHistory("unborn HEAD"))?;
+        let plan = self.plan_tree(tree, parent)?;
         self.repo.write_planned_trees(&self.local.common, &plan)?;
         Ok(plan.root.oid())
     }

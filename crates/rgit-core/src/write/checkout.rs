@@ -496,19 +496,6 @@ impl LocalRepository {
         }
         let snapshot = IndexSnapshot::read(&self.git)?;
         let input = snapshot.decode_for_projection(self, sparse.is_some())?;
-        // A missing detached HEAD has no base tree. Keep the actual old
-        // object name for the HEAD compare-and-swap and reflog.
-        let old_tree = match self.tree(old_id) {
-            Err(Error::Other(error))
-                if allow_revision
-                    && matches!(old, Head::Detached(_))
-                    && matches!(error.downcast_ref::<crate::store::Error>(), Some(crate::store::Error::MissingObject(id)) if Some(*id)==old_id) =>
-            {
-                Tree::new()
-            }
-            result => result?,
-        };
-        let target = self.tree(destination.tree)?;
         let mut source = Tree::new();
         for entry in input
             .entries
@@ -524,6 +511,38 @@ impl LocalRepository {
                 .or_insert_with(|| index_leaf(&entry));
         }
 
+        let db = self.store.object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
+        let previous = old_id
+            .map(|id| {
+                if force {
+                    self.snapshot_tree(&mut reader, id, None)
+                } else {
+                    self.indexed_snapshot(&mut reader, id, &source)
+                }
+            })
+            .transpose();
+        // A missing detached HEAD has no base tree. Keep the actual old
+        // object name for the HEAD compare-and-swap and reflog.
+        let previous = match previous {
+            Err(Error::Other(error))
+                if allow_revision
+                    && matches!(old, Head::Detached(_))
+                    && matches!(error.downcast_ref::<crate::store::Error>(), Some(crate::store::Error::MissingObject(id)) if Some(*id)==old_id) =>
+            {
+                None
+            }
+            result => result?,
+        };
+        let target = match destination.tree {
+            Some(id) => {
+                self.snapshot_tree(&mut reader, id, previous.as_ref())?
+                    .leaves
+            }
+            None => Tree::new(),
+        };
+        drop(reader);
+        let old_tree = previous.map(|snapshot| snapshot.leaves).unwrap_or_default();
         if receive.is_some() && source != old_tree {
             return Err(Error::UnsupportedCapability(
                 "receive checkout requires a clean index",
@@ -563,7 +582,6 @@ impl LocalRepository {
         }));
         next.sort_unstable_by_key(|entry| entry.path);
         validate_names(self, next.iter().map(|entry| entry.path))?;
-        let db = self.store.object_database()?;
         let paths = updates.difference(&visibility.outside).cloned().collect();
         let mut checkout = Checkout::branch(
             self,

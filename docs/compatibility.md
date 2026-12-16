@@ -150,6 +150,24 @@ for complete repositories before fetching. It checks affected paths again
 against the fetched tree. Unrelated attribute rules do not require running a driver.
 A projected file requiring unsupported conversion still blocks checkout.
 
+### Reusing unchanged trees (PWR-830)
+
+Branch checkout and merge can reconstruct directory IDs from stage-zero
+names, modes and object IDs. A match with the commit root lets the index
+supply unchanged subtrees. A different root falls back to the commit walk
+so staged edits still participate in overlap checks. Merge reuses tree
+objects from either parent. A short first-parent path can prove a
+fast-forward in complete history. An inconclusive search or a shallow
+boundary uses the existing graph calculation.
+
+Unchanged packed trees and plain blobs used only for cleanliness checks
+need a matching pack record type. Their payloads need not be inflated.
+The worktree check hashes the actual file bytes, including under lock
+where the operation requires a second check. Loose trees still undergo
+verification and sync. Files projected into the worktree still require
+the full blob read. A complete incremental local fetch verifies the
+snapshot at a published common tip even when the target is already local.
+
 ### Checkout and switch selection (PWR-662)
 
 A single local branch takes precedence over a file of the same name.

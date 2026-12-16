@@ -561,11 +561,39 @@ pub(super) fn validate_with_links<'r, T>(
     ) -> Result<T, Error>,
 ) -> Result<(T, Connectivity), Error> {
     let mut graph = Connectivity::default();
-    let mut existing = validation.destination.map(ReadSession::new);
     let result = read_pack(&mut |oid, kind, edges| {
         cancel.check()?;
         graph.insert(oid, kind, edges)
     })?;
+    let graph = validate_graph(hash, validation, followed, cancel, Some(graph))?;
+    Ok((result, graph))
+}
+
+/// Before transfer, a missing object means we still need to fetch. Keep
+/// checking types, tag peels and common snapshots just as for a received pack.
+pub(super) fn destination_complete(
+    hash: HashKind,
+    validation: &Validation<'_, '_>,
+    cancel: &Cancellation,
+) -> Result<bool, Error> {
+    match validate_graph(hash, validation, &mut Vec::new(), cancel, None) {
+        Ok(_) => Ok(true),
+        Err(Error::Store(e)) if matches!(*e, crate::store::Error::MissingObject(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn validate_graph<'r>(
+    hash: HashKind,
+    validation: &Validation<'_, 'r>,
+    followed: &mut Vec<&'r RemoteRef>,
+    cancel: &Cancellation,
+    pack: Option<Connectivity>,
+) -> Result<Connectivity, Error> {
+    // Even an empty received pack must satisfy the negotiated closure.
+    let received_pack = pack.is_some();
+    let mut graph = pack.unwrap_or_default();
+    let mut existing = validation.destination.map(ReadSession::new);
     if let Some(ancestry) = validation.ancestry {
         let mut ancestry = ancestry.borrow_mut();
         for node in &graph.rows {
@@ -632,7 +660,7 @@ pub(super) fn validate_with_links<'r, T>(
                     continue;
                 }
                 Err(crate::store::Error::MissingObject(missing))
-                    if missing == oid && validation.common_tips.is_some() =>
+                    if missing == oid && received_pack && validation.common_tips.is_some() =>
                 {
                     return Err(Error::Protocol(
                         "pack object points to a missing or mistyped object",
@@ -715,7 +743,7 @@ pub(super) fn validate_with_links<'r, T>(
         }
     }
     graph.check_cycles(cancel)?;
-    Ok((result, graph))
+    Ok(graph)
 }
 
 pub(super) fn check_store(repo: &Repository) -> Result<(), Error> {
@@ -735,6 +763,44 @@ pub(super) fn preflight(repo: &Repository) -> Result<Anchor, Error> {
 #[cfg(test)]
 mod boundary_policy_matrix_audit {
     use super::*;
+
+    #[test]
+    fn missing_want_needs_transfer_but_rejects_an_empty_pack() -> Result<(), Error> {
+        let temp = tempfile::tempdir()?;
+        let repo = crate::write::init(temp.path(), &Default::default())?;
+        let db = repo.inner.local_object_database()?;
+        let cancel = Cancellation::default();
+        let validation = Validation {
+            required: &[],
+            optional: &[],
+            boundaries: &BTreeSet::new(),
+            previous: &BTreeSet::new(),
+            destination: Some(&db),
+            filter: None,
+            follow_seed_tags: false,
+            common_tips: Some(&BTreeSet::from([Oid::Sha1([1; 20])])),
+            wants: &BTreeSet::from([Oid::Sha1([2; 20])]),
+            ancestry: None,
+        };
+        assert!(!destination_complete(
+            repo.object_hash(),
+            &validation,
+            &cancel
+        )?);
+        assert!(matches!(
+            validate_objects(
+                repo.object_hash(),
+                &validation,
+                &BTreeMap::new(),
+                &mut Vec::new(),
+                &cancel,
+            ),
+            Err(Error::Protocol(
+                "pack object points to a missing or mistyped object"
+            ))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn connectivity_requires_typed_complete_acyclic_edges() -> Result<(), Error> {

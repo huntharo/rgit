@@ -502,6 +502,28 @@ fn tagopt_defers_to_command_line_in_both_directions() -> Result {
     Ok(())
 }
 
+#[test]
+fn fetch_tags_with_local_first_want_and_missing_annotated_tag() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let src = fixture(hash)?;
+        let root = src.path();
+        let p = Pair::clones(root)?;
+        // Both refs are new. The lightweight tag names a local blob, while
+        // the annotated tag object must cross the transport.
+        git(root, &["tag", "known", "HEAD:file.txt"])?;
+        git(
+            root,
+            &["tag", "-a", "new", "-m", "annotated", "HEAD:file.txt"],
+        )?;
+        let known = git(root, &["rev-parse", "known"])?.stdout;
+        let incoming = git(root, &["rev-parse", "new"])?.stdout;
+        assert!(known < incoming, "local want must sort first for {hash}");
+        p.check(&["fetch", "--tags"], true)?;
+        git(&p.ours, &["fsck", "--strict"])?;
+    }
+    Ok(())
+}
+
 // upstream=t5527
 #[test]
 fn fetch_odd_ref_preserves_complete_name() -> Result {
