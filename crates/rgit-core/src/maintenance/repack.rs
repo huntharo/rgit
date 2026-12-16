@@ -132,12 +132,24 @@ impl Repository {
         }
         repack_policy(&storage, !options.all && !options.write_midx)?;
         storage.deletion_policy(options.delete)?;
-        // Inventory has already authenticated every packed object. Keep
-        // just blob IDs for bitmap construction, never the inflated data.
+        // Reuse edges from the authenticated inventory. Bound the optional
+        // cache independently of pack size. A miss (including a parse
+        // failure) follows the normal bitmap read and error path.
         let mut known = bitmap::ObjectLinks::new();
+        let mut edges_left = 1_048_576;
         let input = Inputs::read_visiting(&storage, |id, object| {
-            if options.write_bitmap && object.kind == crate::store::ObjectKind::Blob {
+            if !options.write_bitmap || known.len() >= 524_288 || known.contains_key(&id) {
+                return;
+            }
+            if object.kind == crate::store::ObjectKind::Blob {
                 known.insert(id, (object.kind, Vec::new()));
+            } else if edges_left != 0
+                && object.data.len() <= 1024 * 1024
+                && let Ok(links) = crate::transport::object_links(id.kind(), object)
+                && links.len() <= edges_left
+            {
+                edges_left -= links.len();
+                known.insert(id, (object.kind, links));
             }
         })?;
         let mut selected: BTreeSet<_> = input
@@ -280,7 +292,7 @@ impl<'a> Inputs<'a> {
 
     pub(super) fn read_visiting(
         storage: &'a Storage<'_>,
-        mut visit: impl FnMut(Oid, &Object),
+        mut visit: impl FnMut(Oid, &Object) + Send,
     ) -> Result<Self, Error> {
         let first = Self::inventory(storage, &mut visit)?;
         if first.validate_loose(storage)? {
@@ -310,7 +322,10 @@ impl<'a> Inputs<'a> {
         Ok(true)
     }
 
-    fn inventory(storage: &'a Storage<'_>, visit: impl FnMut(Oid, &Object)) -> Result<Self, Error> {
+    fn inventory(
+        storage: &'a Storage<'_>,
+        visit: impl FnMut(Oid, &Object) + Send,
+    ) -> Result<Self, Error> {
         let mut reader = ReadSession::new(&storage.db);
         let packs = reader.pack_inventory_visiting(true, visit)?;
         let packed_ids = packs
@@ -1146,22 +1161,32 @@ struct TempPack<'a> {
     dir: &'a Anchor,
     name: Vec<u8>,
     id: crate::fsx::FileId,
+    staging: Anchor,
 }
 
 impl Drop for TempPack<'_> {
     fn drop(&mut self) {
         if self
-            .dir
-            .lstat(&self.name)
-            .is_ok_and(|meta| meta.is_some_and(|meta| meta.id == self.id))
+            .staging
+            .lstat(b"pack")
+            .is_ok_and(|meta| meta.is_some_and(|m| m.id == self.id))
         {
-            let _ = self.dir.unlink(&self.name);
+            let _ = self.staging.unlink(b"pack");
+        }
+        if let Ok(id) = self.staging.id()
+            && self
+                .dir
+                .lstat(&self.name)
+                .is_ok_and(|m| m.is_some_and(|m| m.id == id))
+        {
+            let _ = self.dir.rmdir(&self.name);
         }
     }
 }
 
 struct StagedPack<'a> {
     temp: TempPack<'a>,
+    synced: Meta,
     hash: Oid,
     entries: BTreeMap<Oid, (u64, u32)>,
     index: Vec<u8>,
@@ -1180,14 +1205,23 @@ impl<'a> StagedPack<'a> {
         read: &mut ReadSession<&ObjectDatabase>,
     ) -> Result<Self, Error> {
         let name = format!(".rgit-pack-{}", unique_suffix()).into_bytes();
-        let mut file = pack.create_new(&name, 0o600)?;
+        if !pack.mkdir(&name)? {
+            return Err(changed("staged pack directory"));
+        }
+        let staging = pack.sub(&name)?;
+        let mut file = staging.create_new(b"pack", 0o600)?;
         let id = crate::fsx::file_id(&file)?;
         let temp = TempPack {
             dir: pack,
+            staging,
             name,
             id,
         };
-        let stream = PackStream::start(BufWriter::new(&mut file), storage.hash, selected.len())?;
+        let stream = PackStream::start(
+            BufWriter::with_capacity(128 * 1024, &mut file),
+            storage.hash,
+            selected.len(),
+        )?;
         let mut writer = PackWriter::new(stream, u64::MAX).with_aggressive_window(aggressive);
         let reused = if aggressive {
             BTreeSet::new()
@@ -1199,11 +1233,12 @@ impl<'a> StagedPack<'a> {
         }
         let (stream, offset, entries) = writer.finish()?;
         let hash = stream.finish()?;
-        let (_, observed) = pack.open_read(&temp.name)?;
+        file.sync_all()?;
+        drop(file);
+        let (_, observed) = temp.staging.open_read(b"pack")?;
         if observed.id != id || observed.len != offset + storage.hash.byte_len() as u64 {
             return Err(changed("staged pack"));
         }
-        file.sync_all()?;
         failpoint("maintenance.temp-pack-synced")?;
         let index = encode_index(hash, &entries)?;
         if index.len() > 32 * 1024 * 1024 {
@@ -1217,6 +1252,7 @@ impl<'a> StagedPack<'a> {
             .transpose()?;
         Ok(Self {
             temp,
+            synced: observed,
             hash,
             entries,
             index,
@@ -1258,26 +1294,32 @@ impl<'a> StagedPack<'a> {
         }
         if old_pack.is_some() {
             verify_pack_checksum(dir, &pack, self.hash)?;
+            #[cfg(unix)]
+            dir.open_read(&pack)?.0.sync_all()?;
         } else {
-            let mut pack_lock = LockFile::acquire_at(dir, &pack)?;
+            // PackStream already hashed exactly the bytes accepted by this
+            // synced inode. Move it under both locks, with no replacement
+            // even if another writer races the absence check. The private
+            // directory remains until the index is published or we unwind.
+            let pack_lock = LockFile::acquire_at(dir, &pack)?;
             check_file(dir, &pack, None)?;
-            let (mut source, observed) = dir.open_read(&self.temp.name)?;
-            if observed.id != self.temp.id {
-                return Err(changed("staged pack"));
+            if dir.sub(&self.temp.name)?.id()? != self.temp.staging.id()? {
+                return Err(changed("staged pack directory"));
             }
-            let mut buffer = [0; 64 * 1024];
-            loop {
-                let n = source.read(&mut buffer)?;
-                if n == 0 {
-                    break;
-                }
-                pack_lock.write_all(&buffer[..n])?;
+            check_file(&self.temp.staging, b"pack", Some(self.synced))?;
+            index_lock.confirm_ownership()?;
+            pack_lock.confirm_ownership()?;
+            self.temp.staging.rename_to(b"pack", dir, &pack)?;
+            let (_, published) = dir.open_read(&pack)?;
+            if published.id != self.synced.id || published.len != self.synced.len {
+                return Err(changed("published pack"));
             }
-            pack_lock.commit()?;
+            // Windows exposes creation time in place of the inode change
+            // time. Check the bytes again there before publishing an index.
+            #[cfg(not(unix))]
+            verify_pack_checksum(dir, &pack, self.hash)?;
+            self.temp.staging.sync()?;
         }
-        verify_pack_checksum(dir, &pack, self.hash)?;
-        #[cfg(unix)]
-        dir.open_read(&pack)?.0.sync_all()?;
         dir.sync()?;
         if let Some(mtimes) = &self.mtimes {
             failpoint("maintenance.pack-before-mtimes")?;

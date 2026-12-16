@@ -20,7 +20,11 @@ pub(crate) const PACK_INDEX_LIMIT: usize = 512 * 1024 * 1024;
 const INDEX_BUDGET: usize = 2048 * 1024 * 1024;
 const DELTA_BUDGET: usize = 64 * 1024 * 1024;
 const PACK_LIMIT: usize = 96;
-type RecordVisitor<'a, E> = &'a mut dyn FnMut(Oid, &Object) -> Result<(), E>;
+enum CopyChecks<'a, E> {
+    Inventory,
+    Outgoing(&'a mut dyn FnMut(Oid, &Object) -> Result<(), E>),
+    Quarantine(&'a dyn Fn() -> Result<(), E>),
+}
 
 fn auto_abbrev_digits(count: usize) -> usize {
     (usize::BITS - count.leading_zeros()).div_ceil(2).max(7) as usize
@@ -909,7 +913,7 @@ impl ResolvedBases {
             4 * 1024 * 1024
         };
         const MAX_ENTRIES: usize = 16_384;
-        let len = value.object.data.len();
+        let len = value.object.data.capacity();
         if len > limit || self.entries.contains_key(&key) {
             return;
         }
@@ -925,7 +929,7 @@ impl ResolvedBases {
                 return;
             };
             if let Some(old) = self.entries.remove(&evict_key) {
-                self.bytes -= old.object.data.len();
+                self.bytes -= old.object.data.capacity();
             }
         }
         self.fifo.push_back(key);
@@ -946,7 +950,7 @@ impl ResolvedBases {
             }
         }
         if evict && let Some(old) = self.entries.remove(&key) {
-            self.bytes -= old.object.data.len();
+            self.bytes -= old.object.data.capacity();
         }
     }
 
@@ -957,7 +961,7 @@ impl ResolvedBases {
         if remaining.get(&key).copied().unwrap_or(0) == 0
             && let Some(old) = self.entries.remove(&key)
         {
-            self.bytes -= old.object.data.len();
+            self.bytes -= old.object.data.capacity();
         }
     }
 }
@@ -1576,24 +1580,24 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     pub(crate) fn pack_inventory_visiting(
         &mut self,
         verify: bool,
-        mut visit: impl FnMut(Oid, &Object),
+        mut visit: impl FnMut(Oid, &Object) + Send,
     ) -> Result<PackInventory, Error> {
         self.with_catalog(|db, catalog| {
-            Self::inventory(db, catalog, verify, |id, object| {
+            Self::inventory(db, catalog, verify, true, |id, object| {
                 visit(id, object);
                 Ok::<(), Error>(())
             })
         })
     }
 
-    pub(crate) fn pack_inventory_try_visiting<E>(
+    pub(crate) fn pack_inventory_try_visiting<E: Send>(
         &mut self,
         verify: bool,
-        mut visit: impl FnMut(Oid, &Object) -> Result<(), E>,
+        mut visit: impl FnMut(Oid, &Object) -> Result<(), E> + Send,
     ) -> Result<PackInventory, Result<Error, E>> {
         let mut callback_err: Option<E> = None;
         let result = self.with_catalog(|db, catalog| {
-            Self::inventory(db, catalog, verify, |id, object| {
+            Self::inventory(db, catalog, verify, false, |id, object| {
                 if let Err(err) = visit(id, object) {
                     callback_err = Some(err);
                     return Err(Error::Limit("inventory visit aborted"));
@@ -1610,7 +1614,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     pub(crate) fn physical_pack_inventory(&self, verify: bool) -> Result<PackInventory, Error> {
         let db = self.db.borrow();
         let mut catalog = Catalog::open_with_midx(&db.objects, db.kind, false)?;
-        let inventory = Self::inventory(db, catalog.as_mut(), verify, |_, _| Ok(()))?;
+        let inventory = Self::inventory(db, catalog.as_mut(), verify, false, |_, _| Ok(()))?;
         if let Some(catalog) = catalog {
             for slot in catalog.slots {
                 let index = slot
@@ -1702,7 +1706,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         db: &ObjectDatabase,
         catalog: Option<&mut Catalog>,
         verify: bool,
-        mut visit: impl FnMut(Oid, &Object) -> Result<(), Error>,
+        parallel: bool,
+        mut visit: impl FnMut(Oid, &Object) -> Result<(), Error> + Send,
     ) -> Result<PackInventory, CatalogError> {
         let Some(catalog) = catalog else {
             return Ok(BTreeMap::new());
@@ -1745,6 +1750,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 .ok_or(Error::Malformed("MIDX pack has no index"))?;
             let rows = index.rows().collect::<Result<BTreeMap<_, _>, _>>()?;
             if verify {
+                if parallel && Self::scan_parallel(catalog, slot, false, &mut visit)? {
+                    result.insert(name, rows);
+                    continue;
+                }
                 let entries = catalog.pack_order(slot)?;
                 let mut cache = catalog.delta_cache(slot, &entries)?;
                 for entry in entries {
@@ -1782,13 +1791,13 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         {
             return Err(Error::Malformed("pack catalog was not verified").into());
         }
-        self.copy_selected::<_, crate::Error>(selected, writer, true, None)
+        self.copy_selected::<_, crate::Error>(selected, writer, true, CopyChecks::Inventory)
     }
 
     /// Plan in physical order before emitting anything, so a disappearing
     /// pack can restart catalog discovery without duplicating output. MIDX
     /// offsets alone cannot establish a CRC or an exact record boundary.
-    fn reuse_plan(&mut self, selected: &BTreeSet<Oid>) -> Result<Vec<(usize, Entry)>, Error> {
+    fn reuse_plan(&mut self, selected: &BTreeSet<Oid>) -> Result<Vec<(usize, u64)>, Error> {
         let shards = self.shards();
         self.with_catalog(|db, catalog| {
             let mut plan = Vec::new();
@@ -1813,10 +1822,12 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     && catalog.index(slot)?.is_some()
                 {
                     catalog.open_pack(slot)?.verify()?;
-                    plan.push((slot, entry));
+                    // Keep one physical address per selected record. The
+                    // immutable index already holds the ID, end and CRC.
+                    plan.push((slot, entry.offset));
                 }
             }
-            plan.sort_unstable_by_key(|(slot, entry)| (*slot, entry.offset));
+            plan.sort_unstable();
             Ok(plan)
         })
     }
@@ -1832,7 +1843,19 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         deltas: bool,
         mut account: impl FnMut(Oid, &Object) -> Result<(), E>,
     ) -> Result<BTreeSet<Oid>, E> {
-        self.copy_selected(selected, writer, deltas, Some(&mut account))
+        self.copy_selected(selected, writer, deltas, CopyChecks::Outgoing(&mut account))
+    }
+
+    /// Only for private staging. The receiver must resolve every indexed
+    /// object, check its expected ID, type, depth and cumulative size, and
+    /// validate connectivity before making the pack visible.
+    pub(crate) fn stage_selected<W: std::io::Write, E: From<Error> + From<crate::Error>>(
+        &mut self,
+        selected: &BTreeSet<Oid>,
+        writer: &mut pack::write::PackWriter<W>,
+        check: impl Fn() -> Result<(), E>,
+    ) -> Result<BTreeSet<Oid>, E> {
+        self.copy_selected(selected, writer, true, CopyChecks::Quarantine(&check))
     }
 
     fn copy_selected<W: std::io::Write, E: From<Error> + From<crate::Error>>(
@@ -1840,7 +1863,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         selected: &BTreeSet<Oid>,
         writer: &mut pack::write::PackWriter<W>,
         deltas: bool,
-        mut account: Option<RecordVisitor<'_, E>>,
+        mut checks: CopyChecks<'_, E>,
     ) -> Result<BTreeSet<Oid>, E> {
         let mut plan = self.reuse_plan(selected)?;
         let Some(Some(catalog)) = self.catalog.as_mut() else {
@@ -1850,10 +1873,14 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         let mut cache = ResolvedBases::default();
         // A REF_DELTA can precede its base. Defer it and its descendants
         // until the base is emitted. Depth and verification bound retries.
-        let mut pending = BTreeMap::<Oid, Vec<(usize, Entry)>>::new();
+        let mut pending = BTreeMap::<Oid, Vec<(usize, u64)>>::new();
         let mut compressed = Vec::new();
         plan.reverse();
-        while let Some((slot, entry)) = plan.pop() {
+        while let Some((slot, offset)) = plan.pop() {
+            let entry = catalog.at(slot, offset, None).map_err(Error::from)?;
+            if let CopyChecks::Quarantine(check) = &checks {
+                check()?;
+            }
             let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
             let record = catalog
                 .open_pack(slot)
@@ -1880,19 +1907,26 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 }
             };
             let dependency = if let Some(base) = base {
-                let Some(&depth) = reused.get(&base) else {
+                let Some(&(base_slot, depth)) = reused.get(&base) else {
                     if selected.contains(&base) {
-                        pending.entry(base).or_default().push((slot, entry));
+                        pending.entry(base).or_default().push((slot, offset));
                     }
                     continue;
                 };
+                // Never defer verification of a delta against a different
+                // physical copy of its base. Re-encode through read() instead.
+                if matches!(checks, CopyChecks::Quarantine(_)) && base_slot != slot {
+                    continue;
+                }
                 Some((base, depth))
             } else {
                 None
             };
             // Repack visits and verifies every record in this same catalog
             // before copying. read_compressed also rechecks its framing and CRC.
-            let verified = if !catalog.verified || account.is_some() {
+            let verified = if matches!(checks, CopyChecks::Outgoing(_))
+                || (!catalog.verified && matches!(checks, CopyChecks::Inventory))
+            {
                 Some(
                     Self::resolve_entry(
                         Some(self.db.borrow()),
@@ -1909,15 +1943,17 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 None
             };
             if let Some(depth) = writer.reuse_record(id, &record, dependency)? {
-                if let (Some(visit), Some(checked)) = (account.as_mut(), verified) {
+                if let (CopyChecks::Outgoing(visit), Some(checked)) = (&mut checks, verified) {
                     visit(id, &checked.object)?;
                 }
-                reused.insert(id, depth);
+                reused.insert(id, (slot, depth));
                 if let Some(waiting) = pending.remove(&id) {
                     plan.extend(waiting);
                 }
             }
         }
+        drop(plan);
+        drop(pending);
         Ok(reused.into_keys().collect())
     }
 
@@ -2051,13 +2087,136 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Ok(bytes)
     }
 
+    // Split large indexed packs in physical order. Workers use the same
+    // immutable index and positional reads on the already verified handle.
+    // The callback never retains a queue of reconstructed object bodies.
+    fn scan_parallel<E: From<Error> + Send>(
+        catalog: &mut Catalog,
+        slot: usize,
+        transfer: bool,
+        visit: impl FnMut(Oid, &Object) -> Result<(), E> + Send,
+    ) -> Result<bool, E> {
+        let index = catalog.slots[slot]
+            .index
+            .clone()
+            .ok_or(Error::Malformed("missing scan index"))?;
+        let count = index.object_count();
+        if !cfg!(unix) || count < 4096 {
+            return Ok(false);
+        }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+        if workers < 2 {
+            return Ok(false);
+        }
+        let dir = catalog.pack_dir.clone();
+        let hash = catalog.hash;
+        let pack = catalog.open_pack(slot).map_err(Error::from)?;
+        pack.verify()?;
+        // A maintenance inventory may resolve external REF_DELTA bases.
+        // Keep that path on the original multi-pack catalog.
+        if !transfer {
+            for entry in index.entries_in_pack_order() {
+                if let pack::Kind::Reference(id) = pack.record_kind(entry?)?
+                    && index.find(id)?.is_none()
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        let visit = std::sync::Mutex::new(visit);
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+        let next = AtomicUsize::new(0);
+        let inflated = AtomicU64::new(0);
+        let chunk = count.div_ceil(workers * 8).clamp(1024, 8192);
+        let scan = |reader| {
+            let mut local = Catalog::single_pack(&dir, hash, index.clone(), reader);
+            loop {
+                let first = next.fetch_add(chunk, Relaxed);
+                if first >= count {
+                    break;
+                }
+                let batch = index
+                    .entries_in_pack_order()
+                    .skip(first)
+                    .take(chunk)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut bases = local.delta_cache(0, &batch).map_err(Error::from)?;
+                for entry in batch {
+                    bases.current_offset = entry.offset;
+                    let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
+                    let object = Self::resolve_entry(
+                        None,
+                        &mut local,
+                        0,
+                        entry,
+                        BaseCache::Batch(&mut bases),
+                        None,
+                        OBJECT_LIMIT,
+                    )
+                    .map_err(Error::from)?;
+                    if transfer {
+                        let len = object.object.data.len() as u64;
+                        if object.depth > usize::from(pack::transfer::MAX_DEPTH)
+                            || inflated.fetch_add(len, Relaxed) + len > pack::MAX_STREAM_PACK
+                        {
+                            return Err(Error::Limit(
+                                "indexed transfer pack delta depth or inflated size",
+                            )
+                            .into());
+                        }
+                    }
+                    let mut inspect = visit
+                        .lock()
+                        .map_err(|_| Error::Malformed("pack visitor failed"))?;
+                    inspect(id, &object.object)?;
+                }
+            }
+            Ok::<_, E>((
+                super::hotpath_counters().pack_record_reads,
+                odb_perf_counters(),
+            ))
+        };
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..workers {
+                let reader = pack.scan_reader()?;
+                let scan = &scan;
+                let next_ref = &next;
+                handles.push(
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            let result = scan(reader);
+                            if result.is_err() {
+                                next_ref.store(count, Relaxed);
+                            }
+                            result
+                        })
+                        .map_err(Error::from)?,
+                );
+            }
+            for handle in handles {
+                let (reads, counters) = handle
+                    .join()
+                    .map_err(|_| Error::Malformed("pack scan worker failed"))??;
+                super::count_work(|w| w.pack_record_reads += reads);
+                let mut total = odb_perf_counters();
+                total.pack_file_reads += counters.pack_file_reads;
+                total.pack_window_hits += counters.pack_window_hits;
+                total.pack_window_fills += counters.pack_window_fills;
+                total.delta_applies += counters.delta_applies;
+                ODB_PERF_COUNTERS.set(total);
+            }
+            Ok(true)
+        })
+    }
+
     /// Verify a private pack against its index, keeping only bounded
     /// delta bases in memory. An index never grants trust in an object's ID.
-    pub(crate) fn inspect_indexed_pack<E: From<Error>>(
+    pub(crate) fn inspect_indexed_pack<E: From<Error> + Send>(
         anchor: &Anchor,
         hash: HashKind,
         index: Vec<u8>,
-        visit: impl FnMut(Oid, &Object) -> Result<(), E>,
+        mut visit: impl FnMut(Oid, &Object) -> Result<(), E> + Send,
     ) -> Result<(Oid, Vec<u8>), E> {
         if index.len() > PACK_INDEX_LIMIT {
             return Err(Error::Limit("pack index size").into());
@@ -2065,7 +2224,12 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         let index = Arc::new(Index::parse(hash, index)?);
         let pack_hash = index.pack_hash();
         let mut catalog = Catalog::indexed_transfer(anchor, b"pack", hash, index.clone())?;
-        Self::visit_index(None, &mut catalog, 0, index.entries_in_pack_order(), visit)?;
+        if index.object_count() > pack::MAX_PACK_OBJECTS {
+            return Err(Error::Limit("indexed transfer pack object count").into());
+        }
+        if !Self::scan_parallel(&mut catalog, 0, true, &mut visit)? {
+            Self::visit_index(None, &mut catalog, 0, index.entries_in_pack_order(), visit)?;
+        }
         drop(catalog);
         let index =
             Arc::try_unwrap(index).map_err(|_| Error::Malformed("shared transfer index"))?;
@@ -2370,7 +2534,11 @@ impl Catalog {
         index: Arc<Index>,
     ) -> Result<Self, Error> {
         let pack = Pack::open_verified(anchor, name, hash, Some(&index))?;
-        Ok(Self {
+        Ok(Self::single_pack(anchor, hash, index, pack))
+    }
+
+    fn single_pack(anchor: &Anchor, hash: HashKind, index: Arc<Index>, pack: Pack) -> Self {
+        Self {
             pack_dir: anchor.clone(),
             hash,
             midx: Vec::new(),
@@ -2391,7 +2559,7 @@ impl Catalog {
             headers: HashMap::new(),
             header_stream: None,
             delta_cache: DeltaBaseCache::default(),
-        })
+        }
     }
 
     fn open(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {

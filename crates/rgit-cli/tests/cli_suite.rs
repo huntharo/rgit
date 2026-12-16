@@ -115,6 +115,8 @@ mod orca_perf_regression;
 mod orphan_apply3way_empty;
 mod p0_transport_matrix;
 mod pack_plumbing;
+#[path = "cli_suite/pack_transfer_perf.rs"]
+mod pack_transfer_perf;
 mod pack_write;
 mod partial_clone_bundle_uri;
 mod patch_conflict_status;
