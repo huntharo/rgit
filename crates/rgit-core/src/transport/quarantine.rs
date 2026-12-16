@@ -152,9 +152,37 @@ impl<'a> Quarantine<'a> {
     ) -> Result<Option<(Oid, Vec<&'r RemoteRef>)>, Error> {
         let anchor = self.directory.anchor()?;
         let mut followed = Vec::new();
+        let boundaries = validation.boundaries;
         let ((hash, index), graph) =
-            validate_with_objects(hash, &validation, &mut followed, cancel, |visit| {
-                ReadSession::<&ObjectDatabase>::inspect_indexed_pack(&anchor, hash, index, visit)
+            validate_with_links(hash, &validation, &mut followed, cancel, |visit| {
+                let graph = std::sync::Mutex::new(visit);
+                ReadSession::<&ObjectDatabase>::inspect_indexed_pack(
+                    &anchor,
+                    hash,
+                    index,
+                    |oid, object| {
+                        cancel.check()?;
+                        // Parse links alongside inflation. Only graph insertion
+                        // needs exclusive access. Serialize unusually large
+                        // objects as before to bound concurrent edge buffers.
+                        let lock = || {
+                            graph
+                                .lock()
+                                .map_err(|_| Error::Protocol("pack visitor failed"))
+                        };
+                        if object.data.len() > 1024 * 1024 {
+                            let mut visit = lock()?;
+                            visit(
+                                oid,
+                                object.kind,
+                                scoped_links(hash, oid, object, boundaries)?,
+                            )
+                        } else {
+                            let links = scoped_links(hash, oid, object, boundaries)?;
+                            lock()?(oid, object.kind, links)
+                        }
+                    },
+                )
             })?;
         if only_wants {
             let mut pending = validation.wants.iter().copied().collect::<Vec<_>>();

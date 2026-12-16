@@ -1768,9 +1768,17 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 .ok_or(Error::Malformed("MIDX pack has no index"))?;
             let rows = index.rows().collect::<Result<BTreeMap<_, _>, _>>()?;
             if verify {
-                if parallel && Self::scan_parallel(catalog, slot, false, &mut visit)? {
-                    result.insert(name, rows);
-                    continue;
+                if parallel {
+                    let visitor = std::sync::Mutex::new(&mut visit);
+                    if Self::scan_parallel(catalog, slot, false, |id, object| {
+                        let mut inspect = visitor
+                            .lock()
+                            .map_err(|_| Error::Malformed("pack visitor failed"))?;
+                        inspect(id, object)
+                    })? {
+                        result.insert(name, rows);
+                        continue;
+                    }
                 }
                 let entries = catalog.pack_order(slot)?;
                 let mut cache = catalog.delta_cache(slot, &entries)?;
@@ -2164,7 +2172,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         catalog: &mut Catalog,
         slot: usize,
         transfer: bool,
-        visit: impl FnMut(Oid, &Object) -> Result<(), E> + Send,
+        visit: impl Fn(Oid, &Object) -> Result<(), E> + Sync,
     ) -> Result<bool, E> {
         let index = catalog.slots[slot]
             .index
@@ -2174,7 +2182,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if !cfg!(unix) || count < 4096 {
             return Ok(false);
         }
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+        // Large private transfers can also parse object links in parallel.
+        // Keep the maintenance scan at its original memory budget.
+        let limit = if transfer && count >= 65_536 { 10 } else { 6 };
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(limit));
         if workers < 2 {
             return Ok(false);
         }
@@ -2193,7 +2204,6 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 }
             }
         }
-        let visit = std::sync::Mutex::new(visit);
         use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
         let next = AtomicUsize::new(0);
         let inflated = AtomicU64::new(0);
@@ -2235,10 +2245,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                             .into());
                         }
                     }
-                    let mut inspect = visit
-                        .lock()
-                        .map_err(|_| Error::Malformed("pack visitor failed"))?;
-                    inspect(id, &object.object)?;
+                    visit(id, &object.object)?;
                 }
             }
             Ok::<_, E>((
@@ -2286,7 +2293,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         anchor: &Anchor,
         hash: HashKind,
         index: Vec<u8>,
-        mut visit: impl FnMut(Oid, &Object) -> Result<(), E> + Send,
+        visit: impl Fn(Oid, &Object) -> Result<(), E> + Sync,
     ) -> Result<(Oid, Vec<u8>), E> {
         if index.len() > PACK_INDEX_LIMIT {
             return Err(Error::Limit("pack index size").into());
@@ -2297,7 +2304,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if index.object_count() > pack::MAX_PACK_OBJECTS {
             return Err(Error::Limit("indexed transfer pack object count").into());
         }
-        if !Self::scan_parallel(&mut catalog, 0, true, &mut visit)? {
+        if !Self::scan_parallel(&mut catalog, 0, true, &visit)? {
             Self::visit_index(None, &mut catalog, 0, index.entries_in_pack_order(), visit)?;
         }
         drop(catalog);
@@ -3191,18 +3198,24 @@ mod tests {
                 assert_eq!(super::super::hotpath_counters().packed_objects, 1);
                 let index = pack::transfer::encode_index(digest, &entries)?;
                 let anchor = Anchor::open(root.path(), crate::fsx::Root::CommonDir)?;
-                let mut received = BTreeSet::new();
+                let received = std::sync::Mutex::new(BTreeSet::new());
                 ReadSession::<&ObjectDatabase>::inspect_indexed_pack(
                     &anchor,
                     hash,
                     index,
                     |oid, object| {
                         assert_eq!(oid, id(object.data[0])?);
-                        received.insert(oid);
+                        received
+                            .lock()
+                            .map_err(|_| Error::Malformed("test receiver lock"))?
+                            .insert(oid);
                         Ok::<_, Error>(())
                     },
                 )?;
-                assert_eq!(received, selected);
+                assert_eq!(
+                    received.into_inner().map_err(|_| "test receiver lock")?,
+                    selected
+                );
             }
         }
         Ok(())
