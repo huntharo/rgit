@@ -40,6 +40,102 @@ fn verify(root: &Path) -> Result {
 }
 
 #[test]
+fn fsck_ignores_unpublished_worktree_admin_directory() -> Result {
+    for format in ["files", "reftable"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root, format)?;
+        fs::create_dir_all(root.join(".git/worktrees/incomplete"))?;
+        git(root, &["fsck", "--full", "--strict"])?;
+        run(root, &["fsck", "--full", "--strict"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn fsck_rejects_invalid_core_filemode_boolean() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    init(root, "files")?;
+    git(root, &["config", "core.filemode", "tpue"])?;
+    let upstream = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["fsck", "--full", "--strict"])
+        .output()?;
+    assert!(!upstream.status.success(), "{upstream:?}");
+    let output = native(root).args(["fsck", "--full", "--strict"]).output()?;
+    assert!(!output.status.success(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+fn fsck_accepts_git_midx_naming_a_temporary_pack() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git(root, &["init", "-q", "-b", "main", "--object-format", hash])?;
+        git(root, &["config", "user.name", "Test"])?;
+        git(root, &["config", "user.email", "test@example.invalid"])?;
+        git(root, &["config", "commit.gpgsign", "false"])?;
+        commit(root, "base")?;
+        git(root, &["repack", "-a"])?;
+        let pack_dir = root.join(".git/objects/pack");
+        let index = fs::read_dir(&pack_dir)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .find(|path| path.extension().is_some_and(|extension| extension == "idx"))
+            .ok_or_else(|| std::io::Error::other("repack did not write an index"))?;
+        let stem = index
+            .file_stem()
+            .ok_or_else(|| std::io::Error::other("pack index has no stem"))?
+            .to_string_lossy();
+        for extension in ["pack", "idx", "rev"] {
+            let source = pack_dir.join(format!("{stem}.{extension}"));
+            if source.exists() {
+                fs::rename(
+                    &source,
+                    pack_dir.join(format!(".tmp-42-{stem}.{extension}")),
+                )?;
+            }
+        }
+        git(root, &["multi-pack-index", "write"])?;
+        git(root, &["multi-pack-index", "verify"])?;
+        git(root, &["fsck", "--full", "--strict"])?;
+        run(root, &["fsck", "--full", "--strict"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn fsck_ignores_orphan_git_temporary_pack_index() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git(root, &["init", "-q", "-b", "main", "--object-format", hash])?;
+        git(root, &["config", "user.name", "Test"])?;
+        git(root, &["config", "user.email", "test@example.invalid"])?;
+        commit(root, "base")?;
+        git(root, &["repack", "-a"])?;
+        let pack_dir = root.join(".git/objects/pack");
+        let index = fs::read_dir(&pack_dir)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .find(|path| path.extension().is_some_and(|extension| extension == "idx"))
+            .ok_or_else(|| std::io::Error::other("repack did not write an index"))?;
+        let name = index
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("pack index has no name"))?
+            .to_string_lossy();
+        fs::copy(&index, pack_dir.join(format!(".tmp-42-{name}")))?;
+        git(root, &["fsck", "--full", "--strict"])?;
+        run(root, &["fsck", "--full", "--strict"])?;
+    }
+    Ok(())
+}
+
+#[test]
 fn interrupted_integration_markers_abort_or_continue() -> Result {
     for (op, marker) in [
         ("merge", "MERGE_HEAD"),

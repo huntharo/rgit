@@ -235,6 +235,11 @@ impl<'a> Storage<'a> {
                     continue;
                 }
                 let git = self.common.sub(&join(b"worktrees", &name))?;
+                // An interrupted worktree add can leave its administration
+                // directory before the gitdir link publishes the worktree.
+                if git.lstat(b"gitdir")?.is_none() {
+                    continue;
+                }
                 if reftable {
                     let hash = match self.hash {
                         HashKind::Sha1 => crate::reftable::Hash::Sha1,
