@@ -145,9 +145,9 @@ and reconstructs its object ID. Ingest, quarantine, `verify-pack` and full
 Reuse requires the stored tree to agree with the staged names, modes and IDs.
 
 A fast-forward can use the target tree directly. `pull --ff-only` checks
-operation and index state and preserves the full-worktree cleanliness check
-for complete repositories before fetching. It checks affected paths again
-against the fetched tree. Unrelated attribute rules do not require running a driver.
+operation and index state before fetching. Once the target is known,
+it checks affected paths against the fetched tree. Unrelated attribute
+rules do not require running a driver.
 A projected file requiring unsupported conversion still blocks checkout.
 
 ### Staging and initial local push (PWR-851)
@@ -179,6 +179,28 @@ where the operation requires a second check. Loose trees still undergo
 verification and sync. Files projected into the worktree still require
 the full blob read. A complete incremental local fetch verifies the
 snapshot at a published common tip even when the target is already local.
+
+### Incremental integration and transfer (PWR-849)
+
+Fast-forward-only pull of an existing tracking branch preserves unrelated
+local edits, as does a clean two-head merge with a complete worktree.
+A complete repository pulling an untracked source keeps the full
+preflight. An overlapping worktree edit
+still blocks checkout. The fetch can publish tracking refs and
+`FETCH_HEAD` before an integration refusal. A non-fast-forward merge
+still requires the index to match HEAD. Replay, conflicted merges and
+squash merges retain their full cleanliness checks.
+
+When every parent path from HEAD reaches the incoming tip's linear
+prefix, the nearest hit to that tip is the unique merge base. An
+inconclusive bounded walk falls back to the full graph. Shallow
+repositories always use the boundary-aware graph.
+
+Incremental transfer still verifies the complete snapshot at common
+tips. Existing packed blobs can be hashed in chunks, including the
+final copy and literal instructions of offset deltas. Intermediate
+delta bases can still require their full payload. The receiver checks
+the record CRC when present, zlib framing, type, size and object ID.
 
 ### Checkout and switch selection (PWR-662)
 

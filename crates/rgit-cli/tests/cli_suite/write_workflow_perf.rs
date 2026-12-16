@@ -30,6 +30,12 @@ fn run(root: &Path, args: &[&str]) -> Result<Output> {
 }
 
 fn measure(root: &Path, args: &[&str]) -> Result<HotpathCounters> {
+    let work = measured_work(root, args)?;
+    assert_eq!(work.pack_verifies, 0);
+    Ok(work)
+}
+
+fn measured_work(root: &Path, args: &[&str]) -> Result<HotpathCounters> {
     let output = run(root, args)?;
     assert!(
         output.status.success(),
@@ -38,7 +44,6 @@ fn measure(root: &Path, args: &[&str]) -> Result<HotpathCounters> {
     );
     let w = hotpath_counters();
     eprintln!("{args:?} {w:?}");
-    assert_eq!(w.pack_verifies, 0);
     assert!(w.pack_catalog_opens < 32);
     Ok(w)
 }
@@ -110,11 +115,8 @@ fn small_delta_and_post_merge_commit() -> Result {
         assert_eq!(git(root, &["write-tree"])?.stdout, target);
         assert_eq!(fs::read(root.join("d0/file"))?, b"advanced\n");
         for w in [merge, pull] {
-            assert!((n - 1..=n + 2).contains(&w.header_lookups), "{w:?}");
-            assert!(
-                w.pack_headers <= 2 * n && w.loose_header_probes == 0,
-                "{w:?}"
-            );
+            assert!(w.header_lookups <= 2, "{w:?}");
+            assert!(w.pack_headers <= 4 && w.loose_header_probes == 0, "{w:?}");
         }
         for w in [checkout, merge, pull] {
             assert!(
@@ -208,13 +210,160 @@ fn resolution_rss_excludes_staged_payload() -> Result {
     measure(root, MERGE)?;
     fs::File::create(root.join("large"))?.set_len(64 * 1024 * 1024)?;
     git(root, &["add", "large"])?;
+    assert_bounded_rss(root, COMMIT)?;
+    assert_eq!(
+        git(root, &["cat-file", "-s", "HEAD:large"])?.stdout,
+        b"67108864\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn nearby_fork_ignores_history_and_unrelated_refs() -> Result {
+    for n in [32, 64, 128] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        git(root, &["init", "-qb", "main"])?;
+        let mut stream = tempfile::tempfile()?;
+        for i in 1..=n {
+            writeln!(
+                stream,
+                "commit refs/heads/main\nmark :{i}\ncommitter Test <test@example.invalid> 1700000000 +0000\ndata 5\n{i:05}"
+            )?;
+            if i == 1 {
+                for j in 0..n {
+                    writeln!(stream, "M 100644 inline dir{j}/f\ndata 5\n{j:05}")?;
+                }
+            }
+            writeln!(stream, "\nreset refs/remotes/upstream/old{i}\nfrom :{i}\n")?;
+        }
+        for (branch, path) in [("left", "dir0/f"), ("right", "dir1/f")] {
+            writeln!(
+                stream,
+                "commit refs/heads/{branch}\ncommitter Test <test@example.invalid> 1700000001 +0000\ndata 4\nedit\nfrom :{n}\nM 100644 inline {path}\ndata 4\nedit\n"
+            )?;
+        }
+        writeln!(stream, "done")?;
+        stream.rewind()?;
+        assert!(
+            git_command(root)
+                .args(["fast-import", "--quiet"])
+                .stdin(Stdio::from(stream))
+                .status()?
+                .success()
+        );
+        git(root, &["repack", "-adq"])?;
+        git(root, &["reset", "--hard"])?;
+        let remote = tempfile::tempdir()?;
+        let url = remote.path().to_str().ok_or("non-UTF8 path")?;
+        git(root, &["clone", "--mirror", ".", url])?;
+        git(root, &["remote", "add", "origin", url])?;
+        for branch in ["left", "right", "main"] {
+            git(
+                root,
+                &[
+                    "update-ref",
+                    &format!("refs/remotes/origin/{branch}"),
+                    branch,
+                ],
+            )?;
+        }
+        fs::write(root.join("dir2/f"), "local edit")?;
+        let pull = measure(root, &["pull", "--ff-only", "origin", "right"])?;
+        assert_eq!(
+            git(root, &["rev-parse", "HEAD"])?.stdout,
+            git(root, &["rev-parse", "right"])?.stdout
+        );
+        let checkout = measure(root, &["checkout", "--detach", "left"])?;
+        let merge = measure(root, &["merge", "--no-ff", "--no-commit", "right"])?;
+        for path in ["dir0/f", "dir1/f"] {
+            assert_eq!(fs::read(root.join(path))?, b"edit");
+        }
+        assert_eq!(fs::read(root.join("dir2/f"))?, b"local edit");
+        for work in [merge, checkout, pull] {
+            assert!(work.odb_commit_reads < 24, "{work:?}");
+            assert!(
+                work.odb_tree_reads < 16 && work.odb_blob_reads < 12,
+                "{work:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn incremental_transfer_streams_and_authenticates_common_blobs() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git(root, &["init", "-qb", "main"])?;
+    fs::write(root.join("payload"), vec![b'x'; 1024 * 1024])?;
+    git(root, &["add", "payload"])?;
+    git(root, &["commit", "-qm", "common"])?;
+    git(root, &["repack", "-adq"])?;
+    git(
+        root,
+        &["clone", "--bare", "-q", "--no-hardlinks", ".", "receiver"],
+    )?;
+    for name in ["fetcher", "broken"] {
+        git(root, &["clone", "-q", "--no-hardlinks", ".", name])?;
+    }
+    fs::write(root.join("delta"), "small")?;
+    git(root, &["add", "delta"])?;
+    git(root, &["commit", "-qm", "increment"])?;
+    let fetch = ["fetch", "origin"];
+    let fetched = measured_work(&root.join("fetcher"), &fetch)?;
+    let pushed = measured_work(root, &["push", "./receiver", "HEAD:refs/heads/main"])?;
+    for work in [fetched, pushed] {
+        // Check the incoming pack once, without rehashing the existing pack.
+        assert_eq!(work.pack_verifies, 1, "{work:?}");
+        assert!((1..1024).contains(&work.pack_verify_bytes), "{work:?}");
+        assert_eq!(work.streamed_blob_bytes, 1024 * 1024, "{work:?}");
+    }
+    let broken = root.join("broken");
+    let pack_dir = broken.join(".git/objects/pack");
+    let pack = fs::read_dir(pack_dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "pack"))
+        .ok_or("missing pack")?;
+    let index = pack.with_extension("idx");
+    let records = git(
+        &broken,
+        &["verify-pack", "-v", index.to_str().ok_or("pack name")?],
+    )?;
+    let offset = std::str::from_utf8(&records.stdout)?
+        .lines()
+        .find(|line| line.split_whitespace().nth(1) == Some("blob"))
+        .and_then(|line| line.split_whitespace().nth(4))
+        .ok_or("missing blob")?
+        .parse::<usize>()?;
+    let mut data = fs::read(&pack)?;
+    data[offset + 24] ^= 1;
+    let replacement = broken.join("corrupt");
+    fs::write(&replacement, data)?;
+    #[cfg(windows)]
+    {
+        let mut permissions = fs::metadata(&pack)?.permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(&pack, permissions)?;
+    }
+    fs::rename(replacement, pack)?;
+    let tip = || -> Result<_> { Ok(git(&broken, &["rev-parse", "origin/main"])?.stdout) };
+    let old = tip()?;
+    assert!(!run(&broken, &fetch)?.status.success());
+    assert_eq!(tip()?, old);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_bounded_rss(root: &Path, args: &[&str]) -> Result {
     let probe = r#"import resource, subprocess, sys
 subprocess.run(sys.argv[1:], check=True, stdout=subprocess.DEVNULL)
 print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // (1024 if sys.platform == 'darwin' else 1))"#;
     let output = isolated(root, "python3")
         .args(["-c", probe])
         .arg(env!("CARGO_BIN_EXE_rgit"))
-        .args(COMMIT)
+        .args(args)
         .output()?;
     assert!(
         output.status.success(),
@@ -222,11 +371,93 @@ print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // (1024 if sys.pla
         String::from_utf8_lossy(&output.stderr)
     );
     let kib = std::str::from_utf8(&output.stdout)?.trim().parse::<u64>()?;
-    eprintln!("post-merge commit peak {kib} KiB");
+    eprintln!("{args:?} peak {kib} KiB");
     assert!((1..64 * 1024).contains(&kib), "{kib} KiB");
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn incremental_rss_excludes_common_payload() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git(root, &["init", "-qb", "main"])?;
+    fs::File::create(root.join("large"))?.set_len(64 * 1024 * 1024)?;
+    git(root, &["add", "large"])?;
+    git(root, &["commit", "-qm", "common"])?;
+    git(root, &["repack", "-adq"])?;
+    git(root, &["clone", "-n", "-q", ".", "fetcher"])?;
+    git(root, &["clone", "--bare", "-q", ".", "receiver"])?;
+    git(root, &["commit", "--allow-empty", "-qm", "tip"])?;
+    assert_bounded_rss(&root.join("fetcher"), &["fetch", "origin"])?;
+    assert_bounded_rss(root, &["push", "./receiver", "HEAD:refs/heads/main"])?;
+    for (dir, reference) in [("fetcher", "origin/main"), ("receiver", "main")] {
+        assert_eq!(
+            git(&root.join(dir), &["rev-parse", reference])?.stdout,
+            git(root, &["rev-parse", "HEAD"])?.stdout
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn integration_rechecks_overlaps_and_abort_preserves_other_edits() -> Result {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fixture(root, 4)?;
+    git(root, &["clone", "--bare", ".", "upstream"])?;
+    git(root, &["remote", "add", "origin", "./upstream"])?;
+    git(root, &["fetch", "origin"])?;
+    let original = git(root, &["rev-parse", "HEAD"])?.stdout;
+    fs::write(root.join("d0/file"), "overlap")?;
+    for args in [
+        MERGE,
+        &["pull", "--ff-only", "origin", "main"],
+        &["checkout", "--detach", "main"],
+    ] {
+        let result = run(root, args)?;
+        assert!(!result.status.success(), "{args:?}");
+        assert_eq!(fs::read(root.join("d0/file"))?, b"overlap");
+        assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, original);
+        assert!(!root.join(".git/MERGE_HEAD").exists());
+    }
+    git(root, &["restore", "d0/file"])?;
+    fs::write(root.join("d1/file"), "mine")?;
+    measure(root, MERGE)?;
+    measure(root, &["merge", "--abort"])?;
+    assert_eq!(fs::read(root.join("d1/file"))?, b"mine");
+    assert_eq!(fs::read(root.join("d0/file"))?, b"0\n");
+    Ok(())
+}
+
+#[test]
+fn multi_file_checkout_preserves_unrelated_edits_and_refuses_overlap() -> Result {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fixture(root, 17)?;
+    for i in 0..16 {
+        fs::write(root.join(format!("d{i}/file")), format!("new {i}\n"))?;
+    }
+    git(root, &["commit", "-qam", "many replacements"])?;
+    git(root, &["checkout", "-q", "main"])?;
+    let checkout = &["checkout", "--detach", "base"];
+    fs::write(root.join("d15/file"), "overlap")?;
+    assert!(!run(root, checkout)?.status.success());
+    assert_eq!(fs::read(root.join("d0/file"))?, b"advanced\n");
+    assert_eq!(fs::read(root.join("d15/file"))?, b"overlap");
+    git(root, &["restore", "d15/file"])?;
+    fs::write(root.join("d16/file"), "untouched")?;
+    measure(root, checkout)?;
+    for i in 0..16 {
+        assert_eq!(
+            fs::read_to_string(root.join(format!("d{i}/file")))?,
+            format!("new {i}\n")
+        );
+    }
+    assert_eq!(fs::read(root.join("d16/file"))?, b"untouched");
     assert_eq!(
-        git(root, &["cat-file", "-s", "HEAD:large"])?.stdout,
-        b"67108864\n"
+        git(root, &["write-tree"])?.stdout,
+        git(root, &["rev-parse", "base^{tree}"])?.stdout
     );
     Ok(())
 }

@@ -1233,6 +1233,60 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         })
     }
 
+    /// Authenticate an existing blob for connectivity without materializing
+    /// the final payload. Preserve loose precedence and the ordinary resolver
+    /// for alternates, replacements and cross-pack dependencies.
+    pub(crate) fn verify_packed_blob(&mut self, oid: Oid) -> Result<bool, Error> {
+        if self.replacement_oid(oid)? != oid
+            || self.may_be_loose(oid)
+            || self.verify_packs
+            || self.object_limit != OBJECT_LIMIT
+        {
+            return Ok(false);
+        }
+        self.with_points(|db, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(false);
+            };
+            let Some((slot, entry)) = catalog.lookup(oid)? else {
+                return Ok(false);
+            };
+            let mut decode = catalog.decode.take().unwrap_or_default();
+            let direct = catalog
+                .open_pack(slot)?
+                .verify_direct_blob(entry, oid, &mut decode)?;
+            catalog.decode = Some(decode);
+            if direct {
+                return Ok(true);
+            }
+            let (kind, delta) = catalog.read(slot, entry, OBJECT_LIMIT)?;
+            let pack::Kind::Offset(offset) = kind else {
+                return Ok(false);
+            };
+            let base = catalog.at(slot, offset, None)?;
+            let resolved = Self::resolve_entry(
+                Some(db),
+                catalog,
+                slot,
+                base,
+                BaseCache::Session,
+                None,
+                OBJECT_LIMIT,
+            )?;
+            if resolved.depth >= DELTA_LIMIT {
+                return Err(Error::Limit("delta depth").into());
+            }
+            if resolved.delta_bytes + delta.len() > DELTA_BUDGET {
+                return Err(Error::Limit("delta chain instructions").into());
+            }
+            if resolved.object.kind != ObjectKind::Blob {
+                return Ok(false);
+            }
+            pack::verify_blob_delta(oid, &resolved.object.data, &delta)?;
+            Ok(true)
+        })
+    }
+
     pub(crate) fn contains_local(&mut self, oid: Oid) -> Result<bool, Error> {
         let db = self.db.borrow();
         if oid.kind() != db.kind {

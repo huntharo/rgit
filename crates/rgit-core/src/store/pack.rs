@@ -1397,10 +1397,18 @@ impl Pack {
         }
         decode.stream.reset(true);
         let data = inflate_buffered(&mut reader, size, &mut decode.stream, &mut decode.scratch)?;
-        if let Some(expected) = entry.stream_crc {
+        let end = reader.pos;
+        self.verify_record_crc(entry, end)?;
+        if data.len() != size {
+            return Err(Error::Malformed("pack entry size"));
+        }
+        Ok((kind, data))
+    }
+
+    fn verify_record_crc(&mut self, entry: Entry, end: u64) -> Result<(), Error> {
+        if let Some(expected) = entry.stream_crc.or(entry.crc) {
             // The positional lookup has no reverse table. The zlib stream
             // supplies its exact end, including when it crosses a window.
-            let end = reader.pos;
             let mut at = entry.offset;
             let mut crc = crc32fast::Hasher::new();
             while at < end {
@@ -1416,10 +1424,51 @@ impl Pack {
                 return Err(Error::Checksum("pack entry"));
             }
         }
-        if data.len() != size {
+        Ok(())
+    }
+
+    // Connectivity has no outgoing edges to discover in a blob. Authenticate
+    // its complete stream, retaining only the ordinary decoder scratch space.
+    pub(super) fn verify_direct_blob(
+        &mut self,
+        entry: Entry,
+        oid: Oid,
+        decode: &mut DecodeBuffers,
+    ) -> Result<bool, Error> {
+        let len = self.record_len(entry)?;
+        let mut input = WindowReader {
+            file: &mut self.file,
+            windows: &mut self.windows,
+            pos: entry.offset,
+            remaining: len.min(COMPRESSED_LIMIT as u64),
+        };
+        let (kind, size) = read_header(&mut input, entry.offset, self.hash)?;
+        if !matches!(kind, Kind::Object(ObjectKind::Blob)) {
+            return Ok(false);
+        }
+        super::bump_pack_record_reads();
+        let mut hash = blob_hash(oid, size)?;
+        decode.stream.reset(true);
+        let actual = super::loose::inflate_chunks(
+            &mut input,
+            size,
+            &mut decode.stream,
+            &mut decode.scratch,
+            |chunk| {
+                hash.update(chunk);
+                Ok(())
+            },
+        )?;
+        if actual != size || entry.end.is_some_and(|end| end != input.pos) {
             return Err(Error::Malformed("pack entry size"));
         }
-        Ok((kind, data))
+        let end = input.pos;
+        self.verify_record_crc(entry, end)?;
+        if hash.finish()? != oid {
+            return Err(Error::HashMismatch(oid));
+        }
+        super::count_work(|w| w.streamed_blob_bytes = w.streamed_blob_bytes.saturating_add(actual));
+        Ok(true)
     }
 
     pub(super) fn read_compressed<'a>(
@@ -2001,20 +2050,38 @@ pub(crate) fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
     apply_delta_bounded(base, delta, OBJECT_LIMIT)
 }
 
+fn blob_hash(oid: Oid, size: usize) -> Result<super::loose::Checksum, Error> {
+    let mut hash = super::loose::Checksum::new(oid.kind());
+    hash.update(
+        &rgit_kernel::oid::ObjectHeader {
+            kind: ObjectKind::Blob,
+            size,
+        }
+        .encode()?,
+    );
+    Ok(hash)
+}
+
+pub(super) fn verify_blob_delta(oid: Oid, base: &[u8], mut delta: &[u8]) -> Result<(), Error> {
+    let target = delta_target(base, &mut delta, OBJECT_LIMIT)?;
+    let mut hash = blob_hash(oid, target)?;
+    walk_delta(base, delta, target, |slice| {
+        hash.update(slice);
+        Ok(())
+    })?;
+    if hash.finish()? != oid {
+        return Err(Error::HashMismatch(oid));
+    }
+    super::count_work(|w| w.streamed_blob_bytes = w.streamed_blob_bytes.saturating_add(target));
+    Ok(())
+}
+
 pub(crate) fn apply_delta_bounded(
     base: &[u8],
     mut delta: &[u8],
     limit: usize,
 ) -> Result<Vec<u8>, Error> {
-    let source = integer(&mut delta, true, 0, 0)?;
-    let target = integer(&mut delta, true, 0, 0)?;
-    if source != base.len() as u64 {
-        return Err(Error::Malformed("delta base size"));
-    }
-    if target > limit as u64 {
-        return Err(Error::Limit("delta result size"));
-    }
-    let target = target as usize;
+    let target = delta_target(base, &mut delta, limit)?;
     let mut result = Vec::new();
     // Avoid a sequence of large reallocations for a single delta. Walk
     // its instructions before allocating so a bogus length alone cannot
@@ -2033,6 +2100,18 @@ pub(crate) fn apply_delta_bounded(
         Ok(())
     })?;
     Ok(result)
+}
+
+fn delta_target(base: &[u8], delta: &mut &[u8], limit: usize) -> Result<usize, Error> {
+    let source = integer(delta, true, 0, 0)?;
+    let target = integer(delta, true, 0, 0)?;
+    if source != base.len() as u64 {
+        return Err(Error::Malformed("delta base size"));
+    }
+    if target > limit as u64 {
+        return Err(Error::Limit("delta result size"));
+    }
+    Ok(target as usize)
 }
 
 fn walk_delta(
@@ -2087,6 +2166,33 @@ fn copy_operand(bytes: &mut &[u8], flags: u8, count: u32) -> Result<usize, Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_packed_delta_rejects_corrupt_copies_and_literals() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let id = crate::store::loose::object_id(hash, ObjectKind::Blob, b"bXYe!ab")?;
+            let delta = [6, 7, 0x91, 1, 4, 1, b'!', 0x90, 2];
+            verify_blob_delta(id, b"abXYef", &delta)?;
+            assert!(matches!(
+                verify_blob_delta(id, b"abXYdf", &delta),
+                Err(Error::HashMismatch(_))
+            ));
+            for bad in [
+                vec![6, 1, 0],
+                vec![6, 1, 0x91, 6, 1],
+                vec![6, 1, 0x91, 255, 1],
+                vec![6, 3, 3, b'a'],
+                vec![7, 0],
+                vec![6, 0, 1, b'a'],
+            ] {
+                assert!(matches!(
+                    verify_blob_delta(id, b"abXYef", &bad),
+                    Err(Error::Malformed(_))
+                ));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn checked_indexes_reject_reordered_or_duplicate_oids() -> Result<(), Error> {
