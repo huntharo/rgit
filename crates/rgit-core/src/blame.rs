@@ -1553,63 +1553,84 @@ fn read_file(
     })
 }
 
-/// Move each unmatched group as far down as equal lines allow, so a block of
-/// changes ends where Git's compacted diff ends it. Insertions slide on the
-/// new side and deletions on the old side; both keep the alignment minimal.
-fn slide_down(mapping: &mut [Option<usize>], old: &[Cow<'_, [u8]>], new: &[Cow<'_, [u8]>]) {
-    fn compact(mapping: &mut [Option<usize>], keys: &[Cow<'_, [u8]>]) {
-        coalesce(mapping, keys);
-        // Keep the start of the current gap. Advancing the other end
-        // once per line avoids rescanning a long run of equal lines.
-        let mut start = 0;
-        for end in 0..mapping.len() {
-            if mapping[end].is_none() {
-                continue;
-            }
-            if start < end && keys[start] == keys[end] {
-                mapping[start] = mapping[end].take();
-            } else {
-                start = end;
-            }
-            start += 1;
+/// Record each edit by the number of matches preceding it. An insertion
+/// and deletion at the same index form a replacement, even when one side
+/// can slide past repeated lines without changing the matched text.
+fn compact_matches(mapping: &mut [Option<usize>], old: &[Cow<'_, [u8]>], new: &[Cow<'_, [u8]>]) {
+    let mut deleted = Vec::new();
+    let mut inserted = Vec::new();
+    let (mut x, mut y) = (0, 0);
+    for (j, i) in mapping.iter().enumerate() {
+        if let Some(i) = *i {
+            deleted.push(i - x);
+            inserted.push(j - y);
+            (x, y) = (i + 1, j + 1);
         }
     }
-    compact(mapping, new);
-    let mut owner = vec![None; old.len()];
-    for (line, parent) in mapping.iter().enumerate() {
-        if let Some(parent) = parent {
-            owner[*parent] = Some(line);
-        }
+    deleted.push(old.len() - x);
+    inserted.push(new.len() - y);
+
+    compact_gaps(&mut deleted, &inserted, old);
+    compact_gaps(&mut inserted, &deleted, new);
+    mapping.fill(None);
+    (x, y) = (0, 0);
+    for k in 0..deleted.len() - 1 {
+        x += deleted[k];
+        y += inserted[k];
+        mapping[y] = Some(x);
+        x += 1;
+        y += 1;
     }
-    compact(&mut owner, old);
-    for (parent, line) in owner.iter().enumerate() {
-        if let Some(line) = line {
-            mapping[*line] = Some(parent);
-        }
-    }
-    // Keep a repeated heading with its block when both possible
-    // insertion boundaries follow a blank separator.
-    let mut start = 0;
-    while start < mapping.len() {
-        if mapping[start].is_some() {
-            start += 1;
+}
+
+/// Moving a gap by one match exchanges its first and last boundary
+/// lines. Merge gaps that touch and reconsider the enlarged interval.
+/// Prefer the last position paired with an edit on the other side.
+fn compact_gaps(gaps: &mut [usize], other: &[usize], lines: &[Cow<'_, [u8]>]) {
+    let mut offset = 0;
+    let mut k = 0;
+    while k < gaps.len() {
+        if gaps[k] == 0 {
+            k += 1;
             continue;
         }
-        let mut end = start;
-        while end < mapping.len() && mapping[end].is_none() {
-            end += 1;
-        }
-        if start >= 2
-            && end < mapping.len()
-            && mapping[start - 1].map(|k| k + 1) == mapping[end]
-            && new[start - 1] == new[end - 1]
-            && !new[start - 1].trim_ascii().is_empty()
-            && new[start - 2].trim_ascii().is_empty()
-            && new[end - 2].trim_ascii().is_empty()
-        {
-            mapping[end - 1] = mapping[start - 1].take();
-        }
-        start = end;
+        let mut size = std::mem::take(&mut gaps[k]);
+        let first = loop {
+            while k > 0 && lines[offset + k - 1] == lines[offset + k - 1 + size] {
+                k -= 1;
+                let merged = std::mem::take(&mut gaps[k]);
+                offset -= merged;
+                size += merged;
+            }
+            let first = k;
+            let before = size;
+            while k + 1 < gaps.len() && lines[offset + k] == lines[offset + k + size] {
+                k += 1;
+                size += std::mem::take(&mut gaps[k]);
+            }
+            if before == size {
+                break first;
+            }
+        };
+        // For an unpaired change, prefer EOF or a split following
+        // blank separators. max_by_key breaks ties downwards.
+        let after_blank = |i: usize| i > 0 && lines[i - 1].trim_ascii().is_empty();
+        let position = (first..=k)
+            .max_by_key(|&p| {
+                let start = offset + p;
+                let end = start + size;
+                if other[p] != 0 {
+                    4
+                } else if end == lines.len() {
+                    3
+                } else {
+                    u8::from(after_blank(start)) + u8::from(after_blank(end))
+                }
+            })
+            .unwrap_or(k);
+        gaps[position] = size;
+        offset += size;
+        k += 1;
     }
 }
 
@@ -1740,33 +1761,6 @@ fn match_middle(
     Ok(())
 }
 
-/// Coalesce adjacent edits if their entire intervening run can move to
-/// the other edge of the gap. Each run and each gap is visited once.
-fn coalesce(mapping: &mut [Option<usize>], lines: &[Cow<'_, [u8]>]) {
-    let mut start = 0;
-    while start < mapping.len() {
-        if mapping[start].is_some() {
-            start += 1;
-            continue;
-        }
-        let mut end = start;
-        while end < mapping.len() && mapping[end].is_none() {
-            end += 1
-        }
-        let mut prior = start;
-        while prior > 0
-            && mapping[prior - 1].is_some()
-            && lines[prior - 1] == lines[end - start + prior - 1]
-        {
-            prior -= 1;
-        }
-        if prior < start && prior > 0 && mapping[prior - 1].is_none() {
-            mapping[prior..end].rotate_left(start - prior);
-        }
-        start = end;
-    }
-}
-
 fn line_matches(
     old: &File,
     new: &File,
@@ -1817,12 +1811,15 @@ fn line_matches(
                 }
             }
         }
-        slide_down(&mut mapping, &old_keys, &new_keys);
+        compact_matches(&mut mapping, &old_keys, &new_keys);
         return Ok(mapping);
     }
-    match_middle(&old_keys, &new_keys, front, back, &mut mapping)?;
+    // Lines in the fixed tail cannot supply partners. Including their
+    // keys in candidate selection can change the Myers crossing.
+    let (old_head, new_head) = (&old_keys[..a - fixed], &new_keys[..b - fixed]);
     let mapping_head = &mut mapping[..b - fixed];
-    slide_down(mapping_head, &old_keys[..a - fixed], &new_keys[..b - fixed]);
+    match_middle(old_head, new_head, front, back - fixed, mapping_head)?;
+    compact_matches(mapping_head, old_head, new_head);
     Ok(mapping)
 }
 

@@ -8751,6 +8751,36 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/w43_plumbing_porcelain_parity.rs::bundle_capabilities"
+    },
+    "REQ-PARITY-860": {
+      "statement": "Blame keeps a trailing blank line with the parent when shifting the insertion would split a replacement.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/blame_compaction_parity.rs::replacement_keeps_the_trailing_blank"
+    },
+    "REQ-PARITY-861": {
+      "statement": "Blame excludes fixed matching tail blocks from Myers candidate selection when choosing an original line among repeated braces.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/blame_compaction_parity.rs::fixed_tail_cannot_choose_between_braces"
+    },
+    "REQ-PARITY-862": {
+      "statement": "Blame shifts an insertion across an equal separator to join the corresponding deletion even without a common suffix.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/blame_compaction_parity.rs::repeated_separator_moves_back_to_the_deletion"
+    },
+    "REQ-PARITY-863": {
+      "statement": "Blame keeps repeated multi-line headings with their blocks across blank-separated insertions and deletions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/blame_compaction_parity.rs::repeated_heading_stays_with_its_block"
+    },
+    "REQ-PARITY-864": {
+      "statement": "Blame emits each destination exactly once in order, preserves increasing parent origins with matching contents, and reports child lines at their own positions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/blame_compaction_parity.rs::compacted_origins_conserve_lines_and_order"
     }
   }
 }
