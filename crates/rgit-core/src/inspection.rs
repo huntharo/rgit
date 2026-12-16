@@ -323,7 +323,15 @@ pub(crate) struct ResolveUndo {
 }
 
 impl ResolveUndo {
-    fn decode(extensions: &[u8], hash: HashKind, entries: &[StoredEntry]) -> Result<Self, Error> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.records.is_empty() && self.conflicts.is_empty()
+    }
+
+    pub(crate) fn decode(
+        extensions: &[u8],
+        hash: HashKind,
+        entries: &[StoredEntry],
+    ) -> Result<Self, Error> {
         let mut records = Vec::new();
         let mut rest = extensions;
         while !rest.is_empty() {

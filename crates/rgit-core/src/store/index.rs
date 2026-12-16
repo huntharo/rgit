@@ -77,7 +77,6 @@ impl EntryRef<'_> {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn to_stored(self) -> StoredEntry {
         StoredEntry {
             path: self.path.to_vec(),
@@ -297,7 +296,6 @@ impl IndexView {
     }
 
     /// Verify the checksum, then decode.
-    #[cfg(test)]
     pub(crate) fn read(
         data: Vec<u8>,
         hash: HashKind,
@@ -512,6 +510,11 @@ impl IndexView {
             token
         });
         Ok(view)
+    }
+
+    /// Return the original, checksummed image for byte-for-byte write CAS.
+    pub(crate) fn into_image(self) -> Vec<u8> {
+        self.data
     }
 
     pub(crate) fn modified(&self) -> SystemTime {

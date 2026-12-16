@@ -2009,11 +2009,31 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Ok(ids)
     }
 
+    /// Reuse the full indexes needed for record copying during a large
+    /// reachability walk, avoiding random positional reads for every edge.
+    pub(crate) fn prepare_bulk_transfer(&mut self) -> Result<(), Error> {
+        self.with_catalog(|_, catalog| {
+            if let Some(catalog) = catalog {
+                // History revisits related directory deltas after walking
+                // unrelated subtrees. Keep bases across those visits, with
+                // independent byte and row caps and logarithmic eviction.
+                catalog.bulk_transfer = true;
+                catalog.delta_cache = DeltaBaseCache {
+                    max_bytes: 96 * 1024 * 1024,
+                    max_entries: 65_536,
+                    ..Default::default()
+                };
+            }
+            Ok(())
+        })
+    }
+
     /// Plan in physical order before emitting anything, so a disappearing
     /// pack can restart catalog discovery without duplicating output. MIDX
     /// offsets alone cannot establish a CRC or an exact record boundary.
     fn reuse_plan(&mut self, selected: &BTreeSet<Oid>) -> Result<Vec<(usize, u64)>, Error> {
         let shards = self.shards();
+        let mut loose = LooseShardBloomCache::new();
         self.with_catalog(|db, catalog| {
             let mut plan = Vec::new();
             let Some(catalog) = catalog else {
@@ -2022,16 +2042,30 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if !db.replacements.is_empty() || catalog.slots.is_empty() {
                 return Ok(plan);
             }
+            if catalog.bulk_transfer {
+                catalog.bulk_transfer = false;
+                // The physical copy no longer needs the walk's bases.
+                catalog.delta_cache = DeltaBaseCache::default();
+                for slot in &mut catalog.slots {
+                    if let Some(pack) = &mut slot.pack {
+                        pack.sequential_reads();
+                    }
+                }
+            }
             for &id in selected {
-                if !catalog.verified
-                    && shards.contains(id)
-                    && db
-                        .objects
-                        .lstat(&loose_path(id)?)
-                        .map_err(Error::from)?
-                        .is_some()
-                {
-                    continue;
+                if !catalog.verified && shards.contains(id) {
+                    // Fresh negative filters per plan. Unreadable or
+                    // oversized shards and all positives still use lstat.
+                    loose.populate_on_miss(&db.objects, id);
+                    if loose.may_contain(id)
+                        && db
+                            .objects
+                            .lstat(&loose_path(id)?)
+                            .map_err(Error::from)?
+                            .is_some()
+                    {
+                        continue;
+                    }
                 }
                 if let Some((slot, entry)) = catalog.lookup(id)?
                     && catalog.index(slot)?.is_some()
@@ -2125,6 +2159,25 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 let Some(&(base_slot, depth)) = reused.get(&base) else {
                     if selected.contains(&base) {
                         pending.entry(base).or_default().push((slot, offset));
+                    } else if matches!(checks, CopyChecks::Quarantine(_)) {
+                        // A branch cut can exclude a physical base but keep
+                        // many of its descendants. Reconstruct only the first
+                        // selected object, then reuse the compressed suffix.
+                        let resolved = Self::resolve_entry(
+                            Some(self.db.borrow()),
+                            catalog,
+                            slot,
+                            entry,
+                            BaseCache::Session,
+                            Some(&record),
+                            self.object_limit,
+                        )
+                        .map_err(Error::from)?;
+                        writer.write_base(id, &resolved.object)?;
+                        reused.insert(id, (slot, 0));
+                        if let Some(waiting) = pending.remove(&id) {
+                            plan.extend(waiting);
+                        }
                     }
                     continue;
                 };
@@ -2319,7 +2372,11 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if !cfg!(unix) || count < 4096 {
             return Ok(false);
         }
-        let cap = if !transfer && count >= 100_000 { 12 } else { 6 };
+        let cap = match (transfer, count) {
+            (true, 65_536..) => 10,
+            (false, 100_000..) => 12,
+            _ => 6,
+        };
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(cap));
         if workers < 2 {
             return Ok(false);
@@ -2428,7 +2485,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         anchor: &Anchor,
         hash: HashKind,
         index: Vec<u8>,
-        mut visit: impl FnMut(Oid, &Object) -> Result<(), E> + Send,
+        visit: impl Fn(Oid, &Object) -> Result<(), E> + Sync,
     ) -> Result<(Oid, Vec<u8>), E> {
         if index.len() > PACK_INDEX_LIMIT {
             return Err(Error::Limit("pack index size").into());
@@ -2439,16 +2496,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if index.object_count() > pack::MAX_PACK_OBJECTS {
             return Err(Error::Limit("indexed transfer pack object count").into());
         }
-        let parallel = {
-            let visitor = std::sync::Mutex::new(&mut visit);
-            Self::scan_parallel(&mut catalog, 0, true, |id, object| {
-                let mut inspect = visitor
-                    .lock()
-                    .map_err(|_| Error::Malformed("pack visitor failed"))?;
-                inspect(id, object)
-            })?
-        };
-        if !parallel {
+        if !Self::scan_parallel(&mut catalog, 0, true, &visit)? {
             Self::visit_index(None, &mut catalog, 0, index.entries_in_pack_order(), visit)?;
         }
         drop(catalog);
@@ -2745,6 +2793,7 @@ struct Catalog {
     verified: bool,
     decode: Option<pack::DecodeBuffers>,
     delta_cache: DeltaBaseCache,
+    bulk_transfer: bool,
 }
 
 impl Catalog {
@@ -2780,6 +2829,7 @@ impl Catalog {
             headers: HashMap::new(),
             header_stream: None,
             delta_cache: DeltaBaseCache::default(),
+            bulk_transfer: false,
         }
     }
 
@@ -2952,6 +3002,7 @@ impl Catalog {
             headers: HashMap::new(),
             header_stream: None,
             delta_cache: DeltaBaseCache::default(),
+            bulk_transfer: false,
         }))
     }
 
@@ -3178,7 +3229,12 @@ impl Catalog {
                 slot.point.as_deref(),
             );
             slot.pack = Some(match pack {
-                Ok(pack) => pack,
+                Ok(mut pack) => {
+                    if self.bulk_transfer {
+                        pack.scattered_reads();
+                    }
+                    pack
+                }
                 Err(Error::Filesystem(crate::Error::Io(error)))
                     if error.kind() == std::io::ErrorKind::NotFound =>
                 {
@@ -3308,6 +3364,63 @@ mod tests {
     fn record(mut header: Vec<u8>, data: &[u8]) -> Result<Vec<u8>, crate::Error> {
         crate::write::object::compress_at(&mut header, &[], data, 1)?;
         Ok(header)
+    }
+
+    #[test]
+    fn selected_delta_suffix_reencodes_only_its_cut_base() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            for n in [10, 100] {
+                let root = tempfile::tempdir()?;
+                let id = |byte| loose::object_id(hash, ObjectKind::Blob, &[byte]);
+                let delta = |base: Oid, byte| {
+                    let mut header = vec![0x74];
+                    header.extend_from_slice(base.as_bytes());
+                    record(header, &[1, 1, 1, byte])
+                };
+                let mut rows = vec![
+                    (id(0)?, record(vec![0x31], &[0])?),
+                    (id(1)?, delta(id(0)?, 1)?),
+                ];
+                for byte in 2..=n + 1 {
+                    rows.push((id(byte)?, delta(id(1)?, byte)?));
+                }
+                let db = header_fixture(root.path(), hash, &rows)?;
+                let mut session = ReadSession::new(&db);
+                let selected = rows[1..].iter().map(|row| row.0).collect::<BTreeSet<_>>();
+                let file = std::fs::File::create(root.path().join("pack"))?;
+                let stream = pack::PackStream::start(file, hash, selected.len())?;
+                let mut writer = pack::write::PackWriter::new(stream, u64::MAX);
+                super::super::reset_hotpath_counters();
+                let copied =
+                    session.stage_selected(&selected, &mut writer, || Ok::<_, crate::Error>(()))?;
+                let (stream, _, entries) = writer.finish()?;
+                let digest = stream.finish()?;
+                assert_eq!(copied, selected);
+                assert_eq!(super::super::hotpath_counters().packed_objects, 1);
+                let index = pack::transfer::encode_index(digest, &entries)?;
+                let anchor = Anchor::open(root.path(), crate::fsx::Root::CommonDir)?;
+                let received = std::sync::Mutex::new(BTreeSet::new());
+                ReadSession::<&ObjectDatabase>::inspect_indexed_pack(
+                    &anchor,
+                    hash,
+                    index,
+                    |oid, object| {
+                        assert_eq!(oid, id(object.data[0])?);
+                        received
+                            .lock()
+                            .map_err(|_| Error::Malformed("test receiver lock"))?
+                            .insert(oid);
+                        Ok::<_, Error>(())
+                    },
+                )?;
+                assert_eq!(
+                    received.into_inner().map_err(|_| "test receiver lock")?,
+                    selected
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -3803,6 +3916,10 @@ mod tests {
         assert_eq!(cache.bytes, before);
         assert!(!cache.entries.contains_key(&(0, 50)));
         assert!(odb_perf_counters().delta_cache_evictions >= 1);
+        assert_eq!(cache.recency.len(), cache.entries.len());
+        for (key, (_, clock)) in &cache.entries {
+            assert_eq!(cache.recency.get(clock), Some(key));
+        }
     }
 
     #[test]

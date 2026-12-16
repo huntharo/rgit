@@ -461,3 +461,78 @@ fn multi_file_checkout_preserves_unrelated_edits_and_refuses_overlap() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn add_retains_untouched_cache_tree_across_two_edits() -> Result {
+    for n in [10, 100] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fixture(root, n)?;
+        git(root, &["write-tree"])?;
+        let unchanged = git(root, &["rev-parse", "HEAD:d9"])?.stdout;
+        let oid = (0..40)
+            .step_by(2)
+            .map(|i| {
+                u8::from_str_radix(std::str::from_utf8(&unchanged[i..i + 2])?, 16)
+                    .map_err(Into::into)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for i in 0..2 {
+            let path = format!("d{i}/file");
+            fs::write(root.join(&path), format!("changed {i}\n"))?;
+            let work = measure(root, &["add", &path])?;
+            assert_eq!(work.add_candidates, 1);
+            let image = fs::read(root.join(".git/index"))?;
+            let mut untouched = b"d9\0".to_vec();
+            untouched.extend_from_slice(b"1 0\n");
+            untouched.extend_from_slice(&oid);
+            assert!(image.windows(untouched.len()).any(|w| w == untouched));
+            let invalid = format!("d{i}\0-1 0\n");
+            assert!(
+                image
+                    .windows(invalid.len())
+                    .any(|w| w == invalid.as_bytes())
+            );
+        }
+        let expected = git(root, &["write-tree"])?.stdout;
+        let work = measure(root, COMMIT)?;
+        assert_eq!(work.header_lookups, n);
+        assert_eq!(work.odb_blob_reads, 0);
+        assert!(work.tree_writes <= 3);
+        assert_eq!(git(root, &["rev-parse", "HEAD^{tree}"])?.stdout, expected);
+        git(root, &["fsck", "--strict"])?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn narrow_add_bounds_rss_on_long_index_paths() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git(root, &["init", "-qb", "main"])?;
+    fs::write(root.join("file"), b"original")?;
+    git(root, &["add", "file"])?;
+    let id = String::from_utf8(git(root, &["rev-parse", ":file"])?.stdout)?;
+    let mut rows = tempfile::tempfile()?;
+    let prefix = "link".repeat(40);
+    for i in 0..32_768 {
+        writeln!(rows, "100644 {}\t{prefix}/{i}", id.trim())?;
+    }
+    rows.rewind()?;
+    assert!(
+        git_command(root)
+            .args(["update-index", "--index-info"])
+            .stdin(Stdio::from(rows))
+            .status()?
+            .success()
+    );
+    fs::write(root.join("file"), b"updated")?;
+    assert_bounded_rss(root, &["add", "file"])?;
+    assert_eq!(
+        git(root, &["rev-parse", &format!(":{prefix}/32767")])?.stdout,
+        id.as_bytes()
+    );
+    assert_eq!(git(root, &["show", ":file"])?.stdout, b"updated");
+    Ok(())
+}

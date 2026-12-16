@@ -1316,6 +1316,21 @@ impl Pack {
         }
     }
 
+    /// A transfer walk reads scattered commits and trees using the full
+    /// index. Keep the positional read size until it reaches record reuse.
+    pub(super) fn scattered_reads(&mut self) {
+        if self.windows.windows.is_empty() {
+            self.windows.window_size = 32 * 1024;
+            self.windows.max_windows = 64;
+        }
+    }
+
+    pub(super) fn sequential_reads(&mut self) {
+        if self.windows.file_len > WHOLE_PACK_THRESHOLD {
+            self.windows = PackWindowCache::new(self.windows.file_len);
+        }
+    }
+
     /// Parallel readers share the verified file description, never reopen
     /// the path. Each has a small independent cache of positional reads.
     pub(super) fn scan_reader(&self) -> Result<Self, Error> {
@@ -1600,7 +1615,9 @@ impl Pack {
     ) -> Result<RecordHeader, Error> {
         super::count_work(|w| w.pack_headers += 1);
         let len = self.record_len(entry)?;
-        let mut buf = [0; 128];
+        // Cover dynamic Huffman tables and both size varints without
+        // fetching a 1 MiB payload window for scattered header lookups.
+        let mut buf = [0; 512];
         let n = len.min(buf.len() as u64) as usize;
         if let Some(bytes) = self.windows.find_window(entry.offset).and_then(|i| {
             let window = &self.windows.windows[i];
