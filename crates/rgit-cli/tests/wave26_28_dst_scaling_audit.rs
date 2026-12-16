@@ -603,11 +603,18 @@ mod recovery {
             crash(root, &args, "apply.worktree-published")?;
             assert_eq!(fs::read(&path)?, b"next\n");
             fs::write(&path, b"user\n")?;
-            assert!(!rgit(root, &args)?.status.success());
+            // Keep both recovery attempts in fresh processes so an unrelated
+            // concurrent test cannot inherit the first writer's open guard.
+            let refused = native(root).args(args).output()?;
+            assert!(!refused.status.success(), "{refused:?}");
+            assert!(
+                !String::from_utf8_lossy(&refused.stderr).contains("lock file exists"),
+                "{refused:?}"
+            );
             assert_eq!(fs::read(&path)?, b"user\n");
             assert_eq!(fs::read(root.join(".git/index"))?, index);
             fs::write(&path, b"next\n")?;
-            ok(rgit(root, &args)?)?;
+            ok(native(root).args(args).output()?)?;
             assert_eq!(git(root, &["show", ":tracked"])?.stdout, b"next\n");
             assert!(!root.join(".git/rgit-apply").exists());
         }

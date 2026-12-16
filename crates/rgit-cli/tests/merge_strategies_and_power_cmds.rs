@@ -638,12 +638,13 @@ fn interrupted_squash_recovers_with_continue_or_abort() -> Result {
             assert!(!a.join(".git/worktrees.rgit.lock").exists());
             let stale = a.join(".git/.guard-worktrees.rgit");
             let live_writer = fs::File::open(&stale)?;
-            live_writer.try_lock()?;
+            // Windows denies reads through other handles while this lock is held.
             let contents = fs::read(&stale)?;
+            live_writer.try_lock()?;
             let refused = run(rgit(a), &["merge", "--continue"])?;
             assert_eq!(refused.status.code(), Some(128), "{refused:?}");
-            assert_eq!(fs::read(&stale)?, contents);
             drop(live_writer);
+            assert_eq!(fs::read(&stale)?, contents);
 
             let resumed = run(rgit(a), &["merge", "--continue"])?;
             assert!(resumed.status.success(), "{resumed:?}");

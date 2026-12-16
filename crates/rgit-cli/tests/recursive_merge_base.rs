@@ -399,12 +399,13 @@ fn crash(root: &Path, branch: &str, point: &str) -> Result {
     assert!(!root.join(".git/worktrees.rgit.lock").exists());
     let lock = root.join(".git/.guard-worktrees.rgit");
     let live_writer = fs::File::open(&lock)?;
-    live_writer.try_lock()?;
+    // Windows denies reads through other handles while this lock is held.
     let owner = fs::read(&lock)?;
+    live_writer.try_lock()?;
     let refused = run(Rgit, root, &["merge", "--abort"], b"")?;
     assert_eq!(refused.status.code(), Some(128));
-    assert_eq!(fs::read(&lock)?, owner);
     drop(live_writer);
+    assert_eq!(fs::read(&lock)?, owner);
 
     Ok(())
 }

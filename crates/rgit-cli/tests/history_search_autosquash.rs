@@ -760,11 +760,12 @@ fn autosquash_interrupted_publication_restarts_without_repeating_fold() -> Resul
                 assert!(!a.join(".git/worktrees.rgit.lock").exists());
                 let stale = a.join(".git/.guard-worktrees.rgit");
                 let live_writer = fs::File::open(&stale)?;
-                live_writer.try_lock()?;
+                // Windows denies reads through other handles while this lock is held.
                 let contents = fs::read(&stale)?;
+                live_writer.try_lock()?;
                 check(a, &["rebase", "--continue"], 128)?;
-                assert_eq!(fs::read(&stale)?, contents);
                 drop(live_writer);
+                assert_eq!(fs::read(&stale)?, contents);
 
                 // Refuse a third tip on either side of the pending fold.
                 let prior = rev(a, "HEAD")?;
