@@ -131,11 +131,57 @@ impl FsckReport {
 #[derive(Default)]
 struct Scan {
     kinds: HashMap<ObjectId, ObjectKind>,
-    links: HashMap<ObjectId, Vec<(Oid, ObjectKind)>>,
+    links: Links,
     /// Tree entry names in tree order, for `--name-objects`.
     entries: HashMap<ObjectId, Vec<(Vec<u8>, Oid, bool)>>,
     /// Tag name field, for `--tags`.
     tag_names: HashMap<ObjectId, Vec<u8>>,
+}
+
+// Intern targets by both identity and expected kind. Repeated tree rows
+// consume four bytes apiece, and a conflicting expectation remains visible.
+#[derive(Default)]
+struct Links {
+    positions: HashMap<(ObjectId, u8), u32>,
+    targets: Vec<(Oid, ObjectKind)>,
+    rows: HashMap<ObjectId, std::ops::Range<usize>>,
+    edges: Vec<u32>,
+}
+
+impl Links {
+    fn insert(
+        &mut self,
+        key: ObjectId,
+        links: Vec<(Oid, ObjectKind)>,
+        limit: usize,
+    ) -> Result<(), Error> {
+        let start = self.edges.len();
+        if links.len() > limit.saturating_sub(start) {
+            return Err(store::Error::Limit("fsck object links").into());
+        }
+        for (id, kind) in links {
+            let position = match self.positions.entry((id.into(), kind as u8)) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    if self.targets.len() >= MAX_OBJECTS {
+                        return Err(store::Error::Limit("fsck link targets").into());
+                    }
+                    let pos = self.targets.len() as u32;
+                    self.targets.push((id, kind));
+                    entry.insert(pos);
+                    pos
+                }
+            };
+            self.edges.push(position);
+        }
+        self.rows.insert(key, start..self.edges.len());
+        Ok(())
+    }
+
+    fn get(&self, key: &ObjectId) -> Option<impl Iterator<Item = &(Oid, ObjectKind)> + Clone> {
+        let range = self.rows.get(key)?.clone();
+        Some(self.edges[range].iter().map(|&i| &self.targets[i as usize]))
+    }
 }
 
 type DecodedCommits = HashMap<ObjectId, Result<rgit_kernel::commit_graph::Commit, Error>>;
@@ -151,7 +197,6 @@ fn inspect_object(
     scan: &mut Scan,
     gitmodules: &mut BTreeSet<Oid>,
     commits: &mut DecodedCommits,
-    edges: &mut usize,
     report: &mut FsckReport,
 ) -> Result<Option<Vec<(Oid, ObjectKind)>>, Error> {
     let key = ObjectId::from(id);
@@ -202,10 +247,6 @@ fn inspect_object(
                         Some((entry.oid, kind))
                     })
                     .collect();
-                *edges += links.len();
-                if *edges > MAX_EDGES {
-                    return Err(store::Error::Limit("fsck object links").into());
-                }
                 Ok(Some(links))
             }
             Err(err) => {
@@ -213,13 +254,7 @@ fn inspect_object(
                     report.error(1, object_error(id, Error::from(err)));
                 }
                 match object_links(hash, object) {
-                    Ok(links) => {
-                        *edges += links.len();
-                        if *edges > MAX_EDGES {
-                            return Err(store::Error::Limit("fsck object links").into());
-                        }
-                        Ok(Some(links))
-                    }
+                    Ok(links) => Ok(Some(links)),
                     Err(error) => {
                         report.error(1, object_error(id, boxed(error)));
                         Ok(None)
@@ -269,10 +304,6 @@ fn inspect_object(
                                         .map(|parent| (parent.oid(), ObjectKind::Commit)),
                                 );
                             }
-                            *edges += links.len();
-                            if *edges > MAX_EDGES {
-                                return Err(store::Error::Limit("fsck object links").into());
-                            }
                             return Ok(Some(links));
                         }
                     }
@@ -287,10 +318,6 @@ fn inspect_object(
                 Ok(mut links) => {
                     if shallow.contains(&id) {
                         links.retain(|&(_, kind)| kind != ObjectKind::Commit);
-                    }
-                    *edges += links.len();
-                    if *edges > MAX_EDGES {
-                        return Err(store::Error::Limit("fsck object links").into());
                     }
                     Ok(Some(links))
                 }
@@ -316,13 +343,7 @@ fn inspect_object(
                 scan.tag_names.insert(key, name.to_vec());
             }
             match object_links(hash, object) {
-                Ok(links) => {
-                    *edges += links.len();
-                    if *edges > MAX_EDGES {
-                        return Err(store::Error::Limit("fsck object links").into());
-                    }
-                    Ok(Some(links))
-                }
+                Ok(links) => Ok(Some(links)),
                 Err(error) => {
                     report.error(1, object_error(id, boxed(error)));
                     Ok(None)
@@ -351,7 +372,13 @@ impl Repository {
         let mut pack_report = FsckReport::default();
         let mut pack_gitmodules = BTreeSet::new();
         let mut pack_commits = DecodedCommits::new();
-        let mut pack_edges = 0usize;
+        // Name retention and the unverified loose walk carry additional
+        // per-edge state. Preserve the smaller work limit for those paths.
+        let link_limit = if verify_packs && !options.name_objects {
+            store::pack::MAX_PACK_LINKS
+        } else {
+            MAX_EDGES
+        };
         let packs = match reader.pack_inventory_try_visiting(
             verify_packs,
             !options.verbose,
@@ -374,10 +401,9 @@ impl Repository {
                     &mut pack_scan,
                     &mut pack_gitmodules,
                     &mut pack_commits,
-                    &mut pack_edges,
                     &mut pack_report,
                 )? {
-                    pack_scan.links.insert(key, links);
+                    pack_scan.links.insert(key, links, link_limit)?;
                 }
                 Ok::<(), Error>(())
             },
@@ -398,7 +424,6 @@ impl Repository {
                 pack_report = FsckReport::default();
                 pack_gitmodules.clear();
                 pack_commits.clear();
-                pack_edges = 0;
                 // The catalog may already contain the affected pack. Still
                 // check the refs, loose objects and independent metadata.
                 BTreeMap::new()
@@ -510,30 +535,32 @@ impl Repository {
         let mut scan = pack_scan;
         let mut absent: BTreeMap<Oid, Option<ObjectKind>> = BTreeMap::new();
         let mut broken: HashSet<ObjectId> = HashSet::new();
-        let mut edges = pack_edges + roots.len();
-        if edges > MAX_EDGES {
-            return Err(store::Error::Limit("fsck object links").into());
-        }
+        let limit = if pre_scanned { link_limit } else { MAX_EDGES };
+        let available = limit
+            .checked_sub(roots.len())
+            .filter(|&n| n >= scan.links.edges.len())
+            .ok_or(store::Error::Limit("fsck object links"))?;
+        let loose_limit = available.min(scan.links.edges.len() + MAX_EDGES);
         // Blobs some tree names `.gitmodules`, checked once the scan is done.
         let mut gitmodules = pack_gitmodules;
         let mut queue: Vec<(Oid, Option<ObjectKind>)> = match ids {
             Some(ids) => ids.into_iter().map(|id| (id.oid(), None)).collect(),
             None => {
                 let mut q: Vec<_> = loose.keys().copied().map(|id| (id, None)).collect();
-                for links in scan.links.values() {
-                    for &(target, kind) in links {
-                        let target_key = ObjectId::from(target);
-                        let actual = scan.kinds.get(&target_key);
-                        if options.dangling || options.lost_found || actual.is_none() {
-                            parents.insert(target_key);
+                // Check each distinct (OID, expected kind) once. Keep the
+                // original ordered edges for broken-link and parent reports.
+                for &(target, kind) in &scan.links.targets {
+                    let target_key = ObjectId::from(target);
+                    let actual = scan.kinds.get(&target_key);
+                    if options.dangling || options.lost_found || actual.is_none() {
+                        parents.insert(target_key);
+                    }
+                    if let Some(&actual) = actual {
+                        if let Err(error) = expect_kind(Some(kind), actual) {
+                            report.error(2, error);
                         }
-                        if let Some(&actual) = actual {
-                            if let Err(error) = expect_kind(Some(kind), actual) {
-                                report.error(2, error);
-                            }
-                        } else {
-                            q.push((target, Some(kind)));
-                        }
+                    } else {
+                        q.push((target, Some(kind)));
                     }
                 }
                 q
@@ -602,14 +629,13 @@ impl Repository {
                 &mut scan,
                 &mut gitmodules,
                 &mut dummy_commits,
-                &mut edges,
                 &mut report,
             )? {
-                for &(target, kind) in &links {
+                scan.links.insert(key, links, loose_limit)?;
+                for &(target, kind) in scan.links.get(&key).into_iter().flatten() {
                     parents.insert(ObjectId::from(target));
                     queue.push((target, Some(kind)));
                 }
-                scan.links.insert(key, links);
             }
         }
         for id in gitmodules {
@@ -691,19 +717,19 @@ impl Repository {
         }
         if options.root || options.tags {
             for &key in &reachable {
-                let (Some(&kind), Some(links)) = (scan.kinds.get(&key), scan.links.get(&key))
+                let (Some(&kind), Some(mut links)) = (scan.kinds.get(&key), scan.links.get(&key))
                 else {
                     continue;
                 };
                 if options.root
                     && kind == ObjectKind::Commit
-                    && !links.iter().any(|&(_, kind)| kind == ObjectKind::Commit)
+                    && !links.clone().any(|&(_, kind)| kind == ObjectKind::Commit)
                     && !shallow.contains(&key.oid())
                 {
                     report.roots.push(key);
                 }
                 if let (true, ObjectKind::Tag, Some(&(target, target_kind))) =
-                    (options.tags, kind, links.first())
+                    (options.tags, kind, links.next())
                 {
                     report.tagged.push(TaggedObject {
                         kind: target_kind.into(),
@@ -867,14 +893,13 @@ impl Repository {
             let mut named = Vec::new();
             match scan.kinds.get(&key) {
                 Some(ObjectKind::Commit) => {
-                    let links = scan.links.get(&key).map(Vec::as_slice).unwrap_or_default();
-                    for &(target, kind) in links {
+                    let links = scan.links.get(&key).into_iter().flatten();
+                    for &(target, kind) in links.clone() {
                         if kind == ObjectKind::Tree {
                             named.push((target, [name.as_slice(), b":"].concat()));
                         }
                     }
                     for (i, &(target, _)) in links
-                        .iter()
                         .filter(|&&(_, kind)| kind == ObjectKind::Commit)
                         .enumerate()
                     {
@@ -1165,7 +1190,7 @@ fn object_error(id: Oid, source: Error) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::parent_name;
+    use super::*;
 
     #[test]
     fn parent_names_follow_first_parent_generations() {
@@ -1176,5 +1201,25 @@ mod tests {
         assert_eq!(parent_name(b"refs/heads/main", 1), b"refs/heads/main^2");
         assert_eq!(parent_name(b"refs/heads/main^2", 0), b"refs/heads/main^2^");
         assert_eq!(parent_name(b"HEAD@{1700000000}", 0), b"HEAD@{1700000000}^");
+    }
+
+    #[test]
+    fn compact_links_keep_kind_conflicts_and_charge_repeated_edges() -> Result<(), Error> {
+        let mut graph = Links::default();
+        let from = ObjectId::Sha1([1; 20]);
+        let id = ObjectId::Sha1([2; 20]).oid();
+        let blob = (id, ObjectKind::Blob);
+        let tree = (id, ObjectKind::Tree);
+        graph.insert(from, vec![blob, tree, blob], 3)?;
+        assert_eq!(graph.targets, [blob, tree]);
+        assert_eq!(graph.edges, [0, 1, 0]);
+        assert!(
+            graph
+                .get(&from)
+                .is_some_and(|links| links.copied().eq([blob, tree, blob]))
+        );
+        assert!(graph.insert(ObjectId::from(id), vec![blob], 3).is_err());
+        assert_eq!(graph.edges.len(), 3);
+        Ok(())
     }
 }

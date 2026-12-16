@@ -2238,6 +2238,9 @@ another worktree's private refs; rgit retains them.
   reverse order. Forward indexes share a 2 GiB catalog budget. Large files
   undergo header and length checks before the reader allocates their tables.
   Bitmaps are capped at 256 MiB including optional name hashes and trailers.
+  Full pack verification in `fsck` stores four-byte references to distinct
+  targets and allows up to 256 million links. The smaller 67,108,864-link
+  budget still applies to name retention and the loose-object walk.
 - `repack -b` writes a v1 reachability bitmap for a complete pack. With
   `--write-midx` or an existing MIDX, it writes a bitmap for the new MIDX.
   `multi-pack-index write --bitmap` writes the same MIDX bitmap for the
