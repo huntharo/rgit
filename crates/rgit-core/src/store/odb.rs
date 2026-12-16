@@ -30,6 +30,7 @@ const DELTA_LIMIT: usize = 512;
 const PEEL_LIMIT: usize = 64;
 const DELTA_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const DELTA_CACHE_MAX_ENTRIES: usize = 256;
+const HEADER_CACHE_MAX_ENTRIES: usize = 32_768;
 const PACK_BLOOM_MAX_BYTES: usize = 256 * 1024;
 const LOOSE_SHARD_BLOOM_MAX_BYTES: usize = 16 * 1024;
 const LOOSE_SHARD_BLOOM_MAX_ENTRIES: usize = 8_192;
@@ -558,6 +559,24 @@ impl ObjectDatabase {
         self.point_read(oid, false)
     }
 
+    pub(crate) fn has_replacements(&self) -> bool {
+        !self.replacements.is_empty()
+    }
+
+    /// Object metadata only. Payload identity requires a full read.
+    pub fn read_header(&self, oid: Oid) -> Result<(ObjectKind, u64), Error> {
+        ReadSession::new(self).read_header(oid)
+    }
+
+    pub(crate) fn loose_header(&self, oid: Oid) -> Result<Option<(ObjectKind, u64)>, Error> {
+        super::count_work(|w| w.loose_header_probes += 1);
+        bump_loose_probe();
+        Ok(
+            crate::write::object::loose_header(&self.objects, &oid.into())?
+                .map(|(kind, size)| (kind.kernel(), size)),
+        )
+    }
+
     /// Preserve the public one-shot API's whole-pack corruption contract.
     pub fn read(&self, oid: Oid) -> Result<Object, Error> {
         self.point_read(oid, true)
@@ -698,6 +717,11 @@ impl OdbSession<'_> {
     #[doc(hidden)]
     pub fn read(&mut self, oid: Oid) -> Result<Object, Error> {
         self.0.read(oid)
+    }
+
+    #[doc(hidden)]
+    pub fn read_header(&mut self, oid: Oid) -> Result<(ObjectKind, u64), Error> {
+        self.0.read_header(oid)
     }
 
     #[doc(hidden)]
@@ -938,6 +962,12 @@ impl ResolvedBases {
     }
 }
 
+impl ReadSession<Arc<ObjectDatabase>> {
+    pub(crate) fn shared_database(&self) -> Arc<ObjectDatabase> {
+        Arc::clone(&self.db)
+    }
+}
+
 impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     pub(crate) fn new(db: D) -> Self {
         Self::bounded(db, OBJECT_LIMIT)
@@ -993,6 +1023,65 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
 
     pub(crate) fn read(&mut self, oid: Oid) -> Result<Object, Error> {
         self.read_with_origin(oid).map(|(object, _)| object)
+    }
+
+    /// Use the same no-follow fanout snapshot as payload reads. On a pack
+    /// miss always recheck the loose path, including newly created shards.
+    pub(crate) fn may_be_loose(&mut self, oid: Oid) -> bool {
+        if !self.shards().contains(oid) {
+            return false;
+        }
+        let blooms = self
+            .loose_blooms
+            .get_or_insert_with(LooseShardBloomCache::new);
+        blooms.populate_on_miss(&self.db.borrow().objects, oid);
+        blooms.may_contain(oid)
+    }
+
+    pub(crate) fn read_header(&mut self, oid: Oid) -> Result<(ObjectKind, u64), Error> {
+        let oid = self.replacement_oid(oid)?;
+        if oid.kind() != self.db.borrow().kind {
+            return Err(Error::Malformed("object ID for this repository"));
+        }
+        super::count_work(|w| w.header_lookups += 1);
+        let mut header = self.local_header(oid)?;
+        for alternate in &mut self.alternates {
+            if header.is_some() {
+                break;
+            }
+            header = alternate.local_header(oid)?;
+        }
+        if header.is_none() && self.db.borrow().promisor.is_some() {
+            self.prefetch([oid])?;
+            header = self.local_header(oid)?;
+        }
+        let (kind, size) = header.ok_or(Error::MissingObject(oid))?;
+        // The default limit bounds pack reconstruction. A staged loose
+        // blob header can describe a larger file without allocating its body.
+        if self.object_limit < OBJECT_LIMIT && size > self.object_limit as u64 {
+            return Err(Error::Limit("object size"));
+        }
+        Ok((kind, size))
+    }
+
+    fn local_header(&mut self, oid: Oid) -> Result<Option<(ObjectKind, u64)>, Error> {
+        let probe = self.may_be_loose(oid);
+        if probe && let Some(header) = self.db.borrow().loose_header(oid)? {
+            return Ok(Some(header));
+        }
+        let packed = self.with_points(|db, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(None);
+            };
+            let Some((slot, entry)) = catalog.lookup(oid)? else {
+                return Ok(None);
+            };
+            catalog.resolve_header(db, slot, entry).map(Some)
+        })?;
+        if !probe && packed.is_none() {
+            return self.db.borrow().loose_header(oid);
+        }
+        Ok(packed)
     }
 
     /// Only local loose copies need a durability barrier at checkout.
@@ -1434,15 +1523,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 pack::Kind::Reference(base) => {
                     // A closed pack normally contains its base. Keep this
                     // lookup pack-local first even if MIDX chose a duplicate.
-                    let local = if let Some(point) = &mut catalog.slots[slot].point {
-                        point.find(base)?
-                    } else {
-                        catalog
-                            .index(slot)?
-                            .map(|index| index.find(base))
-                            .transpose()?
-                            .flatten()
-                    };
+                    let local = catalog.local_base(slot, base)?;
                     if let Some(base_entry) = local {
                         entry = base_entry;
                     } else if let Some(db) = db
@@ -2255,7 +2336,18 @@ struct Slot {
     pack: Option<Pack>,
 }
 
+#[derive(Clone, Copy)]
+struct ResolvedHeader {
+    kind: ObjectKind,
+    size: u64,
+    depth: usize,
+    instructions: usize,
+}
+
 struct Catalog {
+    // Physical offsets are valid only for this catalog generation.
+    headers: HashMap<(usize, u64), ResolvedHeader>,
+    header_stream: Option<zlib_rs::Inflate>,
     pack_dir: Anchor,
     hash: HashKind,
     midx: Vec<Midx>,
@@ -2296,6 +2388,8 @@ impl Catalog {
             index_budget: 0,
             verified: false,
             decode: None,
+            headers: HashMap::new(),
+            header_stream: None,
             delta_cache: DeltaBaseCache::default(),
         })
     }
@@ -2460,6 +2554,8 @@ impl Catalog {
             index_budget: INDEX_BUDGET,
             verified: false,
             decode: None,
+            headers: HashMap::new(),
+            header_stream: None,
             delta_cache: DeltaBaseCache::default(),
         }))
     }
@@ -2582,6 +2678,95 @@ impl Catalog {
         Ok(None)
     }
 
+    fn local_base(&mut self, slot: usize, base: Oid) -> Result<Option<Entry>, CatalogError> {
+        if let Some(point) = &mut self.slots[slot].point {
+            Ok(point.find(base)?)
+        } else {
+            Ok(self
+                .index(slot)?
+                .map(|index| index.find(base))
+                .transpose()?
+                .flatten())
+        }
+    }
+
+    fn resolve_header(
+        &mut self,
+        db: &ObjectDatabase,
+        mut slot: usize,
+        mut entry: Entry,
+    ) -> Result<(ObjectKind, u64), CatalogError> {
+        let mut visited = BTreeSet::new();
+        let mut chain = Vec::new();
+        let mut bytes = 0;
+        let mut base = loop {
+            let key = (slot, entry.offset);
+            if let Some(&cached) = self.headers.get(&key) {
+                break cached;
+            }
+            let mut stream = self.header_stream.take();
+            let record = self.open_pack(slot)?.header(entry, &mut stream)?;
+            self.header_stream = stream;
+            if let pack::Kind::Object(kind) = record.kind {
+                break ResolvedHeader {
+                    kind,
+                    size: record.size as u64,
+                    depth: 0,
+                    instructions: 0,
+                };
+            }
+            if !visited.insert(key) {
+                return Err(Error::DeltaCycle.into());
+            }
+            if chain.len() == DELTA_LIMIT {
+                return Err(Error::Limit("delta depth").into());
+            }
+            bytes += record.size;
+            if bytes > DELTA_BUDGET {
+                return Err(Error::Limit("delta chain instructions").into());
+            }
+            let sizes = record.delta.ok_or(Error::Malformed("delta header"))?;
+            chain.push((key, record.size, sizes));
+            match record.kind {
+                pack::Kind::Object(_) => return Err(Error::Malformed("delta kind").into()),
+                pack::Kind::Offset(offset) => entry = self.at(slot, offset, None)?,
+                pack::Kind::Reference(id) => {
+                    if let Some(local) = self.local_base(slot, id)? {
+                        entry = local;
+                    } else if let Some((kind, size)) = db.loose_header(id)? {
+                        break ResolvedHeader {
+                            kind,
+                            size,
+                            depth: 0,
+                            instructions: 0,
+                        };
+                    } else {
+                        (slot, entry) = self.lookup(id)?.ok_or(Error::MissingObject(id))?;
+                    }
+                }
+            }
+        };
+        if base.depth + chain.len() > DELTA_LIMIT {
+            return Err(Error::Limit("delta depth").into());
+        }
+        if base.instructions + bytes > DELTA_BUDGET {
+            return Err(Error::Limit("delta chain instructions").into());
+        }
+        for (key, instructions, (source, target)) in chain.into_iter().rev() {
+            if source != base.size {
+                return Err(Error::Malformed("delta base size").into());
+            }
+            base.size = target;
+            base.depth += 1;
+            base.instructions += instructions;
+            if self.headers.len() >= HEADER_CACHE_MAX_ENTRIES {
+                self.headers.clear();
+            }
+            self.headers.insert(key, base);
+        }
+        Ok((base.kind, base.size))
+    }
+
     fn open_pack(&mut self, slot: usize) -> Result<&mut Pack, CatalogError> {
         let slot = self
             .slots
@@ -2689,6 +2874,146 @@ mod tests {
         Ok(String::from_utf8(git(root, &["rev-parse", "HEAD"])?)?
             .trim_end()
             .to_owned())
+    }
+
+    // Hand-built records let invalid chains reach the reader with valid
+    // outer digests and index offsets, independent of pack writer heuristics.
+    fn header_fixture(
+        root: &Path,
+        hash: HashKind,
+        rows: &[(Oid, Vec<u8>)],
+    ) -> Result<ObjectDatabase, Box<dyn std::error::Error>> {
+        use std::io::Write;
+        let dir = root.join("objects/pack");
+        std::fs::create_dir_all(&dir)?;
+        let mut raw = Vec::new();
+        let mut pack = pack::PackStream::start(&mut raw, hash, rows.len())?;
+        let mut entries = BTreeMap::new();
+        let mut offset = pack::PACK_HEADER;
+        for (id, record) in rows {
+            entries.insert(*id, (offset, crc32fast::hash(record)));
+            pack.write_all(record)?;
+            offset += record.len() as u64;
+        }
+        let digest = pack.finish()?;
+        let name = format!(
+            "pack-{}",
+            String::from_utf8(digest.to_hex().map_err(Error::from)?)?
+        );
+        std::fs::write(dir.join(format!("{name}.pack")), raw)?;
+        std::fs::write(
+            dir.join(format!("{name}.idx")),
+            pack::transfer::encode_index(digest, &entries)?,
+        )?;
+        let anchor = Anchor::open(root, crate::fsx::Root::CommonDir)?;
+        Ok(ObjectDatabase::open(&anchor, hash)?)
+    }
+
+    fn record(mut header: Vec<u8>, data: &[u8]) -> Result<Vec<u8>, crate::Error> {
+        crate::write::object::compress_at(&mut header, &[], data, 1)?;
+        Ok(header)
+    }
+
+    #[test]
+    fn header_matches_mixed_delta_chains() -> Result<(), Box<dyn std::error::Error>> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let root = tempfile::tempdir()?;
+            let id = |data: &[u8]| loose::object_id(hash, ObjectKind::Blob, data);
+            let base = record(vec![0x31], b"a")?;
+            // Offset delta produces 128 bytes via two literal instructions.
+            let mut delta = vec![1, 128, 1, 127];
+            delta.extend_from_slice(&[b'b'; 127]);
+            delta.extend_from_slice(&[1, b'b']);
+            let ofs = record(vec![0xe5, 8, base.len() as u8], &delta)?;
+            let middle = id(&[b'b'; 128])?;
+            let mut reference = vec![0x75];
+            reference.extend_from_slice(middle.as_bytes());
+            let rows = [
+                (id(b"a")?, base),
+                (middle, ofs),
+                (id(b"c")?, record(reference, &[128, 1, 1, 1, b'c'])?),
+            ];
+            let db = header_fixture(root.path(), hash, &rows)?;
+            let mut session = ReadSession::new(&db);
+            super::super::reset_hotpath_counters();
+            for (oid, _) in rows.iter().rev() {
+                let header = session.read_header(*oid)?;
+                let full = db.read(*oid)?;
+                assert_eq!(header, (full.kind, full.data.len() as u64));
+            }
+            let w = super::super::hotpath_counters();
+            assert_eq!(w.pack_headers, 4);
+            assert_eq!(w.delta_header_bytes, 6);
+            assert_eq!(w.loose_header_probes, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn headers_reject_cycles_bad_bases_and_truncation() -> Result<(), Box<dyn std::error::Error>> {
+        let id = Oid::Sha1([1; 20]);
+        let base = Oid::Sha1([2; 20]);
+        let read = |bytes| -> Result<_, Box<dyn std::error::Error>> {
+            let root = tempfile::tempdir()?;
+            let db = header_fixture(
+                root.path(),
+                HashKind::Sha1,
+                &[(base, record(vec![0x31], b"a")?), (id, bytes)],
+            )?;
+            Ok(db.read_header(id))
+        };
+        let reference = |oid: Oid, source| {
+            let mut header = vec![0x74];
+            header.extend_from_slice(oid.as_bytes());
+            record(header, &[source, 1, 1, b'b'])
+        };
+        assert!(matches!(read(reference(id, 1)?)?, Err(Error::DeltaCycle)));
+        assert!(matches!(
+            read(reference(base, 2)?)?,
+            Err(Error::Malformed("delta base size"))
+        ));
+        assert!(matches!(
+            read(reference(Oid::Sha1([3; 20]), 1)?)?,
+            Err(Error::MissingObject(_))
+        ));
+        for bad in [
+            vec![0xb0],
+            vec![0x31, 0x78],
+            vec![0x74, 1],
+            record(vec![0x64, 0], &[1, 1, 1, 1])?,
+            record(vec![0x61, 10], &[128])?,
+            record(vec![0x64, 1], &[1, 1, 1, 1])?,
+        ] {
+            assert!(read(bad)?.is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_headers_preserve_delta_depth_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let oid = |i: usize| {
+            let mut bytes = [0; 20];
+            bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            Oid::Sha1(bytes)
+        };
+        let mut rows = vec![(oid(1), record(vec![0x31], b"a")?)];
+        for i in 2..=DELTA_LIMIT + 2 {
+            let mut header = vec![0x74];
+            header.extend_from_slice(oid(i - 1).as_bytes());
+            rows.push((oid(i), record(header, &[1, 1, 1, 1])?));
+        }
+        let db = header_fixture(root.path(), HashKind::Sha1, &rows)?;
+        let mut session = ReadSession::new(&db);
+        assert_eq!(
+            session.read_header(oid(DELTA_LIMIT + 1))?,
+            (ObjectKind::Blob, 1)
+        );
+        assert!(matches!(
+            session.read_header(oid(DELTA_LIMIT + 2)),
+            Err(Error::Limit("delta depth"))
+        ));
+        Ok(())
     }
 
     #[test]

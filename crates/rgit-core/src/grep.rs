@@ -784,7 +784,7 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
             // Git supplies a path for driver selection on commit walks, but
             // treats raw tree operands as anonymous blobs. Neither loads the index.
             let mut attrs = DiffAttributes::default();
-            if self.query.binary != Binary::Text && objects.kind(id)? != ObjectKind::Tree {
+            if self.query.binary != Binary::Text && objects.header(id)?.0 != ObjectKind::Tree {
                 attrs.source.repo = Some(repo);
             }
             for group in entries.chunk_by(|a, b| a.path == b.path) {

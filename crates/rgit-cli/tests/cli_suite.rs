@@ -76,6 +76,7 @@ mod g1_local;
 mod gdat_midx_bitmap_fsck;
 mod graph;
 mod grep_attrs_and_parallel;
+mod header_lookup_scaling;
 mod history;
 mod history_diff_ergonomics;
 mod history_search_autosquash;

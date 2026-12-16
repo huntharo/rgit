@@ -1964,6 +1964,18 @@ redirects, crash visibility, and pack and ref limits.
 
 ## Storage and object plumbing (experimental)
 
+Commit preflight checks the existence and kind of every distinct staged
+blob, including unchanged paths. It shares the object header reader with
+reference type and size atoms and simple `cat-file -t`, `-s` and
+`--batch-check` queries. Packed records supply their type and length
+directly. Delta records inherit their base kind and declare the source
+and result lengths in their compressed prefix. The reader checks source
+lengths, cycle, depth and instruction limits. A header lookup cannot detect
+damage confined to the payload or authenticate its object ID. Full reads,
+`verify-pack` and `fsck` retain their integrity checks. Commit still reads
+parent commits and reused trees in full and syncs loose copies before
+publishing the ref (PWR-829).
+
 | Invocation | Contract |
 | --- | --- |
 | `count-objects [-v] [-H]` | Report loose objects and disk use. Verbose output includes the number of indexed packs and packed objects, combined pack and index size, duplicate loose copies and garbage. |

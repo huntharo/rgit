@@ -1079,13 +1079,11 @@ impl BatchSelection {
         }
     }
 
-    fn includes(&self, object: &rgit_core::plumbing::Object) -> bool {
+    fn includes(&self, kind: ObjectKind, size: u64) -> bool {
         match self {
             Self::All => true,
-            Self::Kind(kind) => object.kind == *kind,
-            Self::BlobLimit(limit) => {
-                object.kind != ObjectKind::Blob || (object.data.len() as u64) < *limit
-            }
+            Self::Kind(expected) => kind == *expected,
+            Self::BlobLimit(limit) => kind != ObjectKind::Blob || size < *limit,
         }
     }
 }
@@ -1163,37 +1161,46 @@ impl Batch<'_> {
 
     fn write(
         &mut self,
-        object: rgit_core::plumbing::Object,
+        id: ObjectId,
+        info: rgit_core::ObjectInfo,
+        data: Option<Vec<u8>>,
         rest: &[u8],
-        contents: bool,
         out: &mut impl Write,
-    ) -> Result<()> {
-        self.header(
-            object.id,
-            rgit_core::ObjectInfo {
-                kind: object.kind,
-                size: object.data.len() as u64,
-            },
-            rest,
-            false,
-            out,
-        )?;
-        if contents {
+    ) -> Result<bool> {
+        if !self.selection.includes(info.kind, info.size) {
+            return Ok(false);
+        }
+        let kind = info.kind;
+        self.header(id, info, rest, false, out)?;
+        if let Some(data) = data {
             // The header always describes the stored blob, even when
             // conversion changes the length of its emitted contents.
             if let Some(filter) = &mut self.filter
-                && object.kind == ObjectKind::Blob
+                && kind == ObjectKind::Blob
             {
                 if rest.is_empty() {
-                    return Err(format!("missing path for '{}'", object.id).into());
+                    return Err(format!("missing path for '{id}'").into());
                 }
-                out.write_all(&filter(rest, object.data)?)?;
+                out.write_all(&filter(rest, data)?)?;
             } else {
-                out.write_all(&object.data)?;
+                out.write_all(&data)?;
             }
             out.write_all(&[self.delimiter])?;
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn write_contents(
+        &mut self,
+        object: rgit_core::plumbing::Object,
+        rest: &[u8],
+        out: &mut impl Write,
+    ) -> Result<bool> {
+        let info = rgit_core::ObjectInfo {
+            kind: object.kind,
+            size: object.data.len() as u64,
+        };
+        self.write(object.id, info, Some(object.data), rest, out)
     }
 
     /// Answer one request for `name`; an unresolved name prints `missing`.
@@ -1206,17 +1213,23 @@ impl Batch<'_> {
         } else {
             (request, &[][..])
         };
-        if let Some(object) = self.reader.get(BStr::new(name))? {
-            if self.selection.includes(&object) {
-                self.write(object, rest, contents, out)?;
-            } else {
-                out.write_all(name)?;
-                out.write_all(b" excluded")?;
-                out.write_all(&[self.delimiter])?;
-            }
+        let result = if contents {
+            self.reader
+                .get(BStr::new(name))?
+                .map(|object| self.write_contents(object, rest, out))
         } else {
+            self.reader
+                .info(BStr::new(name))?
+                .map(|(id, info)| self.write(id, info, None, rest, out))
+        }
+        .transpose()?;
+        if result != Some(true) {
             out.write_all(name)?;
-            out.write_all(b" missing")?;
+            out.write_all(if result.is_none() {
+                b" missing"
+            } else {
+                b" excluded"
+            })?;
             out.write_all(&[self.delimiter])?;
         }
         if !self.buffer {
@@ -1293,9 +1306,12 @@ fn cat_file(
         };
         if args.batch_all_objects {
             for id in repo.all_object_ids(args.unordered)? {
-                let object = batch.reader.by_id(id)?;
-                if batch.selection.includes(&object) {
-                    batch.write(object, b"", contents, out)?;
+                if contents {
+                    let object = batch.reader.by_id(id)?;
+                    batch.write_contents(object, b"", out)?;
+                } else {
+                    let info = batch.reader.info_by_id(id)?;
+                    batch.write(id, info, None, b"", out)?;
                 }
             }
             out.flush()?;

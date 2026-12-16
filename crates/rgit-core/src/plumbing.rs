@@ -128,7 +128,44 @@ impl<'a> ObjectReader<'a> {
     }
 
     pub fn get(&mut self, revision: &BStr) -> Result<Option<Object>, Error> {
-        let id = match self.repo.resolve(revision) {
+        self.lookup(revision, Self::by_id)
+    }
+
+    pub fn info(
+        &mut self,
+        revision: &BStr,
+    ) -> Result<Option<(ObjectId, crate::ObjectInfo)>, Error> {
+        self.lookup(revision, |reader, id| Ok((id, reader.info_by_id(id)?)))
+    }
+
+    pub fn info_by_id(&mut self, id: ObjectId) -> Result<crate::ObjectInfo, Error> {
+        let (kind, size) = self.objects.header(id)?;
+        Ok(crate::ObjectInfo { kind, size })
+    }
+
+    // The operation below checks existence itself. Ordinary resolution
+    // would first inflate and hash the exact same object in a new session.
+    pub(crate) fn resolve_for_read(&self, revision: &BStr) -> Result<ObjectId, Error> {
+        if revision.len() == self.repo.object_hash().byte_len() * 2
+            && revision.iter().all(u8::is_ascii_hexdigit)
+        {
+            return ObjectId::from_hex(revision);
+        }
+        if !revision.iter().any(|b| matches!(b, b'^' | b'~' | b':')) {
+            let refs = self.repo.inner.open_ref_view()?;
+            if let Some(oid) = self.repo.inner.resolve_name_only(revision, &refs)? {
+                return Ok(oid.into());
+            }
+        }
+        self.repo.resolve(revision)
+    }
+
+    fn lookup<T>(
+        &mut self,
+        revision: &BStr,
+        read: impl FnOnce(&mut Self, ObjectId) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        let id = match self.resolve_for_read(revision) {
             Ok(id) => id,
             Err(Error::MissingObject(_)) => return Ok(None),
             Err(Error::Store(error))
@@ -143,7 +180,7 @@ impl<'a> ObjectReader<'a> {
             }
             Err(error) => return Err(error),
         };
-        match self.by_id(id) {
+        match read(self, id) {
             Ok(object) => Ok(Some(object)),
             Err(Error::MissingObject(_)) => Ok(None),
             Err(error) => Err(error),
