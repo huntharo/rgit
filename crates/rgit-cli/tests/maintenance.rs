@@ -1057,3 +1057,26 @@ fn dense_repack_keeps_delta_bases_and_loose_objects() -> Result {
     ok(root, &["fsck", "--strict", "--no-dangling"])?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn strict_fsck_accepts_literal_unix_tree_names() -> Result {
+    let temp = fixture("sha1", "files")?.ok_or("files refs")?;
+    let root = temp.path();
+    let dir = root.join(r"C:\literal\directory");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("child"), b"contents")?;
+    git(root, &["add", "-A"])?;
+    git(root, &["commit", "-qm", "literal directory"])?;
+    git(root, &["repack", "-ad"])?;
+    ok(
+        root,
+        &["commit-graph", "write", "--reachable", "--changed-paths"],
+    )?;
+    let args = ["fsck", "--strict", "--no-dangling"];
+    let expected = git(root, &args)?;
+    let actual = ok(root, &args)?;
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+    Ok(())
+}

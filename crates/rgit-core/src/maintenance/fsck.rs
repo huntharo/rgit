@@ -206,7 +206,7 @@ fn inspect_object(
     }
     match object.kind {
         ObjectKind::Blob => Ok(None),
-        ObjectKind::Tree => match rgit_kernel::tree::decode(&object.data, hash) {
+        ObjectKind::Tree => match crate::inspection::decode_tree(&object.data, hash) {
             Ok(entries) => {
                 if !options.connectivity_only {
                     for entry in &entries {
@@ -251,7 +251,7 @@ fn inspect_object(
             }
             Err(err) => {
                 if options.strict {
-                    report.error(1, object_error(id, Error::from(err)));
+                    report.error(1, object_error(id, err));
                 }
                 match object_links(hash, object) {
                     Ok(links) => Ok(Some(links)),

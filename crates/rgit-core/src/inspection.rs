@@ -1359,7 +1359,7 @@ pub(crate) fn decode_tree(data: &[u8], kind: HashKind) -> Result<Vec<tree::TreeE
             let mut entries = Vec::new();
             let mut names = BTreeSet::new();
             while !rest.is_empty() {
-                let entry = unix_tree_entry(&mut rest, kind)?;
+                let entry = next_tree_entry(&mut rest, kind)?;
                 let name = entry.name;
                 if !names.insert(name)
                     || entries

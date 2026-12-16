@@ -7293,6 +7293,12 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/maintenance/fsck.rs::compact_links_keep_kind_conflicts_and_charge_repeated_edges"
     },
+    "REQ-PARITY-916": {
+      "statement": "On Unix strict fsck and changed-path graph writing accept a literal directory name containing a colon and backslashes, as Git does.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::strict_fsck_accepts_literal_unix_tree_names"
+    },
     "REQ-ANNEAL-965": {
       "statement": "Only the HTTP, HTTPS and SSH tags permit a push. The Git daemon and unknown tags are read-only.",
       "tier": "anneal_mir",
