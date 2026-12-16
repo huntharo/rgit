@@ -405,10 +405,12 @@ each line. A single A implies B is HEAD. The starting revision must be an
 ancestor of B. This mode requires committed contents.
 
 Blame aligns raw byte lines using Myers diff, with deterministic ordering of
-merge parents. Among equal-cost alignments it keeps later parent lines and
-slides each changed group down past repeated lines, as Git's compacted diff
-does. Attribution may still differ in other ambiguous duplicate-line
-alignments.
+merge parents. For Myers, fixed matching tail blocks are excluded from
+candidate selection and hunk compaction. Across repeated lines, blame
+merges adjacent changes and prefers to keep insertions paired with deletions.
+For unpaired changes it favors the end of the comparison or boundaries
+after blank separators, breaking ties downward. Attribution can still
+differ from C Git on other ambiguous alignments and indentation heuristics.
 `-w` compares lines with all whitespace removed. `-M` moves the unexplained
 lines of a commit onto identical blocks anywhere in the parent's version
 when a block has at least the given number of alphanumeric bytes (default
