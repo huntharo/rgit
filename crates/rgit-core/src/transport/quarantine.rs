@@ -658,6 +658,13 @@ fn validate_graph<'r>(
                     .is_some_and(|filter| filter.may_omit(kind))
             });
         if let Some(reader) = &mut existing {
+            if node.kind == Some(ObjectKind::Blob)
+                && validation.common_tips.is_some()
+                && reader.verify_packed_blob(oid)?
+            {
+                graph.insert(oid, ObjectKind::Blob, Vec::new())?;
+                continue;
+            }
             let object = match reader.read(oid) {
                 Err(crate::store::Error::MissingObject(missing)) if missing == oid && optional => {
                     continue;

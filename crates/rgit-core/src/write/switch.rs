@@ -635,8 +635,7 @@ pub(super) fn indexed_projection(entries: &[StoredEntry], sparse: bool) -> Resul
     indexed_gitlinks(entries, sparse)
 }
 
-pub(super) fn indexed_gitlinks(entries: &[StoredEntry], sparse: bool) -> Result<Tree, Error> {
-    let mut map = BTreeMap::new();
+pub(super) fn check_integration_index(entries: &[StoredEntry], sparse: bool) -> Result<(), Error> {
     for entry in entries {
         if entry.stage != 0 {
             return Err(Error::UnmergedIndex);
@@ -644,6 +643,14 @@ pub(super) fn indexed_gitlinks(entries: &[StoredEntry], sparse: bool) -> Result<
         if entry.assume_valid || (entry.skip_worktree && !sparse) || entry.intent_to_add {
             return Err(Error::UnsupportedCapability("special index entries"));
         }
+    }
+    Ok(())
+}
+
+pub(super) fn indexed_gitlinks(entries: &[StoredEntry], sparse: bool) -> Result<Tree, Error> {
+    check_integration_index(entries, sparse)?;
+    let mut map = BTreeMap::new();
+    for entry in entries {
         map.insert(
             entry.path.to_vec(),
             Leaf {
@@ -1997,8 +2004,58 @@ impl Checkout {
             parent.rmdir(leaf)?;
             parent.sync()?;
         }
+        // Once removals are durable, independent regular-file updates
+        // in existing directories can overlap their file and parent syncs.
+        // Keep directory creation, donors and fault injection in path order.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let parallel = self.write.len() >= 4
+            && !super::object::failpoint_active()
+            && self.case_moves.is_empty()
+            && self.write.iter().all(|(path, change)| {
+                !change.is_symlink() && parents(path).all(|dir| {
+                    matches!(self.observed.get(dir), Some(Some(meta)) if meta.kind == Kind::Dir)
+                })
+            })
+            && donors.is_none_or(|d| !d.has_donor());
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let parallel = false;
+        if parallel {
+            let files: Vec<_> = self.write.iter().collect();
+            let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+            let io = crate::fsx::current_io_scope();
+            std::thread::scope(|scope| -> Result<(), Error> {
+                let mut workers = Vec::new();
+                for chunk in files.chunks(files.len().div_ceil(lanes)) {
+                    let io = io.clone();
+                    workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let _guard = crate::fsx::enter_io_scope(io);
+                        self.write_files(wt, chunk.iter().copied(), None)
+                    })?);
+                }
+                for worker in workers {
+                    worker
+                        .join()
+                        .map_err(|_| Error::UnsupportedCapability("checkout worker panicked"))??;
+                }
+                Ok(())
+            })?;
+        } else {
+            self.write_files(wt, self.write.iter(), donors)?;
+        }
+        for path in &self.gitlinks {
+            super::submodule::ensure_gitlink(wt, path)?;
+        }
+        Ok(())
+    }
+
+    fn write_files<'a>(
+        &self,
+        wt: &Anchor,
+        files: impl Iterator<Item = (&'a Vec<u8>, &'a Change)>,
+        donors: Option<&Donors>,
+    ) -> Result<(), Error> {
         let mut created = BTreeMap::new();
-        for (path, change) in &self.write {
+        for (path, change) in files {
             failpoint("checkout.before-leaf")?;
             for parent in parents(path) {
                 if let Some(Some(meta)) = self.observed.get(parent)
@@ -2041,9 +2098,6 @@ impl Checkout {
                 donors.record(parent, leaf, &donor);
             }
             failpoint("checkout.after-leaf")?;
-        }
-        for path in &self.gitlinks {
-            super::submodule::ensure_gitlink(wt, path)?;
         }
         Ok(())
     }

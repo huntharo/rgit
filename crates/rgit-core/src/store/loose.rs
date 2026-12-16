@@ -140,8 +140,26 @@ pub(super) fn inflate_buffered(
     scratch: &mut [u8],
 ) -> Result<Vec<u8>, Error> {
     let mut output = Vec::new();
+    inflate_chunks(input, limit, stream, scratch, |bytes| {
+        output
+            .try_reserve(bytes.len())
+            .map_err(|_| Error::Limit("inflated object allocation"))?;
+        output.extend_from_slice(bytes);
+        Ok(())
+    })?;
+    Ok(output)
+}
+
+pub(super) fn inflate_chunks(
+    input: &mut impl BufRead,
+    limit: usize,
+    stream: &mut Inflate,
+    scratch: &mut [u8],
+    mut emit: impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<usize, Error> {
+    let mut total = 0;
     loop {
-        let available = (limit - output.len() + 1).min(scratch.len());
+        let available = (limit - total + 1).min(scratch.len());
         let before = stream.total_in();
         let status = stream.decompress(
             input.fill_buf()?,
@@ -155,16 +173,14 @@ pub(super) fn inflate_buffered(
         INFLATE_BYTES.set(INFLATE_BYTES.get() + read);
         input.consume(read);
         let status = status.map_err(Error::Inflate)?;
-        let written = stream.total_out() as usize - output.len();
-        if written > limit - output.len() {
+        let written = stream.total_out() as usize - total;
+        if written > limit - total {
             return Err(Error::Limit("inflated object size"));
         }
-        output
-            .try_reserve(written)
-            .map_err(|_| Error::Limit("inflated object allocation"))?;
-        output.extend_from_slice(&scratch[..written]);
+        emit(&scratch[..written])?;
+        total += written;
         if status == Status::StreamEnd {
-            return Ok(output);
+            return Ok(total);
         }
         if read == 0 && written == 0 {
             return Err(Error::Malformed("truncated zlib stream"));

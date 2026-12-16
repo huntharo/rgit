@@ -1495,8 +1495,6 @@ pub fn pull_checked(
             "signature verification requires a merge-based pull",
         ));
     }
-    repo.0
-        .preflight_integration(request, policy != PullPolicy::Rebase)?;
     let local = repo.0.integration_branch()?;
     let setting = |key| {
         local.as_deref().and_then(|name| {
@@ -1522,6 +1520,21 @@ pub fn pull_checked(
     let short = branch.strip_prefix(b"refs/heads/").unwrap_or(branch);
     let name = [b"refs/heads/".as_slice(), short].concat();
     rgit_kernel::refname::validate_refname(&name).map_err(crate::Error::from)?;
+    // Keep the original whole-worktree preflight for an untracked
+    // source. Only an incremental, tracked fast-forward can carry edits.
+    let mut tracked_ff = false;
+    if policy == PullPolicy::FastForwardOnly {
+        for spec in tracking_specs(&repo.0, remote)? {
+            if let Some(dest) = spec.destination(&name)
+                && repo.0.inner.exact_ref_id(&dest)?.is_some()
+            {
+                tracked_ff = true;
+                break;
+            }
+        }
+    }
+    repo.0
+        .preflight_integration(request, policy != PullPolicy::Rebase, tracked_ff)?;
     let children = fetch_children(&repo.0, options)?;
     let (_, target) = fetch_with_heads(
         &repo.0,
