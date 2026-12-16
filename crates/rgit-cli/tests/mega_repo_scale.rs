@@ -168,6 +168,10 @@ fn corrupted_pack_index_and_midx_are_fatal() -> Result {
 
 #[test]
 fn index_limits_reject_sparse_oversize_inputs() -> Result {
+    // The widest MIDX has 2^24 SHA-256 names, offset pairs, wide
+    // offsets and reverse rows, plus 1 MiB for names and chunk tables.
+    const INDEX_LIMIT: u64 = (1 << 24) * (32 + 8 + 8 + 4) + (1 << 20);
+    let args = &["rev-list", "--count", "HEAD"];
     for midx in [true, false] {
         let dir = packed("sha1")?;
         let root = dir.path();
@@ -179,12 +183,20 @@ fn index_limits_reject_sparse_oversize_inputs() -> Result {
         if path.exists() {
             fs::rename(&path, path.with_extension("saved"))?;
         }
-        fs::File::create(path)?.set_len(512 * 1024 * 1024 + 1)?;
-        rejected(
-            root,
-            &["rev-list", "--count", "HEAD"],
-            "repository file size",
-        )?;
+        let file = fs::File::create(path)?;
+        // Above the old 512 MiB limit the zero header must still fail,
+        // even at the largest permitted file size.
+        let invalid_header = if midx {
+            "malformed multi-pack-index header"
+        } else {
+            "pack index format other than v2"
+        };
+        for len in [(512 << 20) + 1, INDEX_LIMIT] {
+            file.set_len(len)?;
+            rejected(root, args, invalid_header)?;
+        }
+        file.set_len(INDEX_LIMIT + 1)?;
+        rejected(root, args, "repository file size")?;
     }
     Ok(())
 }
