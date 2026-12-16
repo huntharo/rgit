@@ -54,7 +54,8 @@ name after checking its pack and index, matching C Git on both hash formats.
 An orphan `.tmp-<digits>-pack-<hash>.idx` with no corresponding temporary
 pack is ignored during ordinary pack discovery; it cannot shadow the
 published pack index. A temporary name referenced by MIDX remains eligible
-for verification.
+for verification, including checksum rejection if that physical index is
+corrupted.
 
 The harness removes standard locks only after its own child has exited. It
 never removes arbitrary temporary files. A killed sequencer command can need

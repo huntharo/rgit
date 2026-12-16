@@ -2942,12 +2942,15 @@ impl Catalog {
             .flat_map(|layer| &layer.names)
             .cloned()
             .collect::<Vec<_>>();
-        if names.iter().collect::<BTreeSet<_>>().len() != names.len() {
+        let referenced = names.iter().cloned().collect::<BTreeSet<_>>();
+        if referenced.len() != names.len() {
             return Err(Error::Malformed("duplicate multi-pack-index pack"));
         }
         let mut on_disk = BTreeMap::new();
         for (name, kind) in pack_dir.read_dir(b"")? {
-            if valid_idx(&name, hash) {
+            // A temporary index is a physical index only when MIDX publishes
+            // its exact name. Ignore unrelated orphan repack temporary files.
+            if valid_idx(&name, hash) || referenced.contains(&name) {
                 if !matches!(kind, Kind::File { .. }) {
                     return Err(Error::Malformed("non-regular pack index"));
                 }

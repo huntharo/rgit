@@ -9171,6 +9171,12 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/dst_crash_quarantine_audit.rs::fsck_ignores_orphan_git_temporary_pack_index"
+    },
+    "REQ-AUDIT-856": {
+      "statement": "Strict fsck rejects a corrupt C Git temporary pack index referenced by a multi-pack-index on SHA-1 and SHA-256 repositories while still ignoring orphan temporary indexes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/dst_crash_quarantine_audit.rs::fsck_rejects_corrupt_midx_referenced_temporary_index"
     }
   }
 }
