@@ -14,7 +14,7 @@ mod stat_cache;
 mod trust;
 mod untracked_cache;
 
-pub(crate) use stat_cache::DirCache;
+pub(crate) use stat_cache::{DirCache, StatPolicy};
 pub(crate) use trust::Trust;
 
 /// Deterministic status/diff performance counters for regression tests.
@@ -368,7 +368,7 @@ impl Repository {
             match cached {
                 Some(untracked) => (untracked, BTreeSet::new()),
                 None => {
-                    let walk = walk_worktree_with(&wt, |directory, handle, listing| {
+                    let walk = walk_status(&wt, index.len(), |directory, handle, listing| {
                         worktree.read_listed(handle, directory, listing)
                     })?;
                     if worktree.ignorecase {
@@ -882,36 +882,168 @@ pub(crate) fn walk_into(
             entries[index].nested = true;
             continue;
         }
-        visit(&path, &held, &listing)?;
-        let retain = depth < HELD_LEVELS;
-        for (name, kind) in listing {
-            if entries.len() >= MAX_WALK_ENTRIES {
-                return Err(Error::UnsupportedCapability(
-                    "worktree inspection entry limit",
+        record_listing(
+            &path,
+            index,
+            &held,
+            listing,
+            entries,
+            visit,
+            skip,
+            |child| {
+                pending.push((
+                    Some(child),
+                    (depth < HELD_LEVELS).then(|| held.clone()),
+                    depth + 1,
                 ));
-            }
-            if name.eq_ignore_ascii_case(b".git") {
-                continue;
-            }
-            // The parent path is owned by the walk and stays byte-exact.
-            let child = join(&path, &name);
-            validate_path(&child)?;
-            if index.is_none() && skip(&child, kind) {
-                continue;
-            }
-            if kind == Kind::Dir {
-                crate::write::failpoint("inspect.before-untracked-descend")?;
-                pending.push((Some(entries.len()), retain.then(|| held.clone()), depth + 1));
-            }
-            entries.push(WalkEntry {
-                path: child,
-                parent: index,
-                kind,
-                nested: false,
-            });
-        }
+            },
+        )?;
     }
     Ok(())
+}
+
+type Listing = Vec<(Vec<u8>, Kind)>;
+
+#[allow(clippy::too_many_arguments)]
+fn record_listing(
+    path: &[u8],
+    index: Option<usize>,
+    held: &Anchor,
+    listing: Listing,
+    entries: &mut Vec<WalkEntry>,
+    visit: &mut impl FnMut(&[u8], &Anchor, &[(Vec<u8>, Kind)]) -> Result<(), Error>,
+    skip: &impl Fn(&[u8], Kind) -> bool,
+    mut descend: impl FnMut(usize),
+) -> Result<(), Error> {
+    visit(path, held, &listing)?;
+    for (name, kind) in listing {
+        if entries.len() >= MAX_WALK_ENTRIES {
+            return Err(Error::UnsupportedCapability(
+                "worktree inspection entry limit",
+            ));
+        }
+        if name.eq_ignore_ascii_case(b".git") {
+            continue;
+        }
+        // The parent path is owned by the walk and stays byte-exact.
+        let child = join(path, &name);
+        validate_path(&child)?;
+        if index.is_none() && skip(&child, kind) {
+            continue;
+        }
+        if kind == Kind::Dir {
+            crate::write::failpoint("inspect.before-untracked-descend")?;
+            descend(entries.len());
+        }
+        entries.push(WalkEntry {
+            path: child,
+            parent: index,
+            kind,
+            nested: false,
+        });
+    }
+    Ok(())
+}
+
+/// Only directory reads run off-thread. Consume them in dispatch order,
+/// keeping metadata, parent links, limits and path validation on the caller.
+fn walk_status(
+    root: &Anchor,
+    tracked: usize,
+    mut visit: impl FnMut(&[u8], &Anchor, &[(Vec<u8>, Kind)]) -> Result<(), Error>,
+) -> Result<Vec<WalkEntry>, Error> {
+    let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    if tracked < 512 || lanes <= 1 || crate::diff::failpoint_active() {
+        return walk_worktree_with(root, visit);
+    }
+    std::thread::scope(|scope| {
+        use std::sync::mpsc::channel;
+        let failed = || Error::UnsupportedCapability("directory listing worker failed");
+        let mut readers = Vec::new();
+        for _ in 0..lanes {
+            let (send, jobs) = channel::<(Anchor, Vec<u8>)>();
+            let (done, receive) = channel();
+            let io = crate::fsx::current_io_scope();
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _guard = crate::fsx::enter_io_scope(io);
+                for (parent, name) in jobs {
+                    let listing = parent.sub(&name).and_then(|held| {
+                        let entries = held.read_dir_types(b"")?;
+                        Ok((held, entries))
+                    });
+                    if done.send(listing).is_err() {
+                        break;
+                    }
+                }
+            })?;
+            readers.push((send, receive));
+        }
+        let mut entries = Vec::new();
+        let mut children = Vec::new();
+        record_listing(
+            b"",
+            None,
+            root,
+            root.read_dir_types(b"")?,
+            &mut entries,
+            &mut visit,
+            &|_, _| false,
+            |child| children.push(child),
+        )?;
+        // Share one parent per sibling group, retaining at most 64 groups.
+        // Deeper paths descend from the root with the same no-follow policy.
+        let mut pending = vec![(Some(root.clone()), children)];
+        let mut active = Vec::with_capacity(lanes);
+        while !pending.is_empty() {
+            active.clear();
+            while active.len() < lanes
+                && let Some((parent, children)) = pending.last_mut()
+            {
+                let Some(child) = children.pop() else {
+                    pending.pop();
+                    continue;
+                };
+                let path = &entries[child].path;
+                let (held, name) = match parent {
+                    Some(parent) => (
+                        parent.clone(),
+                        path.rsplit(|&b| b == b'/')
+                            .next()
+                            .unwrap_or_default()
+                            .to_vec(),
+                    ),
+                    None => (root.clone(), path.clone()),
+                };
+                readers[active.len()]
+                    .0
+                    .send((held, name))
+                    .map_err(|_| failed())?;
+                active.push(child);
+            }
+            for (&child, (_, receive)) in active.iter().zip(&readers) {
+                let (held, listing) = receive.recv().map_err(|_| failed())??;
+                if nested(&held, &listing)? {
+                    entries[child].nested = true;
+                    continue;
+                }
+                let mut children = Vec::new();
+                record_listing(
+                    &entries[child].path.clone(),
+                    Some(child),
+                    &held,
+                    listing,
+                    &mut entries,
+                    &mut visit,
+                    &|_, _| false,
+                    |child| children.push(child),
+                )?;
+                if !children.is_empty() {
+                    pending.push(((pending.len() < 64).then_some(held), children));
+                }
+            }
+        }
+        Ok(entries)
+    })
 }
 
 /// A directory is a nested repository when it holds `.git` (of any type).

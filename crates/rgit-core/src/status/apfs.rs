@@ -223,14 +223,23 @@ impl<'a> Inspection<'a> {
         pos: usize,
         entry: &EntryRef<'_>,
     ) -> Option<bool> {
+        self.guarded_match(&trust.policy, entry, trust.monitor_clean(pos, entry.path))
+    }
+
+    pub(crate) fn guarded_match(
+        &self,
+        policy: &super::StatPolicy,
+        entry: &EntryRef<'_>,
+        monitor_clean: bool,
+    ) -> Option<bool> {
         let (parent, leaf) = parent_leaf(entry.path);
         let (stat, generation) = self.batches.get(parent)?.as_ref()?.get(leaf)?;
         if generation.is_none() || !self.permit_apfs_stat || !self.stat_eligible(entry) {
             return Some(false);
         }
         Some(
-            trust.monitor_clean(pos, entry.path)
-                || trust.policy.unchanged_fields(
+            monitor_clean
+                || policy.unchanged_fields(
                     entry,
                     Kind::File {
                         executable: stat.executable,

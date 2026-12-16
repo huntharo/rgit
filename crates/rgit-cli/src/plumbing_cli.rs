@@ -1594,6 +1594,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     };
     let context = query.before != 0 || query.after != 0;
     let mut printed = false;
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, out);
     let visit = |matches: Matches| {
         // Paths outside the current directory print as `../`, as in C Git.
         let path = crate::ergonomics_cli::relative(&prefix, &matches.path);
@@ -1659,6 +1660,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     } else {
         rgit_core::grep::no_index(directory, &query, visit)?
     };
+    out.flush()?;
     Ok(u8::from(!found))
 }
 

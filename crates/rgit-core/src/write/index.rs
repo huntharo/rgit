@@ -147,78 +147,6 @@ fn split_parent_leaf(path: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
-/// Git stat policy for ordinary staging. Explicit transformations always read content.
-struct AddStatPolicy {
-    index_seconds: i64,
-    trust_ctime: bool,
-    minimal: bool,
-    filemode: bool,
-    symlinks: bool,
-}
-
-impl AddStatPolicy {
-    fn read(
-        repo: &Repository,
-        index_modified: std::time::SystemTime,
-        filemode: bool,
-        symlinks: bool,
-    ) -> Result<Self, Error> {
-        let index_seconds = match index_modified.duration_since(std::time::UNIX_EPOCH) {
-            Ok(age) => i64::try_from(age.as_secs()).unwrap_or(i64::MAX),
-            Err(_) => i64::MIN,
-        };
-        let minimal = repo
-            .config_cow("core.checkstat")
-            .is_some_and(|value| value.eq_ignore_ascii_case(b"minimal"));
-        Ok(Self {
-            index_seconds,
-            trust_ctime: repo.config_bool("core.trustctime")?.unwrap_or(true),
-            minimal,
-            filemode,
-            symlinks,
-        })
-    }
-
-    fn candidate(&self, entry: &StoredEntry) -> bool {
-        entry.stage == 0
-            && !entry.intent_to_add
-            && entry.stat != Stat::default()
-            && i64::from(entry.stat.mtime.secs) < self.index_seconds
-    }
-
-    fn unchanged(&self, entry: &StoredEntry, meta: &Meta) -> bool {
-        let stat = &entry.stat;
-        let kind_matches = match (entry.mode, meta.kind) {
-            (0o100644 | 0o100755, Kind::File { executable }) => {
-                !self.filemode || executable == (entry.mode == 0o100755)
-            }
-            (0o120000, Kind::Symlink) => self.symlinks,
-            (0o120000, Kind::File { .. }) => !self.symlinks,
-            _ => false,
-        };
-        let truncated = |seconds: i64| seconds as u32;
-        if !kind_matches
-            || stat.size != meta.len as u32
-            || stat.mtime.secs != truncated(meta.mtime.0)
-        {
-            return false;
-        }
-        if self.minimal {
-            return true;
-        }
-        if stat.mtime.nsecs != meta.mtime.1 {
-            return false;
-        }
-        if self.trust_ctime
-            && (stat.ctime.secs != truncated(meta.ctime.0) || stat.ctime.nsecs != meta.ctime.1)
-        {
-            return false;
-        }
-        cfg!(not(unix)) || stat.ino == meta.id.index as u32
-    }
-}
-
-#[cfg(target_os = "macos")]
 fn stat_row(entry: &StoredEntry) -> crate::store::index::EntryRef<'_> {
     crate::store::index::EntryRef {
         path: &entry.path,
@@ -243,7 +171,7 @@ pub(super) fn skip_stat_clean(
         inner: local.store.clone(),
     };
     let wt = local.workdir()?;
-    let policy = AddStatPolicy::read(
+    let policy = crate::status::StatPolicy::read_with_modes(
         &repo,
         state.modified,
         repo.config_bool("core.filemode")?.unwrap_or(!cfg!(windows)),
@@ -254,8 +182,9 @@ pub(super) fn skip_stat_clean(
     for entry in &state.entries {
         if !paths.contains(&entry.path)
             || !matches!(entry.mode, 0o100644 | 0o100755)
-            || !policy.candidate(entry)
-            || !lstat_absent(wt, &entry.path)?.is_some_and(|meta| policy.unchanged(entry, &meta))
+            || !policy.candidate(&stat_row(entry))
+            || !lstat_absent(wt, &entry.path)?
+                .is_some_and(|meta| policy.unchanged(&stat_row(entry), &meta))
         {
             continue;
         }
@@ -992,8 +921,12 @@ impl Repository {
         let mut outcome = AddOutcome::default();
         let mut changes: BTreeMap<Vec<u8>, Change> = BTreeMap::new();
         let big_file_threshold = self.big_file_threshold()?;
-        let stat_policy =
-            AddStatPolicy::read(self, state.modified, config.filemode, config.symlinks)?;
+        let stat_policy = crate::status::StatPolicy::read_with_modes(
+            self,
+            state.modified,
+            config.filemode,
+            config.symlinks,
+        )?;
         let candidates: Vec<(&[u8], bool)> = selected
             .iter()
             .map(|path| (path.as_slice(), true))
@@ -1036,27 +969,36 @@ impl Repository {
         } else {
             1
         };
+        // Stat collection does not invoke drivers. Even when a configured
+        // driver keeps verification serial, batch the anchored observations.
+        #[cfg(target_os = "macos")]
+        if candidates.len() >= PARALLEL_ADD_THRESHOLD
+            && !failpoint_active
+            && !config.intent_to_add
+            && !config.renormalize
+            && !config.resolved
+            && config.chmod.is_none()
+        {
+            let stat_workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(12));
+            let mut inspection =
+                crate::status::apfs::Inspection::new(self, wt, anchors.git, state.modified);
+            inspection.preload(
+                state
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        verify_ctx.stat_policy.candidate(&stat_row(entry))
+                            && selected.contains(&entry.path)
+                    })
+                    .map(|entry| split_parent_leaf(&entry.path).0),
+                stat_workers,
+            );
+            *verify_ctx
+                .apfs_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(inspection);
+        }
         if workers > 1 {
-            #[cfg(target_os = "macos")]
-            if !config.renormalize && !config.resolved && config.chmod.is_none() {
-                let mut inspection =
-                    crate::status::apfs::Inspection::new(self, wt, anchors.git, state.modified);
-                inspection.preload(
-                    state
-                        .entries
-                        .iter()
-                        .filter(|entry| {
-                            verify_ctx.stat_policy.candidate(entry)
-                                && selected.contains(&entry.path)
-                        })
-                        .map(|entry| split_parent_leaf(&entry.path).0),
-                    workers,
-                );
-                *verify_ctx
-                    .apfs_guard
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(inspection);
-            }
             let chunks = partition_by_directory(&candidates, workers);
             if chunks.len() > 1 {
                 observe_io("add-parallel-workers", chunks.len());
@@ -1143,6 +1085,15 @@ impl Repository {
             }
         }
 
+        // Release the APFS batches and path selections before building
+        // spelling and publication tables for the changed rows.
+        #[cfg(target_os = "macos")]
+        drop(verify_ctx.apfs_guard);
+        drop(candidates);
+        drop(selected);
+        drop(fresh);
+        drop(metadata);
+
         // Directory/file replacement, as `git add` does with OK_TO_REPLACE.
         let staged_paths: Vec<Vec<u8>> = changes
             .iter()
@@ -1211,6 +1162,7 @@ impl Repository {
             check_spelling(&state, &tracked, &changes, config)?;
         }
 
+        drop(tracked);
         let changed = !changes.is_empty()
             || snapshot.as_deref().is_some_and(|bytes| {
                 let version = bytes.get(7).copied();
@@ -1574,7 +1526,7 @@ struct VerifyContext<'a> {
     config: AddConfig,
     big_file_threshold: usize,
     cache_blobs: bool,
-    stat_policy: AddStatPolicy,
+    stat_policy: crate::status::StatPolicy,
     #[cfg(target_os = "macos")]
     apfs_guard: std::sync::Mutex<Option<crate::status::apfs::Inspection<'a>>>,
 }
@@ -1895,8 +1847,30 @@ fn verify_candidates_chunk(
                 && !config.renormalize
                 && !config.resolved
                 && config.chmod.is_none()
-                && ctx.stat_policy.candidate(entry)
+                && ctx.stat_policy.candidate(&stat_row(entry))
         });
+        // For a positive APFS generation the same bulk row supplies every
+        // field of the regular-file stat comparison. Keep attribute and
+        // conversion refusals ahead of the shortcut, and leave filters,
+        // baselines and uncertain observations on the ordinary probe path.
+        #[cfg(target_os = "macos")]
+        if let Some(entry) = candidate
+            && matches!(entry.mode, 0o100644 | 0o100755)
+            && ctx
+                .apfs_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|apfs| {
+                    apfs.guarded_match(&ctx.stat_policy, &stat_row(entry), false) == Some(true)
+                })
+        {
+            let attrs = ctx.metadata.attributes(path)?;
+            if ctx.no_drivers || !attrs.contains_key(b"filter".as_slice()) {
+                Conversion::new(config.conversion, &attrs)?;
+                continue;
+            }
+        }
         let (opened_file, before, symlink) = if direct_open && candidate.is_none() {
             let expect_symlink = config.symlinks && existing_mode == Some(0o120000);
             match open_candidate_direct(
@@ -2004,7 +1978,7 @@ fn verify_candidates_chunk(
 
         if let Some(entry) = candidate
             && !has_filter
-            && ctx.stat_policy.unchanged(entry, &before)
+            && ctx.stat_policy.unchanged(&stat_row(entry), &before)
         {
             #[cfg(target_os = "macos")]
             let stat_safe = {

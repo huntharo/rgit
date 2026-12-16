@@ -19,6 +19,20 @@ pub(crate) struct StatPolicy {
 
 impl StatPolicy {
     pub(crate) fn read(repo: &Repository, index_modified: SystemTime) -> Result<Self, Error> {
+        Self::read_with_modes(
+            repo,
+            index_modified,
+            repo.config_bool("core.filemode")?.unwrap_or(!cfg!(windows)),
+            repo.config_bool("core.symlinks")?.unwrap_or(true),
+        )
+    }
+
+    pub(crate) fn read_with_modes(
+        repo: &Repository,
+        index_modified: SystemTime,
+        filemode: bool,
+        symlinks: bool,
+    ) -> Result<Self, Error> {
         let index_seconds = match index_modified.duration_since(SystemTime::UNIX_EPOCH) {
             Ok(age) => i64::try_from(age.as_secs()).unwrap_or(i64::MAX),
             // An index dated before the epoch makes every entry racy.
@@ -31,13 +45,13 @@ impl StatPolicy {
             index_seconds,
             trust_ctime: repo.config_bool("core.trustctime")?.unwrap_or(true),
             minimal,
-            filemode: repo.config_bool("core.filemode")?.unwrap_or(!cfg!(windows)),
-            symlinks: repo.config_bool("core.symlinks")?.unwrap_or(true),
+            filemode,
+            symlinks,
         })
     }
 
     /// Avoid even the stat syscall when the row will require a content read.
-    pub(super) fn candidate(&self, entry: &EntryRef<'_>) -> bool {
+    pub(crate) fn candidate(&self, entry: &EntryRef<'_>) -> bool {
         entry.stage == 0
             && !entry.intent_to_add
             && entry.stat != Stat::default()
