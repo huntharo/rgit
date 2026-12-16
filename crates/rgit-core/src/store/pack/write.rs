@@ -191,22 +191,40 @@ impl<W: Write> PackWriter<W> {
         if self.entries.contains_key(&id) {
             return Ok(None);
         }
+        let base = base.and_then(|(id, depth)| {
+            self.entries
+                .get(&id)
+                .map(|&(offset, _)| (id, offset, depth))
+        });
+        let Some((offset, crc, depth)) = self.emit_reused(record, base)? else {
+            return Ok(None);
+        };
+        self.entries.insert(id, (offset, crc));
+        Ok(Some(depth))
+    }
+
+    /// Emit a checked record. Dense repacks can collect the resulting index
+    /// in OID order instead of updating a tree in random physical order.
+    pub(in crate::store) fn emit_reused(
+        &mut self,
+        record: &CompressedRecord<'_>,
+        base: Option<(Oid, u64, u8)>,
+    ) -> Result<Option<(u64, u32, u8)>, Error> {
+        let start = self.offset;
         if matches!(record.kind, Kind::Object(_)) {
-            self.write_record(id, record.bytes())?;
-            return Ok(Some(0));
+            let crc = self.emit_parts(&[], record.bytes())?;
+            return Ok(Some((start, crc, 0)));
         }
-        let Some((base, depth)) = base.filter(|&(_, depth)| depth < self.max_depth) else {
+        let Some((base, offset, depth)) = base.filter(|&(_, _, depth)| depth < self.max_depth)
+        else {
             return Ok(None);
         };
-        let Some(&(offset, _)) = self.entries.get(&base) else {
-            return Ok(None);
-        };
-        if matches!(record.kind, Kind::Reference(_))
+        let crc = if matches!(record.kind, Kind::Reference(_))
             || self.offset_deltas
                 && matches!(record.kind, Kind::Offset(source)
                 if record.offset - source == self.offset - offset)
         {
-            self.write_record(id, record.bytes())?;
+            self.emit_parts(&[], record.bytes())?
         } else {
             let mut bytes = Vec::with_capacity(48);
             // OFS distances are relative to this output, and peers
@@ -218,9 +236,14 @@ impl<W: Write> PackWriter<W> {
                 object_header(&mut bytes, 7, record.size);
                 bytes.extend_from_slice(base.as_bytes());
             }
-            self.write_parts(id, &bytes, record.data())?;
-        }
-        Ok(Some(depth + 1))
+            self.emit_parts(&bytes, record.data())?
+        };
+        Ok(Some((start, crc, depth + 1)))
+    }
+
+    pub(in crate::store) fn install_reused(&mut self, entries: Entries) {
+        debug_assert!(self.entries.is_empty());
+        self.entries = entries;
     }
 
     fn flush(&mut self) -> Result<(), Error> {
@@ -345,12 +368,15 @@ impl<W: Write> PackWriter<W> {
     }
 
     fn write_record(&mut self, id: Oid, record: &[u8]) -> Result<(), Error> {
-        self.write_parts(id, &[], record)
+        let start = self.offset;
+        let crc = self.emit_parts(&[], record)?;
+        self.entries.insert(id, (start, crc));
+        Ok(())
     }
 
     // Rebased delta headers are small. Stream the original compressed
     // payload without copying it into a second record-sized allocation.
-    fn write_parts(&mut self, id: Oid, header: &[u8], record: &[u8]) -> Result<(), Error> {
+    fn emit_parts(&mut self, header: &[u8], record: &[u8]) -> Result<u32, Error> {
         let end = self
             .offset
             .checked_add(header.len() as u64)
@@ -364,9 +390,8 @@ impl<W: Write> PackWriter<W> {
         }
         crc.update(record);
         self.output.write_all(record)?;
-        self.entries.insert(id, (self.offset, crc.finalize()));
         self.offset = end;
-        Ok(())
+        Ok(crc.finalize())
     }
 
     pub(crate) fn finish(mut self) -> Result<(W, u64, Entries), Error> {

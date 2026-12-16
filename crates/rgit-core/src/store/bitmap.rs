@@ -2,7 +2,7 @@
 
 pub(crate) mod ewah;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::fsx::{Anchor, Kind};
 
@@ -11,7 +11,6 @@ use super::{
     midx::Midx,
     odb::{ObjectDatabase, PACK_INDEX_LIMIT, ReadSession},
     pack::{Index, check_pack_trailer, verify_index, wide, word},
-    read_optional,
 };
 use ewah::{Bits, Ewah};
 
@@ -19,9 +18,11 @@ const FULL_DAG: u16 = 1;
 const HASH_CACHE: u16 = 4;
 const LOOKUP_TABLE: u16 = 16;
 const PSEUDO_MERGES: u16 = 32;
-const MAX_BITMAP: usize = 64 * 1024 * 1024;
+// Four type bitmaps, up to 32 selections and a four-byte hash per
+// object, with room for EWAH framing and reader extensions.
+pub(crate) const MAX_BITMAP: usize = 256 * 1024 * 1024;
 const MAX_OBJECTS: usize = crate::store::pack::MAX_PACK_OBJECTS;
-const MAX_EDGES: usize = MAX_OBJECTS * 4;
+const MAX_EDGES: usize = super::pack::MAX_PACK_LINKS;
 const MAX_SELECTED: usize = 32;
 
 #[cfg(test)]
@@ -87,49 +88,126 @@ fn slot(kind: ObjectKind) -> usize {
     }
 }
 
+// Intern forward references while the inventory authenticates each pack.
+// Each tree edge then costs four bytes, including repeated subtrees.
+#[derive(Default)]
+pub(crate) struct Inventory {
+    ids: HashMap<crate::ObjectId, u32>,
+    rows: Vec<Option<(ObjectKind, std::ops::Range<usize>)>>,
+    edges: Vec<u32>,
+}
+
+impl Inventory {
+    fn intern(&mut self, id: Oid) -> Option<u32> {
+        if let Some(&i) = self.ids.get(&id.into()) {
+            return Some(i);
+        }
+        if self.rows.len() == MAX_OBJECTS {
+            return None;
+        }
+        let row = self.rows.len() as u32;
+        self.rows.push(None);
+        self.ids.insert(id.into(), row);
+        Some(row)
+    }
+
+    pub(crate) fn record(&mut self, id: Oid, object: &super::odb::Object) -> Option<()> {
+        let row = self.intern(id)? as usize;
+        if self.rows[row].is_some() {
+            return Some(());
+        }
+        let start = self.edges.len();
+        let children = crate::transport::object_links(id.kind(), object).ok()?;
+        if children.len() > MAX_EDGES - start {
+            return None;
+        }
+        for (child, _) in children {
+            let target = self.intern(child)?;
+            self.edges.push(target);
+        }
+        self.rows[row] = Some((object.kind, start..self.edges.len()));
+        Some(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Known<'a> {
+    Reachable(&'a ObjectLinks),
+    Packed(&'a Inventory),
+}
+
 pub(crate) fn encode(
     db: &ObjectDatabase,
     checksum: Oid,
     layout: &Layout,
     roots: &[Oid],
     midx: bool,
-    known: Option<&ObjectLinks>,
+    known: Option<Known<'_>>,
 ) -> Result<Option<Vec<u8>>, crate::Error> {
     let count = layout.ids.len();
     if count > MAX_OBJECTS {
         return Err(Error::Limit("bitmap object count").into());
     }
     let mut types = std::array::from_fn::<_, 4, _>(|_| Bits::new(count));
-    let mut graph = Vec::with_capacity(count);
     let inverse = layout.inverse();
     let mut read = ReadSession::new(db);
-    let mut edges = 0;
+    let mut edges = Vec::<u32>::new();
+    let mut starts = Vec::with_capacity(count + 1);
+    let mut incoming = vec![0u32; count];
+    let mut remap = Vec::new();
+    if let Some(Known::Packed(cache)) = known {
+        remap.resize(cache.rows.len(), u32::MAX);
+        for (row, id) in layout.ids.iter().enumerate() {
+            if let Some(&slot) = cache.ids.get(&(*id).into()) {
+                remap[slot as usize] = row as u32;
+            }
+        }
+    }
     for (row, &id) in layout.ids.iter().enumerate() {
+        starts.push(edges.len());
         let loaded;
-        let (kind, children) = if let Some(entry) = known.and_then(|known| known.get(&id)) {
-            (entry.0, entry.1.as_slice())
-        } else {
-            let object = read.read(id)?;
-            loaded = crate::transport::object_links(checksum.kind(), &object)
-                .map_err(|err| crate::Error::Other(Box::new(err)))?;
-            (object.kind, loaded.as_slice())
+        let (kind, children) = match known {
+            Some(Known::Packed(cache))
+                if let Some(&cached) = cache.ids.get(&id.into())
+                    && let Some((kind, range)) = &cache.rows[cached as usize] =>
+            {
+                if range.len() > MAX_EDGES - edges.len() {
+                    return Err(Error::Limit("bitmap graph edges").into());
+                }
+                for &child in &cache.edges[range.clone()] {
+                    let target = remap[child as usize];
+                    if target == u32::MAX {
+                        return Ok(None);
+                    }
+                    incoming[target as usize] += 1;
+                    edges.push(target);
+                }
+                types[slot(*kind)].set(inverse[row]);
+                continue;
+            }
+            Some(Known::Reachable(cache)) if let Some(entry) = cache.get(&id) => {
+                (entry.0, entry.1.as_slice())
+            }
+            _ => {
+                let object = read.read(id)?;
+                loaded = crate::transport::object_links(checksum.kind(), &object)
+                    .map_err(|err| crate::Error::Other(Box::new(err)))?;
+                (object.kind, loaded.as_slice())
+            }
         };
         types[slot(kind)].set(inverse[row]);
-        let mut links = Vec::new();
+        if children.len() > MAX_EDGES - edges.len() {
+            return Err(Error::Limit("bitmap graph edges").into());
+        }
         for (child, _) in children {
             let Ok(index) = layout.ids.binary_search(child) else {
-                // A bitmap declares full closure. Shallow or incomplete packs
-                // therefore cannot publish a bitmap.
                 return Ok(None);
             };
-            edges += 1;
-            if edges > MAX_EDGES {
-                return Err(Error::Limit("bitmap graph edges").into());
-            }
-            links.push(index);
+            incoming[index] += 1;
+            edges.push(index as u32);
         }
-        graph.push(links);
     }
+    starts.push(edges.len());
     let mut selected = BTreeSet::new();
     for root in roots {
         let (commit, _) = read.peel(*root, None)?;
@@ -154,15 +232,33 @@ pub(crate) fn encode(
     for bits in &types {
         bits.encode(&mut out);
     }
+    // Propagate all selected tips through the DAG in a single pass.
+    let mut masks = vec![0u32; count];
+    for (bit, &row) in selected.iter().enumerate() {
+        masks[row] = 1 << bit;
+    }
+    let mut pending: Vec<_> = (0..count).filter(|&i| incoming[i] == 0).collect();
+    let mut visited = 0;
+    while let Some(row) = pending.pop() {
+        visited += 1;
+        for &target in &edges[starts[row]..starts[row + 1]] {
+            let target = target as usize;
+            masks[target] |= masks[row];
+            incoming[target] -= 1;
+            if incoming[target] == 0 {
+                pending.push(target);
+            }
+        }
+    }
+    if visited != count {
+        return Err(Error::Malformed("cyclic bitmap graph").into());
+    }
     let mut previous: Option<Bits> = None;
-    for row in selected {
-        let mut pending = vec![row];
+    for (bit, row) in selected.into_iter().enumerate() {
         let mut reached = Bits::new(count);
-        while let Some(row) = pending.pop() {
-            let position = inverse[row];
-            if !reached.has(position) {
-                reached.set(position);
-                pending.extend(&graph[row]);
+        for (i, &mask) in masks.iter().enumerate() {
+            if mask & (1 << bit) != 0 {
+                reached.set(inverse[i]);
             }
         }
         let mut full = Vec::new();
@@ -192,6 +288,9 @@ pub(crate) fn encode(
 
 /// The reader's file budget includes the optional name hashes and trailer.
 pub(super) fn finish(mut out: Vec<u8>, hash: HashKind, names: usize) -> Result<Vec<u8>, Error> {
+    if names > MAX_OBJECTS {
+        return Err(Error::Limit("bitmap file size"));
+    }
     let body = out.len() + names * 4;
     if body + hash.byte_len() > MAX_BITMAP {
         return Err(Error::Limit("bitmap file size"));
@@ -642,6 +741,19 @@ pub(crate) fn objects(
     })
 }
 
+pub(crate) fn read(dir: &Anchor, name: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    super::pack::read_metadata(dir, name, MAX_BITMAP, |header, len| {
+        let entries = word(header, 8)? as usize;
+        if &header[..6] != b"BITM\0\x01"
+            || entries > MAX_OBJECTS
+            || entries > (len as usize - 12) / 26
+        {
+            return Err(Error::Malformed("bitmap header"));
+        }
+        Ok(())
+    })
+}
+
 /// Parse and checksum every bitmap a reader could use: each pack bitmap with
 /// its pack and index, and the MIDX bitmap named by the current MIDX.
 pub(crate) fn verify_all(objects: &Anchor, kind: HashKind) -> Result<usize, Error> {
@@ -650,12 +762,12 @@ pub(crate) fn verify_all(objects: &Anchor, kind: HashKind) -> Result<usize, Erro
     };
     let BitmapFiles { pack, names } = files;
     let mut checked = 0;
-    let midx_name = match read_optional(&pack, b"multi-pack-index", PACK_INDEX_LIMIT)? {
+    let midx_name = match super::midx::read(&pack, b"multi-pack-index", kind, PACK_INDEX_LIMIT)? {
         Some(midx) => {
             let trailer = verify_index(kind, &midx)?.len();
             let id = Oid::from_bytes(kind, &midx[trailer..])?;
             let name = format!("multi-pack-index-{}.bitmap", crate::ObjectId::from(id));
-            if let Some(bytes) = read_optional(&pack, name.as_bytes(), MAX_BITMAP)? {
+            if let Some(bytes) = read(&pack, name.as_bytes())? {
                 let midx = Midx::parse(kind, midx, 96)?;
                 let layout = midx
                     .bitmap_layout(kind, &pack, id)?
@@ -679,11 +791,13 @@ pub(crate) fn verify_all(objects: &Anchor, kind: HashKind) -> Result<usize, Erro
         };
         let id = super::oid_from_hex(kind, hex)?;
         let stem = &name[..name.len() - 7];
-        let Some(index) = read_optional(&pack, &[stem, b".idx"].concat(), PACK_INDEX_LIMIT)? else {
+        let Some(index) =
+            super::pack::read_index(&pack, &[stem, b".idx"].concat(), kind, PACK_INDEX_LIMIT)?
+        else {
             continue;
         };
-        let bytes = read_optional(&pack, &name, MAX_BITMAP)?
-            .ok_or(Error::Malformed("bitmap changed during verification"))?;
+        let bytes =
+            read(&pack, &name)?.ok_or(Error::Malformed("bitmap changed during verification"))?;
         let index = Index::parse(kind, index)?;
         if index.pack_hash() != id {
             return Err(Error::Checksum("bitmap pack index"));
@@ -727,11 +841,11 @@ impl BitmapFiles {
         query: Query,
     ) -> Result<Option<Answer>, Error> {
         let Self { pack, names } = self;
-        if let Some(midx) = read_optional(&pack, b"multi-pack-index", PACK_INDEX_LIMIT)? {
+        if let Some(midx) = super::midx::read(&pack, b"multi-pack-index", kind, PACK_INDEX_LIMIT)? {
             let trailer = verify_index(kind, &midx)?.len();
             let id = Oid::from_bytes(kind, &midx[trailer..])?;
             let name = format!("multi-pack-index-{}.bitmap", crate::ObjectId::from(id));
-            if let Some(bytes) = read_optional(&pack, name.as_bytes(), MAX_BITMAP)? {
+            if let Some(bytes) = read(&pack, name.as_bytes())? {
                 let midx = Midx::parse(kind, midx, 96)?;
                 {
                     let layout = midx
@@ -784,11 +898,12 @@ impl BitmapFiles {
             {
                 continue;
             }
-            let Some(index) = read_optional(&pack, &[stem, b".idx"].concat(), PACK_INDEX_LIMIT)?
+            let Some(index) =
+                super::pack::read_index(&pack, &[stem, b".idx"].concat(), kind, PACK_INDEX_LIMIT)?
             else {
                 continue;
             };
-            let Some(bytes) = read_optional(&pack, &name, MAX_BITMAP)? else {
+            let Some(bytes) = read(&pack, &name)? else {
                 continue;
             };
             let index = Index::parse(kind, index)?;

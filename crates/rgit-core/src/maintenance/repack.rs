@@ -18,7 +18,7 @@ use crate::{
 };
 
 use super::{
-    MAX_METADATA, MAX_OBJECTS, Storage, changed, check_file, loose_path,
+    MAX_OBJECTS, Storage, changed, check_file, loose_path,
     pack_plumbing::{
         filter_cruft_by_expiration, mtime_u32, parse_cruft_expiration, publish_sidecar_at,
         write_rev_index_configured,
@@ -132,24 +132,11 @@ impl Repository {
         }
         repack_policy(&storage, !options.all && !options.write_midx)?;
         storage.deletion_policy(options.delete)?;
-        // Reuse edges from the authenticated inventory. Bound the optional
-        // cache independently of pack size. A miss (including a parse
-        // failure) follows the normal bitmap read and error path.
-        let mut known = bitmap::ObjectLinks::new();
-        let mut edges_left = 1_048_576;
+        // A missing or unparseable cache entry takes the ordinary checked read path.
+        let mut known = bitmap::Inventory::default();
         let input = Inputs::read_visiting(&storage, |id, object| {
-            if !options.write_bitmap || known.len() >= 524_288 || known.contains_key(&id) {
-                return;
-            }
-            if object.kind == crate::store::ObjectKind::Blob {
-                known.insert(id, (object.kind, Vec::new()));
-            } else if edges_left != 0
-                && object.data.len() <= 1024 * 1024
-                && let Ok(links) = crate::transport::object_links(id.kind(), object)
-                && links.len() <= edges_left
-            {
-                edges_left -= links.len();
-                known.insert(id, (object.kind, links));
+            if options.write_bitmap {
+                let _ = known.record(id, object);
             }
         })?;
         let mut selected: BTreeSet<_> = input
@@ -206,7 +193,7 @@ impl Repository {
             options,
             &selected,
             PackStrategy {
-                known_links: Some(&known),
+                known_links: Some(bitmap::Known::Packed(&known)),
                 ..Default::default()
             },
             |_| options.delete,
@@ -259,7 +246,7 @@ impl Repository {
             &reachable_ids,
             cutoff,
             PackStrategy {
-                known_links: Some(&reachable.links),
+                known_links: Some(crate::store::bitmap::Known::Reachable(&reachable.links)),
                 ..Default::default()
             },
             false,
@@ -273,7 +260,7 @@ pub(super) struct PackStrategy<'a> {
     pub keep: Option<&'a [u8]>,
     pub retire_only: Option<&'a BTreeSet<Vec<u8>>>,
     pub prefer_largest: bool,
-    pub known_links: Option<&'a bitmap::ObjectLinks>,
+    pub known_links: Option<bitmap::Known<'a>>,
 }
 
 pub(super) struct Inputs<'a> {
@@ -337,7 +324,7 @@ impl<'a> Inputs<'a> {
         let mut midx = None;
         if storage.objects.lstat(b"pack")?.is_some() {
             let pack = storage.objects.sub(b"pack")?;
-            midx = crate::store::read_optional(&pack, MIDX, PACK_INDEX_LIMIT)?;
+            midx = midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)?;
             let rebuilt: BTreeSet<_> = reader.rebuilt_indexes().collect();
             for index in packs.keys() {
                 for ext in [
@@ -406,7 +393,7 @@ impl<'a> Inputs<'a> {
         }
         let pack = storage.objects.sub(b"pack")?;
         let mut midx_lock = LockFile::acquire_at(&pack, MIDX)?;
-        if crate::store::read_optional(&pack, MIDX, PACK_INDEX_LIMIT)? != self.midx {
+        if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
             return Err(changed("multi-pack-index"));
         }
         self.confirm_packs(&pack)?;
@@ -476,7 +463,7 @@ impl<'a> Inputs<'a> {
         }
         let mut bitmap = None;
         let midx = if options.write_midx || self.midx.is_some() {
-            let mut bytes = midx::encode(storage.hash, &final_packs)?;
+            let bytes;
             let preferred = if strategy.prefer_largest {
                 final_packs
                     .iter()
@@ -505,6 +492,8 @@ impl<'a> Inputs<'a> {
                     let name = format!("multi-pack-index-{}.bitmap", ObjectId::from(id));
                     bitmap = Some((name.into_bytes(), data));
                 }
+            } else {
+                bytes = midx::encode(storage.hash, &final_packs)?;
             }
             Some(bytes)
         } else {
@@ -529,7 +518,7 @@ impl<'a> Inputs<'a> {
         };
         let mut bitmap_lock = if let Some((name, bytes)) = &bitmap {
             let mut lock = LockFile::acquire_at(&pack, name)?;
-            let old = crate::store::read_optional(&pack, name, MAX_METADATA)?;
+            let old = bitmap::read(&pack, name)?;
             lock.write_all(bytes)?;
             lock.sync_content()?;
             Some((lock, old))
@@ -559,7 +548,9 @@ impl<'a> Inputs<'a> {
                 .reader
                 .verified_single_pack(name)
                 .ok_or_else(|| changed("retained pack index"))?;
-            if crate::store::read_optional(&pack, name, PACK_INDEX_LIMIT)?.as_deref() != Some(index)
+            if crate::store::pack::read_index(&pack, name, storage.hash, PACK_INDEX_LIMIT)?
+                .as_deref()
+                != Some(index)
             {
                 return Err(changed("retained pack index"));
             }
@@ -573,13 +564,13 @@ impl<'a> Inputs<'a> {
             && let Some((name, _)) = &bitmap
         {
             failpoint("maintenance.before-bitmap")?;
-            if crate::store::read_optional(&pack, name, MAX_METADATA)? != old {
+            if bitmap::read(&pack, name)? != old {
                 return Err(changed("bitmap index"));
             }
             lock.publish_replacing_readonly()?;
         }
         failpoint("maintenance.before-midx")?;
-        if crate::store::read_optional(&pack, MIDX, PACK_INDEX_LIMIT)? != self.midx {
+        if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
             return Err(changed("multi-pack-index"));
         }
         let _midx_guard = if let Some(bytes) = &midx {
@@ -588,8 +579,7 @@ impl<'a> Inputs<'a> {
                 // C Git can also take this lock. Reacquire and validate the
                 // new contents before unlinking any packs it might index.
                 let guard = LockFile::acquire_at(&pack, MIDX)?;
-                if crate::store::read_optional(&pack, MIDX, PACK_INDEX_LIMIT)?.as_ref()
-                    != Some(bytes)
+                if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)?.as_ref() != Some(bytes)
                 {
                     return Err(changed("multi-pack-index"));
                 }
@@ -749,7 +739,7 @@ impl<'a> Inputs<'a> {
         }
         let pack = storage.objects.sub(b"pack")?;
         let mut midx_lock = LockFile::acquire_at(&pack, MIDX)?;
-        if crate::store::read_optional(&pack, MIDX, PACK_INDEX_LIMIT)? != self.midx {
+        if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
             return Err(changed("multi-pack-index"));
         }
         self.confirm_packs(&pack)?;
@@ -871,7 +861,7 @@ impl<'a> Inputs<'a> {
 
         let mut bitmap_lock = if let Some((name, bytes)) = &bitmap {
             let mut lock = LockFile::acquire_at(&pack, name)?;
-            let old = crate::store::read_optional(&pack, name, MAX_METADATA)?;
+            let old = bitmap::read(&pack, name)?;
             lock.write_all(bytes)?;
             lock.sync_content()?;
             Some((lock, old))
@@ -904,21 +894,20 @@ impl<'a> Inputs<'a> {
             && let Some((name, _)) = &bitmap
         {
             failpoint("maintenance.before-bitmap")?;
-            if crate::store::read_optional(&pack, name, MAX_METADATA)? != old {
+            if bitmap::read(&pack, name)? != old {
                 return Err(changed("bitmap index"));
             }
             lock.publish_replacing_readonly()?;
         }
         failpoint("maintenance.before-midx")?;
-        if crate::store::read_optional(&pack, MIDX, PACK_INDEX_LIMIT)? != self.midx {
+        if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
             return Err(changed("multi-pack-index"));
         }
         let _midx_guard = if let Some(bytes) = &midx {
             midx_lock.publish_synced()?;
             if options.delete {
                 let guard = LockFile::acquire_at(&pack, MIDX)?;
-                if crate::store::read_optional(&pack, MIDX, PACK_INDEX_LIMIT)?.as_ref()
-                    != Some(bytes)
+                if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)?.as_ref() != Some(bytes)
                 {
                     return Err(changed("multi-pack-index"));
                 }
@@ -1241,9 +1230,6 @@ impl<'a> StagedPack<'a> {
         }
         failpoint("maintenance.temp-pack-synced")?;
         let index = encode_index(hash, &entries)?;
-        if index.len() > 32 * 1024 * 1024 {
-            return Err(crate::store::Error::Limit("pack index size").into());
-        }
         let reverse = write_rev
             .then(|| crate::store::pack::encode_reverse(hash, &entries))
             .transpose()?;
@@ -1274,7 +1260,8 @@ impl<'a> StagedPack<'a> {
         let old_pack = dir.lstat(&pack)?;
         if let Some(old) = old {
             return if old_pack.is_some()
-                && crate::store::read_optional(dir, &idx, PACK_INDEX_LIMIT)?.as_ref()
+                && crate::store::pack::read_index(dir, &idx, self.hash.kind(), PACK_INDEX_LIMIT)?
+                    .as_ref()
                     == Some(&self.index)
                 && matches!(old.kind, Kind::File { .. })
             {

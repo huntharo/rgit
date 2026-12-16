@@ -229,6 +229,17 @@ impl TreeChanges {
         })
     }
 
+    pub(crate) fn read_tree(&mut self, id: ObjectId) -> Result<Vec<u8>, Error> {
+        let (kind, data) = self.objects.read(id)?;
+        if kind != ObjectKind::Tree {
+            return Err(Error::UnexpectedKind {
+                expected: ObjectKind::Tree,
+                actual: kind,
+            });
+        }
+        Ok(data)
+    }
+
     /// Compare trees by object ID, walking only unequal directory pairs.
     pub(crate) fn between(
         &mut self,
@@ -296,13 +307,7 @@ impl TreeChanges {
             let mut rows = BTreeMap::new();
             for (slot, id) in [before, after].into_iter().enumerate() {
                 let Some(id) = id else { continue };
-                let (kind, data) = self.objects.read(id)?;
-                if kind != ObjectKind::Tree {
-                    return Err(Error::UnexpectedKind {
-                        expected: ObjectKind::Tree,
-                        actual: kind,
-                    });
-                }
+                let data = self.read_tree(id)?;
                 let entries = decode_tree(&data, hash)?;
                 self.tree_rows = self.tree_rows.saturating_add(entries.len());
                 if self.tree_rows > 16_000_000 {

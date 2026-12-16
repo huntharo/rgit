@@ -15,7 +15,7 @@ pub(in crate::store) struct PointIndex {
     file: File,
     fanout: [usize; 257],
     pub(in crate::store) pack_hash: Oid,
-    large: usize,
+    large_rows: usize,
     pages: Vec<(usize, Vec<u8>)>,
     #[cfg(test)]
     page_reads: usize,
@@ -36,9 +36,7 @@ impl PointIndex {
         *budget -= len;
         let mut header = [0; START];
         file_read_exact_at(&mut file, &mut header, 0)?;
-        if &header[..8] != b"\xfftOc\0\0\0\x02" {
-            return Err(Error::Unsupported("pack index format other than v2"));
-        }
+        let (_, large_rows) = super::index_layout(&header, hash, meta.len)?;
         let mut fanout = [0; 257];
         for i in 0..256 {
             fanout[i + 1] = word(&header, 8 + i * 4)? as usize;
@@ -47,15 +45,6 @@ impl PointIndex {
             }
         }
         let width = hash.byte_len();
-        let count = fanout[256];
-        let min = START as u64 + (width + 8) as u64 * count as u64 + (2 * width) as u64;
-        let large = meta
-            .len
-            .checked_sub(min)
-            .ok_or(Error::Malformed("short pack index"))? as usize;
-        if !large.is_multiple_of(8) || large / 8 > count {
-            return Err(Error::Malformed("pack index large offsets"));
-        }
         let mut trailer = [0; 32];
         file_read_exact_at(&mut file, &mut trailer[..width], (len - 2 * width) as u64)?;
         let pack_hash = Oid::from_bytes(hash, &trailer[..width])?;
@@ -70,7 +59,7 @@ impl PointIndex {
             file,
             fanout,
             pack_hash,
-            large,
+            large_rows,
             pages: Vec::new(),
             #[cfg(test)]
             page_reads: 0,
@@ -248,11 +237,11 @@ impl PointIndex {
             u64::from(value)
         } else {
             let pos = (value & !LARGE) as usize;
-            if pos >= self.large / 8 {
+            if pos >= self.large_rows {
                 return Err(Error::Malformed("pack index large offset index"));
             }
             let at = start + self.count() * 4;
-            wide(self.record(at, self.large / 8, 8, pos)?, 0)?
+            wide(self.record(at, self.large_rows, 8, pos)?, 0)?
         };
         if offset < PACK_HEADER {
             return Err(Error::Malformed("pack index offset"));
@@ -267,6 +256,42 @@ impl PointIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_large_index_checks_lengths_before_reading_tables()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let dir = tempfile::tempdir()?;
+            let anchor = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
+            let width = hash.byte_len();
+            let name = format!("pack-{}.idx", "00".repeat(width));
+            let count = 2_500_000u32;
+            let size = START + count as usize * (width + 8) + 2 * width;
+            let mut file = File::create(dir.path().join(&name))?;
+            file.write_all(b"\xfftOc\0\0\0\x02")?;
+            file.write_all(&[0; FANOUT_SIZE - 4])?;
+            file.write_all(&count.to_be_bytes())?;
+            file.set_len(size as u64)?;
+            let mut budget = size;
+            // Only check the layout. The sparse body is not an authenticated
+            // object table and must never be used for a full inventory.
+            let index = PointIndex::open(&anchor, name.as_bytes(), hash, &mut budget)?;
+            assert_eq!(index.count(), count as usize);
+            assert_eq!(index.page_reads, 0);
+            assert_eq!(budget, 0);
+            drop(index);
+            file.set_len(size as u64 - 1)?;
+            assert!(matches!(
+                crate::store::pack::read_index(&anchor, name.as_bytes(), hash, size),
+                Err(Error::Malformed("pack index length"))
+            ));
+            assert!(crate::store::midx::read(&anchor, name.as_bytes(), hash, size).is_err());
+            assert!(crate::store::bitmap::read(&anchor, name.as_bytes()).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn repeated_point_queries_reuse_oid_crc_and_large_offset_pages()

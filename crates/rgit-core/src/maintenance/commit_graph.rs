@@ -106,10 +106,21 @@ fn reachable(
 ) -> Result<BTreeMap<Oid, Commit>, Error> {
     let mut read = ReadSession::new(&storage.db);
     let mut pending = Vec::new();
-    for (id, expected) in storage.refs()? {
-        let (id, object) = read.peel(id, None)?;
+    let mut peeled = BTreeMap::new();
+    for (tip, expected) in storage.refs()? {
+        if let Some(&kind) = peeled.get(&tip) {
+            expect_kind(expected, kind)?;
+            continue;
+        }
+        let (id, object) = read.peel(tip, None)?;
         expect_kind(expected, object.kind)?;
+        peeled.insert(tip, object.kind);
         if object.kind == ObjectKind::Commit {
+            if known.position(id).is_none() {
+                cached
+                    .entry(id)
+                    .or_insert_with(|| decode_commit(id, &object));
+            }
             pending.push(id);
         }
     }

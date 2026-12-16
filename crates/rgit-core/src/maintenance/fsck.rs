@@ -352,32 +352,36 @@ impl Repository {
         let mut pack_gitmodules = BTreeSet::new();
         let mut pack_commits = DecodedCommits::new();
         let mut pack_edges = 0usize;
-        let packs = match reader.pack_inventory_try_visiting(verify_packs, |id, object| {
-            let key = ObjectId::from(id);
-            // Loose objects shadow packed copies; leave them for the main walk.
-            if loose.contains_key(&id) || pack_scan.kinds.contains_key(&key) {
-                return Ok(());
-            }
-            if loose.len() + pack_scan.kinds.len() >= MAX_OBJECTS {
-                return Err(store::Error::Limit("fsck object count").into());
-            }
-            if let Some(links) = inspect_object(
-                id,
-                object,
-                storage.hash,
-                options,
-                &shallow,
-                retain_commits,
-                &mut pack_scan,
-                &mut pack_gitmodules,
-                &mut pack_commits,
-                &mut pack_edges,
-                &mut pack_report,
-            )? {
-                pack_scan.links.insert(key, links);
-            }
-            Ok::<(), Error>(())
-        }) {
+        let packs = match reader.pack_inventory_try_visiting(
+            verify_packs,
+            !options.verbose,
+            |id, object| {
+                let key = ObjectId::from(id);
+                // Loose objects shadow packed copies; leave them for the main walk.
+                if loose.contains_key(&id) || pack_scan.kinds.contains_key(&key) {
+                    return Ok(());
+                }
+                if loose.len() + pack_scan.kinds.len() >= MAX_OBJECTS {
+                    return Err(store::Error::Limit("fsck object count").into());
+                }
+                if let Some(links) = inspect_object(
+                    id,
+                    object,
+                    storage.hash,
+                    options,
+                    &shallow,
+                    retain_commits,
+                    &mut pack_scan,
+                    &mut pack_gitmodules,
+                    &mut pack_commits,
+                    &mut pack_edges,
+                    &mut pack_report,
+                )? {
+                    pack_scan.links.insert(key, links);
+                }
+                Ok::<(), Error>(())
+            },
+        ) {
             Ok(packs) => packs,
             Err(Err(limit_error)) => return Err(limit_error),
             Err(Ok(error)) => {
@@ -519,8 +523,11 @@ impl Repository {
                 for links in scan.links.values() {
                     for &(target, kind) in links {
                         let target_key = ObjectId::from(target);
-                        parents.insert(target_key);
-                        if let Some(&actual) = scan.kinds.get(&target_key) {
+                        let actual = scan.kinds.get(&target_key);
+                        if options.dangling || options.lost_found || actual.is_none() {
+                            parents.insert(target_key);
+                        }
+                        if let Some(&actual) = actual {
                             if let Err(error) = expect_kind(Some(kind), actual) {
                                 report.error(2, error);
                             }
@@ -647,13 +654,19 @@ impl Repository {
         // Reachability from the selected roots over the scanned links. As
         // in C Git, a missing object reports one broken link: the first edge
         // that reaches it, and none when it is itself a root.
-        let mut reachable: HashSet<ObjectId> = HashSet::with_capacity(scan.kinds.len());
+        // Kind and connectivity checks above already visited every edge.
+        // Only traverse them again for missing or reachability-based reports.
+        let need_reach = !absent.is_empty() || options.root || options.tags || options.unreachable;
+        let mut reachable: HashSet<ObjectId> = HashSet::new();
         let mut promised: HashSet<ObjectId> = HashSet::new();
         let mut pending = VecDeque::new();
-        for &(id, _) in &roots {
-            let key = ObjectId::from(id);
-            if reachable.insert(key) {
-                pending.push_back(key);
+        if need_reach {
+            reachable.reserve(scan.kinds.len());
+            for &(id, _) in &roots {
+                let key = ObjectId::from(id);
+                if reachable.insert(key) {
+                    pending.push_back(key);
+                }
             }
         }
         while let Some(key) = pending.pop_front() {
@@ -736,7 +749,7 @@ impl Repository {
         let mut dangling: Vec<_> = scan
             .kinds
             .iter()
-            .filter(|(id, _)| !parents.contains(id))
+            .filter(|(id, _)| (options.dangling || options.lost_found) && !parents.contains(id))
             .map(|(&id, &kind)| (kind, id.oid()))
             .collect();
         dangling.sort_unstable_by_key(|&(_, id)| id);

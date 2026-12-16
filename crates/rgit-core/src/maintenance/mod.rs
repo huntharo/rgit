@@ -507,7 +507,7 @@ fn publish(
     pause: &'static str,
 ) -> Result<(), Error> {
     let mut lock = LockFile::acquire_at(anchor, path)?;
-    if read_optional(anchor, path, MAX_METADATA)?.as_deref() != old {
+    if read_optional(anchor, path, crate::store::commit_graph::MAX_FILE)?.as_deref() != old {
         return Err(changed(&String::from_utf8_lossy(path)));
     }
     lock.write_all(data)?;

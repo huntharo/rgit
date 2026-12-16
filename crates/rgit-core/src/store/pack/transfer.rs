@@ -403,13 +403,20 @@ pub(crate) fn encode_index_with_limit(
     limit: Option<u32>,
 ) -> Result<Vec<u8>, Error> {
     let hash = pack_hash.kind();
-    let mut index = b"\xfftOc\0\0\0\x02".to_vec();
-    let oids = entries
-        .keys()
-        .flat_map(|oid| oid.as_bytes().iter().copied())
-        .collect::<Vec<_>>();
-    index.extend_from_slice(&rgit_kernel::commit_graph::fanout(&oids, hash.byte_len())?);
-    index.extend_from_slice(&oids);
+    let cutoff = limit.unwrap_or(super::LARGE - 1).min(super::LARGE - 1);
+    let large = entries
+        .values()
+        .filter(|&&(offset, _)| offset > u64::from(cutoff))
+        .count();
+    let mut index = Vec::with_capacity(super::index_size(hash, entries.len(), large)?);
+    index.extend_from_slice(b"\xfftOc\0\0\0\x02");
+    let start = 8 + super::FANOUT_SIZE;
+    index.resize(start, 0);
+    for id in entries.keys() {
+        index.extend_from_slice(id.as_bytes());
+    }
+    let fanout = rgit_kernel::commit_graph::fanout(&index[start..], hash.byte_len())?;
+    index[8..start].copy_from_slice(&fanout);
     for &(_, crc) in entries.values() {
         index.extend_from_slice(&crc.to_be_bytes());
     }

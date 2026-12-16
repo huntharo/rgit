@@ -16,10 +16,12 @@ use super::{
 };
 
 pub(super) const OBJECT_LIMIT: usize = 64 * 1024 * 1024;
-pub(crate) const PACK_INDEX_LIMIT: usize = 512 * 1024 * 1024;
+// The largest supported MIDX has a SHA-256 OID, pack/offset pair,
+// large offset and reverse row per object, plus names and chunk tables.
+pub(crate) const PACK_INDEX_LIMIT: usize = pack::MAX_PACK_OBJECTS * (32 + 8 + 8 + 4) + 1024 * 1024;
 const INDEX_BUDGET: usize = 2048 * 1024 * 1024;
 const DELTA_BUDGET: usize = 64 * 1024 * 1024;
-const PACK_LIMIT: usize = 96;
+pub(super) const PACK_LIMIT: usize = 96;
 enum CopyChecks<'a, E> {
     Inventory,
     Outgoing(&'a mut dyn FnMut(Oid, &Object) -> Result<(), E>),
@@ -660,10 +662,13 @@ impl ObjectDatabase {
         if meta.len > max_bytes {
             return Ok(None);
         }
-        Ok(
-            read_optional(&catalog.pack_dir, &slot.idx_name, PACK_INDEX_LIMIT)?
-                .map(|index| (file, index)),
-        )
+        Ok(pack::read_index(
+            &catalog.pack_dir,
+            &slot.idx_name,
+            catalog.hash,
+            PACK_INDEX_LIMIT,
+        )?
+        .map(|index| (file, index)))
     }
 }
 
@@ -1647,11 +1652,12 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     pub(crate) fn pack_inventory_try_visiting<E: Send>(
         &mut self,
         verify: bool,
+        parallel: bool,
         mut visit: impl FnMut(Oid, &Object) -> Result<(), E> + Send,
     ) -> Result<PackInventory, Result<Error, E>> {
         let mut callback_err: Option<E> = None;
         let result = self.with_catalog(|db, catalog| {
-            Self::inventory(db, catalog, verify, false, |id, object| {
+            Self::inventory(db, catalog, verify, parallel, |id, object| {
                 if let Err(err) = visit(id, object) {
                     callback_err = Some(err);
                     return Err(Error::Limit("inventory visit aborted"));
@@ -1845,7 +1851,76 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         {
             return Err(Error::Malformed("pack catalog was not verified").into());
         }
+        if let Some(Some(catalog)) = &mut self.catalog
+            && self.db.borrow().replacements.is_empty()
+            && selected.len() >= 4096
+            && catalog
+                .slots
+                .iter()
+                .map(|slot| slot.index.as_ref().map_or(0, |i| i.object_count()))
+                .sum::<usize>()
+                <= selected.len() * 2
+        {
+            return Self::reuse_dense(catalog, selected, writer);
+        }
         self.copy_selected::<_, crate::Error>(selected, writer, true, CopyChecks::Inventory)
+    }
+
+    // Visit the same verified indexes in physical order. Translate each
+    // selected OID once to an output row. Duplicate records, forward references
+    // and bases outside the selection may be skipped here. The caller encodes
+    // every remaining ID from a verified read before publishing the pack.
+    fn reuse_dense<W: std::io::Write>(
+        catalog: &mut Catalog,
+        selected: &BTreeSet<Oid>,
+        writer: &mut pack::write::PackWriter<W>,
+    ) -> Result<BTreeSet<Oid>, crate::Error> {
+        let positions: HashMap<crate::ObjectId, _> = selected
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id.into(), i))
+            .collect();
+        let mut rows = vec![None; selected.len()];
+        let mut compressed = Vec::new();
+        for slot in 0..catalog.slots.len() {
+            let index = catalog.slots[slot]
+                .index
+                .clone()
+                .ok_or(Error::Malformed("missing verified index"))?;
+            let pack = catalog.open_pack(slot).map_err(Error::from)?;
+            pack.verify()?;
+            for entry in index.entries_in_pack_order() {
+                let entry = entry?;
+                let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
+                let Some(&row) = positions.get(&id.into()) else {
+                    continue;
+                };
+                if rows[row].is_some() {
+                    continue;
+                }
+                let record = pack.read_compressed(entry, &mut compressed)?;
+                let base = match record.kind {
+                    pack::Kind::Object(_) => None,
+                    pack::Kind::Offset(offset) => index.at(offset)?.oid,
+                    pack::Kind::Reference(id) => Some(id),
+                }
+                .and_then(|base| {
+                    let &i = positions.get(&base.into())?;
+                    let (offset, _, depth) = rows[i]?;
+                    Some((base, offset, depth))
+                });
+                rows[row] = writer.emit_reused(&record, base)?;
+            }
+        }
+        drop(positions);
+        let reused = selected
+            .iter()
+            .zip(rows)
+            .filter_map(|(&id, row)| row.map(|(offset, crc, _)| (id, (offset, crc))))
+            .collect::<BTreeMap<_, _>>();
+        let ids = reused.keys().copied().collect();
+        writer.install_reused(reused);
+        Ok(ids)
     }
 
     /// Plan in physical order before emitting anything, so a disappearing
@@ -2158,7 +2233,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if !cfg!(unix) || count < 4096 {
             return Ok(false);
         }
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+        let cap = if !transfer && count >= 100_000 { 12 } else { 6 };
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(cap));
         if workers < 2 {
             return Ok(false);
         }
@@ -2300,7 +2376,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         expected: Oid,
         inspect: impl Fn(Oid, &Object) -> Result<(), E> + Sync,
     ) -> Result<(), E> {
-        let raw = read_optional(anchor, index_name, PACK_INDEX_LIMIT)?
+        let raw = pack::read_index(anchor, index_name, hash, PACK_INDEX_LIMIT)?
             .ok_or(Error::Malformed("missing cloned index"))?;
         let index = Arc::new(Index::parse(hash, raw)?);
         if index.pack_hash() != expected {
@@ -2704,7 +2780,7 @@ impl Catalog {
                     b".midx",
                 ]
                 .concat();
-                let data = read_optional(&pack_dir, &name, remaining)?
+                let data = super::midx::read(&pack_dir, &name, hash, remaining)?
                     .ok_or(Error::Malformed("missing multi-pack-index layer"))?;
                 if !data.ends_with(expected.as_bytes()) {
                     return Err(Error::Checksum("multi-pack-index chain"));
@@ -2715,7 +2791,8 @@ impl Catalog {
                 midx.push(layer);
             }
         } else if use_midx
-            && let Some(bytes) = read_optional(&pack_dir, b"multi-pack-index", PACK_INDEX_LIMIT)?
+            && let Some(bytes) =
+                super::midx::read(&pack_dir, b"multi-pack-index", hash, PACK_INDEX_LIMIT)?
         {
             midx.push(Midx::parse(hash, bytes, PACK_LIMIT)?);
         }
@@ -2788,9 +2865,10 @@ impl Catalog {
             .get_mut(slot)
             .ok_or(Error::Malformed("pack index slot"))?;
         if slot.has_index && slot.index.is_none() {
-            let raw = read_optional(
+            let raw = pack::read_index(
                 &self.pack_dir,
                 &slot.idx_name,
+                self.hash,
                 PACK_INDEX_LIMIT.min(self.index_budget),
             )?
             .ok_or(CatalogError::Unavailable("disappearing pack index"))?;

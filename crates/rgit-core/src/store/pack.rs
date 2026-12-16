@@ -26,6 +26,7 @@ pub(crate) const MAX_PACK_OBJECTS: usize = 16_777_216;
 // A full winget-pkgs history has over 6 GiB of decoded trees. A link
 // takes at least 29 bytes on disk and four bytes in the connectivity graph.
 pub(crate) const MAX_PACK_LINKS: usize = 256_000_000;
+pub(super) const MAX_ROW_SIDECAR: usize = 12 + MAX_PACK_OBJECTS * 4 + 2 * 32;
 const FANOUT_SIZE: usize = 256 * 4;
 const COMPRESSED_LIMIT: usize = OBJECT_LIMIT + 1024 * 1024;
 /// Fixed aligned window size for large packs (1 MiB).
@@ -97,6 +98,12 @@ pub(crate) struct PackStream<W> {
 impl<W: std::io::Write> PackStream<W> {
     pub(crate) fn start(sink: W, hash: HashKind, count: usize) -> std::io::Result<Self> {
         use std::io::Write;
+        if count > MAX_PACK_OBJECTS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pack object count",
+            ));
+        }
         let mut stream = Self {
             sink,
             digest: super::loose::Checksum::new(hash),
@@ -185,9 +192,7 @@ pub(super) fn verify_reverse_with_index(
     let stem = name
         .strip_suffix(b".idx")
         .ok_or(Error::Malformed("index name"))?;
-    let Some(raw) =
-        super::read_optional(dir, &[stem, b".rev"].concat(), super::odb::PACK_INDEX_LIMIT)?
-    else {
+    let Some(raw) = super::read_optional(dir, &[stem, b".rev"].concat(), MAX_ROW_SIDECAR)? else {
         return Ok(());
     };
     let data = verify_index(kind, &raw)?;
@@ -195,7 +200,7 @@ pub(super) fn verify_reverse_with_index(
     let index = match forward {
         Some(index) => index,
         None => {
-            let bytes = super::read_optional(dir, name, super::odb::PACK_INDEX_LIMIT)?
+            let bytes = read_index(dir, name, kind, super::odb::PACK_INDEX_LIMIT)?
                 .ok_or(Error::Malformed("missing forward index"))?;
             disk = Index::parse(kind, bytes)?;
             &disk
@@ -267,7 +272,7 @@ fn encode_reverse_rows(
                 .ok_or(Error::Limit("reverse index size"))?,
         )
         .and_then(|len| len.checked_add(width * 2))
-        .filter(|&len| len <= super::odb::PACK_INDEX_LIMIT)
+        .filter(|&len| len <= MAX_ROW_SIDECAR)
         .ok_or(Error::Limit("reverse index size"))?;
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(b"RIDX\0\0\0\x01");
@@ -297,7 +302,7 @@ pub(crate) fn encode_mtimes(
                 .ok_or(Error::Limit("pack mtimes size"))?,
         )
         .and_then(|len| len.checked_add(width * 2))
-        .filter(|&len| len <= super::odb::PACK_INDEX_LIMIT)
+        .filter(|&len| len <= MAX_ROW_SIDECAR)
         .ok_or(Error::Limit("pack mtimes size"))?;
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(b"MTME\0\0\0\x01");
@@ -351,15 +356,11 @@ pub(crate) fn read_mtimes(
     let stem = idx_name
         .strip_suffix(b".idx")
         .ok_or(Error::Malformed("index name"))?;
-    let Some(raw) = super::read_optional(
-        dir,
-        &[stem, b".mtimes"].concat(),
-        super::odb::PACK_INDEX_LIMIT,
-    )?
+    let Some(raw) = super::read_optional(dir, &[stem, b".mtimes"].concat(), MAX_ROW_SIDECAR)?
     else {
         return Ok(None);
     };
-    let idx_bytes = super::read_optional(dir, idx_name, super::odb::PACK_INDEX_LIMIT)?
+    let idx_bytes = read_index(dir, idx_name, kind, super::odb::PACK_INDEX_LIMIT)?
         .ok_or(Error::Malformed("missing forward index"))?;
     let index = Index::parse(kind, idx_bytes)?;
     let values = parse_mtimes(kind, &raw, index.pack_hash, index.object_count())?;
@@ -381,11 +382,7 @@ pub(super) fn verify_mtimes_with_index(
     let stem = name
         .strip_suffix(b".idx")
         .ok_or(Error::Malformed("index name"))?;
-    let Some(raw) = super::read_optional(
-        dir,
-        &[stem, b".mtimes"].concat(),
-        super::odb::PACK_INDEX_LIMIT,
-    )?
+    let Some(raw) = super::read_optional(dir, &[stem, b".mtimes"].concat(), MAX_ROW_SIDECAR)?
     else {
         return Ok(());
     };
@@ -393,7 +390,7 @@ pub(super) fn verify_mtimes_with_index(
     let index = match forward {
         Some(index) => index,
         None => {
-            let bytes = super::read_optional(dir, name, super::odb::PACK_INDEX_LIMIT)?
+            let bytes = read_index(dir, name, kind, super::odb::PACK_INDEX_LIMIT)?
                 .ok_or(Error::Malformed("missing forward index"))?;
             disk = Index::parse(kind, bytes)?;
             &disk
@@ -407,7 +404,11 @@ pub(super) fn object_count(fanout: &[u8]) -> Result<usize, Error> {
     if fanout.len() != FANOUT_SIZE {
         return Err(Error::Malformed("object index fanout"));
     }
-    Ok(word(fanout, FANOUT_SIZE - 4)? as usize)
+    let count = word(fanout, FANOUT_SIZE - 4)? as usize;
+    if count > MAX_PACK_OBJECTS {
+        return Err(Error::Limit("object index count"));
+    }
+    Ok(count)
 }
 
 /// Check both ordering and the exact extent of every first-byte bucket.
@@ -535,6 +536,87 @@ impl Entry {
     }
 }
 
+fn index_size(kind: HashKind, count: usize, large: usize) -> Result<usize, Error> {
+    if count > MAX_PACK_OBJECTS || large > count {
+        return Err(Error::Limit("pack index size"));
+    }
+    // MAX_PACK_OBJECTS keeps even the widest layout below 1 GiB.
+    Ok(8 + FANOUT_SIZE + (count + 2) * kind.byte_len() + (count + large) * 8)
+}
+
+fn index_layout(
+    header: &[u8; 8 + FANOUT_SIZE],
+    kind: HashKind,
+    len: u64,
+) -> Result<(usize, usize), Error> {
+    if &header[..8] != b"\xfftOc\0\0\0\x02" {
+        return Err(Error::Unsupported("pack index format other than v2"));
+    }
+    let count = object_count(&header[8..])?;
+    let fanout = header[8..].as_chunks::<4>().0;
+    if !fanout.is_sorted() {
+        return Err(Error::Malformed("object index fanout"));
+    }
+    let min = index_size(kind, count, 0)? as u64;
+    if len < min || len > min + count as u64 * 8 || !(len - min).is_multiple_of(8) {
+        return Err(Error::Malformed("pack index length"));
+    }
+    Ok((count, ((len - min) / 8) as usize))
+}
+
+/// Check the v2 layout on the same anchored handle before allocating the
+/// full index. The caller still authenticates the complete bytes.
+pub(crate) fn read_index(
+    dir: &Anchor,
+    name: &[u8],
+    hash: HashKind,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, Error> {
+    read_metadata(dir, name, limit, |header, len| {
+        let Some(header) = header.first_chunk() else {
+            return Err(Error::Malformed("pack index fanout"));
+        };
+        index_layout(header, hash, len).map(drop)
+    })
+}
+
+/// Read enough for a v2 fanout or a complete MIDX chunk directory. Check
+/// framing before reserving a large buffer. A file that changes length
+/// during the read is never accepted as the original snapshot.
+pub(crate) fn read_metadata(
+    dir: &Anchor,
+    name: &[u8],
+    limit: usize,
+    check: impl FnOnce(&[u8], u64) -> Result<(), Error>,
+) -> Result<Option<Vec<u8>>, Error> {
+    let (mut file, meta) = match dir.open_read(name) {
+        Ok(entry) => entry,
+        Err(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if meta.len > limit.min(super::odb::PACK_INDEX_LIMIT) as u64 {
+        return Err(Error::Limit("repository file size"));
+    }
+    let mut header = [0; 4096];
+    let prefix = &mut header[..(meta.len as usize).min(4096)];
+    file.read_exact(prefix)?;
+    if meta.len > 4096 {
+        check(prefix, meta.len)?;
+    }
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(meta.len as usize)
+        .map_err(|_| Error::Limit("repository file size"))?;
+    raw.extend_from_slice(prefix);
+    raw.resize(meta.len as usize, 0);
+    file.read_exact(&mut raw[prefix.len()..])?;
+    if file.read(&mut [0])? != 0 {
+        return Err(Error::Malformed("pack index length"));
+    }
+    Ok(Some(raw))
+}
+
 impl Index {
     /// Stream a checked OID table for bulk presence checks. No reverse
     /// offset map or retained index bytes are needed for this merge.
@@ -555,16 +637,9 @@ impl Index {
         let mut header = [0; 8 + FANOUT_SIZE];
         file.read_exact(&mut header)?;
         digest.update(&header);
-        if !header.starts_with(b"\xfftOc") || word(&header, 4)? != 2 {
-            return Err(Error::Unsupported("pack index format other than v2"));
-        }
-        let count = object_count(&header[8..])? as u64;
-        let min = header.len() as u64 + count * (width + 8) as u64 + 2 * width as u64;
-        if meta.len < min || meta.len > min + count * 8 || !(meta.len - min).is_multiple_of(8) {
-            return Err(Error::Malformed("pack index length"));
-        }
+        let (count, _) = index_layout(&header, kind, meta.len)?;
         let mut buf = vec![0; 8192 * width];
-        let mut remaining = count as usize;
+        let mut remaining = count;
         while remaining != 0 {
             let n = remaining.min(8192);
             let block = &mut buf[..n * width];
@@ -575,7 +650,7 @@ impl Index {
             }
             remaining -= n;
         }
-        let mut rest = meta.len as usize - header.len() - count as usize * width - 2 * width;
+        let mut rest = meta.len as usize - header.len() - count * width - 2 * width;
         while rest != 0 {
             let n = rest.min(buf.len());
             file.read_exact(&mut buf[..n])?;
@@ -2173,6 +2248,38 @@ mod tests {
                     Err(Error::Malformed(_))
                 ));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_million_index_layout_checks_count_and_wide_offsets() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            for count in [2_500_000usize, 10_000_000, MAX_PACK_OBJECTS] {
+                let mut header = [0; 8 + FANOUT_SIZE];
+                header[..8].copy_from_slice(b"\xfftOc\0\0\0\x02");
+                header[8 + 252 * 4..8 + 253 * 4].copy_from_slice(&1u32.to_be_bytes());
+                for word in header[8 + 253 * 4..].as_chunks_mut::<4>().0 {
+                    word.copy_from_slice(&(count as u32).to_be_bytes());
+                }
+                let min = 1032 + (count + 2) * hash.byte_len() + 8 * count;
+                assert!(min > 64 * 1024 * 1024);
+                for wide in [0, count / 2, count] {
+                    let bytes = min + 8 * wide;
+                    assert!(bytes <= super::super::odb::PACK_INDEX_LIMIT);
+                    assert_eq!(index_size(hash, count, wide)?, bytes);
+                    assert_eq!(index_layout(&header, hash, bytes as u64)?, (count, wide));
+                }
+                for invalid in [min - 1, min + 1, min + count * 8 + 8] {
+                    assert!(index_layout(&header, hash, invalid as u64).is_err());
+                }
+                header[8 + 255 * 4..].copy_from_slice(&u32::MAX.to_be_bytes());
+                assert!(matches!(
+                    index_layout(&header, hash, min as u64),
+                    Err(Error::Limit(_))
+                ));
+            }
+            assert!(index_size(hash, MAX_PACK_OBJECTS + 1, 0).is_err());
         }
         Ok(())
     }
