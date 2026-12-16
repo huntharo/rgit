@@ -8751,6 +8751,30 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/w43_plumbing_porcelain_parity.rs::bundle_capabilities"
+    },
+    "REQ-PARITY-850": {
+      "statement": "Grep matches Git binary classification for diff, -diff, binary, !diff, nested and info rules, including text and skip modes on worktree, cached, commit and raw tree inputs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/grep_attrs_and_parallel.rs::diff_attributes_across_grep_sources"
+    },
+    "REQ-PARITY-851": {
+      "statement": "Grep binary-files modes select the equivalent Git default, text or skip behavior in argument order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/grep_attrs_and_parallel.rs::binary_files_modes_follow_option_order"
+    },
+    "REQ-PARITY-852": {
+      "statement": "Parallel worktree grep preserves Git path, line and binary notice order across high-match batches.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/grep_attrs_and_parallel.rs::parallel_high_match_order_matches_git"
+    },
+    "REQ-PERF-853": {
+      "statement": "Worktree grep workers stream partial batches past the retention limit, scan every selected path once without caller rescans, reuse buffers and stop when the visitor fails.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/grep_syscall_perf.rs::grep_workers_stream_past_retention_limit_and_cancel"
     }
   }
 }

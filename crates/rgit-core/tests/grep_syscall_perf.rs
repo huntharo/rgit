@@ -646,3 +646,51 @@ fn grep_matches_c_git_across_sources_threads_and_symlink_boundaries() -> Result 
 
     Ok(())
 }
+
+#[test]
+fn grep_workers_stream_past_retention_limit_and_cancel() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git(root, &["init", "-qb", "main"])?;
+    // Thirty-two of these matches exceed 8 MiB. Every worker has to
+    // deliver multiple messages even within its first path batch.
+    let line = "needle".repeat(48 * 1024);
+    let patterns = vec![b"needle".to_vec()];
+    let mut query = base_query(&patterns);
+    query.fixed = true;
+    query.threads = 4;
+    for n in [64, 128, 256] {
+        for i in (if n == 64 { 0 } else { n / 2 })..n {
+            fs::write(root.join(format!("f{i:03}")), &line)?;
+        }
+        git(root, &["add", "."])?;
+        let repo = Repository::discover(root)?;
+        let mut seen = 0;
+        let (result, stats) = with_worktree_stats(|| {
+            repo.grep(&query, Source::Worktree, |entry| {
+                assert_eq!(entry.path, format!("f{seen:03}").as_bytes());
+                assert_eq!(entry.lines[0].bytes.len(), line.len());
+                seen += 1;
+                Ok(())
+            })
+        });
+        assert!(result?);
+        assert_eq!(seen, n);
+        assert_eq!(stats.file_opens, n);
+        assert_eq!(stats.worker_paths, n);
+        assert!(stats.worker_flushes >= n / 32, "{stats:?}");
+        assert!(stats.buffer_allocs <= 4, "{stats:?}");
+    }
+    let repo = Repository::discover(root)?;
+    let mut visits = 0;
+    let stopped = repo.grep(&query, Source::Worktree, |_| {
+        visits += 1;
+        Err(rgit_core::Error::UnsupportedCapability("visitor stopped"))
+    });
+    assert!(matches!(
+        stopped,
+        Err(rgit_core::Error::UnsupportedCapability("visitor stopped"))
+    ));
+    assert_eq!(visits, 1);
+    Ok(())
+}
