@@ -1470,7 +1470,7 @@ fn receive_local(
         let index = if let Some(selected) = selected {
             Some(match selected {
                 LocalPack::Selected(selected) => {
-                    let (hash, entries) = selected.write(&mut file, cancel)?;
+                    let (hash, entries) = selected.stage_push(&mut file, cancel)?;
                     crate::store::pack::transfer::encode_index(hash, &entries)?
                 }
                 LocalPack::Delta(mut delta) => {

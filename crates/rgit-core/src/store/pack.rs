@@ -1027,8 +1027,6 @@ impl DecodeBuffers {
     fn inflate_bytes(&mut self, mut input: &[u8], size: usize) -> Result<Vec<u8>, Error> {
         self.stream.reset(true);
         let data = if size <= 128 * 1024 {
-            // Small indexed records have a bounded declared size. Give zlib
-            // the final buffer plus one byte to detect excess output.
             let mut data = vec![0; size + 1];
             let status = self
                 .stream
@@ -1044,8 +1042,9 @@ impl DecodeBuffers {
             input = &input[self.stream.total_in() as usize..];
             data.truncate(written);
             data
+        } else if size > 2 * 1024 * 1024 {
+            self.inflate_large(&mut input, size)?
         } else {
-            // Large claimed sizes still grow only as bytes are produced.
             inflate_buffered(&mut input, size, &mut self.stream, &mut self.scratch)?
         };
         if !input.is_empty() {
@@ -1055,6 +1054,51 @@ impl DecodeBuffers {
             return Err(Error::Malformed("pack entry size"));
         }
         Ok(data)
+    }
+
+    // Growing a contiguous allocation geometrically can leave several
+    // large freed buffers resident for each object. Decode into bounded
+    // blocks, then allocate exactly the length the stream produced.
+    fn inflate_large(&mut self, input: &mut &[u8], size: usize) -> Result<Vec<u8>, Error> {
+        let mut chunks = Vec::new();
+        let mut block = Vec::new();
+        let mut used = 0;
+        loop {
+            if block.is_empty() {
+                block.resize(
+                    (size + 1 - self.stream.total_out() as usize).min(256 * 1024),
+                    0,
+                );
+            }
+            let before = self.stream.total_out() as usize;
+            let consumed = self.stream.total_in() as usize;
+            let status = self
+                .stream
+                .decompress(
+                    &input[consumed..],
+                    &mut block[used..],
+                    InflateFlush::NoFlush,
+                )
+                .map_err(Error::Inflate)?;
+            let written = self.stream.total_out() as usize;
+            if written > size {
+                return Err(Error::Limit("inflated object size"));
+            }
+            used += written - before;
+            if used == block.len() || status == Status::StreamEnd {
+                block.truncate(used);
+                chunks.push(std::mem::take(&mut block));
+                used = 0;
+            }
+            if status == Status::StreamEnd {
+                break;
+            }
+            if written == before && self.stream.total_in() as usize == consumed {
+                return Err(Error::Malformed("truncated zlib stream"));
+            }
+        }
+        *input = &input[self.stream.total_in() as usize..];
+        Ok(chunks.concat())
     }
 }
 
@@ -1195,6 +1239,25 @@ impl Pack {
             end,
             hash,
         }
+    }
+
+    /// Parallel readers share the verified file description, never reopen
+    /// the path. Each has a small independent cache of positional reads.
+    pub(super) fn scan_reader(&self) -> Result<Self, Error> {
+        if !self.verified {
+            return Err(Error::Malformed("unverified pack scan"));
+        }
+        let mut reader = Self::from_verified_file(
+            self.file.try_clone()?,
+            self.windows.file_len,
+            self.end,
+            self.expected,
+            self.hash,
+        );
+        reader.windows.whole_pack_threshold = 0;
+        reader.windows.max_windows = 4;
+        reader.windows.window_size = 256 * 1024;
+        Ok(reader)
     }
 
     pub(super) fn open_verified(
@@ -1934,9 +1997,34 @@ pub(crate) fn apply_delta_bounded(
     if target > limit as u64 {
         return Err(Error::Limit("delta result size"));
     }
+    let target = target as usize;
     let mut result = Vec::new();
-    // Consume instructions before reserving their output. A tiny corrupt
-    // stream claiming a large result cannot force a large upfront allocation.
+    // Avoid a sequence of large reallocations for a single delta. Walk
+    // its instructions before allocating so a bogus length alone cannot
+    // reserve a large output. Small results grow only as bytes are proved.
+    if target > 128 * 1024 {
+        walk_delta(base, delta, target, |_| Ok(()))?;
+        result
+            .try_reserve_exact(target)
+            .map_err(|_| Error::Limit("delta allocation"))?;
+    }
+    walk_delta(base, delta, target, |data| {
+        result
+            .try_reserve(data.len())
+            .map_err(|_| Error::Limit("delta allocation"))?;
+        result.extend_from_slice(data);
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+fn walk_delta(
+    base: &[u8],
+    mut delta: &[u8],
+    target: usize,
+    mut emit: impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut left = target;
     while !delta.is_empty() {
         let command = byte(&mut delta)?;
         let data = if command & 128 != 0 {
@@ -1958,18 +2046,15 @@ pub(crate) fn apply_delta_bounded(
             delta = rest;
             literal
         };
-        if data.len() > target as usize - result.len() {
-            return Err(Error::Malformed("delta result length"));
-        }
-        result
-            .try_reserve(data.len())
-            .map_err(|_| Error::Limit("delta allocation"))?;
-        result.extend_from_slice(data);
+        left = left
+            .checked_sub(data.len())
+            .ok_or(Error::Malformed("delta result length"))?;
+        emit(data)?;
     }
-    if result.len() as u64 != target {
+    if left != 0 {
         return Err(Error::Malformed("delta result length"));
     }
-    Ok(result)
+    Ok(())
 }
 
 fn copy_operand(bytes: &mut &[u8], flags: u8, count: u32) -> Result<usize, Error> {
@@ -2009,6 +2094,21 @@ mod tests {
                 ));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn large_indexed_records_check_exact_output_and_zlib_end() -> Result<(), crate::Error> {
+        let data = vec![b'x'; 3 * 1024 * 1024];
+        let mut decode = DecodeBuffers::default();
+        crate::write::object::compress_at(&mut decode.compressed, &[], &data, 1)?;
+        assert_eq!(decode.inflate(0, data.len())?, data);
+        assert!(decode.inflate(0, data.len() - 1).is_err());
+        assert!(decode.inflate(0, data.len() + 1).is_err());
+        decode.compressed.push(0);
+        assert!(decode.inflate(0, data.len()).is_err());
+        decode.compressed.truncate(decode.compressed.len() - 2);
+        assert!(decode.inflate(0, data.len()).is_err());
         Ok(())
     }
 
