@@ -1,7 +1,7 @@
 //! Preflight and apply index and worktree transitions through held anchors.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read, Write},
 };
@@ -121,7 +121,7 @@ impl TreeSnapshot {
 impl LocalRepository {
     // Read-only durability barriers on independent loose objects. Finish
     // every file and parent sync before returning the projection to a writer.
-    fn sync_checkout_objects(&self, ids: BTreeSet<Oid>) -> Result<(), Error> {
+    pub(super) fn sync_checkout_objects(&self, ids: BTreeSet<Oid>) -> Result<(), Error> {
         if ids.len() < 4 || super::object::failpoint_active() {
             return ids.into_iter().try_for_each(|id| self.sync_object(id));
         }
@@ -189,7 +189,8 @@ impl LocalRepository {
                     if reader.replacement_oid(oid).map_err(boxed)? != oid {
                         return self.walk_checkout_tree(reader, root, false, None);
                     }
-                    if super::object::check_loose_path(&objects, &oid.into())?.is_none()
+                    if ((!super::object::failpoint_active() && !reader.may_be_loose(oid))
+                        || super::object::check_loose_path(&objects, &oid.into())?.is_none())
                         && reader.packed_kind(oid).map_err(boxed)? == Some(ObjectKind::Tree)
                     {
                         continue;
@@ -445,6 +446,26 @@ impl LocalRepository {
 pub(super) use rgit_kernel::merge::Entry as Leaf;
 
 pub(super) type Tree = BTreeMap<Vec<u8>, Leaf>;
+
+/// Merge the two sorted streams once. Only changed names need storage
+/// or subsequent lookups against a possibly different staging area.
+pub(super) fn changed_paths(source: &Tree, target: &Tree) -> BTreeSet<Vec<u8>> {
+    let mut changed = BTreeSet::new();
+    let mut next = target.iter().peekable();
+    for (path, leaf) in source {
+        while let Some((added, _)) = next.next_if(|(name, _)| *name < path) {
+            changed.insert(added.clone());
+        }
+        if next
+            .next_if(|(name, _)| *name == path)
+            .is_none_or(|(_, other)| other != leaf)
+        {
+            changed.insert(path.clone());
+        }
+    }
+    changed.extend(next.map(|(path, _)| path.clone()));
+    changed
+}
 
 pub(super) struct IndexSnapshot {
     pub(super) name: Vec<u8>,
@@ -731,9 +752,9 @@ fn validate_checkout_names<'a>(
     fresh: Option<&Tree>,
 ) -> Result<BTreeSet<&'a [u8]>, Error> {
     let mut breaks = BTreeSet::new();
-    let mut files = BTreeSet::new();
-    let mut directories = BTreeSet::new();
-    let mut spellings = BTreeMap::new();
+    let mut files = HashSet::new();
+    let mut directories = HashSet::new();
+    let mut spellings = HashMap::new();
     for path in names {
         validate_path(path)?;
         let fold = |path: &[u8]| match std::str::from_utf8(path) {
@@ -741,6 +762,11 @@ fn validate_checkout_names<'a>(
             Err(_) => path.to_ascii_lowercase(),
         };
         for part in parents(path).chain(std::iter::once(path)) {
+            // Outside a private clone, seeing a second spelling always
+            // fails. Repeated identical ancestors need no new case folding.
+            if part != path && !directories.insert(part) && fresh.is_none() {
+                continue;
+            }
             if (repo.store.settings().ignore_case || cfg!(windows))
                 && let Some(other) = spellings.insert(fold(part), part)
                 && other != part
@@ -757,13 +783,10 @@ fn validate_checkout_names<'a>(
                 }
                 breaks.insert(path);
             }
-            if part != path {
-                directories.insert(part);
-            }
         }
         files.insert(path);
     }
-    if let Some(path) = files.intersection(&directories).next() {
+    if let Some(path) = files.intersection(&directories).min() {
         return Err(WorkflowError::ChangedPath(path.to_vec()).into());
     }
     Ok(breaks)
@@ -1481,9 +1504,9 @@ impl Checkout {
         db: &ObjectDatabase,
     ) -> Result<(), Error> {
         let paths = source
-            .keys()
-            .filter(|path| source[*path].mode != 0o160000 && !self.clean.contains_key(*path))
-            .cloned()
+            .iter()
+            .filter(|(path, leaf)| leaf.mode != 0o160000 && !self.clean.contains_key(*path))
+            .map(|(path, _)| path.clone())
             .collect();
         self.require_clean_paths(repo, wt, source, db, paths)
     }
@@ -1546,35 +1569,24 @@ impl Checkout {
         let mut retained = 0;
         let mut verified = BTreeMap::new();
         let objects = repo.common.sub(b"objects")?;
-        #[cfg(unix)]
-        let mut parents = crate::fsx::DirCache::new(wt);
         for path in &paths {
             let leaf = source[path];
             let plain = rules.get(path).is_some_and(|rule| {
                 !rule.builtin.active() && !matches!(rule.filter, Some(Attribute::Value(_)))
             });
-            // Unchanged regular files are never installed. Check packed
-            // availability and type, then hash the actual worktree bytes at
-            // every barrier instead of inflating another copy of the blob.
-            // The observed length bounds the read, never proves cleanliness.
+            // The header supplies the comparison length without a separate
+            // walk to stat each worktree leaf. Hash its bytes at every
+            // barrier. Keep the full loose and replacement checks below.
             if plain
                 && !verified.contains_key(&leaf.oid)
                 && reader.replacement_oid(leaf.oid).map_err(boxed)? == leaf.oid
-                && super::object::check_loose_path(&objects, &leaf.oid.into())?.is_none()
-                && reader.packed_kind(leaf.oid).map_err(boxed)? == Some(ObjectKind::Blob)
+                && ((!super::object::failpoint_active() && !reader.may_be_loose(leaf.oid))
+                    || super::object::check_loose_path(&objects, &leaf.oid.into())?.is_none())
             {
-                #[cfg(unix)]
-                let meta = if let Some(pos) = path.iter().rposition(|&b| b == b'/') {
-                    parents.get_held(&path[..pos])?.lstat(&path[pos + 1..])?
-                } else {
-                    wt.lstat(path)?
-                };
-                #[cfg(not(unix))]
-                let meta = wt.lstat(path)?;
-                let size = meta
-                    .filter(|meta| matches!(meta.kind, Kind::File { .. }))
-                    .ok_or_else(|| WorkflowError::ChangedPath(path.clone()))?
-                    .len;
+                let (kind, size) = reader.read_header(leaf.oid).map_err(boxed)?;
+                if kind != ObjectKind::Blob {
+                    return Err(WorkflowError::Malformed("checkout blob type").into());
+                }
                 verified.insert(
                     leaf.oid,
                     usize::try_from(size).map_err(|_| WorkflowError::Limit("checkout payloads"))?,
@@ -1865,7 +1877,22 @@ impl Checkout {
             };
             #[cfg(not(unix))]
             let name = path.as_slice();
-            if !matches_content(wt, name, expected, self.trust_mode)? {
+            // Only the read-only cleanliness set can skip the pre-open
+            // stat. Publication paths retain their captured identity checks.
+            let matches = if !self.observed.contains_key(path)
+                && !expected.is_symlink()
+                && !super::object::failpoint_active()
+            {
+                match wt.open_regular(name)? {
+                    crate::fsx::OpenRegular::File(file, meta) => {
+                        matches_regular(file, meta, expected, self.trust_mode)?
+                    }
+                    _ => false,
+                }
+            } else {
+                matches_content(wt, name, expected, self.trust_mode)?
+            };
+            if !matches {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
             }
         }
@@ -2223,20 +2250,33 @@ fn checkout_attributes(
     };
     let mut dirs = BTreeSet::from([b"".as_slice()]);
     dirs.extend(paths.iter().flat_map(|path| parents(path)));
+    #[cfg(unix)]
+    let mut held = wt.map(crate::fsx::DirCache::new);
     for dir in dirs {
         let name = join(dir, b".gitattributes");
         let after = tree_attrs(target, &name)?;
         let mut before = None;
         if let Some(wt) = wt {
-            let mut complete = true;
-            for part in parents(&name) {
-                if wt.lstat(part)?.is_none_or(|meta| meta.kind != Kind::Dir) {
-                    complete = false;
-                    break;
+            // Each prefix is itself in dirs. Open it once relative to
+            // its held parent, retaining the old obstruction checks for
+            // missing directories and file/directory transitions.
+            #[cfg(unix)]
+            let parent = held.as_mut().and_then(|cache| cache.get_held(dir).ok());
+            #[cfg(not(unix))]
+            let parent: Option<&Anchor> = None;
+            if let Some(parent) = parent {
+                before = read(&parent, b".gitattributes", limit)?;
+            } else {
+                let mut complete = true;
+                for part in parents(&name) {
+                    if wt.lstat(part)?.is_none_or(|meta| meta.kind != Kind::Dir) {
+                        complete = false;
+                        break;
+                    }
                 }
-            }
-            if complete {
-                before = read(wt, &name, limit)?;
+                if complete {
+                    before = read(wt, &name, limit)?;
+                }
             }
         }
         let before = if before.is_none() {
@@ -2445,32 +2485,52 @@ fn matches_content(
             if opened.id != meta.id {
                 return Ok(false);
             }
-            if let Some((id, len)) = expected.clean_worktree {
-                let size = usize::try_from(len)
-                    .map_err(|_| WorkflowError::Limit("clean comparison bytes"))?;
-                let mut digest = crate::store::loose::Checksum::new(id.kind());
-                digest.update(
-                    &rgit_kernel::oid::ObjectHeader {
-                        kind: ObjectKind::Blob,
-                        size,
-                    }
-                    .encode()?,
-                );
-                let mut input = file.take(len + 1);
-                let mut buffer = vec![0; size.clamp(1, 64 * 1024)];
-                loop {
-                    let count = input.read(&mut buffer)?;
-                    if count == 0 {
-                        break;
-                    }
-                    digest.update(&buffer[..count]);
-                }
-                Ok(input.limit() == 1 && digest.finish()? == id)
-            } else {
-                file_matches(file, &expected.data)
-            }
+            matches_regular(file, opened, expected, trust_mode)
         }
         _ => Ok(false),
+    }
+}
+
+fn matches_regular(
+    file: File,
+    meta: Meta,
+    expected: &Change,
+    trust_mode: bool,
+) -> Result<bool, Error> {
+    let Kind::File { executable } = meta.kind else {
+        return Ok(false);
+    };
+    if (trust_mode && executable != (expected.leaf.mode == 0o100755))
+        || meta.len
+            != expected
+                .clean_worktree
+                .map_or(expected.data.len() as u64, |(_, len)| len)
+    {
+        return Ok(false);
+    }
+    if let Some((id, len)) = expected.clean_worktree {
+        let size =
+            usize::try_from(len).map_err(|_| WorkflowError::Limit("clean comparison bytes"))?;
+        let mut digest = crate::store::loose::Checksum::new(id.kind());
+        digest.update(
+            &rgit_kernel::oid::ObjectHeader {
+                kind: ObjectKind::Blob,
+                size,
+            }
+            .encode()?,
+        );
+        let mut input = file.take(len + 1);
+        let mut buffer = vec![0; size.clamp(1, 64 * 1024)];
+        loop {
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            digest.update(&buffer[..count]);
+        }
+        Ok(input.limit() == 1 && digest.finish()? == id)
+    } else {
+        file_matches(file, &expected.data)
     }
 }
 

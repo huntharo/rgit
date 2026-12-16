@@ -21,6 +21,7 @@ use super::{Cancellation, Error, Options, Repository};
 use crate::store::discover::{owned_by_current_user, protected_directory};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SshService {
@@ -423,9 +424,13 @@ impl<'a> Ssh<'a> {
         let credential = self.options.ssh_credential.as_ref().ok_or(Error::Protocol(
             "SSH requires an explicit identity and known_hosts file",
         ))?;
-        let known =
-            KnownHosts::from_bytes(&read_credential(&credential.known_hosts, 4 * 1024 * 1024)?);
-        let key_bytes = read_credential(&credential.identity_file, 128 * 1024)?;
+        let cancel = &self.options.cancellation;
+        let known = KnownHosts::from_bytes(&read_credential(
+            &credential.known_hosts,
+            4 * 1024 * 1024,
+            cancel,
+        )?);
+        let key_bytes = read_credential(&credential.identity_file, 128 * 1024, cancel)?;
         let pem =
             std::str::from_utf8(&key_bytes).map_err(|_| Error::Protocol("invalid SSH key file"))?;
         let key = PrivateKey::parse_openssh_pem(pem, None)?;
@@ -439,21 +444,25 @@ impl<'a> Ssh<'a> {
             .user
             .as_deref()
             .ok_or(Error::Protocol("in-process SSH requires an explicit user"))?;
-        for addr in (self.target.host.as_str(), port)
-            .to_socket_addrs()?
-            .take(16)
-        {
-            self.options.cancellation.check()?;
-            let remaining = until.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match TcpStream::connect_timeout(&addr, remaining) {
+        let addresses = Retry::InterruptedOnly.run(cancel, until, |_| {
+            (self.target.host.as_str(), port).to_socket_addrs()
+        })?;
+        for addr in addresses.take(16) {
+            let result = Retry::InterruptedOnly.run(cancel, until, |remaining| {
+                TcpStream::connect_timeout(&addr, remaining)
+            });
+            cancel.check()?;
+            match result {
                 Ok(stream) => {
                     socket = Some(stream);
                     break;
                 }
-                Err(error) => failure = Some(error),
+                Err(error) => {
+                    failure = Some(error);
+                    if Instant::now() >= until {
+                        break;
+                    }
+                }
             }
         }
         let socket = socket.ok_or_else(|| {
@@ -461,12 +470,16 @@ impl<'a> Ssh<'a> {
                 io::Error::new(io::ErrorKind::NotFound, "SSH address unavailable")
             })
         })?;
-        socket.set_read_timeout(Some(Duration::from_millis(250)))?;
-        socket.set_write_timeout(Some(Duration::from_millis(250)))?;
-        let transport = CheckedSocket {
-            socket,
-            cancel: self.options.cancellation.clone(),
-            until: Instant::now() + Duration::from_secs(600),
+        let until = Instant::now() + Duration::from_secs(600);
+        let setup = Instant::now() + TIMEOUT;
+        let poll_interval = Some(POLL_INTERVAL);
+        Retry::InterruptedOnly.run(cancel, setup, |_| socket.set_read_timeout(poll_interval))?;
+        Retry::InterruptedOnly.run(cancel, setup, |_| socket.set_write_timeout(poll_interval))?;
+        let transport = CheckedIo {
+            inner: socket,
+            cancel: cancel.clone(),
+            until,
+            retry: Retry::Socket,
         };
         let mut client = Client::connect_via(Box::new(transport), &self.target.host, port, config)?;
         client.authenticate_publickey(user, key.into_host_key()?)?;
@@ -477,103 +490,138 @@ impl<'a> Ssh<'a> {
         let command = std::str::from_utf8(&bytes)
             .map_err(|_| Error::Protocol("in-process SSH command is not UTF-8"))?;
         let channel = client.exec_stream(command)?;
-        use_stream(&mut InProcess(channel))
+        use_stream(&mut CheckedIo {
+            inner: channel,
+            cancel: cancel.clone(),
+            until,
+            retry: Retry::InterruptedOnly,
+        })
     }
 }
 
-struct InProcess<T>(T);
-
-impl<T: Read> Read for InProcess<T> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
-    }
-}
-
-impl<T: Write> Write for InProcess<T> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
-    }
-}
-
-impl<T: Read + Write> SshSession for InProcess<T> {
+impl<T: Read + Write> SshSession for CheckedIo<T> {
     fn finish(self: Box<Self>) -> io::Result<()> {
         Ok(())
     }
 }
 
-fn read_credential(path: &std::path::Path, limit: u64) -> Result<Vec<u8>, Error> {
-    let file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
+fn read_credential(
+    path: &std::path::Path,
+    limit: u64,
+    cancel: &Cancellation,
+) -> Result<Vec<u8>, Error> {
+    let until = Instant::now() + TIMEOUT;
+    let file = Retry::InterruptedOnly.run(cancel, until, |_| std::fs::File::open(path))?;
+    if !Retry::InterruptedOnly
+        .run(cancel, until, |_| file.metadata())?
+        .is_file()
+    {
         return Err(Error::Protocol(
             "SSH credential path must be a regular file",
         ));
     }
     let mut data = Vec::new();
-    file.take(limit + 1).read_to_end(&mut data)?;
+    let reader = CheckedIo {
+        inner: file,
+        cancel: cancel.clone(),
+        until,
+        retry: Retry::InterruptedOnly,
+    };
+    reader.take(limit + 1).read_to_end(&mut data)?;
     if data.len() as u64 > limit {
         return Err(Error::Protocol("SSH credential file exceeds size limit"));
     }
     Ok(data)
 }
 
-struct CheckedSocket {
-    socket: TcpStream,
-    cancel: Cancellation,
-    until: Instant,
+// Only the TCP socket uses short timeouts to poll for cancellation. A timeout
+// returned by the SSH channel is final and must not start another socket poll.
+#[derive(Clone, Copy)]
+enum Retry {
+    InterruptedOnly,
+    Socket,
 }
 
-impl CheckedSocket {
-    fn poll<T>(
-        &mut self,
-        mut action: impl FnMut(&mut TcpStream) -> io::Result<T>,
+impl Retry {
+    fn run<T>(
+        self,
+        cancel: &Cancellation,
+        deadline: Instant,
+        action: impl FnMut(Duration) -> io::Result<T>,
     ) -> io::Result<T> {
-        let deadline = self.until.min(Instant::now() + TIMEOUT);
+        self.run_with_clock(cancel, deadline, Instant::now, action)
+    }
+
+    fn run_with_clock<T>(
+        self,
+        cancel: &Cancellation,
+        deadline: Instant,
+        mut now: impl FnMut() -> Instant,
+        mut action: impl FnMut(Duration) -> io::Result<T>,
+    ) -> io::Result<T> {
         loop {
-            if self.cancel.is_cancelled() {
+            if cancel.is_cancelled() {
                 return Err(io::Error::other("SSH transport cancelled"));
             }
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(now());
+            if remaining.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "SSH transport timed out",
                 ));
             }
-            match action(&mut self.socket) {
+            match action(remaining) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) => {}
+                    if matches!(self, Self::Socket)
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
                 result => return result,
             }
         }
     }
 }
 
-impl Read for CheckedSocket {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.poll(|socket| socket.read(buffer))
+struct CheckedIo<S> {
+    inner: S,
+    cancel: Cancellation,
+    until: Instant,
+    retry: Retry,
+}
+
+impl<S> CheckedIo<S> {
+    fn poll<T>(&mut self, mut action: impl FnMut(&mut S) -> io::Result<T>) -> io::Result<T> {
+        let deadline = self.until.min(Instant::now() + TIMEOUT);
+        self.retry
+            .run(&self.cancel, deadline, |_| action(&mut self.inner))
     }
 }
 
-impl Write for CheckedSocket {
+impl<S: Read> Read for CheckedIo<S> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.poll(|inner| inner.read(buffer))
+    }
+}
+
+impl<S: Write> Write for CheckedIo<S> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.poll(|socket| socket.write(buffer))
+        self.poll(|inner| inner.write(buffer))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.socket.flush()
+        self.poll(Write::flush)
     }
 }
 
-impl Transport for CheckedSocket {
+impl Transport for CheckedIo<TcpStream> {
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
-        self.socket.set_read_timeout(Some(
-            timeout.unwrap_or(TIMEOUT).min(Duration::from_millis(250)),
-        ))
+        let timeout = timeout.unwrap_or(TIMEOUT).min(POLL_INTERVAL);
+        let deadline = self.until.min(Instant::now() + TIMEOUT);
+        Retry::InterruptedOnly.run(&self.cancel, deadline, |_| {
+            self.inner.set_read_timeout(Some(timeout))
+        })
     }
 }
 
@@ -722,6 +770,154 @@ fn trusted_repository(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct InterruptOnce {
+        read: bool,
+        write: bool,
+        flush: bool,
+    }
+
+    impl InterruptOnce {
+        fn first(attempted: &mut bool) -> io::Result<()> {
+            if std::mem::replace(attempted, true) {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::Interrupted.into())
+            }
+        }
+    }
+
+    impl Read for InterruptOnce {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            Self::first(&mut self.read)?;
+            b"ok".as_slice().read(buf)
+        }
+    }
+
+    impl Write for InterruptOnce {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Self::first(&mut self.write)?;
+            assert_eq!(buf, b"ok");
+            Ok(1)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Self::first(&mut self.flush)
+        }
+    }
+
+    fn check_interrupted_io(mut stream: impl Read + Write) {
+        let mut buf = [0; 2];
+        let read = stream.read(&mut buf);
+        let write = stream.write(b"ok");
+        let flush = stream.flush();
+        assert!(
+            matches!(read, Ok(2)) && matches!(write, Ok(1)) && flush.is_ok(),
+            "read {read:?}, write {write:?}, flush {flush:?}"
+        );
+        assert_eq!(&buf, b"ok");
+    }
+
+    #[test]
+    fn socket_and_channel_retry_interrupted_io() {
+        for retry in [Retry::Socket, Retry::InterruptedOnly] {
+            check_interrupted_io(CheckedIo {
+                inner: InterruptOnce::default(),
+                cancel: Cancellation::default(),
+                until: Instant::now() + TIMEOUT,
+                retry,
+            });
+        }
+    }
+
+    #[test]
+    fn interruptions_consume_the_original_deadline() {
+        for retry in [Retry::Socket, Retry::InterruptedOnly] {
+            let start = Instant::now();
+            for budget in [3, 6, 12] {
+                let mut ticks = 0;
+                let mut attempts = 0;
+                let result = retry.run_with_clock(
+                    &Cancellation::default(),
+                    start + Duration::from_secs(budget),
+                    || {
+                        let now = start + Duration::from_secs(ticks);
+                        ticks += 1;
+                        now
+                    },
+                    |remaining| {
+                        assert!(attempts < budget);
+                        assert_eq!(remaining, Duration::from_secs(budget - attempts));
+                        attempts += 1;
+                        Err::<(), _>(io::ErrorKind::Interrupted.into())
+                    },
+                );
+                assert_eq!(attempts, budget);
+                assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::TimedOut));
+            }
+            let mut expired = CheckedIo {
+                inner: Vec::new(),
+                cancel: Cancellation::default(),
+                until: start,
+                retry,
+            };
+            assert!(
+                expired
+                    .flush()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::TimedOut)
+            );
+        }
+    }
+
+    #[test]
+    fn interruptions_stop_at_cancellation() {
+        for retry in [Retry::Socket, Retry::InterruptedOnly] {
+            let cancel = Cancellation::default();
+            let mut stream = CheckedIo {
+                inner: 0,
+                cancel: cancel.clone(),
+                until: Instant::now() + TIMEOUT,
+                retry,
+            };
+            let result = stream.poll(|attempts| {
+                *attempts += 1;
+                assert!(*attempts <= 3);
+                if *attempts == 3 {
+                    cancel.cancel();
+                }
+                Err::<(), _>(io::ErrorKind::Interrupted.into())
+            });
+            assert_eq!(stream.inner, 3);
+            assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::Other));
+        }
+    }
+
+    #[test]
+    fn only_socket_polls_retry_short_timeouts() {
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::BrokenPipe,
+        ] {
+            for retry in [Retry::Socket, Retry::InterruptedOnly] {
+                let mut attempts = 0;
+                let result = retry.run(&Cancellation::default(), Instant::now() + TIMEOUT, |_| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        Err(kind.into())
+                    } else {
+                        Ok(())
+                    }
+                });
+                if matches!(retry, Retry::Socket) && kind != io::ErrorKind::BrokenPipe {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(result.is_err_and(|e| e.kind() == kind));
+                }
+            }
+        }
+    }
 
     #[test]
     fn ssh_target_preserves_scp_paths_and_decodes_urls() -> Result<(), Error> {

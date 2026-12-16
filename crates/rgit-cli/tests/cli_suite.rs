@@ -113,6 +113,8 @@ mod operational_parity;
 mod orphan_apply3way_empty;
 mod p0_transport_matrix;
 mod pack_plumbing;
+#[path = "cli_suite/pack_transfer_perf.rs"]
+mod pack_transfer_perf;
 mod pack_write;
 mod partial_clone_bundle_uri;
 mod patch_conflict_status;
@@ -194,6 +196,5 @@ mod wave8b_audit;
 mod workflow_ergonomics;
 mod worktree_checkout_p0_matrix;
 mod write_cli;
-
-#[path = "cli_suite/pack_transfer_perf.rs"]
-mod pack_transfer_perf;
+#[path = "cli_suite/write_workflow_perf.rs"]
+mod write_workflow_perf;
