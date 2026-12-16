@@ -363,6 +363,7 @@ impl LocalRepository {
         let checkout_id = (!orphan).then_some(id);
         let shared_stack = self.store.transport_reftable()?;
         let source_head = self.head()?;
+        let source_id = self.head_oid(&source_head)?;
         if let Head::Branch(name) = &head {
             self.require_unused(name, false)?;
             if create || orphan {
@@ -393,20 +394,6 @@ impl LocalRepository {
         let signature = self.log_identity()?;
         let backlink = pointer_bytes(&path.join(".git"))?;
         let guard = self.worktrees_lock()?;
-        let head_guard = self.store.lock_ref(&self.git, HEAD)?;
-        let mut branch_guard = match (&head, create) {
-            _ if shared_stack.is_some() || orphan => None,
-            (Head::Branch(name), true) => {
-                self.prepare_branch(name)?;
-                Some(self.lock_branch(name, None)?)
-            }
-            (Head::Branch(name), false) => Some(self.lock_branch(name, Some(id))?),
-            _ => None,
-        };
-        let packed_guard = shared_stack
-            .is_none()
-            .then(|| self.store.lock_ref(&self.common, b"packed-refs"))
-            .transpose()?;
         if self.common.mkdir(WORKTREES)? {
             self.common.sync()?;
         }
@@ -493,6 +480,23 @@ impl LocalRepository {
             }
             wt.sync()?;
             admin.sync()?;
+            // Neither staged directory is visible by its final name. Only
+            // serialize Git refs once checkout and directory sync are done.
+            let head_guard = self.store.lock_ref(&self.git, HEAD)?;
+            let mut branch_guard = match (&head, create) {
+                _ if shared_stack.is_some() || orphan => None,
+                (Head::Branch(name), true) => {
+                    self.prepare_branch(name)?;
+                    Some(self.lock_branch(name, None)?)
+                }
+                (Head::Branch(name), false) => Some(self.lock_branch(name, Some(id))?),
+                _ => None,
+            };
+            let packed_guard = shared_stack
+                .is_none()
+                .then(|| self.store.lock_ref(&self.common, b"packed-refs"))
+                .transpose()?;
+            self.check_head(&source_head, source_id)?;
             failpoint("worktree.before-publish")?;
             guard.confirm_ownership()?;
             head_guard.confirm_ownership()?;

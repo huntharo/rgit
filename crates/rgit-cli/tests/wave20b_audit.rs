@@ -388,7 +388,6 @@ fn update_refs_crash_recovery_keeps_refs_all_old_or_all_new() -> Result {
                 // The test is the operator here: the writer is known dead, so its
                 // stale publication locks are removed before recovery.
                 for lock in [
-                    ".git/worktrees.rgit.lock",
                     ".git/HEAD.lock",
                     ".git/index.lock",
                     ".git/packed-refs.lock",
@@ -585,7 +584,6 @@ fn sparse_untracked_stash_crash_cuts_keep_snapshot_and_files_recoverable() -> Re
                     ".git/refs/stash.lock",
                     ".git/logs/refs/stash.lock",
                     ".git/reftable/tables.list.lock",
-                    ".git/rgit-sparse-checkout-operation.lock",
                 ] {
                     let path = repo.root().join(lock);
                     if path.is_file() {

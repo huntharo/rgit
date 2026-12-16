@@ -2852,31 +2852,6 @@ impl<'a> History<'a> {
         } else {
             None
         };
-        let mut index_lock = LockFile::acquire_at(&self.local.git, b"index")?;
-        let head_lock = self.local.store.lock_ref(&self.local.git, HEAD)?;
-        let expected = state.head();
-        let packed_guard = (!self.local.store.format().reftable)
-            .then(|| {
-                self.local
-                    .store
-                    .lock_ref(&self.local.common, b"packed-refs")
-            })
-            .transpose()?;
-        let branch_lock = match &expected {
-            Head::Branch(name) if !self.local.store.format().reftable => {
-                create_ref_dirs(&self.local.common, name)?;
-                Some(self.local.lock_branch(name, Some(state.current))?)
-            }
-            Head::Branch(_) | Head::Detached(_) => None,
-        };
-        snapshot.confirm(&self.local.git)?;
-        checkout.confirm(wt)?;
-        self.local.check_head(&expected, Some(state.current))?;
-        if starting {
-            self.write_state(state)?;
-            self.write_original(state.original)?;
-            self.start_rebase_markers(state)?;
-        }
         self.repo.install_prepared(
             &self.local.common,
             plan.blobs
@@ -2937,6 +2912,31 @@ impl<'a> History<'a> {
         } else {
             Some(target)
         };
+        let mut index_lock = LockFile::acquire_at(&self.local.git, b"index")?;
+        let head_lock = self.local.store.lock_ref(&self.local.git, HEAD)?;
+        let expected = state.head();
+        let packed_guard = (!self.local.store.format().reftable)
+            .then(|| {
+                self.local
+                    .store
+                    .lock_ref(&self.local.common, b"packed-refs")
+            })
+            .transpose()?;
+        let branch_lock = match &expected {
+            Head::Branch(name) if !self.local.store.format().reftable => {
+                create_ref_dirs(&self.local.common, name)?;
+                Some(self.local.lock_branch(name, Some(state.current))?)
+            }
+            Head::Branch(_) | Head::Detached(_) => None,
+        };
+        snapshot.confirm(&self.local.git)?;
+        checkout.confirm(wt)?;
+        self.local.check_head(&expected, Some(state.current))?;
+        if starting {
+            self.write_state(state)?;
+            self.write_original(state.original)?;
+            self.start_rebase_markers(state)?;
+        }
         index_lock.write_all(&bytes)?;
         index_lock.sync_content()?;
         state.phase = Phase::Applying(worktree);
@@ -4765,9 +4765,17 @@ fn apply_delta(index: &mut Tree, target: &Tree, delta: &BTreeSet<Vec<u8>>) {
     }
 }
 
+fn lock_state<'a>(root: &'a Anchor, name: &[u8]) -> Result<LockFile<'a>, Error> {
+    if name == JOURNAL {
+        LockFile::private(root, name)
+    } else {
+        LockFile::acquire_at(root, name)
+    }
+}
+
 fn write_file(root: &Anchor, name: &[u8], bytes: &[u8]) -> Result<(), Error> {
     let previous = read(root, name, LIMIT)?;
-    let mut lock = LockFile::acquire_at(root, name)?;
+    let mut lock = lock_state(root, name)?;
     if read(root, name, LIMIT)? != previous {
         return Err(WorkflowError::Conflict(name.to_vec()).into());
     }
@@ -4777,7 +4785,7 @@ fn write_file(root: &Anchor, name: &[u8], bytes: &[u8]) -> Result<(), Error> {
 
 fn remove_file(root: &Anchor, name: &[u8]) -> Result<(), Error> {
     if let Some(previous) = read(root, name, LIMIT)? {
-        let lock = LockFile::acquire_at(root, name)?;
+        let lock = lock_state(root, name)?;
         if read(root, name, LIMIT)? != Some(previous) {
             return Err(WorkflowError::Conflict(name.to_vec()).into());
         }
@@ -4890,7 +4898,7 @@ fn finish_stopped(
     ];
     let locks = files
         .iter()
-        .map(|(name, _)| LockFile::acquire_at(git, name))
+        .map(|(name, _)| lock_state(git, name))
         .collect::<Result<Vec<_>, _>>()?;
     local.check_head(&state.head(), Some(state.current))?;
     for (name, contents) in &files {

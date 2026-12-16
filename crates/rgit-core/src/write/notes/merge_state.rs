@@ -132,7 +132,7 @@ impl Repository {
         crate::without_replace_objects(|| {
             let git = self.git_dir_anchor()?;
             let common = self.common_anchor()?;
-            let _guard = LockFile::acquire_at(&common, GUARD)?;
+            let _guard = crate::write::Advisory::acquire(&common, GUARD)?;
             let state = self.read_notes_merge(&git)?;
             if let Some(identities) = identities {
                 self.resolve_notes_merge(&git, &state, identities)?;
@@ -263,7 +263,7 @@ impl Repository {
             }
             let result =
                 self.write_notes_commit(&name, tree, Some(*remote), identities, parsed.message)?;
-            let mut lock = LockFile::acquire_at(git, RESULT)?;
+            let mut lock = LockFile::private(git, RESULT)?;
             if git.lstat(RESULT)?.is_some() {
                 return Err(Error::UnsupportedCapability("notes merge result changed"));
             }

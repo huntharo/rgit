@@ -728,7 +728,7 @@ pub(super) mod ledger {
     }
 
     pub(super) fn merge(common: &Anchor, records: &[Record]) -> Result<(), Error> {
-        let lock = LockFile::acquire_at(common, LEDGER)?;
+        let lock = LockFile::private(common, LEDGER)?;
         let mut all = load(common)?;
         for record in records {
             all.insert(key(record.id), *record);

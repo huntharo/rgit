@@ -792,7 +792,7 @@ fn process_abort_recovers_apply_without_removing_a_foreign_index_lock() -> Resul
         assert_eq!(fs::read(root.join("tracked"))?, b"after\n");
         assert_eq!(git(root, &["show", ":tracked"])?.stdout, b"before\n");
         // Only the fixture operator knows that the previous writer exited.
-        fs::remove_file(root.join(".git/rgit-apply-operation.lock"))?;
+        assert!(!root.join(".git/rgit-apply-operation.lock").exists());
         fs::remove_file(root.join(".git/index.lock"))?;
         let lock = root.join(".git/index.lock");
         fs::write(&lock, b"foreign writer")?;

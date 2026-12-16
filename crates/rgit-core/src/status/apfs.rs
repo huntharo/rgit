@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use crate::fsx::{Anchor, Kind, Meta};
 use crate::inspection::{Stat, validate_path};
 use crate::store::index::EntryRef;
-use crate::write::{LockFile, failpoint, hash_object};
+use crate::write::{Advisory, LockFile, failpoint, hash_object};
 use crate::{Error, HashKind, ObjectId, ObjectKind, Repository};
 
 const NAME: &[u8] = b"rgit-apfs-gen";
@@ -458,12 +458,12 @@ struct Cache {
 
 impl Cache {
     fn load(git: &Anchor, hash: HashKind) -> Result<Self, Error> {
-        let original = if git.lstat(LOCK)?.is_none() {
+        let original = if git.lstat(LOCK)?.is_none() && !Advisory::busy(git, NAME)? {
             read_image(git)?
         } else {
             return Err(Error::UnsupportedCapability("APFS generation cache locked"));
         };
-        if git.lstat(LOCK)?.is_some() {
+        if git.lstat(LOCK)?.is_some() || Advisory::busy(git, NAME)? {
             return Err(Error::UnsupportedCapability("APFS generation cache locked"));
         }
         let rows = original
@@ -511,7 +511,7 @@ impl Cache {
             return Ok(());
         };
         failpoint("apfs-gen-cache.before-lock")?;
-        let mut lock = LockFile::acquire_at(&self.git, NAME)?;
+        let mut lock = LockFile::private(&self.git, NAME)?;
         failpoint("apfs-gen-cache.locked")?;
         if read_image(&self.git)? != self.original {
             return Ok(());

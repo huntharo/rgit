@@ -112,7 +112,6 @@ fn pack_selected(
         return Ok(());
     }
     let root = &storage.common;
-    let lock = storage.repo.inner.lock_ref(root, PACKED)?;
     let previous = read_optional(root, PACKED, MAX_METADATA)?;
     let existing =
         crate::store::refs::parse_packed(previous.as_deref().unwrap_or_default(), storage.hash)?;
@@ -121,7 +120,7 @@ fn pack_selected(
     let mut packed = b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
     let mut loose = Vec::new();
     let mut objects = ReadSession::new(&storage.db);
-    for (name, value) in values {
+    for (name, value) in &values {
         if !name.starts_with(b"refs/")
             || [
                 b"refs/bisect/".as_slice(),
@@ -135,11 +134,11 @@ fn pack_selected(
         }
         // An excluded loose ref can shadow a different packed value. Keep
         // the packed value intact and never schedule the loose file for removal.
-        let old = existing.get(&name);
-        let selected = options.selected(&name, old.is_some(), &mut budget)?;
+        let old = existing.get(name);
+        let selected = options.selected(name, old.is_some(), &mut budget)?;
         let (id, prune) = match value {
             RefValue::Direct(raw) | RefValue::Peeled(raw, _) if selected => {
-                (rgit_kernel::oid::Oid::from_bytes(storage.hash, &raw)?, true)
+                (rgit_kernel::oid::Oid::from_bytes(storage.hash, raw)?, true)
             }
             RefValue::Direct(_)
             | RefValue::Peeled(_, _)
@@ -151,7 +150,7 @@ fn pack_selected(
         };
         let id = ObjectId::from(id);
         write!(packed, "{id} ")?;
-        packed.extend_from_slice(&name);
+        packed.extend_from_slice(name);
         packed.push(b'\n');
         let (peeled, _) = objects.peel(id.oid(), None)?;
         if peeled != id.oid() {
@@ -161,10 +160,10 @@ fn pack_selected(
             return Err(crate::store::Error::Limit("packed refs").into());
         }
         if prune
-            && let Some(meta) = root.lstat(&name)?
+            && let Some(meta) = root.lstat(name)?
             && matches!(meta.kind, Kind::File { .. })
         {
-            loose.push((name, id, meta));
+            loose.push((name.clone(), id, meta));
         }
     }
     if options.auto && loose.len() < 16.max(previous.as_ref().map_or(0, Vec::len) / 1024) {
@@ -173,7 +172,12 @@ fn pack_selected(
     if options.no_prune {
         loose.clear();
     }
-    let mut guard = lock;
+    let mut guard = storage.repo.inner.lock_ref(root, PACKED)?;
+    if read_optional(root, PACKED, MAX_METADATA)? != previous
+        || storage.repo.inner.files_ref_values()? != values
+    {
+        return Err(changed("packed-refs"));
+    }
     if previous.as_deref() != Some(packed.as_slice()) {
         guard.write_all(&packed)?;
         guard.sync_content()?;

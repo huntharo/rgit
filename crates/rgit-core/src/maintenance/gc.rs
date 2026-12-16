@@ -7,7 +7,7 @@ use crate::{
     Error, Repository,
     store::{config, odb::Object},
     write::{
-        LockFile, failpoint,
+        failpoint,
         reflog_expire::{ExpireOptions, Expiry, Retention},
     },
 };
@@ -46,7 +46,7 @@ impl Repository {
 
     pub fn gc_with_options(&self, options: GcOptions<'_>) -> Result<(), Error> {
         let storage = Storage::open(self)?;
-        let guard = LockFile::acquire_at(&storage.objects, b"maintenance")?;
+        let guard = crate::write::Advisory::acquire(&storage.objects, b"maintenance")?;
         gc(&storage, options, &guard)
     }
 }
@@ -54,7 +54,7 @@ impl Repository {
 pub(super) fn gc(
     storage: &Storage<'_>,
     options: GcOptions<'_>,
-    guard: &LockFile,
+    guard: &crate::write::Advisory,
 ) -> Result<(), Error> {
     let repo = storage.repo;
     storage.mutation_policy()?;

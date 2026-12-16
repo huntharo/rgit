@@ -134,7 +134,7 @@ impl Repository {
             .collect::<BTreeMap<_, _>>();
         let local = self.patch_repository()?;
         local.preflight()?;
-        let guard = LockFile::acquire_at(&local.git, GUARD)?;
+        let guard = crate::write::Advisory::acquire(&local.git, GUARD)?;
         if read(&local.git, STATE, JOURNAL_LIMIT)?.is_some() {
             return Err(changed(STATE));
         }
@@ -173,7 +173,7 @@ impl Repository {
             let _ = PatchPlan::prepare(&local, patches, target)?;
             return Ok(Vec::new());
         }
-        let guard = LockFile::acquire_at(&local.git, GUARD)?;
+        let guard = crate::write::Advisory::acquire(&local.git, GUARD)?;
         if recover(&local)? {
             return Ok(Vec::new());
         }
@@ -258,7 +258,7 @@ impl Repository {
             }
             None
         } else {
-            let guard = LockFile::acquire_at(&local.git, GUARD)?;
+            let guard = crate::write::Advisory::acquire(&local.git, GUARD)?;
             if recover(&local)? {
                 return Ok(ThreeWayApply::Recovered);
             }
@@ -311,7 +311,7 @@ impl Repository {
         if read(&local.git, STATE, JOURNAL_LIMIT)?.is_none() {
             return Ok(false);
         }
-        let guard = LockFile::acquire_at(&local.git, GUARD)?;
+        let guard = crate::write::Advisory::acquire(&local.git, GUARD)?;
         guard.confirm_ownership()?;
         recover(&local)
     }
@@ -803,7 +803,7 @@ impl PatchPlan {
         } else {
             self.encode()?
         };
-        let mut state_lock = LockFile::acquire_at(&local.git, STATE)?;
+        let mut state_lock = LockFile::private(&local.git, STATE)?;
         if read(&local.git, STATE, JOURNAL_LIMIT)?.is_some() {
             return Err(changed(STATE));
         }
@@ -1090,7 +1090,7 @@ pub(super) fn recover(local: &LocalRepository) -> Result<bool, Error> {
 }
 
 fn clear(local: &LocalRepository, saved: &[u8]) -> Result<(), Error> {
-    let lock = LockFile::acquire_at(&local.git, STATE)?;
+    let lock = LockFile::private(&local.git, STATE)?;
     if read(&local.git, STATE, JOURNAL_LIMIT)?.as_deref() != Some(saved) {
         return Err(changed(STATE));
     }

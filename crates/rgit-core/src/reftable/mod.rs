@@ -263,8 +263,12 @@ impl Stack {
             return self.update_linked(local, changes, logs, checks, scripting, before_publish);
         }
         let dir = self.git.sub(DIR)?;
+        let list = read(&dir, LIST)?;
+        let plan = self.plan_from_list(&dir, &list, changes, logs, checks, scripting)?;
         let lock = self.lock(&dir)?;
-        let plan = self.plan_update(&dir, changes, logs, checks, scripting)?;
+        if read(&dir, LIST)? != list {
+            return Err(Error::ChangedStack);
+        }
         check_lock(&dir, &lock)?;
         before_publish()?;
         let Some(plan) = plan else { return Ok(None) };
@@ -280,7 +284,19 @@ impl Stack {
         checks: &[(Vec<u8>, Option<RefValue>)],
         scripting: Option<bool>,
     ) -> Result<Option<Plan<'a>>, Error> {
-        let mut layers = self.load(dir, &read(dir, LIST)?)?;
+        self.plan_from_list(dir, &read(dir, LIST)?, changes, logs, checks, scripting)
+    }
+
+    fn plan_from_list<'a>(
+        &self,
+        dir: &'a Anchor,
+        list: &[u8],
+        changes: &[Change],
+        logs: &[LogChange],
+        checks: &[(Vec<u8>, Option<RefValue>)],
+        scripting: Option<bool>,
+    ) -> Result<Option<Plan<'a>>, Error> {
+        let mut layers = self.load(dir, list)?;
         let current = current_refs(&layers);
         for (name, expected) in checks {
             validate_name(name)?;
@@ -419,8 +435,8 @@ impl Stack {
         block_size: Option<usize>,
     ) -> Result<bool, Error> {
         let dir = self.git.sub(DIR)?;
-        let lock = self.lock(&dir)?;
-        let layers = self.load(&dir, &read(&dir, LIST)?)?;
+        let list = read(&dir, LIST)?;
+        let layers = self.load(&dir, &list)?;
         if layers.len() < 2 {
             return Ok(false);
         }
@@ -434,10 +450,14 @@ impl Stack {
             0
         };
         let (prefix, inputs) = layers.split_at(start);
-        let _inputs = lock_layers(&dir, inputs)?;
         let tables: Vec<_> = inputs.iter().map(|layer| &layer.table).collect();
         let compacted = merge(&tables)?.ok_or(Error::InvalidBatch)?;
         let bytes = file::encode_with_limit(&compacted, block_size)?;
+        let lock = self.lock(&dir)?;
+        if read(&dir, LIST)? != list {
+            return Err(Error::ChangedStack);
+        }
+        let _inputs = lock_layers(&dir, inputs)?;
         publish(&dir, lock, prefix, compacted.header, &bytes)?;
         Ok(true)
     }

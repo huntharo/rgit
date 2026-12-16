@@ -370,14 +370,8 @@ impl LocalRepository {
         back.write_all(&gitdir)?;
         back.sync_content()?;
         failpoint("worktree.before-move")?;
-        for lock in [
-            &guard,
-            &locked_guard,
-            &head_guard,
-            &index_guard,
-            &back,
-            &front,
-        ] {
+        guard.confirm_ownership()?;
+        for lock in [&locked_guard, &head_guard, &index_guard, &back, &front] {
             lock.confirm_ownership()?;
         }
         super::super::branch::confirm(&table_guard)?;
@@ -554,7 +548,12 @@ impl<'a> Repair<'a> {
         })
     }
 
-    fn apply(self, guard: &LockFile<'_>, common: &Anchor, registry: &Anchor) -> Result<(), Error> {
+    fn apply(
+        self,
+        guard: &crate::write::Advisory<'_>,
+        common: &Anchor,
+        registry: &Anchor,
+    ) -> Result<(), Error> {
         let front = self
             .update_gitfile
             .then(|| LockFile::acquire_at(&self.wt, DOTGIT))

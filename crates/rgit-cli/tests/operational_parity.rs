@@ -333,11 +333,11 @@ fn bitmap_publication_failure_keeps_pack_readable_and_allows_retry() -> Result {
             .map(|entry| entry.path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "lock"))
             .collect::<Vec<_>>();
-        assert_eq!(locks.len(), if abort { 2 } else { 0 });
+        assert_eq!(locks.len(), if abort { 1 + usize::from(midx) } else { 0 });
         if abort {
             // The only concurrent process in this fixture has exited. Remove
             // the stale locks that this interrupted invocation created.
-            fs::remove_file(objects.join("rgit-maintenance.lock"))?;
+            assert!(!objects.join("rgit-maintenance.lock").exists());
             for lock in locks {
                 assert!(
                     lock.ends_with("multi-pack-index.lock")

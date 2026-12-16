@@ -663,8 +663,20 @@ fn interactive_rebase_recovers_a_durable_cursor_by_continuing_or_aborting() -> R
                     .output()?;
                 lifecycle_support::crash::expect_abort(&output, cut)?;
                 let git_dir = repo.root().join(".git");
-                let locks = ["worktrees.rgit.lock", "rgit-sparse-checkout-operation.lock"]
-                    .map(|name| git_dir.join(name));
+                assert!(!git_dir.join("worktrees.rgit.lock").exists());
+                assert!(!git_dir.join("rgit-sparse-checkout-operation.lock").exists());
+                let locks = [
+                    ".guard-worktrees.rgit",
+                    ".guard-rgit-sparse-checkout-operation",
+                ]
+                .map(|name| git_dir.join(name));
+                let writers = locks
+                    .iter()
+                    .map(fs::File::open)
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                for writer in &writers {
+                    writer.try_lock()?;
+                }
                 let before_locks = locks
                     .iter()
                     .map(fs::read)
@@ -679,8 +691,8 @@ fn interactive_rebase_recovers_a_durable_cursor_by_continuing_or_aborting() -> R
                 );
                 for (lock, bytes) in locks.iter().zip(before_locks) {
                     assert_eq!(fs::read(lock)?, bytes);
-                    fs::remove_file(lock)?;
                 }
+                drop(writers);
                 checked(
                     repo.command(RGIT)
                         .args(["rebase", action])
@@ -786,12 +798,12 @@ fn interactive_patch_recovers_the_selected_index_image() -> Result {
     )?;
     lifecycle_support::crash::expect_abort(&cut, "apply.journal-published")?;
     assert!(repo.root().join(".git/rgit-apply").is_file());
-    let guard = repo.root().join(".git/rgit-apply-operation.lock");
+    assert!(!repo.root().join(".git/rgit-apply-operation.lock").exists());
+    let guard = repo.root().join(".git/index.lock");
     let before = fs::read(&guard)?;
     let locked = input(repo.command(RGIT).args(["add", "-p"]), b"n\n")?;
     assert_eq!(locked.status.code(), Some(128));
     assert_eq!(fs::read(&guard)?, before);
-    fs::remove_file(guard)?;
     fs::remove_file(repo.root().join(".git/index.lock"))?;
     let retry = input(repo.command(RGIT).args(["add", "-p"]), b"n\n")?;
     assert!(retry.status.success(), "{}", describe(&retry));
@@ -824,7 +836,7 @@ fn interactive_rebase_exec_is_not_retried_after_interruption() -> Result {
         .output()?;
     lifecycle_support::crash::expect_abort(&first, "integration.interactive-before-exec")?;
     assert!(!repo.root().join("marker").exists());
-    fs::remove_file(repo.root().join(".git/worktrees.rgit.lock"))?;
+    assert!(!repo.root().join(".git/worktrees.rgit.lock").exists());
     repo.rgit(&["rebase", "--continue"])?;
     assert!(!repo.root().join("marker").exists());
     assert_eq!(

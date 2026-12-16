@@ -420,6 +420,22 @@ fn corrupt_stale_locked_and_readonly_cache_fall_back() -> Result {
     assert_eq!(fs::read(&lock)?, b"other writer");
     fs::remove_file(lock)?;
 
+    // A live advisory writer disables reuse too. An abandoned inode
+    // must permit reuse without any manual deletion.
+    let guard = root.join(".git/.guard-rgit-apfs-gen");
+    let writer = fs::File::create(&guard)?;
+    writer.try_lock()?;
+    if FAILPOINTS {
+        crate::lifecycle_support::crash::expect_injected(
+            &command(root, STATUS)
+                .env("RGIT_FAILPOINT", format!("{TRIPWIRE}:error"))
+                .output()?,
+            TRIPWIRE,
+        )?;
+    }
+    drop(writer);
+    no_leaf_open(root, DIFF, b"")?;
+
     let tracked = root.join("tracked");
     seed(&tracked, b"new line\n")?;
     let index = fs::read(root.join(".git/index"))?;
@@ -563,15 +579,18 @@ fn publication_crashes_leave_old_or_complete_images_and_preserve_index() -> Resu
                 .output()?,
             point,
         )?;
-        assert_eq!(lock.exists(), holds_lock, "{point}");
+        assert!(!lock.exists(), "{point}");
+        let guard = root.join(".git/.guard-rgit-apfs-gen");
+        assert_eq!(guard.exists(), holds_lock, "{point}");
         assert_eq!(fs::read(&cache)? != old, published, "{point}");
         if holds_lock {
-            let lock_image = fs::read(&lock)?;
+            let writer = fs::File::open(&guard)?;
+            writer.try_lock()?;
             clean(root, STATUS)?;
             clean(root, DIFF)?;
-            assert_eq!(fs::read(&lock)?, lock_image, "{point}");
+            assert!(guard.exists());
             assert_eq!(fs::read(&cache)?, old, "{point}");
-            fs::remove_file(&lock)?;
+            drop(writer);
         }
         if !published {
             clean(root, STATUS)?;

@@ -396,12 +396,16 @@ fn crash(root: &Path, branch: &str, point: &str) -> Result {
     assert!(!out.status.success(), "{out:?}");
     assert!(root.join(".git/rgit-integration").is_file(), "{out:?}");
     git(root, &["fsck", "--strict"])?;
-    let lock = root.join(".git/worktrees.rgit.lock");
+    assert!(!root.join(".git/worktrees.rgit.lock").exists());
+    let lock = root.join(".git/.guard-worktrees.rgit");
+    let live_writer = fs::File::open(&lock)?;
+    live_writer.try_lock()?;
     let owner = fs::read(&lock)?;
     let refused = run(Rgit, root, &["merge", "--abort"], b"")?;
     assert_eq!(refused.status.code(), Some(128));
     assert_eq!(fs::read(&lock)?, owner);
-    fs::remove_file(lock)?;
+    drop(live_writer);
+
     Ok(())
 }
 

@@ -9142,6 +9142,18 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/blame_revwalk_perf.rs::log_max_count_reads_only_k_commits_with_exact_c_git_parity"
     },
+    "REQ-WRITE-854": {
+      "statement": "Private journal publication excludes a live writer, reuses an abandoned guard inode and creates no fixed journal lockfile.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/lock.rs::private_writer_excludes_live_peers_and_reuses_crash_inode"
+    },
+    "REQ-WRITE-855": {
+      "statement": "A repack paused after syncing its temporary pack holds neither multi-pack-index.lock nor rgit-maintenance.lock.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/pack_transfer_perf.rs::synced_pack_is_renamed_under_its_publication_lock"
+    },
     "REQ-PERF-934": {
       "statement": "SHA-1 and SHA-256 graphs with corrected dates check both generation recurrences in one file-order pass and reject a cycle even with a valid checksum.",
       "tier": "os_oracle",

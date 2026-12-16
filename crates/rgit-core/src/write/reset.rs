@@ -485,10 +485,6 @@ impl LocalRepository {
             }
             Head::Detached(_) => None,
         };
-        let packed_guard = self.store.lock_ref(&self.common, b"packed-refs")?;
-        let mut orig_lock = old
-            .map(|_| LockFile::acquire_at(&self.git, b"ORIG_HEAD"))
-            .transpose()?;
         let mut index_lock = checkout
             .as_ref()
             .map(|_| LockFile::acquire_at(&self.git, b"index"))
@@ -496,10 +492,6 @@ impl LocalRepository {
         self.check_head(&head, old)?;
         if let Some(snapshot) = &snapshot {
             snapshot.confirm(&self.git)?;
-        }
-        if let (Some(lock), Some(old)) = (&mut orig_lock, old) {
-            lock.write_all(&direct(old)?)?;
-            lock.sync_content()?;
         }
         if let (Some(lock), Some((bytes, _))) = (&mut index_lock, &checkout) {
             lock.write_all(bytes)?;
@@ -512,6 +504,14 @@ impl LocalRepository {
         create_ref_dirs(&self.git, b"logs/HEAD")?;
         if let Head::Branch(name) = &head {
             create_ref_dirs(&self.common, &join(b"logs", name))?;
+        }
+        let packed_guard = self.store.lock_ref(&self.common, b"packed-refs")?;
+        let mut orig_lock = old
+            .map(|_| LockFile::acquire_at(&self.git, b"ORIG_HEAD"))
+            .transpose()?;
+        if let (Some(lock), Some(old)) = (&mut orig_lock, old) {
+            lock.write_all(&direct(old)?)?;
+            lock.sync_content()?;
         }
         failpoint("reset.before-worktree")?;
 

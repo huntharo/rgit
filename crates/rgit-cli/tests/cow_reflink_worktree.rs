@@ -795,12 +795,12 @@ fn reshare_crashes_never_lose_bytes_and_recover_on_the_next_run() -> Result {
         assert_eq!(fs::read(linked.join("big.bin"))?, expected, "{point}");
         assert_eq!(fs::read(main.join("big.bin"))?, expected, "{point}");
         clean(&linked)?;
-        // The crashed writer's ledger lock stays; only the operator removes it.
-        let lock = main.join(".git/rgit-cow-ledger.lock");
-        assert!(lock.exists(), "{point}");
+        assert!(!main.join(".git/rgit-cow-ledger.lock").exists(), "{point}");
+        let writer = fs::File::open(main.join(".git/.guard-rgit-cow-ledger"))?;
+        writer.try_lock()?;
         let blocked = rgit_failing(&main, &["worktree", "reshare"])?;
         assert!(!blocked.stderr.is_empty());
-        fs::remove_file(&lock)?;
+        drop(writer);
         let recovered = rgit(&main, &["worktree", "reshare", "--verbose"])?;
         assert!(
             private_entries(&linked)?.is_empty(),

@@ -135,8 +135,8 @@ fn am_process_abort_after_ref_publication_does_not_replay_the_commit_twice() -> 
         assert_eq!(git(root, &["rev-parse", "HEAD^{tree}"])?.stdout, first);
         git(root, &["fsck", "--strict"])?;
 
-        // The failed child has exited. Release only its known operation lock.
-        fs::remove_file(root.join(".git/rgit-apply-operation.lock"))?;
+        // The kernel released the operation guard when the child exited.
+        assert!(!root.join(".git/rgit-apply-operation.lock").exists());
         let foreign = root.join(".git/refs/heads/foreign.lock");
         fs::write(&foreign, b"foreign writer")?;
         success(Driver::Rgit, root, &["am", "--continue"], b"")?;

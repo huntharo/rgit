@@ -369,17 +369,11 @@ mod cow {
                     .output()?,
                 cut,
             )?;
-            assert_eq!(
-                lock.exists(),
-                !matches!(cut, "lock.renamed-unverified" | "lock.after-rename"),
-                "{cut}"
-            );
-            if lock.exists() {
-                let held = fs::read(&lock)?;
-                assert!(!rgit(root, &args)?.status.success());
-                assert_eq!(fs::read(&lock)?, held);
-                fs::remove_file(lock)?;
-            }
+            assert!(!lock.exists(), "{cut}");
+            let writer = fs::File::open(root.join(".git/.guard-rgit-cow-ledger"))?;
+            writer.try_lock()?;
+            assert!(!rgit(root, &args)?.status.success());
+            drop(writer);
             for retry in [false, true] {
                 if retry {
                     ok(rgit(root, &args)?)?;

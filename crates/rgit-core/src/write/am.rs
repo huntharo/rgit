@@ -222,7 +222,7 @@ impl Repository {
             self.conflict_style()?;
         }
         super::commit::validate_signature(committer)?;
-        let guard = LockFile::acquire_at(&local.git, GUARD)?;
+        let guard = crate::write::Advisory::acquire(&local.git, GUARD)?;
         let (directory, state, mut mail) = if let AmAction::Start(input) = action {
             local.preflight()?;
             if recover(&local)? {
@@ -836,7 +836,11 @@ fn initialize(local: &LocalRepository, state: &State, input: &[u8]) -> Result<An
 }
 
 fn write(root: &Anchor, name: &[u8], bytes: &[u8]) -> Result<(), Error> {
-    let mut lock = LockFile::acquire_at(root, name)?;
+    let mut lock = if matches!(name, STATE | MAIL) {
+        LockFile::private(root, name)?
+    } else {
+        LockFile::acquire_at(root, name)?
+    };
     lock.write_all(bytes)?;
     lock.commit()
 }

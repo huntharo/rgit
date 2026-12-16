@@ -116,7 +116,7 @@ impl Repository {
                 "receive checkout requires a branch",
             ))?;
         let local = LocalRepository::from_store(self.inner.clone())?;
-        let _guard = LockFile::acquire_at(&local.git, journal::GUARD)?;
+        let _guard = crate::write::Advisory::acquire(&local.git, journal::GUARD)?;
         if journal::recover(&local)? {
             let head = local.head()?;
             if head == Head::Branch(reference.to_vec()) && local.head_oid(&head)? == Some(new.oid())
@@ -239,7 +239,7 @@ impl LocalRepository {
         options: CheckoutOptions,
         allow_revision: bool,
     ) -> Result<bool, Error> {
-        let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
+        let _operation = crate::write::Advisory::acquire(&self.git, journal::GUARD)?;
         if journal::recover(self)? {
             return Ok(false);
         }
@@ -836,27 +836,24 @@ impl LocalRepository {
     ) -> Result<(), Error> {
         preflight_path(&self.git, b"logs/HEAD")?;
         let signature = self.log_identity()?;
+        if let Head::Branch(name) = &new.head {
+            if !new.shared {
+                self.require_unused(name, *old == new.head)?;
+            }
+            if new.id.is_some() && new.write_branch == Some(None) {
+                self.prepare_branch(name)?;
+            }
+        }
         let mut head_lock = self.store.lock_ref(&self.git, HEAD)?;
         self.check_head(old, old_id)?;
         let mut branch_lock = match &new.head {
             Head::Branch(name) if new.id.is_none() => {
                 // An orphan branch stays unborn: no lock (its directories
                 // may not exist), only the absence check under HEAD's lock.
-                if !new.shared {
-                    self.require_unused(name, *old == new.head)?;
-                }
                 self.check_branch(name, None)?;
                 None
             }
-            Head::Branch(name) => {
-                if !new.shared {
-                    self.require_unused(name, *old == new.head)?;
-                }
-                if new.write_branch == Some(None) {
-                    self.prepare_branch(name)?;
-                }
-                Some(self.lock_branch(name, new.write_branch.unwrap_or(new.id))?)
-            }
+            Head::Branch(name) => Some(self.lock_branch(name, new.write_branch.unwrap_or(new.id))?),
             Head::Detached(_) => None,
         };
         let source_lock = match old {
@@ -865,7 +862,6 @@ impl LocalRepository {
             }
             Head::Branch(_) | Head::Detached(_) => None,
         };
-        let packed_lock = self.store.lock_ref(&self.common, b"packed-refs")?;
         head_lock.write_all(&new.head.encode()?)?;
         head_lock.sync_content()?;
         create_ref_dirs(&self.git, b"logs/HEAD")?;
@@ -873,6 +869,7 @@ impl LocalRepository {
             lock.write_all(&direct(id)?)?;
             lock.sync_content()?;
         }
+        let packed_lock = self.store.lock_ref(&self.common, b"packed-refs")?;
         self.check_head(old, old_id)?;
         head_lock.confirm_ownership()?;
         packed_lock.confirm_ownership()?;
@@ -1006,7 +1003,7 @@ impl LocalRepository {
         force: bool,
         overlay: bool,
     ) -> Result<usize, Error> {
-        let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
+        let _operation = crate::write::Advisory::acquire(&self.git, journal::GUARD)?;
         if journal::recover(self)? {
             return Ok(0);
         }

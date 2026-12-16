@@ -354,8 +354,8 @@ fn manual_notes_merge_recovers_before_state_and_after_ref_publication() -> Resul
             initial
         );
         assert!(worktree.is_dir());
+        assert!(!lock.exists());
         for path in [
-            lock.clone(),
             repo.join(".git/NOTES_MERGE_PARTIAL.lock"),
             repo.join(".git/NOTES_MERGE_REF.lock"),
             repo.join(".git/reftable/tables.list.lock"),
@@ -382,7 +382,7 @@ fn manual_notes_merge_recovers_before_state_and_after_ref_publication() -> Resul
             b"recovered resolution\n"
         );
         assert!(result.is_file());
-        fs::remove_file(lock)?;
+        assert!(!lock.exists());
         run(repo, &["notes", "merge", "--commit"])?;
         assert_eq!(
             git(repo, &["rev-parse", "refs/notes/commits"])?.stdout,

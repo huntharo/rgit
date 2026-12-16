@@ -269,7 +269,7 @@ impl LocalRepository {
         // from the sample, or even refresh stat rows over concurrent staging.
         let snapshot = IndexSnapshot::read(&self.git)?;
         let state = snapshot.decode(self)?;
-        let lock = LockFile::acquire_at(&self.common, cow::LEDGER)?;
+        let lock = LockFile::private(&self.common, cow::LEDGER)?;
         let mut records = ledger::load(&self.common)?;
         if !cow::probe::clones(wt)? || !cow::probe::exchanges(wt)? {
             return Ok(());
@@ -376,7 +376,7 @@ impl LocalRepository {
         // One live reshare at a time; checkouts skip ledger updates while it
         // is held.
         let lock = (!dry_run)
-            .then(|| LockFile::acquire_at(&self.common, cow::LEDGER))
+            .then(|| LockFile::private(&self.common, cow::LEDGER))
             .transpose()?;
         let known = ledger::load(&self.common)?;
         let uid = crate::fsx::current_owner()?;

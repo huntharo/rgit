@@ -1098,15 +1098,12 @@ fn crashed_writers_leave_their_locks_and_fresh_processes_can_recover() -> Result
         assert_eq!(git(root, &["cat-file", "-t", &id])?.stdout, b"blob\n");
     }
     let lock = root.join(".git/objects/rgit-maintenance.lock");
-    let held = fs::read(&lock)?;
+    assert!(!lock.exists());
+    let midx = root.join(".git/objects/pack/multi-pack-index.lock");
+    let held = fs::read(&midx)?;
     assert!(!native(root).args(args).output()?.status.success());
-    assert_eq!(fs::read(&lock)?, held);
-    for name in [
-        ".git/objects/rgit-maintenance.lock",
-        ".git/objects/pack/multi-pack-index.lock",
-    ] {
-        fs::remove_file(root.join(name))?;
-    }
+    assert_eq!(fs::read(&midx)?, held);
+    fs::remove_file(midx)?;
     success(native(root).args(args).output()?)?;
     git(root, &["fsck", "--strict", "--no-dangling"])?;
     Ok(())

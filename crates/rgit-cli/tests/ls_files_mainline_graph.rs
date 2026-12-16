@@ -939,17 +939,17 @@ fn crashed_no_commit_resolution_keeps_its_lock_and_resumes() -> Result {
                 .env("RGIT_FAILPOINT", "integration.no-commit-before-advance")
                 .output()?;
             assert!(!crashed.status.success(), "{crashed:?}");
-            // The interrupted writer's locks refuse later writers until an
-            // operator removes them; rgit never breaks another writer's lock.
-            let stale = a.join(".git/worktrees.rgit.lock");
+            // A live successor can claim the abandoned inode immediately.
+            assert!(!a.join(".git/worktrees.rgit.lock").exists());
+            let stale = a.join(".git/.guard-worktrees.rgit");
+            let live_writer = fs::File::open(&stale)?;
+            live_writer.try_lock()?;
             let index_lock = a.join(".git/index.lock");
-            assert!(stale.exists() || index_lock.exists());
             let refused = rgit(a, &["cherry-pick", "--continue"])?;
             assert_eq!(refused.status.code(), Some(128), "{refused:?}");
-            for lock in [stale, index_lock] {
-                if lock.exists() {
-                    fs::remove_file(lock)?;
-                }
+            drop(live_writer);
+            if index_lock.exists() {
+                fs::remove_file(index_lock)?;
             }
             let resumed = rgit(a, &["cherry-pick", "--continue"])?;
             // Recovery must still refuse to overwrite the staged resolution.

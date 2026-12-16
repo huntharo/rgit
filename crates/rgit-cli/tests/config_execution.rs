@@ -615,7 +615,7 @@ fn rebase_post_rewrite_retains_committed_mappings_after_interruption() -> Result
     let rewritten_first = head(&repo)?;
     assert_ne!(rewritten_first, first);
     // The subprocess is dead. Clear the lock that the abort left behind.
-    fs::remove_file(repo.join(".git/worktrees.rgit.lock"))?;
+    assert!(!repo.join(".git/worktrees.rgit.lock").exists());
     ok(both(&repo, true).args(["rebase", "--continue"]))?;
     let rewritten_last = head(&repo)?;
     assert_ne!(rewritten_last, last);

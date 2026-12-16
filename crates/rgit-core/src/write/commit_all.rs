@@ -26,7 +26,7 @@ pub(super) fn save(
     if header.len() + before.map_or(0, <[u8]>::len) + after.len() > LIMIT {
         return Err(malformed());
     }
-    let mut lock = LockFile::acquire_at(git, JOURNAL)?;
+    let mut lock = LockFile::private(git, JOURNAL)?;
     if read(git, JOURNAL, LIMIT)?.is_some() {
         return Err(malformed());
     }
@@ -48,7 +48,7 @@ impl Repository {
         if read(&git, JOURNAL, LIMIT)?.is_none() {
             return Ok(false);
         }
-        let guard = LockFile::acquire_at(&git, GUARD)?;
+        let guard = crate::write::Advisory::acquire(&git, GUARD)?;
         let Some(data) = read(&git, JOURNAL, LIMIT)? else {
             return Ok(false);
         };

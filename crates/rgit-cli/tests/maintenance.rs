@@ -835,15 +835,11 @@ fn gc_preserves_independent_reachability_roots_at_prune_cuts() -> Result {
                 child.arg("-C").arg(root).args(["gc", prune]);
                 lifecycle_support::crash::with_failpoint(&mut child, &format!("{cut}:abort"));
                 lifecycle_support::crash::expect_abort(&child.output()?, cut)?;
-                for name in [
-                    "maintenance.lock",
-                    "rgit-maintenance.lock",
-                    "pack/multi-pack-index.lock",
-                ] {
-                    let lock = root.join(".git/objects").join(name);
-                    if lock.exists() {
-                        fs::remove_file(lock)?;
-                    }
+                assert!(!root.join(".git/objects/maintenance.lock").exists());
+                assert!(!root.join(".git/objects/rgit-maintenance.lock").exists());
+                let lock = root.join(".git/objects/pack/multi-pack-index.lock");
+                if lock.exists() {
+                    fs::remove_file(lock)?;
                 }
                 for phase in ["crash", "retry"] {
                     if phase == "retry" {
