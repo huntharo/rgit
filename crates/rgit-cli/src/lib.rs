@@ -6082,6 +6082,7 @@ mod tests {
                     "--filter=combine:blob:none+sparse:oid=HEAD%3aspec",
                     "HEAD",
                 ],
+                &["rgit", "branch", "-f", "topic", "HEAD"],
                 &["rgit", "branch", "-vv", "--sort=-refname", "--no-merged"],
                 &["rgit", "format-patch", "--base=auto", "--stdout", "HEAD~2"],
                 &["rgit", "worktree", "remove", "-f", "-f", "linked"],
