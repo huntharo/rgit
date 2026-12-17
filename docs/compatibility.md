@@ -1451,8 +1451,16 @@ uses bounded file similarity and unambiguous directory destinations.
 Ambiguous mappings and occupied destinations are left at their original
 paths.
 
-Other history limits include replay of at most 10,000 steps and a
-text edit matrix of at most 16 million cells. Octopus merge replay, revision ranges for pick/revert, custom merge drivers and
+Three-way text merges use histogram anchors and linear-space Myers search
+for regions without rare matches (PWR-879). Standalone `merge-file` uses
+Myers directly. Both limit each input to one million lines and share a
+budget of 16 million search steps across the two alignments and conflict
+refinement for one kernel merge. Sparse changes can span large files.
+High edit distance and repeated scans of ambiguous regions can still
+exhaust the budget. Equally valid alignments can differ from C Git.
+
+History replay is limited to 10,000 steps. Octopus merge replay, revision
+ranges for pick/revert, custom merge drivers and
 custom conflict styles remain outside this slice. Clean and smudge filters
 and built-in conversions apply during integration. Clone,
 fetch and pull retain the transport capability exclusions. See

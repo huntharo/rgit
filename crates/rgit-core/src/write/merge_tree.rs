@@ -486,7 +486,7 @@ impl Repository {
                                 options,
                             )
                         })
-                        .map_err(|_| WorkflowError::Limit("three-way line matrix"))?;
+                        .map_err(|_| WorkflowError::Limit("three-way line merge work"))?;
                     if outcome == BlobPlan::BinaryConflict {
                         plan.messages.push(message(
                             path,

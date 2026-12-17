@@ -240,7 +240,7 @@ fn seeded_styles_agree_on_cleanliness_and_sides() {
             run(ConflictStyle::Diff3),
             run(ConflictStyle::Zdiff3),
         ) else {
-            panic!("seed {seed}: line matrix limit on a tiny input");
+            panic!("seed {seed}: line work limit on a tiny input");
         };
         let text = |plan: &BlobPlan| match plan {
             BlobPlan::Clean(data) | BlobPlan::Conflict(data) => {

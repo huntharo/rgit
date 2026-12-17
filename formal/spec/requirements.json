@@ -9465,6 +9465,36 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::maintenance_config_and_signing"
+    },
+    "REQ-MERGE-879": {
+      "statement": "Independent insertions around a repeated line merge cleanly with the C Git tree and worktree bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::repeated_lines_merge_cleanly"
+    },
+    "REQ-MERGE-880": {
+      "statement": "A repeated-line alignment adds no extra stages when another path conflicts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::repeated_lines_leave_only_genuine_conflict_stages"
+    },
+    "REQ-MERGE-881": {
+      "statement": "Repeated context at the edge of an overlapping change yields C Git marker boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::repeated_lines_match_conflict_marker_boundaries"
+    },
+    "REQ-MERGE-882": {
+      "statement": "Sparse edits spanning more than four thousand lines merge to the C Git result.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::sparse_edits_span_more_than_four_thousand_lines"
+    },
+    "REQ-MERGE-883": {
+      "statement": "Repeated lines with high edit distance exhaust a bounded search and return a typed refusal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/merge.rs::high_distance_repeated_lines_exhaust_the_search_budget"
     }
   }
 }

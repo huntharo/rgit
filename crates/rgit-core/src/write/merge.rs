@@ -4268,18 +4268,19 @@ impl IntegrationPlan {
                             )
                         }
                     });
-                    let bytes =
-                        match result.map_err(|_| WorkflowError::Limit("three-way line matrix"))? {
-                            BlobPlan::Clean(data) => Some(data),
-                            BlobPlan::Conflict(data) => {
-                                plan.stages.insert((*path).clone(), stages);
-                                Some(data)
-                            }
-                            BlobPlan::BinaryConflict => {
-                                plan.stages.insert((*path).clone(), stages);
-                                None
-                            }
-                        };
+                    let bytes = match result
+                        .map_err(|_| WorkflowError::Limit("three-way line merge work"))?
+                    {
+                        BlobPlan::Clean(data) => Some(data),
+                        BlobPlan::Conflict(data) => {
+                            plan.stages.insert((*path).clone(), stages);
+                            Some(data)
+                        }
+                        BlobPlan::BinaryConflict => {
+                            plan.stages.insert((*path).clone(), stages);
+                            None
+                        }
+                    };
                     if let Some(data) = bytes {
                         let oid = hash_object(history.local.hash(), ObjectKind::Blob, &data)?.oid();
                         plan.blobs.insert(oid, data);

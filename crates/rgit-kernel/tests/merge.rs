@@ -85,9 +85,21 @@ fn line_merge_keeps_disjoint_edits_and_marks_overlapping_edits() {
         merge(b"base\0", b"base\0", b"theirs\0"),
         Ok(BlobPlan::Clean(b"theirs\0".to_vec()))
     );
-    assert_eq!(
+    assert!(matches!(
         merge(&b"a\n".repeat(4000), &b"b\n".repeat(4000), b"theirs"),
-        Err(MergeError::LineMatrixLimit)
+        Ok(BlobPlan::Conflict(_))
+    ));
+}
+
+#[test]
+fn high_distance_repeated_lines_exhaust_the_search_budget() {
+    // Both symbols occur often on both sides, so there is no rare anchor
+    // or absent line. At most 100 lines survive in order.
+    let base = [b"a\n".repeat(3850), b"b\n".repeat(100)].concat();
+    let ours = [b"b\n".repeat(3850), b"a\n".repeat(100)].concat();
+    assert_eq!(
+        merge_blob(&base, &ours, b"other\n", b"HEAD", b"side"),
+        Err(MergeError::LineWorkLimit)
     );
 }
 

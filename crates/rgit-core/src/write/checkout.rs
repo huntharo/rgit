@@ -1222,7 +1222,7 @@ impl LocalRepository {
                         marker_width: 7,
                     },
                 )
-                .map_err(|_| WorkflowError::Limit("three-way line matrix"))?;
+                .map_err(|_| WorkflowError::Limit("three-way line merge work"))?;
                 let id = installs.install(
                     &self.common,
                     self.hash(),

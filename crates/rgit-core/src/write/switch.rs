@@ -1193,7 +1193,7 @@ impl Checkout {
                             marker_width: 7,
                         },
                     )
-                    .map_err(|_| WorkflowError::Limit("three-way line matrix"))?;
+                    .map_err(|_| WorkflowError::Limit("three-way line merge work"))?;
                     loaded = loaded
                         .saturating_add(data.len())
                         .saturating_add(merged.output.len());
