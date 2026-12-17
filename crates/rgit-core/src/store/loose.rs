@@ -140,13 +140,20 @@ pub(super) fn inflate_buffered(
     scratch: &mut [u8],
 ) -> Result<Vec<u8>, Error> {
     let mut output = Vec::new();
-    inflate_chunks(input, limit, stream, scratch, |bytes| {
-        output
-            .try_reserve(bytes.len())
-            .map_err(|_| Error::Limit("inflated object allocation"))?;
-        output.extend_from_slice(bytes);
-        Ok(())
-    })?;
+    inflate_chunks(
+        input,
+        limit,
+        stream,
+        scratch,
+        |_| {},
+        |bytes| {
+            output
+                .try_reserve(bytes.len())
+                .map_err(|_| Error::Limit("inflated object allocation"))?;
+            output.extend_from_slice(bytes);
+            Ok(())
+        },
+    )?;
     Ok(output)
 }
 
@@ -155,18 +162,18 @@ pub(super) fn inflate_chunks(
     limit: usize,
     stream: &mut Inflate,
     scratch: &mut [u8],
+    mut consumed: impl FnMut(&[u8]),
     mut emit: impl FnMut(&[u8]) -> Result<(), Error>,
 ) -> Result<usize, Error> {
     let mut total = 0;
     loop {
         let available = (limit - total + 1).min(scratch.len());
         let before = stream.total_in();
-        let status = stream.decompress(
-            input.fill_buf()?,
-            &mut scratch[..available],
-            InflateFlush::NoFlush,
-        );
+        let compressed = input.fill_buf()?;
+        let status =
+            stream.decompress(compressed, &mut scratch[..available], InflateFlush::NoFlush);
         let read = (stream.total_in() - before) as usize;
+        consumed(&compressed[..read]);
         // Consume what zlib read even on failure, so pack recovery can
         // resume at the byte after a stream whose final check failed.
         #[cfg(test)]

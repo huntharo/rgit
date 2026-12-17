@@ -886,6 +886,25 @@ impl PackWindowCache {
         }
     }
 
+    fn record_crc(
+        &mut self,
+        file: &mut File,
+        mut at: u64,
+        end: u64,
+    ) -> Result<crc32fast::Hasher, Error> {
+        let mut crc = crc32fast::Hasher::new();
+        while at < end {
+            let bytes = self.slice_at(file, at)?;
+            let n = bytes.len().min((end - at) as usize);
+            if n == 0 {
+                return Err(Error::Malformed("truncated pack entry"));
+            }
+            crc.update(&bytes[..n]);
+            at += n as u64;
+        }
+        Ok(crc)
+    }
+
     fn find_window(&self, pos: u64) -> Option<usize> {
         self.windows
             .iter()
@@ -935,7 +954,7 @@ impl PackWindowCache {
             filled += n;
         }
         buf.truncate(filled);
-        super::odb::bump_pack_window_fill();
+        super::odb::bump_pack_window_fill(buf.len());
         self.clock = self.clock.wrapping_add(1);
         let window = PackWindow {
             offset: win_start,
@@ -1134,7 +1153,7 @@ impl DecodeBuffers {
     // Growing a contiguous allocation geometrically can leave several
     // large freed buffers resident for each object. Decode into bounded
     // blocks, then allocate exactly the length the stream produced.
-    fn inflate_large(&mut self, input: &mut &[u8], size: usize) -> Result<Vec<u8>, Error> {
+    fn inflate_large(&mut self, input: &mut impl BufRead, size: usize) -> Result<Vec<u8>, Error> {
         let mut chunks = Vec::new();
         let mut block = Vec::new();
         let mut used = 0;
@@ -1149,12 +1168,9 @@ impl DecodeBuffers {
             let consumed = self.stream.total_in() as usize;
             let status = self
                 .stream
-                .decompress(
-                    &input[consumed..],
-                    &mut block[used..],
-                    InflateFlush::NoFlush,
-                )
+                .decompress(input.fill_buf()?, &mut block[used..], InflateFlush::NoFlush)
                 .map_err(Error::Inflate)?;
+            input.consume(self.stream.total_in() as usize - consumed);
             let written = self.stream.total_out() as usize;
             if written > size {
                 return Err(Error::Limit("inflated object size"));
@@ -1172,7 +1188,6 @@ impl DecodeBuffers {
                 return Err(Error::Malformed("truncated zlib stream"));
             }
         }
-        *input = &input[self.stream.total_in() as usize..];
         Ok(chunks.concat())
     }
 }
@@ -1279,7 +1294,7 @@ impl Pack {
         }
         let windows = match whole_buf {
             Some(buf) => {
-                super::odb::bump_pack_window_fill();
+                super::odb::bump_pack_window_fill(buf.len());
                 PackWindowCache::with_whole_pack(meta.len, buf)
             }
             // Large positional indexes serve scattered object reads. Avoid
@@ -1471,7 +1486,11 @@ impl Pack {
             return Err(Error::Limit("object size"));
         }
         decode.stream.reset(true);
-        let data = inflate_buffered(&mut reader, size, &mut decode.stream, &mut decode.scratch)?;
+        let data = if size > 2 * 1024 * 1024 {
+            decode.inflate_large(&mut reader, size)?
+        } else {
+            inflate_buffered(&mut reader, size, &mut decode.stream, &mut decode.scratch)?
+        };
         let end = reader.pos;
         self.verify_record_crc(entry, end)?;
         if data.len() != size {
@@ -1484,17 +1503,7 @@ impl Pack {
         if let Some(expected) = entry.stream_crc.or(entry.crc) {
             // The positional lookup has no reverse table. The zlib stream
             // supplies its exact end, including when it crosses a window.
-            let mut at = entry.offset;
-            let mut crc = crc32fast::Hasher::new();
-            while at < end {
-                let bytes = self.windows.slice_at(&mut self.file, at)?;
-                let n = bytes.len().min((end - at) as usize);
-                if n == 0 {
-                    return Err(Error::Malformed("truncated pack entry"));
-                }
-                crc.update(&bytes[..n]);
-                at += n as u64;
-            }
+            let crc = self.windows.record_crc(&mut self.file, entry.offset, end)?;
             if crc.finalize() != expected {
                 return Err(Error::Checksum("pack entry"));
             }
@@ -1511,6 +1520,12 @@ impl Pack {
         decode: &mut DecodeBuffers,
     ) -> Result<bool, Error> {
         let len = self.record_len(entry)?;
+        // Connectivity consumes each direct blob once. Limit the ordinary
+        // MiB windows here without changing positional or bulk readers.
+        if self.windows.window_size == PACK_WINDOW_SIZE && self.windows.max_windows > 2 {
+            self.windows.max_windows = 2;
+            self.windows.windows.truncate(2);
+        }
         let mut input = WindowReader {
             file: &mut self.file,
             windows: &mut self.windows,
@@ -1522,6 +1537,16 @@ impl Pack {
             return Ok(false);
         }
         super::bump_pack_record_reads();
+        // Include the pack header, then only the compressed bytes zlib
+        // consumes. Positional indexes may also buffer the next record.
+        let expected = entry.stream_crc.or(entry.crc);
+        let mut crc = expected
+            .map(|_| {
+                input
+                    .windows
+                    .record_crc(input.file, entry.offset, input.pos)
+            })
+            .transpose()?;
         let mut hash = blob_hash(oid, size)?;
         decode.stream.reset(true);
         let actual = super::loose::inflate_chunks(
@@ -1529,6 +1554,11 @@ impl Pack {
             size,
             &mut decode.stream,
             &mut decode.scratch,
+            |bytes| {
+                if let Some(crc) = &mut crc {
+                    crc.update(bytes);
+                }
+            },
             |chunk| {
                 hash.update(chunk);
                 Ok(())
@@ -1537,8 +1567,9 @@ impl Pack {
         if actual != size || entry.end.is_some_and(|end| end != input.pos) {
             return Err(Error::Malformed("pack entry size"));
         }
-        let end = input.pos;
-        self.verify_record_crc(entry, end)?;
+        if crc.map(crc32fast::Hasher::finalize) != expected {
+            return Err(Error::Checksum("pack entry"));
+        }
         if hash.finish()? != oid {
             return Err(Error::HashMismatch(oid));
         }
