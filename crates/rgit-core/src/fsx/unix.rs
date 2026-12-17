@@ -184,6 +184,14 @@ impl<'a> DirCache<'a> {
         Ok(self.held.last().map_or(self.root, |entry| &entry.1).clone())
     }
 
+    /// A read-only scan over a held prefix. Callers must independently
+    /// check the path from the worktree root before publication.
+    pub(crate) fn lstat_held(&mut self, path: &[u8]) -> Result<Option<Meta>, Error> {
+        match path.iter().rposition(|&b| b == b'/') {
+            Some(end) => self.get_held(&path[..end])?.lstat(&path[end + 1..]),
+            None => self.root.lstat(path),
+        }
+    }
     pub(crate) fn lstat(&mut self, path: &[u8]) -> Result<Option<Meta>, Error> {
         match path.iter().rposition(|&b| b == b'/') {
             Some(end) => self.get(&path[..end])?.lstat(&path[end + 1..]),

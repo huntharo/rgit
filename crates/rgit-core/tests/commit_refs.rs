@@ -1768,3 +1768,49 @@ mod failpoints {
         Ok(())
     }
 }
+
+#[test]
+fn fast_forward_progress_requires_ancestry_and_preserves_missing_parents() -> Result {
+    use rgit_core::write::{HistoryOutcome, MergePolicy, MergeSettings};
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let base = repo_with_commit(dir, "sha1")?;
+    for content in ["old", "new"] {
+        for path in ["nested/a", "nested/b"] {
+            write_file(dir, path, content)?;
+        }
+        git(dir, &["add", "nested"])?;
+        git(dir, &["commit", "-qm", content])?;
+    }
+    let tip = rev(dir, "HEAD")?;
+    let old = rev(dir, "HEAD^")?;
+    git(dir, &["reset", "--hard", &base])?;
+    write_file(dir, "side", "side")?;
+    git(dir, &["add", "side"])?;
+    git(dir, &["commit", "-qm", "side"])?;
+    let side = rev(dir, "HEAD")?;
+    git(dir, &["reset", "--hard", &old])?;
+    let repo = Repository::discover_integration(dir)?;
+    let mut started = Vec::new();
+    let mut merge = |target: &str| {
+        repo.merge_heads_with_progress(
+            &[target.as_bytes()],
+            MergePolicy::FastForwardOnly,
+            &request(b"merge\n"),
+            None,
+            None,
+            &MergeSettings::default(),
+            &mut |from, to| started.push((from, to)),
+        )
+    };
+    assert_eq!(merge(&base)?, HistoryOutcome::UpToDate);
+    assert!(matches!(merge(&side), Err(Error::UnsupportedHistory(_))));
+    std::fs::rename(dir.join("nested"), dir.join("away"))?;
+    assert!(merge(&tip).is_err());
+    assert_eq!(rev(dir, "HEAD")?, old);
+    assert!(!dir.join("nested").exists());
+    std::fs::rename(dir.join("away"), dir.join("nested"))?;
+    assert_eq!(merge(&tip)?, HistoryOutcome::Complete);
+    assert_eq!(started, vec![(oid(&old)?, oid(&tip)?); 2]);
+    fsck(dir)
+}

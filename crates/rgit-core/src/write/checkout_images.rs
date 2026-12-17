@@ -18,6 +18,14 @@ pub(in crate::write) struct Images {
 }
 
 impl Images {
+    // The verifier has already authenticated this image and charged
+    // its capacity to the bounded fast-forward worker cache.
+    pub(in crate::write) fn cache_verified(&mut self, id: Oid, data: Vec<u8>) {
+        if !self.contains(id) {
+            self.small.insert(id, data);
+        }
+    }
+
     pub(in crate::write) fn contains(&self, id: Oid) -> bool {
         self.small.contains_key(&id) || self.offsets.contains_key(&id)
     }

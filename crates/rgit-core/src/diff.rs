@@ -182,6 +182,19 @@ pub fn change_damage(old: &[u8], new: &[u8]) -> usize {
 }
 
 impl Repository {
+    /// Speculative tree comparisons must never trigger object fetching
+    /// or depend on a thread-local replacement policy.
+    pub fn can_overlap_tree_diff(&self) -> bool {
+        !failpoint_active()
+            && !sequential_content_forced()
+            && !crate::transport::promisor::configured(&self.inner)
+            && crate::replace::base()
+                .and_then(|prefix| crate::replace::snapshot(&self.inner, &prefix))
+                .is_ok_and(|refs| refs.is_empty())
+    }
+}
+
+impl Repository {
     /// Resolve tree-ish endpoints or choose the first best merge base for a
     /// symmetric comparison. The right endpoint always supplies the new side.
     pub fn diff_range(&self, range: DiffRange<'_>) -> Result<DiffRangeEndpoints, Error> {
@@ -1490,7 +1503,7 @@ pub(crate) fn report_pair(
         && !request.content.ignore_blank_lines
         && request.content.anchors.is_empty()
     {
-        crate::diff_options::alignment::quick_counts(old, new)
+        crate::diff_options::counts::counts(old, new)
     } else {
         None
     };

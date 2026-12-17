@@ -8,6 +8,7 @@ use similar::{DiffOp, DiffTag, group_diff_ops};
 use crate::{Error, log_show::FileStat};
 
 pub(crate) mod alignment;
+pub(crate) mod counts;
 pub(crate) mod heading;
 pub mod moved;
 

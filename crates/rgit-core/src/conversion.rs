@@ -376,6 +376,12 @@ impl Conversion {
         })
     }
 
+    /// LF checkout never inserts bytes. Auto text cleaning preserves
+    /// an exact blob match, including an indexed CRLF preimage.
+    pub(crate) fn plain_lf(self) -> bool {
+        self.eol != Eol::Crlf && matches!(self.encoding, Encoding::Bytes) && self.ident.is_none()
+    }
+
     pub(crate) fn active(self) -> bool {
         self.text != Text::Binary
             || !matches!(self.encoding, Encoding::Bytes)

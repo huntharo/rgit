@@ -613,6 +613,10 @@ impl ObjectDatabase {
         self.point_read(oid, false)
     }
 
+    pub(crate) fn local_only(&self) -> bool {
+        self.promisor.is_none() && self.alternates.is_empty() && self.replacements.is_empty()
+    }
+
     pub(crate) fn has_replacements(&self) -> bool {
         !self.replacements.is_empty()
     }
@@ -1364,6 +1368,54 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     /// for alternates, replacements and cross-pack dependencies.
     pub(crate) fn verify_packed_blob(&mut self, oid: Oid) -> Result<bool, Error> {
         self.stream_packed_blob(oid, &mut std::io::sink())
+    }
+
+    /// The catalog is only a scheduling hint. Keep the original order
+    /// on discovery or lookup failures: the authoritative resolver can
+    /// still satisfy loose objects without consulting any pack.
+    pub(crate) fn order_by_pack<E>(
+        &mut self,
+        ids: &mut [Oid],
+        mut check: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut jobs = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(128) {
+            check()?;
+            let Ok(keys) = self.pack_positions(chunk) else {
+                return Ok(());
+            };
+            jobs.extend(keys.into_iter().zip(chunk.iter().copied()));
+        }
+        check()?;
+        jobs.sort_unstable();
+        for (id, (_, scheduled)) in ids.iter_mut().zip(jobs) {
+            *id = scheduled;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reader_lanes(&self, maximum: usize) -> usize {
+        let slots = match &self.catalog {
+            Some(Some(catalog)) => catalog.slots.len(),
+            Some(None) => 0,
+            None => return 1,
+        };
+        let budget = reader_budget(crate::fsx::descriptor_limit(), slots);
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(maximum).min(budget))
+    }
+
+    fn pack_positions(&mut self, ids: &[Oid]) -> Result<Vec<(usize, u64)>, Error> {
+        self.with_points(|_, mut catalog| {
+            let mut positions = Vec::with_capacity(ids.len());
+            for &id in ids {
+                let entry = match &mut catalog {
+                    Some(c) => c.lookup(id)?,
+                    None => None,
+                };
+                positions.push(entry.map_or((usize::MAX, 0), |(slot, e)| (slot, e.offset)));
+            }
+            Ok(positions)
+        })
     }
 
     /// The destination must be discardable on error (including a late hash
@@ -3042,6 +3094,15 @@ enum ScanMode {
     Transfer,
 }
 
+// Allow for one positional index and pack per slot, plus the pack
+// directory and transient opens. Reserve a serial graph reader in
+// addition to repository handles, locks and the transport itself.
+fn reader_budget(limit: usize, slots: usize) -> usize {
+    (limit.saturating_sub(64) / (2 * slots + 4))
+        .saturating_sub(1)
+        .max(1)
+}
+
 struct Catalog {
     // Physical offsets are valid only for this catalog generation.
     headers: HashMap<(usize, u64), ResolvedHeader>,
@@ -3662,6 +3723,200 @@ mod tests {
     fn record(mut header: Vec<u8>, data: &[u8]) -> Result<Vec<u8>, crate::Error> {
         crate::write::object::compress_at(&mut header, &[], data, 1)?;
         Ok(header)
+    }
+
+    #[test]
+    fn pack_order_retains_duplicates_and_checks_bloom_positives()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            for count in [10u8, 20, 40] {
+                let tmp = tempfile::tempdir()?;
+                let mut entries = Vec::new();
+                for value in 0..count {
+                    entries.push((
+                        loose::object_id(hash, ObjectKind::Blob, &[value])?,
+                        record(vec![0x31], &[value])?,
+                    ));
+                }
+                let db = header_fixture(tmp.path(), hash, &entries)?;
+                let mut reader = ReadSession::new(&db);
+                let mut ids: Vec<_> = entries.iter().rev().map(|r| r.0).collect();
+                ids.push(ids[0]);
+                // Both Bloom probes are identical, but only one key exists.
+                let mut raw = ids[0].as_bytes().to_vec();
+                raw[10] ^= 1;
+                let absent = Oid::from_bytes(hash, &raw).map_err(Error::from)?;
+                ids.push(absent);
+                let positions = reader.pack_positions(&ids)?;
+                assert_eq!(positions.len(), ids.len());
+                let n = usize::from(count);
+                assert_eq!(positions[n + 1], (usize::MAX, 0));
+                assert_eq!(positions[n], positions[0]);
+                assert!(positions[..n].windows(2).all(|w| w[0] > w[1]));
+                let catalog = reader
+                    .catalog
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .ok_or("missing catalog")?;
+                assert_eq!(catalog.probes, n + 2);
+                reader.order_by_pack(&mut ids, || Ok::<_, Error>(()))?;
+                assert!(ids[..n].iter().copied().eq(entries.iter().map(|r| r.0)));
+                assert_eq!(ids[n], ids[n - 1]);
+                assert_eq!(ids[n + 1], absent);
+
+                // A first miss builds the real per-slot Blooms only for a
+                // multi-pack catalog without a MIDX. Repeat the same miss
+                // after checking it is a false positive for the hit slot.
+                let extra = loose::object_id(hash, ObjectKind::Blob, b"x")?;
+                let two = header_fixture(tmp.path(), hash, &[(extra, record(vec![0x31], b"x")?)])?;
+                let mut reader = ReadSession::new(&two);
+                let hit = reader.pack_positions(&[absent, ids[n]])?[1];
+                let catalog = reader
+                    .catalog
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .ok_or("missing catalog")?;
+                assert_eq!(catalog.slots.len(), 2);
+                assert!(catalog.midx.is_empty());
+                assert!(
+                    catalog.slots[hit.0]
+                        .bloom
+                        .as_ref()
+                        .is_some_and(|b| b.may_contain(absent))
+                );
+                assert_eq!(
+                    reader.pack_positions(&[absent, ids[n]])?,
+                    [(usize::MAX, 0), hit]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_pack_schedule_matches_fixture_order() -> Result<(), Box<dyn std::error::Error>> {
+        // Build the model from each newly written pack name and the
+        // original record sequence, independent of index offsets.
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let tmp = tempfile::tempdir()?;
+            let mut files = BTreeSet::new();
+            let mut order = BTreeMap::new();
+            let mut pool = vec![loose::object_id(hash, ObjectKind::Blob, b"absent")?];
+            for pack in 0..8u8 {
+                let mut entries = Vec::new();
+                for value in 4 * pack..4 * pack + 4 {
+                    let id = loose::object_id(hash, ObjectKind::Blob, &[value])?;
+                    entries.push((id, record(vec![0x31], &[value])?));
+                    pool.push(id);
+                }
+                let db = header_fixture(tmp.path(), hash, &entries)?;
+                let mut names = std::fs::read_dir(tmp.path().join("objects/pack"))?;
+                let name = names
+                    .find_map(|entry| {
+                        let path = entry.ok()?.path();
+                        (path.extension()?.to_str()? == "pack" && files.insert(path.clone()))
+                            .then_some(path)
+                    })
+                    .ok_or("missing new pack")?;
+                for (ordinal, (id, _)) in entries.iter().enumerate() {
+                    order.insert(*id, (name.clone(), ordinal));
+                }
+                if ![1, 3, 7].contains(&pack) {
+                    continue;
+                }
+                let mut reader = ReadSession::new(&db);
+                let rounds = std::env::var("RGIT_MBT_RUNS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(8);
+                for seed in 0..rounds {
+                    let mut state = seed as u64;
+                    let mut jobs = Vec::new();
+                    for _ in 0..(64 << (seed % 3)) {
+                        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        jobs.push(pool[(state >> 32) as usize % pool.len()]);
+                    }
+                    let mut expected = jobs.clone();
+                    expected.sort_by_key(|id| (id == &pool[0], order.get(id)));
+                    reset_odb_perf_counters();
+                    reader.order_by_pack(&mut jobs, || Ok::<_, Error>(()))?;
+                    let work = odb_perf_counters();
+                    assert_eq!(jobs, expected, "{hash:?}, packs {}, seed {seed}", pack + 1);
+                    assert_eq!(work.pack_file_reads, 0);
+                    assert!(
+                        work.pack_idx_searches <= 2 * jobs.len() + files.len(),
+                        "{work:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pack_order_stops_between_lookup_chunks() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let hash = HashKind::Sha1;
+        let id = loose::object_id(hash, ObjectKind::Blob, b"a")?;
+        let db = header_fixture(tmp.path(), hash, &[(id, record(vec![0x31], b"a")?)])?;
+        let mut reader = ReadSession::new(&db);
+        let mut ids = vec![id; 4096];
+        let mut checks = 0;
+        let result = reader.order_by_pack(&mut ids, || {
+            checks += 1;
+            if checks == 2 { Err("cancel") } else { Ok(()) }
+        });
+        assert_eq!(result, Err("cancel"));
+        assert_eq!(
+            reader
+                .catalog
+                .as_ref()
+                .and_then(Option::as_ref)
+                .ok_or("missing catalog")?
+                .probes,
+            128
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn broken_index_cannot_hide_loose_checkout_data() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let hash = HashKind::Sha1;
+        let packed = loose::object_id(hash, ObjectKind::Blob, b"a")?;
+        let db = header_fixture(tmp.path(), hash, &[(packed, record(vec![0x31], b"a")?)])?;
+        let objects = tmp.path().join("objects");
+        for entry in std::fs::read_dir(objects.join("pack"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "idx") {
+                std::fs::write(path, b"bad index")?;
+            }
+        }
+        let id = loose::object_id(hash, ObjectKind::Blob, b"b")?;
+        let hex = String::from_utf8(id.to_hex().map_err(Error::from)?)?;
+        let shard = objects.join(&hex[..2]);
+        std::fs::create_dir(&shard)?;
+        std::fs::write(shard.join(&hex[2..]), record(vec![], b"blob 1\0b")?)?;
+        let mut ids = [packed, id];
+        ReadSession::new(&db).order_by_pack(&mut ids, || Ok::<_, Error>(()))?;
+        assert_eq!(ids, [packed, id]);
+        let mut out = Vec::new();
+        let mut reader = ReadSession::new(&db);
+        assert!(reader.checkout_blob(id, &mut out)?);
+        assert_eq!(out, b"b");
+        assert!(reader.checkout_blob(packed, &mut Vec::new()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verification_reserves_a_serial_reader_and_repository_handles() {
+        for slots in [1, 11, 22, 44] {
+            let workers = reader_budget(256, slots);
+            assert!((workers + 1) * (slots * 2 + 4) + 64 <= 256);
+            assert!(workers > 0);
+        }
+        assert_eq!(reader_budget(256, 22), 3);
+        assert!(reader_budget(4096, 22) >= 12);
     }
 
     #[test]

@@ -419,7 +419,7 @@ impl Repository {
         request: &CommitRequest,
         hooks: Option<CommitHooks<'_>>,
     ) -> Result<HistoryOutcome, Error> {
-        self.merge_heads(
+        self.merge_heads_with_settings(
             targets,
             policy,
             request,
@@ -437,7 +437,7 @@ impl Repository {
         hooks: Option<CommitHooks<'_>>,
         verifier: &mut crate::signing::Verifier<'_>,
     ) -> Result<HistoryOutcome, Error> {
-        self.merge_heads(
+        self.merge_heads_with_settings(
             targets,
             policy,
             request,
@@ -457,10 +457,21 @@ impl Repository {
         verifier: Option<&mut crate::signing::Verifier<'_>>,
         settings: &MergeSettings,
     ) -> Result<HistoryOutcome, Error> {
-        self.merge_heads(targets, policy, request, hooks, verifier, settings)
+        self.merge_heads_with_progress(
+            targets,
+            policy,
+            request,
+            hooks,
+            verifier,
+            settings,
+            &mut |_, _| {},
+        )
     }
 
-    fn merge_heads(
+    /// Notify the caller once a fast-forward has been selected, before
+    /// checkout planning. A later preflight or publication can still fail.
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_heads_with_progress(
         &self,
         targets: &[&[u8]],
         policy: MergePolicy,
@@ -468,6 +479,7 @@ impl Repository {
         hooks: Option<CommitHooks<'_>>,
         verifier: Option<&mut crate::signing::Verifier<'_>>,
         settings: &MergeSettings,
+        on_fast_forward: &mut dyn FnMut(ObjectId, ObjectId),
     ) -> Result<HistoryOutcome, Error> {
         let (no_ff, ff_only) = match policy {
             MergePolicy::FastForward => (false, false),
@@ -637,6 +649,9 @@ impl Repository {
         } else {
             request.message.clone()
         };
+        if fast_forward && !state.squash {
+            on_fast_forward(old.into(), first.into());
+        }
         history.begin(&mut state)
     }
 
@@ -2650,10 +2665,11 @@ impl<'a> History<'a> {
                 && state.todo.len() == 1
                 && plan.stages.is_empty());
         if delta_only {
-            // Generic checkout can recreate missing files. A missing tracked
-            // input here is an overlapping unstaged deletion.
+            // Sparse exclusions and gitlinks may not enter the ordinary
+            // checkout observations. Check those from the root directly.
             for path in &paths {
-                if ours.contains_key(path)
+                if let Some(leaf) = ours.get(path)
+                    && (leaf.mode == 0o160000 || projection.outside.contains(path))
                     && !projection.skipped.contains(path)
                     && wt.lstat(path)?.is_none()
                 {
@@ -2702,7 +2718,18 @@ impl<'a> History<'a> {
                 }
                 error
             })?;
-        if !delta_only {
+        if delta_only {
+            // Use the very snapshot that checkout confirms at each barrier.
+            // A prior scan of a detached parent cannot authorize recreation.
+            for path in &paths {
+                if ours.contains_key(path)
+                    && !projection.skipped.contains(path)
+                    && checkout.was_missing(path)
+                {
+                    return Err(WorkflowError::ChangedPath(path.clone()).into());
+                }
+            }
+        } else {
             let visible = self.worktree_projection(ours)?;
             checkout.require_clean_tree(
                 &self.local,

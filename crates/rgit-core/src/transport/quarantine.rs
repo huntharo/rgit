@@ -660,45 +660,96 @@ pub(super) fn destination_complete(
     }
 }
 
-// Blob nodes have no children. Authenticate independent leaves in bounded
-// lanes once the serial walk has established the full set of required types.
-// Never mark a row present until every lane has succeeded.
+const VERIFY_FRONTIER: usize = 16 * 1024;
+
+// Blob nodes have no children. Once a wide frontier is known, verify
+// it while walking the remaining trees. Workers own IDs only: a later
+// edge can still reject a conflicting type. Publish no presence bits
+// until discovery and both verification passes have succeeded.
 fn verify_existing_blobs(
     db: &ObjectDatabase,
     graph: &mut Connectivity,
-    rows: &[u32],
+    rows: &mut Vec<u32>,
+    cancel: &Cancellation,
+    finish: impl FnOnce(&mut Connectivity, &mut Vec<u32>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    fn ids(graph: &Connectivity, rows: &[u32]) -> Vec<Oid> {
+        rows.iter()
+            .map(|&row| graph.rows[row as usize].id)
+            .collect()
+    }
+    cancel.check()?;
+    let mut verified = 0;
+    if rows.len() >= VERIFY_FRONTIER {
+        let batch = ids(graph, &rows[..VERIFY_FRONTIER]);
+        std::thread::scope(|scope| -> Result<(), Error> {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, move || verify_blob_ids(db, batch, cancel))?;
+            finish(graph, rows)?;
+            worker
+                .join()
+                .map_err(|_| Error::Protocol("blob verification worker panicked"))?
+        })?;
+        verified = VERIFY_FRONTIER;
+    } else {
+        finish(graph, rows)?;
+    }
+    // Bound both ID materialization and the non-interruptible sort.
+    for batch in rows[verified..].chunks(64 * 1024) {
+        cancel.check()?;
+        verify_blob_ids(db, ids(graph, batch), cancel)?;
+    }
+    cancel.check()?;
+    for &row in rows.iter() {
+        graph.rows[row as usize].present = true;
+    }
+    Ok(())
+}
+
+fn verify_blob_ids(
+    db: &ObjectDatabase,
+    mut ids: Vec<Oid>,
     cancel: &Cancellation,
 ) -> Result<(), Error> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-    let nodes = &graph.rows;
+    let mut hints = ReadSession::new(db);
+    hints.order_by_pack(&mut ids, || cancel.check())?;
+    let lanes = hints.reader_lanes(12);
+    drop(hints);
+    cancel.check()?;
+    let ordered = ids.as_slice();
+    let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| -> Result<(), Error> {
         let mut workers = Vec::new();
-        for chunk in rows.chunks(rows.len().div_ceil(lanes).max(512)) {
+        let next = &next;
+        for _ in 0..lanes.min(ordered.len().div_ceil(512)) {
             workers.push(std::thread::Builder::new().spawn_scoped(
                 scope,
                 move || -> Result<(), Error> {
                     let mut reader = ReadSession::new(db);
-                    for &row in chunk {
-                        cancel.check()?;
-                        let oid = nodes[row as usize].id;
-                        if reader.verify_packed_blob(oid)? {
-                            continue;
-                        }
-                        match reader.read(oid) {
-                            Ok(object) if object.kind == ObjectKind::Blob => {}
-                            Err(crate::store::Error::MissingObject(missing)) if missing == oid => {
-                                return Err(Error::Protocol(
-                                    "pack object points to a missing or mistyped object",
-                                ));
+                    while let Some(chunk) = ordered
+                        .chunks(128)
+                        .nth(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        for &oid in chunk {
+                            cancel.check()?;
+                            if reader.verify_packed_blob(oid)? {
+                                continue;
                             }
-                            Err(error) => return Err(error.into()),
-                            Ok(_) => {
-                                return Err(Error::Protocol(
-                                    "pack object points to a missing or mistyped object",
-                                ));
+                            match reader.read(oid) {
+                                Ok(object) if object.kind == ObjectKind::Blob => {}
+                                Err(crate::store::Error::MissingObject(missing))
+                                    if missing == oid =>
+                                {
+                                    return Err(Error::Protocol(
+                                        "pack object points to a missing or mistyped object",
+                                    ));
+                                }
+                                Err(error) => return Err(error.into()),
+                                Ok(_) => {
+                                    return Err(Error::Protocol(
+                                        "pack object points to a missing or mistyped object",
+                                    ));
+                                }
                             }
                         }
                     }
@@ -712,11 +763,7 @@ fn verify_existing_blobs(
                 .map_err(|_| Error::Protocol("blob verification worker panicked"))??;
         }
         Ok(())
-    })?;
-    for &row in rows {
-        graph.rows[row as usize].present = true;
-    }
-    Ok(())
+    })
 }
 
 fn validate_graph<'r>(
@@ -763,67 +810,78 @@ fn validate_graph<'r>(
     let mut leaves = Vec::new();
     // Reading a seed can append further rows, each visited exactly once.
     let mut cursor = 0;
-    while cursor < graph.rows.len() {
-        cancel.check()?;
-        let node = &graph.rows[cursor];
-        cursor += 1;
-        if node.present {
-            continue;
-        }
-        let oid = node.id;
-        let optional = !node.required
-            && node.kind.is_some_and(|kind| {
-                validation
-                    .filter
-                    .is_some_and(|filter| filter.may_omit(kind))
-            });
-        if let Some(reader) = &mut existing {
-            if received_pack
-                && validation.common_tips.is_some()
-                && validation.filter.is_none()
-                && node.kind == Some(ObjectKind::Blob)
-                && graph.rows.len() >= 4096
-            {
-                leaves.push((cursor - 1) as u32);
+    let mut discover = |graph: &mut Connectivity,
+                        leaves: &mut Vec<u32>,
+                        limit: usize|
+     -> Result<(), Error> {
+        while cursor < graph.rows.len() && leaves.len() < limit {
+            cancel.check()?;
+            let node = &graph.rows[cursor];
+            cursor += 1;
+            if node.present {
                 continue;
             }
-            if node.kind == Some(ObjectKind::Blob)
-                && validation.common_tips.is_some()
-                && reader.verify_packed_blob(oid)?
-            {
-                graph.insert(oid, ObjectKind::Blob, Vec::new())?;
-                continue;
-            }
-            let object = match reader.read(oid) {
-                Err(crate::store::Error::MissingObject(missing)) if missing == oid && optional => {
+            let oid = node.id;
+            let optional = !node.required
+                && node.kind.is_some_and(|kind| {
+                    validation
+                        .filter
+                        .is_some_and(|filter| filter.may_omit(kind))
+                });
+            if let Some(reader) = &mut existing {
+                if received_pack
+                    && validation.common_tips.is_some()
+                    && validation.filter.is_none()
+                    && node.kind == Some(ObjectKind::Blob)
+                    && graph.rows.len() >= 1024
+                {
+                    leaves.push((cursor - 1) as u32);
                     continue;
                 }
-                Err(crate::store::Error::MissingObject(missing))
-                    if missing == oid && received_pack && validation.common_tips.is_some() =>
+                if node.kind == Some(ObjectKind::Blob)
+                    && validation.common_tips.is_some()
+                    && reader.verify_packed_blob(oid)?
                 {
-                    return Err(Error::Protocol(
-                        "pack object points to a missing or mistyped object",
-                    ));
+                    graph.insert(oid, ObjectKind::Blob, Vec::new())?;
+                    continue;
                 }
-                result => result?,
-            };
-            let mut edges = scoped_links(hash, oid, &object, validation.boundaries)?;
-            if object.kind == ObjectKind::Commit
-                && validation
-                    .common_tips
-                    .is_some_and(|tips| tips.contains(&oid))
-            {
-                edges.retain(|(_, kind)| *kind != ObjectKind::Commit);
+                let object = match reader.read(oid) {
+                    Err(crate::store::Error::MissingObject(missing))
+                        if missing == oid && optional =>
+                    {
+                        continue;
+                    }
+                    Err(crate::store::Error::MissingObject(missing))
+                        if missing == oid && received_pack && validation.common_tips.is_some() =>
+                    {
+                        return Err(Error::Protocol(
+                            "pack object points to a missing or mistyped object",
+                        ));
+                    }
+                    result => result?,
+                };
+                let mut edges = scoped_links(hash, oid, &object, validation.boundaries)?;
+                if object.kind == ObjectKind::Commit
+                    && validation
+                        .common_tips
+                        .is_some_and(|tips| tips.contains(&oid))
+                {
+                    edges.retain(|(_, kind)| *kind != ObjectKind::Commit);
+                }
+                graph.insert(oid, object.kind, edges)?;
+            } else if !optional {
+                return Err(Error::Protocol(
+                    "pack object points to a missing or mistyped object",
+                ));
             }
-            graph.insert(oid, object.kind, edges)?;
-        } else if !optional {
-            return Err(Error::Protocol(
-                "pack object points to a missing or mistyped object",
-            ));
         }
-    }
+        Ok(())
+    };
+    discover(&mut graph, &mut leaves, VERIFY_FRONTIER)?;
     if let Some(db) = validation.destination {
-        verify_existing_blobs(db, &mut graph, &leaves, cancel)?;
+        verify_existing_blobs(db, &mut graph, &mut leaves, cancel, |graph, leaves| {
+            discover(graph, leaves, usize::MAX)
+        })?;
     }
     for reference in validation.required.iter().chain(followed.iter()).copied() {
         let Some(id) = reference.id else {
@@ -929,13 +987,24 @@ mod boundary_policy_matrix_audit {
             let first = graph.intern(good, Some(ObjectKind::Blob))?;
             let second = graph.intern(invalid, Some(ObjectKind::Blob))?;
             assert!(matches!(
-                verify_existing_blobs(&db, &mut graph, &[first, second], &cancel),
+                verify_existing_blobs(&db, &mut graph, &mut vec![first], &cancel, |_, rows| {
+                    rows.push(second);
+                    Ok(())
+                }),
                 Err(Error::Protocol(
                     "pack object points to a missing or mistyped object"
                 ))
             ));
+            let mut frontier = vec![first; VERIFY_FRONTIER];
+            assert!(
+                verify_existing_blobs(&db, &mut graph, &mut frontier, &cancel, |_, rows| {
+                    rows.push(second);
+                    Ok(())
+                })
+                .is_err()
+            );
             assert!(graph.get(&good).is_none());
-            verify_existing_blobs(&db, &mut graph, &[first], &cancel)?;
+            verify_existing_blobs(&db, &mut graph, &mut vec![first], &cancel, |_, _| Ok(()))?;
             assert!(graph.get(&good).is_some());
         }
         Ok(())

@@ -1264,3 +1264,61 @@ fn fork_sync_progress_stdout_and_lease_match_git() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn fast_forward_counts_repeated_lines_and_preserves_text_rules() -> Result {
+    let fixture = Fixture::new("sha1", "files")?;
+    let up = fixture.up();
+    let make = |side: &str| -> Result {
+        let border = "}\n".repeat(16);
+        let run = format!("{side}\n").repeat(8);
+        fs::write(up.join("shared"), format!("{border}{run}}}\n{run}{border}"))?;
+        let mut lines = String::new();
+        for i in 0..1500 {
+            if i % 7 == 0 {
+                lines.push_str(side);
+            }
+            lines.push_str(&format!("record {i}\n"));
+        }
+        fs::write(up.join("many"), lines)?;
+        git(&up, &["add", "."])?;
+        commit(&up, side)
+    };
+    fs::write(
+        up.join(".gitattributes"),
+        "* text=auto eol=lf\n*.cmd text eol=crlf\n",
+    )?;
+    // Cross the bulk threshold with many paths but very few distinct
+    // objects. Retain one CRLF worktree preimage of an indexed LF blob.
+    let dir = up.join("nested/paths");
+    fs::create_dir_all(&dir)?;
+    for n in 0..1024 {
+        fs::write(dir.join(format!("{n}.txt")), b"old\n")?;
+    }
+    make("old")?;
+    let old = rev(&up, "HEAD")?;
+    for n in 0..1024 {
+        fs::write(dir.join(format!("{n}.txt")), b"new\n")?;
+    }
+    fs::write(up.join("script.cmd"), b"first\nsecond\n")?;
+    make("new")?;
+    let new = rev(&up, "HEAD")?;
+    let left = fixture.git();
+    let right = fixture.ours();
+    for repo in [&left, &right] {
+        git(repo, &["fetch", "-q", "origin"])?;
+        git(repo, &["reset", "--hard", &old])?;
+    }
+    let converted = right.join("nested/paths/17.txt");
+    fs::write(&converted, b"old\r\n")?;
+    for args in [
+        &["diff", "--numstat", &old, &new][..],
+        &["merge", "--ff-only", "--progress", &new],
+        &["status", "--porcelain"],
+    ] {
+        assert_eq!(ok(&right, args)?.stdout, git(&left, args)?.stdout);
+    }
+    assert_eq!(fs::read(converted)?, b"new\n");
+    assert_eq!(fs::read(right.join("script.cmd"))?, b"first\r\nsecond\r\n");
+    Ok(())
+}

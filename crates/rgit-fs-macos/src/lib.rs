@@ -157,3 +157,16 @@ mod tests {
 mod snapshot;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use snapshot::Snapshot;
+
+/// Soft process limit used to budget concurrent readers and staged files.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn descriptor_limit() -> usize {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: getrlimit initializes the writable rlimit on success.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) != 0 {
+            return 256;
+        }
+        usize::try_from(limit.assume_init().rlim_cur).unwrap_or(usize::MAX)
+    }
+}
