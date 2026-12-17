@@ -85,10 +85,24 @@ fn line_merge_keeps_disjoint_edits_and_marks_overlapping_edits() {
         merge(b"base\0", b"base\0", b"theirs\0"),
         Ok(BlobPlan::Clean(b"theirs\0".to_vec()))
     );
-    assert_eq!(
+    assert!(matches!(
         merge(&b"a\n".repeat(4000), &b"b\n".repeat(4000), b"theirs"),
-        Err(MergeError::LineMatrixLimit)
-    );
+        Ok(BlobPlan::Conflict(_))
+    ));
+}
+
+#[test]
+fn high_distance_repeated_lines_exhaust_the_search_budget() {
+    // Neither symbol is rare. The reversed runs share at most 100 lines in
+    // order, so the edit distance is 8192. Before meeting at depth 4096,
+    // the two waves visit 4096 * 4097 diagonals, over 16 million steps.
+    // The unequal lengths keep the old matrix below 16 million cells.
+    let base = [b"a\n".repeat(6144), b"b\n".repeat(100)].concat();
+    let ours = [b"b\n".repeat(2048), b"a\n".repeat(100)].concat();
+    assert!(matches!(
+        merge_blob(&base, &ours, b"other\n", b"HEAD", b"side"),
+        Err(MergeError::LineWorkLimit)
+    ));
 }
 
 mod strategy_options {

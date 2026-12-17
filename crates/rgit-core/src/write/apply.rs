@@ -1366,7 +1366,7 @@ pub(super) fn three_way(
                 let left = side(stages.ours, &mut blobs)?;
                 let right = side(stages.theirs, &mut blobs)?;
                 let outcome = merge::merge_blob_styled(&old, &left, &right, labels, style, 7)
-                    .map_err(|_| WorkflowError::Limit("three-way line matrix"))?;
+                    .map_err(|_| WorkflowError::Limit("three-way line merge work"))?;
                 match outcome {
                     BlobPlan::Clean(data) => {
                         let oid = hash_object(hash, ObjectKind::Blob, &data)?.oid();

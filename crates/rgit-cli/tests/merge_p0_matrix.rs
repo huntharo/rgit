@@ -540,3 +540,92 @@ fn no_commit_checks_live_and_unmapped_apfs_changes() -> Result {
     }
     Ok(())
 }
+
+// PWR-879. Inserting a second "b" can align on either side of the original.
+// Only the later placement leaves the insertion of "c" independent.
+fn repeated_line_merge(with_conflict: bool) -> Result {
+    let make = || {
+        let mut base = vec![("repeat", "a\nb\na\n")];
+        let mut left = vec![("repeat", "a\nc\nb\na\n")];
+        let mut right = vec![("repeat", "y\na\nb\nb\na\n")];
+        if with_conflict {
+            base.push(("other", "base\n"));
+            left.push(("other", "left\n"));
+            right.push(("other", "right\n"));
+        }
+        fork(&base, &left, &right)
+    };
+    let (a, b) = (make()?, make()?);
+    integrate(
+        a.path(),
+        b.path(),
+        &["merge", "--no-commit", "side"],
+        i32::from(with_conflict),
+    )
+}
+
+#[test]
+fn repeated_lines_merge_cleanly() -> Result {
+    repeated_line_merge(false)
+}
+
+#[test]
+fn repeated_lines_leave_only_genuine_conflict_stages() -> Result {
+    repeated_line_merge(true)
+}
+
+#[test]
+fn repeated_lines_match_conflict_marker_boundaries() -> Result {
+    conflict(
+        &[("f", "a\nb\nb\n")],
+        &[("f", "a\nb\na\n")],
+        &[("f", "y\na\ny\nb\nc\n")],
+    )
+}
+
+#[test]
+fn sparse_edits_span_more_than_four_thousand_lines() -> Result {
+    let middle = (0..4100).map(|n| format!("line {n}\n")).collect::<String>();
+    let base = format!("first\n{middle}last\n");
+    let ours = format!("left\n{middle}end\n");
+    let theirs = base.replace("line 100\n", "right\n");
+    let make = || fork(&[("f", &base)], &[("f", &ours)], &[("f", &theirs)]);
+    let (a, b) = (make()?, make()?);
+    integrate(a.path(), b.path(), &["merge", "--no-commit", "side"], 0)
+}
+
+#[test]
+fn clean_deletion_separates_nearby_conflicts() -> Result {
+    let (base, left, right) = ("a\nx\nd\ny\nb\n", "A\nx\ny\nB\n", "Z\nx\nd\ny\nY\n");
+    conflict(&[("f", base)], &[("f", left)], &[("f", right)])?;
+    let repo = tempfile::tempdir()?;
+    for (name, data) in [("o", base), ("a", left), ("b", right)] {
+        fs::write(repo.path().join(name), data)?;
+    }
+    compare_output(repo.path(), &["merge-file", "-p", "a", "o", "b"], 2)?;
+    Ok(())
+}
+
+#[test]
+fn rename_content_conflicts_label_each_side_with_its_own_path() -> Result {
+    let base = &[("old", "one\ntwo\nthree\nbase\nfour\nfive\nsix\n")];
+    for (ours, theirs) in [("old", "new"), ("new", "old"), ("new", "new")] {
+        let left = &[(ours, "one\ntwo\nthree\nleft\nfour\nfive\nsix\n")];
+        let right = &[(theirs, "one\ntwo\nthree\nright\nfour\nfive\nsix\n")];
+        let a = fork(base, left, right)?;
+        let b = fork(base, left, right)?;
+        for style in ["merge", "diff3", "zdiff3"] {
+            for dir in [a.path(), b.path()] {
+                git(dir, &["reset", "--hard", "main"])?;
+                git(dir, &["config", "merge.conflictStyle", style])?;
+            }
+            integrate(a.path(), b.path(), &["merge", "--no-commit", "side"], 1)?;
+            compare_output(
+                b.path(),
+                &["merge-tree", "--write-tree", "-z", "HEAD", "side"],
+                1,
+            )?;
+        }
+    }
+    Ok(())
+}

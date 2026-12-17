@@ -105,7 +105,7 @@ pub enum BlobPlan {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum MergeError {
-    LineMatrixLimit,
+    LineWorkLimit,
 }
 
 /// Git's binary heuristic examines the first 8,000 bytes.
@@ -316,9 +316,9 @@ pub fn merge_blob_styled_with_options(
         });
     }
 
-    let base: Vec<_> = base.split_inclusive(|&byte| byte == b'\n').collect();
-    let ours: Vec<_> = ours.split_inclusive(|&byte| byte == b'\n').collect();
-    let theirs: Vec<_> = theirs.split_inclusive(|&byte| byte == b'\n').collect();
+    let base = lines(base)?;
+    let ours = lines(ours)?;
+    let theirs = lines(theirs)?;
     let owned = |lines: &[&[u8]]| -> Vec<Vec<u8>> {
         if options.space == LineSpace::Exact {
             Vec::new()
@@ -346,8 +346,8 @@ pub fn merge_blob_styled_with_options(
         theirs_owned.iter().map(Vec::as_slice).collect()
     };
     let mut work = 0;
-    let ours_edits = edits(&base_keys, &ours_keys, &mut work)?;
-    let theirs_edits = edits(&base_keys, &theirs_keys, &mut work)?;
+    let ours_edits = edits(&base_keys, &ours_keys, Alignment::Histogram, &mut work)?;
+    let theirs_edits = edits(&base_keys, &theirs_keys, Alignment::Histogram, &mut work)?;
     // A side without (whitespace-significant) edits yields the other file.
     if ours_edits.is_empty() {
         return Ok(BlobPlan::Clean(theirs.concat()));
@@ -402,14 +402,15 @@ pub fn merge_blob_styled_with_options(
                     // Git's default style splits a conflict at every run of
                     // lines both sides share; near conflicts are joined again
                     // below.
-                    let differences = edits(left_keys, right_keys, &mut work)?;
+                    let differences =
+                        edits(left_keys, right_keys, Alignment::Histogram, &mut work)?;
                     let mut at = 0;
                     for edit in &differences {
                         push_piece(&mut pieces, Piece::Shared(&left[at..edit.base.start]));
                         pieces.push(Piece::Conflict {
                             left: left[edit.base.clone()].to_vec(),
                             right: right[edit.side.clone()].to_vec(),
-                            base: base[start..end].to_vec(),
+                            base: Vec::new(),
                         });
                         at = edit.base.end;
                     }
@@ -519,7 +520,8 @@ enum Piece<'a> {
 }
 
 fn push_piece<'a>(pieces: &mut Vec<Piece<'a>>, piece: Piece<'a>) {
-    if !matches!(piece, Piece::Shared([]) | Piece::Resolved([])) {
+    // A clean deletion emits nothing but still separates conflicts.
+    if !matches!(piece, Piece::Shared([])) {
         pieces.push(piece);
     }
 }
@@ -657,9 +659,9 @@ pub fn merge_file(
     } else {
         b"\n"
     };
-    let base: Vec<_> = base.split_inclusive(|&byte| byte == b'\n').collect();
-    let ours: Vec<_> = ours.split_inclusive(|&byte| byte == b'\n').collect();
-    let theirs: Vec<_> = theirs.split_inclusive(|&byte| byte == b'\n').collect();
+    let base = lines(base)?;
+    let ours = lines(ours)?;
+    let theirs = lines(theirs)?;
     let mut work = 0;
     let chunks = three_way_chunks(&base, &ours, &theirs, &mut work)?;
     let chunks = match options.style {
@@ -759,8 +761,8 @@ fn three_way_chunks<'a>(
     theirs: &[&'a [u8]],
     work: &mut usize,
 ) -> Result<Vec<Chunk<'a>>, MergeError> {
-    let ours_edits = edits(base, ours, work)?;
-    let theirs_edits = edits(base, theirs, work)?;
+    let ours_edits = edits(base, ours, Alignment::Myers, work)?;
+    let theirs_edits = edits(base, theirs, Alignment::Myers, work)?;
     let (mut oi, mut ti, mut position) = (0, 0, 0);
     let mut chunks = Vec::new();
     while oi < ours_edits.len() || ti < theirs_edits.len() {
@@ -828,8 +830,8 @@ fn three_way_chunks<'a>(
 fn zealous<'a>(chunks: Vec<Chunk<'a>>, work: &mut usize) -> Result<Vec<Chunk<'a>>, MergeError> {
     let mut refined = Vec::new();
     for chunk in chunks {
-        let (base, left, right) = match chunk {
-            Chunk::Conflict { base, left, right } => (base, left, right),
+        let (left, right) = match chunk {
+            Chunk::Conflict { left, right, .. } => (left, right),
             Chunk::Stable {
                 output,
                 ours,
@@ -839,13 +841,13 @@ fn zealous<'a>(chunks: Vec<Chunk<'a>>, work: &mut usize) -> Result<Vec<Chunk<'a>
                 continue;
             }
         };
-        let differences = edits(&left, &right, work)?;
+        let differences = edits(&left, &right, Alignment::Myers, work)?;
         let mut position = (0, 0);
         for edit in &differences {
             let shared = &left[position.0..edit.base.start];
             push_stable(&mut refined, shared, shared, shared);
             refined.push(Chunk::Conflict {
-                base: base.clone(),
+                base: Vec::new(),
                 left: left[edit.base.clone()].to_vec(),
                 right: right[edit.side.clone()].to_vec(),
             });
@@ -871,10 +873,10 @@ fn coalesce(chunks: Vec<Chunk<'_>>) -> Vec<Chunk<'_>> {
         let joinable = matches!(
             (&chunk, result.last(), pending.peek()),
             (
-                Chunk::Stable { output, .. },
+                Chunk::Stable { output, ours, theirs },
                 Some(Chunk::Conflict { .. }),
                 Some(Chunk::Conflict { .. })
-            ) if output.len() <= 3 || !has_alnum(output)
+            ) if ours == theirs && (output.len() <= 3 || !has_alnum(output))
         );
         match chunk {
             Chunk::Stable { ours, theirs, .. } if joinable => {
@@ -957,83 +959,384 @@ fn common_suffix(left: &[&[u8]], right: &[&[u8]]) -> usize {
         .count()
 }
 
-/// Compute deterministic base-coordinate edit runs from an LCS. Trim the
-/// unchanged ends first and cap the matrix at 16 million cells (64 MiB).
-fn edits(base: &[&[u8]], side: &[&[u8]], work: &mut usize) -> Result<Vec<Edit>, MergeError> {
-    let prefix = common_prefix(base, side);
-    let suffix = common_suffix(&base[prefix..], &side[prefix..]);
-    let base = &base[prefix..base.len() - suffix];
-    let side = &side[prefix..side.len() - suffix];
-    if base.is_empty() || side.is_empty() {
-        return Ok(if base.is_empty() && side.is_empty() {
-            Vec::new()
-        } else {
-            vec![Edit {
-                base: prefix..prefix + base.len(),
-                side: prefix..prefix + side.len(),
-            }]
-        });
-    }
-    let width = side.len() + 1;
-    let cells = (base.len() + 1).saturating_mul(width);
-    if cells > 16_000_000 {
-        return Err(MergeError::LineMatrixLimit);
-    }
-    let side_lines: BTreeSet<_> = side.iter().copied().collect();
-    *work = work.saturating_add(side.len());
-    let mut shared = false;
-    for line in base {
-        *work = work.saturating_add(1);
-        if side_lines.contains(line) {
-            shared = true;
-            break;
-        }
-    }
-    if !shared {
-        return Ok(vec![Edit {
-            base: prefix..prefix + base.len(),
-            side: prefix..prefix + side.len(),
-        }]);
-    }
-    let mut lengths = vec![0u32; cells];
-    for i in (0..base.len()).rev() {
-        for j in (0..side.len()).rev() {
-            *work = work.saturating_add(1);
-            lengths[i * width + j] = if base[i] == side[j] {
-                lengths[(i + 1) * width + j + 1] + 1
-            } else {
-                lengths[(i + 1) * width + j].max(lengths[i * width + j + 1])
-            };
-        }
-    }
+// Budget search work across both sides and every refinement.
+// Bound input separately, before building line tables or normalizing keys.
+const MAX_LINES: usize = 1_000_000;
+const MAX_WORK: usize = 16_000_000;
 
-    let mut edits = Vec::new();
+fn lines(data: &[u8]) -> Result<Vec<&[u8]>, MergeError> {
+    let mut result = Vec::new();
+    for line in data.split_inclusive(|&byte| byte == b'\n') {
+        if result.len() == MAX_LINES {
+            return Err(MergeError::LineWorkLimit);
+        }
+        result.push(line);
+    }
+    Ok(result)
+}
+
+fn charge(work: &mut usize, amount: usize) -> Result<(), MergeError> {
+    *work = work.saturating_add(amount);
+    if *work > MAX_WORK {
+        return Err(MergeError::LineWorkLimit);
+    }
+    Ok(())
+}
+
+/// Bidirectional Myers search. On diagonal k = x - y record the furthest
+/// x reachable with d edits, then follow equal lines at zero edit cost.
+/// The reverse frontier measures distances from the opposite corner.
+/// For odd distance the forward wave meets depth d-1, for even it meets d.
+/// Common ends have been removed, so the meeting point is interior.
+fn bisect(a: &[usize], b: &[usize], work: &mut usize) -> Result<(usize, usize), MergeError> {
+    // MAX_LINES bounds every signed coordinate, including the offset.
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    let delta = n - m;
+    let limit = (n + m + 1) / 2;
+    let offset = limit + 1;
+    let mut waves = [
+        vec![-1isize; (2 * limit + 3) as usize],
+        vec![-1isize; (2 * limit + 3) as usize],
+    ];
+    for wave in &mut waves {
+        wave[(offset + 1) as usize] = 0;
+    }
+    for depth in 0..=limit {
+        for reverse in 0..=1 {
+            let opposite = depth - 1 + reverse as isize;
+            let check = (depth + opposite - delta) % 2 == 0;
+            for k in (-depth..=depth).rev().step_by(2) {
+                charge(work, 1)?;
+                let index = (offset + k) as usize;
+                let wave = &mut waves[reverse];
+                let mut x = if k == -depth || (k != depth && wave[index - 1] < wave[index + 1]) {
+                    wave[index + 1]
+                } else {
+                    wave[index - 1] + 1
+                };
+                let mut y = x - k;
+                while x < n && y < m {
+                    let (i, j) = if reverse == 0 {
+                        (x, y)
+                    } else {
+                        (n - 1 - x, m - 1 - y)
+                    };
+                    if a[i as usize] != b[j as usize] {
+                        break;
+                    }
+                    charge(work, 1)?;
+                    x += 1;
+                    y += 1;
+                }
+                wave[index] = x;
+                let other = delta - k;
+                if check
+                    && other.abs() <= opposite
+                    && x + waves[1 - reverse][(offset + other) as usize] >= n
+                {
+                    let (i, j) = if reverse == 0 { (x, y) } else { (n - x, m - y) };
+                    return Ok((i as usize, j as usize));
+                }
+            }
+        }
+    }
+    Err(MergeError::LineWorkLimit)
+}
+
+/// Choose a contiguous match using the frequency of its rarest line in
+/// the old region. Skip over each match in the new region. A high-frequency
+/// region without an anchor falls back to Myers.
+fn anchor(
+    a: &[usize],
+    b: &[usize],
+    slots: &mut [(usize, usize)],
+    work: &mut usize,
+) -> Result<Option<(usize, usize, usize)>, MergeError> {
+    charge(work, a.len() + b.len())?;
+    let mut next = vec![a.len(); a.len()];
+    for &id in a {
+        slots[id] = (0, a.len());
+    }
+    for (i, &id) in a.iter().enumerate().rev() {
+        let (count, head) = &mut slots[id];
+        *count += 1;
+        next[i] = *head;
+        *head = i;
+    }
+    let mut best = (0, 0, 0);
+    let mut common = false;
+    let mut rarity = 64;
+    let mut j = 0;
+    while j < b.len() {
+        let (count, mut i) = slots[b[j]];
+        let mut advance = j + 1;
+        common |= count != 0;
+        if count <= rarity {
+            while i < a.len() {
+                charge(work, 1)?;
+                let (mut before, mut after, mut rare) = (0, 1, count);
+                while before < i.min(j) && a[i - before - 1] == b[j - before - 1] {
+                    charge(work, 1)?;
+                    before += 1;
+                    rare = rare.min(slots[a[i - before]].0);
+                }
+                while i + after < a.len() && j + after < b.len() && a[i + after] == b[j + after] {
+                    charge(work, 1)?;
+                    rare = rare.min(slots[a[i + after]].0);
+                    after += 1;
+                }
+                if rare < rarity || before + after > best.2 {
+                    best = (i - before, j - before, before + after);
+                    rarity = rare;
+                }
+                advance = advance.max(j + after);
+                let end = i + after;
+                while i < end {
+                    i = next[i];
+                }
+            }
+        }
+        j = advance;
+    }
+    for &id in a {
+        slots[id] = (0, usize::MAX);
+    }
+    Ok((!common || best.2 != 0).then_some(best))
+}
+
+/// Mark unmatched lines without retaining previous frontiers.
+/// An explicit stack keeps unbalanced splits off the process stack.
+fn mark(
+    a: &[usize],
+    b: &[usize],
+    slots: &mut [(usize, usize)],
+    work: &mut usize,
+) -> Result<(Vec<bool>, Vec<bool>), MergeError> {
+    let mut left = vec![false; a.len()];
+    let mut right = vec![false; b.len()];
+    let mut pending = vec![(0..a.len(), 0..b.len())];
+    while let Some((mut x, mut y)) = pending.pop() {
+        if !slots.is_empty()
+            && !x.is_empty()
+            && !y.is_empty()
+            && let Some((i, j, len)) = anchor(&a[x.clone()], &b[y.clone()], slots, work)?
+        {
+            if len == 0 {
+                left[x].fill(true);
+                right[y].fill(true);
+                continue;
+            }
+            let (i, j) = (x.start + i, y.start + j);
+            pending.push((i + len..x.end, j + len..y.end));
+            pending.push((x.start..i, y.start..j));
+            continue;
+        }
+        while !x.is_empty() && !y.is_empty() && a[x.start] == b[y.start] {
+            x.start += 1;
+            y.start += 1;
+        }
+        while !x.is_empty() && !y.is_empty() && a[x.end - 1] == b[y.end - 1] {
+            x.end -= 1;
+            y.end -= 1;
+        }
+        if x.is_empty() || y.is_empty() {
+            left[x].fill(true);
+            right[y].fill(true);
+        } else {
+            let (i, j) = bisect(&a[x.clone()], &b[y.clone()], work)?;
+            let (i, j) = (x.start + i, y.start + j);
+            pending.push((i..x.end, j..y.end));
+            pending.push((x.start..i, y.start..j));
+        }
+    }
+    Ok((left, right))
+}
+
+/// Slide changed groups through equal context. Prefer a replacement
+/// over two separated changes, then the latest equivalent boundary.
+fn compact(
+    ids: &[usize],
+    changes: &mut [bool],
+    other: &[bool],
+    work: &mut usize,
+) -> Result<(), MergeError> {
+    // First slide toward the beginning. This joins groups separated
+    // only by repeated context, even if the initial match was at EOF.
+    let mut start = ids.len();
+    while start > 0 {
+        if !changes[start - 1] {
+            start -= 1;
+            continue;
+        }
+        let mut end = start;
+        loop {
+            while start > 0 && changes[start - 1] {
+                start -= 1;
+            }
+            if start == 0 || ids[start - 1] != ids[end - 1] {
+                break;
+            }
+            charge(work, 1)?;
+            start -= 1;
+            end -= 1;
+            changes[start] = true;
+            changes[end] = false;
+        }
+    }
     let (mut i, mut j) = (0, 0);
-    while i < base.len() || j < side.len() {
-        if i < base.len() && j < side.len() && base[i] == side[j] {
+    while i < ids.len() {
+        if !changes[i] {
+            while j < other.len() && other[j] {
+                j += 1;
+            }
             i += 1;
             j += 1;
             continue;
         }
-        let (start_i, start_j) = (i, j);
-        while i < base.len() || j < side.len() {
-            if i < base.len() && j < side.len() && base[i] == side[j] {
+        let mut start = i;
+        let mut paired = None;
+        loop {
+            while i < ids.len() && changes[i] {
+                i += 1;
+            }
+            if other.get(j) == Some(&true) {
+                paired = Some((i, j));
+            }
+            if i == ids.len() || ids[i] != ids[start] {
                 break;
             }
-            if j == side.len()
-                || (i < base.len() && lengths[(i + 1) * width + j] >= lengths[i * width + j + 1])
-            {
-                i += 1;
-            } else {
+            charge(work, 1)?;
+            changes[start] = false;
+            changes[i] = true;
+            start += 1;
+            i += 1;
+            while j < other.len() && other[j] {
                 j += 1;
             }
+            j += 1;
+            if changes.get(i) == Some(&true) {
+                paired = None;
+            }
         }
-        edits.push(Edit {
-            base: prefix + start_i..prefix + i,
-            side: prefix + start_j..prefix + j,
-        });
+        if let Some((end, pos)) = paired {
+            let size = i - start;
+            changes[start..i].fill(false);
+            changes[end - size..end].fill(true);
+            i = end;
+            j = pos;
+        }
     }
-    Ok(edits)
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Alignment {
+    Histogram,
+    Myers,
+}
+
+/// Intern by byte equality once. Search and boundary shifts then compare
+/// integer IDs even when the same long line occurs thousands of times.
+fn intern(base: &[&[u8]], side: &[&[u8]]) -> (Vec<usize>, usize) {
+    let line = |i: usize| {
+        if i < base.len() {
+            base[i]
+        } else {
+            side[i - base.len()]
+        }
+    };
+    let mut order: Vec<_> = (0..base.len() + side.len()).collect();
+    order.sort_unstable_by(|&i, &j| line(i).cmp(line(j)));
+    let mut ids = vec![0; order.len()];
+    let mut count = 0;
+    for (idx, &i) in order.iter().enumerate() {
+        if idx == 0 || line(order[idx - 1]) != line(i) {
+            count += 1;
+        }
+        ids[i] = count - 1;
+    }
+    (ids, count)
+}
+
+/// Lines absent from the opposite input cannot match. Excluding them from
+/// Myers keeps a complete rewrite cheap. Restore their coordinates before
+/// sliding boundaries through repeated lines.
+fn myers(
+    a: &[usize],
+    b: &[usize],
+    count: usize,
+    work: &mut usize,
+) -> Result<(Vec<bool>, Vec<bool>), MergeError> {
+    let mut present = vec![0u8; count];
+    for &id in a {
+        present[id] |= 1;
+    }
+    for &id in b {
+        present[id] |= 2;
+    }
+    let filter = |lines: &[usize]| {
+        lines
+            .iter()
+            .copied()
+            .filter(|&id| present[id] == 3)
+            .collect::<Vec<_>>()
+    };
+    let (x, y) = mark(&filter(a), &filter(b), &mut [], work)?;
+    let expand = |lines: &[usize], changes: Vec<bool>| {
+        let mut stream = changes.into_iter();
+        lines
+            .iter()
+            .map(|&id| present[id] != 3 || stream.next() == Some(true))
+            .collect()
+    };
+    Ok((expand(a, x), expand(b, y)))
+}
+
+fn edits(
+    base: &[&[u8]],
+    side: &[&[u8]],
+    alignment: Alignment,
+    work: &mut usize,
+) -> Result<Vec<Edit>, MergeError> {
+    charge(work, base.len() + side.len())?;
+    if base == side {
+        return Ok(Vec::new());
+    }
+    if base.is_empty() || side.is_empty() {
+        return Ok(vec![Edit {
+            base: 0..base.len(),
+            side: 0..side.len(),
+        }]);
+    }
+    let (ids, count) = intern(base, side);
+    let (a, b) = ids.split_at(base.len());
+    let (mut x, mut y) = match alignment {
+        Alignment::Histogram => mark(a, b, &mut vec![(0, usize::MAX); count], work)?,
+        Alignment::Myers => myers(a, b, count, work)?,
+    };
+    compact(a, &mut x, &y, work)?;
+    compact(b, &mut y, &x, work)?;
+    let mut result = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < x.len() || j < y.len() {
+        let (old, new) = (i, j);
+        while i < x.len() && x[i] {
+            i += 1;
+        }
+        while j < y.len() && y[j] {
+            j += 1;
+        }
+        if i > old || j > new {
+            result.push(Edit {
+                base: old..i,
+                side: new..j,
+            });
+        }
+        // Both cursors now point to the next matched line or to EOF.
+        i += 1;
+        j += 1;
+    }
+    Ok(result)
 }
 
 fn render<'a>(
@@ -1090,7 +1393,49 @@ fn marker(output: &mut Vec<u8>, marker: u8, width: usize, label: &[u8], crlf: bo
 mod audit_scaling_tests {
     use alloc::{format, vec::Vec};
 
-    use super::edits;
+    use super::{Alignment, edits};
+
+    /// All binary strings through length five. Check reconstruction for both
+    /// algorithms and Myers minimality against an independent LCS recurrence.
+    #[test]
+    fn small_scripts_round_trip_and_myers_is_minimal() -> Result<(), super::MergeError> {
+        fn lcs(a: &[&[u8]], b: &[&[u8]]) -> usize {
+            if a.is_empty() || b.is_empty() {
+                return 0;
+            }
+            if a[0] == b[0] {
+                return 1 + lcs(&a[1..], &b[1..]);
+            }
+            lcs(&a[1..], b).max(lcs(a, &b[1..]))
+        }
+        let inputs: Vec<Vec<&[u8]>> = (1u32..64)
+            .map(|bits| {
+                (0..bits.ilog2())
+                    .map(|i| {
+                        if bits & (1 << i) == 0 {
+                            &b"a\n"[..]
+                        } else {
+                            &b"b\n"[..]
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        for a in &inputs {
+            for b in &inputs {
+                for method in [Alignment::Myers, Alignment::Histogram] {
+                    let script = edits(a, b, method, &mut 0)?;
+                    assert_eq!(super::render(a, b, &script, 0..a.len()), *b);
+                    if matches!(method, Alignment::Myers) {
+                        let distance: usize =
+                            script.iter().map(|e| e.base.len() + e.side.len()).sum();
+                        assert_eq!(distance, a.len() + b.len() - 2 * lcs(a, b));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     fn work(lines: usize) -> usize {
         let base = (0..lines)
@@ -1102,8 +1447,8 @@ mod audit_scaling_tests {
         let base = base.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let side = side.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let mut work = 0;
-        let Ok(edits) = edits(&base, &side, &mut work) else {
-            panic!("bounded line matrix exceeded its budget");
+        let Ok(edits) = edits(&base, &side, Alignment::Histogram, &mut work) else {
+            panic!("bounded line search exceeded its budget");
         };
         assert_eq!(edits.len(), 1);
         work
@@ -1116,11 +1461,11 @@ mod audit_scaling_tests {
         let huge = work(1_000);
         assert!(
             large <= small.saturating_mul(20),
-            "10x disjoint lines performed {large} matrix visits after {small}"
+            "10x disjoint lines performed {large} search steps after {small}"
         );
         assert!(
             huge <= large.saturating_mul(20),
-            "10x disjoint lines performed {huge} matrix visits after {large}"
+            "10x disjoint lines performed {huge} search steps after {large}"
         );
     }
 }

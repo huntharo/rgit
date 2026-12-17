@@ -1264,7 +1264,7 @@ impl LocalRepository {
                         conflict_style,
                         rgit_kernel::merge::BlobOptions::default(),
                     )
-                    .map_err(|_| WorkflowError::Limit("three-way line matrix"))?;
+                    .map_err(|_| WorkflowError::Limit("three-way line merge work"))?;
                     match outcome {
                         rgit_kernel::merge::BlobPlan::Clean(data) => {
                             let oid = hash_object(self.hash(), ObjectKind::Blob, &data)?.oid();
