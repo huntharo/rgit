@@ -193,6 +193,7 @@ fn orca_scale_commit() -> Result {
     let want = git(root, &["write-tree"])?.stdout;
     let w = measure(root, COMMIT)?;
     assert_eq!(w.odb_blob_reads, 0);
+    assert_eq!(w.commit_blob_candidates, 47_403);
     assert_eq!(w.header_lookups, unique);
     assert!(w.pack_headers >= unique && w.pack_headers <= unique * 2);
     assert!(w.odb_tree_reads <= 4 && w.tree_writes <= 2, "{w:?}");
@@ -482,6 +483,7 @@ fn add_retains_untouched_cache_tree_across_two_edits() -> Result {
             fs::write(root.join(&path), format!("changed {i}\n"))?;
             let work = measure(root, &["add", &path])?;
             assert_eq!(work.add_candidates, 1);
+            assert_eq!(work.add_merged_rows, 0);
             let image = fs::read(root.join(".git/index"))?;
             let mut untouched = b"d9\0".to_vec();
             untouched.extend_from_slice(b"1 0\n");
@@ -529,10 +531,69 @@ fn narrow_add_bounds_rss_on_long_index_paths() -> Result {
     );
     fs::write(root.join("file"), b"updated")?;
     assert_bounded_rss(root, &["add", "file"])?;
+    // Repeat with a cache tree. Only the selected record needs encoding,
+    // even if the first add and this one share an mtime second.
+    git(root, &["write-tree"])?;
+    fs::write(root.join("file"), b"again")?;
+    let w = measure(root, &["add", "file"])?;
+    assert_eq!(w.add_merged_rows, 0);
+    assert_eq!(w.add_candidates, 1);
+    assert_eq!(w.add_encoded_rows, 1);
+    git(root, &["write-tree"])?;
     assert_eq!(
         git(root, &["rev-parse", &format!(":{prefix}/32767")])?.stdout,
         id.as_bytes()
     );
-    assert_eq!(git(root, &["show", ":file"])?.stdout, b"updated");
+    assert_eq!(git(root, &["show", ":file"])?.stdout, b"again");
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn add_streams_uncached_tracked_content() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git(root, &["init", "-qb", "main"])?;
+    fs::File::create(root.join("wide"))?.set_len(80 * 1024 * 1024)?;
+    let oid = String::from_utf8(git(root, &["hash-object", "-w", "wide"])?.stdout)?;
+    // Zero stat fields force verification, regardless of filesystem timing.
+    git(
+        root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            oid.trim(),
+            "wide",
+        ],
+    )?;
+    assert_bounded_rss(root, &["add", "wide"])?;
+    assert_eq!(git(root, &["rev-parse", ":wide"])?.stdout, oid.as_bytes());
+    fs::File::create(root.join("wide"))?.set_len(1024 * 1024)?;
+    let expected = git(root, &["hash-object", "wide"])?.stdout;
+    measure(root, &["add", "wide"])?;
+    assert_eq!(git(root, &["rev-parse", ":wide"])?.stdout, expected);
+    git(root, &["fsck", "--strict"])?;
+    Ok(())
+}
+
+#[test]
+fn whole_add_uses_ordered_index() -> Result {
+    for n in [10, 100] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fixture(root, n)?;
+        fs::write(root.join("d0/file"), b"edit")?;
+        fs::remove_file(root.join("d1/file"))?;
+        fs::write(root.join("d1/new"), b"new")?;
+        let w = measure(root, &["add", "-A", "-f"])?;
+        assert_eq!(w.add_candidates, n + 1);
+        assert_eq!(w.add_merged_rows, 0);
+        let staged = git(root, &["write-tree"])?.stdout;
+        git(root, &["read-tree", "HEAD"])?;
+        git(root, &["add", "-A", "-f"])?;
+        assert_eq!(git(root, &["write-tree"])?.stdout, staged);
+    }
     Ok(())
 }

@@ -8974,6 +8974,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/store/odb.rs::selected_delta_suffix_reencodes_only_its_cut_base"
     },
+    "REQ-PERF-939": {
+      "statement": "Whole-worktree add visits each tracked or newly discovered candidate once at 10 and 100 paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::whole_add_uses_ordered_index"
+    },
+    "REQ-PERF-940": {
+      "statement": "Stage-zero whole-worktree add builds no merged tracked-path table and reproduces the C Git tree across edits, insertions and removals.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::whole_add_uses_ordered_index"
+    },
+    "REQ-PERF-941": {
+      "statement": "A literal tracked edit builds no merged tracked-path table across successive edits of cached subtrees.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::add_retains_untouched_cache_tree_across_two_edits"
+    },
+    "REQ-PERF-942": {
+      "statement": "A literal edit with 32,768 unrelated long paths and a cache tree encodes one index row.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::narrow_add_bounds_rss_on_long_index_paths"
+    },
+    "REQ-PERF-943": {
+      "statement": "A narrow add stays below 64 MiB peak RSS with 32,768 long paths and preserves unrelated staged IDs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::narrow_add_bounds_rss_on_long_index_paths"
+    },
+    "REQ-PERF-944": {
+      "statement": "Verifying an unchanged 80 MiB tracked file with an empty stat cache stays below 64 MiB peak RSS on Linux and macOS.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::add_streams_uncached_tracked_content"
+    },
+    "REQ-PERF-945": {
+      "statement": "A streamed tracked edit below the pack threshold stages the exact C Git blob and passes strict fsck.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::add_streams_uncached_tracked_content"
+    },
+    "REQ-PERF-946": {
+      "statement": "A 47,403-row commit supplies one candidate per staged row and checks each of 11,851 distinct headers once.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::orca_scale_commit"
+    },
+    "REQ-PERF-947": {
+      "statement": "A packed repeated-ID commit reads no blob bodies and at most two pack headers per unique blob on the generated fixture.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::orca_scale_commit"
+    },
+    "REQ-PERF-948": {
+      "statement": "A single deletion in the packed 47,404-row fixture writes at most two trees, reads at most four trees and reproduces the C Git tree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::orca_scale_commit"
+    },
     "REQ-PARITY-840": {
       "statement": "Archive emits a gitlink as an empty directory beneath a directory prefix.",
       "tier": "os_oracle",

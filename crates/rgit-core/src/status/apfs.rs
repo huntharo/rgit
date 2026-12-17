@@ -397,6 +397,19 @@ pub(crate) struct WalkBatch {
 /// use the ordinary listing, as do unavailable or ambiguous observations.
 pub(super) fn listing(dir: &Anchor) -> Option<(super::Listing, WalkBatch)> {
     let entries = dir.apfs_fresh_entries(8192)?;
+    listed(dir, entries)
+}
+
+/// A directory held by a reusable cache may have a shared offset. Enumerate
+/// through an independent open description relative to the held anchor.
+pub(crate) fn cached_listing(dir: &Anchor) -> Option<(super::Listing, WalkBatch)> {
+    listed(dir, dir.apfs_entries(8192).ok()??)
+}
+
+fn listed(
+    dir: &Anchor,
+    entries: Vec<rgit_fs_macos::DirectoryEntry>,
+) -> Option<(super::Listing, WalkBatch)> {
     let count = entries.len();
     let mut listing = Vec::with_capacity(count);
     for entry in &entries {
