@@ -999,7 +999,17 @@ struct CloneReferenceArgs {
 }
 
 #[derive(Args)]
+// Keep clap's debug builders in sibling frames on small parser stacks.
 struct FetchArgs {
+    #[command(flatten)]
+    policy: FetchPolicyArgs,
+    #[command(flatten)]
+    updates: FetchUpdateArgs,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct FetchPolicyArgs {
     #[arg(long)]
     atomic: bool,
     #[arg(long)]
@@ -1032,6 +1042,11 @@ struct FetchArgs {
     keep: bool,
     #[arg(short = 'f', long)]
     force: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct FetchUpdateArgs {
     #[command(flatten)]
     recursion: submodule_cli::Recursion,
     #[command(flatten)]
@@ -1067,7 +1082,17 @@ struct FetchArgs {
 }
 
 #[derive(Args)]
+// Keep clap's debug builders in sibling frames on small parser stacks.
 struct PushArgs {
+    #[command(flatten)]
+    policy: PushPolicyArgs,
+    #[command(flatten)]
+    updates: PushUpdateArgs,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct PushPolicyArgs {
     #[arg(short, long)]
     quiet: bool,
     /// Configure tracking for successfully pushed branches.
@@ -1096,6 +1121,11 @@ struct PushArgs {
     receive_pack: Option<OsString>,
     #[arg(short = 'o', long = "push-option", visible_alias = "server-option")]
     push_options: Vec<OsString>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct PushUpdateArgs {
     #[arg(long)]
     no_verify: bool,
     #[arg(short = 'n', long)]
@@ -4495,7 +4525,7 @@ fn run_transport(
             0
         }
         Command::Transport(TransportCommand::Fetch(args)) => {
-            let FetchArgs {
+            let FetchPolicyArgs {
                 atomic,
                 no_prune_tags: _,
                 progress: _,
@@ -4509,8 +4539,10 @@ fn run_transport(
                 porcelain,
                 no_porcelain: _,
                 dry_run,
-                refspecs,
                 force,
+            } = &args.policy;
+            let FetchUpdateArgs {
+                refspecs,
                 recursion,
                 remote,
                 prune,
@@ -4527,7 +4559,7 @@ fn run_transport(
                 filter,
                 no_write_fetch_head,
                 quiet,
-            } = args.as_ref();
+            } = &args.updates;
             let repo = transport::TransportRepository::discover(dir)?;
             let exclude = cut.exclude()?;
             let mut options = server.apply(transport_options(dir, Some(overrides))?)?;
@@ -4846,7 +4878,7 @@ fn run_transport(
             kind @ (TransportCommand::Push(args) | TransportCommand::SendPack(args)),
         ) => {
             let send_pack = matches!(kind, TransportCommand::SendPack(_));
-            let PushArgs {
+            let PushPolicyArgs {
                 quiet,
                 set_upstream,
                 stdin,
@@ -4859,18 +4891,20 @@ fn run_transport(
                 recurse_submodules,
                 no_recurse_submodules: _,
                 receive_pack,
+                push_options,
+            } = &args.policy;
+            let PushUpdateArgs {
                 remote,
                 refspecs,
                 no_verify,
                 force,
                 force_with_lease,
-                push_options,
                 dry_run,
                 porcelain,
                 delete,
                 tags,
                 atomic,
-            } = args.as_ref();
+            } = &args.updates;
             let repo = transport::TransportRepository::discover(dir)?;
             if send_pack && (*mirror || *set_upstream) {
                 return Err("send-pack does not support --mirror or --set-upstream".into());
@@ -5750,6 +5784,16 @@ mod tests {
             ));
             // Keep the fixture table off the worker stack as coverage grows.
             const CASES: &[&[&str]] = &[
+                &[
+                    "rgit",
+                    "fetch",
+                    "--atomic",
+                    "--stdin",
+                    "--refmap=",
+                    "--no-tags",
+                    "origin",
+                ],
+                &["rgit", "push", "-qu", "--atomic", "origin", "topic"],
                 &["rgit", "status", "--porcelain=v2", "-z"],
                 &["rgit", "status", "--find-renames=75%", "--ignored=matching"],
                 &["rgit", "commit", "-vv", "--cleanup=strip", "-c", "HEAD"],
