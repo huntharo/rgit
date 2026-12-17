@@ -535,6 +535,22 @@ impl Anchor {
     }
 }
 
+/// Issue a file barrier for every temporary leaf, then a full drive
+/// flush per volume before any rename. On Darwin File::sync_all requests
+/// F_FULLFSYNC, which also flushes earlier writes to that device.
+#[cfg(target_os = "macos")]
+pub(crate) fn sync_checkout_files<'a>(files: impl Iterator<Item = &'a File>) -> Result<(), Error> {
+    let mut volumes = std::collections::BTreeMap::new();
+    for file in files {
+        rustix::fs::fsync(file).map_err(std::io::Error::from)?;
+        volumes.insert(file_id(file)?.volume, file);
+    }
+    for file in volumes.values() {
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Identity of an open file handle.
 pub(crate) fn file_id(file: &File) -> Result<FileId, Error> {
     backend::file_id(file)

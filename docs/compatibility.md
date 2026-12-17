@@ -4336,3 +4336,32 @@ split chain still name an unreachable parent after its loose object is deleted.
 `rgit commit-graph verify` reports the missing object and exits 1.
 `rgit gc` completes with exit 0, so the two tests expecting a failed repack
 and an `unable to read` diagnostic do not enter their repair path.
+
+### Local fork synchronization (PWR-884)
+
+`fetch --multiple` reports each remote on stdout unless quiet or porcelain
+output was requested. Batch update details go to stderr. `push --progress`
+accepts an explicit lease and sends successful ref reports to stderr.
+Neither operation produces a percentage meter.
+
+For a single target, `merge --ff-only --progress` prints the updating range,
+fast-forward message and diffstat with summary. `--no-stat` and
+`merge.stat=false` suppress the statistics. The default large diff rename
+search pairs exact moves, then checks unambiguous basenames when the remaining
+source and destination product exceeds one million. The bounded line alignment
+can give different insertion and deletion counts from C Git on large files.
+
+Run `python3 scripts/bench_sync_fork.py /path/to/t3code target/release/rgit`
+under the benchmark CPU reservation on a POSIX host. Use a clean self-contained
+checkout with both pinned commits and the fork's remote tracking refs. The
+script seeds private copies of the object database, maps the tracking branches
+back to bare remote heads and pins the two main branches. Both remotes already
+have the incoming objects. This measures local synchronization with warm
+object stores, including a no-op fetch. It excludes network transfer.
+
+Each process reports wall and CPU milliseconds and peak resident MiB from
+`wait4`. Totals sum command times and take the largest peak. Fixture setup,
+worktree hashing and strict C Git fsck are outside the timed commands. The
+comparison checks raw stdout, worktree contents and modes, logical stage
+entries (excluding checkout-specific inode and timestamp data), and direct
+and symbolic refs. Any mismatch fails the replay.

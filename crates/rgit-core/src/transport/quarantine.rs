@@ -614,6 +614,65 @@ pub(super) fn destination_complete(
     }
 }
 
+// Blob nodes have no children. Authenticate independent leaves in bounded
+// lanes once the serial walk has established the full set of required types.
+// Never mark a row present until every lane has succeeded.
+fn verify_existing_blobs(
+    db: &ObjectDatabase,
+    graph: &mut Connectivity,
+    rows: &[u32],
+    cancel: &Cancellation,
+) -> Result<(), Error> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let nodes = &graph.rows;
+    std::thread::scope(|scope| -> Result<(), Error> {
+        let mut workers = Vec::new();
+        for chunk in rows.chunks(rows.len().div_ceil(lanes).max(512)) {
+            workers.push(std::thread::Builder::new().spawn_scoped(
+                scope,
+                move || -> Result<(), Error> {
+                    let mut reader = ReadSession::new(db);
+                    for &row in chunk {
+                        cancel.check()?;
+                        let oid = nodes[row as usize].id;
+                        if reader.verify_packed_blob(oid)? {
+                            continue;
+                        }
+                        match reader.read(oid) {
+                            Ok(object) if object.kind == ObjectKind::Blob => {}
+                            Err(crate::store::Error::MissingObject(missing)) if missing == oid => {
+                                return Err(Error::Protocol(
+                                    "pack object points to a missing or mistyped object",
+                                ));
+                            }
+                            Err(error) => return Err(error.into()),
+                            Ok(_) => {
+                                return Err(Error::Protocol(
+                                    "pack object points to a missing or mistyped object",
+                                ));
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )?);
+        }
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| Error::Protocol("blob verification worker panicked"))??;
+        }
+        Ok(())
+    })?;
+    for &row in rows {
+        graph.rows[row as usize].present = true;
+    }
+    Ok(())
+}
+
 fn validate_graph<'r>(
     hash: HashKind,
     validation: &Validation<'_, 'r>,
@@ -669,6 +728,7 @@ fn validate_graph<'r>(
         let row = graph.intern(oid, None)?;
         graph.rows[row as usize].required = true;
     }
+    let mut leaves = Vec::new();
     // Reading a seed can append further rows, each visited exactly once.
     let mut cursor = 0;
     while cursor < graph.rows.len() {
@@ -686,6 +746,15 @@ fn validate_graph<'r>(
                     .is_some_and(|filter| filter.may_omit(kind))
             });
         if let Some(reader) = &mut existing {
+            if received_pack
+                && validation.common_tips.is_some()
+                && validation.filter.is_none()
+                && node.kind == Some(ObjectKind::Blob)
+                && graph.rows.len() >= 4096
+            {
+                leaves.push((cursor - 1) as u32);
+                continue;
+            }
             if node.kind == Some(ObjectKind::Blob)
                 && validation.common_tips.is_some()
                 && reader.verify_packed_blob(oid)?
@@ -720,6 +789,9 @@ fn validate_graph<'r>(
                 "pack object points to a missing or mistyped object",
             ));
         }
+    }
+    if let Some(db) = validation.destination {
+        verify_existing_blobs(db, &mut graph, &leaves, cancel)?;
     }
     for reference in validation.required.iter().chain(followed.iter()).copied() {
         let Some(id) = reference.id else {
@@ -801,6 +873,31 @@ pub(super) fn preflight(repo: &Repository) -> Result<Anchor, Error> {
 #[cfg(test)]
 mod boundary_policy_matrix_audit {
     use super::*;
+
+    #[test]
+    fn deferred_blob_checks_are_all_or_nothing() -> Result<(), Error> {
+        let temp = tempfile::tempdir()?;
+        let repo = crate::write::init(temp.path(), &Default::default())?;
+        let good = repo.write_blob(b"data")?.oid();
+        let tree = repo.write_loose_object(crate::ObjectKind::Tree, b"")?.oid();
+        let db = repo.inner.local_object_database()?;
+        let cancel = Cancellation::default();
+        for invalid in [tree, Oid::Sha1([1; 20])] {
+            let mut graph = Connectivity::default();
+            let first = graph.intern(good, Some(ObjectKind::Blob))?;
+            let second = graph.intern(invalid, Some(ObjectKind::Blob))?;
+            assert!(matches!(
+                verify_existing_blobs(&db, &mut graph, &[first, second], &cancel),
+                Err(Error::Protocol(
+                    "pack object points to a missing or mistyped object"
+                ))
+            ));
+            assert!(graph.get(&good).is_none());
+            verify_existing_blobs(&db, &mut graph, &[first], &cancel)?;
+            assert!(graph.get(&good).is_some());
+        }
+        Ok(())
+    }
 
     #[test]
     fn missing_want_needs_transfer_but_rejects_an_empty_pack() -> Result<(), Error> {

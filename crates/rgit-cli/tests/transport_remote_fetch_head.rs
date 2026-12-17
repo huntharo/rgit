@@ -1180,3 +1180,87 @@ fn credential_cache_daemon_serves_concurrent_clients() -> Result {
     assert!(failures.is_empty(), "{failures:?}");
     Ok(())
 }
+
+#[test]
+fn fork_sync_progress_stdout_and_lease_match_git() -> Result {
+    for (hash, backend) in FORMATS {
+        let fixture = Fixture::new(hash, backend)?;
+        let old = rev(&fixture.up(), "HEAD")?;
+        for name in ["git-origin", "ours-origin"] {
+            git(
+                &fixture.root,
+                &["clone", "-q", "--bare", "--ref-format", backend, "up", name],
+            )?;
+        }
+        let up = fixture.up();
+        let dir = up.join("added/deep/files");
+        std::fs::create_dir_all(&dir)?;
+        for n in 0..72 {
+            std::fs::write(dir.join(format!("{n}.txt")), format!("file {n}\n"))?;
+        }
+        git(&up, &["add", "."])?;
+        commit(&up, "incoming")?;
+        let new = rev(&up, "HEAD")?;
+        let left = fixture.git();
+        let right = fixture.ours();
+        for (root, origin) in [(&left, "../git-origin"), (&right, "../ours-origin")] {
+            git(root, &["remote", "set-url", "origin", origin])?;
+            git(root, &["remote", "add", "upstream", "../up"])?;
+            git(root, &["fetch", "-q", "upstream"])?;
+            git(root, &["remote", "set-head", "upstream", "main"])?;
+        }
+        let lease = format!("--force-with-lease=refs/heads/main:{old}");
+        let update = format!("{new}:refs/heads/main");
+        for args in [
+            &[
+                "fetch",
+                "--prune",
+                "--progress",
+                "--multiple",
+                "origin",
+                "upstream",
+            ][..],
+            &[
+                "diff",
+                "--name-only",
+                "-z",
+                "--diff-filter=A",
+                "--no-renames",
+                &old,
+                &new,
+                "--",
+            ],
+            &["status", "--porcelain"],
+            &["merge", "--ff-only", "--progress", &new],
+            &["push", "--progress", &lease, "--", "origin", &update],
+            &["for-each-ref"],
+            &["ls-files", "--stage", "-z"],
+            &["status", "--porcelain"],
+        ] {
+            let expected = git(&left, args)?;
+            let actual = ok(&right, args)?;
+            assert_eq!(actual.stdout, expected.stdout, "{args:?} {hash}/{backend}");
+        }
+        for root in [&right, &fixture.root.join("ours-origin")] {
+            assert_eq!(rev(root, "HEAD")?, new);
+            git(root, &["fsck", "--strict"])?;
+        }
+        assert!(
+            !rgit(
+                &right,
+                &[
+                    "push",
+                    "--progress",
+                    &lease,
+                    "--",
+                    "origin",
+                    &format!("{old}:refs/heads/main")
+                ]
+            )?
+            .status
+            .success()
+        );
+        assert_eq!(rev(&fixture.root.join("ours-origin"), "HEAD")?, new);
+    }
+    Ok(())
+}

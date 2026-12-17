@@ -1639,7 +1639,7 @@ pub(crate) fn classify_similarity(
     if additions.is_empty() {
         return Ok(());
     }
-    let pairs = rename::detect(&sources, &additions, threshold, |entry| {
+    let pairs = rename::detect_diff(&sources, &additions, threshold, |entry| {
         read(
             entry,
             before
@@ -1730,10 +1730,11 @@ pub fn rename_stat_path(before: &[u8], after: &[u8]) -> Vec<u8> {
         .filter(|(_, (byte, _))| **byte == b'/')
         .last()
         .map_or(0, |(index, _)| index + 1);
-    let suffix = before[prefix..]
+    let shared = prefix.saturating_sub(1);
+    let suffix = before[shared..]
         .iter()
         .rev()
-        .zip(after[prefix..].iter().rev())
+        .zip(after[shared..].iter().rev())
         .take_while(|(a, b)| a == b)
         .enumerate()
         .filter(|(_, (byte, _))| **byte == b'/')
@@ -1745,9 +1746,9 @@ pub fn rename_stat_path(before: &[u8], after: &[u8]) -> Vec<u8> {
     [
         &before[..prefix],
         b"{",
-        &before[prefix..before.len() - suffix],
+        &before[prefix..prefix.max(before.len() - suffix)],
         b" => ",
-        &after[prefix..after.len() - suffix],
+        &after[prefix..prefix.max(after.len() - suffix)],
         b"}",
         &after[after.len() - suffix..],
     ]

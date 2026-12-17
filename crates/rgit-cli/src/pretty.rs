@@ -1399,9 +1399,9 @@ pub(crate) fn diff_stat(
             width = name_width.saturating_sub(used)
         )?;
         if stat.unchanged_binary {
-            writeln!(out, " Bin")?;
+            writeln!(out, " {:>num_width$}", "Bin")?;
         } else if let Some((old, new)) = stat.binary_sizes {
-            writeln!(out, " Bin {old} -> {new} bytes")?;
+            writeln!(out, " {:>num_width$} {old} -> {new} bytes", "Bin")?;
         } else {
             let count = stat.insertions + stat.deletions;
             write!(out, " {count:>num_width$}")?;

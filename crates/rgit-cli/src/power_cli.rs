@@ -1225,6 +1225,18 @@ fn request_pull(
         }
         text.push(b'\n');
     }
+    append_diffstat(&repo, base, end, args.patch, &mut text)?;
+    out.write_all(&text)?;
+    Ok(status)
+}
+
+pub(super) fn append_diffstat(
+    repo: &Repository,
+    base: ObjectId,
+    end: ObjectId,
+    patch: bool,
+    text: &mut Vec<u8>,
+) -> Result<()> {
     let (base_hex, end_hex) = (base.to_string(), end.to_string());
     let filter = DiffFilter::default();
     let request = |style| DiffRequest {
@@ -1254,15 +1266,14 @@ fn request_pull(
         )
     };
     let stat = repo.diff_report(source(), &[], &request(HistoryDiff::Stat))?;
-    pretty::diff_colored(&mut text, &stat.diff, false)?;
-    crate::diff_cli::write_summary(&mut text, &stat.raw)?;
-    if args.patch {
+    pretty::diff_colored(text, &stat.diff, false)?;
+    crate::diff_cli::write_summary(text, &stat.raw)?;
+    if patch {
         let patch = repo.diff_report(source(), &[], &request(HistoryDiff::Patch))?;
         text.push(b'\n');
         text.extend_from_slice(&patch.diff.patch);
     }
-    out.write_all(&text)?;
-    Ok(status)
+    Ok(())
 }
 
 /// Advertised refs as (name, [id, peeled id]).
