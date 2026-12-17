@@ -822,6 +822,8 @@ pub(crate) fn relative(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     "delete", "force_delete", "move_branch", "set_upstream_to", "unset_upstream", "show_current",
 ])))]
 pub(crate) struct BranchArgs {
+    #[arg(short,long,conflicts_with_all=["branch_action","list","copy","force_copy","force_move","recurse_submodules"],requires="names")]
+    force: bool,
     #[arg(long,conflicts_with_all=["branch_action","copy","force_copy","force_move","list","edit_description"])]
     recurse_submodules: bool,
     #[arg(short = 't', long, num_args = 0..=1, require_equals = true, default_missing_value = "direct", conflicts_with_all = ["branch_action", "no_track", "list", "copy", "recurse_submodules"])]
@@ -830,24 +832,9 @@ pub(crate) struct BranchArgs {
     no_track: bool,
     #[command(flatten)]
     color: crate::terminal::ColorArgs,
-    #[arg(short = 'd', long)]
-    delete: bool,
-    #[arg(short = 'D')]
-    force_delete: bool,
-    #[arg(short = 'm', long = "move")]
-    move_branch: bool,
-    /// Rename even if the new branch name already exists.
-    #[arg(short = 'M')]
-    force_move: bool,
-    /// Copy a branch with its reflog and configuration.
-    #[arg(short = 'c', long = "copy")]
-    copy: bool,
-    /// Copy even if the new branch name already exists (`-C`).
-    #[arg(long = "force-copy", hide = true)]
-    force_copy: bool,
-    /// Edit the branch description in the configured editor.
-    #[arg(long)]
-    edit_description: bool,
+    // Keep mutation flags out of the listing parser's debug stack frame.
+    #[command(flatten)]
+    actions: BranchActions,
     #[arg(short = 'a', long)]
     all: bool,
     #[arg(short = 'r', long)]
@@ -873,16 +860,39 @@ pub(crate) struct BranchArgs {
     names: Vec<OsString>,
 }
 
+#[derive(Args)]
+#[group(skip)]
+struct BranchActions {
+    #[arg(short = 'd', long)]
+    delete: bool,
+    #[arg(short = 'D')]
+    force_delete: bool,
+    #[arg(short = 'm', long = "move")]
+    move_branch: bool,
+    /// Rename even if the new branch name already exists.
+    #[arg(short = 'M')]
+    force_move: bool,
+    /// Copy a branch with its reflog and configuration.
+    #[arg(short = 'c', long = "copy")]
+    copy: bool,
+    /// Copy even if the new branch name already exists (`-C`).
+    #[arg(long = "force-copy", hide = true)]
+    force_copy: bool,
+    /// Edit the branch description in the configured editor.
+    #[arg(long)]
+    edit_description: bool,
+}
+
 impl BranchArgs {
     pub(crate) fn lists_branches(&self) -> bool {
         !self.show_current
-            && !self.delete
-            && !self.force_delete
-            && !self.move_branch
-            && !self.force_move
-            && !self.copy
-            && !self.force_copy
-            && !self.edit_description
+            && !self.actions.delete
+            && !self.actions.force_delete
+            && !self.actions.move_branch
+            && !self.actions.force_move
+            && !self.actions.copy
+            && !self.actions.force_copy
+            && !self.actions.edit_description
             && self.set_upstream_to.is_none()
             && !self.unset_upstream
             && (self.list
@@ -957,7 +967,7 @@ pub(crate) fn branch(
             BranchUpstreamOutcome::Unset => {}
         }
         0
-    } else if args.delete || args.force_delete {
+    } else if args.actions.delete || args.actions.force_delete {
         if names.is_empty() {
             return Err("branch deletion requires a name".into());
         }
@@ -978,7 +988,7 @@ pub(crate) fn branch(
                     },
                 )
             } else {
-                repo.delete_branch_ergonomic(&name, args.force_delete)
+                repo.delete_branch_ergonomic(&name, args.actions.force_delete)
             };
             let id = match deleted {
                 Ok(id) => id,
@@ -998,10 +1008,14 @@ pub(crate) fn branch(
             writeln!(out, " (was {short}).")?;
         }
         code
-    } else if args.move_branch || args.force_move || args.copy || args.force_copy {
+    } else if args.actions.move_branch
+        || args.actions.force_move
+        || args.actions.copy
+        || args.actions.force_copy
+    {
         let repo = local()?;
-        let force = args.force_move || args.force_copy;
-        let copy = args.copy || args.force_copy;
+        let force = args.actions.force_move || args.actions.force_copy;
+        let copy = args.actions.copy || args.actions.force_copy;
         let (old, new) = match names.as_slice() {
             [old, new] => (Some(repo.prior_branch_name(old)?), *new),
             [new] => (None, *new),
@@ -1014,7 +1028,7 @@ pub(crate) fn branch(
             repo.move_branch(old.as_deref(), new, force)?;
         }
         0
-    } else if args.edit_description {
+    } else if args.actions.edit_description {
         let name = match names.as_slice() {
             [name] => local()?.prior_branch_name(name)?,
             [] => read()?
@@ -1168,7 +1182,9 @@ pub(crate) fn branch(
                 None if args.no_track => CheckoutTracking::Disabled,
                 None => CheckoutTracking::Auto,
             };
-            if let Some(upstream) = local()?.create_tracking_branch(name, start, mode)? {
+            if args.force {
+                local()?.force_branch(name, start)?;
+            } else if let Some(upstream) = local()?.create_tracking_branch(name, start, mode)? {
                 out.write_all(b"branch '")?;
                 out.write_all(name)?;
                 out.write_all(b"' set up to track '")?;

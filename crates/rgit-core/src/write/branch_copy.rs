@@ -50,7 +50,7 @@ impl LocalRepository {
         } else {
             self.copy_files_branch(&old, &new_full, force)?;
         }
-        self.copy_branch_config(short_ref(&old), new, false)
+        self.copy_branch_config(short_ref(&old), new)
             .map_err(|source| {
                 WorkflowError::Interrupted {
                     stage: "branch copied before its configuration",
@@ -66,36 +66,60 @@ impl LocalRepository {
         self.preflight()?;
         let old = self.transfer_source(old)?;
         let new_full = branch_name(new)?;
-        if let Some(stack) = self.store.transport_reftable()? {
-            let _guard = self.worktrees_lock()?;
-            let current = self.head()? == Head::Branch(old.clone());
-            self.require_unused(&old, current)?;
-            if force && old != new_full {
-                self.require_unused(&new_full, false)?;
+        let rename = || -> Result<(), Error> {
+            if let Some(stack) = self.store.transport_reftable()? {
+                let _guard = self.worktrees_lock()?;
+                let current = self.head()? == Head::Branch(old.clone());
+                self.require_unused(&old, current)?;
+                if force && old != new_full {
+                    self.require_unused(&new_full, false)?;
+                }
+                let db = self.store.object_database()?;
+                super::ReftableBranches::new(&stack, &db).transfer(
+                    short_ref(&old),
+                    new,
+                    self.hash(),
+                    self.table_log(&transfer_message(b"renamed", &old, &new_full))?,
+                    ReftableTransfer::Rename,
+                    force,
+                )?;
+            } else {
+                self.rename_files_branch(Some(short_ref(&old)), new, force)?;
             }
-            let db = self.store.object_database()?;
-            super::ReftableBranches::new(&stack, &db).transfer(
-                short_ref(&old),
-                new,
-                self.hash(),
-                self.table_log(&transfer_message(b"renamed", &old, &new_full))?,
-                ReftableTransfer::Rename,
-                force,
-            )?;
-        } else {
-            self.rename_files_branch(Some(short_ref(&old)), new, force)?;
-        }
+            Ok(())
+        };
         if old == new_full {
-            return Ok(());
+            return rename();
         }
-        self.copy_branch_config(short_ref(&old), new, true)
-            .map_err(|source| {
+        let plan = |config: &crate::store::config::Config| -> Result<Vec<Edit>, Error> {
+            let mut edits = Vec::new();
+            for ((section, subsection), span) in &config.headers {
+                if section.eq_ignore_ascii_case(b"branch")
+                    && subsection.as_deref() == Some(short_ref(&old))
+                {
+                    edits.push((span.clone(), header(b"branch", Some(new))?));
+                }
+            }
+            Ok(edits)
+        };
+        // Ordinary renames expose a completed ref move if config cleanup
+        // fails. Nested moves must stage config before displacing the source.
+        if !super::branch::is_parent(&old, &new_full) && !super::branch::is_parent(&new_full, &old)
+        {
+            rename()?;
+            return self.edit_config(plan).map(drop).map_err(|source| {
                 WorkflowError::Interrupted {
                     stage: "branch renamed before its configuration",
                     source,
                 }
                 .into()
-            })
+            });
+        }
+        let edited = self.edit_config_with(|config| Ok((plan(config)?, ())), |()| rename())?;
+        if !edited {
+            rename()?;
+        }
+        Ok(())
     }
 
     fn transfer_source(&self, old: Option<&[u8]>) -> Result<Vec<u8>, Error> {
@@ -156,20 +180,10 @@ impl LocalRepository {
         publish_logged(new_lock)
     }
 
-    /// Append a copy of every `branch.<old>.*` entry as `branch.<new>.*`, or
-    /// rename the `branch.<old>` section headers when `rename` is set.
-    fn copy_branch_config(&self, old: &[u8], new: &[u8], rename: bool) -> Result<(), Error> {
+    /// Append a copy of every `branch.<old>.*` entry as `branch.<new>.*`.
+    fn copy_branch_config(&self, old: &[u8], new: &[u8]) -> Result<(), Error> {
         self.edit_config(|config| {
             let mut edits: Vec<Edit> = Vec::new();
-            if rename {
-                for ((section, subsection), span) in &config.headers {
-                    if section.eq_ignore_ascii_case(b"branch") && subsection.as_deref() == Some(old)
-                    {
-                        edits.push((span.clone(), header(b"branch", Some(new))?));
-                    }
-                }
-                return Ok(edits);
-            }
             // Like C Git, the copied section follows the source's last entry.
             let mut body = Vec::new();
             let mut last = None;

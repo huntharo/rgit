@@ -298,6 +298,16 @@ impl LocalRepository {
         lock: Option<&[u8]>,
         source: Option<&Path>,
     ) -> Result<(), Error> {
+        self.add_worktree_reflink(path, target, lock, source, None)
+    }
+    pub fn add_worktree_reflink(
+        &self,
+        path: &Path,
+        target: WorktreeTarget<'_>,
+        lock: Option<&[u8]>,
+        source: Option<&Path>,
+        reflink: Option<bool>,
+    ) -> Result<(), Error> {
         self.preflight()?;
         let marker = source.map(|path| donors::marker(self, path)).transpose()?;
         if lock.is_some_and(|reason| reason.contains(&0) || reason.len() >= 4096) {
@@ -390,7 +400,8 @@ impl LocalRepository {
         let db = self.store.object_database().map_err(boxed)?;
         let paths = target.keys().cloned().collect::<BTreeSet<_>>();
         let plan = Checkout::new(self, None, &Default::default(), &target, &paths, false, &db)?;
-        let donors = super::cow::Donors::discover_from(self, &parent, false, marker.as_deref())?;
+        let donors =
+            super::cow::Donors::discover_from(self, &parent, false, marker.as_deref(), reflink)?;
         let signature = self.log_identity()?;
         let backlink = pointer_bytes(&path.join(".git"))?;
         let guard = self.worktrees_lock()?;

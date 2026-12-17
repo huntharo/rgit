@@ -27,7 +27,9 @@ mod checkout;
 mod commit;
 mod commit_all;
 pub(crate) mod config;
-pub use config::{config_file_append, config_file_change, config_file_change_matching};
+pub use config::{
+    config_file_append, config_file_change, config_file_change_matching, config_file_remove_section,
+};
 mod cow;
 mod failpoint;
 pub mod fast_io;

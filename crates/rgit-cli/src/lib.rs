@@ -415,6 +415,10 @@ struct MergeArgs {
 #[derive(Args)]
 #[group(skip)]
 struct MergeOptions {
+    #[arg(long, overrides_with = "no_progress")]
+    progress: bool,
+    #[arg(long)]
+    no_overwrite_ignore: bool,
     /// Progress output is already disabled.
     #[arg(long)]
     no_progress: bool,
@@ -547,6 +551,8 @@ struct InitArgs {
 
 #[derive(Args)]
 struct SwitchArgs {
+    #[arg(short, long)]
+    quiet: bool,
     #[command(flatten)]
     selection: ergonomics_cli::BranchSelection,
     #[arg(long, conflicts_with_all = ["create", "force_create", "detach", "orphan", "merge", "track"])]
@@ -993,7 +999,27 @@ struct CloneReferenceArgs {
 }
 
 #[derive(Args)]
+// Keep clap's debug builders in sibling frames on small parser stacks.
 struct FetchArgs {
+    #[command(flatten)]
+    policy: FetchPolicyArgs,
+    #[command(flatten)]
+    updates: FetchUpdateArgs,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct FetchPolicyArgs {
+    #[arg(long)]
+    atomic: bool,
+    #[arg(long)]
+    no_prune_tags: bool,
+    #[arg(long)]
+    progress: bool,
+    #[arg(long)]
+    refmap: Option<OsString>,
+    #[arg(long,conflicts_with_all=["all","multiple"])]
+    stdin: bool,
     /// Fetch the configured remotes that participate in default updates.
     #[arg(long, conflicts_with = "multiple")]
     all: bool,
@@ -1016,6 +1042,11 @@ struct FetchArgs {
     keep: bool,
     #[arg(short = 'f', long)]
     force: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct FetchUpdateArgs {
     #[command(flatten)]
     recursion: submodule_cli::Recursion,
     #[command(flatten)]
@@ -1051,7 +1082,19 @@ struct FetchArgs {
 }
 
 #[derive(Args)]
+// Keep clap's debug builders in sibling frames on small parser stacks.
 struct PushArgs {
+    #[command(flatten)]
+    policy: PushPolicyArgs,
+    #[command(flatten)]
+    updates: PushUpdateArgs,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct PushPolicyArgs {
+    #[arg(short, long)]
+    quiet: bool,
     /// Configure tracking for successfully pushed branches.
     #[arg(short = 'u', long)]
     set_upstream: bool,
@@ -1078,6 +1121,11 @@ struct PushArgs {
     receive_pack: Option<OsString>,
     #[arg(short = 'o', long = "push-option", visible_alias = "server-option")]
     push_options: Vec<OsString>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct PushUpdateArgs {
     #[arg(long)]
     no_verify: bool,
     #[arg(short = 'n', long)]
@@ -3492,6 +3540,7 @@ fn run_local(
         }
         Command::Switch(args) => {
             let SwitchArgs {
+                quiet,
                 selection,
                 force_create,
                 ignore_other_worktrees,
@@ -3541,7 +3590,7 @@ fn run_local(
             };
             let discovered = Repository::discover_history(directory)?;
             let hook = CheckoutHook::new(&discovered, directory, overrides)?;
-            if repo.switch_requested(request, options)? {
+            if repo.switch_requested(request, options)? && !quiet {
                 if let Some(branch) = orphan {
                     diagnostic!("Switched to a new branch '{}'", branch.to_string_lossy());
                 } else if !discard_changes {
@@ -4476,7 +4525,12 @@ fn run_transport(
             0
         }
         Command::Transport(TransportCommand::Fetch(args)) => {
-            let FetchArgs {
+            let FetchPolicyArgs {
+                atomic,
+                no_prune_tags: _,
+                progress: _,
+                refmap,
+                stdin,
                 all,
                 multiple,
                 append,
@@ -4485,8 +4539,10 @@ fn run_transport(
                 porcelain,
                 no_porcelain: _,
                 dry_run,
-                refspecs,
                 force,
+            } = &args.policy;
+            let FetchUpdateArgs {
+                refspecs,
                 recursion,
                 remote,
                 prune,
@@ -4503,17 +4559,48 @@ fn run_transport(
                 filter,
                 no_write_fetch_head,
                 quiet,
-            } = args.as_ref();
+            } = &args.updates;
             let repo = transport::TransportRepository::discover(dir)?;
             let exclude = cut.exclude()?;
             let mut options = server.apply(transport_options(dir, Some(overrides))?)?;
             options.recurse_submodules = recursion.recurse_submodules;
             options.reflog_action = reflog_action("fetch");
             options.set_upstream = *set_upstream;
-            let refspecs = refspecs
+            let mut input = Vec::new();
+            let mut refspecs = refspecs
                 .iter()
                 .map(|arg| os_bytes(arg).map(AsRef::as_ref))
                 .collect::<Result<Vec<&[u8]>>>()?;
+            if *stdin {
+                use std::io::Read;
+                const LIMIT: u64 = 16 * 1024 * 1024;
+                crate::runner::stdin()
+                    .take(LIMIT + 1)
+                    .read_to_end(&mut input)?;
+                if input.len() as u64 > LIMIT || input.contains(&0) {
+                    return Err("invalid or excessive fetch refspec input".into());
+                }
+                refspecs.extend(
+                    input
+                        .split(|b| *b == b'\n')
+                        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+                        .filter(|line| !line.is_empty()),
+                );
+                if refspecs.is_empty() {
+                    return Err("empty fetch refspec input".into());
+                }
+            }
+            if refmap.as_ref().is_some_and(|value| !value.is_empty()) {
+                return Err("non-empty fetch --refmap is unsupported".into());
+            }
+            options.explicit_tracking_only = refmap.is_some();
+            options.atomic_fetch = *atomic;
+            if *atomic && (*all || *multiple || *set_upstream || options.recurse_submodules) {
+                return Err(
+                    "atomic fetch requires a single remote without recursion or upstream changes"
+                        .into(),
+                );
+            }
             use transport::FetchSelection;
             let remote: Option<&[u8]> = remote
                 .as_deref()
@@ -4791,7 +4878,8 @@ fn run_transport(
             kind @ (TransportCommand::Push(args) | TransportCommand::SendPack(args)),
         ) => {
             let send_pack = matches!(kind, TransportCommand::SendPack(_));
-            let PushArgs {
+            let PushPolicyArgs {
+                quiet,
                 set_upstream,
                 stdin,
                 all,
@@ -4803,18 +4891,20 @@ fn run_transport(
                 recurse_submodules,
                 no_recurse_submodules: _,
                 receive_pack,
+                push_options,
+            } = &args.policy;
+            let PushUpdateArgs {
                 remote,
                 refspecs,
                 no_verify,
                 force,
                 force_with_lease,
-                push_options,
                 dry_run,
                 porcelain,
                 delete,
                 tags,
                 atomic,
-            } = args.as_ref();
+            } = &args.updates;
             let repo = transport::TransportRepository::discover(dir)?;
             if send_pack && (*mirror || *set_upstream) {
                 return Err("send-pack does not support --mirror or --set-upstream".into());
@@ -4968,6 +5058,7 @@ fn run_transport(
                     } else {
                         for (name, status) in result.refs {
                             match status {
+                                PushStatus::Accepted | PushStatus::UpToDate if *quiet => {}
                                 PushStatus::UpToDate => {
                                     write_transport_line(out, b"up to date ", &name, b"")?
                                 }
@@ -4984,7 +5075,9 @@ fn run_transport(
                                 }
                             }
                         }
-                        write_tag_differences(out, &result.tags)?;
+                        if !quiet {
+                            write_tag_differences(out, &result.tags)?;
+                        }
                     }
                     if let Some(error) = result.tracking_error {
                         failed = true;
@@ -5691,6 +5784,16 @@ mod tests {
             ));
             // Keep the fixture table off the worker stack as coverage grows.
             const CASES: &[&[&str]] = &[
+                &[
+                    "rgit",
+                    "fetch",
+                    "--atomic",
+                    "--stdin",
+                    "--refmap=",
+                    "--no-tags",
+                    "origin",
+                ],
+                &["rgit", "push", "-qu", "--atomic", "origin", "topic"],
                 &["rgit", "status", "--porcelain=v2", "-z"],
                 &["rgit", "status", "--find-renames=75%", "--ignored=matching"],
                 &["rgit", "commit", "-vv", "--cleanup=strip", "-c", "HEAD"],
@@ -5979,6 +6082,7 @@ mod tests {
                     "--filter=combine:blob:none+sparse:oid=HEAD%3aspec",
                     "HEAD",
                 ],
+                &["rgit", "branch", "-f", "topic", "HEAD"],
                 &["rgit", "branch", "-vv", "--sort=-refname", "--no-merged"],
                 &["rgit", "format-patch", "--base=auto", "--stdout", "HEAD~2"],
                 &["rgit", "worktree", "remove", "-f", "-f", "linked"],

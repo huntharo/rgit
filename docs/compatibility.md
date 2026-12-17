@@ -3161,9 +3161,11 @@ reflog, then one `Branch: copied <old> to <new>` entry. Copied
 last setting. `branch -m` and `-M` move the reflog and rename the
 `branch.<old>` section headers. Their reflog entry is `Branch: renamed <old>
 to <new>`, also written to `HEAD` for the current branch. A new name that
-nests with an existing branch is refused, as in C Git. With the files backend,
-renaming a branch into its own directory (`x` to `x/sub`) or back is refused
-before any write; C Git frees the old path through a temporary name. `-C` and `-M`
+nests with an existing branch is refused, as in C Git. The source itself may be a parent or child of the destination.
+Files refs move through a packed snapshot. The name change publishes in one
+packed-refs replacement. The reflog, HEAD and config use separate lockfiles
+and can be interrupted between publications. Reftable moves both names and
+the log in one stack transaction. `-C` and `-M`
 replace an existing branch only if no worktree has it checked out. With the
 files backend, the replaced reflog is overwritten by the source history. With
 reftable, the replaced branch's entries are kept and the source history is
@@ -4255,3 +4257,32 @@ These behaviors were found or confirmed by the clean-room audit in
     `<oid>\n` and exits 0 (or exits 1 when absent or not a tar).
   - `rgit init-db`: compatibility alias for native `rgit init` with full flag
     parity; refuses reinitialization of an existing repository.
+
+## Maintenance clients (PWR-856)
+
+- `config --remove-section` removes every matching header and setting from
+  the selected file. Section names fold ASCII case. Subsections match exactly.
+  Absent sections exit 128.
+- `branch -f` creates or resets a branch unless checked out. Safe deletion
+  accepts ancestry from HEAD or the configured upstream. This inclusive rule
+  can accept a HEAD-only merge when C Git gives priority to an upstream.
+- Push ignores dangling `refs/remotes/<remote>/HEAD` aliases when computing
+  local tips. Other malformed refs and missing direct targets remain errors.
+- The fast-forward preflight supports `rev-parse --revs-only HEAD
+  --symbolic-full-name HEAD --`. Fetch accepts newline-separated refspecs
+  with `--stdin`. The atomic form is limited to a single explicit remote
+  tracking destination with `--refmap= --no-tags --no-write-fetch-head`
+  and pruning disabled. A pinned object must be an advertised tip.
+  The progress flags on fetch and merge do not enable a progress meter.
+- `worktree add --[no-]reflink` overrides checkout configuration for creation.
+  `worktree reflink [-n] [--porcelain [-z]]` limits verified replacements to
+  this checkout. NUL mode ends fields with NUL and records with an extra NUL.
+  Private allocation is reported when APFS supplies it, otherwise unknown.
+- SSH signing refuses a bare literal public key or an external SSH signing
+  program. Use a private key path or the supported `key::` agent form.
+
+In PwrGit's stale commit-graph recovery fixtures, both the single file and
+split chain still name an unreachable parent after its loose object is deleted.
+`rgit commit-graph verify` reports the missing object and exits 1.
+`rgit gc` completes with exit 0, so the two tests expecting a failed repack
+and an `unable to read` diagnostic do not enter their repair path.

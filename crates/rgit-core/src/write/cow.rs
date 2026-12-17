@@ -221,7 +221,7 @@ impl Donors {
         dest: &Anchor,
         live: bool,
     ) -> Result<Option<Self>, Error> {
-        Self::discover_from(repo, dest, live, None)
+        Self::discover_from(repo, dest, live, None, None)
     }
 
     pub(super) fn discover_from(
@@ -229,9 +229,14 @@ impl Donors {
         dest: &Anchor,
         live: bool,
         source: Option<&[u8]>,
+        reflink: Option<bool>,
     ) -> Result<Option<Self>, Error> {
         let config = crate::filter::checkout_config(&repo.store)?;
-        let mode = mode(&config)?;
+        let mode = match reflink {
+            None => mode(&config)?,
+            Some(true) => CowMode::Auto,
+            Some(false) => CowMode::Never,
+        };
         if mode == CowMode::Never {
             return Ok(None);
         }

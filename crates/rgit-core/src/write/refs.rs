@@ -1799,7 +1799,7 @@ fn sync_log_batch(files: &[std::fs::File]) -> std::io::Result<()> {
     })
 }
 
-fn encode_atomic_packed(
+pub(super) fn encode_atomic_packed(
     refs: &BTreeMap<Vec<u8>, rgit_kernel::oid::Oid>,
 ) -> Result<Vec<u8>, crate::transport::Error> {
     if refs.len() > REF_COUNT_LIMIT {

@@ -9405,6 +9405,66 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/dst_crash_quarantine_audit.rs::fsck_rejects_corrupt_midx_referenced_temporary_index"
+    },
+    "REQ-PARITY-920": {
+      "statement": "Remove matching config sections across local, explicit file and global scopes while preserving comments and distinct subsections.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::maintenance_config_and_signing"
+    },
+    "REQ-PARITY-921": {
+      "statement": "A missing section exits 128 and interrupted edits preserve the prior config.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::maintenance_config_and_signing"
+    },
+    "REQ-PARITY-922": {
+      "statement": "Force creates or resets a branch and records its old tip on both reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::maintenance_branch_lifecycle"
+    },
+    "REQ-PARITY-923": {
+      "statement": "A forced reset refuses a branch checked out in a linked worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::maintenance_reflink"
+    },
+    "REQ-PARITY-924": {
+      "statement": "Safe deletion accepts a tip merged to a configured local or remote upstream.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::maintenance_branch_lifecycle"
+    },
+    "REQ-PARITY-925": {
+      "statement": "Nested branch moves in either direction preserve HEAD, branch settings and reflog history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::maintenance_branch_lifecycle"
+    },
+    "REQ-PARITY-926": {
+      "statement": "Push with upstream setup tolerates a dangling remote HEAD.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::maintenance_dangling_push"
+    },
+    "REQ-PARITY-927": {
+      "statement": "Worktree help advertises reflink and add accepts explicit checkout overrides.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::maintenance_reflink"
+    },
+    "REQ-PARITY-928": {
+      "statement": "A reflink dry run emits NUL-delimited header, per-entry and summary records.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::maintenance_reflink"
+    },
+    "REQ-PARITY-929": {
+      "statement": "SSH signing rejects bare public keys and unsupported external signing programs before attempting file access.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::maintenance_config_and_signing"
     }
   }
 }

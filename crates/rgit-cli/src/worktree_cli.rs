@@ -18,6 +18,9 @@ use crate::{Result, history_cli, os_bytes, write_entry_path};
 #[command(defer = true)]
 pub(crate) enum WorktreeRoot {
     /// Manage linked worktrees.
+    #[command(
+        before_help = "usage: git worktree add [--[no-]reflink] <path> [<commit-ish>]\n   or: git worktree reflink [-n] [--porcelain [-z]]"
+    )]
     Worktree(Box<WorktreeArgs>),
 }
 
@@ -55,10 +58,25 @@ enum WorktreeCommand {
     /// Replace duplicate clean tracked files across worktrees with verified
     /// copy-on-write clones of one canonical copy.
     Reshare(Box<WorktreeReshareArgs>),
+    /// Share clean files in this checkout with other worktrees.
+    Reflink {
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+        #[arg(long)]
+        porcelain: bool,
+        #[arg(short = 'z', requires = "porcelain")]
+        nul: bool,
+    },
 }
 
 #[derive(Args)]
 struct WorktreeAddArgs {
+    #[arg(short, long)]
+    quiet: bool,
+    #[arg(long, overrides_with = "no_reflink")]
+    reflink: bool,
+    #[arg(long,overrides_with="reflink",conflicts_with_all=["cow","reflink_source"])]
+    no_reflink: bool,
     #[arg(short = 'b', conflicts_with = "detach")]
     branch: Option<OsString>,
     #[arg(long)]
@@ -183,11 +201,18 @@ pub(crate) fn run(command: &WorktreeRoot, directory: &Path, out: &mut impl Write
                 .reflink_source
                 .as_deref()
                 .map(|path| worktree_selector(directory, path));
-            repo.add_worktree_from(
+            repo.add_worktree_reflink(
                 &directory.join(&args.path),
                 request,
                 args.lock.then_some(reason),
                 source.as_deref(),
+                if args.no_reflink {
+                    Some(false)
+                } else if args.reflink {
+                    Some(true)
+                } else {
+                    None
+                },
             )?;
         }
         WorktreeCommand::List(args) => {
@@ -229,6 +254,18 @@ pub(crate) fn run(command: &WorktreeRoot, directory: &Path, out: &mut impl Write
                 .collect::<Vec<_>>();
             repo.repair_worktrees(&paths)?;
         }
+        WorktreeCommand::Reflink {
+            dry_run,
+            porcelain,
+            nul,
+        } => {
+            let report = repo.reflink_worktree(*dry_run)?;
+            if *porcelain {
+                print_reflink(out, &report, *nul)?;
+            } else {
+                print_reshare(out, &report, false)?;
+            }
+        }
         WorktreeCommand::Reshare(args) => {
             print_reshare(out, &repo.reshare_worktrees(args.dry_run)?, args.verbose)?;
         }
@@ -247,6 +284,77 @@ pub(crate) fn run(command: &WorktreeRoot, directory: &Path, out: &mut impl Write
     }
     out.flush()?;
     Ok(0)
+}
+
+fn print_reflink(
+    out: &mut impl Write,
+    r: &rgit_core::write::ReshareReport,
+    nul: bool,
+) -> Result<()> {
+    use std::collections::BTreeMap;
+    let sep = if nul { '\0' } else { '\n' };
+    write!(
+        out,
+        "reflink 1{sep}backend clone-replace{sep}dry-run {}{sep}{sep}",
+        u8::from(r.dry_run)
+    )?;
+    let mut outcomes = BTreeMap::new();
+    for skip in &r.skipped {
+        let reason = match skip.reason {
+            "index-entry" | "target-unavailable" => skip.reason,
+            "modified" => "target-dirty",
+            "hard-linked" => "hardlinked-target",
+            "changed during reshare" => "target-changed",
+            _ => "special-metadata",
+        };
+        outcomes.insert(&skip.path, ("skipped", reason));
+    }
+    for path in &r.already {
+        outcomes.insert(path, ("already-shared", "fully-shared"));
+    }
+    for item in &r.shared {
+        outcomes.insert(
+            &item.path,
+            (
+                if r.dry_run { "eligible" } else { "reshared" },
+                "fully-shared",
+            ),
+        );
+    }
+    let mut skipped = 0;
+    for path in &r.entries {
+        let (status, reason) = outcomes
+            .get(path)
+            .copied()
+            .unwrap_or(("skipped", "no-donor"));
+        if status == "skipped" {
+            skipped += 1;
+        }
+        out.write_all(b"path ")?;
+        let name = crate::git_path_bytes(path.strip_prefix(&r.root)?)?;
+        if nul {
+            out.write_all(&name)?;
+        } else {
+            write_entry_path(out, &name, false, false)?;
+        }
+        write!(out, "{sep}status {status}{sep}reason {reason}{sep}{sep}")?;
+    }
+    let eligible = r.shared.len();
+    let reshared = if r.dry_run { 0 } else { eligible };
+    let reduction = if r.unknown != 0 && r.unknown == eligible {
+        "unknown".to_owned()
+    } else {
+        r.reduction.to_string()
+    };
+    let observed = if r.dry_run { "0" } else { &reduction };
+    write!(
+        out,
+        "summary{sep}scanned {}{sep}reshared {reshared}{sep}already-shared {}{sep}skipped {skipped}{sep}failed 0{sep}eligible {eligible}{sep}observed-private-reduction {observed}{sep}potential-private-reduction {reduction}{sep}allocation-unknown {}{sep}{sep}",
+        r.entries.len(),
+        r.already.len(),
+        r.unknown
+    )?;
+    Ok(())
 }
 
 fn print_reshare(

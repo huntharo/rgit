@@ -143,6 +143,15 @@ impl<'a> Signer<'a> {
             .or_else(|| value(repo, b"user", None, b"signingkey"))
             .filter(|key| !key.is_empty())
             .ok_or_else(|| input("SSH signing requires user.signingKey or an explicit key"))?;
+        if value(repo, b"gpg", Some(b"ssh"), b"program").is_some()
+            || [b"ssh-".as_slice(), b"ecdsa-", b"sk-"]
+                .iter()
+                .any(|prefix| key.starts_with(prefix) && key.contains(&b' '))
+        {
+            return Err(Error::UnsupportedCapability(
+                "external SSH signing programs and bare literal SSH public keys; use an OpenSSH private key path or key:: with an SSH agent",
+            ));
+        }
         if let Some(literal) = key.strip_prefix(b"key::") {
             return Self::from_agent(public_line(literal)?, false).map(Some);
         }
