@@ -1702,9 +1702,17 @@ impl Checkout {
             .chain(&self.remove)
             .cloned()
             .collect::<Vec<_>>();
+        // A snapshot belongs to one planning pass. Recheck it from the
+        // root at every confirm barrier, and again before each mutation.
+        let mut checked = BTreeSet::new();
+        #[cfg(unix)]
+        let mut cache = crate::fsx::DirCache::new(wt);
         for path in paths {
             let mut blocked = false;
             for parent in parents(&path) {
+                if checked.contains(parent) {
+                    continue;
+                }
                 let meta = observe(wt, parent)?;
                 self.observed.insert(parent.to_vec(), meta);
                 match meta.map(|meta| meta.kind) {
@@ -1714,6 +1722,7 @@ impl Checkout {
                                 "checkout into a nested repository",
                             ));
                         }
+                        checked.insert(parent.to_vec());
                     }
                     Some(Kind::File { .. } | Kind::Symlink)
                         if self.remove.contains(parent)
@@ -1740,6 +1749,9 @@ impl Checkout {
             if blocked {
                 continue;
             }
+            #[cfg(unix)]
+            let meta = cache.lstat(&path)?;
+            #[cfg(not(unix))]
             let meta = observe(wt, &path)?;
             self.observed.insert(path.clone(), meta);
             match meta.map(|meta| meta.kind) {
@@ -1837,8 +1849,14 @@ impl Checkout {
     }
 
     pub(super) fn confirm(&self, wt: &Anchor) -> Result<(), Error> {
+        #[cfg(unix)]
+        let mut cache = crate::fsx::DirCache::new(wt);
         for (path, expected) in &self.observed {
-            if !same_identity(*expected, observe(wt, path)?) {
+            #[cfg(unix)]
+            let current = cache.lstat(path)?;
+            #[cfg(not(unix))]
+            let current = observe(wt, path)?;
+            if !same_identity(*expected, current) {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
             }
         }
@@ -1884,10 +1902,13 @@ impl Checkout {
             let held;
             #[cfg(unix)]
             let (wt, name) = if let Some(pos) = path.iter().rposition(|&b| b == b'/')
-                && !self.observed.contains_key(path)
                 && !super::object::failpoint_active()
             {
-                held = parents.get_held(&path[..pos])?;
+                held = if self.observed.contains_key(path) {
+                    crate::fsx::HeldAnchor::Owned(parents.get(&path[..pos])?)
+                } else {
+                    parents.get_held(&path[..pos])?
+                };
                 (&*held, &path[pos + 1..])
             } else {
                 (wt, path.as_slice())
@@ -2014,32 +2035,34 @@ impl Checkout {
             parent.rmdir(leaf)?;
             parent.sync()?;
         }
-        // Once removals are durable, independent regular-file updates
-        // in existing directories can overlap their file and parent syncs.
-        // Keep directory creation, donors and fault injection in path order.
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let parallel = self.write.len() >= 4
+        // Directories spanning sorted chunks must be created once.
+        // All other new directories belong to a single worker.
+        let parallel = cfg!(any(target_os = "macos", target_os = "linux"))
+            && self.write.len() >= 4
             && !super::object::failpoint_active()
             && self.case_moves.is_empty()
-            && self.write.iter().all(|(path, change)| {
-                !change.is_symlink() && parents(path).all(|dir| {
-                    matches!(self.observed.get(dir), Some(Some(meta)) if meta.kind == Kind::Dir)
-                })
-            })
             && donors.is_none_or(|d| !d.has_donor());
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let parallel = false;
         if parallel {
             let files: Vec<_> = self.write.iter().collect();
             let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+            let size = files.len().div_ceil(lanes);
+            let mut shared = BTreeMap::new();
+            for chunk in files.chunks(size).skip(1) {
+                publication_parent(wt, chunk[0].0, &self.observed, &mut shared)?;
+            }
             let io = crate::fsx::current_io_scope();
             std::thread::scope(|scope| -> Result<(), Error> {
                 let mut workers = Vec::new();
-                for chunk in files.chunks(files.len().div_ceil(lanes)) {
+                for chunk in files.chunks(size) {
+                    let created = shared.clone();
                     let io = io.clone();
                     workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                         let _guard = crate::fsx::enter_io_scope(io);
-                        self.write_files(wt, chunk.iter().copied(), None)
+                        #[cfg(target_os = "macos")]
+                        if chunk.len() >= 16 {
+                            return self.write_batches(wt, chunk, created);
+                        }
+                        self.write_files(wt, chunk.iter().copied(), None, created)
                     })?);
                 }
                 for worker in workers {
@@ -2050,10 +2073,86 @@ impl Checkout {
                 Ok(())
             })?;
         } else {
-            self.write_files(wt, self.write.iter(), donors)?;
+            self.write_files(wt, self.write.iter(), donors, BTreeMap::new())?;
         }
         for path in &self.gitlinks {
             super::submodule::ensure_gitlink(wt, path)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_batches(
+        &self,
+        wt: &Anchor,
+        files: &[(&Vec<u8>, &Change)],
+        mut created: BTreeMap<Vec<u8>, Meta>,
+    ) -> Result<(), Error> {
+        // Bound live temp files and parent descriptors across four lanes.
+        let mut handles = Vec::new();
+        for batch in files.chunks(16) {
+            let mut staged = Vec::with_capacity(batch.len());
+            for &(path, change) in batch {
+                let (parent, leaf) = cached_publication_parent(
+                    wt,
+                    path,
+                    &self.observed,
+                    &mut created,
+                    &mut handles,
+                )?;
+                let parent = parent.unwrap_or_else(|| wt.clone());
+                let expected = self
+                    .observed
+                    .get(path)
+                    .copied()
+                    .flatten()
+                    .filter(|m| m.kind != Kind::Dir);
+                require_identity(&parent, leaf, expected)?;
+                if change.is_symlink() {
+                    self.confirm_leaf(path, &parent, leaf)?;
+                    publish_file(&parent, leaf, change, expected, None, None)?;
+                    continue;
+                }
+                let name = format!(".rgit-checkout-{}", unique_suffix()).into_bytes();
+                let mode = if change.leaf.mode == 0o100755 {
+                    0o777
+                } else {
+                    0o666
+                };
+                let file = parent.create_new(&name, mode)?;
+                let mut temp = StagedLeaf {
+                    parent,
+                    file,
+                    name,
+                    published: false,
+                };
+                temp.file.write_all(&change.data)?;
+                staged.push((path, expected, temp));
+            }
+            crate::fsx::sync_checkout_files(staged.iter().map(|(_, _, temp)| &temp.file))?;
+            for (path, expected, mut temp) in staged {
+                // Revalidate both bindings after the batch barrier.
+                let (parent, leaf) = cached_publication_parent(
+                    wt,
+                    path,
+                    &self.observed,
+                    &mut created,
+                    &mut handles,
+                )?;
+                let parent = parent.as_ref().unwrap_or(wt);
+                if parent.id()? != temp.parent.id()? || !temp.owned()? {
+                    return Err(WorkflowError::ChangedPath(path.clone()).into());
+                }
+                self.confirm_leaf(path, parent, leaf)?;
+                require_identity(parent, leaf, expected)?;
+                if expected.is_some() {
+                    parent.replace_worktree(&temp.name, leaf)?;
+                } else {
+                    parent.rename_noreplace(&temp.name, leaf)?;
+                }
+                temp.published = true;
+                parent.sync()?;
+            }
         }
         Ok(())
     }
@@ -2063,8 +2162,8 @@ impl Checkout {
         wt: &Anchor,
         files: impl Iterator<Item = (&'a Vec<u8>, &'a Change)>,
         donors: Option<&Donors>,
+        mut created: BTreeMap<Vec<u8>, Meta>,
     ) -> Result<(), Error> {
-        let mut created = BTreeMap::new();
         for (path, change) in files {
             failpoint("checkout.before-leaf")?;
             let (parent, leaf) = publication_parent(wt, path, &self.observed, &mut created)?;
@@ -2307,7 +2406,7 @@ fn checkout_attributes(
             #[cfg(unix)]
             let parent = held.as_mut().and_then(|cache| cache.get_held(dir).ok());
             #[cfg(not(unix))]
-            let parent: Option<&Anchor> = None;
+            let parent: Option<Anchor> = None;
             if let Some(parent) = parent {
                 before = read(&parent, b".gitattributes", limit)?;
             } else {
@@ -2614,6 +2713,31 @@ pub(super) fn replace_regular(
     .map(|_| ())
 }
 
+#[cfg(target_os = "macos")]
+struct StagedLeaf {
+    parent: Anchor,
+    file: File,
+    name: Vec<u8>,
+    published: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl StagedLeaf {
+    fn owned(&self) -> Result<bool, Error> {
+        let id = crate::fsx::file_id(&self.file)?;
+        Ok(self.parent.lstat(&self.name)?.is_some_and(|m| m.id == id))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for StagedLeaf {
+    fn drop(&mut self) {
+        if !self.published && matches!(self.owned(), Ok(true)) {
+            let _ = self.parent.unlink(&self.name);
+        }
+    }
+}
+
 /// Publish one leaf through a private temporary entry; return the verified
 /// donor only after successful publication.
 fn publish_file(
@@ -2699,12 +2823,21 @@ fn publication_parent<'a>(
     observed: &BTreeMap<Vec<u8>, Option<Meta>>,
     created: &mut BTreeMap<Vec<u8>, Meta>,
 ) -> Result<(Option<Anchor>, &'a [u8]), Error> {
-    // Reopen every ancestor for each publication. Check the identity
-    // of the very handle used for the next descent, avoiding a fresh
-    // root-to-prefix walk for every component of a deep path.
+    cached_publication_parent(wt, path, observed, created, &mut Vec::new())
+}
+
+fn cached_publication_parent<'a>(
+    wt: &Anchor,
+    path: &'a [u8],
+    observed: &BTreeMap<Vec<u8>, Option<Meta>>,
+    created: &mut BTreeMap<Vec<u8>, Meta>,
+    handles: &mut Vec<(crate::fsx::FileId, Anchor)>,
+) -> Result<(Option<Anchor>, &'a [u8]), Error> {
+    // Revalidate every edge from the root. A cached descriptor is usable
+    // only while its verified parent still names that same directory.
     let mut held: Option<Anchor> = None;
     let mut start = 0;
-    for parent in parents(path) {
+    for (depth, parent) in parents(path).enumerate() {
         let dir = held.as_ref().unwrap_or(wt);
         let name = &parent[start..];
         let expected = observed
@@ -2725,11 +2858,22 @@ fn publication_parent<'a>(
             dir.sync()?;
             meta
         };
-        let child = dir.sub(name)?;
-        if child.id()? != expected.id {
-            return Err(WorkflowError::ChangedPath(parent.to_vec()).into());
+        if let Some((id, child)) = handles.get(depth)
+            && *id == expected.id
+        {
+            require_identity(dir, name, Some(expected))?;
+            held = Some(child.clone());
+        } else {
+            let child = dir.sub(name)?;
+            if child.id()? != expected.id {
+                return Err(WorkflowError::ChangedPath(parent.to_vec()).into());
+            }
+            handles.truncate(depth);
+            if depth < 12 {
+                handles.push((expected.id, child.clone()));
+            }
+            held = Some(child);
         }
-        held = Some(child);
         start = parent.len() + 1;
     }
     Ok((held, &path[start..]))
@@ -2746,14 +2890,36 @@ fn publication_checks_each_directory_handle_once() -> Result<(), Error> {
         publication_parent(&root, path.as_bytes(), &observed, &mut created)?;
         assert_eq!(created.len(), depth);
         observed.extend(created.into_iter().map(|(k, v)| (k, Some(v))));
+        let mut handles = Vec::new();
         let (result, io) = crate::fsx::measure_io(|| {
-            publication_parent(&root, path.as_bytes(), &observed, &mut BTreeMap::new())
+            cached_publication_parent(
+                &root,
+                path.as_bytes(),
+                &observed,
+                &mut BTreeMap::new(),
+                &mut handles,
+            )
         });
         let (held, leaf) = result?;
         assert_eq!(leaf, b"file");
         assert_eq!(io.dir_opens, depth);
         assert_eq!(io.lstats, 0);
         drop(held);
+        let (result, io) = crate::fsx::measure_io(|| {
+            cached_publication_parent(
+                &root,
+                path.as_bytes(),
+                &observed,
+                &mut BTreeMap::new(),
+                &mut handles,
+            )
+        });
+        drop(result?);
+        assert_eq!(io.dir_opens, depth.saturating_sub(12));
+        assert_eq!(io.lstats, depth.min(12));
+        // Windows cannot move the ancestor while its descendants are open.
+        #[cfg(windows)]
+        handles.clear();
         // Reattach the original leaf directory under a substituted ancestor.
         // Checking just the final handle would miss this change.
         let old = tmp.path().join("old");
@@ -2762,8 +2928,56 @@ fn publication_checks_each_directory_handle_once() -> Result<(), Error> {
         std::fs::create_dir(&new)?;
         std::fs::rename(old.join("d"), new.join("d"))?;
         assert!(
-            publication_parent(&root, path.as_bytes(), &observed, &mut BTreeMap::new()).is_err()
+            cached_publication_parent(
+                &root,
+                path.as_bytes(),
+                &observed,
+                &mut BTreeMap::new(),
+                &mut handles
+            )
+            .is_err()
         );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_observations_share_ancestors_within_each_barrier() -> Result<(), Error> {
+    let tmp = tempfile::tempdir()?;
+    std::fs::create_dir_all(tmp.path().join("a/b/c"))?;
+    let root = Anchor::open(tmp.path(), crate::fsx::Root::Worktree)?;
+    let mut previous = None;
+    for count in [10, 100, 1000] {
+        let mut plan = Checkout {
+            write: BTreeMap::new(),
+            remove: (0..count)
+                .map(|n| format!("a/b/c/{n}").into_bytes())
+                .collect(),
+            case_moves: BTreeSet::new(),
+            directories: BTreeSet::new(),
+            gitlinks: BTreeSet::new(),
+            replaced_modules: BTreeMap::new(),
+            observed: BTreeMap::new(),
+            clean: BTreeMap::new(),
+            trust_mode: true,
+            filter_attributes: false,
+        };
+        let (result, io) = crate::fsx::measure_io(|| {
+            plan.observe(&root, &Tree::new(), true, None, false)?;
+            plan.confirm(&root)
+        });
+        result?;
+        assert_eq!(plan.observed.len(), count + 3);
+        assert!(io.dir_opens <= 6 && io.dir_opens > 0, "{io:?}");
+        assert!(io.lstats <= 8 * count + 12, "{io:?}");
+        if let Some(last) = previous {
+            assert!(io.lstats <= last * 10);
+        }
+        previous = Some(io.lstats);
+        std::fs::write(tmp.path().join("a/b/c/0"), b"late")?;
+        assert!(plan.confirm(&root).is_err());
+        std::fs::remove_file(tmp.path().join("a/b/c/0"))?;
     }
     Ok(())
 }

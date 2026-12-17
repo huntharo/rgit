@@ -342,12 +342,9 @@ fn incremental_transfer_streams_and_authenticates_common_blobs() -> Result {
     data[offset + 24] ^= 1;
     let replacement = broken.join("corrupt");
     fs::write(&replacement, data)?;
+    // Windows requires a writable destination to replace the read-only pack.
     #[cfg(windows)]
-    {
-        let mut permissions = fs::metadata(&pack)?.permissions();
-        permissions.set_readonly(false);
-        fs::set_permissions(&pack, permissions)?;
-    }
+    fs::set_permissions(&pack, fs::metadata(&replacement)?.permissions())?;
     fs::rename(replacement, pack)?;
     let tip = || -> Result<_> { Ok(git(&broken, &["rev-parse", "origin/main"])?.stdout) };
     let old = tip()?;

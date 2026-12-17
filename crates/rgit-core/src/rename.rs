@@ -75,7 +75,16 @@ pub(crate) fn detect(
     threshold: u8,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(removed, added, threshold, false, read_blob)?.0)
+    Ok(detect_with_work(removed, added, threshold, false, false, read_blob)?.0)
+}
+
+pub(crate) fn detect_diff(
+    removed: &[&IndexEntry],
+    added: &[&IndexEntry],
+    threshold: u8,
+    read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
+) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
+    Ok(detect_with_work(removed, added, threshold, false, true, read_blob)?.0)
 }
 
 pub(crate) fn copies(
@@ -84,7 +93,7 @@ pub(crate) fn copies(
     threshold: u8,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(sources, added, threshold, true, read_blob)?.0)
+    Ok(detect_with_work(sources, added, threshold, true, false, read_blob)?.0)
 }
 
 pub(crate) fn rewrite_scores(old: &[u8], new: &[u8]) -> Option<(u8, u8)> {
@@ -108,6 +117,7 @@ fn detect_with_work(
     added: &[&IndexEntry],
     threshold: u8,
     reusable: bool,
+    diff_limit: bool,
     mut read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<(BTreeMap<Vec<u8>, Rename>, usize), Error> {
     let mut exact: BTreeMap<(ObjectId, u32), VecDeque<usize>> = BTreeMap::new();
@@ -158,6 +168,50 @@ fn detect_with_work(
     }
     let mut work = 0;
     if threshold == 100 || used.len() == removed.len() || paired.len() == added.len() {
+        return Ok((paired, work));
+    }
+    // Beyond the default diff.renameLimit, retain exact moves and the
+    // unique-basename pass without building a repository-wide signature index.
+    if diff_limit
+        && (removed.len() - used.len()).saturating_mul(added.len() - paired.len()) > 1_000_000
+    {
+        let mut old = BTreeMap::new();
+        let mut new = BTreeMap::new();
+        for (index, entry) in removed.iter().enumerate() {
+            if !used.contains(&index) {
+                old.entry(basename(&entry.path))
+                    .and_modify(|e| *e = None)
+                    .or_insert(Some(*entry));
+            }
+        }
+        for entry in added {
+            if !paired.contains_key(&entry.path) {
+                new.entry(basename(&entry.path))
+                    .and_modify(|e| *e = None)
+                    .or_insert(Some(*entry));
+            }
+        }
+        for (name, dest) in new {
+            let (Some(Some(source)), Some(dest)) = (old.get(name), dest) else {
+                continue;
+            };
+            if file_type(source) != 0o100000 || file_type(dest) != 0o100000 {
+                continue;
+            }
+            let a = Signature::new(&read_blob(source)?);
+            let b = Signature::new(&read_blob(dest)?);
+            work += a.chunks.len() + b.chunks.len();
+            let score = a.similarity(&b);
+            if score >= 50 + threshold / 2 {
+                paired.insert(
+                    dest.path.clone(),
+                    Rename {
+                        from: source.path.clone(),
+                        score,
+                    },
+                );
+            }
+        }
         return Ok((paired, work));
     }
     let mut sources = BTreeMap::new();
@@ -236,6 +290,54 @@ mod tests {
     use crate::store::HashKind;
 
     #[test]
+    fn large_diff_reads_only_unambiguous_basename_candidates() -> Result<(), Error> {
+        for count in [1100, 11000] {
+            let entries = |side: u8| -> Result<Vec<_>, Error> {
+                let id = ObjectId::from(rgit_kernel::oid::Oid::from_bytes(
+                    HashKind::Sha1,
+                    &[side; 20],
+                )?);
+                Ok((0..count)
+                    .map(|i| IndexEntry {
+                        path: if i == 0 {
+                            format!("{side}/one")
+                        } else {
+                            format!("{side}/{i}/duplicate")
+                        }
+                        .into_bytes(),
+                        id,
+                        mode: 0o100644,
+                        stage: 0,
+                        intent_to_add: false,
+                        assume_unchanged: false,
+                        skip_worktree: false,
+                    })
+                    .collect())
+            };
+            let old = entries(1)?;
+            let new = entries(2)?;
+            let mut reads = 0;
+            let pairs = detect_diff(
+                &old.iter().collect::<Vec<_>>(),
+                &new.iter().collect::<Vec<_>>(),
+                50,
+                |entry| {
+                    reads += 1;
+                    Ok([
+                        b"shared line long enough for a move\n".as_slice(),
+                        &entry.path,
+                    ]
+                    .concat())
+                },
+            )?;
+            assert_eq!(reads, 2);
+            assert_eq!(pairs.len(), 1);
+            assert_eq!(pairs[&new[0].path].from, old[0].path);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn shared_seeds_keep_candidate_and_comparison_work_bounded() -> Result<(), Error> {
         let mut previous = None;
         for count in [10, 100, 1_000] {
@@ -256,6 +358,7 @@ mod tests {
                 &removed.iter().collect::<Vec<_>>(),
                 &added.iter().collect::<Vec<_>>(),
                 50,
+                false,
                 false,
                 |entry| {
                     Ok([
