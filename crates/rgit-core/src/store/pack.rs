@@ -1222,7 +1222,7 @@ impl Pack {
         hash: HashKind,
         index: Option<&Index>,
     ) -> Result<Self, Error> {
-        Self::open_indexed(anchor, name, hash, index, None)
+        Self::open_indexed(anchor, name, hash, index, None, false)
     }
 
     pub(super) fn open_indexed(
@@ -1231,6 +1231,7 @@ impl Pack {
         hash: HashKind,
         index: Option<&Index>,
         point: Option<&point::PointIndex>,
+        inspection: bool,
     ) -> Result<Self, Error> {
         let (mut file, meta) = anchor.open_read(name)?;
         if meta.len > MAX_STREAM_PACK {
@@ -1299,7 +1300,7 @@ impl Pack {
                 window_size: 8 * 1024,
                 ..PackWindowCache::new(meta.len)
             },
-            None if index.is_some() => PackWindowCache::indexed(meta.len),
+            None if inspection && index.is_some() => PackWindowCache::indexed(meta.len),
             None => PackWindowCache::new(meta.len),
         };
         let mut pack = Self {

@@ -775,6 +775,7 @@ impl OdbSession<'_> {
 pub(crate) struct ReadSession<D> {
     verify_packs: bool,
     pub(crate) long_walk: bool,
+    pub(crate) inspection: bool,
     stream_tip: bool,
     cached_tip: Option<(Oid, Object)>,
     loose_shards: Option<LooseShards>,
@@ -1064,6 +1065,7 @@ impl ReadSession<ObjectDatabase> {
             header_stream: None,
             delta_cache: DeltaBaseCache::default(),
             long_walk: true,
+            inspection: c.inspection,
             bulk_transfer: false,
         }));
         Some(reader)
@@ -1092,6 +1094,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             catalog: None,
             verify_packs: false,
             long_walk: false,
+            inspection: false,
             stream_tip: false,
             cached_tip: None,
             loose_shards: None,
@@ -1581,6 +1584,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         }
                         result => result?,
                     });
+                    if let Some(Some(catalog)) = &mut self.catalog {
+                        catalog.inspection = self.inspection;
+                    }
                     if self.long_walk
                         && let Some(Some(catalog)) = &mut self.catalog
                     {
@@ -2846,6 +2852,7 @@ struct Catalog {
     decode: Option<pack::DecodeBuffers>,
     delta_cache: DeltaBaseCache,
     long_walk: bool,
+    inspection: bool,
     bulk_transfer: bool,
 }
 
@@ -2883,6 +2890,7 @@ impl Catalog {
             header_stream: None,
             delta_cache: DeltaBaseCache::default(),
             long_walk: false,
+            inspection: false,
             bulk_transfer: false,
         }
     }
@@ -3060,6 +3068,7 @@ impl Catalog {
             header_stream: None,
             delta_cache: DeltaBaseCache::default(),
             long_walk: false,
+            inspection: false,
             bulk_transfer: false,
         }))
     }
@@ -3285,6 +3294,7 @@ impl Catalog {
                 self.hash,
                 slot.index.as_deref(),
                 slot.point.as_deref(),
+                self.inspection,
             );
             slot.pack = Some(match pack {
                 Ok(mut pack) => {

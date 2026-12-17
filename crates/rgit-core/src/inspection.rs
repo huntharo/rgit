@@ -793,9 +793,13 @@ pub(crate) struct InspectionObjects {
 
 impl InspectionObjects {
     pub(crate) fn new(repo: &Repository, common: &Anchor) -> Result<Self, Error> {
+        // Inspection probes scattered trees and commits. General ODB sessions
+        // retain wide windows for repeated reads of large objects.
+        let mut packed = ReadSession::new(repo.inner.object_database()?);
+        packed.inspection = true;
         Ok(Self {
             objects: common.sub(b"objects")?,
-            packed: ReadSession::new(repo.inner.object_database()?),
+            packed,
             absent_fanouts: None,
             loose_blooms: None,
         })
