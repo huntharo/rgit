@@ -176,7 +176,10 @@ fn sparse_journal_recovers_aborted_writers_across_ref_backends() -> Result {
                 assert_ne!(crashed.status.code(), Some(128), "{crashed:?}");
                 assert_eq!(journal.try_exists()?, journaled, "{hash}/{backend}/{point}");
                 let operation_lock = gitdir.join("rgit-sparse-checkout-operation.lock");
-                let lock = fs::read(&operation_lock)?;
+                assert!(!operation_lock.exists());
+                let live_writer =
+                    fs::File::open(gitdir.join(".guard-rgit-sparse-checkout-operation"))?;
+                live_writer.try_lock()?;
                 let args = if journaled {
                     &["sparse-checkout", "reapply"][..]
                 } else {
@@ -185,9 +188,9 @@ fn sparse_journal_recovers_aborted_writers_across_ref_backends() -> Result {
                     &["sparse-checkout", "set", "app"][..]
                 };
                 assert_eq!(rgit(root, args)?.status.code(), Some(128));
-                assert_eq!(fs::read(&operation_lock)?, lock);
+                live_writer.unlock()?;
+                drop(live_writer);
                 for name in [
-                    "rgit-sparse-checkout-operation.lock",
                     "index.lock",
                     "config.lock",
                     "config.worktree.lock",

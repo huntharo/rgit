@@ -254,6 +254,8 @@ fn synced_pack_is_renamed_under_its_publication_lock() -> Result {
             .args(REPACK);
         let paused = Paused::spawn(&mut cmd, "maintenance.temp-pack-synced")?;
         let dir = root.join(".git/objects/pack");
+        assert!(!dir.join("multi-pack-index.lock").exists());
+        assert!(!root.join(".git/objects/rgit-maintenance.lock").exists());
         let staged = fs::read_dir(&dir)?
             .collect::<std::io::Result<Vec<_>>>()?
             .into_iter()

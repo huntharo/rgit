@@ -10,7 +10,7 @@ use crate::{
     fsx::{Anchor, Kind, Meta},
     reftable::{Hash, Stack},
     store::{loose, odb::ReadSession, refs::collect_private},
-    write::{LockFile, failpoint, reflog_expire::Expiry},
+    write::{failpoint, reflog_expire::Expiry},
 };
 use rgit_kernel::oid::{HashKind, ObjectKind, Oid};
 
@@ -55,7 +55,7 @@ impl Repository {
             return Err(Error::UnsupportedCapability("gc.recentObjectsHook"));
         }
         let guard = (!options.dry_run)
-            .then(|| LockFile::acquire_at(&storage.objects, b"maintenance"))
+            .then(|| crate::write::Advisory::acquire(&storage.objects, b"maintenance"))
             .transpose()?;
         let packs = storage.pack_snapshot()?;
         let loose = storage.loose()?;
@@ -103,7 +103,7 @@ impl Repository {
         let storage = Storage::open(self)?;
         storage.deletion_policy(!dry_run)?;
         let guard = (!dry_run)
-            .then(|| LockFile::acquire_at(&storage.objects, b"maintenance"))
+            .then(|| crate::write::Advisory::acquire(&storage.objects, b"maintenance"))
             .transpose()?;
         let packs = storage.pack_snapshot()?;
         let loose = storage.loose()?;
@@ -299,7 +299,7 @@ impl Storage<'_> {
 
     fn remove_unreachable(
         &self,
-        guard: &LockFile,
+        guard: &crate::write::Advisory,
         loose: &BTreeMap<Oid, Meta>,
         report: &PruneReport,
     ) -> Result<(), Error> {

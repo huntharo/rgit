@@ -169,7 +169,7 @@ one canonical member is kept and every other member becomes a candidate.
 `--dry-run` reports the candidates and bytes and writes nothing. It takes no
 lock.
 
-A live run holds `rgit-cow-ledger.lock` in the common directory for its
+A live run holds the ledger advisory guard in the common directory for its
 whole duration. Before the first replacement, it probes every affected
 volume for clone and atomic-exchange support, and refuses if either is
 missing. It then replaces each target as follows:
@@ -196,8 +196,8 @@ names and checks both identities against the private entry and its tracked
 peer in the same directory. Both must still hold the expected bytes.
 An earlier version accepted any name with a matching digest suffix and
 could remove a user file. Older entries and crashes before the binding
-rename now require manual review. A crashed run can also leave its ledger
-lock, which is never removed automatically.
+rename now require manual review. A crash releases the ledger guard.
+A subsequent run can lock the existing inode without removing it.
 
 A writer can modify the published clone while a second writer changes the
 displaced file. Rollback restores the displaced file and retains the clone

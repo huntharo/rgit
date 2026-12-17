@@ -339,9 +339,23 @@ after the interrupted writer's stale locks have been removed. Checkout,
 reset, add, merge and rebase use the same guarded projection when they read the
 index. The underlying worktree and ref publication rules still apply.
 
-Repository maintenance holds the objects directory's `maintenance.lock`.
+Worktree removal and pruning claim existing private guard inodes before
+retiring a registration. A live writer blocks removal. Worktree data stages
+may contain tracked `.lock` files, while administrative stages preserve locks.
+Mailbox completion claims abandoned private state files under the apply
+guard before retiring `rebase-apply`. Unknown files stop cleanup.
+
+Repository maintenance holds an advisory guard in the objects directory.
+Only `maintenance run` additionally holds Git's `objects/maintenance.lock`
+for the task sequence. GC verifies both guards before repack, publication,
+retirement, loose pruning and reflog expiry. Standalone GC and prune respect a pre-existing
+maintenance lock. They do not acquire Git's live-process `gc.pid` lease.
+Run destructive maintenance with other writers stopped.
 Pack and ref children keep their separate publication locks. Packed refs
-are synced and published before loose refs are removed. Each loose ref is
+are synced and published before loose refs are removed. With no loose refs
+to prune, pack-refs skips locking an unchanged image and finishes at rename
+for a changed image. Pruning still requires a locked comparison of the
+published snapshot before removing any loose names. Each loose ref is
 checked under its own lock against the packed value and observed file
 identity. Every object removed from loose storage has a checked durable
 pack copy. Prefetch uses the same pack quarantine and expected-ref checks
@@ -507,12 +521,10 @@ missing objects named directly by a promisor pack can end the walk.
 
 Prune validates the roots of every worktree, including private refs,
 reflogs and indexes. It checks the roots, shallow boundaries and object
-inventories again under `objects/maintenance.lock` before deletion. Each
+inventories again under the maintenance guard before deletion. Each
 unlink checks lock ownership and loose file identity under an anchored
 fanout directory. Prune leaves packs and temporary files alone. A crash
-may leave a prefix of the planned removals and a stale maintenance lock.
-After verifying that the writer has stopped, remove its stale lock and
-rerun prune to recompute reachability.
+may leave a prefix of the planned removals. Rerun prune to recompute reachability.
 
 | Failpoint | Observable boundary |
 | --- | --- |
@@ -581,3 +593,24 @@ Sync each log and the directories of newly created logs before the final
 packed-refs rename. A failure at `transport.ref-logged` can leave logs
 ahead of the old values. The final rename makes all updated values visible
 together. Reftable keeps its existing manifest transaction.
+
+## Private coordination and publication windows (PWR-854)
+
+Private writer exclusion uses nonblocking kernel locks on anchored
+`.guard-<domain>` files. An opener checks the file identity after locking,
+so an opener racing cleanup cannot enter on an unlinked inode. Cleanup
+only unlinks a matching self-created file while still holding the lock.
+A crash can leave an empty inode. It carries no ownership and is reusable
+without operator intervention. Existing legacy locks still cause refusal.
+Do not mix old and new writers concurrently.
+
+Private journals, the CoW ledger and the generation cache publish synced
+unique temporary files under these guards. Git-visible names retain their
+standard exclusive lock and rename protocol. Repack stages compression
+before locking the MIDX and rechecks the catalog under lock. Pack-refs
+peels before locking and rechecks the input refs. Single-stack reftable
+updates and compaction check the exact manifest after planning. Integration
+installs immutable objects before taking the projection locks. Where a
+worktree mutation depends on several names, the locks still span the
+mutation and its corresponding publication to prevent partial projections
+on contention. A process death can still leave those Git locks.

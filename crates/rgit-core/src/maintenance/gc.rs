@@ -7,7 +7,7 @@ use crate::{
     Error, Repository,
     store::{config, odb::Object},
     write::{
-        LockFile, failpoint,
+        failpoint,
         reflog_expire::{ExpireOptions, Expiry, Retention},
     },
 };
@@ -46,15 +46,38 @@ impl Repository {
 
     pub fn gc_with_options(&self, options: GcOptions<'_>) -> Result<(), Error> {
         let storage = Storage::open(self)?;
-        let guard = LockFile::acquire_at(&storage.objects, b"maintenance")?;
-        gc(&storage, options, &guard)
+        let guard = crate::write::Advisory::acquire(&storage.objects, b"maintenance")?;
+        gc(
+            &storage,
+            options,
+            GcGuards {
+                advisory: &guard,
+                git: None,
+            },
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GcGuards<'a> {
+    pub advisory: &'a crate::write::Advisory<'a>,
+    pub git: Option<&'a crate::write::LockFile<'a>>,
+}
+
+impl GcGuards<'_> {
+    pub(super) fn confirm_ownership(self) -> Result<(), Error> {
+        self.advisory.confirm_ownership()?;
+        if let Some(lock) = self.git {
+            lock.confirm_ownership()?;
+        }
+        Ok(())
     }
 }
 
 pub(super) fn gc(
     storage: &Storage<'_>,
     options: GcOptions<'_>,
-    guard: &LockFile,
+    guard: GcGuards<'_>,
 ) -> Result<(), Error> {
     let repo = storage.repo;
     storage.mutation_policy()?;
@@ -130,8 +153,8 @@ pub(super) fn gc(
         packed,
     )?;
 
-    guard.confirm_ownership()?;
     failpoint("maintenance.gc-before-repack")?;
+    guard.confirm_ownership()?;
     if use_cruft {
         let mut reachable_selected: BTreeSet<_> = reachable
             .links
@@ -160,6 +183,7 @@ pub(super) fn gc(
             &reachable_selected,
             cruft_cutoff,
             PackStrategy {
+                gc: Some(guard),
                 keep: keep.as_deref(),
                 aggressive: options.aggressive,
                 known_links: Some(crate::store::bitmap::Known::Reachable(&reachable.links)),
@@ -205,6 +229,7 @@ pub(super) fn gc(
             },
             &selected,
             PackStrategy {
+                gc: Some(guard),
                 keep: keep.as_deref(),
                 aggressive: options.aggressive,
                 known_links: Some(crate::store::bitmap::Known::Reachable(&reachable.links)),
@@ -217,9 +242,11 @@ pub(super) fn gc(
     guard.confirm_ownership()?;
     repo.expire_maintenance_reflogs(&reflogs)?;
     if pack {
+        guard.confirm_ownership()?;
         pack_refs(storage)?;
     }
     if graph {
+        guard.confirm_ownership()?;
         super::commit_graph::write(storage, reachable.commits, &Default::default())?;
     }
     Ok(())

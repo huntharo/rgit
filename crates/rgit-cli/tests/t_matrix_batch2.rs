@@ -1334,7 +1334,7 @@ fn interrupted_unborn_resets_keep_head_unborn_and_converge_on_retry() -> Result 
             assert!(!actual.path().join(".git/refs/heads/main").exists());
             // Clear only the interrupted writer's own locks, as the
             // documented recovery does, then retry.
-            for lock in ["index.lock", "HEAD.lock", "worktrees.rgit.lock"] {
+            for lock in ["index.lock", "HEAD.lock"] {
                 let lock = actual.path().join(".git").join(lock);
                 if lock.exists() {
                     fs::remove_file(lock)?;

@@ -117,7 +117,7 @@ pub(super) fn save(
             return Err(malformed());
         }
     }
-    let mut lock = LockFile::acquire_at(&repo.git, STATE)?;
+    let mut lock = LockFile::private(&repo.git, STATE)?;
     if read(&repo.git, STATE, JOURNAL_LIMIT)?.is_some() {
         return Err(WorkflowError::Conflict(STATE.to_vec()).into());
     }

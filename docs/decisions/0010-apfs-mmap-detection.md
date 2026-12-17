@@ -53,11 +53,11 @@ or `false` to disable baseline reads and writes. The live check remains
 active. The default is `auto`.
 
 Publication follows [ADR-0003](0003-local-write-lifecycle.md). The writer
-acquires `rgit-apfs-gen.lock` exclusively, compares the previous image
-under the lock, writes and syncs the complete replacement, then publishes
+takes the exclusive generation cache advisory guard, compares the previous image
+under the guard, writes and syncs a unique temporary file, then publishes
 by rename and syncs the parent. Inspection succeeds when publication
-cannot proceed, including in an unwritable Git directory. A crash may
-leave a lock that later readers respect. The cache transaction has no
+cannot proceed, including in an unwritable Git directory. Readers probe for a live
+writer without creating a file. The kernel releases the guard on exit. The cache transaction has no
 index or ref writes. The existing publication model covers CAS before
 publish and whole-image crash safety in `RgitSpec.WriteLifecycle`.
 The APFS ledger records the native evidence for this sidecar.

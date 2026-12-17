@@ -16,6 +16,114 @@ use std::path::{Path, PathBuf};
 use crate::Error;
 use crate::fsx::Anchor;
 
+/// A private writer domain. The kernel releases ownership on process exit.
+/// The inode can survive a crash. Its existence never implies ownership.
+pub(crate) struct Advisory<'a> {
+    root: &'a Anchor,
+    name: Vec<u8>,
+    identity: Identity,
+    _file: File,
+    created: bool,
+}
+
+impl<'a> Advisory<'a> {
+    /// Optional cache readers probe without ever creating a guard.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn busy(root: &Anchor, target: &[u8]) -> Result<bool, Error> {
+        let name = [b".guard-".as_slice(), target].concat();
+        let Some(meta) = root.lstat(&name)? else {
+            return Ok(false);
+        };
+        let (file, opened) = root.open_read(&name)?;
+        if opened.id != meta.id || file.try_lock_shared().is_err() {
+            return Ok(true);
+        }
+        let current = root.lstat(&name);
+        let _ = file.unlock();
+        Ok(current?.is_none_or(|current| current.id != opened.id))
+    }
+
+    pub(crate) fn acquire(root: &'a Anchor, target: &[u8]) -> Result<Self, Error> {
+        // Respect a foreign / older writer. Never break a legacy lock.
+        let legacy = [target, b".lock"].concat();
+        if root.lstat(&legacy)?.is_some() {
+            return Err(Error::Locked(display(root, &legacy)));
+        }
+        let name = [b".guard-".as_slice(), target].concat();
+        #[cfg(not(windows))]
+        let (file, created) = root.open_append(&name, 0o666)?;
+        #[cfg(windows)]
+        let (file, created) = match root.create_new(&name, 0o666) {
+            Ok(file) => (file, true),
+            Err(Error::AlreadyExists(_)) => (root.open_read(&name)?.0, false),
+            Err(error) => return Err(error),
+        };
+        Self::lock_inode(root, name, file, created)
+    }
+
+    /// Hold a known private inode through cleanup without creating a guard
+    /// or taking responsibility for unlinking it on drop.
+    pub(super) fn claim_existing(
+        root: &'a Anchor,
+        name: &[u8],
+        id: crate::fsx::FileId,
+    ) -> Result<Self, Error> {
+        let (file, meta) = root.open_read(name)?;
+        if meta.id != id {
+            return Err(Error::Locked(display(root, name)));
+        }
+        Self::lock_inode(root, name.to_vec(), file, false)
+    }
+
+    fn lock_inode(
+        root: &'a Anchor,
+        name: Vec<u8>,
+        file: File,
+        created: bool,
+    ) -> Result<Self, Error> {
+        let identity = Identity::of_file(&file)?;
+        file.try_lock().map_err(|err| match err {
+            std::fs::TryLockError::WouldBlock => Error::Locked(display(root, &name)),
+            std::fs::TryLockError::Error(e) => Error::Io(e),
+        })?;
+        let guard = Self {
+            root,
+            identity,
+            name,
+            _file: file,
+            created,
+        };
+        // A previous holder may have unlinked the inode after we opened
+        // it but before try_lock. Never enter on a detached descriptor.
+        guard.confirm_ownership()?;
+        Ok(guard)
+    }
+
+    pub(crate) fn confirm_ownership(&self) -> Result<(), Error> {
+        if self
+            .root
+            .lstat(&self.name)?
+            .is_some_and(|meta| Identity::of_id(meta.id) == Some(self.identity))
+        {
+            Ok(())
+        } else {
+            Err(Error::Locked(display(self.root, &self.name)))
+        }
+    }
+}
+
+impl Drop for Advisory<'_> {
+    fn drop(&mut self) {
+        // While still locked, only remove an inode we created ourselves.
+        if self.created && self.confirm_ownership().is_ok() {
+            let _ = self.root.unlink(&self.name);
+        }
+        // A sibling thread's fork can keep flock(2) alive after close until
+        // exec. Explicit unlock releases it immediately across duplicates.
+        let _ = self._file.unlock();
+    }
+}
+
 /// An exclusively created `<target>.lock`. Content is written to the lock,
 /// flushed to stable storage, then renamed over the target. Dropping an
 /// uncommitted lock removes it only if the path still names the file this
@@ -28,6 +136,14 @@ pub(crate) struct LockFile<'a> {
     identity: Identity,
     /// Set once the lock path has been renamed away (or must not be touched).
     released: bool,
+    private: Option<Advisory<'a>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Staging {
+    Git,
+    Private,
+    Scratch,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -196,6 +312,25 @@ impl<'a> LockFile<'a> {
         rel: &[u8],
         mode: u32,
     ) -> Result<Self, Error> {
+        Self::stage(anchor, rel, mode, Staging::Git)
+    }
+
+    /// Serialize a private metadata CAS and stage a unique sibling. Keep
+    /// this explicit so an arbitrary user path never changes protocols.
+    pub(crate) fn private(anchor: &'a Anchor, rel: &[u8]) -> Result<Self, Error> {
+        Self::stage(anchor, rel, 0o666, Staging::Private)
+    }
+
+    /// An exclusive temporary hook index, never a publication target.
+    pub(super) fn scratch(anchor: &'a Anchor, rel: &[u8]) -> Result<Self, Error> {
+        Self::stage(anchor, rel, 0o666, Staging::Scratch)
+    }
+
+    fn stage(anchor: &'a Anchor, rel: &[u8], mode: u32, staging: Staging) -> Result<Self, Error> {
+        #[cfg(not(any(unix, windows)))]
+        if staging != Staging::Git {
+            return Err(Error::UnsupportedCapability("anchored temporary files"));
+        }
         #[cfg(not(unix))]
         let _ = mode;
         if rel.is_empty() || rel.ends_with(b"/") {
@@ -213,7 +348,18 @@ impl<'a> LockFile<'a> {
                 None => (Held::Root(anchor), rel, None),
             };
             let mut lock = leaf.to_vec();
-            lock.extend_from_slice(b".lock");
+            let private = match staging {
+                Staging::Private => {
+                    let guard = Advisory::acquire(anchor, rel)?;
+                    lock = format!(".tmp-{}", super::object::unique_suffix()).into_bytes();
+                    Some(guard)
+                }
+                Staging::Scratch => None,
+                Staging::Git => {
+                    lock.extend_from_slice(b".lock");
+                    None
+                }
+            };
             #[cfg(unix)]
             let created = dir.get().create_new(&lock, mode).map(LockHandle::File);
             #[cfg(windows)]
@@ -248,6 +394,7 @@ impl<'a> LockFile<'a> {
                 file: Some(file),
                 identity,
                 released: false,
+                private,
             };
             super::failpoint("lock.acquired")?;
             Ok(lock)
@@ -300,6 +447,7 @@ impl<'a> LockFile<'a> {
             file: Some(LockHandle::File(file)),
             identity,
             released: false,
+            private: None,
         };
         super::failpoint("lock.acquired")?;
         Ok(lock)
@@ -336,6 +484,9 @@ impl<'a> LockFile<'a> {
     }
 
     pub(crate) fn confirm_ownership(&self) -> Result<(), Error> {
+        if let Some(guard) = &self.private {
+            guard.confirm_ownership()?;
+        }
         if self.still_ours() && self.parent_reachable_from_root() {
             Ok(())
         } else {
@@ -382,6 +533,9 @@ impl<'a> LockFile<'a> {
 
     fn publish(mut self, publication: Publication) -> Result<(), Error> {
         super::failpoint("lock.before-rename")?;
+        if let Some(guard) = &self.private {
+            guard.confirm_ownership()?;
+        }
         // Check identity while our descriptor is still open, so the inode
         // cannot have been freed and reused by a replacement lock.
         if !self.still_ours() {
@@ -1095,6 +1249,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_writer_cannot_publish_after_guard_replacement() -> Result<(), Error> {
+        let dir = scratch("advisory-replaced")?;
+        let anchor = Anchor::open(&dir, crate::fsx::Root::GitDir)?;
+        let path = dir.join(".guard-rgit-apply");
+        let mut writer = LockFile::private(&anchor, b"rgit-apply")?;
+        writer.write_all(b"stale")?;
+        std::fs::rename(&path, dir.join("detached"))?;
+        std::fs::write(&path, b"successor")?;
+        assert!(matches!(writer.commit(), Err(Error::Locked(_))));
+        assert!(!dir.join("rgit-apply").exists());
+        assert_eq!(std::fs::read(path)?, b"successor");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn advisory_drop_unlocks_even_with_an_open_duplicate() -> Result<(), Error> {
+        let dir = scratch("advisory-duplicate")?;
+        let anchor = Anchor::open(&dir, crate::fsx::Root::GitDir)?;
+        // Reuse an existing inode so unlink and recreation cannot mask a stale lock.
+        let path = dir.join(".guard-rgit-apply");
+        std::fs::write(&path, b"existing")?;
+        let owner = Advisory::acquire(&anchor, b"rgit-apply")?;
+        let inherited = owner._file.try_clone()?;
+        assert!(matches!(
+            Advisory::acquire(&anchor, b"rgit-apply"),
+            Err(Error::Locked(_))
+        ));
+        drop(owner);
+        let successor = Advisory::acquire(&anchor, b"rgit-apply")?;
+        drop(inherited);
+        drop(successor);
+        assert_eq!(std::fs::read(path)?, b"existing");
+        drop(anchor);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn private_writer_excludes_live_peers_and_reuses_crash_inode() -> Result<(), Error> {
+        let dir = scratch("advisory")?;
+        let anchor = Anchor::open(&dir, crate::fsx::Root::GitDir)?;
+        let path = dir.join(".guard-rgit-apply");
+        std::fs::write(&path, b"existing")?;
+        let owner = LockFile::private(&anchor, b"rgit-apply")?;
+        assert!(!dir.join("rgit-apply.lock").exists());
+        assert!(matches!(
+            LockFile::private(&anchor, b"rgit-apply"),
+            Err(Error::Locked(_))
+        ));
+        drop(owner);
+        let mut next = LockFile::private(&anchor, b"rgit-apply")?;
+        next.write_all(b"new")?;
+        next.commit()?;
+        assert_eq!(std::fs::read(&path)?, b"existing");
+        assert_eq!(std::fs::read(dir.join("rgit-apply"))?, b"new");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

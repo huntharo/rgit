@@ -258,6 +258,7 @@ impl Repository {
 
 #[derive(Default)]
 pub(super) struct PackStrategy<'a> {
+    pub gc: Option<super::gc::GcGuards<'a>>,
     pub aggressive: bool,
     pub keep: Option<&'a [u8]>,
     pub retire_only: Option<&'a BTreeSet<Vec<u8>>>,
@@ -397,7 +398,7 @@ impl<'a> Inputs<'a> {
         } else {
             Vec::new()
         };
-        let transaction = LockFile::acquire_at(&storage.objects, b"rgit-maintenance")?;
+        let transaction = crate::write::Advisory::acquire(&storage.objects, b"rgit-maintenance")?;
         repack_policy(
             storage,
             !options.all && !options.write_midx && strategy.retire_only.is_none(),
@@ -407,10 +408,6 @@ impl<'a> Inputs<'a> {
             storage.objects.sync()?;
         }
         let pack = storage.objects.sub(b"pack")?;
-        let mut midx_lock = LockFile::acquire_at(&pack, MIDX)?;
-        if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
-            return Err(changed("multi-pack-index"));
-        }
         self.confirm_packs(&pack)?;
 
         let retained = if strategy.aggressive
@@ -540,10 +537,6 @@ impl<'a> Inputs<'a> {
         } else {
             None
         };
-        if let Some(bytes) = &midx {
-            midx_lock.write_all(bytes)?;
-            midx_lock.sync_content()?;
-        }
         if !created_pack_dir
             && (staged.is_some()
                 || midx.is_some()
@@ -555,7 +548,22 @@ impl<'a> Inputs<'a> {
             storage.objects.sync()?;
         }
         transaction.confirm_ownership()?;
+        if let Some(guard) = strategy.gc {
+            guard.confirm_ownership()?;
+        }
+        // An additive pack without a manifest change needs only its own
+        // publication locks. Retirement must exclude Git's MIDX writer.
+        let mut midx_lock = (midx.is_some() || !retire.is_empty())
+            .then(|| LockFile::acquire_at(&pack, MIDX))
+            .transpose()?;
+        if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
+            return Err(changed("multi-pack-index"));
+        }
         self.confirm_packs(&pack)?;
+        if let (Some(lock), Some(bytes)) = (&mut midx_lock, &midx) {
+            lock.write_all(bytes)?;
+            lock.sync_content()?;
+        }
         if let Some(staged) = &staged {
             staged.publish()?;
         } else if let Some((name, hash)) = &output {
@@ -588,8 +596,10 @@ impl<'a> Inputs<'a> {
         if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
             return Err(changed("multi-pack-index"));
         }
-        let _midx_guard = if let Some(bytes) = &midx {
-            midx_lock.publish_synced()?;
+        let midx_guard = if let Some(bytes) = &midx {
+            midx_lock
+                .ok_or_else(|| changed("multi-pack-index"))?
+                .publish_synced()?;
             if options.delete {
                 // C Git can also take this lock. Reacquire and validate the
                 // new contents before unlinking any packs it might index.
@@ -603,11 +613,18 @@ impl<'a> Inputs<'a> {
                 None
             }
         } else {
-            Some(midx_lock)
+            midx_lock
         };
         failpoint("maintenance.before-prune")?;
+        if let Some(guard) = strategy.gc {
+            guard.confirm_ownership()?;
+        }
         for name in retire {
             self.retire(&pack, name)?;
+        }
+        drop(midx_guard);
+        if let Some(guard) = strategy.gc {
+            guard.confirm_ownership()?;
         }
         if options.delete && !self.loose.is_empty() {
             // The verified pack was synced and its index has been published.
@@ -723,8 +740,12 @@ impl<'a> Inputs<'a> {
         }
         if reachable_selected.is_empty() && cruft_selected.is_empty() && self.packs.is_empty() {
             if options.delete && prune_expired_loose && !expired_ids.is_empty() {
-                let transaction = LockFile::acquire_at(&storage.objects, b"rgit-maintenance")?;
+                let transaction =
+                    crate::write::Advisory::acquire(&storage.objects, b"rgit-maintenance")?;
                 transaction.confirm_ownership()?;
+                if let Some(guard) = strategy.gc {
+                    guard.confirm_ownership()?;
+                }
                 self.prune_expired_loose_files(storage, &expired_ids)?;
             }
             return Ok(());
@@ -743,7 +764,7 @@ impl<'a> Inputs<'a> {
             Some(flag) => flag,
             None => write_rev_index_configured(Some(storage.repo))?,
         };
-        let transaction = LockFile::acquire_at(&storage.objects, b"rgit-maintenance")?;
+        let transaction = crate::write::Advisory::acquire(&storage.objects, b"rgit-maintenance")?;
         repack_policy(
             storage,
             !options.all && !options.write_midx && strategy.retire_only.is_none(),
@@ -753,10 +774,6 @@ impl<'a> Inputs<'a> {
             storage.objects.sync()?;
         }
         let pack = storage.objects.sub(b"pack")?;
-        let mut midx_lock = LockFile::acquire_at(&pack, MIDX)?;
-        if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
-            return Err(changed("multi-pack-index"));
-        }
         self.confirm_packs(&pack)?;
 
         let staged_main = if reachable_selected.is_empty() {
@@ -883,10 +900,6 @@ impl<'a> Inputs<'a> {
         } else {
             None
         };
-        if let Some(bytes) = &midx {
-            midx_lock.write_all(bytes)?;
-            midx_lock.sync_content()?;
-        }
         if !created_pack_dir
             && (staged_main.is_some()
                 || staged_cruft.is_some()
@@ -897,7 +910,22 @@ impl<'a> Inputs<'a> {
             storage.objects.sync()?;
         }
         transaction.confirm_ownership()?;
+        if let Some(guard) = strategy.gc {
+            guard.confirm_ownership()?;
+        }
+        // An additive pack without a manifest change needs only its own
+        // publication locks. Retirement must exclude Git's MIDX writer.
+        let mut midx_lock = (midx.is_some() || !retire.is_empty())
+            .then(|| LockFile::acquire_at(&pack, MIDX))
+            .transpose()?;
+        if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
+            return Err(changed("multi-pack-index"));
+        }
         self.confirm_packs(&pack)?;
+        if let (Some(lock), Some(bytes)) = (&mut midx_lock, &midx) {
+            lock.write_all(bytes)?;
+            lock.sync_content()?;
+        }
 
         if let Some(staged) = &staged_main {
             staged.publish()?;
@@ -918,8 +946,10 @@ impl<'a> Inputs<'a> {
         if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
             return Err(changed("multi-pack-index"));
         }
-        let _midx_guard = if let Some(bytes) = &midx {
-            midx_lock.publish_synced()?;
+        let midx_guard = if let Some(bytes) = &midx {
+            midx_lock
+                .ok_or_else(|| changed("multi-pack-index"))?
+                .publish_synced()?;
             if options.delete {
                 let guard = LockFile::acquire_at(&pack, MIDX)?;
                 if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)?.as_ref() != Some(bytes)
@@ -931,11 +961,18 @@ impl<'a> Inputs<'a> {
                 None
             }
         } else {
-            Some(midx_lock)
+            midx_lock
         };
         failpoint("maintenance.before-prune")?;
+        if let Some(guard) = strategy.gc {
+            guard.confirm_ownership()?;
+        }
         for name in retire {
             self.retire_pack(&pack, name, true)?;
+        }
+        drop(midx_guard);
+        if let Some(guard) = strategy.gc {
+            guard.confirm_ownership()?;
         }
         if options.delete && !self.loose.is_empty() {
             let mut read = ReadSession::new(&storage.db);

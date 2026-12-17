@@ -306,7 +306,6 @@ mod recovery {
                     "refs/heads/main.lock",
                     "logs/refs/heads/main.lock",
                     "packed-refs.lock",
-                    "worktrees.rgit.lock",
                 ],
             )?;
             assert_eq!(git(&root, &["rev-parse", "main"])?.stdout, tip);
@@ -326,7 +325,6 @@ mod recovery {
                     "refs/heads/base.lock",
                     "refs/heads/main.lock",
                     "packed-refs.lock",
-                    "worktrees.rgit.lock",
                 ],
             )?;
             assert_eq!(git(&root, &["rev-parse", "HEAD"])?.stdout, tip);
@@ -348,7 +346,6 @@ mod recovery {
                     "ORIG_HEAD.lock",
                     "refs/heads/main.lock",
                     "packed-refs.lock",
-                    "worktrees.rgit.lock",
                 ],
             )?;
             assert_eq!(git(&root, &["rev-parse", "HEAD"])?.stdout, tip);
@@ -366,7 +363,7 @@ mod recovery {
                 &root,
                 &["worktree", "add", "--detach", "../linked"],
                 "worktree.after-admin",
-                &["HEAD.lock", "packed-refs.lock", "worktrees.rgit.lock"],
+                &["HEAD.lock", "packed-refs.lock"],
             )?;
             assert!(!tmp.path().join("linked").exists());
             assert!(

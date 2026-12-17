@@ -358,7 +358,7 @@ impl Repository {
             self.ref_location(name)?;
             self.ref_location(source)?;
             let git = self.git_dir_anchor()?;
-            let _guard = super::LockFile::acquire_at(&anchors.common, merge_state::GUARD)?;
+            let _guard = crate::write::Advisory::acquire(&anchors.common, merge_state::GUARD)?;
             self.require_no_notes_merge(&git)?;
             let mut local = self.notes_tree(name)?;
             let remote = self.notes_tree(source)?;

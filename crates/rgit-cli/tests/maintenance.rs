@@ -835,15 +835,11 @@ fn gc_preserves_independent_reachability_roots_at_prune_cuts() -> Result {
                 child.arg("-C").arg(root).args(["gc", prune]);
                 lifecycle_support::crash::with_failpoint(&mut child, &format!("{cut}:abort"));
                 lifecycle_support::crash::expect_abort(&child.output()?, cut)?;
-                for name in [
-                    "maintenance.lock",
-                    "rgit-maintenance.lock",
-                    "pack/multi-pack-index.lock",
-                ] {
-                    let lock = root.join(".git/objects").join(name);
-                    if lock.exists() {
-                        fs::remove_file(lock)?;
-                    }
+                assert!(!root.join(".git/objects/maintenance.lock").exists());
+                assert!(!root.join(".git/objects/rgit-maintenance.lock").exists());
+                let lock = root.join(".git/objects/pack/multi-pack-index.lock");
+                if lock.exists() {
+                    fs::remove_file(lock)?;
                 }
                 for phase in ["crash", "retry"] {
                     if phase == "retry" {
@@ -1078,5 +1074,44 @@ fn strict_fsck_accepts_literal_unix_tree_names() -> Result {
     let actual = ok(root, &args)?;
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
+    Ok(())
+}
+
+// Windows prevents renaming the open sentinel with a deny-delete handle.
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn maintenance_gc_refuses_replaced_git_sentinel() -> Result {
+    use lifecycle_support::crash::Paused;
+    for cut in [
+        "maintenance.gc-before-repack",
+        "maintenance.before-prune",
+        "maintenance.gc-after-repack",
+    ] {
+        let Some(repo) = fixture("sha1", "files")? else {
+            continue;
+        };
+        let root = repo.path();
+        let head = text(git(root, &["rev-parse", "HEAD"])?)?;
+        let loose = loose_path(root, &head);
+        assert!(loose.exists());
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+        cmd.current_dir(root)
+            .args(["maintenance", "run", "--task=gc"]);
+        let paused = Paused::spawn(&mut cmd, cut)?;
+        let lock = root.join(".git/objects/maintenance.lock");
+        fs::rename(&lock, lock.with_extension("saved"))?;
+        fs::write(&lock, b"next writer")?;
+        let out = paused.release()?;
+        assert!(!out.status.success(), "{cut} {out:?}");
+        assert_eq!(fs::read(lock)?, b"next writer");
+        if cut != "maintenance.gc-after-repack" {
+            assert!(loose.exists(), "{cut} pruned a loose object");
+        }
+        if cut == "maintenance.gc-before-repack" {
+            assert!(paths(root, "pack")?.is_empty());
+        }
+        assert!(root.join(".git/refs/heads/main").exists());
+        git(root, &["fsck", "--strict"])?;
+    }
     Ok(())
 }

@@ -115,7 +115,7 @@ pub use worktree::{
 
 pub(crate) use failpoint::hit as failpoint;
 pub(crate) use index::{MetadataSnapshot, read_info_metadata};
-pub(crate) use lock::LockFile;
+pub(crate) use lock::{Advisory, LockFile};
 pub(crate) use object::{hash_object, read_inspection_loose};
 pub(crate) use refs::TransportLog;
 #[cfg(not(any(unix, windows)))]

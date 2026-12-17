@@ -475,7 +475,7 @@ fn interrupted_rebase_ref_publication_resumes_with_cas() -> Result {
                 assert_ne!(rev(&root, "stacked")?, prior);
                 // The child has exited. Only its operation guard remains owned by
                 // the interrupted process after the committed ref batch.
-                fs::remove_file(root.join(".git/worktrees.rgit.lock"))?;
+                assert!(!root.join(".git/worktrees.rgit.lock").exists());
                 ok(&mut native(&root), &["rebase", "--continue"])?;
                 assert_eq!(rev(&root, "stacked")?, rev(&root, "HEAD^")?);
                 assert_eq!(

@@ -815,7 +815,10 @@ fn c_git_daemon_interoperates_with_rgit_git_transport() -> Result {
         assert_eq!(rev(&cloned, "HEAD")?, rev(&fixture.up(), "main")?);
         fixture.advance()?;
         ok(&cloned, &["fetch", "origin"])?;
-        git(&cloned, &["fetch", "-q", "origin"])?;
+        // Check rgit's packs directly, then keep Git's follow-up fetch from
+        // starting detached maintenance during the second pack scan.
+        git(&cloned, &["fsck", "--strict", "--no-progress"])?;
+        git(&cloned, &["fetch", "--no-auto-maintenance", "-q", "origin"])?;
         git(&cloned, &["fsck", "--strict", "--no-progress"])?;
         let ours = ok(
             &fixture.root,

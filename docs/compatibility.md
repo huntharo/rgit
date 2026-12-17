@@ -2323,7 +2323,7 @@ another worktree's private refs; rgit retains them.
   disabled by configuration. `--auto` runs in the foreground using
   `gc.auto` and `gc.autoPackLimit`. Linked reftable worktree logs contribute
   reachability roots and retain their entries during GC.
-- Maintenance takes `objects/maintenance.lock` for the task sequence and
+- `maintenance run` takes `objects/maintenance.lock` plus the advisory guard for the task sequence and
   supports repeated `--task` options. The loose-object task first observes
   which objects already have a packed copy, then packs a bounded batch and
   prunes only the previously packed copies. The incremental task combines
@@ -3151,7 +3151,7 @@ files backend, the replaced reflog is overwritten by the source history. With
 reftable, the replaced branch's entries are kept and the source history is
 merged by update index. Both behaviors match C Git.
 
-A files copy holds `worktrees.rgit`, `HEAD`, the new ref, `packed-refs`,
+A files copy holds the worktree advisory guard, `HEAD`, the new ref, `packed-refs`,
 the source ref and reflog locks. It publishes the new reflog and then the
 reference by lock-then-rename. Reftable copies and renames publish the ref,
 reflogs and `HEAD` in one replacement per affected stack. Configuration
@@ -3176,7 +3176,10 @@ unborn branch with an empty index and no reflog. Without `-b`, the path's
 final component names the branch. `--orphan` refuses a start commit and an
 existing branch. `worktree add --lock [--reason <text>]` writes the `locked`
 marker into the private registration before publication. Its default reason
-is `added with --lock`. `worktree prune [-n] [-v] [--expire <time>]` reports
+is `added with --lock`. Worktree add stages administrative files under the
+common directory, outside `worktrees/`, so an interrupted checkout cannot
+expose a partial reftable stack to either implementation's fsck. Publication
+uses a no-replace rename into the registry and syncs both directories. `worktree prune [-n] [-v] [--expire <time>]` reports
 removals on standard error and never removes a locked or present worktree.
 That invariant is proven as REQ-WRITE-375.
 
@@ -3257,7 +3260,7 @@ rgit-only behavior; C Git has no equivalent. See
   touched. `--dry-run` prints `would reshare N files, B bytes` and writes
   nothing. Files already shared, as recorded in the non-authoritative
   `rgit-cow-ledger` in the common directory, are not counted again. A live
-  run holds `rgit-cow-ledger.lock`. Interrupted runs leave
+  run holds the CoW ledger advisory guard. Interrupted runs leave
   `.rgit-reshare-v2-<original inode>-<clone inode>-<digest>` entries.
   Recovery requires an untracked private name and a tracked peer with
   the recorded identities and content. It retains and reports older or

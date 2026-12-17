@@ -100,7 +100,7 @@ impl Projection {
 pub(super) struct SparseWorking<'a> {
     projection: Projection,
     fold: bool,
-    _guard: LockFile<'a>,
+    _guard: crate::write::Advisory<'a>,
 }
 
 impl<'a> SparseWorking<'a> {
@@ -118,7 +118,7 @@ impl<'a> SparseWorking<'a> {
             }
             return Ok(None);
         }
-        let guard = LockFile::acquire_at(git, OPERATION)?;
+        let guard = crate::write::Advisory::acquire(git, OPERATION)?;
         if git.lstat(JOURNAL)?.is_some() {
             return Err(Error::UnsupportedCapability(
                 "pending sparse checkout; run sparse-checkout reapply",
@@ -614,7 +614,7 @@ impl Repository {
         if upgrade {
             preflight_path(&repo.common, b"config")?;
         }
-        let operation = LockFile::acquire_at(&repo.git, OPERATION)?;
+        let operation = crate::write::Advisory::acquire(&repo.git, OPERATION)?;
         let mut common_config_lock = if let Some((_, updated)) = &common_config {
             let mut lock = LockFile::acquire_at(&repo.common, b"config")?;
             lock.write_all(updated)?;
@@ -668,7 +668,7 @@ impl Repository {
                 .map(|(&id, data)| (id, ObjectKind::Tree, data.as_slice())),
         )?;
         if pending.is_none() {
-            let mut journal = LockFile::acquire_at(&repo.git, JOURNAL)?;
+            let mut journal = LockFile::private(&repo.git, JOURNAL)?;
             journal.write_all(&projection.journal())?;
             journal.commit()?;
         }

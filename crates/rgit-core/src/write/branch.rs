@@ -255,7 +255,7 @@ impl LocalRepository {
         Ok(())
     }
 
-    pub(super) fn worktrees_lock(&self) -> Result<LockFile<'_>, Error> {
+    pub(super) fn worktrees_lock(&self) -> Result<crate::write::Advisory<'_>, Error> {
         lock_worktrees(&self.common)
     }
 
@@ -448,13 +448,13 @@ impl LocalRepository {
         preflight_path(&self.common, &join(b"logs", &name))?;
         let signature = self.log_identity()?;
         let guard = self.worktrees_lock()?;
-        let head_guard = self.store.lock_ref(&self.git, HEAD)?;
         self.prepare_branch(&name)?;
         let mut lock = self.lock_branch(&name, None)?;
-        let packed_guard = self.store.lock_ref(&self.common, PACKED)?;
-        self.check_branch(&name, None)?;
         lock.write_all(&direct(id)?)?;
         lock.sync_content()?;
+        let head_guard = self.store.lock_ref(&self.git, HEAD)?;
+        let packed_guard = self.store.lock_ref(&self.common, PACKED)?;
+        self.check_branch(&name, None)?;
         failpoint("branch.before-publish")?;
         guard.confirm_ownership()?;
         head_guard.confirm_ownership()?;
@@ -491,11 +491,11 @@ impl LocalRepository {
             }
         }
         let guard = self.worktrees_lock()?;
-        let head_guard = self.store.lock_ref(&self.git, HEAD)?;
-        self.check_head(&head, head_id)?;
         self.require_unused(&name, false)?;
         let log_name = join(b"logs", &name);
         preflight_path(&self.common, &log_name)?;
+        let head_guard = self.store.lock_ref(&self.git, HEAD)?;
+        self.check_head(&head, head_id)?;
         let log_guard = optional_lock(&self.store, &self.common, &log_name)?;
         let lock = optional_lock(&self.store, &self.common, &name)?;
         let packed_lock = self.store.lock_ref(&self.common, PACKED)?;
@@ -608,8 +608,6 @@ impl LocalRepository {
             preflight_path(&self.git, b"logs/HEAD")?;
         }
         let guard = self.worktrees_lock()?;
-        let mut head_lock = self.store.lock_ref(&self.git, HEAD)?;
-        self.check_head(&head, head_id)?;
         if ref_message.is_none() {
             self.require_unused(&old, current)?;
         }
@@ -620,6 +618,8 @@ impl LocalRepository {
         } else {
             self.prepare_branch(&new)?;
         }
+        let mut head_lock = self.store.lock_ref(&self.git, HEAD)?;
+        self.check_head(&head, head_id)?;
         let old_log = join(b"logs", &old);
         let old_log_guard = optional_lock(&self.store, &self.common, &old_log)?;
         let old_lock = optional_lock(&self.store, &self.common, &old)?;
@@ -754,8 +754,8 @@ impl LocalRepository {
     }
 }
 
-pub(super) fn lock_worktrees(common: &Anchor) -> Result<LockFile<'_>, Error> {
-    LockFile::acquire_at(common, b"worktrees.rgit")
+pub(super) fn lock_worktrees(common: &Anchor) -> Result<crate::write::Advisory<'_>, Error> {
+    crate::write::Advisory::acquire(common, b"worktrees.rgit")
 }
 
 pub(crate) fn native_bytes(value: &std::ffi::OsStr) -> Result<Vec<u8>, Error> {

@@ -382,7 +382,7 @@ fn binary_apply_and_octopus_resume_from_publication_cuts() -> Result {
         assert_eq!(fs::read(right.join("bin"))?, b"\0new");
         assert_eq!(git(right, &["show", ":bin"])?.stdout, b"\0old");
         assert!(right.join(".git/rgit-apply").is_file());
-        fs::remove_file(right.join(".git/rgit-apply-operation.lock"))?;
+        assert!(!right.join(".git/rgit-apply-operation.lock").exists());
         fs::remove_file(right.join(".git/index.lock"))?;
         success(Rgit, right, &["apply"], b"")?;
         assert_eq!(git(right, &["show", ":bin"])?.stdout, b"\0new");
@@ -397,7 +397,7 @@ fn binary_apply_and_octopus_resume_from_publication_cuts() -> Result {
         assert!(!interrupted.status.success());
         assert_eq!(git(right, &["rev-parse", "HEAD"])?.stdout, old);
         assert!(right.join(".git/rgit-integration").is_file());
-        fs::remove_file(right.join(".git/worktrees.rgit.lock"))?;
+        assert!(!right.join(".git/worktrees.rgit.lock").exists());
         success(Rgit, right, &["merge", "--continue"], b"")?;
         let parents = git(right, &["show", "-s", "--format=%P"])?.stdout;
         assert_eq!(parents.split(|&byte| byte == b' ').count(), 3);

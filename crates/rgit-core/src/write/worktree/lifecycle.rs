@@ -263,6 +263,7 @@ impl LocalRepository {
             for (entry, reason, contents) in &plan {
                 let temp = format!(".rgit-wt-prune-{}", unique_suffix()).into_bytes();
                 let id = entry.admin.id()?;
+                let _claims = claim_guards(&entry.admin, contents)?;
                 failpoint("worktree.before-prune")?;
                 guard.confirm_ownership()?;
                 confirm_registry(&self.common, &registry)?;
@@ -272,6 +273,8 @@ impl LocalRepository {
                 {
                     return Err(metadata_conflict(&entry.name));
                 }
+                #[cfg(windows)]
+                drop(_claims);
                 registry.rename_to(&entry.name, &self.common, &temp)?;
                 let cleanup = || {
                     registry.sync()?;
@@ -281,6 +284,8 @@ impl LocalRepository {
                         return Err(metadata_conflict(&entry.name));
                     }
                     failpoint("worktree.after-prune")?;
+                    #[cfg(windows)]
+                    let _claims = claim_guards(&moved, contents)?;
                     erase(&moved, contents)?;
                     self.common.rmdir(&temp)?;
                     self.common.sync()
@@ -370,14 +375,8 @@ impl LocalRepository {
         back.write_all(&gitdir)?;
         back.sync_content()?;
         failpoint("worktree.before-move")?;
-        for lock in [
-            &guard,
-            &locked_guard,
-            &head_guard,
-            &index_guard,
-            &back,
-            &front,
-        ] {
+        guard.confirm_ownership()?;
+        for lock in [&locked_guard, &head_guard, &index_guard, &back, &front] {
             lock.confirm_ownership()?;
         }
         super::super::branch::confirm(&table_guard)?;
@@ -554,7 +553,12 @@ impl<'a> Repair<'a> {
         })
     }
 
-    fn apply(self, guard: &LockFile<'_>, common: &Anchor, registry: &Anchor) -> Result<(), Error> {
+    fn apply(
+        self,
+        guard: &crate::write::Advisory<'_>,
+        common: &Anchor,
+        registry: &Anchor,
+    ) -> Result<(), Error> {
         let front = self
             .update_gitfile
             .then(|| LockFile::acquire_at(&self.wt, DOTGIT))

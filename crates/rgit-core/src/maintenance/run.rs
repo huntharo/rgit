@@ -1,13 +1,8 @@
-use crate::{
-    Error, Repository,
-    store::config,
-    transport,
-    write::{LockFile, failpoint},
-};
+use crate::{Error, Repository, store::config, transport, write::failpoint};
 
 use super::{
     Storage, boxed, commit_graph,
-    gc::{GcOptions, gc, integer},
+    gc::{GcGuards, GcOptions, gc, integer},
     pack_refs::pack_refs,
     repack::{Inputs, PackStrategy, RepackOptions},
 };
@@ -78,9 +73,12 @@ impl Repository {
                 Task::Gc | Task::LooseObjects | Task::IncrementalRepack
             )
         }))?;
-        let guard = LockFile::acquire_at(&storage.objects, b"maintenance")?;
+        let guard = crate::write::Advisory::acquire(&storage.objects, b"maintenance")?;
+        // Git maintenance uses this sentinel for the full task sequence.
+        let git_guard = crate::write::LockFile::acquire_at(&storage.objects, b"maintenance")?;
         failpoint("maintenance.run-locked")?;
         for task in tasks {
+            git_guard.confirm_ownership()?;
             guard.confirm_ownership()?;
             if options.auto && !needs_task(&storage, task)? {
                 continue;
@@ -92,7 +90,10 @@ impl Repository {
                         auto: options.auto,
                         ..GcOptions::default()
                     },
-                    &guard,
+                    GcGuards {
+                        advisory: &guard,
+                        git: Some(&git_guard),
+                    },
                 )?,
                 Task::CommitGraph => {
                     // Git's maintenance task appends a split layer.

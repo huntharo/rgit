@@ -1347,7 +1347,12 @@ impl Bisect<'_> {
             .map_err(boxed)
     }
 
-    fn apply(&self, plan: &Plan, recovery: bool, guard: &LockFile<'_>) -> Result<(), Error> {
+    fn apply(
+        &self,
+        plan: &Plan,
+        recovery: bool,
+        guard: &crate::write::Advisory<'_>,
+    ) -> Result<(), Error> {
         let local = self.local;
         let git = &local.git;
         let wt = local.workdir()?;
@@ -1453,7 +1458,7 @@ impl Bisect<'_> {
         } else {
             None
         };
-        let mut journal = LockFile::acquire_at(git, JOURNAL)?;
+        let mut journal = LockFile::private(git, JOURNAL)?;
         let already = read(git, JOURNAL, JOURNAL_LIMIT)?;
         if already.is_some() != recovery
             || (recovery && already.as_deref() != Some(&plan.encode()?))

@@ -675,7 +675,6 @@ fn sparse_checkout_recovers_each_publication_boundary_from_fresh_process() -> Re
                 "index.lock",
                 "config.worktree.lock",
                 "info/sparse-checkout.lock",
-                "rgit-sparse-checkout-operation.lock",
             ];
             if abort {
                 let held = fs::read(gitdir.join(locks[1]))?;
@@ -745,7 +744,6 @@ fn sparse_reapply_and_disable_recover_across_hash_and_ref_backends() -> Result {
                     "index.lock",
                     "config.worktree.lock",
                     "info/sparse-checkout.lock",
-                    "rgit-sparse-checkout-operation.lock",
                 ] {
                     let lock = root.join(".git").join(lock);
                     if lock.exists() {
@@ -1199,7 +1197,6 @@ fn sparse_stash_recovery_preserves_saved_state_and_skip_bits() -> Result {
                     "refs/heads/main.lock",
                     "packed-refs.lock",
                     "index.lock",
-                    "rgit-sparse-checkout-operation.lock",
                 ] {
                     let lock = root.join(".git").join(name);
                     if lock.is_file() {

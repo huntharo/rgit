@@ -241,10 +241,12 @@ fn prune_recovers_at_both_unlink_cuts() -> Result {
                 }
             );
             git(root, &["fsck", "--strict"])?;
-            assert!(lock.exists());
+            assert!(!lock.exists());
+            let writer = fs::File::open(root.join(".git/objects/.guard-maintenance"))?;
+            writer.try_lock()?;
             assert!(!rgit(root, &["prune"])?.status.success());
-            assert!(lock.exists());
-            fs::remove_file(lock)?;
+            writer.unlock()?;
+            drop(writer);
             prune(root, &[])?;
             assert!(!loose(root, &id).exists() && !loose(root, &other).exists());
             git(root, &["fsck", "--strict"])?;

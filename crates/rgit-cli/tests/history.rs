@@ -307,9 +307,12 @@ fn interrupted_merge_and_rebase_recover_from_fresh_processes() -> Result {
         assert!(!status.success());
         assert!(root.join(".git/rgit-integration").is_file());
         assert!(root.join(".git/ORIG_HEAD").is_file());
-        assert!(root.join(".git/worktrees.rgit.lock").is_file());
+        assert!(!root.join(".git/worktrees.rgit.lock").exists());
+        let owner = fs::File::open(root.join(".git/.guard-worktrees.rgit"))?;
+        owner.try_lock()?;
         expect(root, &[args[0], "--abort"], 128)?;
-        fs::remove_file(root.join(".git/worktrees.rgit.lock"))?;
+        owner.unlock()?;
+        drop(owner);
         expect(root, &[args[0], "--abort"], 0)?;
         assert_eq!(rev(root, "HEAD")?, original);
         receipts(root)?;

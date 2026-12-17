@@ -775,7 +775,7 @@ impl Repository {
         // Decide on an in-memory tree so a refusal writes nothing.
         let worktree = stage_worktree.then(|| self.worktree_anchor()).transpose()?;
         let _operation = stage_worktree
-            .then(|| super::LockFile::acquire_at(&anchors.git, super::commit_all::GUARD))
+            .then(|| crate::write::Advisory::acquire(&anchors.git, super::commit_all::GUARD))
             .transpose()?;
         if stage_worktree
             && super::branch::read(
@@ -836,8 +836,8 @@ impl Repository {
                 || (!options.no_verify && options.runner.enabled(Hook::CommitMsg)))
         {
             self.install_commit_all_blobs(&anchors, worktree, staged)?;
-            let name = format!("rgit-hook-index-{}", super::object::unique_suffix());
-            let mut file = super::LockFile::acquire_at(&anchors.git, name.as_bytes())?;
+            let name = format!(".tmp-hook-index-{}", super::object::unique_suffix());
+            let mut file = super::LockFile::scratch(&anchors.git, name.as_bytes())?;
             let bytes = if let Some(rows) = &projected {
                 let entries = rows
                     .iter()
@@ -849,7 +849,7 @@ impl Repository {
             };
             file.write_all(&bytes)?;
             file.sync_content()?;
-            Some((file, format!("{name}.lock"), bytes))
+            Some((file, name, bytes))
         } else {
             None
         };

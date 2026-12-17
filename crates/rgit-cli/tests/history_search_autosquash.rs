@@ -757,11 +757,17 @@ fn autosquash_interrupted_publication_restarts_without_repeating_fold() -> Resul
                 assert!(!interrupted.status.success(), "{interrupted:?}");
                 assert!(a.join(".git/rgit-integration").is_file());
                 assert_eq!(rev(a, "main")?, original);
-                let stale = a.join(".git/worktrees.rgit.lock");
+                assert!(!a.join(".git/worktrees.rgit.lock").exists());
+                let stale = a.join(".git/.guard-worktrees.rgit");
+                let live_writer = fs::File::open(&stale)?;
+                // Windows denies reads through other handles while this lock is held.
                 let contents = fs::read(&stale)?;
+                live_writer.try_lock()?;
                 check(a, &["rebase", "--continue"], 128)?;
+                live_writer.unlock()?;
+                drop(live_writer);
                 assert_eq!(fs::read(&stale)?, contents);
-                fs::remove_file(stale)?;
+
                 // Refuse a third tip on either side of the pending fold.
                 let prior = rev(a, "HEAD")?;
                 git(a, &["update-ref", "HEAD", "base"])?;

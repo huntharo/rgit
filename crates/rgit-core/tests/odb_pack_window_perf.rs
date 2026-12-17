@@ -1048,3 +1048,73 @@ fn tree_diff_uses_one_catalog_for_both_revisions_and_blobs() -> Result {
     assert_eq!(counters.pack_catalog_opens, 1, "{counters:?}");
     Ok(())
 }
+
+#[test]
+fn pack_refs_peels_shared_targets_once_per_transaction() -> Result {
+    use rgit_core::{
+        maintenance::PackRefsOptions,
+        store::{hotpath_counters, reset_hotpath_counters},
+    };
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(
+        root,
+        &["-c", "init.defaultRefFormat=files", "init", "-b", "main"],
+    )?;
+    git(root, &["commit", "--allow-empty", "-qm", "base"])?;
+    git(root, &["tag", "-a", "base", "-m", "tag"])?;
+    let id = |name| -> Result<String> {
+        Ok(String::from_utf8(git(root, &["rev-parse", name])?)?
+            .trim()
+            .to_owned())
+    };
+    let commit = id("HEAD")?;
+    let tag = id("base")?;
+    let repo = Repository::discover(root)?;
+    let runs = std::env::var("RGIT_MBT_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3usize);
+    let mut model = BTreeMap::from([
+        ("refs/heads/main".to_string(), commit.clone()),
+        ("refs/tags/base".to_string(), tag.clone()),
+    ]);
+    let mut counts = Vec::new();
+    for seed in 0..runs {
+        let n = 8 << (seed % 3);
+        let mut state = seed as u64 + 854;
+        for i in 0..n {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let target = if state >> 63 == 0 { &commit } else { &tag };
+            let name = format!("refs/tags/alias-{i:02}");
+            fs::write(root.join(".git").join(&name), format!("{target}\n"))?;
+            model.insert(name, target.clone());
+        }
+        reset_hotpath_counters();
+        repo.pack_refs(
+            &PackRefsOptions {
+                all: true,
+                no_prune: seed % 2 == 0,
+                ..Default::default()
+            },
+            root,
+            &[],
+        )?;
+        counts.push(hotpath_counters().object_reads);
+        let mut expected = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        for (name, target) in &model {
+            expected.push_str(&format!("{target} {name}\n"));
+            if target == &tag {
+                expected.push_str(&format!("^{commit}\n"));
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(root.join(".git/packed-refs"))?,
+            expected,
+            "seed {seed}"
+        );
+    }
+    // A commit and one annotated tag pointing to it cost at most three reads.
+    assert!(counts.iter().all(|&n| (1..=3).contains(&n)), "{counts:?}");
+    Ok(())
+}

@@ -363,6 +363,7 @@ impl LocalRepository {
         let checkout_id = (!orphan).then_some(id);
         let shared_stack = self.store.transport_reftable()?;
         let source_head = self.head()?;
+        let source_id = self.head_oid(&source_head)?;
         if let Head::Branch(name) = &head {
             self.require_unused(name, false)?;
             if create || orphan {
@@ -393,20 +394,6 @@ impl LocalRepository {
         let signature = self.log_identity()?;
         let backlink = pointer_bytes(&path.join(".git"))?;
         let guard = self.worktrees_lock()?;
-        let head_guard = self.store.lock_ref(&self.git, HEAD)?;
-        let mut branch_guard = match (&head, create) {
-            _ if shared_stack.is_some() || orphan => None,
-            (Head::Branch(name), true) => {
-                self.prepare_branch(name)?;
-                Some(self.lock_branch(name, None)?)
-            }
-            (Head::Branch(name), false) => Some(self.lock_branch(name, Some(id))?),
-            _ => None,
-        };
-        let packed_guard = shared_stack
-            .is_none()
-            .then(|| self.store.lock_ref(&self.common, b"packed-refs"))
-            .transpose()?;
         if self.common.mkdir(WORKTREES)? {
             self.common.sync()?;
         }
@@ -419,8 +406,10 @@ impl LocalRepository {
         confirm_root(&parent)?;
         confirm_registry(&self.common, &registry)?;
         let temporary = format!(".rgit-wt-{}", unique_suffix()).into_bytes();
-        let mut admin_stage = Stage::new(&registry, &temporary)?;
-        let mut wt_stage = Stage::new(&parent, &temporary)?;
+        // Git and fsck enumerate every directory in worktrees, including
+        // dot directories. Keep incomplete registrations out of that scan.
+        let mut admin_stage = Stage::new(&self.common, &temporary, true)?;
+        let mut wt_stage = Stage::new(&parent, &temporary, false)?;
         let result = (|| {
             let wt = &wt_stage.dir;
             let admin = &admin_stage.dir;
@@ -493,6 +482,23 @@ impl LocalRepository {
             }
             wt.sync()?;
             admin.sync()?;
+            // Neither staged directory is visible by its final name. Only
+            // serialize Git refs once checkout and directory sync are done.
+            let head_guard = self.store.lock_ref(&self.git, HEAD)?;
+            let mut branch_guard = match (&head, create) {
+                _ if shared_stack.is_some() || orphan => None,
+                (Head::Branch(name), true) => {
+                    self.prepare_branch(name)?;
+                    Some(self.lock_branch(name, None)?)
+                }
+                (Head::Branch(name), false) => Some(self.lock_branch(name, Some(id))?),
+                _ => None,
+            };
+            let packed_guard = shared_stack
+                .is_none()
+                .then(|| self.store.lock_ref(&self.common, b"packed-refs"))
+                .transpose()?;
+            self.check_head(&source_head, source_id)?;
             failpoint("worktree.before-publish")?;
             guard.confirm_ownership()?;
             head_guard.confirm_ownership()?;
@@ -566,12 +572,12 @@ impl LocalRepository {
                 publish_logged(lock)?;
             }
             confirm_registry(&self.common, &registry)?;
-            admin_stage.publish(&name)?;
+            admin_stage.publish(&registry, &name)?;
             failpoint("worktree.after-admin")?;
             if existing.is_some() {
                 parent.rmdir(&leaf)?;
             }
-            wt_stage.publish(&leaf)?;
+            wt_stage.publish(&parent, &leaf)?;
             confirm_root(&parent)?;
             confirm_registry(&self.common, &registry)?;
             Ok(())
@@ -623,6 +629,7 @@ impl LocalRepository {
             validate_link(wt, admin)?;
         }
         let mut admin_entries = list_for_removal(admin, true)?;
+        let _claims = claim_guards(admin, &admin_entries)?;
         let data_entries = wt
             .as_ref()
             .map(|wt| list_for_removal(wt, false))
@@ -710,6 +717,7 @@ impl LocalRepository {
                 drop(locked_lock);
                 drop(index_lock);
                 drop(table_lock);
+                drop(_claims);
                 if list_for_removal(admin, true)? != admin_entries {
                     return Err(WorkflowError::ChangedWorktree(path.clone()).into());
                 }
@@ -727,6 +735,8 @@ impl LocalRepository {
                 drop(index_lock);
                 drop(table_lock);
             }
+            #[cfg(windows)]
+            let _claims = claim_guards(&moved, &admin_entries)?;
             erase(&moved, &admin_entries)?;
             root.rmdir(&temporary)?;
             root.sync()
@@ -963,10 +973,11 @@ struct Stage<'a> {
     dir: Anchor,
     name: &'a [u8],
     published: bool,
+    admin: bool,
 }
 
 impl<'a> Stage<'a> {
-    fn new(parent: &'a Anchor, name: &'a [u8]) -> Result<Self, Error> {
+    fn new(parent: &'a Anchor, name: &'a [u8], admin: bool) -> Result<Self, Error> {
         if !parent.mkdir(name)? {
             return Err(WorkflowError::ChangedPath(name.to_vec()).into());
         }
@@ -975,6 +986,7 @@ impl<'a> Stage<'a> {
             dir: parent.sub(name)?,
             name,
             published: false,
+            admin,
         })
     }
 
@@ -990,12 +1002,15 @@ impl<'a> Stage<'a> {
         Ok(())
     }
 
-    fn publish(&mut self, target: &[u8]) -> Result<(), Error> {
+    fn publish(&mut self, destination: &Anchor, target: &[u8]) -> Result<(), Error> {
         self.confirm()?;
-        self.parent.rename_noreplace(self.name, target)?;
+        self.parent.rename_to(self.name, destination, target)?;
         self.published = true;
-        if self.parent.sub(target)?.id()? != self.dir.id()? {
+        if destination.sub(target)?.id()? != self.dir.id()? {
             return Err(WorkflowError::ChangedPath(target.to_vec()).into());
+        }
+        if !std::ptr::eq(self.parent, destination) {
+            destination.sync()?;
         }
         self.parent.sync()
     }
@@ -1005,7 +1020,7 @@ impl Drop for Stage<'_> {
     fn drop(&mut self) {
         if !self.published
             && self.confirm().is_ok()
-            && let Ok(entries) = list_for_removal(&self.dir, true)
+            && let Ok(entries) = list_for_removal(&self.dir, self.admin)
             && erase(&self.dir, &entries).is_ok()
             && self.confirm().is_ok()
         {
@@ -1019,6 +1034,25 @@ struct Removal {
     path: Vec<u8>,
     id: FileId,
     directory: bool,
+}
+
+// Claim abandoned guards for the entire destructive phase. Merely
+// probing a guard would let another writer reuse the inode before erase.
+fn claim_guards<'a>(
+    admin: &'a Anchor,
+    entries: &[Removal],
+) -> Result<Vec<super::Advisory<'a>>, Error> {
+    entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .path
+                .rsplit(|&b| b == b'/')
+                .next()
+                .is_some_and(|leaf| leaf.starts_with(b".guard-"))
+        })
+        .map(|entry| super::Advisory::claim_existing(admin, &entry.path, entry.id))
+        .collect()
 }
 
 fn list_for_removal(root: &Anchor, admin: bool) -> Result<Vec<Removal>, Error> {

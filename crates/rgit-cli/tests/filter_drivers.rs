@@ -433,8 +433,6 @@ fn filtered_checkout_recovery_publishes_the_exact_smudged_image() -> Result {
 
                 // Remove only known fixture-owned stale locks after the child has stopped.
                 for relative in [
-                    "checkout-operation.rgit.lock",
-                    "worktrees.rgit.lock",
                     "index.lock",
                     "packed-refs.lock",
                     "HEAD.lock",
