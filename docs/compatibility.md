@@ -209,6 +209,11 @@ still blocks checkout. The fetch can publish tracking refs and
 still requires the index to match HEAD. Replay, conflicted merges and
 squash merges retain their full cleanliness checks.
 
+For tracked files with forced text conversion, checkout, stash and apply
+accept an exact copy of the indexed CRLF or mixed-ending blob even when
+current attributes would normalize it on add (PWR-878). Other worktree
+bytes still undergo clean conversion. Explicit renormalization is unchanged.
+
 When every parent path from HEAD reaches the incoming tip's linear
 prefix, the nearest hit to that tip is the unique merge base. An
 inconclusive bounded walk falls back to the full graph. Shallow
