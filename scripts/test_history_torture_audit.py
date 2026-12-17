@@ -214,6 +214,52 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(rows[-1]["commit_oid"], third)
         self.assertEqual(rows[-1]["status"], "pass")
 
+    def test_partial_diff_keeps_modes_and_cross_apply_receipts(self):
+        args = ["diff-apply-sweep", "--workers", 1, "--include-3way"]
+        rows = self.invoke(*args)
+        path = self.state / "events.jsonl"
+        prefix = b"".join(path.read_bytes().splitlines(keepends=True)[:5])
+        path.write_bytes(prefix + b'{"op":')
+        self.fail("diff")
+        resumed = self.invoke(*args, "--resume")
+        self.assertEqual(resumed[:5], rows[:5])
+        self.assertTrue(path.read_bytes().startswith(prefix))
+        self.assertEqual([(r["op"], r["mode"]) for r in resumed], [(r["op"], r["mode"]) for r in rows])
+        self.assertTrue((self.root / "diff").exists())
+        self.assertTrue(all(r["status"] == "pass" for r in resumed))
+        self.assertEqual(resumed, self.invoke(*args, "--resume"))
+
+    def test_merge_clusters_keep_all_parents_and_separate_diagnostics(self):
+        merges = self.merges()
+        self.fail("merge")
+        args = ["merge-sweep", "--workers", 1, "--skip-failure-fsck"]
+        first = self.invoke(*args, "--limit", 1)
+        self.assertTrue(first[0]["rgit_fsck_skipped"])
+        rows = self.invoke(*args, "--resume")
+        self.assertEqual([r["commit_oid"] for r in rows], merges)
+        self.assertEqual(rows[0], first[0])
+        self.assertTrue(all(r["status"] == "pass" for r in rows[1:]))
+        path = self.state / "events.jsonl"
+        cases = [rows[0], dict(rows[0], rgit_exit=43), dict(rows[0], rgit_stderr="different")]
+        cases.append(
+            dict(
+                rows[0],
+                failure_signature="diff_parity:output_mismatch",
+                op="diff_parity",
+                git_exit=0,
+                rgit_exit=0,
+            )
+        )
+        path.write_text("".join(json.dumps(c) + "\n" for c in cases))
+        clusters = audit.summarize([path])["clusters"]
+        self.assertEqual(len(clusters), 4)
+        self.assertEqual(clusters[0]["failure_signature"], "diff_parity:output_mismatch")
+        expected = oid(self.source, "show", "-s", "--format=%P", merges[0]).split()
+        for cluster in clusters:
+            example = cluster["reproducers"][0]
+            self.assertEqual(example["source_parent_oids"], expected)
+            self.assertEqual((example["base_oid"], example["commit_oid"]), (expected[0], merges[0]))
+
     def test_failed_patch_producer_window_and_resume_contract(self):
         (self.source / "a").write_text("two\n")
         second = self.commit("second")
@@ -230,9 +276,16 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(rows[1]["step_index"], 2)
         self.assertTrue(rows[1]["rgit_fsck_ok"])
         self.assertTrue(all(r["status"] == "pass" for r in rows[3:]))
+        path = self.state / "events.jsonl"
+        path.write_bytes(path.read_bytes().splitlines(keepends=True)[0])
+        continued = self.invoke(*args, "--resume")
+        self.assertEqual(continued[0], rows[0])
+        self.assertEqual(continued[1]["failure_signature"], "rgit_diff_to_git_apply:diff_failed")
+        self.assertEqual(continued[1]["rgit_exit"], 42)
+        self.assertEqual(len(continued), len(rows))
         with self.assertRaisesRegex(ValueError, "sweep settings"):
             self.invoke(*args, "--resume", "--include-3way")
-        self.assertEqual(rows, self.invoke(*args, "--resume"))
+        self.assertEqual(continued, self.invoke(*args, "--resume"))
 
     def test_walk_resync_before_continuing(self):
         self.merges()
@@ -295,6 +348,32 @@ class HistoryTests(unittest.TestCase):
             next(r["resync_mode"] for r in rows if r["op"] == "status"), "worktree_index_reset"
         )
         self.assertEqual(self.check_final(tip)["resync_count"], 5)
+
+    def test_walk_resume_between_maintenance_operations(self):
+        (self.source / "a").write_text("two\n")
+        tip = self.commit("second")
+        args = ["walk", "--checkpoint-every", 3, "--repack-every", 2]
+        original = audit.Journal.write
+
+        def interrupt(log, row):
+            original(log, row)
+            if row["op"] == "repack":
+                raise KeyboardInterrupt
+
+        self.fail("add", 2, "corrupt")
+        with patch.object(audit.Journal, "write", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.invoke(*args)
+        path = self.state / "events.jsonl"
+        prefix = path.read_bytes()
+        for op in ("add", "commit", "repack"):
+            self.fail(op)
+        rows = self.invoke(*args, "--resume")
+        self.assertTrue(path.read_bytes().startswith(prefix))
+        self.assertEqual([r["op"] for r in rows[-2:]], ["repack", "commit-graph"])
+        self.assertEqual([r["op"] for r in rows if r["status"] == "fail"], ["add"])
+        self.assertTrue(all((self.root / op).exists() for op in ("add", "commit", "repack")))
+        self.assertEqual(self.check_final(tip)["resync_count"], 1)
+        self.assertEqual(self.invoke(*args, "--resume"), rows)
 
     def test_walk_fallback_when_porcelain_cannot_supply_ground_truth(self):
         (self.source / "a").write_text("two\n")

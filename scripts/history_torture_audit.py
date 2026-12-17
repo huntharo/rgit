@@ -2,7 +2,7 @@
 """Compare rgit with Git across history. Findings go to JSONL, not the exit status."""
 
 import argparse
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import hashlib
@@ -175,7 +175,9 @@ def record(log, repo, row, reason=None, *, complete=False, resync=None):
     if reason == "skip:gitlink":
         row.update(status="skip", failure_signature=reason)
     elif reason:
-        if "rgit_fsck_ok" not in row:
+        if row.get("sweep", {}).get("skip_failure_fsck"):
+            row["rgit_fsck_skipped"] = True
+        elif "rgit_fsck_ok" not in row:
             row.update(fsck(repo))
         row.update(status="fail", failure_signature=row["op"] + ":" + reason)
         if resync:
@@ -320,7 +322,7 @@ def has_links(edits):
     return any(b"160000" in (old, new) for _, old, new, _ in edits)
 
 
-def diff_step(args, source, repos, log, ctx):
+def diff_step(args, source, repos, log, ctx, done):
     base, commit, target = ctx["base_oid"], ctx["commit_oid"], ctx["historical_tree_oid"]
     ctx = dict(ctx, tree_diff_paths=[])
     if has_links(changes(source, ctx)):
@@ -329,31 +331,49 @@ def diff_step(args, source, repos, log, ctx):
     for repo in repos:
         prepare(repo, base, source)
     patches = [p.parent / (p.name + ".patch") for p in repos]
+    applications = [(0, "rgit_diff_to_git_apply", "index"), (1, "git_diff_to_rgit_apply", "index")]
+    if args.include_3way:
+        applications.append((1, "git_diff_to_rgit_apply", "3way"))
+    pending = [(slot, op, mode) for slot, op, mode in applications if (op, mode) not in done]
+    needed = {1 - slot for slot, _, _ in pending}
     for mode in dict.fromkeys([*args.diff_modes, "renames-binary"]):
+        previous = done.get(("diff_parity", mode))
+        measure = mode in args.diff_modes and not previous
+        binary = mode == "renames-binary"
+        if not measure and not binary:
+            continue
         argv = ["diff", *MODES[mode], base, commit]
-        results = [
-            run(p, exe, argv, save=path if mode == "renames-binary" else None)
-            for p, exe, path in zip(repos, ("git", args.rgit), patches)
-        ]
-        if mode == "renames-binary":
+        results = [None, None]
+        for i, exe in enumerate(("git", args.rgit)):
+            if not measure and i not in needed:
+                continue
+            # Scratch patches disappear on interruption. A failed producer
+            # has no patch to regenerate, even if a retry would now succeed.
+            prior = previous and previous[SIDES[i]]
+            if prior and prior["exit_code"]:
+                results[i] = prior
+            else:
+                results[i] = run(repos[i], exe, argv, save=patches[i] if binary else None)
+        if binary:
             producers = results
-        if mode in args.diff_modes:
+        if measure:
             row = event(ctx, "diff_parity", results, mode=mode)
             reason = compare(row, output=True)
             if reason:
                 row["tree_diff_paths"] = paths(source, base, commit)
             record(log, repos[1], row, reason)
+            if reason:
+                prepare(repos[1], base, source)
     # Each cross-apply row measures the consumer only. Producer timings belong to diff_parity.
-    for slot, three in [(0, False), (1, False)] + ([(1, True)] if args.include_3way else []):
+    for slot, op, mode in pending:
         consumer = repos[slot]
         producer = producers[1 - slot]
         patch = patches[1 - slot]
-        op = "git_diff_to_rgit_apply" if slot else "rgit_diff_to_git_apply"
-        row = dict(ctx, op=op, mode="3way" if three else "index")
+        row = dict(ctx, op=op, mode=mode)
         writer = SIDES[1 - slot]
         row[writer + "_exit"] = producer["exit_code"]
         row[writer + "_stderr"] = producer["stderr"]
-        if three:
+        if mode == "3way":
             prepare(consumer, base, source)
         reason = None
         if producer["exit_code"]:
@@ -361,7 +381,7 @@ def diff_step(args, source, repos, log, ctx):
             row[SIDES[slot] + "_exit"] = None
             row[SIDES[slot] + "_stderr"] = ""
         else:
-            argv = ["apply", "--3way" if three else "--index"]
+            argv = ["apply", "--" + mode]
             if not patch.stat().st_size:
                 argv.append("--allow-empty")
             measures = [None, None]
@@ -374,10 +394,10 @@ def diff_step(args, source, repos, log, ctx):
         if actual != target:
             reason = reason or "tree_mismatch"
             row["tree_diff_paths"] = paths(consumer, target, actual)
-        record(log, repos[1], row, reason, complete=bool(slot) and three == args.include_3way)
+        record(log, repos[1], row, reason, complete=(slot, op, mode) == applications[-1])
 
 
-def sweep(args, source, history, log, done):
+def sweep(args, source, history, log, done, partial):
     start = args.start_index
     stop = None if args.limit is None else start + args.limit
     jobs = [
@@ -395,7 +415,7 @@ def sweep(args, source, history, log, done):
             for i, (commit, tree, *parents) in jobs[slot::count]:
                 ctx = dict(context(i, commit, parents, tree), sweep=args.sweep)
                 if args.command == "diff-apply-sweep":
-                    diff_step(args, source, repos, log, ctx)
+                    diff_step(args, source, repos, log, ctx, partial.get(commit, {}))
                 else:
                     for repo in repos:
                         prepare(repo, parents[0], source)
@@ -492,9 +512,12 @@ class Walk:
         self.repos = [args.state_dir / side for side in SIDES]
         self.truth, self.candidate = self.repos
         self.checkpoint = args.state_dir / "checkpoint.json"
+        self.pending = deque()
         self.state = dict(next_index=1, current_oid=None, mapping={}, repack_count=0, resync_count=0)
 
     def save(self):
+        if self.pending:
+            return  # The journal still leads the reconstructed repository.
         self.state.update(
             log_offset=self.log.stream.tell(),
             head=(self.truth / ".git/HEAD").read_text(),
@@ -503,13 +526,23 @@ class Walk:
         self.checkpoint.with_suffix(".tmp").unlink(missing_ok=True)
         atomic_json(self.checkpoint, self.state)
 
-    def restore(self):
+    def restore(self, history):
         # Rewind a partial interval, even if the interruption followed a Git commit
         # but preceded its peer. All checkpoint tips are reachable via replay refs.
         self.state = json.loads(self.checkpoint.read_text())
         offset = self.state["log_offset"]
         if self.log.stream.tell() < offset:
             raise ValueError("event log shorter than checkpoint")
+        self.log.stream.seek(offset)
+        for row in journal_rows(self.log.stream):
+            i = row["step_index"]
+            if (
+                row["command"] != "walk"
+                or not self.state["next_index"] <= i <= len(history)
+                or row["commit_oid"] != history[i - 1].split()[0]
+            ):
+                raise ValueError("walk journal does not match requested history")
+            self.pending.append(row)
         meta = self.truth / ".git"
         for lock in meta.rglob("*.lock"):
             lock.unlink()
@@ -525,12 +558,40 @@ class Walk:
             git(self.truth, "update-ref", "--stdin", data="".join(updates).encode())
         reset(self.truth, self.state["current_oid"] or EMPTY)
         (meta / "HEAD").write_text(self.state["head"])
-        sync(self.repos)
-        self.log.stream.truncate(offset)
-        self.log.stream.seek(offset)
+        if not self.pending:
+            sync(self.repos)
+
+    @property
+    def active(self):
+        return [self.truth] if self.pending else self.repos
+
+    def assist_links(self, repo, edits):
+        for name, _, mode, blob in edits:
+            if mode == b"160000":
+                git(repo, "update-index", "--add", "--cacheinfo", "160000," + blob.decode() + "," + name)
+                (repo / name).mkdir(parents=True, exist_ok=True)
 
     def operation(self, argv, *, env=ENV, patch=None, edits=()):
         op = argv[0]
+        if self.pending:
+            # Replay only the Git writes needed to reconstruct the checkout.
+            # Reads and maintenance already ran in this same object store.
+            row = self.pending.popleft()
+            if (row["step_index"], row["op"]) != (self.ctx["step_index"], op):
+                raise ValueError("unexpected walk operation in journal")
+            if op not in OPS:
+                result = run(self.truth, "git", argv, env=env, patch=patch)
+                if result["exit_code"] != row["git_exit"]:
+                    raise ValueError("Git exit changed during recovery")
+                if op == "add" and not row["git_exit"]:
+                    self.assist_links(self.truth, edits)
+                if op == "commit" and not row["git_exit"]:
+                    if oid(self.truth, "rev-parse", "HEAD") != row["git_commit_oid"]:
+                        raise ValueError("Git commit changed during recovery")
+            self.state["resync_count"] += int(bool(row.get("resync_mode")))
+            if not self.pending:
+                sync(self.repos)
+            return row
         results = pair(self.args, self.repos, argv, env=env, patch=patch)
         row = event(self.ctx, op, results)
         reason = compare(row, output=op in READS, allowed=(0, 1) if op == "grep" else (0,))
@@ -539,16 +600,7 @@ class Walk:
         if op == "add":
             for side, repo, result in zip(SIDES, self.repos, results):
                 if not result["exit_code"]:
-                    for name, _, mode, blob in edits:
-                        if mode == b"160000":
-                            git(
-                                repo,
-                                "update-index",
-                                "--add",
-                                "--cacheinfo",
-                                "160000," + blob.decode() + "," + name,
-                            )
-                            (repo / name).mkdir(parents=True, exist_ok=True)
+                    self.assist_links(repo, edits)
                 row[side + "_tree_oid"] = probe(repo, "write-tree")
             if row["git_tree_oid"] != row["rgit_tree_oid"]:
                 reason = reason or "tree_mismatch"
@@ -630,14 +682,15 @@ class Walk:
                 row = self.operation(["apply"], patch=patch, edits=edits)
                 if not row["git_exit"]:
                     return
-                for repo in self.repos:
+                for repo in self.active:
                     reset(repo, base, clear=False)
-        materialize(self.source, self.repos, edits)
+        materialize(self.source, self.active, edits)
 
     def step(self):
         ctx = self.ctx
         commit = ctx["commit_oid"]
         parents = [self.state["mapping"][p] for p in ctx["source_parent_oids"]]
+        ctx["replay_parent_oids"] = parents
         base = parents[0] if parents else EMPTY
         current = self.state["current_oid"]
         edits = changes(self.source, ctx)
@@ -646,7 +699,7 @@ class Walk:
         env, message = identity(self.source, commit)
         if current and base != current:
             # Pin tips before hopping away so repack can't discard a future parent.
-            for repo in self.repos:
+            for repo in self.active:
                 git(repo, "update-ref", "refs/replay/" + current, current)
             if parents:
                 checkout = self.operation(["checkout", "--detach", base])
@@ -654,14 +707,14 @@ class Walk:
                     reset(self.truth, base)
                     sync(self.repos)
             else:
-                for repo in self.repos:
+                for repo in self.active:
                     reset(repo, EMPTY)
                     git(repo, "symbolic-ref", "HEAD", "refs/heads/root-" + commit)
         if len(parents) > 1:
             self.operation([*MERGE, *parents[1:]], env=env)
             # The historical resolution may differ even when both merges agree.
             # Keep the stopped merge while replaying edits from its first parent.
-            for repo in self.repos:
+            for repo in self.active:
                 reset(repo, base, clear=False)
                 (repo / ".git/MERGE_HEAD").write_text("".join(p + "\n" for p in parents[1:]))
                 (repo / ".git/MERGE_MODE").write_text("no-ff")
@@ -717,7 +770,7 @@ class Walk:
 
     def replay(self, history):
         if self.args.resume:
-            self.restore()
+            self.restore(history)
         else:
             for repo in self.repos:
                 repo.mkdir()
@@ -793,6 +846,14 @@ SUMMARIES = {
 }
 
 
+def diagnostic(row):
+    for side in ("rgit", "git"):
+        if row.get(side + "_exit") and row.get(side + "_stderr"):
+            line = row[side + "_stderr"].strip().split("\n", 1)[0]
+            return re.sub(r"\b[0-9a-f]{40}\b", "<oid>", line)[:160]
+    return ""
+
+
 def summarize(inputs):
     totals = defaultdict(
         int,
@@ -817,23 +878,33 @@ def summarize(inputs):
                 if status == "fail":
                     signature = row["failure_signature"]
                     cause = signature.split(":")[-1]
+                    exits = [row.get(side + "_exit") for side in SIDES]
+                    error = diagnostic(row)
                     cluster = clusters.setdefault(
-                        (op, signature),
+                        (op, signature, *exits, error),
                         dict(
                             op=op,
                             failure_signature=signature,
+                            exits=exits,
+                            diagnostic=error,
                             summary=SUMMARIES.get(cause, cause.replace("_", " ")),
                             count=0,
                             reproducers=[],
                         ),
                     )
                     cluster["count"] += 1
-                    example = dict(base_oid=row.get("base_oid"), commit_oid=commit, mode=row.get("mode"))
+                    example = dict(
+                        base_oid=row.get("base_oid"),
+                        commit_oid=commit,
+                        mode=row.get("mode"),
+                        source_parent_oids=row.get("source_parent_oids", []),
+                        replay_parent_oids=row.get("replay_parent_oids", []),
+                        step_index=row["step_index"],
+                        command=row.get("command"),
+                    )
                     examples = cluster["reproducers"]
                     examples.append(example)
-                    examples.sort(
-                        key=lambda e: (e["commit_oid"] or "", e["base_oid"] or "", e["mode"] or "")
-                    )
+                    examples.sort(key=lambda e: (e["commit_oid"] or "", json.dumps(e, sort_keys=True)))
                     # Prefer five distinct transitions even if every diff mode failed.
                     unique = {}
                     for item in examples:
@@ -851,7 +922,10 @@ def summarize(inputs):
     totals["commits"] = len(commits)
     return dict(
         scorecard=totals,
-        clusters=sorted(clusters.values(), key=lambda c: (-c["count"], c["op"], c["failure_signature"])),
+        clusters=sorted(
+            clusters.values(),
+            key=lambda c: (-c["count"], c["op"], c["failure_signature"], str(c["exits"]), c["diagnostic"]),
+        ),
         operations={op: metrics(samples) for op, samples in sorted(operations.items())},
         depth={
             key: metrics(depths[key]) for key in map(bucket, (*BUCKETS, BUCKETS[-1] + 1)) if key in depths
@@ -868,8 +942,14 @@ def report(args):
     for c in data["clusters"]:
         lines.append(f"### {c['op']} · `{c['failure_signature']}` ({c['count']})")
         lines.extend(["", c["summary"], ""])
+        lines.append(f"Git / rgit exits {c['exits'][0]} / {c['exits'][1]} · {c['diagnostic']}")
+        lines.append("")
         for e in c["reproducers"]:
-            lines.append(f"- `{e['base_oid']}` → `{e['commit_oid']}` {e['mode'] or ''}")
+            parents = " ".join(e["source_parent_oids"][1:])
+            extra = f" · other parents `{parents}`" if parents else ""
+            lines.append(
+                f"- Step {e['step_index']} · `{e['base_oid']}` → `{e['commit_oid']}` {e['mode'] or ''}{extra}"
+            )
         lines.append("")
     for title, key in [
         ("Operation totals & ratios", "operations"),
@@ -896,30 +976,33 @@ def report(args):
     args.out.with_suffix(".json").write_text(json.dumps(data, indent=2) + "\n")
 
 
+def journal_rows(stream):
+    """Only an unterminated final line can be discarded safely."""
+    while line := stream.readline():
+        if not line.endswith(b"\n"):
+            stream.seek(-len(line), os.SEEK_CUR)
+            stream.truncate()
+            break
+        yield json.loads(line)
+
+
 def completed(path, settings):
-    # Remove only torn rows and unfinished OIDs. Workers can interleave lines.
     done = set()
-    seen = set()
-    torn = False
-    with path.open("rb") as stream:
-        for line in stream:
-            if not line.endswith(b"\n"):
-                torn = True
-                break
-            row = json.loads(line)
+    partial = defaultdict(dict)
+    with path.open("r+b") as stream:
+        for row in journal_rows(stream):
             if row.get("sweep") != settings:
                 raise ValueError("sweep settings differ from event log")
-            seen.add(row["commit_oid"])
+            commit = row["commit_oid"]
+            key = row["op"], row.get("mode")
+            if commit in done or key in partial[commit]:
+                raise ValueError("duplicate sweep step")
             if row["complete"]:
-                done.add(row["commit_oid"])
-    if torn or seen != done:
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as kept:
-            with path.open("rb") as stream:
-                for line in stream:
-                    if line.endswith(b"\n") and json.loads(line)["commit_oid"] in done:
-                        kept.write(line)
-        Path(kept.name).replace(path)
-    return done
+                done.add(commit)
+                partial.pop(commit, None)
+            else:
+                partial[commit][key] = row
+    return done, partial
 
 
 def audit(args):
@@ -987,14 +1070,16 @@ def audit(args):
                 modes=getattr(args, "diff_modes", []),
                 three_way=getattr(args, "include_3way", False),
             )
-            done = completed(path, args.sweep) if args.resume else set()
+            if args.skip_failure_fsck:
+                args.sweep["skip_failure_fsck"] = True
+            done, partial = completed(path, args.sweep) if args.resume else (set(), {})
         stream = stack.enter_context(path.open("r+b" if args.resume else "x+b"))
         stream.seek(0, os.SEEK_END)
         log = Journal(stream, args.command)
         if args.command == "walk":
             Walk(args, seed, log).replay(history[: args.max_commits])
         else:
-            sweep(args, seed, history, log, done)
+            sweep(args, seed, history, log, done, partial)
         print(path)
 
 
@@ -1023,6 +1108,11 @@ def main(argv=None):
                 help="comma-separated: " + ", ".join(OPS),
             )
         else:
+            p.add_argument(
+                "--skip-failure-fsck",
+                action="store_true",
+                help="skip per-divergence Git fsck in independent sweeps (recorded in each failure)",
+            )
             p.add_argument("--workers", type=int, default=4)
             p.add_argument(
                 "--start-index",
