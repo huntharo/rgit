@@ -2020,6 +2020,61 @@
       "status": "proven",
       "lean_theorem": "RgitSpec.Daily.clean_apply_removes_selected"
     },
+    "REQ-DAG-880": {
+      "statement": "Up to 255 base layers fit the header and each local index maps below the chain end and reserved parent sentinel.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.CommitGraph.split_bounds"
+    },
+    "REQ-DAG-881": {
+      "statement": "The maximum interoperable chain length is 1,879,048,191 commits.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.CommitGraph.address_limit"
+    },
+    "REQ-DAG-882": {
+      "statement": "A strict generation cutoff cannot remove a reachable ancestor even at saturated levels.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.CommitGraph.pruning_under_saturation"
+    },
+    "REQ-DAG-883": {
+      "statement": "First-generation levels remain at the 30-bit ceiling once saturated.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.CommitGraph.saturated_level"
+    },
+    "REQ-DAG-884": {
+      "statement": "Inline offsets use 31 bits and flagged offsets select the indexed 64-bit GDO2 value.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.CommitGraph.corrected_offset"
+    },
+    "REQ-DAG-885": {
+      "statement": "The two high timestamp bits and low word fit in 34 bits.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.CommitGraph.timestamp_width"
+    },
+    "REQ-DAG-886": {
+      "notes": "Linux Anneal CI must inspect the v3 receipt and reject each negative Rust mutation.",
+      "statement": "Commit-graph layer sums, level clamping, parent and index bytes and corrected offset selection return exact values with unchanged caller memory.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "commit_graph::checked_layer_end",
+        "commit_graph::clamp_level",
+        "commit_graph::direct_parent",
+        "commit_graph::index_high",
+        "commit_graph::select_offset"
+      ]
+    },
+    "REQ-DAG-887": {
+      "statement": "A graph above one million rows supports indexed counts and generation-pruned merge-base selection.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/graph.rs::million_row_graph_queries"
+    },
     "REQ-DAG-355": {
       "statement": "Generation levels advance along each parent edge until saturation.",
       "tier": "lean_spec",

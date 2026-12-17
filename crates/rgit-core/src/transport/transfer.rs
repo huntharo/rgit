@@ -1200,7 +1200,7 @@ fn descends_with<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
     old: rgit_kernel::oid::Oid,
     new: rgit_kernel::oid::Oid,
 ) -> Result<bool, Error> {
-    const BUDGET: usize = 1_000_000;
+    let budget = crate::GraphLimits::default().max_commits;
     let mut pending = vec![new];
     let mut seen = BTreeSet::new();
     while let Some(id) = pending.pop() {
@@ -1210,7 +1210,7 @@ fn descends_with<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
         if !seen.insert(id) {
             continue;
         }
-        if seen.len() > BUDGET {
+        if seen.len() > budget {
             // Treat an unproven fast-forward conservatively. A local branch
             // destination will require an explicit force in this case.
             return Ok(false);
@@ -1232,7 +1232,7 @@ fn descends_with<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
             .map(ObjectId::oid)
             .collect();
         pending.extend(parents.iter().copied());
-        if local.len() < BUDGET {
+        if local.len() < budget {
             local.insert(id, parents);
         }
     }

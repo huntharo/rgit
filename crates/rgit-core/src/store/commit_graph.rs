@@ -24,9 +24,9 @@ use super::{
 pub(crate) const GRAPH: &[u8] = b"info/commit-graph";
 pub(crate) const CHAIN_DIR: &[u8] = b"info/commit-graphs";
 pub(crate) const CHAIN: &[u8] = b"info/commit-graphs/commit-graph-chain";
-pub(crate) const MAX_FILE: usize = 128 * 1024 * 1024;
-pub(crate) const MAX_LAYERS: usize = 64;
-const MAX_COMMITS: usize = 1_000_000;
+pub(crate) const MAX_FILE: usize = isize::MAX as usize;
+pub(crate) const MAX_LAYERS: usize = u8::MAX as usize + 1;
+use rgit_kernel::commit_graph::MAX_COMMITS;
 const NONE: u32 = 0x7000_0000;
 const EDGE: u32 = 1 << 31;
 pub(crate) const MAX_LEVEL: u64 = (1 << 30) - 1;
@@ -101,17 +101,8 @@ impl DecodedLayer<'_> {
     }
 }
 
-/// Indexed by global parent positions, including across split boundaries.
-/// Keep just one copy of each ID and no per-commit heap allocations.
-#[derive(Default)]
-pub(crate) struct WalkGraph {
-    layers: Vec<Layer>,
-    data: Vec<WalkLayer>,
-    layer_of: Vec<u8>,
-    levels: Vec<u64>,
-    corrected: Vec<u64>,
-    uses_v2: bool,
-}
+mod walk;
+pub(crate) use walk::WalkGraph;
 
 /// Dense 1-bit-per-row bitset over `WalkGraph` `u32` commit positions.
 #[derive(Clone, Default)]
@@ -201,227 +192,6 @@ pub(crate) fn bloom_path_keys<'a>(
     Some(keys)
 }
 
-struct WalkLayer {
-    parents: ParentRows,
-    times: Vec<u64>,
-    trees: Vec<u8>,
-    unchanged: BitSet,
-}
-
-impl WalkGraph {
-    /// For a bounded, unfiltered log the lazy commit heap is cheaper than
-    /// decoding a large graph (including all generation data) up front.
-    pub(crate) fn large_base(objects: &Anchor, hash: HashKind) -> Result<bool, Error> {
-        const LARGE: u64 = 1024 * 1024;
-        if let Some(meta) = objects.lstat(GRAPH)? {
-            return Ok(meta.len >= LARGE);
-        }
-        let Some(chain) = read_optional(objects, CHAIN, 128 * MAX_LAYERS)? else {
-            return Ok(false);
-        };
-        let Some(&first) = parse_chain(hash, &chain)?.first() else {
-            return Ok(false);
-        };
-        Ok(objects
-            .lstat(&layer_path(first))?
-            .is_some_and(|m| m.len >= LARGE))
-    }
-
-    pub(crate) fn load(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
-        Self::load_for_paths(objects, hash, &[])
-    }
-
-    /// Evaluate one path while each layer is in memory. Ordinary history
-    /// walks retain neither the chunks nor a per-row Bloom result.
-    pub(crate) fn load_for_path(
-        objects: &Anchor,
-        hash: HashKind,
-        path: Option<&[u8]>,
-    ) -> Result<Option<Self>, Error> {
-        Self::load_for_paths(objects, hash, path.as_slice())
-    }
-
-    /// Evaluate a small set of literal positive paths while each layer is in
-    /// memory. A row is marked `unchanged` iff every requested path misses its
-    /// non-empty Bloom filter.
-    pub(crate) fn load_for_paths(
-        objects: &Anchor,
-        hash: HashKind,
-        paths: &[&[u8]],
-    ) -> Result<Option<Self>, Error> {
-        Self::load_walk(objects, hash, paths, true)
-    }
-
-    /// Count traversals need only positions and parent lists. Verify each
-    /// layer normally but release dates and generation data after decoding.
-    pub(crate) fn load_for_count(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
-        Self::load_walk(objects, hash, &[], false)
-    }
-
-    fn load_walk(
-        objects: &Anchor,
-        hash: HashKind,
-        paths: &[&[u8]],
-        details: bool,
-    ) -> Result<Option<Self>, Error> {
-        let mut graph = Self::default();
-        let mut base = Graph::default();
-        let mut links = 0usize;
-        let mut append = |body: &[u8], checksum| {
-            let layer = base.decode_body(hash, body, checksum)?;
-            links += layer.parents.edges.len();
-            if links > crate::GraphLimits::default().max_parent_links {
-                return Err(Error::Limit("commit-graph links"));
-            }
-            let width = hash.byte_len();
-            let mut trees = Vec::new();
-            if details {
-                trees.reserve(layer.times.len() * width);
-                for row in layer.data.chunks_exact(width + 16) {
-                    trees.extend_from_slice(&row[..width]);
-                }
-            }
-            graph
-                .layer_of
-                .resize(layer.layer.rows().end, base.layers.len() as u8);
-            let unchanged = match (paths.is_empty(), layer.bloom) {
-                (false, Some((index, data))) => bloom_misses_all(paths, index, data)?,
-                _ => BitSet::default(),
-            };
-            graph.data.push(WalkLayer {
-                unchanged,
-                parents: layer.parents,
-                times: if details { layer.times } else { Vec::new() },
-                trees,
-            });
-            if base.layers.is_empty() {
-                base.levels = layer.levels;
-                base.corrected = layer.corrected;
-            } else {
-                base.levels.extend(layer.levels);
-                base.corrected.extend(layer.corrected);
-            }
-            base.layers.push(layer.layer);
-            Ok(())
-        };
-        if let Some(raw) = read_optional(objects, GRAPH, MAX_FILE)? {
-            Graph::with_checksum(hash, &raw, None, append)?;
-        } else if let Some(raw) = read_optional(objects, CHAIN, 128 * MAX_LAYERS)? {
-            let ids = parse_chain(hash, &raw)?;
-            let read = |id| {
-                read_optional(objects, &layer_path(id), MAX_FILE)?
-                    .ok_or(Error::Malformed("missing commit-graph chain layer"))
-            };
-            // A split graph often has one large base. Keep its checksum
-            // worker busy across the dependent layer decodes. Only the
-            // base and one incremental file are live at any point, and
-            // no graph escapes before every checksum has succeeded.
-            if let Some((&first, tail)) = ids.split_first() {
-                let raw = read(first)?;
-                Graph::with_checksum(hash, &raw, Some(first), |body, checksum| {
-                    append(body, checksum)?;
-                    for &id in tail {
-                        Graph::with_checksum(hash, &read(id)?, Some(id), &mut append)?;
-                    }
-                    Ok(())
-                })?;
-            }
-        } else {
-            return Ok(None);
-        }
-        graph.uses_v2 =
-            !base.layers.is_empty() && base.layers.iter().all(|layer| layer.generation_data);
-        graph.layers = base.layers;
-        if details {
-            graph.levels = base.levels;
-            graph.corrected = base.corrected;
-        }
-        Ok(Some(graph))
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.layer_of.len()
-    }
-
-    pub(crate) fn position(&self, id: Oid) -> Option<u32> {
-        self.layers.iter().rev().find_map(|layer| {
-            layer
-                .ids
-                .binary_search(&id)
-                .ok()
-                .map(|i| (layer.start + i) as u32)
-        })
-    }
-
-    fn local(&self, pos: u32) -> (usize, usize) {
-        let layer = self.layer_of[pos as usize] as usize;
-        (layer, pos as usize - self.layers[layer].start)
-    }
-
-    /// Within one layer the positions are already in object ID order.
-    pub(crate) fn sort_by_id(&self, positions: &mut [u32]) {
-        if self.layers.len() == 1 {
-            positions.sort_unstable();
-        } else if self.layers.len() <= 4 && positions.is_sorted() {
-            // Bitsets yield a sorted run per layer. Stable sort can merge
-            // those runs while moving only positions, without allocating
-            // a second array of full object names.
-            let key = |pos| {
-                let (layer, row) = self.local(pos);
-                &self.layers[layer].ids[row]
-            };
-            positions.sort_by(|&left, &right| key(left).cmp(key(right)));
-        } else {
-            // Cache the keys once. Looking up the layer and copying its
-            // object ID at every comparison dominates split-graph counts.
-            positions.sort_by_cached_key(|&pos| self.id(pos));
-        }
-    }
-
-    pub(crate) fn id(&self, pos: u32) -> Oid {
-        let (layer, i) = self.local(pos);
-        self.layers[layer].ids[i]
-    }
-
-    pub(crate) fn unchanged(&self, pos: u32) -> bool {
-        let (layer, i) = self.local(pos);
-        self.data[layer].unchanged.contains(i as u32)
-    }
-
-    pub(crate) fn time(&self, pos: u32) -> i64 {
-        let (layer, i) = self.local(pos);
-        self.data[layer].times[i] as i64
-    }
-
-    pub(crate) fn tree(&self, pos: u32) -> Result<Oid, Error> {
-        let (layer, i) = self.local(pos);
-        let hash = self.layers[layer].ids[i].kind();
-        let width = hash.byte_len();
-        Ok(Oid::from_bytes(
-            hash,
-            &self.data[layer].trees[i * width..][..width],
-        )?)
-    }
-
-    pub(crate) fn parents(&self, pos: u32) -> &[u32] {
-        let (layer, i) = self.local(pos);
-        self.data[layer].parents.get(i)
-    }
-
-    pub(crate) fn uses_v2(&self) -> bool {
-        self.uses_v2
-    }
-
-    pub(crate) fn generation(&self, pos: u32) -> u64 {
-        let idx = pos as usize;
-        if self.uses_v2 {
-            self.corrected[idx]
-        } else {
-            self.levels[idx].min(MAX_LEVEL)
-        }
-    }
-}
-
 /// Where the graph a reader uses came from.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Source {
@@ -433,7 +203,7 @@ pub(crate) type BloomView<'a> = (&'a [u8], &'a [u8]);
 
 /// Both layers have already passed the sorted OID fanout check. Seek
 /// sparse increments by binary search and merge dense runs in one pass.
-fn overlaps(left: &[Oid], right: &[Oid]) -> bool {
+fn overlaps<T: Ord>(left: &[T], right: &[T]) -> bool {
     let (short, long) = if left.len() < right.len() {
         (left, right)
     } else {
@@ -468,17 +238,6 @@ impl Graph {
     /// Whether every layer carries corrected commit dates.
     pub(crate) fn uses_v2(&self) -> bool {
         !self.layers.is_empty() && self.layers.iter().all(|layer| layer.generation_data)
-    }
-
-    /// Reachability generation: corrected commit dates when every layer has
-    /// them, else topological levels. Both strictly increase from parent to
-    /// child (levels saturate at the format's maximum).
-    pub(crate) fn generation(&self, row: usize) -> u64 {
-        if self.uses_v2() {
-            self.corrected[row]
-        } else {
-            self.levels[row].min(MAX_LEVEL)
-        }
     }
 
     pub(crate) fn layer_commits(&self, layer: usize) -> &[Commit] {
@@ -807,7 +566,7 @@ impl Graph {
 
     /// Check the two generation recurrences directly in file order. Every
     /// parent must have strictly smaller level, which also proves acyclicity
-    /// (the row limit is below the saturation level). A discrepancy falls
+    /// (saturated ties use the iterative fallback). A discrepancy falls
     /// back to the DFS for its precise structural or generation error.
     fn checked_generations(
         &self,
@@ -929,8 +688,8 @@ impl Graph {
         let start = self.commits.len();
         if commits.is_empty()
             || commits.windows(2).any(|pair| pair[0].id >= pair[1].id)
-            || start + commits.len() >= NONE as usize
-            || start + commits.len() > MAX_COMMITS
+            || self.layers.len() >= MAX_LAYERS
+            || rgit_kernel::commit_graph::checked_layer_end(start as u64, commits.len() as u64) == 0
         {
             return Err(Error::Malformed("commit-graph layer rows"));
         }
@@ -1316,7 +1075,7 @@ mod tests {
             base.push_layer(hash, &top, None)?;
             assert_eq!(base.layers.len(), 2);
             assert_eq!(base.corrected, graph.corrected);
-            assert_eq!(base.generation(3), 8_000_000_100);
+            assert_eq!(base.corrected[3], 8_000_000_100);
 
             // A v1-only layer disables v2 for the whole chain.
             let mut mixed = decode_single(
@@ -1326,7 +1085,7 @@ mod tests {
             let top = mixed.encode_layer(hash, &commits[2..], true, None)?;
             mixed.push_layer(hash, &top, None)?;
             assert!(!mixed.uses_v2());
-            assert_eq!(mixed.generation(3), 4);
+            assert_eq!(mixed.levels[3], 4);
         }
         Ok(())
     }
