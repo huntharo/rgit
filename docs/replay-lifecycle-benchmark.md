@@ -169,3 +169,45 @@ Family ratios divide total rgit wall time by Git time. Percentiles use nearest
 rank. Inspect both ratio and absolute delta rankings since short operations
 can have large ratios with little lifetime cost. Use the operation index to
 find the arguments, step, diagnostics and parity fields in JSON.
+
+## Audit history and continue after divergences
+
+Use `scripts/history_torture_audit.py` with a trusted, complete local SHA-1
+repository. Put each run in a separate directory outside the source. The
+runner copies the object store into scratch space and builds fresh refs and
+configuration. Each sweep worker needs two more private copies. macOS tries
+APFS clone copies first. Use the CPU checkout described above.
+
+```sh
+audit=scripts/history_torture_audit.py
+repo=/path/to/source
+out=/path/to/new-audit
+python3 "$audit" merge-sweep --repo "$repo" --state-dir "$out/merges" --workers 4
+python3 "$audit" diff-apply-sweep --repo "$repo" --state-dir "$out/diffs" --include-3way
+python3 "$audit" walk --repo "$repo" --state-dir "$out/walk" --max-commits 500
+python3 "$audit" walk --repo "$repo" --state-dir "$out/walk" --resume
+python3 "$audit" report "$out"/*/events.jsonl --out "$out/summary"
+```
+
+Pin `--tip` to keep the history stable. Sweeps take a zero-based
+`--start-index` and a `--limit` before skipping completed commits on
+`--resume`. Worker output can interleave. Use the one-based `step_index` to
+recover traversal order. Diff modes default to
+`default,renames-binary,histogram,patience`. Cross-application always uses
+full-index binary patches. Gitlink edits appear as explicit skips in this
+sweep and receive Git index assistance during the walk.
+
+Walk resumes at the last atomic checkpoint, discarding partial progress
+after it. Keep settings and the tip unchanged. `--max-commits` bounds the
+total prefix. The source-to-replay mapping accounts for omitted headers
+such as signatures. `--edit-source patch` applies the first-parent patch
+before staging, using tree edits for gitlinks. The comma-separated `--ops`
+list selects reads and fsck at `--checkpoint-every` intervals and maintenance
+at `--repack-every` intervals. See `walk --help` for available operations.
+
+Findings appear in flushed JSONL even when the command exits successfully.
+A nonzero exit means the audit itself could not finish. Strict Git fsck
+runs on the candidate for each divergence and can dominate runtime. Report
+timings exclude this verification and recovery. Cross-apply rows measure the
+consumer only. Depth ratios include paired operations and use the traversal
+index within each input. Generate separate reports to isolate each workload.
