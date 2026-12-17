@@ -927,6 +927,27 @@ impl Change {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static CHILD_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// All descendants form a contiguous range beginning at "dir/".
+// Starting at "dir" would also see earlier siblings such as "dir-".
+fn has_child<'a>(dir: &[u8], lower_bound: impl FnOnce(Vec<u8>) -> Option<&'a Vec<u8>>) -> bool {
+    lower_bound(join(dir, b"")).is_some_and(|path| {
+        #[cfg(test)]
+        CHILD_PROBES.set(CHILD_PROBES.get() + 1);
+        super::branch::is_parent(dir, path)
+    })
+}
+
+fn map_has_child<T>(dir: &[u8], paths: &BTreeMap<Vec<u8>, T>) -> bool {
+    has_child(dir, |prefix| {
+        paths.range(prefix..).next().map(|(path, _)| path)
+    })
+}
+
 pub(super) struct Checkout {
     db: ObjectDatabase,
     images: Images,
@@ -2179,13 +2200,7 @@ impl Checkout {
                 }
                 Some(Kind::Dir)
                     if self.remove.contains(&path)
-                        && (self
-                            .write
-                            .keys()
-                            .any(|target| super::branch::is_parent(&path, target))
-                            || source
-                                .keys()
-                                .any(|target| super::branch::is_parent(&path, target))) => {}
+                        && (map_has_child(&path, &self.write) || map_has_child(&path, source)) => {}
                 Some(Kind::File { .. } | Kind::Symlink) if source.contains_key(&path) => {}
                 Some(Kind::File { .. }) if ignored(&path)? => {}
                 Some(Kind::File { .. }) if allow_case_moves && self.write.contains_key(&path) => {
@@ -2238,11 +2253,7 @@ impl Checkout {
     fn collect_obsolete_dirs(&mut self, wt: &Anchor, start: &[u8]) -> Result<(), Error> {
         let mut pending = vec![start.to_vec()];
         while let Some(dir) = pending.pop() {
-            if !self
-                .remove
-                .iter()
-                .any(|path| super::branch::is_parent(&dir, path))
-            {
+            if !has_child(&dir, |prefix| self.remove.range(prefix..).next()) {
                 return Err(WorkflowError::ChangedPath(dir).into());
             }
             for (leaf, kind) in wt.read_dir(&dir)? {
@@ -3533,4 +3544,118 @@ fn checkout_observations_share_ancestors_within_each_barrier() -> Result<(), Err
         std::fs::remove_file(tmp.path().join("a/b/c/0"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod directory_replacement_tests {
+    use super::*;
+
+    const LEAF: Leaf = Leaf {
+        mode: 0o100644,
+        oid: Oid::Sha1([1; 20]),
+    };
+
+    fn replacement_plan(
+        root: &Anchor,
+        source: &Tree,
+        targets: &[Vec<u8>],
+    ) -> Result<Checkout, Error> {
+        Ok(Checkout {
+            db: ObjectDatabase::open(root, HashKind::Sha1)?,
+            images: Images::default(),
+            write: targets
+                .iter()
+                .map(|name| (name.clone(), Change::new(LEAF, Vec::new())))
+                .collect(),
+            remove: source.keys().cloned().collect(),
+            case_moves: BTreeSet::new(),
+            directories: BTreeSet::new(),
+            gitlinks: BTreeSet::new(),
+            replaced_modules: BTreeMap::new(),
+            observed: BTreeMap::new(),
+            clean: BTreeMap::new(),
+            trust_mode: true,
+            filter_attributes: false,
+        })
+    }
+
+    #[test]
+    fn replacement_checks_bound_descendant_probes() -> Result<(), Error> {
+        let mut work = Vec::new();
+        for n in [16, 32, 64] {
+            let tmp = tempfile::tempdir()?;
+            std::fs::create_dir(tmp.path().join("objects"))?;
+            let root = Anchor::open(tmp.path(), crate::fsx::Root::Worktree)?;
+            let mut source = Tree::new();
+            let mut targets = Vec::new();
+            for i in 0..n {
+                let dir = format!("d{i:04}");
+                std::fs::create_dir(tmp.path().join(&dir))?;
+                let path = format!("{dir}/leaf");
+                std::fs::write(tmp.path().join(&path), b"tracked")?;
+                source.insert(path.into_bytes(), LEAF);
+                targets.push(dir.into_bytes());
+            }
+            let mut plan = replacement_plan(&root, &source, &targets)?;
+            CHILD_PROBES.set(0);
+            plan.observe(&root, &source, true, None, false)?;
+            assert_eq!(plan.directories.len(), n);
+            work.push(CHILD_PROBES.get());
+        }
+        assert_eq!(work, [16, 32, 64]);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_replacement_preserves_untracked_siblings() -> Result<(), Error> {
+        let tmp = tempfile::tempdir()?;
+        std::fs::create_dir(tmp.path().join("objects"))?;
+        let root = Anchor::open(tmp.path(), crate::fsx::Root::Worktree)?;
+        let paths = ["a/n/one", "a/n/two", "a/n-extra", "a/n0", "a-/x", "a0/x"];
+        for path in paths {
+            let file = tmp.path().join(path);
+            std::fs::create_dir_all(file.parent().ok_or(Error::Injected("test path"))?)?;
+            std::fs::write(file, b"intact")?;
+        }
+        // Six tracked bits and three independent replacement bits.
+        for state in 0usize..512 {
+            let mut source = Tree::new();
+            for (i, path) in paths.iter().enumerate() {
+                if state & (1 << i) != 0 {
+                    source.insert(path.as_bytes().to_vec(), LEAF);
+                }
+            }
+            let mut targets = Vec::new();
+            let mut safe = true;
+            for (i, (dir, members)) in [("a", 15), ("a-", 16), ("a0", 32)].iter().enumerate() {
+                if state & (64 << i) != 0 {
+                    targets.push(dir.as_bytes().to_vec());
+                    safe &= state & members == *members;
+                }
+            }
+            let mut plan = replacement_plan(&root, &source, &targets)?;
+            let outcome = plan.observe(&root, &source, true, None, false);
+            assert_eq!(outcome.is_ok(), safe, "state {state}, {outcome:?}");
+        }
+        // For a file-to-directory retry only a real child in the
+        // destination or source permits the existing directory.
+        let removed = Tree::from([(b"a".to_vec(), LEAF)]);
+        for child in [None, Some("a/x")] {
+            for old_child in [None, Some("a/y")] {
+                let mut names = vec![b"a-/unborn".to_vec(), b"a0/unborn".to_vec()];
+                names.extend(child.map(|name| name.as_bytes().to_vec()));
+                let mut plan = replacement_plan(&root, &removed, &names)?;
+                let mut source = Tree::new();
+                if let Some(old) = old_child {
+                    source.insert(old.as_bytes().to_vec(), LEAF);
+                }
+                let observed = plan.observe(&root, &source, false, None, false);
+                assert_eq!(observed.is_ok(), child.is_some() || old_child.is_some());
+            }
+        }
+        for path in paths {
+            assert_eq!(std::fs::read(tmp.path().join(path))?, b"intact", "{path}");
+        }
+        Ok(())
+    }
 }

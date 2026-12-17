@@ -3794,6 +3794,66 @@ mod tests {
     }
 
     #[test]
+    fn mixed_pack_schedule_matches_fixture_order() -> Result<(), Box<dyn std::error::Error>> {
+        // Build the model from each newly written pack name and the
+        // original record sequence, independent of index offsets.
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let tmp = tempfile::tempdir()?;
+            let mut files = BTreeSet::new();
+            let mut order = BTreeMap::new();
+            let mut pool = vec![loose::object_id(hash, ObjectKind::Blob, b"absent")?];
+            for pack in 0..8u8 {
+                let mut entries = Vec::new();
+                for value in 4 * pack..4 * pack + 4 {
+                    let id = loose::object_id(hash, ObjectKind::Blob, &[value])?;
+                    entries.push((id, record(vec![0x31], &[value])?));
+                    pool.push(id);
+                }
+                let db = header_fixture(tmp.path(), hash, &entries)?;
+                let mut names = std::fs::read_dir(tmp.path().join("objects/pack"))?;
+                let name = names
+                    .find_map(|entry| {
+                        let path = entry.ok()?.path();
+                        (path.extension()?.to_str()? == "pack" && files.insert(path.clone()))
+                            .then_some(path)
+                    })
+                    .ok_or("missing new pack")?;
+                for (ordinal, (id, _)) in entries.iter().enumerate() {
+                    order.insert(*id, (name.clone(), ordinal));
+                }
+                if ![1, 3, 7].contains(&pack) {
+                    continue;
+                }
+                let mut reader = ReadSession::new(&db);
+                let rounds = std::env::var("RGIT_MBT_RUNS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(8);
+                for seed in 0..rounds {
+                    let mut state = seed as u64;
+                    let mut jobs = Vec::new();
+                    for _ in 0..(64 << (seed % 3)) {
+                        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        jobs.push(pool[(state >> 32) as usize % pool.len()]);
+                    }
+                    let mut expected = jobs.clone();
+                    expected.sort_by_key(|id| (id == &pool[0], order.get(id)));
+                    reset_odb_perf_counters();
+                    reader.order_by_pack(&mut jobs, || Ok::<_, Error>(()))?;
+                    let work = odb_perf_counters();
+                    assert_eq!(jobs, expected, "{hash:?}, packs {}, seed {seed}", pack + 1);
+                    assert_eq!(work.pack_file_reads, 0);
+                    assert!(
+                        work.pack_idx_searches <= 2 * jobs.len() + files.len(),
+                        "{work:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pack_order_stops_between_lookup_chunks() -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
         let hash = HashKind::Sha1;
