@@ -171,9 +171,10 @@ crash without re-executing the filter or storing those worktree images as
 reachable or loose Git blobs.
 
 The process protocol uses Git's public [gitattributes specification](https://git-scm.com/docs/gitattributes#_long_running_filter_process).
-Per-filter output is capped at 512 MiB and checkout and staged conversion
-outputs share command preparation budgets. The existing checkout journal
-limit also caps recovery images. Programs must exchange protocol sections
+Per-filter output is capped at 512 MiB. Checkout drains delayed replies in
+bounded batches and saves physical images to disk (PWR-887). The journal
+metadata limit applies independently of these images. Staged conversion
+retains its own command preparation budget. Programs must exchange protocol sections
 in order. Filter configuration and network activity inside a selected
 program follow that program's policies. This decision leaves transport
 execution policy, other attribute conversions, external merge drivers and

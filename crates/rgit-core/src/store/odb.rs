@@ -406,6 +406,18 @@ pub struct ObjectDatabase {
 }
 
 impl ObjectDatabase {
+    /// Reuse the preflight anchors and replacement snapshot. Publication
+    /// must never trigger a lazy network fetch while locks are held.
+    pub(crate) fn checkout_reader(&self) -> Self {
+        Self {
+            objects: self.objects.clone(),
+            kind: self.kind,
+            replacements: self.replacements.clone(),
+            alternates: self.alternates.clone(),
+            promisor: None,
+        }
+    }
+
     pub(crate) fn open(shared: &Anchor, kind: HashKind) -> Result<Self, Error> {
         Self::open_with(shared, kind, &[])
     }
@@ -1351,6 +1363,39 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     /// the final payload. Preserve loose precedence and the ordinary resolver
     /// for alternates, replacements and cross-pack dependencies.
     pub(crate) fn verify_packed_blob(&mut self, oid: Oid) -> Result<bool, Error> {
+        self.stream_packed_blob(oid, &mut std::io::sink())
+    }
+
+    /// The destination must be discardable on error (including a late hash
+    /// mismatch). Return whether the object needs a loose durability barrier.
+    pub(crate) fn checkout_blob(
+        &mut self,
+        oid: Oid,
+        out: &mut dyn std::io::Write,
+    ) -> Result<bool, Error> {
+        if self.replacement_oid(oid)? == oid {
+            if self.may_be_loose(oid) && loose::stream_blob(&self.db.borrow().objects, oid, out)? {
+                return Ok(true);
+            }
+            if self.stream_packed_blob(oid, out)? {
+                return Ok(false);
+            }
+        }
+        // Replacements, alternate stores and reference deltas use the
+        // ordinary bounded resolver, including its concurrent-writer retry.
+        let (object, loose) = self.read_with_origin(oid)?;
+        if object.kind != ObjectKind::Blob {
+            return Err(Error::Malformed("checkout blob type"));
+        }
+        out.write_all(&object.data)?;
+        Ok(loose)
+    }
+
+    fn stream_packed_blob(
+        &mut self,
+        oid: Oid,
+        out: &mut dyn std::io::Write,
+    ) -> Result<bool, Error> {
         if self.replacement_oid(oid)? != oid
             || self.may_be_loose(oid)
             || self.verify_packs
@@ -1366,9 +1411,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 return Ok(false);
             };
             let mut decode = catalog.decode.take().unwrap_or_default();
-            let direct = catalog
-                .open_pack(slot)?
-                .verify_direct_blob(entry, oid, &mut decode)?;
+            let direct =
+                catalog
+                    .open_pack(slot)?
+                    .stream_direct_blob(entry, oid, &mut decode, out)?;
             catalog.decode = Some(decode);
             if direct {
                 return Ok(true);
@@ -1396,7 +1442,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if resolved.object.kind != ObjectKind::Blob {
                 return Ok(false);
             }
-            pack::verify_blob_delta(oid, &resolved.object.data, &delta)?;
+            pack::stream_blob_delta(oid, &resolved.object.data, &delta, out)?;
             Ok(true)
         })
     }

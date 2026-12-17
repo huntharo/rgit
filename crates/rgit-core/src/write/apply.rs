@@ -15,8 +15,8 @@ use super::{
     branch::{LocalRepository, WorkflowError, boxed, parents, read},
     object::{check_object_store, hash_object},
     switch::{
-        Checkout, IndexSnapshot, Leaf, Projection, Tree, encode_index, entry, indexed, tree_index,
-        validate_names,
+        Checkout, Images, IndexSnapshot, Leaf, Projection, Tree, encode_index, entry, indexed,
+        tree_index, validate_names,
     },
 };
 use crate::{
@@ -749,11 +749,11 @@ impl PatchPlan {
                 put_blob(&mut blobs, &mut size, leaf.oid, data)?;
             }
         }
-        for (path, leaf, data) in checkout.projected_files() {
-            let oid = super::hash_object(local.hash(), ObjectKind::Blob, data)?.oid();
+        checkout.visit_files(|path, leaf, data| {
+            let oid = super::hash_object(local.hash(), ObjectKind::Blob, &data)?.oid();
             raw_after.insert(path.to_vec(), Leaf { oid, ..leaf });
-            put_blob(&mut blobs, &mut size, oid, data.to_vec())?;
-        }
+            put_blob(&mut blobs, &mut size, oid, data)
+        })?;
         checkout.confirm(wt)?;
         let plan = Self {
             before: raw_before,
@@ -779,6 +779,7 @@ impl PatchPlan {
                 &self.after,
                 None,
                 &paths,
+                Images::default(),
                 (&db, Some(&self.blobs)),
             )?;
             checkout.refuse_untracked_overwrites(&self.before)?;
@@ -832,7 +833,7 @@ impl PatchPlan {
         }
         self.check(local)?;
         let publish = || -> Result<(), Error> {
-            let effects = self.effects(local, false, false)?;
+            let effects = self.effects(local, false, false, Images::default())?;
             state_lock.write_all(&saved)?;
             state_lock.commit()?;
             super::failpoint("apply.journal-published")?;
@@ -862,8 +863,12 @@ impl PatchPlan {
         clear(local, &saved)
     }
 
-    pub(super) fn replay_checkout(&self, local: &LocalRepository) -> Result<(), Error> {
-        let effects = self.effects(local, true, true)?;
+    pub(super) fn replay_checkout(
+        &self,
+        local: &LocalRepository,
+        images: Images,
+    ) -> Result<(), Error> {
+        let effects = self.effects(local, true, true, images)?;
         effects.worktree()?;
         effects.index()
     }
@@ -873,6 +878,7 @@ impl PatchPlan {
         local: &'a LocalRepository,
         recovery: bool,
         checkout_recovery: bool,
+        images: Images,
     ) -> Result<Effects<'a>, Error> {
         let mut index = None;
         let mut write_index = false;
@@ -897,8 +903,8 @@ impl PatchPlan {
             let mut remaining = paths;
             if recovery {
                 for path in remaining.clone() {
-                    let image =
-                        image_at(wt, &path, local.hash(), checkout_recovery)?.map(|(leaf, _)| leaf);
+                    let image = inspect_image(wt, &path, local.hash(), checkout_recovery, false)?
+                        .map(|(leaf, _)| leaf);
                     if image.as_ref() == self.after.get(&path) {
                         if image.is_some()
                             || !checkout_recovery
@@ -928,6 +934,7 @@ impl PatchPlan {
                 &self.after,
                 checkout_recovery.then_some(&self.before),
                 &remaining,
+                images,
                 (&db, Some(&self.blobs)),
             )?;
             plan.refuse_untracked_overwrites(&source)?;
@@ -1077,7 +1084,7 @@ pub(super) fn recover(local: &LocalRepository) -> Result<bool, Error> {
     } else {
         PatchPlan::decode(&saved, local.hash())?
     };
-    let effects = plan.effects(local, true, false)?;
+    let effects = plan.effects(local, true, false, Images::default())?;
     effects.worktree()?;
     effects.index()?;
     clear(local, &saved)?;
@@ -1135,6 +1142,16 @@ pub(super) fn image_at(
     hash: HashKind,
     checkout_recovery: bool,
 ) -> Result<Option<(Leaf, Vec<u8>)>, Error> {
+    inspect_image(wt, path, hash, checkout_recovery, true)
+}
+
+fn inspect_image(
+    wt: &Anchor,
+    path: &[u8],
+    hash: HashKind,
+    checkout_recovery: bool,
+    capture: bool,
+) -> Result<Option<(Leaf, Vec<u8>)>, Error> {
     for parent in parents(path) {
         match wt.lstat(parent)? {
             Some(meta) if meta.kind == Kind::Dir => {}
@@ -1156,10 +1173,20 @@ pub(super) fn image_at(
             if opened != meta {
                 return Err(changed(path));
             }
-            let mut bytes = Vec::new();
-            file.take(DATA_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-            add_size(0, bytes.len())?;
-            (if executable { 0o100755 } else { 0o100644 }, bytes)
+            let mode = if executable { 0o100755 } else { 0o100644 };
+            let size = usize::try_from(opened.len).map_err(boxed)?;
+            add_size(0, size)?;
+            if !capture {
+                let oid =
+                    super::switch::hash_file(file, hash, size)?.ok_or_else(|| changed(path))?;
+                return Ok(Some((Leaf { mode, oid }, Vec::new())));
+            }
+            let mut bytes = Vec::with_capacity(size);
+            file.take(size as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() != size {
+                return Err(changed(path));
+            }
+            (mode, bytes)
         }
         Kind::Symlink => (0o120000, wt.read_link(path)?),
         Kind::Dir if checkout_recovery => return Ok(None),

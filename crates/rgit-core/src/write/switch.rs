@@ -35,7 +35,9 @@ use super::{
 };
 
 const INDEX_LIMIT: usize = 512 * 1024 * 1024;
-const DATA_LIMIT: usize = 512 * 1024 * 1024;
+#[path = "checkout_images.rs"]
+mod images;
+pub(super) use images::Images;
 
 /// An authenticated checkout tree can supply an unchanged directory to
 /// other sides of the same integration, including its already synced trees.
@@ -392,14 +394,15 @@ impl LocalRepository {
         while remaining.peek().is_some() {
             let mut paths = BTreeSet::new();
             let mut blobs = BTreeMap::new();
-            let mut loaded = 0;
+            let mut loaded = 0usize;
             while let Some(&(path, &leaf)) = remaining.peek() {
                 if paths.len() == BATCH || (!paths.is_empty() && breaks.contains(path.as_slice())) {
                     break;
                 }
                 remaining.next();
                 let object = reader.read(leaf.oid).map_err(boxed)?;
-                let change = checked_content(object, leaf, &mut loaded)?;
+                let change = checked_content(object, leaf)?;
+                loaded += change.data.len();
                 self.sync_object(leaf.oid)?;
                 paths.insert(path.clone());
                 blobs.insert(leaf.oid, change.data);
@@ -416,7 +419,7 @@ impl LocalRepository {
                     && let std::collections::btree_map::Entry::Vacant(entry) = blobs.entry(leaf.oid)
                 {
                     let object = reader.read(leaf.oid).map_err(boxed)?;
-                    entry.insert(checked_content(object, leaf, &mut loaded)?.data);
+                    entry.insert(checked_content(object, leaf)?.data);
                 }
             }
             let plan = Checkout::plan(
@@ -428,6 +431,7 @@ impl LocalRepository {
                 false,
                 (&db, Some(&blobs)),
                 None,
+                Images::default(),
                 true,
                 CheckoutMode::FreshClone,
             )?;
@@ -809,7 +813,23 @@ fn validate_checkout_names<'a>(
     Ok(breaks)
 }
 
+struct Count(u64);
+
+impl Write for Count {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0 += data.len() as u64;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Change {
+    // A deferred regular file is resolved from the pinned object database
+    // or the private image spool. Never interpret an empty blob as missing.
+    deferred: bool,
     data: Vec<u8>,
     leaf: Leaf,
     clean_worktree: Option<(Oid, u64)>,
@@ -824,8 +844,51 @@ impl Change {
         self.leaf.mode == 0o120000 && !self.emulate_link
     }
 
+    fn defer(&mut self, id: Oid) {
+        self.pin(id);
+        self.deferred = !self.is_symlink();
+    }
+
+    fn spool(&mut self, repo: &LocalRepository, images: &mut Images) -> Result<(), Error> {
+        let id = super::hash_object(repo.hash(), crate::ObjectKind::Blob, &self.data)?.oid();
+        images.save(&repo.git, id, &self.data)?;
+        self.clean_worktree = None;
+        self.defer(id);
+        Ok(())
+    }
+
+    fn resolve(
+        &self,
+        reader: &mut ReadSession<&ObjectDatabase>,
+        images: &Images,
+    ) -> Result<Vec<u8>, Error> {
+        if !self.deferred {
+            return Ok(self.data.clone());
+        }
+        if let Some((id, _)) = self.clean_worktree
+            && images.contains(id)
+        {
+            return images.read(id);
+        }
+        Ok(content(reader, self.leaf)?.data)
+    }
+
+    fn len(&self) -> u64 {
+        self.clean_worktree
+            .map_or(self.data.len() as u64, |(_, len)| len)
+    }
+
+    fn pin(&mut self, oid: Oid) {
+        if !self.is_symlink() {
+            self.clean_worktree
+                .get_or_insert((oid, self.data.len() as u64));
+            self.data = Vec::new();
+        }
+    }
+
     fn new(leaf: Leaf, data: Vec<u8>) -> Self {
         Self {
+            deferred: false,
             data,
             leaf,
             clean_worktree: None,
@@ -836,6 +899,8 @@ impl Change {
 }
 
 pub(super) struct Checkout {
+    db: ObjectDatabase,
+    images: Images,
     write: BTreeMap<Vec<u8>, Change>,
     remove: BTreeSet<Vec<u8>>,
     // Destinations that resolve to a tracked source until its removal.
@@ -849,7 +914,30 @@ pub(super) struct Checkout {
     filter_attributes: bool,
 }
 
-type CheckoutObjects<'a> = (&'a ObjectDatabase, Option<&'a BTreeMap<Oid, Vec<u8>>>);
+pub(super) trait BlobSource {
+    fn contains_key(&self, oid: &Oid) -> bool;
+    fn load(&self, oid: Oid) -> Result<Option<Vec<u8>>, Error>;
+}
+
+impl BlobSource for BTreeMap<Oid, Vec<u8>> {
+    fn contains_key(&self, oid: &Oid) -> bool {
+        BTreeMap::contains_key(self, oid)
+    }
+    fn load(&self, oid: Oid) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.get(&oid).cloned())
+    }
+}
+
+impl BlobSource for Images {
+    fn contains_key(&self, oid: &Oid) -> bool {
+        self.contains(*oid)
+    }
+    fn load(&self, oid: Oid) -> Result<Option<Vec<u8>>, Error> {
+        self.contains(oid).then(|| self.read(oid)).transpose()
+    }
+}
+
+type CheckoutObjects<'a> = (&'a ObjectDatabase, Option<&'a dyn BlobSource>);
 
 #[derive(PartialEq, Eq)]
 enum CheckoutMode {
@@ -953,6 +1041,7 @@ impl Checkout {
             true,
             (db, None),
             None,
+            Images::default(),
             true,
             CheckoutMode::FastForward,
         )
@@ -976,6 +1065,7 @@ impl Checkout {
             require_clean,
             objects,
             None,
+            Images::default(),
             true,
             if objects.1.is_some() {
                 CheckoutMode::Merge
@@ -985,6 +1075,7 @@ impl Checkout {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn raw(
         repo: &LocalRepository,
         wt: &Anchor,
@@ -992,6 +1083,7 @@ impl Checkout {
         target: &Tree,
         before: Option<&Tree>,
         paths: &BTreeSet<Vec<u8>>,
+        images: Images,
         objects: CheckoutObjects<'_>,
     ) -> Result<Self, Error> {
         Self::plan(
@@ -1003,6 +1095,7 @@ impl Checkout {
             true,
             objects,
             before,
+            images,
             false,
             CheckoutMode::Worktree,
         )
@@ -1029,6 +1122,7 @@ impl Checkout {
             !force,
             (db, None),
             None,
+            Images::default(),
             true,
             if overwrite_ignored {
                 CheckoutMode::OverwriteIgnored
@@ -1070,7 +1164,7 @@ impl Checkout {
                 .ok_or(Error::UnsupportedCapability("merge.conflictStyle value"))?,
         };
         let mut conflicts = BTreeMap::<Vec<u8>, [Option<Leaf>; 3]>::new();
-        let mut loaded = 0usize;
+
         let mut reader = ReadSession::new(db);
         for path in paths {
             let base_opt = old_tree.get(path).copied();
@@ -1085,7 +1179,7 @@ impl Checkout {
             }
             let expected = match base_opt {
                 Some(base) => {
-                    let mut exp = content(&mut reader, base, &mut loaded)?;
+                    let mut exp = content(&mut reader, base)?;
                     exp.emulate_link = base.mode == 0o120000 && !repo.store.settings().symlinks;
                     let rule = projection.for_path(path)?;
                     prepare_clean(repo, wt, &rule, path, &mut exp)?;
@@ -1108,7 +1202,8 @@ impl Checkout {
                             matches_content(wt, path, exp, self.trust_mode).unwrap_or(false)
                         }) =>
                 {
-                    if let Some(exp) = expected {
+                    if let Some(mut exp) = expected {
+                        exp.pin(reader.replacement_oid(base.oid).map_err(boxed)?);
                         self.clean.insert(path.clone(), exp);
                     }
                     continue;
@@ -1136,15 +1231,14 @@ impl Checkout {
                     if !self.trust_mode && local.mode != 0o120000 {
                         local.mode = base.mode;
                     }
-                    loaded = loaded.saturating_add(data.len());
-                    if loaded > DATA_LIMIT {
-                        return Err(WorkflowError::Limit("checkout bytes").into());
-                    }
                     self.remove.remove(path);
                     let mut keep = Change::new(local, data.clone());
                     keep.smudged = true;
+                    keep.spool(repo, &mut self.images)?;
                     self.write.insert(path.clone(), keep);
-                    self.clean.insert(path.clone(), Change::new(local, data));
+                    let mut preimage = Change::new(local, data);
+                    preimage.pin(local.oid);
+                    self.clean.insert(path.clone(), preimage);
                     conflicts.insert(path.clone(), [Some(base), None, Some(local)]);
                     continue;
                 }
@@ -1168,23 +1262,22 @@ impl Checkout {
                         ));
                     }
                     let base_data = expected.as_ref().map_or(&[][..], |exp| exp.data.as_slice());
-                    let is_binary = [base_data, &change.data, &data]
+                    let chosen_data = change.resolve(&mut reader, &self.images)?;
+                    let is_binary = [base_data, &chosen_data, &data]
                         .iter()
                         .any(|bytes| bytes.iter().take(8000).any(|&b| b == 0));
                     if is_binary {
-                        loaded = loaded.saturating_add(data.len());
-                        if loaded > DATA_LIMIT {
-                            return Err(WorkflowError::Limit("checkout bytes").into());
-                        }
                         // Record stages 1/2/3 without corrupting binary content;
                         // worktree keeps target's binary bytes (matching C Git).
                         conflicts.insert(path.clone(), [base_opt, Some(change.leaf), Some(local)]);
-                        self.clean.insert(path.clone(), Change::new(local, data));
+                        let mut preimage = Change::new(local, data);
+                        preimage.pin(local.oid);
+                        self.clean.insert(path.clone(), preimage);
                         continue;
                     }
                     let merged = rgit_kernel::merge::merge_file(
                         base_data,
-                        &change.data,
+                        &chosen_data,
                         &data,
                         &rgit_kernel::merge::FileOptions {
                             style: conflict_style,
@@ -1194,17 +1287,14 @@ impl Checkout {
                         },
                     )
                     .map_err(|_| WorkflowError::Limit("three-way line merge work"))?;
-                    loaded = loaded
-                        .saturating_add(data.len())
-                        .saturating_add(merged.output.len());
-                    if loaded > DATA_LIMIT {
-                        return Err(WorkflowError::Limit("checkout bytes").into());
-                    }
                     if merged.conflicts > 0 {
                         conflicts.insert(path.clone(), [base_opt, Some(change.leaf), Some(local)]);
                     }
-                    self.clean.insert(path.clone(), Change::new(local, data));
+                    let mut preimage = Change::new(local, data);
+                    preimage.pin(local.oid);
+                    self.clean.insert(path.clone(), preimage);
                     change.data = merged.output;
+                    change.spool(repo, &mut self.images)?;
                     // Journal the physical worktree result separately from the
                     // destination blob, which remains in the index for clean merges.
                     change.smudged = true;
@@ -1224,12 +1314,12 @@ impl Checkout {
             if stages[2].is_some()
                 && let Some(local) = self.clean.get(path)
             {
-                installs.install(
-                    &repo.common,
-                    repo.hash(),
-                    crate::ObjectKind::Blob,
-                    &local.data,
-                )?;
+                let (image, data) = super::apply::image_at(wt, path, repo.hash(), false)?
+                    .ok_or_else(|| WorkflowError::ChangedPath(path.clone()))?;
+                if image.oid != local.leaf.oid {
+                    return Err(WorkflowError::ChangedPath(path.clone()).into());
+                }
+                installs.install(&repo.common, repo.hash(), crate::ObjectKind::Blob, &data)?;
             }
         }
         Ok(conflicts)
@@ -1245,6 +1335,7 @@ impl Checkout {
         require_clean: bool,
         objects: CheckoutObjects<'_>,
         before_recovery: Option<&Tree>,
+        images: Images,
         convert: bool,
         mode: CheckoutMode,
     ) -> Result<Self, Error> {
@@ -1314,6 +1405,8 @@ impl Checkout {
             check_attribute_config(repo)?;
         }
         let mut plan = Self {
+            db: db.checkout_reader(),
+            images,
             write: BTreeMap::new(),
             remove: BTreeSet::new(),
             case_moves: BTreeSet::new(),
@@ -1389,51 +1482,26 @@ impl Checkout {
             ]
             .into_iter()
             .flatten()
-            .filter(|leaf| blobs.is_none_or(|blobs| !blobs.contains_key(&leaf.oid)))
+            .filter(|leaf| {
+                !plan.images.contains(leaf.oid)
+                    && blobs.is_none_or(|blobs| !blobs.contains_key(&leaf.oid))
+            })
             .map(|leaf| leaf.oid)
         }))
         .map_err(super::branch::boxed)?;
-        let mut loaded = 0usize;
-        let mut reader = ReadSession::new(db);
-        let mut sync = BTreeSet::new();
+
+        // Plan names and modes first. A regular preimage or destination
+        // needs only a physical identity and length for obstruction checks.
         for path in paths {
             if let Some(&leaf) = target.get(path) {
-                let change = if let Some(data) = blobs.and_then(|blobs| blobs.get(&leaf.oid)) {
-                    loaded = loaded.saturating_add(data.len());
-                    if loaded > DATA_LIMIT {
-                        return Err(WorkflowError::Limit("checkout bytes").into());
-                    }
-                    Change::new(leaf, data.clone())
-                } else {
-                    let (object, loose) = reader.read_with_origin(leaf.oid).map_err(boxed)?;
-                    let change = checked_content(object, leaf, &mut loaded)?;
-                    if loose {
-                        sync.insert(leaf.oid);
-                    }
-                    change
-                };
-                plan.write.insert(path.clone(), change);
+                plan.write
+                    .insert(path.clone(), Change::new(leaf, Vec::new()));
+            } else if source.contains_key(path) {
+                plan.remove.insert(path.clone());
             }
-            if let Some(&leaf) = source.get(path) {
-                if !target.contains_key(path) {
-                    plan.remove.insert(path.clone());
-                }
-                if require_clean {
-                    let expected = if let Some(data) = blobs.and_then(|blobs| blobs.get(&leaf.oid))
-                    {
-                        Change::new(leaf, data.clone())
-                    } else {
-                        content(&mut reader, leaf, &mut loaded)?
-                    };
-                    plan.clean.insert(path.clone(), expected);
-                }
-            }
-        }
-        drop(reader);
-        repo.sync_checkout_objects(sync)?;
-        if !repo.store.settings().symlinks {
-            for change in plan.write.values_mut().chain(plan.clean.values_mut()) {
-                change.emulate_link = change.leaf.mode == 0o120000;
+            if require_clean && let Some(&leaf) = source.get(path) {
+                plan.clean
+                    .insert(path.clone(), Change::new(leaf, Vec::new()));
             }
         }
         if let Some(before) = before_recovery {
@@ -1444,59 +1512,7 @@ impl Checkout {
                     .cloned(),
             );
         }
-        if let Some(wt) = wt {
-            for (path, expected) in &mut plan.clean {
-                if let Some(rule) = input_rules.get(path.as_slice()) {
-                    prepare_clean(repo, wt, rule, path, expected)?;
-                }
-            }
-        }
-        // A linked worktree has no existing worktree handle at planning time.
-        // Its output rules still come from the target tree and info/attributes.
-        if !output_rules.is_empty() {
-            // Project encoding and newlines before handing any bytes to a
-            // smudge driver, including the delayed process-filter path.
-            let mut requests = Vec::new();
-            for (path, change) in &mut plan.write {
-                let Some(rule) = output_rules.get(path.as_slice()) else {
-                    continue;
-                };
-                if rule.builtin.active() {
-                    let original = std::mem::take(&mut change.data);
-                    let input_len = original.len();
-                    change.data = rule.builtin.checkout(original)?;
-                    loaded = loaded.saturating_add(change.data.len().saturating_sub(input_len));
-                    if loaded > DATA_LIMIT {
-                        return Err(WorkflowError::Limit("checkout bytes").into());
-                    }
-                    // Same-length projections can still change bytes.
-                    change.smudged = true;
-                }
-                if let Some(Attribute::Value(driver)) = &rule.filter {
-                    requests.push(Smudge {
-                        path,
-                        driver: driver.clone(),
-                        input: &change.data,
-                        retry_input: rule.builtin.checkout_bom(),
-                    });
-                }
-            }
-            let output = filter::smudge_batch(&repo.store, requests, DATA_LIMIT - loaded)?
-                .into_iter()
-                .map(|(path, data)| (path.to_vec(), data))
-                .collect::<Vec<_>>();
-            for (path, data) in output {
-                let change = plan
-                    .write
-                    .get_mut(&path)
-                    .ok_or(Error::UnsupportedCapability(
-                        "filter returned an unplanned checkout path",
-                    ))?;
-                change.smudged |= change.data != data;
-                change.data = data;
-            }
-        }
-        if let Some(wt) = wt
+        let must_match = if let Some(wt) = wt
             && mode != CheckoutMode::FreshClone
         {
             plan.observe(
@@ -1507,9 +1523,141 @@ impl Checkout {
                 matches!(mode, CheckoutMode::Merge | CheckoutMode::FastForward)
                     && require_clean
                     && repo.store.settings().ignore_case,
-            )?;
+            )?
+        } else {
+            BTreeSet::new()
+        };
+        let mut reader = ReadSession::new(db);
+        let mut sync = BTreeSet::new();
+        for (path, expected) in &mut plan.clean {
+            let leaf = expected.leaf;
+            let oid = if plan.images.contains(leaf.oid) {
+                expected.data = plan.images.read(leaf.oid)?;
+                leaf.oid
+            } else if let Some(data) = blobs.map(|map| map.load(leaf.oid)).transpose()?.flatten() {
+                expected.data = data;
+                leaf.oid
+            } else if leaf.mode != 0o120000
+                && !input_rules
+                    .get(path.as_slice())
+                    .is_some_and(ConversionRule::active)
+            {
+                let mut count = Count(0);
+                reader.checkout_blob(leaf.oid, &mut count).map_err(boxed)?;
+                expected.clean_worktree =
+                    Some((reader.replacement_oid(leaf.oid).map_err(boxed)?, count.0));
+                continue;
+            } else {
+                *expected = content(&mut reader, leaf)?;
+                reader.replacement_oid(leaf.oid).map_err(boxed)?
+            };
+            expected.emulate_link = leaf.mode == 0o120000 && !repo.store.settings().symlinks;
+            if let (Some(wt), Some(rule)) = (wt, input_rules.get(path.as_slice())) {
+                prepare_clean(repo, wt, rule, path, expected)?;
+            }
+            expected.pin(oid);
+        }
+        if let Some(wt) = wt
+            && mode != CheckoutMode::FreshClone
+        {
             plan.confirm(wt)?;
         }
+        let mut sizes = BTreeMap::new();
+        for (path, change) in &mut plan.write {
+            let leaf = change.leaf;
+            let rule = output_rules.get(path.as_slice());
+            let provided = blobs.map(|map| map.load(leaf.oid)).transpose()?.flatten();
+            if !convert && plan.images.contains(leaf.oid) {
+                change.data = plan.images.read(leaf.oid)?;
+                change.emulate_link = leaf.mode == 0o120000 && !repo.store.settings().symlinks;
+                change.defer(leaf.oid);
+            } else if let Some(data) = provided {
+                change.data = data;
+                change.emulate_link = leaf.mode == 0o120000 && !repo.store.settings().symlinks;
+            } else if leaf.mode == 0o120000 || rule.is_some_and(ConversionRule::active) {
+                let (object, loose) = reader.read_with_origin(leaf.oid).map_err(boxed)?;
+                *change = checked_content(object, leaf)?;
+                change.emulate_link = leaf.mode == 0o120000 && !repo.store.settings().symlinks;
+                if loose {
+                    sync.insert(leaf.oid);
+                }
+            } else {
+                let size = match sizes.entry(leaf.oid) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let mut count = Count(0);
+                        if reader.checkout_blob(leaf.oid, &mut count).map_err(boxed)? {
+                            sync.insert(leaf.oid);
+                        }
+                        *entry.insert(count.0)
+                    }
+                };
+                change.deferred = true;
+                change.clean_worktree =
+                    Some((reader.replacement_oid(leaf.oid).map_err(boxed)?, size));
+            }
+            if !change.deferred
+                && let Some(rule) = rule
+                && rule.builtin.active()
+            {
+                change.data = rule.builtin.checkout(std::mem::take(&mut change.data))?;
+                change.smudged = true;
+            }
+            if mode != CheckoutMode::FreshClone && !change.deferred && !change.is_symlink() {
+                change.spool(repo, &mut plan.images)?;
+            }
+        }
+        // Keep process-filter delay support across paths, with a bounded
+        // input batch and immediate spooling of each completed response.
+        let mut filtered = output_rules
+            .iter()
+            .filter_map(|(&path, rule)| {
+                if let Some(Attribute::Value(driver)) = &rule.filter {
+                    Some((path, driver, rule.builtin.checkout_bom()))
+                } else {
+                    None
+                }
+            })
+            .peekable();
+        while filtered.peek().is_some() {
+            let mut inputs = Vec::new();
+            let mut total = 0;
+            for (path, driver, retry) in filtered.by_ref().take(256) {
+                let data = plan.write[path].resolve(&mut reader, &plan.images)?;
+                total += data.len();
+                inputs.push((path, driver, retry, data));
+                if total >= 4 * 1024 * 1024 {
+                    break;
+                }
+            }
+            let requests = inputs.iter().map(|(path, driver, retry, data)| Smudge {
+                path,
+                driver: (*driver).clone(),
+                input: data,
+                retry_input: retry,
+            });
+            filter::smudge_each(&repo.store, requests, |path, data| {
+                let change = plan
+                    .write
+                    .get_mut(path)
+                    .ok_or(WorkflowError::Malformed("unplanned smudge path"))?;
+                change.smudged |= change.resolve(&mut reader, &plan.images)? != data;
+                change.data = data;
+                if mode != CheckoutMode::FreshClone {
+                    change.spool(repo, &mut plan.images)?;
+                }
+                Ok(())
+            })?;
+        }
+        if let Some(wt) = wt {
+            for path in must_match {
+                if !matches_content(wt, &path, &plan.write[&path], plan.trust_mode)? {
+                    return Err(WorkflowError::ChangedPath(path).into());
+                }
+            }
+        }
+        drop(reader);
+        repo.sync_checkout_objects(sync)?;
         Ok(plan)
     }
 
@@ -1581,7 +1729,7 @@ impl Checkout {
                 }
             }
         }
-        let mut loaded = 0usize;
+
         let mut reader = ReadSession::new(db);
         let mut retained = 0;
         let mut verified = BTreeMap::new();
@@ -1610,17 +1758,13 @@ impl Checkout {
                 );
             }
             if plain && let Some(&size) = verified.get(&leaf.oid) {
-                loaded = loaded.saturating_add(size);
-                if loaded > DATA_LIMIT {
-                    return Err(WorkflowError::Limit("checkout payloads").into());
-                }
                 let mut expected = Change::new(leaf, Vec::new());
                 expected.clean_worktree = Some((leaf.oid, size as u64));
                 self.clean.insert(path.clone(), expected);
                 continue;
             }
-            let mut expected = content(&mut reader, leaf, &mut loaded)?;
-            if plain {
+            let mut expected = content(&mut reader, leaf)?;
+            if plain && reader.replacement_oid(leaf.oid).map_err(boxed)? == leaf.oid {
                 verified.insert(leaf.oid, expected.data.len());
             }
             expected.emulate_link =
@@ -1635,9 +1779,10 @@ impl Checkout {
                 if expected.clean_worktree.is_some()
                     || retained + expected.data.len() > 4 * 1024 * 1024
                 {
-                    expected
-                        .clean_worktree
-                        .get_or_insert((expected.leaf.oid, expected.data.len() as u64));
+                    expected.clean_worktree.get_or_insert((
+                        reader.replacement_oid(leaf.oid).map_err(boxed)?,
+                        expected.data.len() as u64,
+                    ));
                     expected.data = Vec::new();
                 } else {
                     retained += expected.data.len();
@@ -1653,15 +1798,113 @@ impl Checkout {
         self.filter_attributes
     }
 
-    pub(super) fn smudged(&self, path: &[u8]) -> Option<&[u8]> {
-        let change = self.write.get(path)?;
-        change.smudged.then_some(&change.data)
+    pub(super) fn smudged(&self, path: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        self.write
+            .get(path)
+            .filter(|c| c.smudged)
+            .map(|change| change.resolve(&mut ReadSession::new(&self.db), &self.images))
+            .transpose()
     }
 
-    pub(super) fn projected_files(&self) -> impl Iterator<Item = (&[u8], Leaf, &[u8])> {
+    /// Only refresh entries for which the installed, unconverted bytes
+    /// still hash to the stage-zero object. Never bless a racing edit.
+    /// Preserve extension-bearing and noncanonical images byte for byte.
+    pub(super) fn refreshed_index(
+        &self,
+        repo: &LocalRepository,
+        bytes: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if self.write.is_empty() {
+            return Ok(None);
+        }
+        let Ok(mut index) = index::decode(bytes, repo.hash()) else {
+            return Ok(None);
+        };
+        if !index.extensions.is_empty() {
+            return Ok(None);
+        }
+        let wt = repo.workdir()?;
+        let mut changed = false;
+        for row in &mut index.entries {
+            if row.stage != 0 || row.skip_worktree {
+                continue;
+            }
+            let Some(change) = self.write.get(row.path) else {
+                continue;
+            };
+            if change.smudged
+                || change.leaf.mode == 0o120000
+                || change.leaf.mode != row.stat[6]
+                || change.clean_worktree.map(|(id, _)| id) != Some(row.oid)
+            {
+                continue;
+            }
+            let Some(meta) = wt.lstat(row.path)? else {
+                continue;
+            };
+            if !matches_content(wt, row.path, change, true)? || wt.lstat(row.path)? != Some(meta) {
+                continue;
+            }
+            let stat = super::index::stat_of_meta(&meta);
+            row.stat = [
+                stat.ctime.secs,
+                stat.ctime.nsecs,
+                stat.mtime.secs,
+                stat.mtime.nsecs,
+                stat.dev,
+                stat.ino,
+                change.leaf.mode,
+                stat.uid,
+                stat.gid,
+                stat.size,
+            ];
+            changed = true;
+        }
+        if !changed {
+            return Ok(None);
+        }
+        let mut body = index::encode_body(&index.entries, index.version, repo.hash())?;
+        body.extend_from_slice(crate::inspection::hash_bytes(repo.hash(), &body)?.as_slice());
+        Ok(Some(body))
+    }
+
+    /// The journal pins exact pre/post index bytes across every crash cut.
+    /// After clearing it, a stat-only refresh can race another writer. An
+    /// unsuccessful refresh must leave that writer's index untouched.
+    pub(super) fn refresh_published(
+        &self,
+        repo: &LocalRepository,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        if let Some(refreshed) = self.refreshed_index(repo, bytes)? {
+            let mut lock = super::LockFile::acquire_at(&repo.git, b"index")?;
+            if read(&repo.git, b"index", INDEX_LIMIT)?.as_deref() == Some(bytes) {
+                lock.write_all(&refreshed)?;
+                lock.commit()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn projected_files(&self) -> impl Iterator<Item = (&[u8], Leaf, u64)> {
         self.write
             .iter()
-            .map(|(path, change)| (path.as_slice(), change.leaf, change.data.as_slice()))
+            .map(|(path, change)| (path.as_slice(), change.leaf, change.len()))
+    }
+
+    pub(super) fn visit_files(
+        &self,
+        mut visit: impl FnMut(&[u8], Leaf, Vec<u8>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut reader = ReadSession::new(&self.db);
+        for (path, change) in &self.write {
+            visit(
+                path,
+                change.leaf,
+                change.resolve(&mut reader, &self.images)?,
+            )?;
+        }
+        Ok(())
     }
 
     fn observe(
@@ -1671,7 +1914,10 @@ impl Checkout {
         require_clean: bool,
         overwrite_ignored: Option<&LocalRepository>,
         allow_case_moves: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<BTreeSet<Vec<u8>>, Error> {
+        // A retry can encounter a path already at its destination. Record
+        // these exceptions and verify their projected content during preflight.
+        let mut must_match = BTreeSet::new();
         let mut removed = BTreeMap::new();
         let mut listings = BTreeMap::<Vec<u8>, BTreeSet<Vec<u8>>>::new();
         let mut metadata = None;
@@ -1717,16 +1963,11 @@ impl Checkout {
                     }
                     Some(Kind::File { .. } | Kind::Symlink)
                         if self.remove.contains(parent)
-                            || (self.remove.contains(&path)
-                                && self
-                                    .write
-                                    .get(parent)
-                                    .map(|change| {
-                                        matches_content(wt, parent, change, self.trust_mode)
-                                    })
-                                    .transpose()?
-                                    .unwrap_or(false)) =>
+                            || (self.remove.contains(&path) && self.write.contains_key(parent)) =>
                     {
+                        if !self.remove.contains(parent) {
+                            must_match.insert(parent.to_vec());
+                        }
                         blocked = true;
                         break;
                     }
@@ -1799,17 +2040,15 @@ impl Checkout {
                 Some(Kind::File { .. } | Kind::Symlink)
                     if overwrite_ignored.is_none()
                         && !require_clean
-                        && self
-                            .write
-                            .get(&path)
-                            .map(|change| matches_content(wt, &path, change, self.trust_mode))
-                            .transpose()?
-                            .unwrap_or(false) => {}
+                        && self.write.contains_key(&path) =>
+                {
+                    must_match.insert(path);
+                }
                 None => {}
                 _ => return Err(WorkflowError::ChangedPath(path).into()),
             }
         }
-        Ok(())
+        Ok(must_match)
     }
 
     fn collect_obsolete_dirs(&mut self, wt: &Anchor, start: &[u8]) -> Result<(), Error> {
@@ -2065,6 +2304,7 @@ impl Checkout {
         donors: Option<&Donors>,
     ) -> Result<(), Error> {
         let mut created = BTreeMap::new();
+        let mut reader = ReadSession::new(&self.db);
         for (path, change) in files {
             failpoint("checkout.before-leaf")?;
             let (parent, leaf) = publication_parent(wt, path, &self.observed, &mut created)?;
@@ -2077,11 +2317,30 @@ impl Checkout {
                 .filter(|meta| meta.kind != Kind::Dir && !self.case_moves.contains(path));
             require_identity(parent, leaf, expected)?;
             self.confirm_leaf(path, parent, leaf)?;
+            let buffered;
+            let mut stream = None;
+            let change = if !change.deferred {
+                change
+            } else if donors.is_some_and(Donors::has_donor)
+                || change
+                    .clean_worktree
+                    .is_some_and(|(id, _)| self.images.contains(id))
+            {
+                buffered = Change {
+                    emulate_link: change.emulate_link,
+                    ..Change::new(change.leaf, change.resolve(&mut reader, &self.images)?)
+                };
+                &buffered
+            } else {
+                stream = Some(&mut reader);
+                change
+            };
             if let Some(donor) = publish_file(
                 parent,
                 leaf,
                 change,
                 expected,
+                stream,
                 donors.map(|d| (d, path.as_slice())),
                 None,
             )? && let Some(donors) = donors
@@ -2160,6 +2419,12 @@ impl CheckoutAttributes {
 pub(super) struct ConversionRule {
     pub(super) builtin: Conversion,
     pub(super) filter: Option<Attribute>,
+}
+
+impl ConversionRule {
+    fn active(&self) -> bool {
+        self.builtin.active() || matches!(self.filter, Some(Attribute::Value(_)))
+    }
 }
 
 pub(super) struct Projection {
@@ -2283,9 +2548,9 @@ fn checkout_attributes(
         if leaf.mode == 0o120000 {
             return Err(Error::UnsupportedCapability("symbolic link attributes"));
         }
-        let data = match blobs.and_then(|blobs| blobs.get(&leaf.oid)) {
-            Some(data) => data.clone(),
-            None => content(&mut reader, *leaf, &mut 0)?.data,
+        let data = match blobs.map(|map| map.load(leaf.oid)).transpose()?.flatten() {
+            Some(data) => data,
+            None => content(&mut reader, *leaf)?.data,
         };
         if data.len() > limit {
             return Err(WorkflowError::Limit("attributes").into());
@@ -2416,9 +2681,9 @@ fn prepare_clean(
     }
     let mut input = Vec::new();
     Read::by_ref(&mut file)
-        .take(DATA_LIMIT as u64 + 1)
+        .take(filter::OUTPUT_LIMIT as u64 + 1)
         .read_to_end(&mut input)?;
-    if input.len() > DATA_LIMIT {
+    if input.len() > filter::OUTPUT_LIMIT {
         return Err(WorkflowError::Limit("clean comparison bytes").into());
     }
     if wt.lstat(path)? != Some(opened) {
@@ -2440,20 +2705,12 @@ fn prepare_clean(
     Ok(())
 }
 
-fn content(
-    db: &mut ReadSession<&ObjectDatabase>,
-    leaf: Leaf,
-    loaded: &mut usize,
-) -> Result<Change, Error> {
+fn content(db: &mut ReadSession<&ObjectDatabase>, leaf: Leaf) -> Result<Change, Error> {
     let object = db.read(leaf.oid).map_err(boxed)?;
-    checked_content(object, leaf, loaded)
+    checked_content(object, leaf)
 }
 
-fn checked_content(
-    object: crate::store::odb::Object,
-    leaf: Leaf,
-    loaded: &mut usize,
-) -> Result<Change, Error> {
+fn checked_content(object: crate::store::odb::Object, leaf: Leaf) -> Result<Change, Error> {
     if object.kind != ObjectKind::Blob {
         return Err(WorkflowError::Malformed("checkout blob type").into());
     }
@@ -2462,10 +2719,7 @@ fn checked_content(
     {
         return Err(Error::UnsupportedCapability("symbolic link payload"));
     }
-    *loaded = loaded.saturating_add(object.data.len());
-    if *loaded > DATA_LIMIT {
-        return Err(WorkflowError::Limit("checkout payloads").into());
-    }
+
     Ok(Change::new(leaf, object.data))
 }
 
@@ -2505,7 +2759,7 @@ pub(super) fn check_content(
     reader: &mut ReadSession<&ObjectDatabase>,
     trust_mode: bool,
 ) -> Result<bool, Error> {
-    matches_content(wt, path, &content(reader, leaf, &mut 0)?, trust_mode)
+    matches_content(wt, path, &content(reader, leaf)?, trust_mode)
 }
 
 fn matches_content(
@@ -2557,27 +2811,32 @@ fn matches_regular(
     if let Some((id, len)) = expected.clean_worktree {
         let size =
             usize::try_from(len).map_err(|_| WorkflowError::Limit("clean comparison bytes"))?;
-        let mut digest = crate::store::loose::Checksum::new(id.kind());
-        digest.update(
-            &rgit_kernel::oid::ObjectHeader {
-                kind: ObjectKind::Blob,
-                size,
-            }
-            .encode()?,
-        );
-        let mut input = file.take(len + 1);
-        let mut buffer = vec![0; size.clamp(1, 64 * 1024)];
-        loop {
-            let count = input.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            digest.update(&buffer[..count]);
-        }
-        Ok(input.limit() == 1 && digest.finish()? == id)
+        Ok(hash_file(file, id.kind(), size)? == Some(id))
     } else {
         file_matches(file, &expected.data)
     }
+}
+
+pub(super) fn hash_file(file: File, hash: HashKind, size: usize) -> Result<Option<Oid>, Error> {
+    let len = size as u64;
+    let mut digest = crate::store::loose::Checksum::new(hash);
+    digest.update(
+        &rgit_kernel::oid::ObjectHeader {
+            kind: ObjectKind::Blob,
+            size,
+        }
+        .encode()?,
+    );
+    let mut input = file.take(len + 1);
+    let mut buffer = vec![0; size.clamp(1, 64 * 1024)];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok((input.limit() == 1).then(|| digest.finish()).transpose()?)
 }
 
 fn file_matches(file: File, expected: &[u8]) -> Result<bool, Error> {
@@ -2609,6 +2868,7 @@ pub(super) fn replace_regular(
         &Change::new(Leaf { mode, oid }, data),
         Some(observed),
         None,
+        None,
         Some(previous),
     )
     .map(|_| ())
@@ -2621,6 +2881,7 @@ fn publish_file(
     leaf: &[u8],
     change: &Change,
     expected: Option<Meta>,
+    stream: Option<&mut ReadSession<&ObjectDatabase>>,
     clone: Option<(&Donors, &[u8])>,
     previous: Option<&[u8]>,
 ) -> Result<Option<DonorFile>, Error> {
@@ -2630,7 +2891,7 @@ fn publish_file(
         parent.symlink(&change.data, temp)?;
         None
     } else {
-        write_file(parent, temp, change, clone, Publication::Temporary)?
+        write_file(parent, temp, change, clone, Publication::Temporary(stream))?
     };
     let result = (|| {
         require_identity(parent, leaf, expected)?;
@@ -2653,8 +2914,8 @@ fn publish_file(
     result.map(|()| cloned)
 }
 
-enum Publication {
-    Temporary,
+enum Publication<'a, 'db> {
+    Temporary(Option<&'a mut ReadSession<&'db ObjectDatabase>>),
     PrivateClone,
 }
 
@@ -2663,7 +2924,7 @@ fn write_file(
     name: &[u8],
     change: &Change,
     clone: Option<(&Donors, &[u8])>,
-    publication: Publication,
+    publication: Publication<'_, '_>,
 ) -> Result<Option<DonorFile>, Error> {
     let sync = !matches!(publication, Publication::PrivateClone);
     if let Some((donors, path)) = clone
@@ -2683,7 +2944,13 @@ fn write_file(
         return Ok(None);
     }
     let result = (|| {
-        file.write_all(&change.data)?;
+        if let Publication::Temporary(Some(reader)) = publication {
+            reader
+                .checkout_blob(change.leaf.oid, &mut file)
+                .map_err(boxed)?;
+        } else {
+            file.write_all(&change.data)?;
+        }
         Ok(file.sync_all()?)
     })();
     if result.is_err() {

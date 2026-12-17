@@ -721,3 +721,224 @@ fn ergonomic_write_journals_recover_in_all_layouts() -> Result {
     }
     Ok(())
 }
+
+/// Real processes isolate peak RSS and exercise the on-disk recovery protocol.
+/// Run explicitly because this writes several GiB across the two implementations.
+#[cfg(unix)]
+#[test]
+#[ignore = "large checkout, recovery and merge RSS gate"]
+fn streaming_checkout_and_merge_above_512_mib() -> Result {
+    let dir = init("sha256", "files")?;
+    let root = dir.path();
+    let measured = |args: &[&str], expected: i32, interrupt: bool| -> Result {
+        let output = Command::new("python3")
+            .current_dir(root)
+            .args([
+                "-c",
+                r#"
+import os, resource, signal, subprocess, sys
+if sys.argv[1] == "interrupt":
+    os.environ["RGIT_FAILPOINT"] = "checkout.after-leaf"
+result = subprocess.run(sys.argv[2:])
+rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+print(rss if sys.platform == 'darwin' else rss * 1024)
+if sys.argv[1] == "interrupt":
+    assert result.returncode == -signal.SIGABRT, result
+else:
+    sys.exit(result.returncode)
+"#,
+            ])
+            .arg(if interrupt { "interrupt" } else { "normal" })
+            .arg(env!("CARGO_BIN_EXE_rgit"))
+            .args(args)
+            .output()?;
+        assert_eq!(output.status.code(), Some(expected), "{args:?} {output:?}");
+        let rss: u64 = std::str::from_utf8(&output.stdout)?
+            .lines()
+            .next_back()
+            .ok_or("missing RSS")?
+            .parse()?;
+        eprintln!("{args:?} interrupt={interrupt} exit={expected} peak RSS {rss} bytes");
+        assert!(rss > 0 && rss < 384 * 1024 * 1024, "{args:?}: {rss}");
+        Ok(())
+    };
+    fs::write(root.join("conflict"), b"base\n")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "base"])?;
+    git(root, &["switch", "-qc", "bulk"])?;
+    let mut bytes = vec![0u8; 8 * 1024 * 1024];
+    for i in 0..65 {
+        bytes[0] = i;
+        fs::write(root.join(format!("file-{i:02}")), &bytes)?;
+    }
+    fs::write(root.join("conflict"), b"theirs\n")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "bulk"])?;
+    let index = || git(root, &["ls-files", "--stage", "-z"]).map(|out| out.stdout);
+    let bulk = index()?;
+    git(root, &["switch", "-q", "main"])?;
+    measured(&["switch", "bulk"], 0, false)?;
+    assert_eq!(index()?, bulk);
+    let args = ["checkout", "main"];
+    #[cfg(debug_assertions)]
+    {
+        measured(&args, 0, true)?;
+        assert_eq!(index()?, bulk);
+        clear_fixture_locks(root)?;
+        fs::write(root.join(".git/index.lock"), b"foreign")?;
+        measured(&args, 128, false)?;
+        assert_eq!(fs::read(root.join(".git/index.lock"))?, b"foreign");
+        fs::remove_file(root.join(".git/index.lock"))?;
+    }
+    measured(&args, 0, false)?;
+    assert!(!root.join(".git/checkout-projection.rgit").exists());
+    assert_eq!(git(root, &["branch", "--show-current"])?.stdout, b"main\n");
+    assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
+    fs::write(root.join("conflict"), b"ours\n")?;
+    git(root, &["commit", "-qam", "ours"])?;
+    git(root, &["-c", "pack.threads=2", "repack", "-adq"])?;
+    let merge = ["merge", "bulk"];
+    let reference = git_command(root).args(merge).output()?;
+    assert_eq!(reference.status.code(), Some(1));
+    let stages = index()?;
+    let markers = fs::read(root.join("conflict"))?;
+    git(root, &["merge", "--abort"])?;
+    measured(&merge, 1, false)?;
+    assert_eq!(index()?, stages);
+    assert_eq!(fs::read(root.join("conflict"))?, markers);
+    for i in 0..65 {
+        bytes[0] = i;
+        assert!(fs::read(root.join(format!("file-{i:02}")))? == bytes);
+    }
+    git(root, &["fsck", "--strict"])?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn streaming_projection_preserves_apfs_mapped_edits() -> Result {
+    let helper =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lifecycle_support/apfs_write_gate.py");
+    for phase in ["live", "final-unmap"] {
+        let dir = init("sha1", "files")?;
+        let root = dir.path();
+        seed(root)?;
+        git(root, &["switch", "topic"])?;
+        let index = fs::read(root.join(".git/index"))?;
+        let head = git(root, &["rev-parse", "HEAD"])?.stdout;
+        let mut command = Command::new("python3");
+        command.arg(&helper).arg(root).arg(phase);
+        for op in ["merge", "switch", "checkout"] {
+            command
+                .arg("::command::")
+                .arg(env!("CARGO_BIN_EXE_rgit"))
+                .arg("-C")
+                .arg(root)
+                .args([op, "main"]);
+        }
+        let output = command.output()?;
+        let log = std::str::from_utf8(&output.stdout)?;
+        assert!(
+            output.status.success() && log.contains("STATUS PASS APFS"),
+            "{output:?}"
+        );
+        let results: Vec<_> = log
+            .lines()
+            .filter_map(|l| l.strip_prefix("RESULT "))
+            .collect();
+        assert_eq!(results.len(), 3, "{log}");
+        assert!(
+            results
+                .iter()
+                .all(|r| r.starts_with("128 ") || r.starts_with("1 ")),
+            "{log}"
+        );
+        assert_eq!(fs::read(root.join(".git/index"))?, index);
+        assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, head);
+        assert_eq!(
+            fs::read(root.join("mapped"))?,
+            b"old content\n".iter().map(|b| b ^ 1).collect::<Vec<_>>()
+        );
+        eprintln!("APFS {phase} passed");
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn streamed_blob_is_authenticated_again_before_rename() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let dir = init(hash, "files")?;
+        let root = dir.path();
+        seed(root)?;
+        let loose = |revision: &str| -> Result<_> {
+            let output = git(root, &["rev-parse", revision])?;
+            let hex = std::str::from_utf8(&output.stdout)?.trim();
+            Ok(root.join(".git/objects").join(&hex[..2]).join(&hex[2..]))
+        };
+        let target = loose("topic:mapped")?;
+        let valid = fs::read(&target)?;
+        let wrong = fs::read(loose("main:gone")?)?;
+        let index = fs::read(root.join(".git/index"))?;
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgit"));
+        cmd.current_dir(root).args(["checkout", "topic"]);
+        let paused = lifecycle_support::crash::Paused::spawn(&mut cmd, "checkout.before-leaf")?;
+        fs::remove_file(&target)?;
+        fs::write(&target, wrong)?;
+        let result = paused.release()?;
+        assert_eq!(result.status.code(), Some(128), "{result:?}");
+        assert_eq!(fs::read(root.join("mapped"))?, b"new content\n");
+        assert_eq!(fs::read(root.join(".git/index"))?, index);
+        assert!(!fs::read_dir(root)?.flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".rgit-checkout-")
+        }));
+        fs::write(&target, valid)?;
+        run(root, &["checkout", "topic"])?;
+        assert_eq!(fs::read(root.join("mapped"))?, b"old content\n");
+        git(root, &["fsck", "--strict"])?;
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn streamed_private_checkout_rejects_corrupt_spooled_images() -> Result {
+    let dir = init("sha256", "files")?;
+    let root = dir.path();
+    fs::write(
+        root.join(".gitattributes"),
+        b"*.txt text eol=crlf filter=unset-driver\n",
+    )?;
+    let path = root.join("large.txt");
+    let mut original = vec![b'a'; 5 * 1024 * 1024];
+    original.extend_from_slice(b"\r\n");
+    fs::write(&path, &original)?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "base"])?;
+    git(root, &["branch", "topic"])?;
+    fs::write(&path, b"next\r\n")?;
+    git(root, &["commit", "-qam", "next"])?;
+    let before = fs::read(root.join(".git/index"))?;
+    let args = ["checkout", "topic"];
+    crash_ergonomic(root, &args, "checkout.journal-published")?;
+    clear_fixture_locks(root)?;
+    let journal = root.join(".git/checkout-projection.rgit");
+    let mut bytes = fs::read(&journal)?;
+    assert!(bytes.starts_with(b"rgit checkout v3\n"));
+    assert!(bytes.len() > original.len());
+    let end = bytes.len() - 1;
+    bytes[end] ^= 1;
+    fs::write(&journal, &bytes)?;
+    let result = support::rgit_subprocess(root, &args)?;
+    assert_eq!(result.status.code(), Some(128), "{result:?}");
+    assert_eq!(fs::read(root.join(".git/index"))?, before);
+    assert_eq!(fs::read(&path)?, b"next\r\n");
+    bytes[end] ^= 1;
+    fs::write(&journal, bytes)?;
+    run(root, &args)?;
+    assert!(fs::read(&path)? == original);
+    assert!(!journal.exists());
+    Ok(())
+}

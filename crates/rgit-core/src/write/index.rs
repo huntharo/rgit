@@ -3458,7 +3458,7 @@ fn stat_of(metadata: &fs::Metadata) -> Result<Stat, Error> {
 
 /// Stat data from descriptor [`Meta`] matching [`stat_of`] on every platform.
 #[cfg(unix)]
-fn stat_of_meta(meta: &Meta) -> Stat {
+pub(super) fn stat_of_meta(meta: &Meta) -> Stat {
     Stat {
         mtime: Time {
             secs: meta.mtime.0 as u32,
@@ -3477,7 +3477,7 @@ fn stat_of_meta(meta: &Meta) -> Stat {
 }
 
 #[cfg(not(unix))]
-fn stat_of_meta(meta: &Meta) -> Stat {
+pub(super) fn stat_of_meta(meta: &Meta) -> Stat {
     Stat {
         mtime: Time {
             secs: meta.mtime.0 as u32,

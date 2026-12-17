@@ -215,4 +215,144 @@ theorem crash_safety {tx : Transaction Oid} {s : State Oid}
       rw [visible]
       exact ⟨old, Or.inl rfl, own⟩
 
+namespace Checkout
+
+/-- Ordered path metadata for one worker. A removal has no blob. The
+prospective index includes all stages, even for paths with no physical edit. -/
+structure Edit (Oid : Type) where
+  path : List UInt8
+  blob : Option Oid
+  safe : Prop
+  unobstructed : Prop
+
+def Clear (plan : List (Edit Oid)) : Prop :=
+  ∀ e ∈ plan, e.safe ∧ e.unobstructed
+
+inductive Stage (Oid : Type) where
+  | planned
+  | refused
+  | ready (todo : List (Edit Oid))
+  | writing (current : Edit Oid) (rest : List (Edit Oid))
+
+/-- Metadata carries no bytes. Resolve one leaf, then release its payload
+before advancing. The count records completed worktree mutations. -/
+inductive Prefix (plan : List (Edit Oid)) : Stage Oid → Nat → Prop where
+  | metadata : Prefix plan .planned 0
+  | refuse : Prefix plan .planned 0 → ¬ Clear plan → Prefix plan .refused 0
+  | check : Prefix plan .planned 0 → Clear plan → Prefix plan (.ready plan) 0
+  | resolve : Prefix plan (.ready (e :: tail)) n → Prefix plan (.writing e tail) n
+  | install : Prefix plan (.writing e tail) n → Prefix plan (.ready tail) (n + 1)
+
+theorem preflight {plan : List (Edit Oid)} (blocked : ¬ Clear plan)
+    (cut : Prefix plan stage n) :
+    n = 0 ∧ (stage = .planned ∨ stage = .refused) := by
+  induction cut with
+  | metadata => exact ⟨rfl, Or.inl rfl⟩
+  | refuse => exact ⟨rfl, Or.inr rfl⟩
+  | check _ clear => exact (blocked clear).elim
+  | resolve _ ih | install _ ih => simp at ih
+
+def remaining : Stage Oid → Nat
+  | .ready todo => todo.length
+  | .writing _ tail => tail.length + 1
+  | _ => 0
+
+/-- Resolving the next blob does not count as completing a leaf. Only
+installation advances the cursor, including deletion and empty-file edits. -/
+theorem progress (cut : Prefix plan stage n)
+    (started : stage ≠ .planned) (accepted : stage ≠ .refused) :
+    n + remaining stage = plan.length := by
+  induction cut with
+  | metadata => exact (started rfl).elim
+  | refuse => exact (accepted rfl).elim
+  | check => simp [remaining]
+  | resolve _ ih => exact ih (by simp) (by simp)
+  | install _ ih =>
+    have prior := ih (by simp) (by simp)
+    simp only [remaining] at prior ⊢
+    omega
+
+inductive Name where
+  | index | head | mergeState
+
+/-- Each lock-and-rename has its own crash cut. The journal permits a
+complete new index alongside a complete old HEAD until replay. A recovery
+attempt uses the same ownership and CAS rules as the original publisher. -/
+structure Publication (plan : List (Edit Oid)) (tx : Name → Transaction Oid)
+    (name : Name) (s : State Oid) where
+  stage : Stage Oid
+  completed : Nat
+  projected : Prefix plan stage completed
+  checked : stage ≠ .planned
+  accepted : stage ≠ .refused
+  -- A merge journal may announce Applying before the first leaf.
+  order : (s.phase = .published ∨ s.phase = .synced) →
+    name ≠ .mergeState → stage = .ready []
+  durable : Oid → Prop
+  locks : Slot → Option Nat
+  oldSafe : ObjectsBeforeNames (tx name).edge durable (tx name).old.roots
+  run : Run (tx name) (initial (tx name) durable locks) s
+
+theorem checked_before_publication (pub : Publication plan tx name s) :
+    Clear plan := by
+  have gate : ∀ {stage n}, Prefix plan stage n →
+      stage ≠ .planned → stage ≠ .refused → Clear plan := by
+    intro stage n cut
+    induction cut with
+    | metadata | refuse => simp
+    | check _ clear => exact fun _ _ => clear
+    | resolve _ ih | install _ ih => exact fun _ _ => ih (by simp) (by simp)
+  exact gate pub.projected pub.checked pub.accepted
+
+theorem complete_before_index_or_head (pub : Publication plan tx name s)
+    (renamed : s.phase = .published ∨ s.phase = .synced)
+    (target : name ≠ .mergeState) : pub.completed = plan.length := by
+  have count := progress pub.projected pub.checked pub.accepted
+  rw [pub.order renamed target] at count
+  exact count
+
+theorem whole_durable_cut (pub : Publication plan tx name s)
+    (crash : Crash (tx name) s recovered) :
+    (recovered = (tx name).old ∨ recovered = (tx name).new) ∧
+    ObjectsBeforeNames (tx name).edge s.durable recovered.roots ∧
+    (Verified s.phase → (tx name).old.bytes = (tx name).expected) := by
+  have safe := crash_safety pub.oldSafe pub.run crash
+  exact ⟨safe.2.1, safe.1, cas_before_publish pub.oldSafe pub.run⟩
+
+theorem foreign_locks (pub : Publication plan tx name s)
+    (crash : Crash (tx name) s recovered) (event : LockUse)
+    (foreign : event.identity ≠ some ((tx name).token event.slot)) :
+    event ∉ s.used := by
+  intro used
+  exact foreign ((crash_safety pub.oldSafe pub.run crash).2.2 event used)
+
+/-- Even acquisition cannot displace a foreign owner. A changed foreign
+identity can only be an independent environment step, which does not
+advance publication, append a log, or perform cleanup. -/
+theorem no_displacement {id : Nat} (step : Step tx s t)
+    (held : s.lock slot = some id) (other : id ≠ tx.token slot) :
+    t.lock slot = some id ∨
+    ∃ replacement, replacement ≠ some (tx.token slot) ∧
+      t = { s with lock := setLock s slot replacement } := by
+  cases step with
+  | acquireHead _ _ vacant =>
+    cases slot <;> simp_all [setLock]
+  | acquireTarget _ vacant _ =>
+    cases slot <;> simp_all [setLock]
+  | publish _ owner =>
+    have own := owner.1
+    cases slot <;> simp_all [owns, setLock]
+  | @cleanup atSlot _ owner =>
+    by_cases same : slot = atSlot
+    · subst atSlot
+      simp_all [owns]
+    · exact Or.inl (by simp [setLock, same, held])
+  | @foreignLock atSlot replacement foreign =>
+    by_cases same : slot = atSlot
+    · subst atSlot
+      exact Or.inr ⟨replacement, foreign, rfl⟩
+    · exact Or.inl (by simp [setLock, same, held])
+  | _ => exact Or.inl held
+
+end Checkout
 end RgitSpec.WriteLifecycle
