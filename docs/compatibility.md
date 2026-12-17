@@ -150,6 +150,24 @@ it checks affected paths against the fetched tree. Unrelated attribute
 rules do not require running a driver.
 A projected file requiring unsupported conversion still blocks checkout.
 
+### Index reuse during add and commit (PWR-858)
+
+For a stage-zero index, `add` looks up paths in index order. A narrow
+replacement in a large v2 index can reuse unchanged records after validating
+the original image. It re-encodes racy rows whose size must be cleared,
+rebuilds the extension area and checksums the complete result. The original
+bytes remain intact until comparison under the index lock.
+
+On macOS a complete bulk directory enumeration can supply both names and
+stat observations. The [APFS generation checks](decisions/0010-apfs-mmap-detection.md)
+still apply. Tracked regular files with no conversion can be hashed in
+chunks below the configured packing threshold. This leaves the choice
+of loose or packed storage unchanged.
+
+For large batches, `commit` groups duplicate staged IDs during pack ordering
+and keeps the first index position for error reporting. It still checks each
+distinct blob and reconstructs tree IDs from staged entries.
+
 ### Staging and initial local push (PWR-851)
 
 When the index has a cache tree, `add` keeps directory IDs it can reproduce

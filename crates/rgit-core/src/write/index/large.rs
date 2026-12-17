@@ -24,12 +24,11 @@ fn digest(hash: crate::store::HashKind, size: usize) -> Result<Checksum, Error> 
 }
 
 pub(super) fn preflight(
-    wt: &Anchor,
+    mut file: fs::File,
     path: &[u8],
     before: Meta,
     hash: crate::store::HashKind,
 ) -> Result<(ObjectId, Stat, bool), Error> {
-    let mut file = open_regular(wt, path, before)?;
     let size =
         usize::try_from(before.len).map_err(|_| Error::UnsupportedCapability("large file size"))?;
     let mut digest = digest(hash, size)?;

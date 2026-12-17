@@ -677,8 +677,19 @@ pub(super) fn encode_index_with(
     entries: &[Entry<'_>],
     records: &[rgit_kernel::resolve_undo::Record],
 ) -> Result<Vec<u8>, Error> {
+    let mut body = encode_index_body(hash, requested, entries, records)?;
+    body.extend_from_slice(crate::inspection::hash_bytes(hash, &body)?.as_slice());
+    Ok(body)
+}
+
+pub(super) fn encode_index_body(
+    hash: HashKind,
+    requested: u8,
+    entries: &[Entry<'_>],
+    records: &[rgit_kernel::resolve_undo::Record],
+) -> Result<Vec<u8>, Error> {
     let extra = crate::inspection::resolve_undo_extension(records, hash)?;
-    let mut body = if requested == 4 {
+    let body = if requested == 4 {
         crate::inspection::encode_native_index_with_sparse(entries, requested, hash, false, &extra)?
     } else {
         let extended = entries
@@ -702,7 +713,6 @@ pub(super) fn encode_index_with(
         body.extend_from_slice(&extra);
         body
     };
-    body.extend_from_slice(crate::inspection::hash_bytes(hash, &body)?.as_slice());
     Ok(body)
 }
 

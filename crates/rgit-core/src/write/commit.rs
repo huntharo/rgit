@@ -303,26 +303,48 @@ impl Repository {
     fn plan_tree_from_entries<'a>(
         &self,
         anchors: &RefAnchors,
-        entries: impl Iterator<Item = crate::store::index::EntryRef<'a>> + Clone,
+        entries: impl Iterator<Item = crate::store::index::EntryRef<'a>>,
         staged_objects: &HashSet<ObjectId>,
         reuse: bool,
     ) -> Result<TreePlan, Error> {
         let hash = self.object_hash();
-        if entries.clone().any(|entry| entry.stage != 0) {
-            return Err(Error::UnmergedIndex);
-        }
         let count = entries.size_hint().0;
         let mut files = Vec::with_capacity(count);
-        let mut checked = HashSet::with_capacity(count);
         let mut blobs = Vec::with_capacity(count);
+        let mut invalid = None;
         for entry in entries {
-            check_index_entry(entry, hash)?;
-            if !staged_objects.contains(&entry.id) && checked.insert(entry.id) {
-                blobs.push((blobs.len(), entry.id));
+            // A later conflict still takes precedence over an unsupported row.
+            if entry.stage != 0 {
+                return Err(Error::UnmergedIndex);
+            }
+            if invalid.is_some() {
+                continue;
+            }
+            if let Err(error) = check_index_entry(entry, hash) {
+                invalid = Some(error);
+                continue;
+            }
+            if !staged_objects.contains(&entry.id) {
+                blobs.push((files.len(), entry.id));
             }
             files.push((entry.path, entry.mode, entry.id));
         }
-        drop(checked);
+        if let Some(error) = invalid {
+            return Err(error);
+        }
+        crate::store::count_work(|w| w.commit_blob_candidates += blobs.len());
+        // Large batches already need pack order. Fold duplicates into that
+        // sort, retaining the earliest index position for error precedence.
+        if blobs.len() >= 1024 && !super::object::failpoint_active() {
+            blobs.sort_unstable_by_key(|&(position, id)| (id, position));
+            blobs.dedup_by_key(|row| row.1);
+            if blobs.len() < 1024 {
+                blobs.sort_unstable_by_key(|row| row.0);
+            }
+        } else {
+            let mut checked = HashSet::with_capacity(blobs.len());
+            blobs.retain(|row| checked.insert(row.1));
+        }
         self.check_staged_blobs(anchors, &mut blobs, || {
             Self::plan_with_existing(hash, &files, reuse.then_some(anchors))
         })
@@ -344,7 +366,6 @@ impl Repository {
         let max_lanes = if blobs.len() < 1024 || super::object::failpoint_active() {
             1
         } else {
-            blobs.sort_unstable_by_key(|&(_, id)| id);
             let session = reader.session(common, self.object_hash())?;
             if blobs
                 .iter()
@@ -353,10 +374,8 @@ impl Repository {
                 .is_some()
             {
                 4
-            } else if blobs.len() >= 8192 {
-                blobs.len().div_ceil(4096).min(6)
             } else {
-                1
+                blobs.len().div_ceil(1024).clamp(2, 8)
             }
         };
         if max_lanes == 1 {

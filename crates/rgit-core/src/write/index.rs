@@ -364,6 +364,75 @@ struct Tracked {
     conflicted: bool,
 }
 
+/// Stage-zero entries already form a sorted, unique lookup table. Only
+/// conflicts and commit -a's additional parent paths need a merged table.
+enum TrackedIndex<'a> {
+    Direct(&'a [StoredEntry]),
+    Merged(Vec<(&'a [u8], Tracked)>),
+}
+
+impl<'a> TrackedIndex<'a> {
+    fn new(entries: &'a [StoredEntry], parent: &'a [crate::IndexEntry]) -> Self {
+        if parent.is_empty() && entries.iter().all(|entry| entry.stage == 0) {
+            return Self::Direct(entries);
+        }
+        let mut tracked = BTreeMap::<&[u8], Tracked>::new();
+        for (position, entry) in entries.iter().enumerate() {
+            let slot = tracked.entry(&entry.path).or_default();
+            if entry.stage == 0 {
+                slot.stage0 = Some(position);
+            } else {
+                slot.conflicted = true;
+            }
+        }
+        for row in parent {
+            tracked.entry(&row.path).or_default();
+        }
+        crate::store::count_work(|w| w.add_merged_rows += tracked.len());
+        Self::Merged(tracked.into_iter().collect())
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Direct(rows) => rows.len(),
+            Self::Merged(rows) => rows.len(),
+        }
+    }
+
+    fn at(&self, i: usize) -> (&'a [u8], Tracked) {
+        match self {
+            Self::Direct(rows) => (
+                &rows[i].path,
+                Tracked {
+                    stage0: Some(i),
+                    conflicted: false,
+                },
+            ),
+            Self::Merged(rows) => rows[i],
+        }
+    }
+
+    fn starting_at(&self, path: &[u8]) -> impl ExactSizeIterator<Item = (&'a [u8], Tracked)> + '_ {
+        let start = match self {
+            Self::Direct(rows) => rows.partition_point(|row| row.path.as_slice() < path),
+            Self::Merged(rows) => rows.partition_point(|row| row.0 < path),
+        };
+        (start..self.len()).map(|i| self.at(i))
+    }
+
+    fn get_key_value(&self, path: &[u8]) -> Option<(&'a [u8], Tracked)> {
+        self.starting_at(path).next().filter(|row| row.0 == path)
+    }
+
+    fn get(&self, path: &[u8]) -> Option<Tracked> {
+        self.get_key_value(path).map(|row| row.1)
+    }
+
+    fn contains_key(&self, path: &[u8]) -> bool {
+        self.get(path).is_some()
+    }
+}
+
 enum Change {
     Stage {
         mode: u32,
@@ -389,6 +458,7 @@ enum Change {
 pub(super) struct Prepared {
     pub(super) snapshot: Option<Vec<u8>>,
     policy_uses_snapshot: bool,
+    dirty_rows: Option<Vec<usize>>,
     pub(super) state: IndexState,
     /// Blobs to make durable before the index names them.
     pub(super) blobs: Vec<StagedBlob>,
@@ -705,7 +775,13 @@ impl Repository {
                         let snapshot = prepared.snapshot.as_deref();
                         let edits = if !prepared.policy_uses_snapshot && policy.keeps_plain_image()
                         {
-                            snapshot.and_then(|bytes| plain_index_edits(&prepared.state, bytes))
+                            snapshot.and_then(|bytes| {
+                                plain_index_edits(
+                                    &prepared.state,
+                                    bytes,
+                                    prepared.dirty_rows.as_deref()?,
+                                )
+                            })
                         } else {
                             None
                         };
@@ -800,9 +876,7 @@ impl Repository {
                         AddImage::Edits(edits) => {
                             // Only now may the compared snapshot become the output buffer.
                             let mut image = prepared.snapshot.take().ok_or_else(invalid_plan)?;
-                            for (offset, bytes) in edits {
-                                image[offset..offset + bytes.len()].copy_from_slice(&bytes);
-                            }
+                            edits.apply(&mut image);
                             image
                         }
                     };
@@ -895,21 +969,7 @@ impl Repository {
         // (or silently treated as absent).
         let (info_exclude, info_attributes) = read_info_metadata(anchors.common)?;
 
-        let mut tracked: BTreeMap<&[u8], Tracked> = BTreeMap::new();
-        for (position, entry) in state.entries.iter().enumerate() {
-            let slot = tracked.entry(&entry.path).or_default();
-            if entry.stage == 0 {
-                slot.stage0 = Some(position);
-            } else {
-                slot.conflicted = true;
-            }
-        }
-
-        for row in selection.parent {
-            // An absent index slot still counts as tracked for this invocation.
-            // A missing worktree file remains absent in the published index.
-            tracked.entry(&row.path).or_default();
-        }
+        let tracked = TrackedIndex::new(&state.entries, selection.parent);
         // Snapshot every metadata file a lookup can consult before use.
         let mut metadata = MetadataSnapshot::new(config.ignorecase, info_exclude, info_attributes);
         for path in pathspecs {
@@ -933,48 +993,25 @@ impl Repository {
             config.filemode,
             config.symlinks,
         )?;
-        let mut prescan =
-            || metadata.prescan(wt, pathspecs, &tracked, config.tracked_only, need_ignore);
-        #[cfg(not(target_os = "macos"))]
-        let listings = prescan()?;
         #[cfg(target_os = "macos")]
-        let (listings, preloaded) = if state.entries.len() >= 8192
+        let mut preloaded = (state.entries.len() >= PARALLEL_ADD_THRESHOLD
             && matches!(pathspecs, [root] if root.is_empty())
             && !config.tracked_only
             && !super::object::failpoint_active()
             && !config.intent_to_add
             && !config.renormalize
             && !config.resolved
-            && config.chmod.is_none()
-            && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 12)
-        {
-            // The two scans are independent. A generation observation
-            // cannot prove a directory listing complete, and a listing
-            // never substitutes for positive live write evidence.
-            let io = crate::fsx::current_io_scope();
-            std::thread::scope(|scope| {
-                let task = std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let _guard = crate::fsx::enter_io_scope(io);
-                    prescan()
-                })?;
-                let mut inspection =
-                    crate::status::apfs::Inspection::new(self, wt, anchors.git, state.modified);
-                inspection.preload(
-                    state
-                        .entries
-                        .iter()
-                        .filter(|entry| stat_policy.candidate(&stat_row(entry)))
-                        .map(|entry| split_parent_leaf(&entry.path).0),
-                    8,
-                );
-                let listings = task
-                    .join()
-                    .map_err(|_| Error::UnsupportedCapability("metadata worker panicked"))??;
-                Ok::<_, Error>((listings, Some(inspection)))
-            })?
-        } else {
-            (prescan()?, None)
-        };
+            && config.chmod.is_none())
+        .then(|| crate::status::apfs::Inspection::new(self, wt, anchors.git, state.modified));
+        let listings = metadata.prescan(
+            wt,
+            pathspecs,
+            &tracked,
+            config.tracked_only,
+            need_ignore,
+            #[cfg(target_os = "macos")]
+            preloaded.as_mut(),
+        )?;
 
         // Expand pathspecs into tracked paths to refresh and new paths.
         let mut selected = Vec::new();
@@ -1225,10 +1262,7 @@ impl Repository {
             prefix.push(b'/');
             displaced.extend(
                 tracked
-                    .range::<[u8], _>((
-                        std::ops::Bound::Included(prefix.as_slice()),
-                        std::ops::Bound::Unbounded,
-                    ))
+                    .starting_at(&prefix)
                     .take_while(|(candidate, _)| candidate.starts_with(&prefix))
                     .map(|(candidate, _)| candidate.to_vec()),
             );
@@ -1236,7 +1270,7 @@ impl Repository {
                 let Some(slot) = tracked.get(victim.as_slice()) else {
                     continue;
                 };
-                check_replaceable(&state, &victim, *slot, config.resolve_conflicts)?;
+                check_replaceable(&state, &victim, slot, config.resolve_conflicts)?;
                 changes.entry(victim).or_insert(Change::Remove);
             }
         }
@@ -1288,14 +1322,16 @@ impl Repository {
                 let version = bytes.get(7).copied();
                 version != Some(state.version) && (version == Some(4) || state.version != 2)
             });
-        if changed {
+        let dirty_rows = if changed {
             apply_changes(
                 &mut state,
                 &changes,
                 snapshot.is_some(),
                 config.intent_to_add,
-            );
-        }
+            )
+        } else {
+            None
+        };
         let blobs: Vec<StagedBlob> = changes
             .into_iter()
             .filter_map(|(path, change)| match change {
@@ -1334,6 +1370,7 @@ impl Repository {
         Ok(Some(Prepared {
             snapshot,
             policy_uses_snapshot,
+            dirty_rows,
             state,
             blobs,
             outcome,
@@ -1440,72 +1477,90 @@ fn check_replaceable(
 
 enum AddImage {
     Full(Vec<u8>),
-    Edits(Vec<(usize, Vec<u8>)>),
+    Edits(IndexEdits),
 }
 
-/// Encode a large plain v2 index in bounded batches. Keep just the
-/// differing batches until the original bytes have passed the locked
-/// comparison. A layout change or a large edit uses the full encoder.
-fn plain_index_edits(state: &IndexState, snapshot: &[u8]) -> Option<Vec<(usize, Vec<u8>)>> {
+struct IndexEdits {
+    rows: Vec<(usize, Vec<u8>)>,
+    end: usize,
+    tail: Vec<u8>,
+}
+
+impl IndexEdits {
+    fn apply(self, image: &mut Vec<u8>) {
+        for (offset, bytes) in self.rows {
+            image[offset..offset + bytes.len()].copy_from_slice(&bytes);
+        }
+        image.truncate(self.end);
+        image.extend_from_slice(&self.tail);
+    }
+}
+
+/// IndexView verified v2 flags, lengths, order and zero padding. With
+/// unchanged paths and no extended flags the original records are canonical.
+/// Re-encode only restaged and smudged rows. Replace the extension area
+/// wholesale, just like the full encoder, after the locked byte comparison.
+fn plain_index_edits(state: &IndexState, snapshot: &[u8], dirty: &[usize]) -> Option<IndexEdits> {
     use rgit_kernel::index::{Version, encode_body};
     if snapshot.len() < 1024 * 1024
         || state.version != 2
         || !snapshot.starts_with(b"DIRC\0\0\0\x02")
-        || !state.cache_tree.is_empty()
         || !state.resolve_undo.is_empty()
-        || state.entries.iter().any(|row| row.stage != 0)
+        || snapshot.get(8..12)? != u32::try_from(state.entries.len()).ok()?.to_be_bytes()
     {
         return None;
     }
-    let end = snapshot.len().checked_sub(state.hash.byte_len())?;
-    let mut edits = Vec::new();
-    let mut retained = 0;
-    const HEADER_LEN: usize = 12;
-    if snapshot.get(8..HEADER_LEN)? != u32::try_from(state.entries.len()).ok()?.to_be_bytes() {
-        return None;
-    }
-    let mut offset = HEADER_LEN;
-    let mut previous: Option<&[u8]> = None;
-    for batch in state.entries.chunks(256) {
-        // The kernel checks order within each batch. Check the seams too.
-        if previous.is_some_and(|path| path >= batch[0].path.as_slice()) {
+    let width = state.hash.byte_len();
+    let mut rows = Vec::with_capacity(dirty.len());
+    let mut offset = 12usize;
+    let mut changed = dirty.iter().copied().peekable();
+    for (i, row) in state.entries.iter().enumerate() {
+        let path = offset + 42 + width;
+        if row.skip_worktree
+            || row.intent_to_add
+            || row.stage != 0
+            || snapshot.get(path..path + row.path.len())? != row.path
+            || snapshot.get(path + row.path.len())? != &0
+        {
             return None;
         }
-        let entries = batch
-            .iter()
-            .map(StoredEntry::kernel_entry)
-            .collect::<Vec<_>>();
-        previous = Some(entries.last()?.path);
-        let body = encode_body(&entries, Version::V2, state.hash).ok()?;
-        let rows = body.get(HEADER_LEN..)?;
-        let next = offset.checked_add(rows.len())?;
-        if snapshot.get(offset..next)? != rows {
-            retained += rows.len();
-            if retained > 1024 * 1024 {
+        let len = (40 + width + 2 + row.path.len() + 1).next_multiple_of(8);
+        if changed.peek() == Some(&i) {
+            changed.next();
+            let body = encode_body(&[row.kernel_entry()], Version::V2, state.hash).ok()?;
+            let record = body.get(12..)?;
+            if record.len() != len {
                 return None;
             }
-            edits.push((offset, rows.to_vec()));
+            rows.push((offset, record.to_vec()));
         }
-        offset = next;
+        offset = offset.checked_add(len)?;
     }
-    if offset != end {
+    if offset > snapshot.len().checked_sub(width)? || changed.next().is_some() {
         return None;
     }
+    crate::store::count_work(|w| w.add_encoded_rows += rows.len());
+    let mut tail = add_tree_extension(state).ok()?;
     let mut chunks = Vec::new();
     let mut start = 0;
-    for (offset, bytes) in &edits {
-        chunks.push(&snapshot[start..*offset]);
+    for (pos, bytes) in &rows {
+        chunks.push(&snapshot[start..*pos]);
         chunks.push(bytes.as_slice());
-        start = offset + bytes.len();
+        start = pos + bytes.len();
     }
-    chunks.push(&snapshot[start..end]);
+    chunks.push(&snapshot[start..offset]);
+    chunks.push(&tail);
     let checksum = crate::inspection::hash_chunks(state.hash, &chunks).ok()?;
-    edits.push((end, checksum.as_slice().to_vec()));
-    Some(edits)
+    tail.extend_from_slice(checksum.as_slice());
+    Some(IndexEdits {
+        rows,
+        end: offset,
+        tail,
+    })
 }
 
-fn encode_add_index(state: &IndexState) -> Result<Vec<u8>, Error> {
-    let mut image = encode_index(state)?;
+fn add_tree_extension(state: &IndexState) -> Result<Vec<u8>, Error> {
+    let mut image = Vec::new();
     if !state.cache_tree.is_empty() {
         let tree = crate::status::cache_tree::CacheTree::retained(
             state.entries.iter().map(stat_row),
@@ -1514,12 +1569,26 @@ fn encode_add_index(state: &IndexState) -> Result<Vec<u8>, Error> {
         )?;
         let length = u32::try_from(tree.len())
             .map_err(|_| Error::UnsupportedCapability("cache-tree size"))?;
-        image.truncate(image.len() - state.hash.byte_len());
         image.extend_from_slice(b"TREE");
         image.extend_from_slice(&length.to_be_bytes());
         image.extend_from_slice(&tree);
-        image.extend_from_slice(crate::inspection::hash_bytes(state.hash, &image)?.as_slice());
     }
+    Ok(image)
+}
+
+fn encode_add_index(state: &IndexState) -> Result<Vec<u8>, Error> {
+    crate::store::count_work(|w| w.add_encoded_rows += state.entries.len());
+    let entries: Vec<_> = state
+        .entries
+        .iter()
+        .map(StoredEntry::kernel_entry)
+        .collect();
+    let records = state.resolve_undo.after_entries(&entries);
+    let mut image =
+        super::switch::encode_index_body(state.hash, state.version, &entries, &records)?;
+    drop(entries);
+    image.extend_from_slice(&add_tree_extension(state)?);
+    image.extend_from_slice(crate::inspection::hash_bytes(state.hash, &image)?.as_slice());
     Ok(image)
 }
 
@@ -1593,8 +1662,13 @@ fn apply_changes(
     changes: &BTreeMap<Vec<u8>, Change>,
     had_index: bool,
     intent_to_add: bool,
-) {
-    smudge_racy_entries(state, had_index);
+) -> Option<Vec<usize>> {
+    let mut dirty = Vec::new();
+    smudge_with(state, had_index, |i| {
+        if dirty.len() <= 4096 {
+            dirty.push(i);
+        }
+    });
     // Ordinary edits preserve stage-zero row positions and path storage.
     // Decide before mutation so a conflict or insertion takes the general
     // replacement path with the original rows intact.
@@ -1612,6 +1686,7 @@ fn apply_changes(
             .collect::<Option<Vec<_>>>();
         if let Some(edits) = edits {
             for (position, change) in edits {
+                dirty.push(position);
                 let entry = &mut state.entries[position];
                 match change {
                     Change::RefreshStat { stat } => entry.stat = *stat,
@@ -1626,7 +1701,12 @@ fn apply_changes(
                     Change::Remove => unreachable!(),
                 }
             }
-            return;
+            if dirty.len() > 4096 {
+                return None;
+            }
+            dirty.sort_unstable();
+            dirty.dedup();
+            return Some(dirty);
         }
     }
     let mut needs_sort = false;
@@ -1660,9 +1740,14 @@ fn apply_changes(
             .entries
             .sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
     }
+    None
 }
 
 pub(super) fn smudge_racy_entries(state: &mut IndexState, had_index: bool) {
+    smudge_with(state, had_index, |_| {});
+}
+
+fn smudge_with(state: &mut IndexState, had_index: bool, mut changed: impl FnMut(usize)) {
     // Racy-git: entries we keep but did not restage, modified in the same
     // second as (or after) the old index was written, must not look clean
     // against the newer index file. Size 0 forces a content comparison.
@@ -1676,7 +1761,7 @@ pub(super) fn smudge_racy_entries(state: &mut IndexState, had_index: bool) {
                 }
             },
         );
-    for entry in &mut state.entries {
+    for (i, entry) in state.entries.iter_mut().enumerate() {
         if let Some(second) = racy_second
             && entry.stage == 0
             && entry.mode != 0o160000
@@ -1685,6 +1770,9 @@ pub(super) fn smudge_racy_entries(state: &mut IndexState, had_index: bool) {
             && !entry.intent_to_add
             && i64::from(entry.stat.mtime.secs) >= second
         {
+            if entry.stat.size != 0 {
+                changed(i);
+            }
             entry.stat.size = 0;
         }
     }
@@ -1695,7 +1783,7 @@ pub(super) fn smudge_racy_entries(state: &mut IndexState, had_index: bool) {
 /// existing spelling, and new names that are not precomposed (NFC).
 fn check_spelling(
     state: &IndexState,
-    tracked: &BTreeMap<&[u8], Tracked>,
+    tracked: &TrackedIndex<'_>,
     changes: &BTreeMap<Vec<u8>, Change>,
     config: AddConfig,
 ) -> Result<(), Error> {
@@ -1768,7 +1856,7 @@ struct VerifyContext<'a> {
     repo: &'a Repository,
     anchors: &'a AddAnchors<'a>,
     state: &'a IndexState,
-    tracked: &'a BTreeMap<&'a [u8], Tracked>,
+    tracked: &'a TrackedIndex<'a>,
     metadata: &'a MetadataSnapshot,
     config: AddConfig,
     big_file_threshold: usize,
@@ -2057,6 +2145,7 @@ fn verify_candidates_chunk(
     let mut output = WorkerOutput::default();
     let direct_open = !super::object::failpoint_active() && !config.intent_to_add;
 
+    let mut next_row = 0;
     for &(path, is_tracked) in candidates {
         if let Some((chunk_idx, earliest_err)) = abort_guard
             && earliest_err.load(Ordering::Relaxed) < chunk_idx
@@ -2066,7 +2155,14 @@ fn verify_candidates_chunk(
         if config.intent_to_add && is_tracked {
             continue;
         }
-        let slot = ctx.tracked.get(path).copied();
+        let slot = if let TrackedIndex::Direct(rows) = ctx.tracked
+            && rows.get(next_row).is_some_and(|entry| entry.path == path)
+        {
+            Some(ctx.tracked.at(next_row).1)
+        } else {
+            ctx.tracked.get(path)
+        };
+        next_row = slot.and_then(|s| s.stage0).map_or(0, |i| i + 1);
         let existing_entry = slot
             .and_then(|s| s.stage0)
             .map(|position| &ctx.state.entries[position]);
@@ -2249,14 +2345,21 @@ fn verify_candidates_chunk(
             }
         }
 
+        // A racy checkout may require hashing every file. Keep per-worker
+        // scratch bounded for large tracked files without changing the
+        // configured loose/pack threshold or the installation recheck.
+        let pack = before.len > ctx.big_file_threshold as u64;
         if !symlink
             && !config.resolved
             && !conversion.active()
             && !has_filter
-            && before.len > ctx.big_file_threshold as u64
+            && (pack || (is_tracked && before.len > 256 * 1024 && !config.ignore_errors))
         {
-            drop(opened_file);
-            let (id, stat, executable) = large::preflight(wt, path, before, ctx.state.hash)?;
+            let file = match opened_file {
+                Some(file) if !pack => file,
+                _ => open_regular(wt, path, before)?,
+            };
+            let (id, stat, executable) = large::preflight(file, path, before, ctx.state.hash)?;
             let mode = index_mode(executable);
             if is_tracked
                 && !conflicted
@@ -2285,7 +2388,7 @@ fn verify_candidates_chunk(
                     keep_crlf: false,
                     filtered: None,
                     cached: None,
-                    stream: true,
+                    stream: pack,
                     needs_blob,
                 },
             ));
@@ -2666,7 +2769,7 @@ struct Expander<'a, 'paths> {
     snapshot: &'a MetadataSnapshot,
     wt: &'a Anchor,
     state: &'a IndexState,
-    tracked: &'a BTreeMap<&'paths [u8], Tracked>,
+    tracked: &'a TrackedIndex<'paths>,
     tracked_bloom: Option<TrackedPathBloom>,
     config: AddConfig,
     sparse: Option<super::sparse_checkout::SparseMatcher<'a>>,
@@ -2728,18 +2831,11 @@ impl Expander<'_, '_> {
             }
             prefix
         };
-        let exact = self
-            .tracked
-            .get_key_value(spec)
-            .map(|(&path, &slot)| (path, slot));
+        let exact = self.tracked.get_key_value(spec);
         let under = self
             .tracked
-            .range::<[u8], _>((
-                std::ops::Bound::Included(prefix.as_slice()),
-                std::ops::Bound::Unbounded,
-            ))
-            .take_while(|(path, _)| path.starts_with(&prefix))
-            .map(|(&path, &slot)| (path, slot));
+            .starting_at(&prefix)
+            .take_while(|(path, _)| path.starts_with(&prefix));
         for (path, slot) in exact.into_iter().chain(under) {
             if !self.selects(path)? {
                 continue;
@@ -2913,7 +3009,9 @@ impl Expander<'_, '_> {
 
     fn ensure_bloom(&mut self) {
         if self.tracked_bloom.is_none() {
-            self.tracked_bloom = Some(TrackedPathBloom::build(self.tracked.keys().copied()));
+            self.tracked_bloom = Some(TrackedPathBloom::build(
+                self.tracked.starting_at(b"").map(|(path, _)| path),
+            ));
         }
     }
 
@@ -2938,7 +3036,7 @@ impl Expander<'_, '_> {
             }
             observe_io("add-bloom-probe", 1);
         }
-        self.tracked.get(path).copied()
+        self.tracked.get(path)
     }
 
     /// Collect untracked, unignored files and symlinks below `spec`. Tracked
@@ -2990,10 +3088,7 @@ impl Expander<'_, '_> {
                             prefix.push(b'/');
                             let wholly_untracked = !self
                                 .tracked
-                                .range::<[u8], _>((
-                                    std::ops::Bound::Included(prefix.as_slice()),
-                                    std::ops::Bound::Unbounded,
-                                ))
+                                .starting_at(&prefix)
                                 .next()
                                 .is_some_and(|(tracked, _)| tracked.starts_with(&prefix));
                             if wholly_untracked
@@ -3514,9 +3609,10 @@ impl MetadataSnapshot {
         &mut self,
         wt: &Anchor,
         pathspecs: &[Vec<u8>],
-        tracked: &BTreeMap<&[u8], Tracked>,
+        tracked: &TrackedIndex<'_>,
         tracked_only: bool,
         need_ignore: bool,
+        #[cfg(target_os = "macos")] inspection: Option<&mut crate::status::apfs::Inspection<'_>>,
     ) -> Result<Listings, Error> {
         let mut dirs = WorktreeDirs::new(wt);
         let mut checked: HashMap<Vec<u8>, bool> = HashMap::new();
@@ -3539,6 +3635,8 @@ impl MetadataSnapshot {
                 };
             let io = crate::fsx::current_io_scope();
             let snapshot = std::sync::Mutex::new(&mut *self);
+            #[cfg(target_os = "macos")]
+            let inspection = inspection.map(std::sync::Mutex::new);
             let scanned = AtomicUsize::new(0);
             let scan = |dirs: &mut WorktreeDirs<'_>, directory: &[u8]| {
                 let handle = dirs.get_held(directory)?;
@@ -3549,6 +3647,21 @@ impl MetadataSnapshot {
                         .read_directory_in(&handle, directory, need_ignore)?;
                     return Ok::<_, Error>(None);
                 }
+                // Only a complete listing replaces read_dir_types. The same
+                // observations still pass the live generation and stat gates.
+                #[cfg(target_os = "macos")]
+                let entries = if let Some(inspection) = &inspection
+                    && let Some((entries, batch)) = crate::status::apfs::cached_listing(&handle)
+                {
+                    inspection
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remember(directory, batch);
+                    entries
+                } else {
+                    handle.read_dir_types(b"")?
+                };
+                #[cfg(not(target_os = "macos"))]
                 let entries = handle.read_dir_types(b"")?;
                 if scanned
                     .fetch_add(entries.len(), Ordering::Relaxed)
@@ -3629,10 +3742,7 @@ impl MetadataSnapshot {
                 prefix.push(b'/');
             }
             for (path, _) in tracked
-                .range::<[u8], _>((
-                    std::ops::Bound::Included(prefix.as_slice()),
-                    std::ops::Bound::Unbounded,
-                ))
+                .starting_at(&prefix)
                 .take_while(|(path, _)| path.starts_with(&prefix))
             {
                 self.read_ancestors_cached(&mut dirs, &mut checked, path, false, need_ignore)?;
@@ -4227,18 +4337,16 @@ fn narrow_index_edits_match_full_encoding_across_batches() -> Result<(), Error> 
         state.entries[255].stat.size = 12;
         state.entries[256].mode = 0o100755;
         state.entries[4096].id = crate::inspection::hash_bytes(hash, b"new")?;
-        let edits = plain_index_edits(&state, &image)
+        let edits = plain_index_edits(&state, &image, &[255, 256, 4096])
             .ok_or(Error::Injected("fixed layout required a full image"))?;
-        assert_eq!(edits.len(), 4); // Three edited batches and the checksum.
-        for (offset, bytes) in edits {
-            image[offset..offset + bytes.len()].copy_from_slice(&bytes);
-        }
+        assert_eq!(edits.rows.len(), 3);
+        edits.apply(&mut image);
         assert_eq!(image, encode_add_index(&state)?);
         state.entries.swap(255, 256);
-        assert!(plain_index_edits(&state, &image).is_none());
+        assert!(plain_index_edits(&state, &image, &[255, 256, 4096]).is_none());
         state.entries.swap(255, 256);
         state.entries[0].intent_to_add = true;
-        assert!(plain_index_edits(&state, &image).is_none());
+        assert!(plain_index_edits(&state, &image, &[255, 256, 4096]).is_none());
     }
     Ok(())
 }
