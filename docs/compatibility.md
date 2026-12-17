@@ -2475,21 +2475,28 @@ another worktree's private refs; rgit retains them.
 
 ## Commit ancestry
 
-Graph queries peel annotated tags to commits, load reachable parent edges and
-treat declared shallow commits as roots, even if their parents exist locally.
-Missing or malformed history is an error with no partial stdout. The graph is
-validated iteratively, so cycles fail rather than loop and deep ancestry does
-not consume the call stack. Parent edges are read from object storage. Ancestor
-checks may use a valid commit-graph's generation numbers to stop early; the
-answer is the same as the full walk.
+Graph queries peel annotated tags to commits and treat declared shallow
+commits as roots. Missing or malformed history encountered during traversal
+is an error. Iterative validation rejects cycles without recursion. With a
+verified commit-graph, ancestor checks prune strictly lower generations and
+merge-base processes newer generations first. It verifies expanded parent
+lists against the objects and stops when the remaining work is covered by
+known common ancestors. A pruned walk may leave unrelated damage undetected.
+Use `commit-graph verify` and `fsck` to check the entire store.
 
-The CLI uses per-query limits of 1,000,000 commits and 4,000,000 parent links;
-library callers can supply `GraphLimits`. Shallow-file reads are separately
-capped at 66 bytes per permitted commit and one record per permitted commit.
-These bounds cover retained graph structures, not total RSS or underlying
-object/pack/delta decoding. Queries currently load the whole reachable graph,
-so even a simple query can cost O(V + E) and may reject unrelated corruption in
-that reachable history rather than stopping at the first sufficient answer.
+The default `GraphLimits` allows 1,879,048,191 commits (below the reserved
+0x70000000 parent sentinel) and uses the host size range for parent links.
+Library callers can set smaller limits. The shallow file allows up to 66
+bytes and one record per permitted commit. A split file may identify up to
+255 base layers. Topological levels saturate at 0x3fffffff.
+
+The walk reader checks the entire encoded graph, including checksums, and
+keeps one private snapshot per layer. On Linux and macOS the reader fills an
+anonymous mapping from the anchored file. Other platforms use byte vectors.
+Both keep validated bytes stable across truncation or replacement. Memory
+includes the encoded files, octopus edges and query state. Full object
+fallbacks, graph maintenance and mixed chains requiring generation
+recomputation can use additional O(V + E) storage.
 
 Shallow boundaries and grafts disable commit-graph acceleration for
 ancestry queries, including `merge-base --is-ancestor` and `--independent`.

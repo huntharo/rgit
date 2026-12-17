@@ -981,19 +981,20 @@ impl QueryWalk {
         id: ObjectId,
         first_parent: bool,
     ) -> Result<impl Iterator<Item = ObjectId> + '_, Error> {
-        let (indexed, decoded): (&[u32], &[ObjectId]) =
+        let (indexed, decoded): (Option<_>, &[ObjectId]) =
             if let Some(pos) = self.graph.position(id.oid()) {
-                (self.graph.parents(pos), &[])
+                (Some(self.graph.parents(pos)), &[])
             } else {
                 let node = self
                     .nodes
                     .get(&id)
                     .ok_or_else(|| store_corrupt("missing selected commit"))?;
-                (&[], &node.parents)
+                (None, &node.parents)
             };
         Ok(indexed
-            .iter()
-            .map(|&p| ObjectId::from(self.graph.id(p)))
+            .into_iter()
+            .flat_map(|parents| (0..parents.len()).map(move |i| parents[i]))
+            .map(|p| ObjectId::from(self.graph.id(p)))
             .chain(decoded.iter().copied())
             .take(if first_parent { 1 } else { usize::MAX }))
     }

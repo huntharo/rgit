@@ -628,7 +628,7 @@ fn tree_snapshot_depth(
         };
         for entry in entries {
             visited += 1;
-            if visited > 1_000_000 {
+            if visited > u32::MAX as usize {
                 return Err(Error::UnsupportedCapability("tree plumbing entry limit"));
             }
             let mut path = [directory.as_slice(), entry.name].concat();

@@ -48,3 +48,26 @@ a visited row's parents differ from the object, for shallow history and with
 replacement refs. Merge-base selection and rev-list ordering still use the
 date-free algorithm above. A constant-work test compares the pruned answer
 with the full walk on several chain lengths, single and split graphs.
+
+## Amendment for Linux-scale histories (PWR-888)
+
+Use the format's position space for the default walk budget and retain
+explicit caller budgets. Walks search each layer's OID fanout bucket and
+read parent positions directly from a validated private snapshot. A live
+file mapping could change under a Rust slice or fault on truncation. Use
+anonymous mapped storage on Linux and macOS and owned bytes elsewhere.
+Loading still performs a linear checksum and generation validation pass.
+
+Merge-base may paint graphed tips in descending generation order. A commit
+inherits both reachability bits and a covered bit from children. Strict
+ordering ensures a popped row has received every contribution. A common
+row without a covered bit is a best base. Its parents receive the covered
+bit, which propagates until the queue contains no live candidates. Store
+these flags in lazily allocated 1024-position slabs. Check expanded parent
+lists against object storage before relying on the result for a merge.
+
+Use corrected dates only when every layer has them. Saturated v1 levels
+permit equality along an edge, so ancestor cutoffs remain strict and
+painting falls back to the iterative object walk for saturated v1 tips.
+Also retain that walk for unindexed tips, overrides, inconsistent parent
+lists and equal-date bases requiring discovery order.

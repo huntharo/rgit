@@ -152,3 +152,8 @@ mod tests {
         }
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod snapshot;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use snapshot::Snapshot;

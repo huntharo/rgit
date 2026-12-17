@@ -675,7 +675,7 @@ impl Repository {
             return Ok(oid);
         }
         let mut suffixes = suffixes;
-        let mut ancestry_budget = 1_000_000usize;
+        let mut ancestry_budget = crate::GraphLimits::default().max_commits;
         let mut shallow = None;
         for _ in 0..SYMREF_LIMIT {
             if !matches!(suffixes.first(), Some(b'^' | b'~')) {
