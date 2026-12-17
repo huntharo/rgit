@@ -633,29 +633,62 @@ impl Graph {
         }
         let oids = get(b"OIDL").ok_or(Error::Malformed("missing commit-graph OIDL"))?;
         let fan = get(b"OIDF").ok_or(Error::Malformed("missing commit-graph OIDF"))?;
-        if fanout(oids, width)?.as_slice() != fan {
-            return Err(Error::Malformed("commit-graph fanout"));
-        }
+        // Names and parent rows are independent once the chunk table is
+        // bounded. Report name errors first, as in the serial reader.
+        let names = || -> Result<_, Error> {
+            if fanout(oids, width)?.as_slice() != fan {
+                return Err(Error::Malformed("commit-graph fanout"));
+            }
+            let count = oids.len() / width;
+            let start = self.levels.len();
+            start
+                .checked_add(count)
+                .filter(|&total| total <= MAX_COMMITS && total < NONE as usize)
+                .ok_or(Error::Limit("commit-graph size"))?;
+            let ids = oids
+                .chunks_exact(width)
+                .map(|id| Oid::from_bytes(hash, id))
+                .collect::<Result<Vec<_>, _>>()?;
+            if self.layers.iter().any(|layer| overlaps(&layer.ids, &ids)) {
+                return Err(Error::Malformed("duplicate commit-graph commit"));
+            }
+            Ok(ids)
+        };
         let count = oids.len() / width;
+        let rows = || self.decode_rows(width, count, checksum, get);
+        let (ids, mut decoded) = std::thread::scope(|scope| -> Result<_, Error> {
+            if count >= 16384
+                && self.levels.len().saturating_add(count) <= MAX_COMMITS
+                && let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, names)
+            {
+                let decoded = rows();
+                let ids = worker
+                    .join()
+                    .map_err(|_| Error::Malformed("graph name worker failed"))??;
+                return Ok((ids, decoded?));
+            }
+            Ok((names()?, rows()?))
+        })?;
+        decoded.layer.ids = ids;
+        Ok(decoded)
+    }
+
+    fn decode_rows<'a>(
+        &self,
+        width: usize,
+        count: usize,
+        checksum: Oid,
+        get: impl Fn(&[u8; 4]) -> Option<&'a [u8]>,
+    ) -> Result<DecodedLayer<'a>, Error> {
         let start = self.levels.len();
-        let total = start
-            .checked_add(count)
-            .filter(|&total| total <= MAX_COMMITS && total < NONE as usize)
-            .ok_or(Error::Limit("commit-graph size"))?;
-        let ids = oids
-            .chunks_exact(width)
-            .map(|id| Oid::from_bytes(hash, id))
-            .collect::<Result<Vec<_>, _>>()?;
-        if self.layers.iter().any(|layer| overlaps(&layer.ids, &ids)) {
-            return Err(Error::Malformed("duplicate commit-graph commit"));
-        }
+        let total = start + count;
         let data = get(b"CDAT").ok_or(Error::Malformed("missing commit-graph CDAT"))?;
         let row_len = width + 16;
         if count.checked_mul(row_len) != Some(data.len()) {
             return Err(Error::Malformed("commit-graph CDAT size"));
         }
         let extra = get(b"EDGE").unwrap_or_default();
-        if extra.len() % 4 != 0 {
+        if !extra.len().is_multiple_of(4) {
             return Err(Error::Malformed("commit-graph EDGE size"));
         }
         verify_bloom(get(b"BIDX"), get(b"BDAT"), count)?;
@@ -730,7 +763,7 @@ impl Graph {
             let generation_data = match get(b"GDA2") {
                 Some(offsets) => {
                     let wide_offsets = get(b"GDO2").unwrap_or_default();
-                    if offsets.len() != count * 4 || wide_offsets.len() % 8 != 0 {
+                    if offsets.len() != count * 4 || !wide_offsets.len().is_multiple_of(8) {
                         return Err(Error::Malformed("commit-graph generation data size"));
                     }
                     for (i, (&time, &expected)) in times.iter().zip(&corrected).enumerate() {
@@ -760,7 +793,7 @@ impl Graph {
             layer: Layer {
                 checksum,
                 start,
-                ids,
+                ids: Vec::new(),
                 generation_data,
             },
             parents: rows,
