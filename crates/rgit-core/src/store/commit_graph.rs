@@ -267,8 +267,8 @@ impl WalkGraph {
         let mut graph = Self::default();
         let mut base = Graph::default();
         let mut links = 0usize;
-        let mut append = |raw: &[u8], expected| {
-            let layer = base.decode_layer(hash, raw, expected)?;
+        let mut append = |body: &[u8], checksum| {
+            let layer = base.decode_body(hash, body, checksum)?;
             links += layer.parents.edges.len();
             if links > crate::GraphLimits::default().max_parent_links {
                 return Err(Error::Limit("commit-graph links"));
@@ -305,12 +305,26 @@ impl WalkGraph {
             Ok(())
         };
         if let Some(raw) = read_optional(objects, GRAPH, MAX_FILE)? {
-            append(&raw, None)?;
+            Graph::with_checksum(hash, &raw, None, append)?;
         } else if let Some(raw) = read_optional(objects, CHAIN, 128 * MAX_LAYERS)? {
-            for id in parse_chain(hash, &raw)? {
-                let bytes = read_optional(objects, &layer_path(id), MAX_FILE)?
-                    .ok_or(Error::Malformed("missing commit-graph chain layer"))?;
-                append(&bytes, Some(id))?;
+            let ids = parse_chain(hash, &raw)?;
+            let read = |id| {
+                read_optional(objects, &layer_path(id), MAX_FILE)?
+                    .ok_or(Error::Malformed("missing commit-graph chain layer"))
+            };
+            // A split graph often has one large base. Keep its checksum
+            // worker busy across the dependent layer decodes. Only the
+            // base and one incremental file are live at any point, and
+            // no graph escapes before every checksum has succeeded.
+            if let Some((&first, tail)) = ids.split_first() {
+                let raw = read(first)?;
+                Graph::with_checksum(hash, &raw, Some(first), |body, checksum| {
+                    append(body, checksum)?;
+                    for &id in tail {
+                        Graph::with_checksum(hash, &read(id)?, Some(id), &mut append)?;
+                    }
+                    Ok(())
+                })?;
             }
         } else {
             return Ok(None);
@@ -537,6 +551,17 @@ impl Graph {
         raw: &'a [u8],
         expected: Option<Oid>,
     ) -> Result<DecodedLayer<'a>, Error> {
+        Self::with_checksum(hash, raw, expected, |body, checksum| {
+            self.decode_body(hash, body, checksum)
+        })
+    }
+
+    fn with_checksum<'a, T>(
+        hash: HashKind,
+        raw: &'a [u8],
+        expected: Option<Oid>,
+        decode: impl FnOnce(&'a [u8], Oid) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let width = hash.byte_len();
         let end = raw
             .len()
@@ -545,7 +570,9 @@ impl Graph {
         let (body, trailer) = raw.split_at(end);
         let checksum = Oid::from_bytes(hash, trailer)?;
         let verify = || {
-            if loose::checksum(hash, body)? != checksum {
+            let mut digest = loose::Checksum::new(hash);
+            digest.update(body);
+            if digest.finish()? != checksum {
                 return Err(Error::Checksum("commit-graph"));
             }
             if expected.is_some_and(|id| id != checksum) {
@@ -556,19 +583,19 @@ impl Graph {
         if body.len() >= 1024 * 1024 {
             return std::thread::scope(|scope| {
                 if let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, verify) {
-                    let decoded = self.decode_body(hash, body, checksum);
+                    let decoded = decode(body, checksum);
                     worker
                         .join()
                         .map_err(|_| Error::Malformed("graph checksum worker failed"))??;
                     decoded
                 } else {
                     verify()?;
-                    self.decode_body(hash, body, checksum)
+                    decode(body, checksum)
                 }
             });
         }
         verify()?;
-        self.decode_body(hash, body, checksum)
+        decode(body, checksum)
     }
 
     fn decode_body<'a>(
@@ -1208,6 +1235,30 @@ mod tests {
             });
         }
         Ok(commits)
+    }
+
+    #[test]
+    fn graph_checksum_borrows_body_and_rejects_bad_trailers() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            for size in [1024, 1024 * 1024] {
+                let mut raw = vec![7; size];
+                let expected = loose::checksum(hash, raw.as_slice())?;
+                raw.extend_from_slice(expected.as_bytes());
+                let mut visits = 0;
+                Graph::with_checksum(hash, &raw, Some(expected), |body, _| {
+                    assert_eq!(body.as_ptr(), raw.as_ptr());
+                    visits += body.len();
+                    Ok(())
+                })?;
+                assert_eq!(visits, size);
+                raw[0] ^= 1;
+                assert!(matches!(
+                    Graph::with_checksum(hash, &raw, Some(expected), |_, _| Ok(())),
+                    Err(Error::Checksum("commit-graph"))
+                ));
+            }
+        }
+        Ok(())
     }
 
     #[test]

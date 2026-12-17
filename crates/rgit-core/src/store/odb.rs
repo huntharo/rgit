@@ -1014,6 +1014,62 @@ impl ReadSession<Arc<ObjectDatabase>> {
     }
 }
 
+#[cfg(unix)]
+impl ReadSession<ObjectDatabase> {
+    /// Independent cursors over an already opened local pack catalog.
+    /// Never speculate on a database that can trigger a promisor fetch.
+    pub(crate) fn history_reader(&self) -> Option<Self> {
+        let c = self.catalog.as_ref()?.as_ref()?;
+        if !self.long_walk
+            || self.verify_packs
+            || !c.midx.is_empty()
+            || self.db.promisor.is_some()
+            || !self.db.alternates.is_empty()
+            || !self.db.replacements.is_empty()
+            || c.slots.len() > 8
+            || !c.slots.iter().any(|slot| slot.point.is_some())
+        {
+            return None;
+        }
+        let mut slots = Vec::new();
+        for slot in &c.slots {
+            slots.push(Slot {
+                idx_name: slot.idx_name.clone(),
+                has_index: slot.has_index,
+                index: slot.index.clone(),
+                point: match &slot.point {
+                    Some(point) => Some(Box::new(point.history_reader().ok()?)),
+                    None => None,
+                },
+                bloom: None,
+                pack: None,
+            });
+        }
+        let mut reader = Self::bounded(
+            ObjectDatabase::own(self.db.objects.clone(), self.db.kind),
+            self.object_limit,
+        );
+        reader.catalog = Some(Some(Catalog {
+            pack_dir: c.pack_dir.clone(),
+            hash: c.hash,
+            midx: Vec::new(),
+            slots,
+            probe_order: c.probe_order.clone(),
+            #[cfg(test)]
+            probes: 0,
+            index_budget: c.index_budget,
+            verified: false,
+            decode: None,
+            headers: HashMap::new(),
+            header_stream: None,
+            delta_cache: DeltaBaseCache::default(),
+            long_walk: true,
+            bulk_transfer: false,
+        }));
+        Some(reader)
+    }
+}
+
 impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     pub(crate) fn new(db: D) -> Self {
         Self::bounded(db, OBJECT_LIMIT)
@@ -1528,6 +1584,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     if self.long_walk
                         && let Some(Some(catalog)) = &mut self.catalog
                     {
+                        catalog.long_walk = true;
                         let mut budget = 80 * 1024 * 1024;
                         for point in catalog
                             .slots
@@ -2788,6 +2845,7 @@ struct Catalog {
     verified: bool,
     decode: Option<pack::DecodeBuffers>,
     delta_cache: DeltaBaseCache,
+    long_walk: bool,
     bulk_transfer: bool,
 }
 
@@ -2824,6 +2882,7 @@ impl Catalog {
             headers: HashMap::new(),
             header_stream: None,
             delta_cache: DeltaBaseCache::default(),
+            long_walk: false,
             bulk_transfer: false,
         }
     }
@@ -3000,6 +3059,7 @@ impl Catalog {
             headers: HashMap::new(),
             header_stream: None,
             delta_cache: DeltaBaseCache::default(),
+            long_walk: false,
             bulk_transfer: false,
         }))
     }
@@ -3230,6 +3290,8 @@ impl Catalog {
                 Ok(mut pack) => {
                     if self.bulk_transfer {
                         pack.scattered_reads();
+                    } else if self.long_walk {
+                        pack.history_reads();
                     }
                     pack
                 }

@@ -808,6 +808,16 @@ impl InspectionObjects {
             .into())
     }
 
+    #[cfg(unix)]
+    pub(crate) fn history_reader(&self) -> Option<Self> {
+        Some(Self {
+            objects: self.objects.clone(),
+            packed: self.packed.history_reader()?,
+            absent_fanouts: self.absent_fanouts,
+            loose_blooms: None,
+        })
+    }
+
     pub(crate) fn expect_long_walk(&mut self) {
         self.packed.long_walk = true;
     }

@@ -9190,6 +9190,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/odb_pack_window_perf.rs::pack_refs_peels_shared_targets_once_per_transaction"
     },
+    "REQ-PERF-905": {
+      "statement": "A changed-path miss against the first parent at an ours merge keeps the boundary origin.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/blame.rs::bloom_merge_first_match_avoids_side_trees"
+    },
+    "REQ-PERF-906": {
+      "statement": "One or ten unchanged merges require only the initial path scan with changed-path filters.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/blame.rs::bloom_merge_first_match_avoids_side_trees"
+    },
+    "REQ-PERF-907": {
+      "statement": "Unchanged merge chains inflate at most two commits and one tree in the filtered blame fixture.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/blame.rs::bloom_merge_first_match_avoids_side_trees"
+    },
+    "REQ-PERF-908": {
+      "statement": "Walk graph checksum validation passes the original body to the decoder once for small and large layers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/commit_graph.rs::graph_checksum_borrows_body_and_rejects_bad_trailers"
+    },
+    "REQ-PERF-909": {
+      "statement": "A modified body is rejected even if its trailer matches the expected chain ID, for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/commit_graph.rs::graph_checksum_borrows_body_and_rejects_bad_trailers"
+    },
+    "REQ-PERF-910": {
+      "statement": "Eight separated reads in a 9 to 64 MiB incremental pack fill at most eight indexed windows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/pack.rs::indexed_incremental_pack_bounds_scattered_reads"
+    },
+    "REQ-PERF-911": {
+      "statement": "Eight isolated indexed pack probes in the incremental range buffer at most 256 KiB in total.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/pack.rs::indexed_incremental_pack_bounds_scattered_reads"
+    },
+    "REQ-PERF-912": {
+      "statement": "Large sorted packed reference files retain all ten thousand SHA-1 or SHA-256 names without serial replay on the calling thread.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/refs.rs::packed_runs_keep_peels_and_reject_cross_run_duplicates"
+    },
+    "REQ-PERF-913": {
+      "statement": "CRLF peeled IDs stay attached across packed reference run boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/refs.rs::packed_runs_keep_peels_and_reject_cross_run_duplicates"
+    },
+    "REQ-PERF-914": {
+      "statement": "Duplicate names across packed reference runs are rejected with the serial error.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/refs.rs::packed_runs_keep_peels_and_reject_cross_run_duplicates"
+    },
     "REQ-PERF-934": {
       "statement": "SHA-1 and SHA-256 graphs with corrected dates check both generation recurrences in one file-order pass and reject a cycle even with a valid checksum.",
       "tier": "os_oracle",

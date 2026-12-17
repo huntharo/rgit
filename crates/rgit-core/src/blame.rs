@@ -627,6 +627,8 @@ impl Repository {
         let mut seen_commits = 0usize;
         let mut cached_files = HashMap::new();
         let mut tree_components = TreeEntryCache::new();
+        #[cfg(unix)]
+        let mut next_batch = 2048;
         let mut byte_count = 0usize;
         let mut link_count = 0usize;
         let mut parents = vec![tip];
@@ -823,45 +825,66 @@ impl Repository {
                     revision.parents.clone()
                 }
             };
-            // When the commit-graph's changed-path Bloom filter proves `path`
-            // is untouched against the single parent, fast-forward through any
-            // contiguous Bloom-unchanged chain on dense `u32` graph positions
-            // without inflating commits, trees, or intermediate HashMap rows.
+            // Stay on dense graph positions while the first parent owns
+            // every claim. A Bloom miss proves this even for a merge.
+            // With no filter, check the actual path in a single parent.
+            // Reuse that lookup on the normal rename/diff path at a change.
             if !options.reverse
-                && use_bloom
-                && parents.len() == 1
-                && source.path == path
+                && !parents.is_empty()
                 && let Some(pos) = graph_pos
                 && let Some(graph) = &commit_graph
-                && graph.unchanged(pos)
             {
-                let mut cur_pos = graph.parents(pos)[0];
-                link_count += 1;
-                if link_count > limits.max_parent_links {
-                    return Err(store_corrupt("Blame parent link limit exceeded"));
-                }
-                if graph_seen.insert(cur_pos) {
-                    seen_commits += 1;
-                    if seen_commits > limits.max_commits {
-                        return Err(store_corrupt("Blame history limit exceeded"));
-                    }
-                }
-                loop {
-                    let cur_id: ObjectId = graph.id(cur_pos).into();
-                    if !excluded.is_empty() && excluded.contains(&cur_id) {
+                let mut cur_pos = pos;
+                let mut current_tree = tree;
+                while let Some(&next) = graph.parents(cur_pos).first() {
+                    if cur_pos != pos
+                        && !excluded.is_empty()
+                        && excluded.contains(&ObjectId::from(graph.id(cur_pos)))
+                    {
                         break;
                     }
-                    let cur_parents = graph.parents(cur_pos);
-                    let single =
-                        cur_parents.len() == 1 || (options.first_parent && !cur_parents.is_empty());
-                    if !single || !graph.unchanged(cur_pos) {
-                        break;
+                    let next_tree = graph.tree(next)?.into();
+                    if !(use_bloom && source.path == path && graph.unchanged(cur_pos)) {
+                        if !options.first_parent && graph.parents(cur_pos).len() != 1 {
+                            break;
+                        }
+                        if next_tree != current_tree {
+                            #[cfg(unix)]
+                            if seen_commits >= next_batch
+                                && excluded.is_empty()
+                                && source.path == path
+                                && !path.contains(&b'/')
+                            {
+                                next_batch = seen_commits + 4096;
+                                batch_tree_entries(
+                                    &mut objects,
+                                    &mut tree_components,
+                                    graph,
+                                    cur_pos,
+                                    path,
+                                    hash,
+                                )?;
+                            }
+                            let found = find_tree_entry_cached(
+                                &mut objects,
+                                &mut tree_components,
+                                next_tree,
+                                &source.path,
+                                hash,
+                            )?;
+                            if found.map(regular_file).transpose()? != Some(file.id) {
+                                break;
+                            }
+                        }
                     }
-                    steps = steps.saturating_add(claims.len());
-                    if steps > 64_000_000 {
-                        return Err(store_corrupt("Blame line traversal limit exceeded"));
+                    if cur_pos != pos {
+                        steps = steps.saturating_add(claims.len());
+                        if steps > 64_000_000 {
+                            return Err(store_corrupt("Blame line traversal limit exceeded"));
+                        }
                     }
-                    cur_pos = cur_parents[0];
+                    current_tree = next_tree;
+                    cur_pos = next;
                     link_count += 1;
                     if link_count > limits.max_parent_links {
                         return Err(store_corrupt("Blame parent link limit exceeded"));
@@ -873,28 +896,30 @@ impl Repository {
                         }
                     }
                 }
-                let parent: ObjectId = graph.id(cur_pos).into();
-                if let Entry::Vacant(entry) = revisions.entry(parent) {
-                    entry.insert(Revision {
-                        tree: graph.tree(cur_pos)?.into(),
-                        parents: graph
-                            .parents(cur_pos)
-                            .iter()
-                            .map(|&p| graph.id(p).into())
-                            .collect(),
-                        graph_pos: Some(cur_pos),
-                        data: None,
-                    });
+                if cur_pos != pos {
+                    let parent: ObjectId = graph.id(cur_pos).into();
+                    if let Entry::Vacant(entry) = revisions.entry(parent) {
+                        entry.insert(Revision {
+                            tree: graph.tree(cur_pos)?.into(),
+                            parents: graph
+                                .parents(cur_pos)
+                                .iter()
+                                .map(|&p| graph.id(p).into())
+                                .collect(),
+                            graph_pos: Some(cur_pos),
+                            data: None,
+                        });
+                    }
+                    pending.push((
+                        Source {
+                            commit: parent,
+                            path: source.path,
+                        },
+                        file,
+                        claims,
+                    ));
+                    continue;
                 }
-                pending.push((
-                    Source {
-                        commit: parent,
-                        path: source.path,
-                    },
-                    file,
-                    claims,
-                ));
-                continue;
             }
             let mut candidates = Vec::new();
             let mut parent_trees = Vec::new();
@@ -1081,6 +1106,82 @@ impl Repository {
 }
 
 type TreeEntryCache = HashMap<ObjectId, Vec<(Vec<u8>, Option<(TreeMode, ObjectId)>)>>;
+
+// After a sustained linear walk, look ahead at most one batch. A merge,
+// root or a negative Bloom filter ends the run. Workers only populate the
+// ordinary tree component cache. The serial walk still owns attribution,
+// limits and error ordering, retrying any uncached lookup in history order.
+#[cfg(unix)]
+fn batch_tree_entries(
+    objects: &mut InspectionObjects,
+    cache: &mut TreeEntryCache,
+    graph: &WalkGraph,
+    mut pos: u32,
+    path: &[u8],
+    hash: crate::store::HashKind,
+) -> Result<(), Error> {
+    let mut trees = Vec::new();
+    while trees.len() < 4096 && !graph.unchanged(pos) {
+        let &[parent] = graph.parents(pos) else { break };
+        let tree = graph.tree(parent)?.into();
+        if cache.contains_key(&tree) {
+            break;
+        }
+        trees.push(tree);
+        pos = parent;
+    }
+    if trees.len() < 1024 {
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let io = crate::fsx::current_io_scope();
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        let mut chunks = trees.chunks(trees.len().div_ceil(workers));
+        let first = chunks.next().unwrap_or_default();
+        for chunk in chunks {
+            let Some(mut reader) = objects.history_reader() else {
+                break;
+            };
+            let io = io.clone();
+            let task = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _guard = crate::fsx::enter_io_scope(io);
+                let mut entries = TreeEntryCache::new();
+                for &tree in chunk {
+                    if find_tree_entry_cached(&mut reader, &mut entries, tree, path, hash).is_err()
+                    {
+                        break;
+                    }
+                }
+                (entries, crate::store::hotpath_counters())
+            });
+            if let Ok(job) = task {
+                jobs.push(job);
+            }
+        }
+        if !jobs.is_empty() {
+            for &tree in first {
+                if find_tree_entry_cached(objects, cache, tree, path, hash).is_err() {
+                    break;
+                }
+            }
+        }
+        for job in jobs {
+            let (entries, counts) = job
+                .join()
+                .map_err(|_| store_corrupt("blame tree worker failed"))?;
+            crate::store::count_work(|work| {
+                work.blame_tree_scans += counts.blame_tree_scans;
+                work.pack_record_reads += counts.pack_record_reads;
+                work.pack_catalog_opens += counts.pack_catalog_opens;
+            });
+            for (tree, entries) in entries {
+                cache.entry(tree).or_insert(entries);
+            }
+        }
+        Ok(())
+    })
+}
 
 fn find_tree_entry_cached(
     objects: &mut InspectionObjects,
@@ -1923,6 +2024,51 @@ mod tests {
             );
             eprintln!("{count} retained lines: {visits} claim visits");
             assert_eq!(visits, 2 * count + 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bloom_merge_first_match_avoids_side_trees() -> Result<(), Error> {
+        for merges in [1, 10] {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path();
+            git(root, &["init", "-q", "-b", "main"])?;
+            fs::write(root.join("file"), b"original\n")?;
+            git(root, &["add", "file"])?;
+            git(root, &["commit", "-qm", "base"])?;
+            for n in 0..merges {
+                git(root, &["checkout", "-qB", "side"])?;
+                fs::write(root.join("file"), format!("side {n}\n"))?;
+                git(root, &["commit", "-qam", "change"])?;
+                git(root, &["checkout", "-q", "main"])?;
+                git(
+                    root,
+                    &[
+                        "merge",
+                        "--no-ff",
+                        "-s",
+                        "ours",
+                        "-qm",
+                        "keep first",
+                        "side",
+                    ],
+                )?;
+            }
+            git(
+                root,
+                &["commit-graph", "write", "--reachable", "--changed-paths"],
+            )?;
+            let repo = Repository::discover(root)?;
+            crate::store::reset_hotpath_counters();
+            let (blame, _) =
+                repo.blame_with_work(Some(BStr::new(b"HEAD")), b"file", &BlameOptions::default())?;
+            let work = crate::store::hotpath_counters();
+            assert_eq!(blame.lines.len(), 1);
+            assert!(blame.origins[blame.lines[0].origin].boundary);
+            assert_eq!(work.blame_tree_scans, 1);
+            assert!(work.odb_tree_reads <= 1);
+            assert!(work.odb_commit_reads <= 2);
         }
         Ok(())
     }

@@ -1216,6 +1216,69 @@ pub(crate) fn parse_packed(
     bytes: &[u8],
     kind: HashKind,
 ) -> Result<BTreeMap<Vec<u8>, PackedRef>, Error> {
+    // Large files normally arrive in strict name order. Validate independent
+    // runs concurrently, keeping any peeled line with its preceding entry.
+    // On disorder or a parse error replay serially for exact error precedence.
+    if (512 * 1024..=8 * 1024 * 1024).contains(&bytes.len())
+        && let Some(map) = sorted_packed(bytes, kind)
+    {
+        return Ok(map);
+    }
+    parse_packed_serial(bytes, kind)
+}
+
+fn sorted_packed(bytes: &[u8], kind: HashKind) -> Option<BTreeMap<Vec<u8>, PackedRef>> {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+    let stride = bytes.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut tasks = Vec::new();
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let split = rest
+                .get(stride..)
+                .and_then(|tail| tail.windows(2).position(|p| p[0] == b'\n' && p[1] != b'^'))
+                .map_or(rest.len(), |i| stride + i + 1);
+            let (chunk, next) = rest.split_at(split);
+            rest = next;
+            tasks.push(
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || parse_packed_serial(chunk, kind))
+                    .ok()?,
+            );
+        }
+        let mut runs = Vec::new();
+        let mut count = 0;
+        for task in tasks {
+            let run = task.join().ok()?.ok()?;
+            count += run.len();
+            if count > REF_COUNT_LIMIT {
+                return None;
+            }
+            if !run.is_empty() {
+                runs.push(run);
+            }
+        }
+        if runs
+            .windows(2)
+            .any(|p| p[0].keys().next_back() >= p[1].keys().next())
+        {
+            return None;
+        }
+        Some(runs.into_iter().flatten().collect())
+    })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SERIAL_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn parse_packed_serial(
+    bytes: &[u8],
+    kind: HashKind,
+) -> Result<BTreeMap<Vec<u8>, PackedRef>, Error> {
+    #[cfg(test)]
+    SERIAL_BYTES.set(SERIAL_BYTES.get() + bytes.len());
     let mut references = BTreeMap::new();
     let mut previous = None;
     for line in bytes.split(|&b| b == b'\n') {
@@ -1267,7 +1330,14 @@ pub(crate) fn parse_packed(
 /// hit may be a false positive and still requires the full reference parser.
 fn contains_prefix(mut file: impl std::io::Read, base: &[u8], len: usize) -> Result<bool, Error> {
     const BLOCK: usize = 128 * 1024;
-    let finder = bstr::Finder::new(base);
+    // Every packed name starts with refs/. Search the discriminating
+    // suffix, then check the entire prefix including the overlap.
+    let needle = base
+        .strip_prefix(b"refs/")
+        .filter(|n| !n.is_empty())
+        .unwrap_or(base);
+    let full = bstr::Finder::new(base);
+    let finder = bstr::Finder::new(needle);
     let mut buf = vec![0; len.clamp(1, BLOCK) + base.len().min(PACKED_REFS_LIMIT)];
     let mut tail = 0;
     let mut total = 0;
@@ -1281,7 +1351,7 @@ fn contains_prefix(mut file: impl std::io::Read, base: &[u8], len: usize) -> Res
             return Err(Error::Limit("repository file size"));
         }
         let end = tail + read;
-        if finder.find(&buf[..end]).is_some() {
+        if finder.find(&buf[..end]).is_some() && full.find(&buf[..end]).is_some() {
             return Ok(true);
         }
         tail = base.len().saturating_sub(1).min(end);
@@ -1292,6 +1362,31 @@ fn contains_prefix(mut file: impl std::io::Read, base: &[u8], len: usize) -> Res
 #[cfg(test)]
 mod prefix_tests {
     use super::*;
+
+    #[test]
+    fn packed_runs_keep_peels_and_reject_cross_run_duplicates() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let oid = "a".repeat(hash.byte_len() * 2);
+            let peel = "b".repeat(hash.byte_len() * 2);
+            let mut raw = String::new();
+            for n in 0..10_000 {
+                raw.push_str(&format!("{oid} refs/tags/v{n:05}\r\n^{peel}\r\n"));
+            }
+            SERIAL_BYTES.set(0);
+            let rows = parse_packed(raw.as_bytes(), hash)?;
+            assert_eq!(SERIAL_BYTES.get(), 0, "sorted file replayed on caller");
+            assert_eq!(rows.len(), 10_000);
+            let expected = oid_from_hex(hash, peel.as_bytes())?;
+            assert!(rows.values().all(|row| row.peeled == Some(expected)));
+            raw.push_str(&format!("{oid} refs/tags/v00000\n"));
+            assert!(matches!(
+                parse_packed(raw.as_bytes(), hash),
+                Err(Error::Malformed("duplicate packed reference"))
+            ));
+            assert_eq!(SERIAL_BYTES.get(), raw.len());
+        }
+        Ok(())
+    }
 
     #[test]
     fn replacement_probe_keeps_cross_block_matches() -> Result<(), Error> {

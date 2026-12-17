@@ -19,7 +19,7 @@ pub(in crate::store) struct PointIndex {
     pages: Vec<(usize, Vec<u8>)>,
     page_reads: usize,
     promote_len: usize,
-    resident: Vec<u8>,
+    resident: std::sync::Arc<Vec<u8>>,
 }
 
 impl PointIndex {
@@ -64,7 +64,23 @@ impl PointIndex {
             pages: Vec::new(),
             page_reads: 0,
             promote_len: 0,
-            resident: Vec::new(),
+            resident: Default::default(),
+        })
+    }
+
+    // History workers share the exact validated file and any promoted
+    // tables. Only the primary session may spend the promotion budget.
+    #[cfg(unix)]
+    pub(in crate::store) fn history_reader(&self) -> std::io::Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            fanout: self.fanout,
+            pack_hash: self.pack_hash,
+            large_rows: self.large_rows,
+            pages: Vec::new(),
+            page_reads: 0,
+            promote_len: 0,
+            resident: self.resident.clone(),
         })
     }
 
@@ -98,7 +114,7 @@ impl PointIndex {
         {
             let mut tables = vec![0; self.promote_len];
             file_read_exact_at(&mut self.file, &mut tables, START as u64)?;
-            self.resident = tables;
+            self.resident = std::sync::Arc::new(tables);
             self.pages.clear();
             self.promote_len = 0;
         }
@@ -474,6 +490,18 @@ mod tests {
                 assert!(index.pages.is_empty());
             }
 
+            #[cfg(unix)]
+            for _ in 0..4 {
+                let mut reader = index.history_reader()?;
+                assert!(std::sync::Arc::ptr_eq(&reader.resident, &index.resident));
+                for row in (0..65536).step_by(131) {
+                    assert_eq!(
+                        reader.find(oid(row)?)?.ok_or("worker miss")?.stream_crc,
+                        Some(row)
+                    );
+                }
+                assert_eq!(reader.page_reads, 0);
+            }
             // Cover every fanout boundary with a mix of hits and misses.
             let mut positions = (0..8192).collect::<Vec<u32>>();
             let queries = positions
