@@ -39,6 +39,67 @@ pub(super) fn read_bounded(
     }))
 }
 
+/// Authenticate one physical loose object for fsck. Keep only the header
+/// of a blob. A later .gitmodules or lost-found read needs its payload.
+pub(crate) fn inspect(objects: &Anchor, path: &[u8], id: Oid) -> Result<Object, Error> {
+    let (file, meta) = objects.open_read(path)?;
+    let limit = (OBJECT_LIMIT + 1024 * 1024) as u64;
+    if meta.len > limit {
+        return Err(Error::Limit("repository file size"));
+    }
+    let mut input = std::io::BufReader::new(file.take(limit));
+    let mut hash = Checksum::new(id.kind());
+    let mut data = Vec::new();
+    let mut header = None;
+    let total = inflate_chunks(
+        &mut input,
+        OBJECT_LIMIT + 32,
+        &mut Inflate::new(true, 15),
+        &mut vec![0; 32 * 1024],
+        |_| {},
+        |chunk| {
+            hash.update(chunk);
+            if header.is_none() {
+                data.extend_from_slice(chunk);
+                if data.len() >= 32 || data.contains(&0) {
+                    let (parsed, offset) = ObjectHeader::parse(&data)?;
+                    if parsed.size > OBJECT_LIMIT {
+                        return Err(Error::Limit("object size"));
+                    }
+                    if parsed.kind == super::ObjectKind::Blob {
+                        data.clear();
+                    } else {
+                        data.drain(..offset);
+                    }
+                    header = Some((parsed, offset));
+                }
+            } else if header.is_some_and(|(h, _)| h.kind != super::ObjectKind::Blob) {
+                data.try_reserve(chunk.len())
+                    .map_err(|_| Error::Limit("inflated object allocation"))?;
+                data.extend_from_slice(chunk);
+            }
+            Ok(())
+        },
+    )?;
+    let (header, offset) = header.ok_or(rgit_kernel::KernelError::InvalidObjectHeader)?;
+    if total - offset != header.size {
+        return Err(rgit_kernel::KernelError::ObjectLengthMismatch.into());
+    }
+    if hash.finish()? != id {
+        return Err(Error::HashMismatch(id));
+    }
+    if header.kind == super::ObjectKind::Blob {
+        super::count_work(|w| {
+            w.streamed_blob_bytes = w.streamed_blob_bytes.saturating_add(header.size)
+        });
+    }
+    super::bump_odb_object_read(header.kind);
+    Ok(Object {
+        kind: header.kind,
+        data,
+    })
+}
+
 pub(crate) enum Checksum {
     Sha1(Box<sha1dc::Hasher>),
     Sha256(Sha256),

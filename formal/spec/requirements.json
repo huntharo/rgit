@@ -7474,10 +7474,10 @@
       "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::dense_repack_keeps_delta_bases_and_loose_objects"
     },
     "REQ-PARITY-915": {
-      "statement": "Strict fsck interns repeated link targets while retaining expected kinds and edge order. The link budget counts every edge and rejects overflow before extending the graph.",
+      "statement": "Strict fsck checks all distinct expected kinds for a target regardless of arrival order and schedules a forward reference only once.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/src/maintenance/fsck.rs::compact_links_keep_kind_conflicts_and_charge_repeated_edges"
+      "rust_symbol": "crates/rgit-core/src/maintenance/fsck.rs::forward_references_keep_kind_conflicts_and_schedule_once"
     },
     "REQ-PARITY-916": {
       "statement": "On Unix strict fsck and changed-path graph writing accept a literal directory name containing a colon and backslashes, as Git does.",
@@ -9669,6 +9669,42 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::apply_stream_over_128_mib"
+    },
+    "REQ-PARITY-935": {
+      "statement": "Increasing tree fanout by 100 times increases fsck link visits linearly without growing the registry or the discovery queue for the same objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/fsck.rs::repeated_tree_rows_scale_work_but_not_registry_storage"
+    },
+    "REQ-PARITY-936": {
+      "statement": "Full fsck verifies large loose and direct packed blobs by streaming their payloads.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/fsck.rs::full_fsck_streams_loose_and_packed_blobs"
+    },
+    "REQ-PARITY-937": {
+      "statement": "Strict fsck matches C Git on repeated blob targets, noncanonical modes and historical tags without taggers in loose and packed stores.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::strict_fsck_repeated_targets_and_historical_warnings_match_git"
+    },
+    "REQ-PARITY-938": {
+      "statement": "Quarantine replays wide connectivity rows once and rejects cyclic closures.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/quarantine.rs::wide_rows_replay_once_and_still_reject_cycles"
+    },
+    "REQ-PARITY-939": {
+      "statement": "The commit-graph row budget accepts 1,510,789 Linux commits in one or multiple layers and rejects overflow across layers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/commit_graph.rs::graph_row_budget_accepts_linux_and_bounds_split_layers"
+    },
+    "REQ-PARITY-940": {
+      "statement": "Local fetch validates a pack with repeated subtree links and bitmap writing preserves the same distinct object closure as C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::wide_tree_bitmap_and_quarantined_fetch_preserve_closure"
     }
   }
 }

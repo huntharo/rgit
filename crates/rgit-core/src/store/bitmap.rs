@@ -22,7 +22,8 @@ const PSEUDO_MERGES: u16 = 32;
 // object, with room for EWAH framing and reader extensions.
 pub(crate) const MAX_BITMAP: usize = 256 * 1024 * 1024;
 const MAX_OBJECTS: usize = crate::store::pack::MAX_PACK_OBJECTS;
-const MAX_EDGES: usize = super::pack::MAX_PACK_LINKS;
+// Cache only narrow rows. Wide objects are reloaded during propagation.
+const CACHED_CHILDREN: usize = 16;
 const MAX_SELECTED: usize = 32;
 
 #[cfg(test)]
@@ -95,7 +96,6 @@ fn slot(kind: ObjectKind) -> usize {
 pub(crate) struct Inventory {
     ids: HashMap<crate::ObjectId, u32>,
     rows: Vec<std::sync::OnceLock<(ObjectKind, Vec<u32>)>>,
-    edges: std::sync::atomic::AtomicUsize,
 }
 
 impl Inventory {
@@ -114,28 +114,20 @@ impl Inventory {
     }
 
     pub(super) fn record(&self, id: Oid, object: &super::odb::Object) -> Option<()> {
-        use std::sync::atomic::Ordering::Relaxed;
         let row = &self.rows[*self.ids.get(&id.into())? as usize];
         if row.get().is_some() {
             return Some(());
         }
         let children = crate::transport::object_links(id.kind(), object).ok()?;
+        if children.len() > CACHED_CHILDREN {
+            return None;
+        }
         let mut links = Vec::with_capacity(children.len());
         for (child, _) in children {
             // A loose target will be resolved by the ordinary checked read.
             links.push(*self.ids.get(&child.into())?);
         }
-        let n = links.len();
-        if n != 0 {
-            self.edges
-                .try_update(Relaxed, Relaxed, |count| {
-                    count.checked_add(n).filter(|&total| total <= MAX_EDGES)
-                })
-                .ok()?;
-        }
-        if row.set((object.kind, links)).is_err() {
-            self.edges.fetch_sub(n, Relaxed);
-        }
+        let _ = row.set((object.kind, links));
         Some(())
     }
 }
@@ -161,9 +153,7 @@ pub(crate) fn encode(
     let mut types = std::array::from_fn::<_, 4, _>(|_| Bits::new(count));
     let inverse = layout.inverse();
     let mut read = ReadSession::new(db);
-    let mut edges = Vec::<u32>::new();
-    let mut starts = Vec::with_capacity(count + 1);
-    let mut incoming = vec![0u32; count];
+    let mut incoming = vec![0u64; count];
     let mut remap = Vec::new();
     if let Some(Known::Packed(cache)) = known {
         remap.resize(cache.rows.len(), u32::MAX);
@@ -173,27 +163,26 @@ pub(crate) fn encode(
             }
         }
     }
-    for (row, &id) in layout.ids.iter().enumerate() {
-        starts.push(edges.len());
+    // Count predecessors, then replay one row at a time in topological
+    // order. Even MAX_OBJECTS objects of OBJECT_LIMIT bytes fit in u64.
+    let visit = |read: &mut ReadSession<&ObjectDatabase>,
+                 id: Oid,
+                 emit: &mut dyn FnMut(usize)|
+     -> Result<Option<ObjectKind>, crate::Error> {
         let loaded;
         let (kind, children) = match known {
             Some(Known::Packed(cache))
                 if let Some(&cached) = cache.ids.get(&id.into())
                     && let Some((kind, links)) = cache.rows[cached as usize].get() =>
             {
-                if links.len() > MAX_EDGES - edges.len() {
-                    return Err(Error::Limit("bitmap graph edges").into());
-                }
                 for &child in links {
                     let target = remap[child as usize];
                     if target == u32::MAX {
                         return Ok(None);
                     }
-                    incoming[target as usize] += 1;
-                    edges.push(target);
+                    emit(target as usize);
                 }
-                types[slot(*kind)].set(inverse[row]);
-                continue;
+                return Ok(Some(*kind));
             }
             Some(Known::Reachable(cache)) if let Some(entry) = cache.get(&id) => {
                 (entry.0, entry.1.as_slice())
@@ -205,19 +194,20 @@ pub(crate) fn encode(
                 (object.kind, loaded.as_slice())
             }
         };
-        types[slot(kind)].set(inverse[row]);
-        if children.len() > MAX_EDGES - edges.len() {
-            return Err(Error::Limit("bitmap graph edges").into());
-        }
         for (child, _) in children {
             let Ok(index) = layout.ids.binary_search(child) else {
                 return Ok(None);
             };
-            incoming[index] += 1;
-            edges.push(index as u32);
+            emit(index);
         }
+        Ok(Some(kind))
+    };
+    for (row, &id) in layout.ids.iter().enumerate() {
+        let Some(kind) = visit(&mut read, id, &mut |target| incoming[target] += 1)? else {
+            return Ok(None);
+        };
+        types[slot(kind)].set(inverse[row]);
     }
-    starts.push(edges.len());
     let mut selected = BTreeSet::new();
     for root in roots {
         let (commit, _) = read.peel(*root, None)?;
@@ -251,13 +241,24 @@ pub(crate) fn encode(
     let mut visited = 0;
     while let Some(row) = pending.pop() {
         visited += 1;
-        for &target in &edges[starts[row]..starts[row + 1]] {
-            let target = target as usize;
-            masks[target] |= masks[row];
+        if types[slot(ObjectKind::Blob)].has(inverse[row]) {
+            continue;
+        }
+        let mask = masks[row];
+        let mut inconsistent = false;
+        let kind = visit(&mut read, layout.ids[row], &mut |target| {
+            masks[target] |= mask;
+            if incoming[target] == 0 {
+                inconsistent = true;
+                return;
+            }
             incoming[target] -= 1;
             if incoming[target] == 0 {
                 pending.push(target);
             }
+        })?;
+        if inconsistent || kind.is_none() {
+            return Err(Error::Malformed("changed bitmap graph").into());
         }
     }
     if visited != count {
@@ -644,7 +645,6 @@ impl<'a> Bitmap<'a> {
         let mut output = Vec::new();
         let mut pending = positive.to_vec();
         let mut reject = negative.to_vec();
-        let mut work = pending.len() + reject.len();
         let mut boundary = BTreeSet::new();
         selected.and_not(excluded);
         selected.and(&self.types[0]);
@@ -655,7 +655,6 @@ impl<'a> Bitmap<'a> {
                 return Err(Error::Malformed("bitmap commit type"));
             }
             for (id, kind) in pack_links(commit, &object)? {
-                add_pack_work(&mut work, 1)?;
                 if kind == ObjectKind::Tree {
                     pending.push(id);
                 } else if let Ok(row) = layout.ids.binary_search(&id)
@@ -664,7 +663,6 @@ impl<'a> Bitmap<'a> {
                 {
                     let parent = reader.read(id)?;
                     let links = pack_links(id, &parent)?;
-                    add_pack_work(&mut work, links.len())?;
                     reject.extend(
                         links
                             .into_iter()
@@ -676,6 +674,7 @@ impl<'a> Bitmap<'a> {
         }
         let mut seen = Bits::new(layout.ids.len());
         for (mut roots, emit) in [(reject, false), (pending, true)] {
+            let mut scheduled = Bits::new(layout.ids.len());
             while let Some(id) = roots.pop() {
                 let row = layout
                     .ids
@@ -691,8 +690,16 @@ impl<'a> Bitmap<'a> {
                 } else {
                     let object = reader.read(id)?;
                     let links = pack_links(id, &object)?;
-                    add_pack_work(&mut work, links.len())?;
-                    roots.extend(links.into_iter().map(|(id, _)| id));
+                    for (child, _) in links {
+                        let row = layout
+                            .ids
+                            .binary_search(&child)
+                            .map_err(|_| Error::Malformed("object absent from full bitmap"))?;
+                        if !scheduled.has(row) {
+                            scheduled.set(row);
+                            roots.push(child);
+                        }
+                    }
                     object.kind
                 };
                 if emit {
@@ -702,14 +709,6 @@ impl<'a> Bitmap<'a> {
         }
         Ok(output)
     }
-}
-
-fn add_pack_work(work: &mut usize, count: usize) -> Result<(), Error> {
-    *work += count;
-    if *work > MAX_EDGES {
-        return Err(Error::Limit("bitmap pack object links"));
-    }
-    Ok(())
 }
 
 fn pack_links(oid: Oid, object: &super::odb::Object) -> Result<Vec<(Oid, ObjectKind)>, Error> {
