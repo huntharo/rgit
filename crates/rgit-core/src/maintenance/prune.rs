@@ -70,8 +70,12 @@ impl Repository {
                 push_root(&mut pending, id, None)?;
             }
         }
-        let known =
-            storage.prune_pack_roots(&mut pending, cutoff, options.exclude_promisor_objects)?;
+        let known = storage.prune_pack_roots(
+            &packs,
+            &mut pending,
+            cutoff,
+            options.exclude_promisor_objects,
+        )?;
         let reached = storage.closure(pending, &shallow, false, known)?;
         let mut report = PruneReport {
             reachable: reached.links.len(),
@@ -250,6 +254,7 @@ impl Storage<'_> {
 
     fn prune_pack_roots(
         &self,
+        snapshot: &BTreeMap<Vec<u8>, Meta>,
         roots: &mut Roots,
         cutoff: i64,
         exclude_promisor: bool,
@@ -264,13 +269,13 @@ impl Storage<'_> {
             let stem = index
                 .strip_suffix(b".idx")
                 .ok_or_else(|| store_corrupt("invalid pack index name"))?;
-            let sidecar = |ext: &[u8]| [b"pack/".as_slice(), stem, ext].concat();
-            let pack = self
-                .objects
-                .lstat(&sidecar(b".pack"))?
-                .ok_or_else(|| changed("pack"))?;
-            let promisor =
-                exclude_promisor && self.objects.lstat(&sidecar(b".promisor"))?.is_some();
+            // Use the same snapshot rechecked before unlink. An empty
+            // catalog needs no pack, but each indexed pack must exist.
+            let sidecar = |ext: &[u8]| [stem, ext].concat();
+            let pack = snapshot
+                .get(&sidecar(b".pack"))
+                .ok_or_else(|| changed("prune pack inventory"))?;
+            let promisor = exclude_promisor && snapshot.contains_key(&sidecar(b".promisor"));
             if !promisor && pack.mtime.0 <= cutoff {
                 continue;
             }

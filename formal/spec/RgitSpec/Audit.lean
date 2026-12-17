@@ -10,7 +10,8 @@ private def specDeclaration (env : Environment) (name : Name) : Bool :=
 
 private def checkDependencies (name : Name) : CommandElabM Unit := do
   for dependency in ← collectAxioms name do
-    unless dependency == `propext || dependency == `Classical.choice ||
+    unless dependency == `propext ||
+        (dependency == `Classical.choice && !(`RgitSpec.Pack.Repack).isPrefixOf name) ||
         dependency == `Quot.sound do
       throwError "{name} depends on disallowed constant {dependency}"
 
