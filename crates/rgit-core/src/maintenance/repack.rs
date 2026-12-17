@@ -442,39 +442,85 @@ impl<'a> Inputs<'a> {
                 &mut self.reader,
             )?)
         };
-        let mut final_packs = self.packs.clone();
-        let mut retire = Vec::new();
-        let mut output = retained;
+        let output = staged.as_ref().map(|s| (s.idx_name(), s.hash)).or(retained);
+        let write_midx = options.write_midx || self.midx.is_some();
+        let replace =
+            staged.is_some() && options.delete && (options.all || strategy.retire_only.is_some());
+        if !created_pack_dir
+            && (staged.is_some()
+                || write_midx
+                || options.write_bitmap
+                || options.delete && !self.loose.is_empty())
+        {
+            storage.objects.sync()?;
+        }
+        transaction.confirm_ownership()?;
+        if let Some(guard) = strategy.gc {
+            guard.confirm_ownership()?;
+        }
+        // Exclude a competing manifest writer through publication. Additive
+        // packs without a manifest change only need their own locks.
+        let mut midx_lock = (write_midx || replace && !self.packs.is_empty())
+            .then(|| LockFile::acquire_at(&pack, MIDX))
+            .transpose()?;
+        if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
+            return Err(changed("multi-pack-index"));
+        }
+        self.confirm_packs(&pack)?;
         if let Some(staged) = &staged {
-            let index_name = staged.idx_name();
+            staged.publish()?;
+        } else if let Some((name, hash)) = &output {
+            let (_, index) = self
+                .reader
+                .verified_single_pack(name)
+                .ok_or_else(|| changed("retained pack index"))?;
+            if crate::store::pack::read_index(&pack, name, storage.hash, PACK_INDEX_LIMIT)?
+                .as_deref()
+                != Some(index)
+            {
+                return Err(changed("retained pack index"));
+            }
+            verify_pack_checksum(&pack, &sibling(name, b".pack"), *hash)?;
+            if write_rev && !self.pack_files.contains_key(&sibling(name, b".rev")) {
+                let rev = crate::store::pack::encode_reverse_from_index(storage.hash, index)?;
+                publish_sidecar_at(&pack, &sibling(name, b".rev"), &rev)?;
+            }
+        }
+
+        // Only the installed output and retained snapshot entries belong
+        // in this MIDX. Never retire a pack discovered during a later scan.
+        let mut final_packs = PackInventory::new();
+        if let Some(staged) = &staged {
             final_packs.insert(
-                index_name.clone(),
+                staged.idx_name(),
                 staged
                     .entries
                     .iter()
                     .map(|(&id, &(offset, _))| (id, offset))
                     .collect(),
             );
-            if (options.all || strategy.retire_only.is_some()) && options.delete {
-                for name in self.packs.keys() {
-                    if *name != index_name
-                        && Some(name.as_slice()) != strategy.keep
-                        && strategy.retire_only.is_none_or(|only| only.contains(name))
-                        && !self.pack_files.contains_key(&sibling(name, b".keep"))
-                        && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
-                    {
-                        final_packs.remove(name);
-                        retire.push(name);
-                    }
-                }
+        }
+        let mut retire = Vec::new();
+        for (name, rows) in &self.packs {
+            if final_packs.contains_key(name) {
+                continue;
             }
-            output = Some((index_name, staged.hash));
+            if replace
+                && Some(name.as_slice()) != strategy.keep
+                && strategy.retire_only.is_none_or(|only| only.contains(name))
+                && !self.pack_files.contains_key(&sibling(name, b".keep"))
+                && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
+            {
+                retire.push(name);
+            } else {
+                final_packs.insert(name.clone(), rows.clone());
+            }
         }
         if final_packs.len() > MAX_PACKS {
             return Err(crate::store::Error::Limit("pack count").into());
         }
         let mut bitmap = None;
-        let midx = if options.write_midx || self.midx.is_some() {
+        let midx = if write_midx {
             let bytes;
             let preferred = if strategy.prefer_largest {
                 final_packs
@@ -537,60 +583,13 @@ impl<'a> Inputs<'a> {
         } else {
             None
         };
-        if !created_pack_dir
-            && (staged.is_some()
-                || midx.is_some()
-                || bitmap.is_some()
-                || options.delete && !self.loose.is_empty())
-        {
-            // An existing directory could have just been created by another
-            // writer. Make its name durable before publishing or pruning.
-            storage.objects.sync()?;
-        }
-        transaction.confirm_ownership()?;
-        if let Some(guard) = strategy.gc {
-            guard.confirm_ownership()?;
-        }
-        // An additive pack without a manifest change needs only its own
-        // publication locks. Retirement must exclude Git's MIDX writer.
-        let mut midx_lock = (midx.is_some() || !retire.is_empty())
-            .then(|| LockFile::acquire_at(&pack, MIDX))
-            .transpose()?;
-        if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
-            return Err(changed("multi-pack-index"));
-        }
-        self.confirm_packs(&pack)?;
         if let (Some(lock), Some(bytes)) = (&mut midx_lock, &midx) {
             lock.write_all(bytes)?;
             lock.sync_content()?;
         }
-        if let Some(staged) = &staged {
-            staged.publish()?;
-        } else if let Some((name, hash)) = &output {
-            let (_, index) = self
-                .reader
-                .verified_single_pack(name)
-                .ok_or_else(|| changed("retained pack index"))?;
-            if crate::store::pack::read_index(&pack, name, storage.hash, PACK_INDEX_LIMIT)?
-                .as_deref()
-                != Some(index)
-            {
-                return Err(changed("retained pack index"));
-            }
-            verify_pack_checksum(&pack, &sibling(name, b".pack"), *hash)?;
-            if write_rev && !self.pack_files.contains_key(&sibling(name, b".rev")) {
-                let rev = crate::store::pack::encode_reverse_from_index(storage.hash, index)?;
-                publish_sidecar_at(&pack, &sibling(name, b".rev"), &rev)?;
-            }
-        }
-        if let Some((lock, old)) = bitmap_lock.take()
-            && let Some((name, _)) = &bitmap
-        {
-            failpoint("maintenance.before-bitmap")?;
-            if bitmap::read(&pack, name)? != old {
-                return Err(changed("bitmap index"));
-            }
-            lock.publish_replacing_readonly()?;
+        transaction.confirm_ownership()?;
+        if let Some(guard) = strategy.gc {
+            guard.confirm_ownership()?;
         }
         failpoint("maintenance.before-midx")?;
         if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
@@ -615,22 +614,35 @@ impl<'a> Inputs<'a> {
         } else {
             midx_lock
         };
+        if let Some((lock, old)) = bitmap_lock.take()
+            && let Some((name, _)) = &bitmap
+        {
+            failpoint("maintenance.before-bitmap")?;
+            if bitmap::read(&pack, name)? != old {
+                return Err(changed("bitmap index"));
+            }
+            lock.publish_replacing_readonly()?;
+        }
         failpoint("maintenance.before-prune")?;
         if let Some(guard) = strategy.gc {
             guard.confirm_ownership()?;
         }
-        for name in retire {
-            self.retire(&pack, name)?;
-        }
-        drop(midx_guard);
-        if let Some(guard) = strategy.gc {
+        transaction.confirm_ownership()?;
+        if let Some(guard) = &midx_guard {
             guard.confirm_ownership()?;
         }
         if options.delete && !self.loose.is_empty() {
             // The verified pack was synced and its index has been published.
             // Reload the inventory before unlinking any loose names.
             let mut read = ReadSession::new(&storage.db);
-            read.pack_inventory(false)?;
+            let visible = read.pack_inventory(false)?;
+            if final_packs
+                .iter()
+                .any(|(name, rows)| visible.get(name) != Some(rows))
+            {
+                return Err(changed("published pack inventory"));
+            }
+            drop(visible);
             for (&id, &meta) in &self.loose {
                 if prune(id) && (selected.contains(&id) || self.packed_ids.contains(&id)) {
                     let path = loose_path(id);
@@ -651,6 +663,19 @@ impl<'a> Inputs<'a> {
                         failpoint("maintenance.loose-pruned")?;
                     }
                 }
+            }
+        }
+        if !retire.is_empty() {
+            failpoint("maintenance.before-retire")?;
+            transaction.confirm_ownership()?;
+            if let Some(guard) = &midx_guard {
+                guard.confirm_ownership()?;
+            }
+            if let Some(guard) = strategy.gc {
+                guard.confirm_ownership()?;
+            }
+            for name in retire {
+                self.retire(&pack, name)?;
             }
         }
         Ok(())
@@ -1345,7 +1370,26 @@ impl<'a> StagedPack<'a> {
             if dir.sub(&self.temp.name)?.id()? != self.temp.staging.id()? {
                 return Err(changed("staged pack directory"));
             }
-            check_file(&self.temp.staging, b"pack", Some(self.synced))?;
+            // Stat data may drift between sync and rename. Accept only the
+            // original regular inode, and rehash and sync it if that happens.
+            let staging = &self.temp.staging;
+            let current = staging
+                .lstat(b"pack")?
+                .ok_or_else(|| changed("staged pack"))?;
+            if current != self.synced {
+                if current.id != self.synced.id
+                    || current.len != self.synced.len
+                    || current.kind != self.synced.kind
+                {
+                    return Err(changed("staged pack"));
+                }
+                verify_pack_checksum(staging, b"pack", self.hash)?;
+                #[cfg(unix)]
+                staging.open_read(b"pack")?.0.sync_all()?;
+                if staging.lstat(b"pack")? != Some(current) {
+                    return Err(changed("staged pack"));
+                }
+            }
             index_lock.confirm_ownership()?;
             pack_lock.confirm_ownership()?;
             self.temp.staging.rename_to(b"pack", dir, &pack)?;
