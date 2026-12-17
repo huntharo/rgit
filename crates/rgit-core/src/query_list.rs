@@ -694,7 +694,7 @@ impl Repository {
         let mut visits = 0;
         while let Some((path, depth, mode, id)) = pending.pop() {
             visits += 1;
-            if visits > 1_000_000 {
+            if visits > u32::MAX as usize {
                 return Err(Error::UnsupportedCapability("ls-tree entry limit"));
             }
             let tree = mode == TreeMode::Tree;

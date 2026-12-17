@@ -33,6 +33,43 @@ pub const fn hash_version(hash: HashKind) -> u8 {
     }
 }
 
+/// Largest interoperable chain length. The next value denotes no parent.
+pub const MAX_COMMITS: usize = 0x6fff_ffff;
+
+/// End of a nonempty split layer, or zero if the sum cannot be addressed.
+pub fn checked_layer_end(base: u64, rows: u64) -> u64 {
+    const LAST: u64 = 1_879_048_191;
+    if base <= LAST && rows <= LAST - base {
+        base + rows
+    } else {
+        0
+    }
+}
+
+/// Saturate the computed topological level at the wire format ceiling.
+pub fn clamp_level(level: u64, ceiling: u64) -> u64 {
+    if level < ceiling { level } else { ceiling }
+}
+
+/// A high byte below the reserved 0x70 range starts a direct parent position.
+pub fn direct_parent(high: u8) -> bool {
+    high < 112
+}
+
+/// Select an inline corrected-date offset or the indexed GDO2 value.
+pub fn select_offset(encoded: u64, overflow: u64) -> u64 {
+    if encoded < 2_147_483_648 {
+        encoded
+    } else {
+        overflow
+    }
+}
+
+/// Strip the EDGE or GDO2 flag from the first byte of a 31-bit index.
+pub fn index_high(marked: u8) -> u8 {
+    marked & 127
+}
+
 /// The high bit of the first byte terminates a commit's extra-parent list.
 pub fn last_edge(first: u8) -> bool {
     first & 128 != 0
@@ -530,4 +567,32 @@ fn corrected_dates_match_wide_successors() {
         levels(&parents, |_| u64::MAX, u64::MAX),
         Err(KernelError::Overflow)
     );
+}
+
+#[test]
+fn graph_format_boundaries() {
+    for a in [
+        0,
+        1,
+        1_500_001,
+        0x6fff_fffe,
+        0x6fff_ffff,
+        0x7000_0000,
+        u64::MAX,
+    ] {
+        for b in [0, 1, 0x7000_0000, u64::MAX] {
+            let sum = u128::from(a) + u128::from(b);
+            assert_eq!(
+                checked_layer_end(a, b),
+                if sum < 0x7000_0000 { sum as u64 } else { 0 }
+            );
+        }
+        assert_eq!(clamp_level(a, 0x3fff_ffff), a.min(0x3fff_ffff));
+    }
+    for high in 0..=255 {
+        assert_eq!(direct_parent(high), u32::from(high) << 24 < NONE);
+        assert_eq!(index_high(high), high % 128);
+    }
+    assert_eq!(select_offset(0x7fff_ffff, u64::MAX), 0x7fff_ffff);
+    assert_eq!(select_offset(0x8000_0000, u64::MAX), u64::MAX);
 }

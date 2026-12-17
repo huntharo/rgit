@@ -266,8 +266,10 @@ impl Repository {
             && crate::replace::for_reads(&self.inner)?.is_empty()
             && self.config_bool("core.commitgraph")? != Some(false)
         {
-            crate::store::commit_graph::load(&common.sub(b"objects")?, self.object_hash())?
-                .map(|(graph, _)| graph)
+            crate::store::commit_graph::WalkGraph::load(
+                &common.sub(b"objects")?,
+                self.object_hash(),
+            )?
         } else {
             None
         };
@@ -285,12 +287,11 @@ impl Repository {
                 graph
                     .position(id.oid())
                     .filter(|&row| {
-                        let recorded = &graph.commits[row];
-                        u64::try_from(date) == Ok(recorded.time)
-                            && recorded
-                                .parents
+                        date == graph.time(row)
+                            && graph
+                                .parents(row)
                                 .iter()
-                                .copied()
+                                .map(|&p| graph.id(p))
                                 .eq(parents.iter().map(|parent| parent.oid()))
                     })
                     .map_or(u64::MAX, |row| graph.generation(row))
