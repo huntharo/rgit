@@ -843,6 +843,17 @@ struct PackWindowCache {
 }
 
 impl PackWindowCache {
+    // A small index can describe a multi-megabyte pack. Bound the
+    // first fill for scattered tree and commit reads on incremental packs.
+    fn indexed(file_len: u64) -> Self {
+        let mut cache = Self::new(file_len);
+        if file_len <= 64 * 1024 * 1024 {
+            cache.window_size = 32 * 1024;
+            cache.max_windows = 64;
+        }
+        cache
+    }
+
     fn new(file_len: u64) -> Self {
         Self {
             file_len,
@@ -1226,7 +1237,7 @@ impl Pack {
         hash: HashKind,
         index: Option<&Index>,
     ) -> Result<Self, Error> {
-        Self::open_indexed(anchor, name, hash, index, None)
+        Self::open_indexed(anchor, name, hash, index, None, false)
     }
 
     pub(super) fn open_indexed(
@@ -1235,6 +1246,7 @@ impl Pack {
         hash: HashKind,
         index: Option<&Index>,
         point: Option<&point::PointIndex>,
+        inspection: bool,
     ) -> Result<Self, Error> {
         let (mut file, meta) = anchor.open_read(name)?;
         if meta.len > MAX_STREAM_PACK {
@@ -1303,6 +1315,7 @@ impl Pack {
                 window_size: 8 * 1024,
                 ..PackWindowCache::new(meta.len)
             },
+            None if inspection && index.is_some() => PackWindowCache::indexed(meta.len),
             None => PackWindowCache::new(meta.len),
         };
         let mut pack = Self {
@@ -1336,6 +1349,14 @@ impl Pack {
     pub(super) fn scattered_reads(&mut self) {
         if self.windows.windows.is_empty() {
             self.windows.window_size = 32 * 1024;
+            self.windows.max_windows = 64;
+        }
+    }
+
+    // Long histories revisit nearby delta bases. Retain more of the
+    // small positional windows without increasing the bytes per miss.
+    pub(super) fn history_reads(&mut self) {
+        if self.windows.window_size == 8 * 1024 {
             self.windows.max_windows = 64;
         }
     }
@@ -2406,6 +2427,25 @@ mod tests {
         ));
         decode.compressed = compressed.to_vec();
         assert_eq!(decode.inflate(0, content.len())?, content);
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_incremental_pack_bounds_scattered_reads() -> Result<(), Error> {
+        for mib in [9, 32, 64] {
+            let len = mib * 1024 * 1024;
+            let mut file = tempfile::tempfile()?;
+            file.set_len(len)?;
+            let mut cache = PackWindowCache::indexed(len);
+            for i in 0..8 {
+                cache.slice_at(&mut file, i * 1024 * 1024)?;
+            }
+            assert_eq!(cache.windows.len(), 8);
+            assert_eq!(
+                cache.windows.iter().map(|w| w.data.len()).sum::<usize>(),
+                8 * 32768
+            );
+        }
         Ok(())
     }
 

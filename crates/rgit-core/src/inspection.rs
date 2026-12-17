@@ -793,9 +793,13 @@ pub(crate) struct InspectionObjects {
 
 impl InspectionObjects {
     pub(crate) fn new(repo: &Repository, common: &Anchor) -> Result<Self, Error> {
+        // Inspection probes scattered trees and commits. General ODB sessions
+        // retain wide windows for repeated reads of large objects.
+        let mut packed = ReadSession::new(repo.inner.object_database()?);
+        packed.inspection = true;
         Ok(Self {
             objects: common.sub(b"objects")?,
-            packed: ReadSession::new(repo.inner.object_database()?),
+            packed,
             absent_fanouts: None,
             loose_blooms: None,
         })
@@ -806,6 +810,16 @@ impl InspectionObjects {
         Ok(repo
             .resolve_commit_with_refs(crate::BStr::new(b"HEAD"), &refs, &mut self.packed)?
             .into())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn history_reader(&self) -> Option<Self> {
+        Some(Self {
+            objects: self.objects.clone(),
+            packed: self.packed.history_reader()?,
+            absent_fanouts: self.absent_fanouts,
+            loose_blooms: None,
+        })
     }
 
     pub(crate) fn expect_long_walk(&mut self) {

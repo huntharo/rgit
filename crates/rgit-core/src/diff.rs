@@ -1980,6 +1980,8 @@ pub(crate) struct ContentChecks<'a> {
     workers: usize,
     start: usize,
     rows: Vec<Result<Check, Error>>,
+    stat_start: usize,
+    stats: Vec<StatCheck>,
     trust: &'a crate::status::Trust,
 }
 
@@ -2008,6 +2010,8 @@ impl<'a> ContentChecks<'a> {
             workers,
             start: 0,
             rows: Vec::new(),
+            stat_start: 0,
+            stats: Vec::new(),
             trust,
         }
     }
@@ -2105,19 +2109,14 @@ impl<'a> ContentChecks<'a> {
         let index = self.index;
         #[cfg(target_os = "macos")]
         let apfs = reader.apfs.as_mut().map(|apfs| {
-            // Amortize directory worker startup across eight content windows.
-            // Only metadata is prefetched. Payloads keep the smaller bound.
-            const PREFETCH: usize = ContentChecks::WINDOW * 8;
-            if start % PREFETCH < Self::WINDOW {
-                apfs.preload(
-                    (start..index.len().min(start.saturating_add(PREFETCH)))
-                        .filter(|&pos| {
-                            index.plain(pos) && matches!(index.mode(pos), 0o100644 | 0o100755)
-                        })
-                        .map(|pos| parent_dir(index.path(pos))),
-                    std::thread::available_parallelism().map_or(self.workers, |n| n.get().min(18)),
-                );
-            }
+            apfs.preload(
+                (start..index.len().min(start.saturating_add(count)))
+                    .filter(|&pos| {
+                        index.plain(pos) && matches!(index.mode(pos), 0o100644 | 0o100755)
+                    })
+                    .map(|pos| parent_dir(index.path(pos))),
+                std::thread::available_parallelism().map_or(self.workers, |n| n.get().min(18)),
+            );
             &*apfs
         });
         let ranges = partition_index_by_dir(index, start, count, self.workers);
@@ -2171,8 +2170,15 @@ impl<'a> ContentChecks<'a> {
         self.start = start;
         self.rows.clear();
         let index = self.index;
-        let end = index.len().min(start + Self::WINDOW);
-        let candidates = self.stat_candidates(reader, start, end - start);
+        // Check the entire metadata prefetch in one scope. Dirty payloads
+        // and attribute decisions still use the smaller ordered window.
+        if start >= self.stat_start + self.stats.len() {
+            self.stat_start = start;
+            let count = (index.len() - start).min(Self::WINDOW * 8);
+            self.stats = self.stat_candidates(reader, start, count);
+        }
+        let end = (self.stat_start + self.stats.len()).min(start + Self::WINDOW);
+        let candidates = &self.stats[start - self.stat_start..];
         let mut pending_reads = 0usize;
         for position in start..end {
             let plan = if index.plain(position)
@@ -3647,6 +3653,8 @@ mod slab_diff_tests {
                 assert!(stats.rows.capacity() <= ContentChecks::WINDOW);
             }
             assert_eq!(prefetched, count);
+            assert_eq!(stats.stat_start, 0);
+            assert_eq!(stats.stats.len(), count);
         }
         Ok(())
     }
