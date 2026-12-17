@@ -1374,10 +1374,14 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         out: &mut dyn std::io::Write,
     ) -> Result<bool, Error> {
         if self.replacement_oid(oid)? == oid {
+            // Count authenticated streams like read_with_origin below. The
+            // fallback already accounts for its own read.
             if self.may_be_loose(oid) && loose::stream_blob(&self.db.borrow().objects, oid, out)? {
+                super::bump_odb_object_read(ObjectKind::Blob);
                 return Ok(true);
             }
             if self.stream_packed_blob(oid, out)? {
+                super::bump_odb_object_read(ObjectKind::Blob);
                 return Ok(false);
             }
         }
@@ -3518,6 +3522,41 @@ mod tests {
     fn record(mut header: Vec<u8>, data: &[u8]) -> Result<Vec<u8>, crate::Error> {
         crate::write::object::compress_at(&mut header, &[], data, 1)?;
         Ok(header)
+    }
+
+    #[test]
+    fn checkout_counts_each_blob_once_across_storage_kinds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let hash = HashKind::Sha1;
+        let id = |byte| loose::object_id(hash, ObjectKind::Blob, &[byte]);
+        let base = record(vec![0x31], b"a")?;
+        let offset = record(vec![0x64, base.len() as u8], &[1, 1, 1, b'b'])?;
+        let mut reference = vec![0x74];
+        reference.extend_from_slice(id(b'a')?.as_bytes());
+        let rows = [
+            (id(b'a')?, base),
+            (id(b'b')?, offset),
+            (id(b'c')?, record(reference, &[1, 1, 1, b'c'])?),
+        ];
+        let db = header_fixture(root.path(), hash, &rows)?;
+        let hex = String::from_utf8(id(b'd')?.to_hex().map_err(Error::from)?)?;
+        let shard = root.path().join("objects").join(&hex[..2]);
+        std::fs::create_dir(&shard)?;
+        std::fs::write(shard.join(&hex[2..]), record(vec![], b"blob 1\0d")?)?;
+
+        // The reference delta uses read_with_origin. Only the other three stream.
+        let mut reader = ReadSession::new(&db);
+        for &byte in b"abcd" {
+            let mut out = Vec::new();
+            super::super::reset_hotpath_counters();
+            assert_eq!(reader.checkout_blob(id(byte)?, &mut out)?, byte == b'd');
+            assert_eq!(out, [byte]);
+            let work = super::super::hotpath_counters();
+            assert_eq!((work.object_reads, work.odb_blob_reads), (1, 1));
+            assert_eq!(work.streamed_blob_bytes, usize::from(byte != b'c'));
+        }
+        Ok(())
     }
 
     #[test]

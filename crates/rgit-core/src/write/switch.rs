@@ -2572,7 +2572,7 @@ fn checkout_attributes(
             #[cfg(unix)]
             let parent = held.as_mut().and_then(|cache| cache.get_held(dir).ok());
             #[cfg(not(unix))]
-            let parent: Option<&Anchor> = None;
+            let parent: Option<Anchor> = None;
             if let Some(parent) = parent {
                 before = read(&parent, b".gitattributes", limit)?;
             } else {

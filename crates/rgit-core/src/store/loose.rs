@@ -95,6 +95,9 @@ pub(super) fn stream_blob(
     if hash.finish()? != oid {
         return Err(Error::HashMismatch(oid));
     }
+    super::count_work(|w| {
+        w.streamed_blob_bytes = w.streamed_blob_bytes.saturating_add(total - header.len());
+    });
     Ok(true)
 }
 
