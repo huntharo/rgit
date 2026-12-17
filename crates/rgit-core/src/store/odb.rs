@@ -9,7 +9,7 @@ use crate::fsx::{Anchor, Kind};
 
 use super::{
     Error, HashKind, ObjectKind, Oid, Repository, alternates, loose,
-    midx::{Midx, valid_idx},
+    midx::{Midx, idx_oid, valid_idx, valid_midx_idx},
     oid_from_hex,
     pack::{self, CompressedRecord, Entry, Index, Pack},
     read_optional,
@@ -522,9 +522,7 @@ impl ObjectDatabase {
                                 && !slot_info.has_index
                             {
                                 let name = pack_name(&slot_info.idx_name)?;
-                                let spelling = &slot_info.idx_name
-                                    [b"pack-".len()..slot_info.idx_name.len() - b".idx".len()];
-                                let expected = oid_from_hex(self.kind, spelling)?;
+                                let expected = idx_oid(&slot_info.idx_name, self.kind)?;
                                 pack::check_pack_trailer(&catalog.pack_dir, &name, expected)?;
                             }
                             *slot = u32::MAX;
@@ -1749,8 +1747,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 let index = slot
                     .index
                     .ok_or(Error::Malformed("missing physical pack index"))?;
-                let spelling = &slot.idx_name[b"pack-".len()..slot.idx_name.len() - b".idx".len()];
-                if index.pack_hash() != oid_from_hex(db.kind, spelling)? {
+                if index.pack_hash() != idx_oid(&slot.idx_name, db.kind)? {
                     return Err(Error::Checksum("pack index name"));
                 }
             }
@@ -1863,9 +1860,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     .open_read(&pack_name)
                     .map_err(Error::from)?;
                 let rebuilt = pack::index_stream(file, db.kind, || Ok(()))?;
-                if rebuilt.hash
-                    != oid_from_hex(db.kind, &name[b"pack-".len()..name.len() - b".idx".len()])?
-                {
+                if rebuilt.hash != idx_oid(&name, db.kind)? {
                     return Err(Error::Checksum("pack name").into());
                 }
                 catalog.index_budget = catalog
@@ -2301,7 +2296,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 .clone()
                 .ok_or(Error::Malformed("missing cloned index"))?;
             let name = &catalog.slots[slot].idx_name;
-            let spelled = oid_from_hex(db.kind, &name[b"pack-".len()..name.len() - b".idx".len()])?;
+            let spelled = idx_oid(name, db.kind)?;
             if index.pack_hash() != spelled {
                 return Err(Error::Checksum("cloned pack index name").into());
             }
@@ -2947,12 +2942,15 @@ impl Catalog {
             .flat_map(|layer| &layer.names)
             .cloned()
             .collect::<Vec<_>>();
-        if names.iter().collect::<BTreeSet<_>>().len() != names.len() {
+        let referenced = names.iter().cloned().collect::<BTreeSet<_>>();
+        if referenced.len() != names.len() {
             return Err(Error::Malformed("duplicate multi-pack-index pack"));
         }
         let mut on_disk = BTreeMap::new();
         for (name, kind) in pack_dir.read_dir(b"")? {
-            if valid_idx(&name, hash) {
+            // A temporary index is a physical index only when MIDX publishes
+            // its exact name. Ignore unrelated orphan repack temporary files.
+            if valid_idx(&name, hash) || referenced.contains(&name) {
                 if !matches!(kind, Kind::File { .. }) {
                     return Err(Error::Malformed("non-regular pack index"));
                 }
@@ -2964,7 +2962,7 @@ impl Catalog {
         }
         let mut slots = Vec::new();
         for name in names.drain(..) {
-            if !valid_idx(&name, hash) {
+            if !valid_midx_idx(&name, hash) {
                 return Err(Error::Malformed("multi-pack-index pack name"));
             }
             let has_index = on_disk.remove(&name).is_some();

@@ -355,6 +355,9 @@ fn inspect_object(
 
 impl Repository {
     pub fn fsck(&self, options: FsckOptions) -> Result<FsckReport, Error> {
+        // Git reads this repository setting before its fsck walk. Reject a
+        // malformed value instead of reporting a clean object graph.
+        self.config_bool("core.filemode")?;
         let storage = Storage::open(self)?;
         let shallow = storage.graph_policy()?;
         let reflogs = options.reflogs && !options.lost_found;

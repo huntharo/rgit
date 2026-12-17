@@ -217,7 +217,7 @@ impl Midx {
         let mut raw = vec![0; (fan - names) as usize];
         read(&mut raw)?;
         let names = parse_names(&raw, packs, header[4], &mut 0)?;
-        if !names.iter().all(|name| valid_idx(name, hash)) {
+        if !names.iter().all(|name| valid_midx_idx(name, hash)) {
             return Err(Error::Malformed("multi-pack-index pack name"));
         }
         let mut fanout = [0; 1024];
@@ -557,6 +557,33 @@ pub(super) fn valid_idx(name: &[u8], kind: HashKind) -> bool {
     name.strip_prefix(b"pack-")
         .and_then(|rest| rest.strip_suffix(b".idx"))
         .is_some_and(|hex| super::oid_from_hex(kind, hex).is_ok())
+}
+
+pub(super) fn valid_midx_idx(name: &[u8], kind: HashKind) -> bool {
+    idx_oid(name, kind).is_ok()
+}
+
+pub(super) fn idx_oid(name: &[u8], kind: HashKind) -> Result<Oid, Error> {
+    let Some(stem) = name.strip_suffix(b".idx") else {
+        return Err(Error::Malformed("pack index name"));
+    };
+    let hex = if let Some(hex) = stem.strip_prefix(b"pack-") {
+        hex
+    } else if let Some(temporary) = stem.strip_prefix(b".tmp-") {
+        let Some(separator) = temporary
+            .windows(b"-pack-".len())
+            .position(|part| part == b"-pack-")
+        else {
+            return Err(Error::Malformed("pack index name"));
+        };
+        if separator == 0 || !temporary[..separator].iter().all(u8::is_ascii_digit) {
+            return Err(Error::Malformed("pack index name"));
+        }
+        &temporary[separator + b"-pack-".len()..]
+    } else {
+        return Err(Error::Malformed("pack index name"));
+    };
+    super::oid_from_hex(kind, hex)
 }
 
 fn parse_names(

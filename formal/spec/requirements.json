@@ -9147,6 +9147,36 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/store/commit_graph.rs::verified_levels_prove_acyclicity_in_one_pass"
+    },
+    "REQ-AUDIT-852": {
+      "statement": "Strict fsck ignores an unpublished linked-worktree administration directory without a gitdir marker on both files and reftable backends, matching C Git after an interrupted add.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/dst_crash_quarantine_audit.rs::fsck_ignores_unpublished_worktree_admin_directory"
+    },
+    "REQ-AUDIT-853": {
+      "statement": "Strict fsck rejects a malformed core.filemode Boolean in repository config, matching C Git's failure on a seeded config bit flip.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/dst_crash_quarantine_audit.rs::fsck_rejects_invalid_core_filemode_boolean"
+    },
+    "REQ-AUDIT-854": {
+      "statement": "Strict fsck accepts a C Git multi-pack-index that names a verified .tmp-<digits>-pack-<hash>.idx pack index on SHA-1 and SHA-256 repositories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/dst_crash_quarantine_audit.rs::fsck_accepts_git_midx_naming_a_temporary_pack"
+    },
+    "REQ-AUDIT-855": {
+      "statement": "Strict fsck ignores an orphan C Git .tmp-<digits>-pack-<hash>.idx without a corresponding temporary pack while verifying the published pack and refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/dst_crash_quarantine_audit.rs::fsck_ignores_orphan_git_temporary_pack_index"
+    },
+    "REQ-AUDIT-856": {
+      "statement": "Strict fsck rejects a corrupt C Git temporary pack index referenced by a multi-pack-index on SHA-1 and SHA-256 repositories while still ignoring orphan temporary indexes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/dst_crash_quarantine_audit.rs::fsck_rejects_corrupt_midx_referenced_temporary_index"
     }
   }
 }
