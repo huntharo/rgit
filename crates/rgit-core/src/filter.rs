@@ -231,11 +231,23 @@ pub(crate) fn smudge_batch<'a>(
     requests: impl IntoIterator<Item = Smudge<'a>>,
     mut budget: usize,
 ) -> Result<BTreeMap<&'a [u8], Vec<u8>>, Error> {
+    let mut result = BTreeMap::new();
+    smudge_each(repo, requests, |path, data| {
+        record(&mut result, &mut budget, path, data)
+    })?;
+    Ok(result)
+}
+
+/// Drain delayed replies without retaining the output of earlier paths.
+pub(crate) fn smudge_each<'a>(
+    repo: &store::Repository,
+    requests: impl IntoIterator<Item = Smudge<'a>>,
+    mut accept: impl FnMut(&'a [u8], Vec<u8>) -> Result<(), Error>,
+) -> Result<(), Error> {
     let mut requests = requests.into_iter().peekable();
     if requests.peek().is_none() {
-        return Ok(BTreeMap::new());
+        return Ok(());
     }
-    let mut result = BTreeMap::new();
     with_drivers(repo, |launcher, drivers| {
         let mut pending: BTreeMap<Vec<u8>, Pending<'_>> = BTreeMap::new();
         for Smudge {
@@ -249,7 +261,7 @@ pub(crate) fn smudge_batch<'a>(
                 continue;
             };
             match driver.convert(launcher, repo, Direction::Smudge, path, input, true) {
-                Ok(Outcome::Data(data)) => record(&mut result, &mut budget, path, data)?,
+                Ok(Outcome::Data(data)) => accept(path, data)?,
                 Ok(Outcome::Delayed) => {
                     let queue = pending.entry(name).or_default();
                     if queue.paths.insert(path, retry_input).is_none() {
@@ -300,7 +312,7 @@ pub(crate) fn smudge_batch<'a>(
                         retry_input,
                         false,
                     ) {
-                        Ok(Outcome::Data(data)) => record(&mut result, &mut budget, path, data)?,
+                        Ok(Outcome::Data(data)) => accept(path, data)?,
                         Ok(Outcome::Delayed) => {
                             return Err(Error::UnsupportedCapability(
                                 "unexpected delayed filter result",
@@ -317,8 +329,7 @@ pub(crate) fn smudge_batch<'a>(
             }
         }
         Ok(())
-    })?;
-    Ok(result)
+    })
 }
 
 impl Pending<'_> {

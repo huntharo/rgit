@@ -325,6 +325,25 @@ paths the physical images stay inside the private journal, where replay
 checks their hashes before publication. Only canonical staged blobs are
 written to the object store.
 
+PWR-887 separates checkout metadata from physical images. The planner
+checks paths and authenticates content before worktree publication. During
+publication an anchored temporary file receives each streamed blob and its
+hash is checked before rename. Preimage checks use content hashes even on
+APFS. A private scratch file holds converted results by offset. The v3
+filtered journal stores the length of its v1 metadata, an image count and
+the metadata followed by records of object ID, length and bytes. Replay
+verifies every record before publication and checks it again on use.
+Readers still accept v1 and v2 journals. Recovery needs enough disk space
+for these images. Existing object and per-filter limits are unchanged.
+
+Index and HEAD or integration markers each have their own rename boundary.
+A crash can expose a whole new index with a whole old HEAD. Journaled
+checkout keeps its exact index postimage until journal removal, then may
+refresh stat fields under a fresh byte comparison and lock. Ordinary switch
+and merge can refresh plain index entries before publication. Only verified
+stage-zero regular files are refreshed. Unsupported index layouts and
+converted files retain conservative stat information.
+
 Octopus merge plans every step against its in-memory result before creating
 the integration journal or writing merge objects. Conflict refusal leaves
 the original checkout, index and refs in place. A clean sequence uses the

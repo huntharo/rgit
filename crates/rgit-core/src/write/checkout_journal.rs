@@ -1,6 +1,7 @@
 //! Replay checkout after a crash with exact index and worktree preconditions.
 
 use super::*;
+use crate::write::switch::Images;
 use crate::{
     ObjectId,
     inspection::store_corrupt,
@@ -9,12 +10,13 @@ use crate::{
         branch::read,
     },
 };
+use std::io::Read;
 
 pub(super) const GUARD: &[u8] = b"checkout-operation.rgit";
 const STATE: &[u8] = b"checkout-projection.rgit";
 const HEADER: &[u8] = b"rgit checkout v1\n";
 const FILTER_HEADER: &[u8] = b"rgit checkout v2\n";
-const DATA_LIMIT: usize = 512 * 1024 * 1024;
+const STREAM_HEADER: &[u8] = b"rgit checkout v3\n";
 
 type BranchChange<'a> = (&'a Head, Option<Oid>, &'a Destination, &'a [u8]);
 
@@ -29,9 +31,24 @@ pub(super) fn save(
     let wt = repo.workdir()?;
     let mut before = Tree::new();
     let mut after = Tree::new();
-    let mut blobs = BTreeMap::new();
-    let mut bytes = 0usize;
+    let mut installs = crate::write::object::WriteReader::default();
+    let mut seen = BTreeSet::new();
+    let mut private = Images::default();
     let private_images = checkout.filter_attributes();
+    let mut capture = |id: Oid, data: &[u8]| -> Result<(), Error> {
+        if seen.insert(id) {
+            if private_images {
+                private.save(&repo.git, id, data)?;
+            } else if installs
+                .install(&repo.common, repo.hash(), crate::ObjectKind::Blob, data)?
+                .oid()
+                != id
+            {
+                return Err(malformed());
+            }
+        }
+        Ok(())
+    };
     for path in paths {
         if target.get(path).is_some_and(|leaf| leaf.mode == 0o160000) {
             continue;
@@ -40,14 +57,14 @@ pub(super) fn save(
         if let Some((leaf, data)) = prior {
             before.insert(path.clone(), leaf);
             if target.get(path) != Some(&leaf) {
-                insert_image(&mut blobs, &mut bytes, leaf.oid, data)?;
+                capture(leaf.oid, &data)?;
             }
         }
         if let Some(&leaf) = target.get(path) {
-            let leaf = if let Some(data) = checkout.smudged(path) {
+            let leaf = if let Some(data) = checkout.smudged(path)? {
                 let oid =
-                    crate::write::hash_object(repo.hash(), crate::ObjectKind::Blob, data)?.oid();
-                insert_image(&mut blobs, &mut bytes, oid, data.to_vec())?;
+                    crate::write::hash_object(repo.hash(), crate::ObjectKind::Blob, &data)?.oid();
+                capture(oid, &data)?;
                 Leaf { oid, ..leaf }
             } else {
                 leaf
@@ -64,15 +81,10 @@ pub(super) fn save(
         after,
         index,
         staged: Tree::new(),
-        blobs,
+        blobs: BTreeMap::new(),
         private_images,
     };
-    let mut data = if private_images {
-        FILTER_HEADER
-    } else {
-        HEADER
-    }
-    .to_vec();
+    let mut data = HEADER.to_vec();
     if let Some((old, old_id, new, message)) = branch {
         data.push(1);
         put_field(&mut data, &old.encode()?)?;
@@ -99,29 +111,30 @@ pub(super) fn save(
     } else {
         data.push(0);
     }
-    if private_images {
-        plan.encode_images(&mut data)?;
-    } else {
-        data.extend_from_slice(&plan.encode()?);
-    }
+    data.extend_from_slice(&plan.encode()?);
     if data.len() > JOURNAL_LIMIT {
         return Err(WorkflowError::Limit("checkout recovery journal").into());
     }
-    let mut installs = crate::write::object::WriteReader::default();
-    for (id, bytes) in plan.blobs.into_iter().filter(|_| !private_images) {
-        if installs
-            .install(&repo.common, repo.hash(), crate::ObjectKind::Blob, &bytes)?
-            .oid()
-            != id
-        {
-            return Err(malformed());
-        }
-    }
     let mut lock = LockFile::private(&repo.git, STATE)?;
-    if read(&repo.git, STATE, JOURNAL_LIMIT)?.is_some() {
+    if repo.git.lstat(STATE)?.is_some() {
         return Err(WorkflowError::Conflict(STATE.to_vec()).into());
     }
+    if private_images {
+        // A length-delimited v1 metadata section followed by authenticated
+        // physical images. Never expose private filter output as loose blobs.
+        lock.write_all(STREAM_HEADER)?;
+        lock.write_all(&(data.len() as u32).to_be_bytes())?;
+        lock.write_all(&(seen.len() as u64).to_be_bytes())?;
+    }
     lock.write_all(&data)?;
+    if private_images {
+        for id in seen {
+            let bytes = private.read(id)?;
+            lock.write_all(id.as_bytes())?;
+            lock.write_all(&u32::try_from(bytes.len()).map_err(boxed)?.to_be_bytes())?;
+            lock.write_all(&bytes)?;
+        }
+    }
     lock.commit()?;
     failpoint("checkout.journal-published")
 }
@@ -132,7 +145,7 @@ pub(super) fn clear(repo: &LocalRepository) -> Result<(), Error> {
 }
 
 pub(super) fn recover(repo: &LocalRepository) -> Result<bool, Error> {
-    let Some(data) = read(&repo.git, STATE, JOURNAL_LIMIT)? else {
+    let Some((data, images)) = load(repo)? else {
         return Ok(false);
     };
     let (mut data, private_images) = match data.strip_prefix(FILTER_HEADER) {
@@ -140,7 +153,7 @@ pub(super) fn recover(repo: &LocalRepository) -> Result<bool, Error> {
         None => (data.strip_prefix(HEADER).ok_or_else(malformed)?, false),
     };
     if !flag(&mut data)? {
-        decode(data, repo, private_images)?.replay_checkout(repo)?;
+        decode(data, repo, private_images)?.replay_checkout(repo, images)?;
         clear(repo)?;
         return Ok(true);
     }
@@ -199,7 +212,7 @@ pub(super) fn recover(repo: &LocalRepository) -> Result<bool, Error> {
             if published {
                 repo.check_head(&new.head, new.id)?;
             }
-            plan.replay_checkout(repo)
+            plan.replay_checkout(repo, images)
         };
         if published {
             project()
@@ -213,20 +226,28 @@ pub(super) fn recover(repo: &LocalRepository) -> Result<bool, Error> {
     Ok(true)
 }
 
-fn insert_image(
-    blobs: &mut BTreeMap<Oid, Vec<u8>>,
-    total: &mut usize,
-    oid: Oid,
-    data: Vec<u8>,
-) -> Result<(), Error> {
-    if let std::collections::btree_map::Entry::Vacant(slot) = blobs.entry(oid) {
-        *total = total.saturating_add(data.len());
-        if *total > DATA_LIMIT {
-            return Err(WorkflowError::Limit("checkout recovery bytes").into());
-        }
-        slot.insert(data);
+fn load(repo: &LocalRepository) -> Result<Option<(Vec<u8>, Images)>, Error> {
+    if repo.git.lstat(STATE)?.is_none() {
+        return Ok(None);
     }
-    Ok(())
+    let (mut file, meta) = repo.git.open_read(STATE)?;
+    let mut header = [0; STREAM_HEADER.len()];
+    file.read_exact(&mut header)?;
+    if header != STREAM_HEADER {
+        return Ok(read(&repo.git, STATE, JOURNAL_LIMIT)?.map(|data| (data, Images::default())));
+    }
+    let mut length = [0; 4];
+    let mut count = [0; 8];
+    file.read_exact(&mut length)?;
+    file.read_exact(&mut count)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length > JOURNAL_LIMIT || length as u64 > meta.len {
+        return Err(malformed());
+    }
+    let mut data = vec![0; length];
+    file.read_exact(&mut data)?;
+    let images = Images::journal(file, repo.hash(), meta.len, u64::from_be_bytes(count))?;
+    Ok(Some((data, images)))
 }
 
 fn decode(data: &[u8], repo: &LocalRepository, private_images: bool) -> Result<PatchPlan, Error> {

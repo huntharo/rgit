@@ -39,6 +39,68 @@ pub(super) fn read_bounded(
     }))
 }
 
+/// Authenticate a loose stream before the caller publishes its private output.
+pub(super) fn stream_blob(
+    objects: &Anchor,
+    oid: Oid,
+    out: &mut dyn std::io::Write,
+) -> Result<bool, Error> {
+    let mut path = oid.to_hex()?;
+    path.insert(2, b'/');
+    if objects.lstat(&path)?.is_none() {
+        return Ok(false);
+    }
+    let (file, meta) = objects.open_read(&path)?;
+    if meta.len > (OBJECT_LIMIT + 1024 * 1024) as u64 {
+        return Err(Error::Limit("compressed object size"));
+    }
+    let mut input = std::io::BufReader::new(file);
+    let mut hash = Checksum::new(oid.kind());
+    let mut header = Vec::new();
+    let mut size = None;
+    let total = inflate_chunks(
+        &mut input,
+        OBJECT_LIMIT + 32,
+        &mut Inflate::new(true, 15),
+        &mut vec![0; 32768],
+        |_| {},
+        |mut bytes| {
+            hash.update(bytes);
+            if size.is_none() {
+                let n = bytes
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map_or(bytes.len(), |i| i + 1);
+                if header.len() + n > 32 {
+                    return Err(Error::Malformed("loose blob header"));
+                }
+                header.extend_from_slice(&bytes[..n]);
+                if !header.ends_with(&[0]) {
+                    return Ok(());
+                }
+                let (parsed, _) = ObjectHeader::parse(&header)?;
+                if parsed.kind != super::ObjectKind::Blob || parsed.size > OBJECT_LIMIT {
+                    return Err(Error::Malformed("checkout blob"));
+                }
+                size = Some(parsed.size);
+                bytes = &bytes[n..];
+            }
+            out.write_all(bytes)?;
+            Ok(())
+        },
+    )?;
+    if size != Some(total - header.len()) || !input.fill_buf()?.is_empty() {
+        return Err(Error::Malformed("loose blob length"));
+    }
+    if hash.finish()? != oid {
+        return Err(Error::HashMismatch(oid));
+    }
+    super::count_work(|w| {
+        w.streamed_blob_bytes = w.streamed_blob_bytes.saturating_add(total - header.len());
+    });
+    Ok(true)
+}
+
 /// Authenticate one physical loose object for fsck. Keep only the header
 /// of a blob. A later .gitmodules or lost-found read needs its payload.
 pub(crate) fn inspect(objects: &Anchor, path: &[u8], id: Oid) -> Result<Object, Error> {

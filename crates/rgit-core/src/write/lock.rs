@@ -326,6 +326,26 @@ impl<'a> LockFile<'a> {
         Self::stage(anchor, rel, 0o666, Staging::Scratch)
     }
 
+    /// Create an owner-only anonymous spool through the same anchored,
+    /// identity-checked cleanup as a scratch index. Only handles escape.
+    pub(super) fn spool(anchor: &'a Anchor) -> Result<(File, File), Error> {
+        let name = format!(".rgit-images-{}", super::object::unique_suffix());
+        let lock = Self::stage(anchor, name.as_bytes(), 0o600, Staging::Scratch)?;
+        let writer = lock
+            .file
+            .as_ref()
+            .ok_or(Error::Injected("missing spool"))?
+            .file()
+            .try_clone()?;
+        let (reader, _) = anchor.open_read(name.as_bytes())?;
+        if Identity::of_file(&reader)? != lock.identity {
+            return Err(Error::Injected("checkout spool replaced"));
+        }
+        lock.confirm_ownership()?;
+        drop(lock);
+        Ok((writer, reader))
+    }
+
     fn stage(anchor: &'a Anchor, rel: &[u8], mode: u32, staging: Staging) -> Result<Self, Error> {
         #[cfg(not(any(unix, windows)))]
         if staging != Staging::Git {

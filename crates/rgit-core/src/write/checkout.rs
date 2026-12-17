@@ -648,12 +648,12 @@ impl LocalRepository {
                 {
                     projected.next();
                 }
-                if let Some((path, leaf, data)) = projected.peek()
+                if let Some((path, leaf, len)) = projected.peek()
                     && *path == row.path
                     && row.oid == leaf.oid
                     && !row.skip_worktree
                 {
-                    row.stat[9] = data.len() as u32;
+                    row.stat[9] = *len as u32;
                 }
             }
         }
@@ -703,8 +703,10 @@ impl LocalRepository {
         let guard = self.worktrees_lock()?;
         let mut index_lock = LockFile::acquire_at(&self.git, b"index")?;
         snapshot.confirm(&self.git)?;
-        index_lock.write_all(&bytes)?;
-        index_lock.sync_content()?;
+        if journaled {
+            index_lock.write_all(&bytes)?;
+            index_lock.sync_content()?;
+        }
         let apply = || {
             failpoint("switch.before-worktree")?;
             guard.confirm_ownership()?;
@@ -724,6 +726,12 @@ impl LocalRepository {
             }
             checkout.apply(wt, donors.as_ref())?;
             failpoint("switch.after-worktree")?;
+            if !journaled {
+                let refreshed = checkout.refreshed_index(self, &bytes)?;
+                index_lock.write_all(refreshed.as_deref().unwrap_or(&bytes))?;
+                index_lock.sync_content()?;
+            }
+            snapshot.confirm(&self.git)?;
             index_lock.publish_synced()?;
             failpoint("switch.after-index")
         };
@@ -741,6 +749,7 @@ impl LocalRepository {
         }
         if journaled {
             journal::clear(self)?;
+            let _ = checkout.refresh_published(self, &bytes);
         }
         // Projection is committed. Optional maintenance cannot change its result.
         drop(guard);
@@ -1270,6 +1279,9 @@ impl LocalRepository {
             lock.publish_synced()?;
         }
         journal::clear(self)?;
+        if let Some(bytes) = &bytes {
+            let _ = checkout.refresh_published(self, bytes);
+        }
         Ok(count)
     }
 }

@@ -274,6 +274,15 @@ preserved delete/modify files) for crash replay. Edits requiring conversion or
 non-regular mode changes can still be refused. There is no automatic backup
 stash. Checkout diagnostics and exact nonzero exit codes can differ from Git.
 
+Checkout, switch and merge project trees without an aggregate blob-byte
+limit (PWR-887). Planning retains path, mode, identity and size information.
+Plain local loose blobs, direct pack records and offset deltas stream into
+private files. Alternate stores, replacement objects, reference deltas,
+conversions and verified copy-on-write donors can require a file-sized
+buffer. Existing per-object, conversion, patch and index limits still apply.
+Filtered checkout can use temporary disk space proportional to the physical
+images needed for recovery.
+
 ### Orphan branches (PWR-599)
 
 `checkout --orphan <name> [<start-point>]` points HEAD at the unborn branch

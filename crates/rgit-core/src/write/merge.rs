@@ -24,8 +24,8 @@ use super::{
     refs::{create_ref_dirs, format_signature},
     sparse_checkout::{SparsePaths, SparseWorking},
     switch::{
-        Checkout, IndexSnapshot, Leaf, Tree, TreeSnapshot, changed_paths, encode_index, entry,
-        indexed_gitlinks, validate_names,
+        BlobSource, Checkout, Images, IndexSnapshot, Leaf, Tree, TreeSnapshot, changed_paths,
+        encode_index, entry, indexed_gitlinks, validate_names,
     },
 };
 
@@ -2208,7 +2208,10 @@ impl<'a> History<'a> {
             if !next.stages.is_empty() {
                 return Err(Error::OctopusConflict);
             }
-            next.blobs.append(&mut merged.blobs);
+            for id in merged.blobs.ids() {
+                next.blobs
+                    .save(&self.local.git, id, &merged.blobs.read(id)?)?;
+            }
             merged = next;
             tips.push(tip);
         }
@@ -2580,14 +2583,16 @@ impl<'a> History<'a> {
                     state.strategy,
                 )?;
                 if state.rebase.fix_whitespace {
-                    plan.blobs.append(&mut pending);
+                    for (id, bytes) in std::mem::take(&mut pending) {
+                        plan.blobs.save(&self.local.git, id, &bytes)?;
+                    }
                 }
                 // Only a final conflict can reference a virtual base blob.
                 // The final worktree contains side entries or newly merged data.
                 if !pending.is_empty() {
                     for base in plan.stages.values().filter_map(|stages| stages.base) {
                         if let Some(data) = pending.remove(&base.oid) {
-                            plan.blobs.insert(base.oid, data);
+                            plan.blobs.save(&self.local.git, base.oid, &data)?;
                         }
                     }
                 }
@@ -2852,12 +2857,27 @@ impl<'a> History<'a> {
         } else {
             None
         };
-        self.repo.install_prepared(
-            &self.local.common,
-            plan.blobs
-                .iter()
-                .map(|(&oid, data)| (oid.into(), ObjectKind::Blob, data.as_slice())),
-        )?;
+        // Keep object-before-name publication without rebuilding an
+        // in-memory map of all merged and conflict-marker payloads.
+        let mut ids = plan.blobs.ids().peekable();
+        while ids.peek().is_some() {
+            let mut batch = Vec::new();
+            let mut size = 0;
+            for id in ids.by_ref().take(256) {
+                let bytes = plan.blobs.read(id)?;
+                size += bytes.len();
+                batch.push((id, bytes));
+                if size >= 4 * 1024 * 1024 {
+                    break;
+                }
+            }
+            self.repo.install_prepared(
+                &self.local.common,
+                batch
+                    .iter()
+                    .map(|(oid, data)| ((*oid).into(), ObjectKind::Blob, data.as_slice())),
+            )?;
+        }
         for stages in plan.stages.values() {
             for leaf in [stages.base, stages.ours, stages.theirs]
                 .into_iter()
@@ -2937,8 +2957,6 @@ impl<'a> History<'a> {
             self.write_original(state.original)?;
             self.start_rebase_markers(state)?;
         }
-        index_lock.write_all(&bytes)?;
-        index_lock.sync_content()?;
         state.phase = Phase::Applying(worktree);
         self.write_state(state)?;
         let pending_revert = state.kind == HistoryKind::Revert
@@ -2964,6 +2982,10 @@ impl<'a> History<'a> {
         self.local.check_head(&expected, Some(state.current))?;
         failpoint("integration.before-checkout")?;
         checkout.apply(wt, None)?;
+        let refreshed = checkout.refreshed_index(&self.local, &bytes)?;
+        index_lock.write_all(refreshed.as_deref().unwrap_or(&bytes))?;
+        index_lock.sync_content()?;
+        snapshot.confirm(&self.local.git)?;
         index_lock.publish_synced()?;
         if state.no_commit && !conflict && !pending_revert {
             // The staged tree is the next step's base; HEAD never moves.
@@ -4127,7 +4149,7 @@ struct Prepared {
 struct IntegrationPlan {
     worktree: Tree,
     stages: BTreeMap<Vec<u8>, Stages>,
-    blobs: Blobs,
+    blobs: Images,
 }
 
 impl IntegrationPlan {
@@ -4135,7 +4157,7 @@ impl IntegrationPlan {
         Self {
             worktree,
             stages: BTreeMap::new(),
-            blobs: BTreeMap::new(),
+            blobs: Images::default(),
         }
     }
 
@@ -4145,7 +4167,7 @@ impl IntegrationPlan {
         ours: &Tree,
         theirs: &Tree,
         (base_label, label): (&[u8], &[u8]),
-        pending: Option<&Blobs>,
+        pending: Option<&dyn BlobSource>,
         strategy: StrategyOptions,
     ) -> Result<Self, Error> {
         let mut reader = crate::store::odb::ReadSession::new(&history.db);
@@ -4156,8 +4178,12 @@ impl IntegrationPlan {
             ours,
             theirs,
             history.rename_threshold,
-            |entry| match pending.and_then(|blobs| blobs.get(&entry.id.oid())) {
-                Some(bytes) => Ok(bytes.clone()),
+            |entry| match pending
+                .map(|blobs| blobs.load(entry.id.oid()))
+                .transpose()?
+                .flatten()
+            {
+                Some(bytes) => Ok(bytes),
                 None => blob(&mut reader, entry.id.oid()),
             },
         )?;
@@ -4177,7 +4203,7 @@ impl IntegrationPlan {
         let mut plan = Self {
             worktree: aligned.tree,
             stages: aligned.conflicts,
-            blobs: Blobs::new(),
+            blobs: Images::default(),
         };
         let paths: BTreeSet<_> = base
             .keys()
@@ -4226,12 +4252,16 @@ impl IntegrationPlan {
                     let driver = history.repo.merge_driver(&attrs)?;
                     let [base, ours, theirs] =
                         [stages.base, stages.ours, stages.theirs].map(|leaf| {
-                            leaf.map(
-                                |leaf| match pending.and_then(|blobs| blobs.get(&leaf.oid)) {
-                                    Some(bytes) => Ok(bytes.clone()),
+                            leaf.map(|leaf| {
+                                match pending
+                                    .map(|blobs| blobs.load(leaf.oid))
+                                    .transpose()?
+                                    .flatten()
+                                {
+                                    Some(bytes) => Ok(bytes),
                                     None => blob(&mut reader, leaf.oid),
-                                },
-                            )
+                                }
+                            })
                             .transpose()
                         });
                     let (mut base, mut ours, mut theirs) = (
@@ -4285,7 +4315,7 @@ impl IntegrationPlan {
                     };
                     if let Some(data) = bytes {
                         let oid = hash_object(history.local.hash(), ObjectKind::Blob, &data)?.oid();
-                        plan.blobs.insert(oid, data);
+                        plan.blobs.save(&history.local.git, oid, &data)?;
                         Some(Leaf { oid, mode })
                     } else {
                         stages.ours

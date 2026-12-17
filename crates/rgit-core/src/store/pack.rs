@@ -1531,11 +1531,12 @@ impl Pack {
 
     // Connectivity has no outgoing edges to discover in a blob. Authenticate
     // its complete stream, retaining only the ordinary decoder scratch space.
-    pub(super) fn verify_direct_blob(
+    pub(super) fn stream_direct_blob(
         &mut self,
         entry: Entry,
         oid: Oid,
         decode: &mut DecodeBuffers,
+        out: &mut dyn std::io::Write,
     ) -> Result<bool, Error> {
         let len = self.record_len(entry)?;
         // Connectivity consumes each direct blob once. Limit the ordinary
@@ -1579,6 +1580,7 @@ impl Pack {
             },
             |chunk| {
                 hash.update(chunk);
+                out.write_all(chunk)?;
                 Ok(())
             },
         )?;
@@ -2189,11 +2191,17 @@ fn blob_hash(oid: Oid, size: usize) -> Result<super::loose::Checksum, Error> {
     Ok(hash)
 }
 
-pub(super) fn verify_blob_delta(oid: Oid, base: &[u8], mut delta: &[u8]) -> Result<(), Error> {
+pub(super) fn stream_blob_delta(
+    oid: Oid,
+    base: &[u8],
+    mut delta: &[u8],
+    out: &mut dyn std::io::Write,
+) -> Result<(), Error> {
     let target = delta_target(base, &mut delta, OBJECT_LIMIT)?;
     let mut hash = blob_hash(oid, target)?;
     walk_delta(base, delta, target, |slice| {
         hash.update(slice);
+        out.write_all(slice)?;
         Ok(())
     })?;
     if hash.finish()? != oid {
@@ -2299,9 +2307,11 @@ mod tests {
         for hash in [HashKind::Sha1, HashKind::Sha256] {
             let id = crate::store::loose::object_id(hash, ObjectKind::Blob, b"bXYe!ab")?;
             let delta = [6, 7, 0x91, 1, 4, 1, b'!', 0x90, 2];
-            verify_blob_delta(id, b"abXYef", &delta)?;
+            let mut output = Vec::new();
+            stream_blob_delta(id, b"abXYef", &delta, &mut output)?;
+            assert_eq!(output, b"bXYe!ab");
             assert!(matches!(
-                verify_blob_delta(id, b"abXYdf", &delta),
+                stream_blob_delta(id, b"abXYdf", &delta, &mut std::io::sink()),
                 Err(Error::HashMismatch(_))
             ));
             for bad in [
@@ -2313,7 +2323,7 @@ mod tests {
                 vec![6, 0, 1, b'a'],
             ] {
                 assert!(matches!(
-                    verify_blob_delta(id, b"abXYef", &bad),
+                    stream_blob_delta(id, b"abXYef", &bad, &mut std::io::sink()),
                     Err(Error::Malformed(_))
                 ));
             }

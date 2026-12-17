@@ -9436,6 +9436,79 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::maintenance_gc_refuses_replaced_git_sentinel"
     },
+    "REQ-WRITE-960": {
+      "statement": "Unsafe paths and obstructions refuse the metadata plan before any leaf mutation.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.WriteLifecycle.Checkout.preflight"
+    },
+    "REQ-WRITE-961": {
+      "statement": "Checkout publication requires a successful preflight of every planned edit.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.WriteLifecycle.Checkout.checked_before_publication"
+    },
+    "REQ-WRITE-962": {
+      "statement": "Each index, HEAD or merge-state crash cut observes a complete old or new file with durable roots and CAS before publication.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.WriteLifecycle.Checkout.whole_durable_cut"
+    },
+    "REQ-WRITE-963": {
+      "statement": "Checkout and replay publish and clean up only owned lock identities.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.WriteLifecycle.Checkout.foreign_locks"
+    },
+    "REQ-WRITE-964": {
+      "statement": "Resolving a blob preserves the count of pending edits until installation advances the cursor.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.WriteLifecycle.Checkout.progress"
+    },
+    "REQ-WRITE-965": {
+      "statement": "Only an environment action can displace a foreign lock, including during acquisition and cleanup.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.WriteLifecycle.Checkout.no_displacement"
+    },
+    "REQ-WRITE-966": {
+      "statement": "A 520 MiB switch, interrupted checkout and packed merge match C Git index stages and contents within the RSS bound.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/workflow_ergonomics.rs::streaming_checkout_and_merge_above_512_mib",
+      "notes": "Run explicitly with --ignored on Unix. The debug build exercises the crash cut."
+    },
+    "REQ-WRITE-967": {
+      "statement": "A fresh checkout resumes after journal, worktree and index publication cuts across files and reftable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/workflow_ergonomics.rs::ergonomic_write_journals_recover_in_all_layouts"
+    },
+    "REQ-WRITE-968": {
+      "statement": "APFS merge, switch and checkout refuse mapped edits both live and after final unmap.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/workflow_ergonomics.rs::streaming_projection_preserves_apfs_mapped_edits"
+    },
+    "REQ-WRITE-969": {
+      "statement": "Replacing a loose target after checkout preflight fails authentication before rename and leaves recovery possible.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/workflow_ergonomics.rs::streamed_blob_is_authenticated_again_before_rename"
+    },
+    "REQ-WRITE-970": {
+      "statement": "Index and HEAD rename only after every streaming worker edit has been installed.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.WriteLifecycle.Checkout.complete_before_index_or_head"
+    },
+    "REQ-WRITE-971": {
+      "statement": "Corrupt private checkout payloads prevent replay before any worktree or index publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/workflow_ergonomics.rs::streamed_private_checkout_rejects_corrupt_spooled_images"
+    },
     "REQ-WRITE-918": {
       "statement": "Mailbox abort preserves live private stages and cleans abandoned stages on retry.",
       "tier": "os_oracle",

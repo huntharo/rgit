@@ -788,7 +788,12 @@ impl LocalRepository {
             cleanup,
             &paths,
             false,
-            (&db, remaining.as_ref().map(|_| &working.blobs)),
+            (
+                &db,
+                remaining
+                    .as_ref()
+                    .map(|_| &working.blobs as &dyn super::switch::BlobSource),
+            ),
         )?;
         plan.refuse_untracked_overwrites(&source)?;
         // Also check attributes when the index differs but cleanup needs no
