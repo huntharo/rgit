@@ -2327,9 +2327,13 @@ another worktree's private refs; rgit retains them.
   reverse order. Forward indexes share a 2 GiB catalog budget. Large files
   undergo header and length checks before the reader allocates their tables.
   Bitmaps are capped at 256 MiB including optional name hashes and trailers.
-  Full pack verification in `fsck` stores four-byte references to distinct
-  targets and allows up to 256 million links. The smaller 67,108,864-link
-  budget still applies to name retention and the loose-object walk.
+  Full `fsck` tracks distinct objects and forward references in one table.
+  The 16,777,216-object resource limit includes unresolved targets. Repeated
+  tree entries do not consume additional slots. There is no aggregate link
+  limit. Reports that need reachability or paths reread non-blob objects.
+  Loose blobs and large direct pack blobs are hashed in chunks. Delta
+  reconstruction and checks of `.gitmodules` still need bounded payloads.
+  Strict checks warn about historic tags that lack a tagger.
 - `repack -b` writes a v1 reachability bitmap for a complete pack. With
   `--write-midx` or an existing MIDX, it writes a bitmap for the new MIDX.
   `multi-pack-index write --bitmap` writes the same MIDX bitmap for the

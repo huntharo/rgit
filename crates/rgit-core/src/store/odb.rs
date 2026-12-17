@@ -1843,7 +1843,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         mut visit: impl FnMut(Oid, &Object) + Send,
     ) -> Result<PackInventory, Error> {
         self.with_catalog(|db, catalog| {
-            Self::inventory(db, catalog, verify, true, |id, object| {
+            Self::inventory(db, catalog, verify, true, ScanMode::Full, |id, object| {
                 visit(id, object);
                 Ok::<(), Error>(())
             })
@@ -1855,10 +1855,17 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         cache: &mut super::bitmap::Inventory,
     ) -> Result<PackInventory, Error> {
         self.with_catalog(|db, mut catalog| {
-            let packs = Self::inventory(db, catalog.as_deref_mut(), false, false, |_, _| Ok(()))?;
+            let packs = Self::inventory(
+                db,
+                catalog.as_deref_mut(),
+                false,
+                false,
+                ScanMode::Full,
+                |_, _| Ok(()),
+            )?;
             *cache = super::bitmap::Inventory::new(&packs)?;
             if let Some(catalog) = catalog {
-                Self::verify_inventory(db, catalog, true, |id, object| {
+                Self::verify_inventory(db, catalog, true, ScanMode::Full, |id, object| {
                     let _ = cache.record(id, object);
                     Ok(())
                 })?;
@@ -1867,21 +1874,41 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         })
     }
 
-    pub(crate) fn pack_inventory_try_visiting<E: Send>(
+    /// Fsck only needs blob identities. The visitor gets an empty payload
+    /// for large direct blobs after streaming size, CRC and hash validation.
+    pub(crate) fn fsck_inventory<E: Send>(
         &mut self,
         verify: bool,
         parallel: bool,
         mut visit: impl FnMut(Oid, &Object) -> Result<(), E> + Send,
-    ) -> Result<PackInventory, Result<Error, E>> {
+    ) -> Result<BTreeMap<Vec<u8>, FsckIndex>, Result<Error, E>> {
         let mut callback_err: Option<E> = None;
-        let result = self.with_catalog(|db, catalog| {
-            Self::inventory(db, catalog, verify, parallel, |id, object| {
-                if let Err(err) = visit(id, object) {
-                    callback_err = Some(err);
-                    return Err(Error::Limit("inventory visit aborted"));
+        let result = self.with_catalog(|db, mut catalog| {
+            Self::inventory(
+                db,
+                catalog.as_deref_mut(),
+                verify,
+                parallel,
+                ScanMode::Fsck,
+                |id, object| {
+                    if let Err(err) = visit(id, object) {
+                        callback_err = Some(err);
+                        return Err(Error::Limit("inventory visit aborted"));
+                    }
+                    Ok(())
+                },
+            )?;
+            let mut indexes = BTreeMap::new();
+            if let Some(catalog) = catalog {
+                for slot in &catalog.slots {
+                    let index = slot
+                        .index
+                        .clone()
+                        .ok_or(Error::Malformed("missing scan index"))?;
+                    indexes.insert(slot.idx_name.clone(), FsckIndex(index));
                 }
-                Ok(())
-            })
+            }
+            Ok(indexes)
         });
         if let Some(err) = callback_err {
             return Err(Err(err));
@@ -1892,7 +1919,14 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     pub(crate) fn physical_pack_inventory(&self, verify: bool) -> Result<PackInventory, Error> {
         let db = self.db.borrow();
         let mut catalog = Catalog::open_with_midx(&db.objects, db.kind, false)?;
-        let inventory = Self::inventory(db, catalog.as_mut(), verify, false, |_, _| Ok(()))?;
+        let inventory = Self::inventory(
+            db,
+            catalog.as_mut(),
+            verify,
+            false,
+            ScanMode::Full,
+            |_, _| Ok(()),
+        )?;
         if let Some(catalog) = catalog {
             for slot in catalog.slots {
                 let index = slot
@@ -1984,6 +2018,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         catalog: Option<&mut Catalog>,
         verify: bool,
         parallel: bool,
+        mode: ScanMode,
         mut visit: impl FnMut(Oid, &Object) -> Result<(), Error> + Send,
     ) -> Result<PackInventory, CatalogError> {
         let Some(catalog) = catalog else {
@@ -2020,16 +2055,23 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     .ok_or(Error::Limit("pack index budget"))?;
                 catalog.slots[slot].index = Some(Arc::new(Index::parse(db.kind, rebuilt.index)?));
             }
+            let need_rows = mode != ScanMode::Fsck || !catalog.midx.is_empty();
             let index = catalog
                 .index(slot)?
                 .ok_or(Error::Malformed("MIDX pack has no index"))?;
-            let rows = index.rows().collect::<Result<BTreeMap<_, _>, _>>()?;
-            result.insert(name, rows);
+            if need_rows {
+                let rows = index.rows().collect::<Result<BTreeMap<_, _>, _>>()?;
+                result.insert(name, rows);
+            }
         }
         Midx::validate_layers(&catalog.midx, db.kind, &result)?;
+        if mode == ScanMode::Fsck {
+            // The registry reuses the catalog indexes after validation.
+            result.clear();
+        }
         if verify {
             let visit = std::sync::Mutex::new(&mut visit);
-            Self::verify_inventory(db, catalog, parallel, |id, object| {
+            Self::verify_inventory(db, catalog, parallel, mode, |id, object| {
                 let mut inspect = visit
                     .lock()
                     .map_err(|_| Error::Malformed("pack visitor failed"))?;
@@ -2043,10 +2085,11 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         db: &ObjectDatabase,
         catalog: &mut Catalog,
         parallel: bool,
+        mode: ScanMode,
         visit: impl Fn(Oid, &Object) -> Result<(), Error> + Sync,
     ) -> Result<(), CatalogError> {
         for slot in 0..catalog.slots.len() {
-            if parallel && Self::scan_parallel(catalog, slot, false, &visit)? {
+            if parallel && Self::scan_parallel(catalog, slot, mode, &visit)? {
                 continue;
             }
             let entries = catalog.pack_order(slot)?;
@@ -2054,6 +2097,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             for entry in entries {
                 cache.current_offset = entry.offset;
                 let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
+                if mode == ScanMode::Fsck && catalog.stream_large_blob(slot, entry, id)? {
+                    visit(
+                        id,
+                        &Object {
+                            kind: ObjectKind::Blob,
+                            data: Vec::new(),
+                        },
+                    )?;
+                    continue;
+                }
                 let verified = Self::resolve_entry(
                     Some(db),
                     catalog,
@@ -2507,9 +2560,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     fn scan_parallel<E: From<Error> + Send>(
         catalog: &mut Catalog,
         slot: usize,
-        transfer: bool,
+        mode: ScanMode,
         visit: impl Fn(Oid, &Object) -> Result<(), E> + Sync,
     ) -> Result<bool, E> {
+        let transfer = mode == ScanMode::Transfer;
         let index = catalog.slots[slot]
             .index
             .clone()
@@ -2562,6 +2616,18 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 for entry in batch {
                     bases.current_offset = entry.offset;
                     let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
+                    if mode == ScanMode::Fsck
+                        && local.stream_large_blob(0, entry, id).map_err(Error::from)?
+                    {
+                        visit(
+                            id,
+                            &Object {
+                                kind: ObjectKind::Blob,
+                                data: Vec::new(),
+                            },
+                        )?;
+                        continue;
+                    }
                     let object = Self::resolve_entry(
                         None,
                         &mut local,
@@ -2632,7 +2698,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         hash: HashKind,
         index: Vec<u8>,
         visit: impl Fn(Oid, &Object) -> Result<(), E> + Sync,
-    ) -> Result<(Oid, Vec<u8>), E> {
+    ) -> Result<VerifiedPack, E> {
         if index.len() > PACK_INDEX_LIMIT {
             return Err(Error::Limit("pack index size").into());
         }
@@ -2642,13 +2708,14 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if index.object_count() > pack::MAX_PACK_OBJECTS {
             return Err(Error::Limit("indexed transfer pack object count").into());
         }
-        if !Self::scan_parallel(&mut catalog, 0, true, &visit)? {
+        if !Self::scan_parallel(&mut catalog, 0, ScanMode::Transfer, &visit)? {
             Self::visit_index(None, &mut catalog, 0, index.entries_in_pack_order(), visit)?;
         }
-        drop(catalog);
-        let index =
-            Arc::try_unwrap(index).map_err(|_| Error::Malformed("shared transfer index"))?;
-        Ok((pack_hash, index.into_bytes()))
+        Ok(VerifiedPack {
+            catalog,
+            index,
+            pack_hash,
+        })
     }
 
     /// Validate a small single pack in parallel, sharing the immutable
@@ -2884,6 +2951,51 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     }
 }
 
+/// Share the verified index bytes instead of copying every ID and offset
+/// into a second inventory while the fsck registry is resident.
+pub(crate) struct FsckIndex(Arc<Index>);
+
+impl FsckIndex {
+    pub(crate) fn rows(&self) -> impl Iterator<Item = Result<(Oid, u64), Error>> + '_ {
+        self.0.rows()
+    }
+
+    pub(crate) fn offset(&self, id: Oid) -> Result<Option<u64>, Error> {
+        Ok(self.0.find(id)?.map(|entry| entry.offset))
+    }
+}
+
+/// Retain the exact private catalog for bounded replay before publication.
+pub(crate) struct VerifiedPack {
+    catalog: Catalog,
+    index: Arc<Index>,
+    pack_hash: Oid,
+}
+
+impl VerifiedPack {
+    pub(crate) fn read(&mut self, id: Oid) -> Result<Object, Error> {
+        let entry = self.index.find(id)?.ok_or(Error::MissingObject(id))?;
+        let resolved = ReadSession::<&ObjectDatabase>::resolve_entry(
+            None,
+            &mut self.catalog,
+            0,
+            entry,
+            BaseCache::Session,
+            None,
+            OBJECT_LIMIT,
+        )
+        .map_err(Error::from)?;
+        Ok(Arc::unwrap_or_clone(resolved.object))
+    }
+
+    pub(crate) fn into_index(self) -> Result<(Oid, Vec<u8>), Error> {
+        drop(self.catalog);
+        let index =
+            Arc::try_unwrap(self.index).map_err(|_| Error::Malformed("shared transfer index"))?;
+        Ok((self.pack_hash, index.into_bytes()))
+    }
+}
+
 pub(crate) type PackInventory = BTreeMap<Vec<u8>, BTreeMap<Oid, u64>>;
 
 enum CatalogError {
@@ -2923,6 +3035,13 @@ struct ResolvedHeader {
     instructions: usize,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ScanMode {
+    Full,
+    Fsck,
+    Transfer,
+}
+
 struct Catalog {
     // Physical offsets are valid only for this catalog generation.
     headers: HashMap<(usize, u64), ResolvedHeader>,
@@ -2945,6 +3064,27 @@ struct Catalog {
 }
 
 impl Catalog {
+    fn stream_large_blob(
+        &mut self,
+        slot: usize,
+        entry: Entry,
+        id: Oid,
+    ) -> Result<bool, CatalogError> {
+        let (kind, size) = self.open_pack(slot)?.record_header(entry)?;
+        if size < 1024 * 1024 || !matches!(kind, pack::Kind::Object(ObjectKind::Blob)) {
+            return Ok(false);
+        }
+        let mut decode = self.decode.take().unwrap_or_default();
+        let streamed = self.open_pack(slot)?.stream_direct_blob(
+            entry,
+            id,
+            &mut decode,
+            &mut std::io::sink(),
+        )?;
+        self.decode = Some(decode);
+        Ok(streamed)
+    }
+
     fn indexed_transfer(
         anchor: &Anchor,
         name: &[u8],

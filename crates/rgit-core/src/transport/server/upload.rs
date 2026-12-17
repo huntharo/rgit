@@ -618,23 +618,25 @@ fn authorize(
         let db = repo.inner.local_object_database()?;
         let mut reader = ReadSession::new(&db);
         let shallow = crate::transport::shallow::read(repo, repo.inner.shared())?;
-        let mut pending: Vec<_> = advertised.into_iter().collect();
-        let mut seen = BTreeSet::new();
-        let mut budget = store::pack::MAX_PACK_LINKS;
+        let mut pending: Vec<_> = advertised.iter().copied().collect();
+        let mut seen = advertised;
         while let Some(id) = pending.pop() {
             cancel.check()?;
-            if !seen.insert(id) {
-                continue;
-            }
             if unadvertised.remove(&id) && unadvertised.is_empty() {
                 break;
             }
             let object = reader.read(id)?;
             let links = local::scoped_links(repo.object_hash(), id, &object, &shallow)?;
-            budget = budget
-                .checked_sub(links.len() + 1)
-                .ok_or(Error::Protocol("fetch want reachability exceeds limit"))?;
-            pending.extend(links.into_iter().map(|(target, _)| target));
+            for (target, _) in links {
+                if seen.insert(target) {
+                    if seen.len() > store::pack::MAX_PACK_OBJECTS {
+                        return Err(Error::Protocol(
+                            "fetch want reachability exceeds object limit",
+                        ));
+                    }
+                    pending.push(target);
+                }
+            }
         }
         if !unadvertised.is_empty() {
             return Err(Error::Protocol("fetch wanted an unreachable object"));

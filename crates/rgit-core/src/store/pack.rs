@@ -23,9 +23,6 @@ pub(super) const LARGE: u32 = 1 << 31;
 /// File-backed streams only. In-memory encoders keep their smaller bound.
 pub(crate) const MAX_STREAM_PACK: u64 = 64 * 1024 * 1024 * 1024;
 pub(crate) const MAX_PACK_OBJECTS: usize = 16_777_216;
-// A full winget-pkgs history has over 6 GiB of decoded trees. A link
-// takes at least 29 bytes on disk and four bytes in the connectivity graph.
-pub(crate) const MAX_PACK_LINKS: usize = 256_000_000;
 pub(super) const MAX_ROW_SIDECAR: usize = 12 + MAX_PACK_OBJECTS * 4 + 2 * 32;
 const FANOUT_SIZE: usize = 256 * 4;
 const COMPRESSED_LIMIT: usize = OBJECT_LIMIT + 1024 * 1024;
@@ -1711,6 +1708,10 @@ impl Pack {
     }
 
     pub(super) fn record_kind(&mut self, entry: Entry) -> Result<Kind, Error> {
+        self.record_header(entry).map(|(kind, _)| kind)
+    }
+
+    pub(super) fn record_header(&mut self, entry: Entry) -> Result<(Kind, usize), Error> {
         let len = self.record_len(entry)?;
         let mut reader = WindowReader {
             file: &mut self.file,
@@ -1718,8 +1719,7 @@ impl Pack {
             pos: entry.offset,
             remaining: len,
         };
-        let (kind, _) = read_header(&mut reader, entry.offset, self.hash)?;
-        Ok(kind)
+        read_header(&mut reader, entry.offset, self.hash)
     }
 
     fn record_len(&self, entry: Entry) -> Result<u64, Error> {

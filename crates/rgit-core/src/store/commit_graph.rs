@@ -33,6 +33,14 @@ pub(crate) const MAX_LEVEL: u64 = (1 << 30) - 1;
 const TIME_LIMIT: u64 = 1 << 34;
 const OFFSET_MAX: u64 = (1 << 31) - 1;
 
+fn check_row_count(start: usize, count: usize) -> Result<(), Error> {
+    start
+        .checked_add(count)
+        .filter(|&total| total <= MAX_COMMITS && total < NONE as usize)
+        .ok_or(Error::Limit("commit-graph size"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 std::thread_local! {
     /// Commit rows evaluated by generation computations (scaling oracle).
@@ -400,10 +408,7 @@ impl Graph {
             }
             let count = oids.len() / width;
             let start = self.levels.len();
-            start
-                .checked_add(count)
-                .filter(|&total| total <= MAX_COMMITS && total < NONE as usize)
-                .ok_or(Error::Limit("commit-graph size"))?;
+            check_row_count(start, count)?;
             let ids = oids
                 .chunks_exact(width)
                 .map(|id| Oid::from_bytes(hash, id))
@@ -1027,6 +1032,20 @@ mod tests {
             });
         }
         Ok(commits)
+    }
+
+    #[test]
+    fn graph_row_budget_accepts_linux_and_bounds_split_layers() -> Result<(), Error> {
+        check_row_count(0, 1_510_789)?;
+        check_row_count(1_000_000, 510_789)?;
+        check_row_count(0, MAX_COMMITS)?;
+        for (base, count) in [(MAX_COMMITS, 1), (1, usize::MAX), (usize::MAX, 1)] {
+            assert!(matches!(
+                check_row_count(base, count),
+                Err(Error::Limit("commit-graph size"))
+            ));
+        }
+        Ok(())
     }
 
     #[test]

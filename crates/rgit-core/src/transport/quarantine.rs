@@ -153,8 +153,12 @@ impl<'a> Quarantine<'a> {
         let anchor = self.directory.anchor()?;
         let mut followed = Vec::new();
         let boundaries = validation.boundaries;
-        let ((hash, index), graph) =
-            validate_with_links(hash, &validation, &mut followed, cancel, |visit| {
+        let (pack, graph) = validate_with_links(
+            hash,
+            &validation,
+            &mut followed,
+            cancel,
+            |visit| {
                 let graph = std::sync::Mutex::new(visit);
                 ReadSession::<&ObjectDatabase>::inspect_indexed_pack(
                     &anchor,
@@ -183,23 +187,24 @@ impl<'a> Quarantine<'a> {
                         }
                     },
                 )
-            })?;
+            },
+            |pack, id| Ok(pack.read(id)?),
+        )?;
+        // In a finite acyclic graph every node descends from a source.
+        // A copied pack is exactly the requested closure iff each source
+        // is wanted and no omitted object is needed.
         if only_wants {
-            let mut pending = validation.wants.iter().copied().collect::<Vec<_>>();
-            let mut seen = BTreeSet::new();
-            while let Some(oid) = pending.pop() {
+            for node in &graph.rows {
                 cancel.check()?;
-                if seen.insert(oid) {
-                    let node = graph
-                        .get(&oid)
-                        .ok_or(crate::Error::MissingObject(oid.into()))?;
-                    pending.extend(graph.children(node).map(|target| target.id));
+                if !node.referenced && !validation.wants.contains(&node.id) {
+                    return Ok(None);
+                }
+                if !node.present {
+                    return Err(crate::Error::MissingObject(node.id.into()).into());
                 }
             }
-            if seen.len() != graph.rows.len() {
-                return Ok(None);
-            }
         }
+        let (hash, index) = pack.into_index()?;
         self.stage_index(&index)?;
         failpoint("transport.pack-validated")?;
         Ok(Some((hash, followed)))
@@ -437,25 +442,42 @@ pub(super) fn validate_objects<'r>(
     followed: &mut Vec<&'r RemoteRef>,
     cancel: &Cancellation,
 ) -> Result<(), Error> {
-    validate_with_objects(hash, validation, followed, cancel, |visit| {
-        for (&oid, object) in objects {
-            visit(oid, object)?;
-        }
-        Ok(())
-    })
+    validate_with_links(
+        hash,
+        validation,
+        followed,
+        cancel,
+        |visit| {
+            for (&oid, object) in objects {
+                cancel.check()?;
+                visit(
+                    oid,
+                    object.kind,
+                    scoped_links(hash, oid, object, validation.boundaries)?,
+                )?;
+            }
+            Ok(())
+        },
+        |_, id| {
+            objects
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| crate::Error::MissingObject(id.into()).into())
+        },
+    )
     .map(drop)
 }
 
 type Edges = Vec<(Oid, ObjectKind)>;
-// Intern forward references as well as received objects. Each target's
-// expected kind is checked on every reference and again when it arrives.
-// The row vector doubles as the work queue, so repeated tree edges cost
-// one u32 each, with no second queue of full object IDs.
+// Only same-kind links can participate in a cycle (tag -> commit ->
+// tree -> blob). Check every kind, but replay wide rows from the already
+// verified source instead of retaining an unbounded adjacency list.
+const CACHE_CHILDREN: usize = 16;
+
 #[derive(Default)]
 pub(super) struct Connectivity {
     positions: std::collections::HashMap<ObjectId, u32>,
     rows: Vec<Node>,
-    targets: Vec<u32>,
 }
 
 struct Node {
@@ -463,7 +485,11 @@ struct Node {
     kind: Option<ObjectKind>,
     present: bool,
     required: bool,
-    children: std::ops::Range<u32>,
+    referenced: bool,
+    received: bool,
+    incoming: u64,
+    tag_target: Option<u32>,
+    children: Option<Box<[u32]>>,
 }
 
 impl Connectivity {
@@ -488,7 +514,11 @@ impl Connectivity {
             kind,
             present: false,
             required: false,
-            children: 0..0,
+            referenced: false,
+            received: false,
+            incoming: 0,
+            tag_target: None,
+            children: Some(Box::default()),
         });
         Ok(row)
     }
@@ -499,16 +529,24 @@ impl Connectivity {
             // Every physical copy was already independently hash-verified.
             return Ok(());
         }
-        if edges.len() > crate::store::pack::MAX_PACK_LINKS - self.targets.len() {
-            return Err(Error::Protocol("pack connectivity exceeds link limit"));
-        }
-        let start = self.targets.len() as u32;
+        let mut children = Vec::new();
         for (target, expected) in edges {
             let child = self.intern(target, Some(expected))?;
-            self.targets.push(child);
+            self.rows[child as usize].referenced = true;
+            if kind == ObjectKind::Tag {
+                self.rows[row].tag_target = Some(child);
+            }
+            if kind == expected {
+                // At most MAX_PACK_OBJECTS objects of OBJECT_LIMIT bytes.
+                self.rows[child as usize].incoming += 1;
+                if children.len() <= CACHE_CHILDREN {
+                    children.push(child);
+                }
+            }
         }
         self.rows[row].present = true;
-        self.rows[row].children = start..self.targets.len() as u32;
+        self.rows[row].children =
+            (children.len() <= CACHE_CHILDREN).then(|| children.into_boxed_slice());
         Ok(())
     }
 
@@ -517,69 +555,55 @@ impl Connectivity {
         node.present.then_some(node)
     }
 
-    fn children(&self, node: &Node) -> impl Iterator<Item = &Node> {
-        self.targets[node.children.start as usize..node.children.end as usize]
+    fn check_cycles(
+        &mut self,
+        cancel: &Cancellation,
+        mut replay: impl FnMut(&Node) -> Result<Edges, Error>,
+    ) -> Result<(), Error> {
+        let mut ready: Vec<_> = self
+            .rows
             .iter()
-            .map(|&row| &self.rows[row as usize])
-    }
-
-    fn check_cycles(&self, cancel: &Cancellation) -> Result<(), Error> {
-        #[derive(Clone, Copy, PartialEq)]
-        enum Visit {
-            New,
-            Active,
-            Done,
-        }
-        let mut state = vec![Visit::New; self.rows.len()];
-        let mut stack = Vec::new();
-        for root in 0..self.rows.len() {
+            .enumerate()
+            .filter_map(|(i, node)| (node.incoming == 0).then_some(i))
+            .collect();
+        let mut visited = 0;
+        while let Some(row) = ready.pop() {
             cancel.check()?;
-            if state[root] != Visit::New {
-                continue;
-            }
-            state[root] = Visit::Active;
-            stack.push((root, self.rows[root].children.clone()));
-            while let Some((row, children)) = stack.last_mut() {
-                let Some(edge) = children.next() else {
-                    state[*row] = Visit::Done;
-                    stack.pop();
-                    continue;
-                };
-                let child = self.targets[edge as usize] as usize;
-                match state[child] {
-                    Visit::Active => return Err(Error::Protocol("cyclic pack connectivity")),
-                    Visit::New => {
-                        state[child] = Visit::Active;
-                        stack.push((child, self.rows[child].children.clone()));
+            visited += 1;
+            let node = &mut self.rows[row];
+            let children = match node.children.take() {
+                Some(children) => children,
+                None => {
+                    let mut ids = Vec::new();
+                    for (target, kind) in replay(node)? {
+                        if Some(kind) == node.kind {
+                            ids.push(
+                                *self
+                                    .positions
+                                    .get(&target.into())
+                                    .ok_or(Error::Protocol("changed pack links"))?,
+                            );
+                        }
                     }
-                    Visit::Done => {}
+                    ids.into_boxed_slice()
+                }
+            };
+            for child in children {
+                let index = child as usize;
+                let count = &mut self.rows[index].incoming;
+                *count = count
+                    .checked_sub(1)
+                    .ok_or(Error::Protocol("changed pack links"))?;
+                if *count == 0 {
+                    ready.push(index);
                 }
             }
         }
+        if visited != self.rows.len() {
+            return Err(Error::Protocol("cyclic pack connectivity"));
+        }
         Ok(())
     }
-}
-
-fn validate_with_objects<'r, T>(
-    hash: HashKind,
-    validation: &Validation<'_, 'r>,
-    followed: &mut Vec<&'r RemoteRef>,
-    cancel: &Cancellation,
-    read_pack: impl FnOnce(
-        &mut (dyn FnMut(Oid, &Object) -> Result<(), Error> + Send),
-    ) -> Result<T, Error>,
-) -> Result<(T, Connectivity), Error> {
-    let boundaries = validation.boundaries;
-    validate_with_links(hash, validation, followed, cancel, |visit| {
-        read_pack(&mut |oid, object| {
-            cancel.check()?;
-            visit(
-                oid,
-                object.kind,
-                scoped_links(hash, oid, object, boundaries)?,
-            )
-        })
-    })
 }
 
 pub(super) fn validate_with_links<'r, T>(
@@ -590,13 +614,33 @@ pub(super) fn validate_with_links<'r, T>(
     read_pack: impl FnOnce(
         &mut (dyn FnMut(Oid, ObjectKind, Edges) -> Result<(), Error> + Send),
     ) -> Result<T, Error>,
+    mut reload: impl FnMut(&mut T, Oid) -> Result<Object, Error>,
 ) -> Result<(T, Connectivity), Error> {
     let mut graph = Connectivity::default();
-    let result = read_pack(&mut |oid, kind, edges| {
+    let mut parents = validation.ancestry.map(|_| Ancestry::new());
+    let mut result = read_pack(&mut |oid, kind, edges| {
         cancel.check()?;
+        if kind == ObjectKind::Commit
+            && let Some(parents) = &mut parents
+        {
+            parents.entry(oid).or_insert_with(|| {
+                edges
+                    .iter()
+                    .filter_map(|&(id, k)| (k == ObjectKind::Commit).then_some(id))
+                    .collect()
+            });
+        }
         graph.insert(oid, kind, edges)
     })?;
-    let graph = validate_graph(hash, validation, followed, cancel, Some(graph))?;
+    for node in &mut graph.rows {
+        node.received = node.present;
+    }
+    let graph = validate_graph(hash, validation, followed, cancel, Some(graph), |id| {
+        reload(&mut result, id)
+    })?;
+    if let (Some(ancestry), Some(parents)) = (validation.ancestry, parents) {
+        ancestry.borrow_mut().extend(parents);
+    }
     Ok((result, graph))
 }
 
@@ -607,7 +651,9 @@ pub(super) fn destination_complete(
     validation: &Validation<'_, '_>,
     cancel: &Cancellation,
 ) -> Result<bool, Error> {
-    match validate_graph(hash, validation, &mut Vec::new(), cancel, None) {
+    match validate_graph(hash, validation, &mut Vec::new(), cancel, None, |_| {
+        Err(Error::Protocol("unexpected received object"))
+    }) {
         Ok(_) => Ok(true),
         Err(Error::Store(e)) if matches!(*e, crate::store::Error::MissingObject(_)) => Ok(false),
         Err(e) => Err(e),
@@ -620,26 +666,12 @@ fn validate_graph<'r>(
     followed: &mut Vec<&'r RemoteRef>,
     cancel: &Cancellation,
     pack: Option<Connectivity>,
+    mut reload: impl FnMut(Oid) -> Result<Object, Error>,
 ) -> Result<Connectivity, Error> {
     // Even an empty received pack must satisfy the negotiated closure.
     let received_pack = pack.is_some();
     let mut graph = pack.unwrap_or_default();
     let mut existing = validation.destination.map(ReadSession::new);
-    if let Some(ancestry) = validation.ancestry {
-        let mut ancestry = ancestry.borrow_mut();
-        for node in &graph.rows {
-            if node.present && node.kind == Some(ObjectKind::Commit) {
-                ancestry.insert(
-                    node.id,
-                    graph
-                        .children(node)
-                        .filter(|child| child.kind == Some(ObjectKind::Commit))
-                        .map(|child| child.id)
-                        .collect(),
-                );
-            }
-        }
-    }
     followed.extend(validation.optional.iter().copied().filter(|reference| {
         reference
             .id
@@ -745,9 +777,9 @@ fn validate_graph<'r>(
             if !seen.insert(oid) || seen.len() > 64 {
                 return Err(Error::Protocol("tag peeling cycle or depth limit"));
             }
-            let target = graph
-                .children(node)
-                .next()
+            let target = node
+                .tag_target
+                .map(|index| &graph.rows[index as usize])
                 .ok_or(Error::Protocol("tag has no target"))?;
             oid = target.id;
             if !target.present {
@@ -780,7 +812,17 @@ fn validate_graph<'r>(
             followed.push(reference);
         }
     }
-    graph.check_cycles(cancel)?;
+    graph.check_cycles(cancel, |node| {
+        let object = if node.received {
+            reload(node.id)?
+        } else {
+            existing
+                .as_mut()
+                .ok_or(Error::Protocol("missing seed reader"))?
+                .read(node.id)?
+        };
+        scoped_links(hash, node.id, &object, validation.boundaries)
+    })?;
     Ok(graph)
 }
 
@@ -837,6 +879,42 @@ mod boundary_policy_matrix_audit {
                 "pack object points to a missing or mistyped object"
             ))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn wide_rows_replay_once_and_still_reject_cycles() -> Result<(), Error> {
+        let id = |i| Oid::Sha1([i; 20]);
+        let edges = vec![(id(2), ObjectKind::Tree); CACHE_CHILDREN + 1];
+        for cycle in [false, true] {
+            let mut graph = Connectivity::default();
+            graph.insert(id(1), ObjectKind::Tree, edges.clone())?;
+            graph.insert(
+                id(2),
+                ObjectKind::Tree,
+                if cycle {
+                    vec![(id(3), ObjectKind::Tree)]
+                } else {
+                    vec![]
+                },
+            )?;
+            graph.insert(id(3), ObjectKind::Tree, vec![(id(2), ObjectKind::Tree)])?;
+            let mut reads = 0;
+            let result = graph.check_cycles(&Cancellation::default(), |node| {
+                assert_eq!(node.id, id(1));
+                reads += 1;
+                Ok(edges.clone())
+            });
+            assert_eq!(reads, 1);
+            if cycle {
+                assert!(matches!(
+                    result,
+                    Err(Error::Protocol("cyclic pack connectivity"))
+                ));
+            } else {
+                result?;
+            }
+        }
         Ok(())
     }
 
@@ -909,6 +987,7 @@ mod boundary_policy_matrix_audit {
                                 }
                                 Ok(())
                             },
+                            |_, _| unreachable!(),
                         );
                         if cycle {
                             assert!(matches!(
