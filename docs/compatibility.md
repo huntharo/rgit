@@ -168,6 +168,17 @@ For large batches, `commit` groups duplicate staged IDs during pack ordering
 and keeps the first index position for error reporting. It still checks each
 distinct blob and reconstructs tree IDs from staged entries.
 
+### Commit in repositories with loose history (PWR-881)
+
+Commit checks known object IDs through anchored paths. It can skip absent
+fanout directories, but does not enumerate their contents to build a filter
+for a single commit. A packed miss still retries a skipped loose lookup.
+Work still depends on the staged entries, distinct trees and pack catalog.
+
+Existing loose trees are verified and synced in bounded groups before
+publishing new objects. Each file and touched directory retains its
+durability barrier. Active failpoints keep the serial order.
+
 ### Staging and initial local push (PWR-851)
 
 When the index has a cache tree, `add` keeps directory IDs it can reproduce

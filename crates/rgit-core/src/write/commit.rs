@@ -400,7 +400,7 @@ impl Repository {
                 let db = db.clone();
                 workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                     let _guard = crate::fsx::enter_io_scope(io);
-                    let mut lane = crate::store::odb::ReadSession::new(db);
+                    let mut lane = crate::store::odb::ReadSession::for_writes(db);
                     let result =
                         check_blob_headers(chunk, |id| Ok(lane.read_header(id.oid())?.0.into()));
                     (result, crate::store::hotpath_counters())

@@ -174,3 +174,99 @@ fn tracking_rows_share_packed_refs() -> Result {
     );
     Ok(())
 }
+
+#[cfg(debug_assertions)]
+fn commit_io(root: &std::path::Path) -> Result<String> {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+        .current_dir(root)
+        .args(["commit", "--allow-empty", "-q", "-m", "depth"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("empty"))
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env("RGIT_TEST_COUNT_IO", "1")
+        .env("RGIT_TEST_COUNT_WRITE_IO", "1")
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    Ok(String::from_utf8(out.stderr)?)
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn commit_io_is_independent_of_history_and_loose_neighbors() -> Result {
+    // One packed leaf, one tree and one parent at every depth. Populate
+    // exactly the shard the staged lookup touches, keeping fanout fixed.
+    let measure = |depth: usize| -> Result<[usize; 3]> {
+        let files = [("file", "contents")];
+        let parents: Vec<_> = (1..depth).collect();
+        let mut commits = vec![("main", &[][..], &files[..])];
+        commits.extend(parents.chunks(1).map(|p| ("main", p, &files[..])));
+        let tmp = crate::merge_p0_matrix::history("sha1", &commits)?;
+        let root = tmp.path();
+        let blob = crate::support::git(root, &["rev-parse", "HEAD:file"])?;
+        let shard = root
+            .join(".git/objects")
+            .join(std::str::from_utf8(&blob.stdout[..2])?);
+        fs::create_dir_all(&shard)?;
+        for i in 0..depth {
+            // Unrelated object names must never need a payload read.
+            fs::write(shard.join(format!("{i:038x}")), [])?;
+        }
+        let mut counts = [0; 3];
+        for line in commit_io(root)?.lines() {
+            if let Some(record) = line.strip_prefix("rgit-test-io ") {
+                let (op, weight) = record.split_once(' ').ok_or("missing IO weight")?;
+                let slot = match op {
+                    "scan" => 0,
+                    "open_read" => 1,
+                    "lstat" => 2,
+                    _ => continue,
+                };
+                counts[slot] += weight.parse::<usize>()?;
+            }
+        }
+        Ok(counts)
+    };
+    // Stay above fast-import’s default small-pack unpack threshold.
+    let work = [measure(128)?, measure(256)?, measure(512)?];
+    eprintln!("commit [scan work, opens, stats] {work:?}");
+    for counts in work {
+        for (count, base) in counts.into_iter().zip(work[0]) {
+            assert!(count > 0 && count <= base + 4, "{work:?}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn commit_batches_syncs_without_skipping_existing_loose_trees() -> Result {
+    use crate::support::git;
+    let tmp = crate::support::fixture("sha1")?;
+    let root = tmp.path();
+    // Unique child names keep all 50 trees distinct even with one blob.
+    for i in 0..50 {
+        let dir = root.join(format!("d{i}"));
+        fs::create_dir(&dir)?;
+        fs::write(dir.join(format!("f{i}")), "data")?;
+    }
+    git(root, &["add", "."])?;
+    let tree = git(root, &["write-tree"])?;
+    let events = commit_io(root)?;
+    // 50 subtrees, the root, the new commit and its loose parent.
+    assert_eq!(
+        events.matches("rgit-test-write-io obj-file-sync 1").count(),
+        53
+    );
+    let batches = events
+        .matches("rgit-test-write-io obj-reuse-batch 1")
+        .count();
+    assert!((1..=3).contains(&batches), "{events}");
+    assert_eq!(
+        git(root, &["rev-parse", "HEAD^{tree}"])?.stdout,
+        tree.stdout
+    );
+    Ok(())
+}

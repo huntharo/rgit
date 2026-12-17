@@ -162,6 +162,23 @@ pub(super) fn install_batch_shared(
         name: Vec<u8>,
     }
 
+    // Existing loose trees require the same durability barrier as new
+    // objects. Hold only a chunk of verified handles and finish syncing
+    // all of them before publishing any new object. Keep failpoints serial.
+    let allow_parallel = !failpoint_active();
+    let mut existing = Vec::new();
+    let mut sync_existing = |file: File| -> Result<(), Error> {
+        if !allow_parallel {
+            return sync_read_only(&file);
+        }
+        existing.push(file);
+        if existing.len() == BATCH_CHUNK_SIZE {
+            sync_existing_batch(&existing)?;
+            existing.clear();
+        }
+        Ok(())
+    };
+
     let mut to_write: Vec<Pending<'_>> = Vec::new();
     for item in items {
         if !seen.insert(item.id) {
@@ -182,7 +199,7 @@ pub(super) fn install_batch_shared(
                         match fan.lstat(&name)? {
                             None => false,
                             Some(meta) if matches!(meta.kind, Kind::File { .. }) => {
-                                sync_read_only(&verify_loose_object(&fan, &name, &item.id)?)?;
+                                sync_existing(verify_loose_object(&fan, &name, &item.id)?)?;
                                 touched_fanouts.insert(fanout);
                                 continue;
                             }
@@ -209,7 +226,7 @@ pub(super) fn install_batch_shared(
             match fan.lstat(&name)? {
                 None => {}
                 Some(meta) if matches!(meta.kind, Kind::File { .. }) => {
-                    sync_read_only(&verify_loose_object(fan, &name, &item.id)?)?;
+                    sync_existing(verify_loose_object(fan, &name, &item.id)?)?;
                     touched_fanouts.insert(fanout);
                     continue;
                 }
@@ -225,7 +242,7 @@ pub(super) fn install_batch_shared(
                 Some(db) => db,
                 None => {
                     observe_io("obj-odb-open", 1);
-                    odb.insert(ReadSession::new(ObjectDatabase::open(common, hash)?))
+                    odb.insert(ReadSession::for_writes(ObjectDatabase::open(common, hash)?))
                 }
             };
             match db.read(item.id.oid()) {
@@ -247,6 +264,9 @@ pub(super) fn install_batch_shared(
     }
     drop(odb);
 
+    sync_existing_batch(&existing)?;
+    drop(existing);
+
     // Group objects sharing a fan-out directory into adjacent slots so chunking
     // keeps fan-out descriptor reuse maximal.
     to_write.sort_by(|a, b| a.fanout.cmp(&b.fanout).then_with(|| a.name.cmp(&b.name)));
@@ -255,7 +275,6 @@ pub(super) fn install_batch_shared(
     let mut published_items: Vec<([u8; 2], ObjectId)> = Vec::with_capacity(to_write.len());
     let mut deflate = Deflate::new(1, true, 15);
     let mut scratch = vec![0u8; 64 * 1024];
-    let allow_parallel = !failpoint_active();
 
     let cleanup_temps = |written: &mut [WrittenTemp], fan_map: &BTreeMap<[u8; 2], Anchor>| {
         for temp in written.iter_mut() {
@@ -323,7 +342,13 @@ pub(super) fn install_batch_shared(
         }
 
         // Phase 2: sync every temporary file in the chunk before publishing.
-        let sync_result = sync_files_batch(&written, allow_parallel && written.len() >= 2);
+        let sync_result = sync_batch(&written, allow_parallel, |item| {
+            if let Some(file) = item.file.as_ref() {
+                observe_io("obj-file-sync", 1);
+                file.sync_all()?;
+            }
+            Ok(())
+        });
         // Close all temporary file handles promptly once synced.
         for temp in &mut written {
             temp.file.take();
@@ -403,13 +428,37 @@ struct WrittenTemp {
     file: Option<File>,
 }
 
-fn sync_files_batch(items: &[WrittenTemp], parallel: bool) -> Result<(), Error> {
+fn sync_existing_batch(files: &[File]) -> Result<(), Error> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    observe_io("obj-reuse-batch", 1);
+    sync_batch(files, true, sync_read_only)
+}
+
+fn sync_dirs_batch(dirs: &[(bool, Anchor)], parallel: bool) -> Result<(), Error> {
+    let sync_one = |(is_objects, dir): &(bool, Anchor)| -> Result<(), Error> {
+        observe_io(
+            if *is_objects {
+                "obj-objects-sync"
+            } else {
+                "obj-fan-sync"
+            },
+            1,
+        );
+        dir.sync()
+    };
+    sync_batch(dirs, parallel, sync_one)
+}
+
+fn sync_batch<T: Sync>(
+    items: &[T],
+    parallel: bool,
+    sync_one: impl Fn(&T) -> Result<(), Error> + Sync,
+) -> Result<(), Error> {
     if !parallel || items.len() < 2 {
-        for item in items {
-            if let Some(file) = item.file.as_ref() {
-                observe_io("obj-file-sync", 1);
-                file.sync_all()?;
-            }
+        for entry in items {
+            sync_one(entry)?;
         }
         return Ok(());
     }
@@ -421,10 +470,7 @@ fn sync_files_batch(items: &[WrittenTemp], parallel: bool) -> Result<(), Error> 
             if index >= items.len() {
                 return Ok(());
             }
-            if let Some(file) = items[index].file.as_ref() {
-                observe_io("obj-file-sync", 1);
-                file.sync_all()?;
-            }
+            sync_one(&items[index])?;
         }
     };
     std::thread::scope(|scope| {
@@ -447,67 +493,6 @@ fn sync_files_batch(items: &[WrittenTemp], parallel: bool) -> Result<(), Error> 
                     if first_err.is_none() {
                         first_err =
                             Some(Error::UnsupportedCapability("object sync worker panicked"));
-                    }
-                }
-            }
-        }
-        match first_err {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    })
-}
-
-fn sync_dirs_batch(dirs: &[(bool, Anchor)], parallel: bool) -> Result<(), Error> {
-    let sync_one = |(is_objects, dir): &(bool, Anchor)| -> Result<(), Error> {
-        observe_io(
-            if *is_objects {
-                "obj-objects-sync"
-            } else {
-                "obj-fan-sync"
-            },
-            1,
-        );
-        dir.sync()
-    };
-    if !parallel || dirs.len() < 2 {
-        for entry in dirs {
-            sync_one(entry)?;
-        }
-        return Ok(());
-    }
-    let workers = dirs.len().min(BATCH_SYNC_WORKERS);
-    let next = AtomicUsize::new(0);
-    let run_worker = || -> Result<(), Error> {
-        loop {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            if index >= dirs.len() {
-                return Ok(());
-            }
-            sync_one(&dirs[index])?;
-        }
-    };
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers - 1);
-        for _ in 1..workers {
-            if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, run_worker) {
-                handles.push(handle);
-            }
-        }
-        let mut first_err = run_worker().err();
-        for handle in handles {
-            match handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    if first_err.is_none() {
-                        first_err = Some(error);
-                    }
-                }
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(Error::UnsupportedCapability(
-                            "directory sync worker panicked",
-                        ));
                     }
                 }
             }
@@ -612,9 +597,9 @@ impl WriteReader {
     ) -> Result<&mut ReadSession<Arc<ObjectDatabase>>, Error> {
         Ok(match &mut self.0 {
             Some(reader) => reader,
-            slot => slot.insert(Box::new(ReadSession::new(Arc::new(ObjectDatabase::open(
-                common, hash,
-            )?)))),
+            slot => slot.insert(Box::new(ReadSession::for_writes(Arc::new(
+                ObjectDatabase::open(common, hash)?,
+            )))),
         })
     }
 
@@ -765,7 +750,7 @@ pub(crate) fn sync_read_only(file: &File) -> Result<(), Error> {
 /// Open the loose copy of `id` below `objects`, or `None` if there is none
 /// (it may be packed). The entry must be a regular file, both on the no-follow
 /// `lstat` and on the opened (non-blocking) handle.
-pub(super) fn check_loose_path(objects: &Anchor, id: &ObjectId) -> Result<Option<Vec<u8>>, Error> {
+pub(crate) fn check_loose_path(objects: &Anchor, id: &ObjectId) -> Result<Option<Vec<u8>>, Error> {
     let rel = loose_rel(id)?;
     match objects.lstat(&rel)? {
         None => Ok(None),
@@ -776,18 +761,15 @@ pub(super) fn check_loose_path(objects: &Anchor, id: &ObjectId) -> Result<Option
     }
 }
 
-fn open_loose(objects: &Anchor, id: &ObjectId) -> Result<Option<File>, Error> {
+fn open_loose(objects: &Anchor, rel: &[u8]) -> Result<Option<File>, Error> {
     let special = || Error::UnsupportedCapability("symlink or special loose object file");
-    let Some(rel) = check_loose_path(objects, id)? else {
-        return Ok(None);
-    };
     super::failpoint("object.before-read")?;
-    match objects.open_read(&rel) {
+    match objects.open_read(rel) {
         Ok((file, _)) => Ok(Some(file)),
         Err(Error::UnsupportedCapability(_)) => Err(special()),
         // Swapped meanwhile: removed (for example packed by gc) is looked up
         // as packed; a symlink (ELOOP) or other non-file is refused.
-        Err(error) => match objects.lstat(&rel)? {
+        Err(error) => match objects.lstat(rel)? {
             None => Ok(None),
             Some(meta) if !matches!(meta.kind, Kind::File { .. }) => Err(special()),
             Some(_) => Err(error),
@@ -847,7 +829,19 @@ pub(crate) fn loose_header(
     objects: &Anchor,
     id: &ObjectId,
 ) -> Result<Option<(ObjectKind, u64)>, Error> {
-    let Some(file) = open_loose(objects, id)? else {
+    let Some(rel) = check_loose_path(objects, id)? else {
+        return Ok(None);
+    };
+    loose_header_at(objects, &rel)
+}
+
+/// Open a candidate returned by check_loose_path. Recheck the file type
+/// on the anchored handle even if the path changed between stat and open.
+pub(crate) fn loose_header_at(
+    objects: &Anchor,
+    rel: &[u8],
+) -> Result<Option<(ObjectKind, u64)>, Error> {
+    let Some(file) = open_loose(objects, rel)? else {
         return Ok(None);
     };
     let mut reader = LooseReader::new(file);
@@ -868,7 +862,10 @@ pub(crate) fn read_inspection_loose(
     objects: &Anchor,
     id: &ObjectId,
 ) -> Result<Option<(ObjectKind, Vec<u8>)>, Error> {
-    let Some(file) = open_loose(objects, id)? else {
+    let Some(rel) = check_loose_path(objects, id)? else {
+        return Ok(None);
+    };
+    let Some(file) = open_loose(objects, &rel)? else {
         return Ok(None);
     };
     let mut reader = LooseReader::new(file);

@@ -611,12 +611,15 @@ impl ObjectDatabase {
     }
 
     pub(crate) fn loose_header(&self, oid: Oid) -> Result<Option<(ObjectKind, u64)>, Error> {
-        super::count_work(|w| w.loose_header_probes += 1);
         bump_loose_probe();
-        Ok(
-            crate::write::object::loose_header(&self.objects, &oid.into())?
-                .map(|(kind, size)| (kind.kernel(), size)),
-        )
+        // Count the candidate stat even on a miss. Only a regular file
+        // reaches the header probe. Reuse the checked path for the open.
+        let Some(rel) = crate::write::object::check_loose_path(&self.objects, &oid.into())? else {
+            return Ok(None);
+        };
+        super::count_work(|w| w.loose_header_probes += 1);
+        Ok(crate::write::object::loose_header_at(&self.objects, &rel)?
+            .map(|(kind, size)| (kind.kernel(), size)))
     }
 
     /// Preserve the public one-shot API's whole-pack corruption contract.
@@ -1085,6 +1088,22 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Self::bounded(db, OBJECT_LIMIT)
     }
 
+    /// Writers look up a bounded set of known IDs. Building a Bloom filter
+    /// from a shard would charge each commit for unrelated loose history.
+    /// Keep the 256-way fanout snapshot and the retry on a packed miss.
+    pub(crate) fn for_writes(db: D) -> Self {
+        let mut session = Self::new(db);
+        session.disable_shard_scans();
+        session
+    }
+
+    fn disable_shard_scans(&mut self) {
+        self.disable_loose_bloom = true;
+        for alternate in &mut self.alternates {
+            alternate.disable_shard_scans();
+        }
+    }
+
     pub(crate) fn database(&self) -> &ObjectDatabase {
         self.db.borrow()
     }
@@ -1144,6 +1163,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     pub(crate) fn may_be_loose(&mut self, oid: Oid) -> bool {
         if !self.shards().contains(oid) {
             return false;
+        }
+        if self.disable_loose_bloom {
+            return true;
         }
         let blooms = self
             .loose_blooms
