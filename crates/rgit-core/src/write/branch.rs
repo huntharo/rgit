@@ -294,10 +294,10 @@ impl LocalRepository {
             };
             rest = &tail[end..];
             match op {
-                b'~' if depth <= 100_000 => {
+                b'~' if depth as usize <= crate::GraphLimits::default().max_commits => {
                     for _ in 0..depth {
                         walked += 1;
-                        if walked > 100_000 {
+                        if walked as usize > crate::GraphLimits::default().max_commits {
                             return Err(WorkflowError::Limit("revision walk").into());
                         }
                         id = commit_parent(reader, id, 0)?;
@@ -1291,7 +1291,9 @@ fn is_ancestor(db: &ObjectDatabase, ancestor: Oid, tip: Oid) -> Result<bool, Err
     while let Some(id) = to_read.pop_front() {
         let object = read_commit_with(&mut reader, id)?;
         for hex in headers(&object.data, b"parent ") {
-            if ids.len() > 100_000 || edges.len() >= 1_000_000 {
+            if ids.len() > crate::GraphLimits::default().max_commits
+                || edges.len() >= crate::GraphLimits::default().max_parent_links
+            {
                 return Err(WorkflowError::Limit("branch ancestry").into());
             }
             let parent = parse_oid(id.kind(), hex)?;

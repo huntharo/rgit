@@ -1,6 +1,5 @@
-//! Ancestry comes from parent edges. A verified commit-graph may only prune
-//! an `is_ancestor` walk below the ancestor's generation (decision 0002);
-//! shallow cuts and grafts always use the full walk with effective parents.
+//! Verified generations prune ancestry and order merge-base painting (ADR 0002).
+//! Shallow cuts and grafts always use the full walk with effective parents.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -10,7 +9,7 @@ use bstr::ByteSlice;
 use rgit_kernel::{KernelError, dag::Dag};
 
 use crate::inspection::{object_link_line, store_corrupt};
-use crate::store::HashKind;
+use crate::store::{HashKind, commit_graph::WalkGraph};
 use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 
 /// Per-query bounds on retained graph nodes and parent links.
@@ -24,8 +23,8 @@ pub struct GraphLimits {
 impl Default for GraphLimits {
     fn default() -> Self {
         Self {
-            max_commits: 1_000_000,
-            max_parent_links: 4_000_000,
+            max_commits: rgit_kernel::commit_graph::MAX_COMMITS,
+            max_parent_links: usize::MAX,
         }
     }
 }
@@ -43,6 +42,178 @@ struct Graph {
     parents: Vec<usize>,
 }
 
+/// One byte per touched position, with no allocation for untouched slabs.
+#[derive(Default)]
+struct Paint {
+    slabs: Vec<Option<Box<[u8; 1024]>>>,
+    pending: BinaryHeap<(u64, i64, u32)>,
+    live: usize,
+    rows: usize,
+    links: usize,
+}
+
+const BOTH: u8 = 3;
+const COVERED: u8 = 4;
+
+impl Paint {
+    fn mark(
+        &mut self,
+        graph: &WalkGraph,
+        pos: u32,
+        bits: u8,
+        limits: GraphLimits,
+    ) -> Result<(), Error> {
+        let slab = pos as usize / 1024;
+        if self.slabs.len() <= slab {
+            self.slabs.resize_with(slab + 1, || None);
+        }
+        let flags =
+            &mut self.slabs[slab].get_or_insert_with(|| Box::new([0; 1024]))[pos as usize % 1024];
+        if *flags == 0 {
+            self.rows += 1;
+            if self.rows > limits.max_commits {
+                return Err(Error::GraphLimit {
+                    resource: "commits",
+                    limit: limits.max_commits,
+                });
+            }
+            self.pending
+                .push((graph.generation(pos), graph.time(pos), pos));
+            self.live += 1;
+        }
+        if bits & COVERED != 0 && *flags & COVERED == 0 {
+            self.live -= 1;
+        }
+        *flags |= bits;
+        Ok(())
+    }
+
+    // Strictly descending generations ensure all child colors arrive before
+    // a row is popped. Covered rows must still propagate while any live row
+    // remains, or a redundant older common ancestor might escape.
+    fn bases(
+        &mut self,
+        graph: &WalkGraph,
+        roots: &[u32],
+        limits: GraphLimits,
+        mut validate: impl FnMut(u32, &[u32]) -> Result<bool, Error>,
+    ) -> Result<Option<Vec<u32>>, Error> {
+        for (i, &root) in roots.iter().enumerate() {
+            self.mark(graph, root, if i == 0 { 1 } else { 2 }, limits)?;
+        }
+        let mut bases = Vec::new();
+        while self.live != 0 {
+            let Some((_, _, pos)) = self.pending.pop() else {
+                return Ok(None);
+            };
+            let Some(slab) = &self.slabs[pos as usize / 1024] else {
+                return Ok(None);
+            };
+            let mut flags = slab[pos as usize % 1024];
+            if flags & COVERED == 0 {
+                self.live -= 1;
+                if flags == BOTH {
+                    bases.push(pos);
+                    flags = COVERED;
+                }
+            }
+            if self.live == 0 && flags == COVERED {
+                break;
+            }
+            let parents = graph.parents(pos);
+            self.links = self.links.saturating_add(parents.len());
+            if self.links > limits.max_parent_links {
+                return Err(Error::GraphLimit {
+                    resource: "parent links",
+                    limit: limits.max_parent_links,
+                });
+            }
+            if !validate(pos, &parents)? {
+                return Ok(None);
+            }
+            for &p in parents.iter() {
+                self.mark(graph, p, flags, limits)?;
+            }
+        }
+        Ok(Some(bases))
+    }
+}
+
+impl Repository {
+    fn painted_bases(
+        &self,
+        roots: &[ObjectId],
+        limits: GraphLimits,
+    ) -> Result<Option<Vec<ObjectId>>, Error> {
+        let common = self.common_anchor()?;
+        if roots.len() < 2
+            || self.has_history_overrides(&common, limits)?
+            || self.config_bool("core.commitgraph")? == Some(false)
+            || !crate::replace::for_reads(&self.inner)?.is_empty()
+        {
+            return Ok(None);
+        }
+        let graph = match WalkGraph::load(&common.sub(b"objects")?, self.object_hash()) {
+            Ok(Some(graph)) => graph,
+            Ok(None)
+            | Err(
+                crate::store::Error::Malformed(_)
+                | crate::store::Error::GenerationMismatch(_)
+                | crate::store::Error::Checksum(_),
+            ) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let Some(tips) = roots
+            .iter()
+            .map(|id| graph.position(id.oid()))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        if !graph.uses_v2()
+            && tips
+                .iter()
+                .any(|&p| graph.generation(p) == crate::store::commit_graph::MAX_LEVEL)
+        {
+            return Ok(None);
+        }
+        // An internally consistent cache can still disagree with the ODB.
+        // Verify only edges contributing to the answer, including for merge.
+        let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+        let mut paint = Paint::default();
+        let Some(bases) = paint.bases(&graph, &tips, limits, |pos, parents| {
+            let (kind, data) = objects.read(graph.id(pos).into())?;
+            Ok(kind == ObjectKind::Commit
+                && commit_parents(&data, self.object_hash())?
+                    .iter()
+                    .map(|p| p.oid())
+                    .eq(parents.iter().map(|&p| graph.id(p))))
+        })?
+        else {
+            return Ok(None);
+        };
+        let mut dated = Vec::new();
+        for pos in bases {
+            let id = ObjectId::from(graph.id(pos));
+            let (_, data) = objects.read(id)?;
+            dated.push((
+                Reverse(
+                    crate::log_show::Commit::parse(&data, self.object_hash())?
+                        .committer
+                        .seconds,
+                ),
+                id,
+            ));
+        }
+        dated.sort_unstable();
+        // Preserve stable discovery order for equal-date criss-cross bases.
+        if dated.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Ok(None);
+        }
+        Ok(Some(dated.into_iter().map(|(_, id)| id).collect()))
+    }
+}
+
 impl Repository {
     /// All best common ancestors, newest committer date first. An empty set is valid.
     pub fn merge_bases(
@@ -52,6 +223,9 @@ impl Repository {
         limits: GraphLimits,
     ) -> Result<Vec<ObjectId>, Error> {
         let roots = self.commit_ids(&[left, right])?;
+        if let Some(bases) = self.painted_bases(&roots, limits)? {
+            return Ok(bases);
+        }
         let graph = self.commit_graph(&roots, limits)?;
         self.order_bases(&graph, graph.merge_bases()?)
     }
@@ -88,7 +262,7 @@ impl Repository {
 
     /// Answer `is_ancestor` with a walk pruned by commit-graph generations.
     ///
-    /// Generations strictly increase from parent to child, so a commit whose
+    /// Generations never decrease from parent to child, so a commit whose
     /// generation is below the ancestor's cannot reach it. The walk reads
     /// parents from commit objects and stops using the graph (returns `None`)
     /// when a visited row disagrees with its object. An absent or disabled
@@ -110,36 +284,40 @@ impl Repository {
             return Ok(None);
         }
         let objects_dir = common.sub(b"objects")?;
-        let generations = match crate::store::commit_graph::load(&objects_dir, self.object_hash()) {
-            Ok(Some((graph, _))) => graph,
-            Ok(None) => return Ok(None),
-            Err(err @ crate::store::Error::GenerationMismatch(_)) => {
-                on_mismatch(err)?;
-                return Ok(None);
-            }
-            Err(err) => return Err(err.into()),
-        };
+        let generations =
+            match crate::store::commit_graph::WalkGraph::load(&objects_dir, self.object_hash()) {
+                Ok(Some(graph)) => graph,
+                Ok(None) => return Ok(None),
+                Err(err @ crate::store::Error::GenerationMismatch(_)) => {
+                    on_mismatch(err)?;
+                    return Ok(None);
+                }
+                Err(err) => return Err(err.into()),
+            };
         let Some(target) = generations.position(ancestor.oid()) else {
             return Ok(None);
         };
         let cutoff = generations.generation(target);
         let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
-        let mut seen = HashSet::new();
+        let mut seen = VisitedPositions::new(generations.len());
+        let mut unindexed = HashSet::new();
+        let mut visits = 0;
         let mut pending = vec![descendant];
         while let Some(id) = pending.pop() {
             if id == ancestor {
                 return Ok(Some(true));
             }
-            if !seen.insert(id) {
+            let row = generations.position(id.oid());
+            if !row.map_or_else(|| unindexed.insert(id), |p| seen.insert(p)) {
                 continue;
             }
-            if seen.len() > limits.max_commits {
+            visits += 1;
+            if visits > limits.max_commits {
                 return Err(Error::GraphLimit {
                     resource: "commits",
                     limit: limits.max_commits,
                 });
             }
-            let row = generations.position(id.oid());
             if row.is_some_and(|row| generations.generation(row) < cutoff) {
                 continue;
             }
@@ -154,10 +332,10 @@ impl Repository {
             }
             let parents = commit_parents(&data, self.object_hash())?;
             if let Some(row) = row
-                && !generations.commits[row]
-                    .parents
+                && !generations
+                    .parents(row)
                     .iter()
-                    .copied()
+                    .map(|&p| generations.id(p))
                     .eq(parents.iter().map(|parent| parent.oid()))
             {
                 return Ok(None);
@@ -169,7 +347,19 @@ impl Repository {
 
     /// Count unique reachable commits, treating shallow commits as roots.
     pub fn ancestor_count(&self, revision: &BStr, limits: GraphLimits) -> Result<usize, Error> {
+        // Resolve a single commit first. Range and exclusion syntax belongs
+        // to rev-list, and annotated tags must be peeled before graph lookup.
         let root = self.commit_id(revision)?;
+        if let Some(count) = self.rev_list_count(
+            &[BStr::new(&root.to_string())],
+            &crate::rev_list::RevListOptions {
+                read_grafts: true,
+                ..Default::default()
+            },
+            limits,
+        )? {
+            return Ok(count);
+        }
         let graph = self.commit_graph(&[root], limits)?;
         Ok(graph.dag()?.reachable_count(graph.roots[0])?)
     }
@@ -206,6 +396,9 @@ impl Repository {
         left: ObjectId,
         right: ObjectId,
     ) -> Result<Vec<ObjectId>, Error> {
+        if let Some(bases) = self.painted_bases(&[left, right], GraphLimits::default())? {
+            return Ok(bases);
+        }
         let graph = self.commit_graph(&[left, right], GraphLimits::default())?;
         self.order_bases(&graph, graph.merge_bases()?)
     }
@@ -231,6 +424,9 @@ impl Repository {
         roots: &[ObjectId],
         limits: GraphLimits,
     ) -> Result<Vec<ObjectId>, Error> {
+        if let Some(bases) = self.painted_bases(roots, limits)? {
+            return Ok(bases);
+        }
         let graph = self.commit_graph(roots, limits)?;
         self.order_bases(
             &graph,
@@ -578,7 +774,8 @@ impl Repository {
         let limit = limits
             .max_commits
             .saturating_add(limits.max_parent_links)
-            .saturating_mul(66);
+            .saturating_mul(66)
+            .min(isize::MAX as usize);
         if let Some(bytes) = crate::store::read_optional(common, b"info/grafts", limit)? {
             let invalid = || Error::UnsupportedHistory("malformed commit grafts");
             for line in bytes.split(|&c| c == b'\n').map(<[u8]>::trim_ascii) {
@@ -746,32 +943,24 @@ enum ResolvedTip {
     Object(ObjectId),
 }
 
-enum VisitedPositions {
-    Dense(Vec<bool>),
-    Sparse(HashSet<u32>),
-}
+/// Allocate one 512-byte block for each touched group of 4096 rows.
+struct VisitedPositions(Vec<Option<crate::store::commit_graph::BitSet>>);
 
 impl VisitedPositions {
     fn new(graph_len: usize) -> Self {
-        if graph_len <= 16_384 {
-            Self::Dense(vec![false; graph_len])
-        } else {
-            Self::Sparse(HashSet::new())
-        }
+        Self(vec![None; graph_len.div_ceil(4096)])
     }
 
     fn insert(&mut self, pos: u32) -> bool {
-        match self {
-            Self::Dense(bits) => !std::mem::replace(&mut bits[pos as usize], true),
-            Self::Sparse(set) => set.insert(pos),
-        }
+        self.0[pos as usize / 4096]
+            .get_or_insert_with(|| crate::store::commit_graph::BitSet::with_bits(4096))
+            .insert(pos % 4096)
     }
 
     fn contains(&self, pos: u32) -> bool {
-        match self {
-            Self::Dense(bits) => bits[pos as usize],
-            Self::Sparse(set) => set.contains(&pos),
-        }
+        self.0[pos as usize / 4096]
+            .as_ref()
+            .is_some_and(|bits| bits.contains(pos % 4096))
     }
 }
 
@@ -815,7 +1004,7 @@ fn independent_in_walk_graph(
                 limit: limits.max_parent_links,
             });
         }
-        for &parent in parents {
+        for &parent in parents.iter() {
             let g = graph.generation(parent);
             if g < min_gen {
                 crate::store::bump_graph_pruned_edges(1);
@@ -938,7 +1127,7 @@ fn independent_mixed_walk_graph<D: std::borrow::Borrow<crate::store::odb::Object
                         limit: limits.max_parent_links,
                     });
                 }
-                for &parent in parents {
+                for &parent in parents.iter() {
                     let g = graph.generation(parent);
                     if g < min_gen {
                         crate::store::bump_graph_pruned_edges(1);
@@ -1131,7 +1320,7 @@ fn expand_walk_graph_below(
                 limit: limits.max_parent_links,
             });
         }
-        for &parent in parents {
+        for &parent in parents.iter() {
             let pg = graph.generation(parent);
             if pg < *min_gen {
                 crate::store::bump_graph_pruned_edges(1);
@@ -1308,6 +1497,109 @@ mod tests {
 
     fn id(value: u8) -> Result<ObjectId, Error> {
         ObjectId::from_hex(format!("{value:040x}").as_bytes()).map_err(|_| Error::InvalidShallow)
+    }
+
+    #[test]
+    fn million_row_graph_queries() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::write::{CommitRequest, InitOptions, Signature};
+        use rgit_kernel::commit_graph::{append_chunks, fanout};
+        let root = tempfile::tempdir()?;
+        let repo = crate::write::init(root.path(), &InitOptions::default())?;
+        let tree = repo.mktree(b"", false, false)?;
+        let commit = |parents: &[ObjectId], seconds| {
+            let identity = Signature {
+                name: b"Oracle".to_vec(),
+                email: b"test@example.org".to_vec(),
+                seconds,
+                offset_minutes: 0,
+            };
+            repo.commit_tree(
+                tree,
+                parents,
+                &CommitRequest {
+                    message: b"fixture\n".to_vec(),
+                    author: identity.clone(),
+                    committer: identity,
+                    allow_empty: true,
+                },
+            )
+        };
+        let base = commit(&[], 1)?;
+        let tip = commit(&[base], 2)?;
+        // Independent wire fixture. A synthetic chain precedes two real
+        // objects, so the public queries must resolve positions above 1M.
+        const N: u32 = 1_000_001;
+        const NONE: u32 = 0x7000_0000;
+        let mut ids = Vec::with_capacity((N as usize + 2) * 20);
+        let mut rows = Vec::with_capacity((N as usize + 2) * 36);
+        let mut row = |parent: u32, level: u32| {
+            rows.extend_from_slice(tree.as_slice());
+            for value in [parent, NONE, level << 2, level] {
+                rows.extend_from_slice(&value.to_be_bytes());
+            }
+        };
+        for i in 0..N {
+            ids.extend_from_slice(&[0; 16]);
+            ids.extend_from_slice(&(i + 1).to_be_bytes());
+            row(i.checked_sub(1).unwrap_or(NONE), i + 1);
+        }
+        let mut real = [base, tip];
+        real.sort_unstable();
+        for id in real {
+            ids.extend_from_slice(id.as_slice());
+            if id == base {
+                row(NONE, 1);
+            } else {
+                row(N + u32::from(base > tip), 2);
+            }
+        }
+        let mut bytes = b"CGPH\x01\x01\x03\x00".to_vec();
+        append_chunks(
+            &mut bytes,
+            &[
+                (*b"OIDF", &fanout(&ids, 20).map_err(Error::from)?),
+                (*b"OIDL", &ids),
+                (*b"CDAT", &rows),
+            ],
+        );
+        drop((ids, rows));
+        let mut checksum = crate::store::loose::Checksum::new(repo.object_hash());
+        checksum.update(&bytes);
+        bytes.extend_from_slice(checksum.finish()?.as_bytes());
+        let info = root.path().join(".git/objects/info");
+        std::fs::create_dir_all(&info)?;
+        std::fs::write(info.join("commit-graph"), bytes)?;
+        let objects = repo.common_anchor()?.sub(b"objects")?;
+        let graph = WalkGraph::load(&objects, repo.object_hash())?.ok_or("graph missing")?;
+        assert_eq!(graph.len(), N as usize + 2);
+        let limits = GraphLimits::default();
+        for end in [N / 4, N / 2, N - 1] {
+            let mut paint = Paint::default();
+            assert_eq!(
+                paint.bases(&graph, &[end, end - 2], limits, |_, _| Ok(true))?,
+                Some(vec![end - 2])
+            );
+            assert_eq!(paint.rows, 3);
+            assert!(paint.slabs.iter().flatten().count() <= 2);
+        }
+        let mut paint = Paint::default();
+        assert_eq!(
+            paint.bases(&graph, &[N - 1, 0], limits, |_, _| Ok(true))?,
+            Some(vec![0])
+        );
+        assert_eq!(paint.rows, N as usize);
+        drop(graph);
+        let (tip, base) = (tip.to_string(), base.to_string());
+        let tips = [BStr::new(&tip), BStr::new(&base)];
+        assert_eq!(
+            repo.rev_list_count(&tips[..1], &Default::default(), limits)?,
+            Some(2)
+        );
+        assert_eq!(
+            repo.painted_bases(&repo.commit_ids(&tips)?, limits)?,
+            Some(vec![repo.commit_id(tips[1])?])
+        );
+        Ok(())
     }
 
     #[test]
