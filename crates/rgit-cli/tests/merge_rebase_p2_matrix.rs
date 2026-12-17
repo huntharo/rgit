@@ -742,3 +742,66 @@ fn patch_stash_captures_live_and_unmapped_apfs_edits() -> Result {
     }
     Ok(())
 }
+
+// Record stable mtimes before introducing attributes that would change
+// a fresh check-in. A racy entry makes Git re-clean even untouched bytes.
+fn settle_tracked_crlf(r: &Repo, paths: &[&str]) -> Result {
+    for path in paths {
+        fs::File::options()
+            .write(true)
+            .open(r.root().join(path))?
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1700000000))?;
+    }
+    r.git(&["update-index", "--refresh"])?;
+    Ok(())
+}
+
+#[test]
+fn merge_preserves_tracked_crlf_under_new_text_rules() -> Result {
+    for autocrlf in ["false", "true", "input"] {
+        let mut stages = Vec::new();
+        for tool in ["git", env!("CARGO_BIN_EXE_rgit")] {
+            let r = fixture(tool, "sha1", "files")?;
+            r.commit("legacy", "one\r\ntwo\r\n", "legacy")?;
+            r.commit("mixed", "one\r\ntwo\n", "mixed")?;
+            r.git(&["switch", "-qc", "topic"])?;
+            r.commit("text", "topic\n", "topic")?;
+            r.git(&["switch", "-q", "main"])?;
+            r.commit("text", "main\n", "main")?;
+            settle_tracked_crlf(&r, &["legacy", "mixed"])?;
+            r.write(".gitattributes", "legacy text eol=lf\nmixed text eol=lf\n")?;
+            r.git(&["add", ".gitattributes"])?;
+            r.git(&["commit", "-qm", "new text policy"])?;
+            r.git(&["config", "core.autocrlf", autocrlf])?;
+            assert!(r.check(&["status", "--porcelain"], 0)?.is_empty(), "{tool}");
+            r.check(&["merge", "--no-commit", "topic"], 1)?;
+            r.conflict("MERGE_HEAD", "topic")?;
+            for path in ["legacy", "mixed"] {
+                assert_eq!(r.file(path)?, r.git(&["show", &format!(":{path}")])?);
+            }
+            stages.push(r.git(&["ls-files", "--stage"])?);
+        }
+        assert_eq!(stages[0], stages[1], "core.autocrlf={autocrlf}");
+    }
+    Ok(())
+}
+
+#[test]
+fn stash_and_apply_keep_the_indexed_crlf_preimage() -> Result {
+    for tool in ["git", env!("CARGO_BIN_EXE_rgit")] {
+        let r = fixture(tool, "sha1", "files")?;
+        r.commit("legacy", "one\r\ntwo\r\n", "legacy")?;
+        settle_tracked_crlf(&r, &["legacy"])?;
+        let delete = r.git(&["diff", "HEAD", "HEAD^", "--", "legacy"])?;
+        r.write(".gitattributes", "legacy text eol=lf\n")?;
+        r.git(&["add", ".gitattributes"])?;
+        r.git(&["commit", "-qm", "force text"])?;
+        r.ok(&["stash", "push"])?;
+        assert!(r.git(&["stash", "list"])?.is_empty(), "{tool}");
+        assert_eq!(r.file("legacy")?, b"one\r\ntwo\r\n");
+        r.run(tool, &["apply", "--index"], 0, &delete, 1700010000)?;
+        assert!(!r.root().join("legacy").exists());
+        assert!(r.git(&["ls-files", "legacy"])?.is_empty());
+    }
+    Ok(())
+}

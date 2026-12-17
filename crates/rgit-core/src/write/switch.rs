@@ -2427,10 +2427,12 @@ fn prepare_clean(
     let raw = super::hash_object(repo.hash(), crate::ObjectKind::Blob, &input)?.oid();
     let len = input.len() as u64;
     let filtered = filter::clean(&repo.store, rule.filter.as_ref(), path, &input)?;
-    let decoded = rule.builtin.encoding.decode(filtered.unwrap_or(input))?;
-    let keep = rule.builtin.automatic_crlf(&decoded)
-        && crate::conversion::index_preserves_crlf(&expected.data);
-    let canonical = rule.builtin.clean(decoded, keep, false)?.0;
+    let matches_blob = filtered.is_none() && input == expected.data;
+    let canonical = rule
+        .builtin
+        .clean_tracked(filtered.unwrap_or(input), matches_blob, || {
+            Ok(crate::conversion::index_preserves_crlf(&expected.data))
+        })?;
     if canonical != expected.data {
         return Err(WorkflowError::ChangedPath(path.to_vec()).into());
     }

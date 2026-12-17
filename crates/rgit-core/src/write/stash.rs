@@ -446,14 +446,15 @@ impl Capture {
             if !rule.builtin.active() {
                 continue;
             }
-            let decoded = rule.builtin.encoding.decode(raw.clone())?;
-            let keep = match index.get(path) {
-                Some(old) if rule.builtin.automatic_crlf(&decoded) => {
-                    crate::conversion::index_preserves_crlf(&reader.read(old.oid)?.data)
-                }
-                _ => false,
-            };
-            let clean = rule.builtin.clean(decoded, keep, false)?.0;
+            let old = index.get(path).filter(|old| old.mode != 0o120000);
+            let clean =
+                rule.builtin
+                    .clean_tracked(raw.clone(), old == Some(leaf), || match old {
+                        Some(old) => Ok(crate::conversion::index_preserves_crlf(
+                            &reader.read(old.oid)?.data,
+                        )),
+                        None => Ok(false),
+                    })?;
             if clean != *raw {
                 self.size = (self.size - raw.len()).saturating_add(clean.len());
                 if self.size > CONTENT_LIMIT {

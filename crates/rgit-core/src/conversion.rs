@@ -386,6 +386,26 @@ impl Conversion {
         self.text == Text::Auto && TextStats::scan(data).automatic_crlf()
     }
 
+    /// Compare a tracked worktree image without restaging it. Forced text
+    /// rules can postdate the blob, so cleaning an exact CRLF preimage
+    /// would manufacture a change. Keep encoding and keyword checks intact.
+    pub(crate) fn clean_tracked(
+        self,
+        data: Vec<u8>,
+        matches_blob: bool,
+        index_has_crlf: impl FnOnce() -> Result<bool, Error>,
+    ) -> Result<Vec<u8>, Error> {
+        if matches_blob
+            && self.text == Text::Force
+            && matches!(self.encoding, Encoding::Bytes)
+            && self.ident.is_none()
+        {
+            return Ok(data);
+        }
+        let decoded = self.encoding.decode(data)?;
+        Ok(self.clean_for_diff(decoded, false, index_has_crlf)?.0)
+    }
+
     /// The index guard is based on the original decoded bytes, before
     /// ident collapse. Reuse that scan unless collapse changes the bytes.
     pub(crate) fn clean_for_diff(

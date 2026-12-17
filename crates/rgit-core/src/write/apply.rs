@@ -415,24 +415,19 @@ impl PatchPlan {
                                 conversion.filter.as_ref(),
                                 path,
                                 &raw,
+                            )?;
+                            let index = staged.get(path).filter(|index| index.mode != 0o120000);
+                            let matches_blob = data.is_none() && index == Some(&leaf);
+                            conversion.builtin.clean_tracked(
+                                data.unwrap_or_else(|| raw.clone()),
+                                matches_blob,
+                                || match index {
+                                    Some(index) => Ok(crate::conversion::index_preserves_crlf(
+                                        &session.read(index.oid)?.data,
+                                    )),
+                                    None => Ok(false),
+                                },
                             )?
-                            .unwrap_or_else(|| raw.clone());
-                            let decoded = conversion.builtin.encoding.decode(data)?;
-                            let keep = if conversion.builtin.automatic_crlf(&decoded) {
-                                staged
-                                    .get(path)
-                                    .filter(|index| index.mode != 0o120000)
-                                    .map(|index| {
-                                        session.read(index.oid).map(|object| {
-                                            crate::conversion::index_preserves_crlf(&object.data)
-                                        })
-                                    })
-                                    .transpose()?
-                                    .unwrap_or(false)
-                            } else {
-                                false
-                            };
-                            conversion.builtin.clean(decoded, keep, false)?.0
                         };
                         let oid = super::hash_object(hash, ObjectKind::Blob, &data)?.oid();
                         put_blob(&mut blobs, &mut bytes, leaf.oid, raw)?;
