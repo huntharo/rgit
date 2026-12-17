@@ -33,6 +33,13 @@ mod windows;
 #[cfg(windows)]
 use windows as backend;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use rgit_fs_macos::descriptor_limit;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn descriptor_limit() -> usize {
+    256
+}
+
 /// Git paths use slash separators and omit Windows verbatim prefixes.
 /// This changes spelling only and never resolves an untrusted path.
 pub(crate) fn git_path_spelling(bytes: Vec<u8>, windows: bool) -> Vec<u8> {

@@ -2599,26 +2599,30 @@ fn run_command(
                         None
                     };
                     std::thread::scope(|scope| {
-                        let stat = candidate.and_then(|(base, end)| {
-                            let repo = &repo;
-                            std::thread::Builder::new()
-                                .spawn_scoped(scope, move || {
-                                    let mut text = Vec::new();
-                                    power_cli::append_diffstat(repo, base, end, false, &mut text)
-                                        .ok()?;
-                                    Some((end, text))
-                                })
-                                .ok()
-                        });
-                        let result = repo.merge_heads_with_settings(
+                        let mut stat = None;
+                        let result = repo.merge_heads_with_progress(
                             &targets,
                             policy,
                             &request,
                             hooks,
                             None,
                             &merge_settings,
+                            &mut |base, end| {
+                                if candidate == Some((base, end)) {
+                                    let repo = &repo;
+                                    stat = std::thread::Builder::new()
+                                        .spawn_scoped(scope, move || {
+                                            let mut text = Vec::new();
+                                            power_cli::append_diffstat(
+                                                repo, base, end, false, &mut text,
+                                            )
+                                            .ok()?;
+                                            Some((end, text))
+                                        })
+                                        .ok();
+                                }
+                            },
                         );
-
                         prepared_stat = stat.and_then(|worker| worker.join().ok().flatten());
                         result
                     })

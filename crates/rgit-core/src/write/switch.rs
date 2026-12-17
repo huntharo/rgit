@@ -1064,20 +1064,18 @@ impl Checkout {
         let outputs: BTreeSet<_> = self.write.values().map(|c| c.leaf.oid).collect();
         ids.sort_unstable();
         ids.dedup();
-        let keys = ReadSession::new(db)
-            .pack_positions(ids.iter().copied())
-            .map_err(boxed)?;
-        let mut jobs: Vec<_> = keys.into_iter().zip(ids).collect();
-        jobs.sort_unstable();
-        let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let mut hints = ReadSession::new(db);
+        hints.order_by_pack(&mut ids, || Ok::<_, Error>(()))?;
+        let lanes = hints.reader_lanes(8);
+        drop(hints);
         let io = crate::fsx::current_io_scope();
         std::thread::scope(|scope| {
             let mut workers = Vec::new();
             // Delta chains and large payloads cluster by pack offset.
             // Stripe runs across lanes so no one worker owns the entire tail.
-            let lanes = lanes.min(jobs.len().div_ceil(512));
+            let lanes = lanes.min(ids.len().div_ceil(512));
             for lane in 0..lanes {
-                let runs = jobs.chunks(128).skip(lane).step_by(lanes);
+                let runs = ids.chunks(128).skip(lane).step_by(lanes);
                 let io = io.clone();
                 let outputs = &outputs;
                 workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
@@ -1085,7 +1083,7 @@ impl Checkout {
                     let mut remaining = 32 * 1024 * 1024;
                     let mut reader = ReadSession::new(db);
                     let mut verified = Vec::new();
-                    for &(_, id) in runs.flatten() {
+                    for &id in runs.flatten() {
                         let mut blob = VerifiedBlob {
                             bytes: (remaining >= 256 * 1024 && outputs.contains(&id))
                                 .then(Vec::new),
@@ -2350,7 +2348,7 @@ impl Checkout {
         Ok(())
     }
 
-    fn was_missing(&self, path: &[u8]) -> bool {
+    pub(super) fn was_missing(&self, path: &[u8]) -> bool {
         if let Some(meta) = self.observed.get(path) {
             return meta.is_none();
         }
@@ -2507,7 +2505,7 @@ impl Checkout {
                         let _guard = crate::fsx::enter_io_scope(io);
                         #[cfg(target_os = "macos")]
                         if chunk.len() >= 16 {
-                            return self.write_batches(wt, chunk, created);
+                            return self.write_batches(wt, chunk, created, lanes);
                         }
                         self.write_files(wt, chunk.iter().copied(), None, created)
                     })?);
@@ -2534,11 +2532,12 @@ impl Checkout {
         wt: &Anchor,
         files: &[(&Vec<u8>, &Change)],
         mut created: BTreeMap<Vec<u8>, Meta>,
+        lanes: usize,
     ) -> Result<(), Error> {
         // Bound live temp files and parent descriptors across lanes.
         let mut handles = Vec::new();
         let mut reader = ReadSession::new(&self.db);
-        for batch in files.chunks(rgit_fs_macos::checkout_batch()) {
+        for batch in files.chunks(checkout_batch(crate::fsx::descriptor_limit(), lanes)) {
             let mut staged = Vec::with_capacity(batch.len());
             for &(path, change) in batch {
                 let (parent, leaf) = cached_publication_parent(
@@ -3336,9 +3335,25 @@ fn checkout_workers<T: Sync>(
     })
 }
 
+// A staged file can pin a distinct parent too. Keep at least half
+// the limit for directory walks, readers, repository anchors and locks.
+#[cfg(any(target_os = "macos", test))]
+fn checkout_batch(limit: usize, lanes: usize) -> usize {
+    (limit / lanes / 4).clamp(1, 512)
+}
+
+#[test]
+fn staged_leaf_pairs_leave_room_for_readers() {
+    for (limit, lanes) in [(256, 4), (4096, 8), (8192, 8), (65536, 8)] {
+        let batch = checkout_batch(limit, lanes);
+        assert!((1..=512).contains(&batch));
+        assert!(2 * batch * lanes <= limit / 2);
+    }
+}
+
 fn checkout_lanes(count: usize) -> usize {
     #[cfg(target_os = "macos")]
-    if count >= 4096 && rgit_fs_macos::checkout_batch() >= 256 {
+    if count >= 4096 && crate::fsx::descriptor_limit() >= 4096 {
         return std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
     }
     let _ = count;

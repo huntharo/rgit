@@ -678,9 +678,10 @@ fn verify_existing_blobs(
             .map(|&row| graph.rows[row as usize].id)
             .collect()
     }
-    let split = rows.len();
-    if split >= VERIFY_FRONTIER {
-        let batch = ids(graph, rows);
+    cancel.check()?;
+    let mut verified = 0;
+    if rows.len() >= VERIFY_FRONTIER {
+        let batch = ids(graph, &rows[..VERIFY_FRONTIER]);
         std::thread::scope(|scope| -> Result<(), Error> {
             let worker = std::thread::Builder::new()
                 .spawn_scoped(scope, move || verify_blob_ids(db, batch, cancel))?;
@@ -689,29 +690,33 @@ fn verify_existing_blobs(
                 .join()
                 .map_err(|_| Error::Protocol("blob verification worker panicked"))?
         })?;
-        verify_blob_ids(db, ids(graph, &rows[split..]), cancel)?;
+        verified = VERIFY_FRONTIER;
     } else {
         finish(graph, rows)?;
-        verify_blob_ids(db, ids(graph, rows), cancel)?;
     }
+    // Bound both ID materialization and the non-interruptible sort.
+    for batch in rows[verified..].chunks(64 * 1024) {
+        cancel.check()?;
+        verify_blob_ids(db, ids(graph, batch), cancel)?;
+    }
+    cancel.check()?;
     for &row in rows.iter() {
         graph.rows[row as usize].present = true;
     }
     Ok(())
 }
 
-fn verify_blob_ids(db: &ObjectDatabase, ids: Vec<Oid>, cancel: &Cancellation) -> Result<(), Error> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(12));
-    // Sort hints once. Short contiguous runs share nearby delta bases
-    // without pinning an entire run of large blobs to one worker.
+fn verify_blob_ids(
+    db: &ObjectDatabase,
+    mut ids: Vec<Oid>,
+    cancel: &Cancellation,
+) -> Result<(), Error> {
+    let mut hints = ReadSession::new(db);
+    hints.order_by_pack(&mut ids, || cancel.check())?;
+    let lanes = hints.reader_lanes(12);
+    drop(hints);
     cancel.check()?;
-    let keys = ReadSession::new(db).pack_positions(ids.iter().copied())?;
-    let mut ordered: Vec<_> = keys.into_iter().zip(ids).collect();
-    ordered.sort_unstable();
-    let ordered = ordered.as_slice();
+    let ordered = ids.as_slice();
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| -> Result<(), Error> {
         let mut workers = Vec::new();
@@ -725,7 +730,7 @@ fn verify_blob_ids(db: &ObjectDatabase, ids: Vec<Oid>, cancel: &Cancellation) ->
                         .chunks(128)
                         .nth(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                     {
-                        for &(_, oid) in chunk {
+                        for &oid in chunk {
                             cancel.check()?;
                             if reader.verify_packed_blob(oid)? {
                                 continue;

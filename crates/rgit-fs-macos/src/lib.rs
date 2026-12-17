@@ -158,16 +158,15 @@ mod snapshot;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use snapshot::Snapshot;
 
-/// Keep a conservative descriptor allowance for up to eight checkout lanes,
-/// including staged files, parent anchors and database readers.
-#[cfg(target_os = "macos")]
-pub fn checkout_batch() -> usize {
-    let mut limit = MaybeUninit::<libc::rlimit>::uninit();
+/// Soft process limit used to budget concurrent readers and staged files.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn descriptor_limit() -> usize {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // SAFETY: getrlimit initializes the writable rlimit on success.
     unsafe {
         if libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) != 0 {
-            return 16;
+            return 256;
         }
-        (limit.assume_init().rlim_cur as usize / 16).clamp(16, 512)
+        usize::try_from(limit.assume_init().rlim_cur).unwrap_or(usize::MAX)
     }
 }
