@@ -1982,7 +1982,7 @@ impl Checkout {
             if let Some(Some(expected)) = self.observed.get(path)
                 && expected.kind != Kind::Dir
             {
-                let (parent, leaf) = self.open_parent(wt, path, false)?;
+                let (parent, leaf) = self.open_parent(wt, path)?;
                 let parent = parent.as_ref().unwrap_or(wt);
                 require_identity(parent, leaf, Some(*expected))?;
                 self.confirm_leaf(path, parent, leaf)?;
@@ -1998,7 +1998,7 @@ impl Checkout {
             super::submodule::clear_checkout(wt, path, current)?;
         }
         for path in self.directories.iter().rev() {
-            let (parent, leaf) = self.open_parent(wt, path, false)?;
+            let (parent, leaf) = self.open_parent(wt, path)?;
             let parent = parent.as_ref().unwrap_or(wt);
             require_identity(parent, leaf, self.observed[path])?;
             parent.rmdir(leaf)?;
@@ -2057,26 +2057,7 @@ impl Checkout {
         let mut created = BTreeMap::new();
         for (path, change) in files {
             failpoint("checkout.before-leaf")?;
-            for parent in parents(path) {
-                if let Some(Some(meta)) = self.observed.get(parent)
-                    && meta.kind == Kind::Dir
-                {
-                    require_identity(wt, parent, Some(*meta))?;
-                } else if let Some(&meta) = created.get(parent) {
-                    require_identity(wt, parent, Some(meta))?;
-                } else {
-                    if !wt.mkdir(parent)? {
-                        return Err(WorkflowError::ChangedPath(parent.to_vec()).into());
-                    }
-                    created.insert(
-                        parent.to_vec(),
-                        observe(wt, parent)?
-                            .ok_or_else(|| WorkflowError::ChangedPath(parent.to_vec()))?,
-                    );
-                    super::branch::sync_parent(wt, parent)?;
-                }
-            }
-            let (parent, leaf) = self.open_parent(wt, path, true)?;
+            let (parent, leaf) = publication_parent(wt, path, &self.observed, &mut created)?;
             let parent = parent.as_ref().unwrap_or(wt);
             let expected = self
                 .observed
@@ -2116,7 +2097,6 @@ impl Checkout {
         &self,
         wt: &Anchor,
         path: &'a [u8],
-        allow_new: bool,
     ) -> Result<(Option<Anchor>, &'a [u8]), Error> {
         let Some(prefix) = parents(path).next_back() else {
             return Ok((None, path));
@@ -2130,7 +2110,7 @@ impl Checkout {
             if anchor.id()? != expected.id {
                 return Err(WorkflowError::ChangedPath(prefix.to_vec()).into());
             }
-        } else if !allow_new {
+        } else {
             return Err(WorkflowError::ChangedPath(prefix.to_vec()).into());
         }
         Ok((Some(anchor), &path[prefix.len() + 1..]))
@@ -2699,4 +2679,79 @@ fn write_file(
         let _ = parent.unlink(name);
     }
     result.map(|()| None)
+}
+
+fn publication_parent<'a>(
+    wt: &Anchor,
+    path: &'a [u8],
+    observed: &BTreeMap<Vec<u8>, Option<Meta>>,
+    created: &mut BTreeMap<Vec<u8>, Meta>,
+) -> Result<(Option<Anchor>, &'a [u8]), Error> {
+    // Reopen every ancestor for each publication. Check the identity
+    // of the very handle used for the next descent, avoiding a fresh
+    // root-to-prefix walk for every component of a deep path.
+    let mut held: Option<Anchor> = None;
+    let mut start = 0;
+    for parent in parents(path) {
+        let dir = held.as_ref().unwrap_or(wt);
+        let name = &parent[start..];
+        let expected = observed
+            .get(parent)
+            .copied()
+            .flatten()
+            .filter(|meta| meta.kind == Kind::Dir)
+            .or_else(|| created.get(parent).copied());
+        let expected = if let Some(meta) = expected {
+            meta
+        } else {
+            if !dir.mkdir(name)? {
+                return Err(WorkflowError::ChangedPath(parent.to_vec()).into());
+            }
+            let meta =
+                observe(dir, name)?.ok_or_else(|| WorkflowError::ChangedPath(parent.to_vec()))?;
+            created.insert(parent.to_vec(), meta);
+            dir.sync()?;
+            meta
+        };
+        let child = dir.sub(name)?;
+        if child.id()? != expected.id {
+            return Err(WorkflowError::ChangedPath(parent.to_vec()).into());
+        }
+        held = Some(child);
+        start = parent.len() + 1;
+    }
+    Ok((held, &path[start..]))
+}
+
+#[test]
+fn publication_checks_each_directory_handle_once() -> Result<(), Error> {
+    for depth in [2, 20, 80] {
+        let tmp = tempfile::tempdir()?;
+        let root = Anchor::open(tmp.path(), crate::fsx::Root::Worktree)?;
+        let path = format!("{}file", "d/".repeat(depth));
+        let mut created = BTreeMap::new();
+        let mut observed = BTreeMap::new();
+        publication_parent(&root, path.as_bytes(), &observed, &mut created)?;
+        assert_eq!(created.len(), depth);
+        observed.extend(created.into_iter().map(|(k, v)| (k, Some(v))));
+        let (result, io) = crate::fsx::measure_io(|| {
+            publication_parent(&root, path.as_bytes(), &observed, &mut BTreeMap::new())
+        });
+        let (held, leaf) = result?;
+        assert_eq!(leaf, b"file");
+        assert_eq!(io.dir_opens, depth);
+        assert_eq!(io.lstats, 0);
+        drop(held);
+        // Reattach the original leaf directory under a substituted ancestor.
+        // Checking just the final handle would miss this change.
+        let old = tmp.path().join("old");
+        let new = tmp.path().join("d");
+        std::fs::rename(&new, &old)?;
+        std::fs::create_dir(&new)?;
+        std::fs::rename(old.join("d"), new.join("d"))?;
+        assert!(
+            publication_parent(&root, path.as_bytes(), &observed, &mut BTreeMap::new()).is_err()
+        );
+    }
+    Ok(())
 }

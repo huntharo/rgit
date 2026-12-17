@@ -48,6 +48,7 @@ const LOOSE_SHARD_BLOOM_MAX_ENTRIES: usize = 8_192;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OdbPerfCounters {
     pub pack_file_reads: usize,
+    pub pack_window_bytes: usize,
     pub pack_window_fills: usize,
     pub pack_window_hits: usize,
     pub delta_cache_hits: usize,
@@ -65,6 +66,7 @@ std::thread_local! {
     static ODB_PERF_COUNTERS: std::cell::Cell<OdbPerfCounters> =
         const { std::cell::Cell::new(OdbPerfCounters {
             pack_file_reads: 0,
+            pack_window_bytes: 0,
             pack_window_fills: 0,
             pack_window_hits: 0,
             delta_cache_hits: 0,
@@ -97,9 +99,10 @@ pub(super) fn bump_pack_file_read() {
     });
 }
 
-pub(super) fn bump_pack_window_fill() {
+pub(super) fn bump_pack_window_fill(bytes: usize) {
     ODB_PERF_COUNTERS.with(|c| {
         let mut v = c.get();
+        v.pack_window_bytes = v.pack_window_bytes.saturating_add(bytes);
         v.pack_window_fills = v.pack_window_fills.saturating_add(1);
         c.set(v);
     });
@@ -897,6 +900,7 @@ impl DeltaBaseCache {
 enum BaseCache<'a> {
     None,
     Session,
+    Connectivity,
     Batch(&'a mut ResolvedBases),
 }
 
@@ -904,7 +908,7 @@ impl BaseCache<'_> {
     fn get(&mut self, catalog: &mut Catalog, key: (usize, u64), is_top: bool) -> Option<Resolved> {
         match self {
             Self::None => None,
-            Self::Session => catalog.delta_cache.get(key),
+            Self::Session | Self::Connectivity => catalog.delta_cache.get(key),
             Self::Batch(bases) => {
                 let cached = bases.entries.get(&key).cloned()?;
                 if is_top {
@@ -920,13 +924,17 @@ impl BaseCache<'_> {
     fn insert(&mut self, catalog: &mut Catalog, key: (usize, u64), value: &Resolved) {
         match self {
             Self::None => {}
-            Self::Session => catalog.delta_cache.insert(key, value),
+            // Large intermediate images can evict their own shared root.
+            // A later sibling then has to inflate the root all over again.
+            Self::Connectivity
+                if value.depth != 0 && value.object.data.len() > DELTA_CACHE_MAX_BYTES / 4 => {}
+            Self::Session | Self::Connectivity => catalog.delta_cache.insert(key, value),
             Self::Batch(bases) => bases.insert(key, value),
         }
     }
 
     fn mark_verified(&mut self, catalog: &mut Catalog, key: (usize, u64), oid: Oid) {
-        if let Self::Session = self {
+        if let Self::Session | Self::Connectivity = self {
             catalog.delta_cache.mark_verified(key, oid);
         }
     }
@@ -1294,7 +1302,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 catalog,
                 slot,
                 base,
-                BaseCache::Session,
+                BaseCache::Connectivity,
                 None,
                 OBJECT_LIMIT,
             )?;

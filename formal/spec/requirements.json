@@ -6347,6 +6347,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/perf_mega_clone_checkout.rs::directory_checks_do_not_scale_with_siblings"
     },
+    "REQ-PERF-990": {
+      "statement": "Checkout and merge publication open one anchored directory per existing ancestor at depths 2, 20 and 80.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/switch.rs::publication_checks_each_directory_handle_once"
+    },
+    "REQ-PERF-991": {
+      "statement": "Publication reopens an existing directory chain without separate root-relative lstat calls for its prefixes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/switch.rs::publication_checks_each_directory_handle_once"
+    },
+    "REQ-PERF-992": {
+      "statement": "Publication refuses an ancestor substitution even when the final directory identity is preserved.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/switch.rs::publication_checks_each_directory_handle_once"
+    },
+    "REQ-PERF-993": {
+      "statement": "An incremental local fetch reads less than 30 MiB of pack windows for a 24 MiB uncompressed common record.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_reads_common_record_once"
+    },
+    "REQ-PERF-994": {
+      "statement": "An incremental local push reads less than 30 MiB of pack windows for a 24 MiB uncompressed common record.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_reads_common_record_once"
+    },
+    "REQ-PERF-995": {
+      "statement": "Both receivers authenticate all 24 MiB of common blob content while streaming the record.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_reads_common_record_once"
+    },
+    "REQ-PERF-996": {
+      "statement": "On macOS and Linux a second incremental fetch with a 24 MiB stored common blob stays under 32 MiB peak RSS.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_reads_common_record_once"
+    },
+    "REQ-PERF-997": {
+      "statement": "On macOS and Linux a second incremental push with a 24 MiB stored common blob stays under 32 MiB peak RSS.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_reads_common_record_once"
+    },
+    "REQ-PERF-998": {
+      "statement": "Consecutive incremental transfers publish the expected tracking and remote branch IDs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_reads_common_record_once"
+    },
+    "REQ-PERF-999": {
+      "statement": "Corrupt common blob data blocks fetch before publication of the tracking ref.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_streams_and_authenticates_common_blobs"
+    },
     "REQ-APFS-700": {
       "statement": "A verified primary checkout hit reads only the primary index and does not enumerate linked donors.",
       "tier": "os_oracle",

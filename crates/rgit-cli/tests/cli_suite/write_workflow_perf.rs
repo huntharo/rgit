@@ -357,6 +357,11 @@ fn incremental_transfer_streams_and_authenticates_common_blobs() -> Result {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn assert_bounded_rss(root: &Path, args: &[&str]) -> Result {
+    assert_rss_below(root, args, 64)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_rss_below(root: &Path, args: &[&str], mib: u64) -> Result {
     let probe = r#"import resource, subprocess, sys
 subprocess.run(sys.argv[1:], check=True, stdout=subprocess.DEVNULL)
 print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // (1024 if sys.platform == 'darwin' else 1))"#;
@@ -372,7 +377,7 @@ print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // (1024 if sys.pla
     );
     let kib = std::str::from_utf8(&output.stdout)?.trim().parse::<u64>()?;
     eprintln!("{args:?} peak {kib} KiB");
-    assert!((1..64 * 1024).contains(&kib), "{kib} KiB");
+    assert!((1..mib * 1024).contains(&kib), "{kib} KiB");
     Ok(())
 }
 
@@ -534,5 +539,56 @@ fn narrow_add_bounds_rss_on_long_index_paths() -> Result {
         id.as_bytes()
     );
     assert_eq!(git(root, &["show", ":file"])?.stdout, b"updated");
+    Ok(())
+}
+
+#[test]
+fn incremental_transfer_reads_common_record_once() -> Result {
+    use rgit_core::store::odb::{odb_perf_counters, reset_odb_perf_counters};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git(root, &["init", "-qb", "main"])?;
+    // Keep the compressed record larger than the ordinary 16 MiB window
+    // cache without requiring random data or an expensive deflate pass.
+    const MIB: usize = 1024 * 1024;
+    fs::File::create(root.join("large"))?.set_len((24 * MIB) as u64)?;
+    git(root, &["add", "large"])?;
+    git(root, &["commit", "-qm", "common"])?;
+    git(root, &["-c", "pack.compression=0", "repack", "-adq"])?;
+    git(root, &["clone", "-n", "-q", ".", "fetcher"])?;
+    git(root, &["clone", "--bare", "-q", ".", "receiver"])?;
+    for round in 0..2 {
+        git(root, &["commit", "--allow-empty", "-qm", "tip"])?;
+        for (dir, args, reference) in [
+            ("fetcher", &["fetch", "origin"][..], "origin/main"),
+            (
+                ".",
+                &["push", "./receiver", "HEAD:refs/heads/main"][..],
+                "main",
+            ),
+        ] {
+            let cwd = root.join(dir);
+            if round == 0 {
+                reset_odb_perf_counters();
+                let work = measured_work(&cwd, args)?;
+                assert_eq!(work.streamed_blob_bytes, 24 * MIB);
+                let bytes = odb_perf_counters().pack_window_bytes;
+                assert!(
+                    (24 * MIB..30 * MIB).contains(&bytes),
+                    "{args:?} read {bytes}"
+                );
+            } else {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                assert_rss_below(&cwd, args, 32)?;
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                measured_work(&cwd, args)?;
+            }
+            let dest = if dir == "." { "receiver" } else { dir };
+            assert_eq!(
+                git(&root.join(dest), &["rev-parse", reference])?.stdout,
+                git(root, &["rev-parse", "HEAD"])?.stdout
+            );
+        }
+    }
     Ok(())
 }
