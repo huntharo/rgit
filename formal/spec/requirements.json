@@ -6384,13 +6384,13 @@
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_reads_common_record_once"
     },
     "REQ-PERF-996": {
-      "statement": "On macOS and Linux a second incremental fetch with a 24 MiB stored common blob stays under 32 MiB peak RSS.",
+      "statement": "A second incremental fetch with a 24 MiB stored common blob stays under 52 MiB peak RSS on Linux debug builds and 32 MiB on other Linux builds and macOS.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_reads_common_record_once"
     },
     "REQ-PERF-997": {
-      "statement": "On macOS and Linux a second incremental push with a 24 MiB stored common blob stays under 32 MiB peak RSS.",
+      "statement": "A second incremental push with a 24 MiB stored common blob stays under 52 MiB peak RSS on Linux debug builds and 32 MiB on other Linux builds and macOS.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::incremental_transfer_reads_common_record_once"

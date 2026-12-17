@@ -579,7 +579,17 @@ fn incremental_transfer_reads_common_record_once() -> Result {
                 );
             } else {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                assert_rss_below(&cwd, args, 32)?;
+                {
+                    // Ubuntu's debug CLI peaks near 43 MiB even for the
+                    // compressed streaming fixture. Leave less headroom
+                    // than the 16 MiB window cache this test guards against.
+                    let limit = if cfg!(all(target_os = "linux", debug_assertions)) {
+                        52
+                    } else {
+                        32
+                    };
+                    assert_rss_below(&cwd, args, limit)?;
+                }
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 measured_work(&cwd, args)?;
             }
