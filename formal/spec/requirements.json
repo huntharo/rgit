@@ -8973,6 +8973,18 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/pack_transfer_perf.rs::synced_pack_is_renamed_under_its_publication_lock"
     },
+    "REQ-PERF-898": {
+      "statement": "For a fixed staged tree, increasing packed history depth and unrelated names in the staged blob's loose shard from 128 to 512 keeps commit directory scan work, opens and stats bounded.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/scaling_and_fanout_budgets.rs::commit_io_is_independent_of_history_and_loose_neighbors"
+    },
+    "REQ-PERF-899": {
+      "statement": "Commit batches existing loose tree syncs while retaining a file sync for each distinct tree, the parent and the new commit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/scaling_and_fanout_budgets.rs::commit_batches_syncs_without_skipping_existing_loose_trees"
+    },
     "REQ-PERF-900": {
       "statement": "A stopped merge commit checks each distinct staged blob header, reads no blob bodies and touches at most four tree payloads for a one-file change across 16 to 64 packed directories.",
       "tier": "os_oracle",
