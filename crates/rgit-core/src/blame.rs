@@ -1122,7 +1122,9 @@ fn batch_tree_entries(
 ) -> Result<(), Error> {
     let mut trees = Vec::new();
     while trees.len() < 4096 && !graph.unchanged(pos) {
-        let &[parent] = graph.parents(pos) else { break };
+        let &[parent] = &graph.parents(pos)[..] else {
+            break;
+        };
         let tree = graph.tree(parent)?.into();
         if cache.contains_key(&tree) {
             break;

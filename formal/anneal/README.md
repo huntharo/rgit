@@ -1,7 +1,7 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-The 66 roots comprise 55 byte functions and eleven arithmetic routines over unrestricted u64 inputs.
+The 71 roots comprise 57 byte functions and fourteen arithmetic routines over unrestricted u64 inputs.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
@@ -11,7 +11,12 @@ Each call returns the specified value with caller memory unchanged.
 | `bundle::capability_value_byte` | Capability values admit visible ASCII bytes. |
 | `commit_graph::checked_chunk_span` | Return the width of a contiguous, bounded chunk, including zero for an empty chunk. All ones denotes failure. |
 | `commit_graph::checked_corrected_date` | Return the earliest date satisfying the commit timestamp and strict parent ordering, or zero on overflow. |
+| `commit_graph::checked_layer_end` | Return the global layer end below the no-parent sentinel, or zero on overflow. |
+| `commit_graph::clamp_level` | Clamp a topological level to the supplied saturation value. |
+| `commit_graph::direct_parent` | Direct parent positions start below byte 0x70. |
+| `commit_graph::index_high` | Clear the flag in the high byte of a 31-bit index. |
 | `commit_graph::last_edge` | Bytes at or above 128 terminate a commit's extra-parent list. |
+| `commit_graph::select_offset` | Select the inline offset below 2³¹, otherwise the 64-bit overflow value. |
 | `commit_graph::time_high` | The low two bits of the generation word supply the high bits of the timestamp. |
 | `config::key_first_byte` | Config variable names start with an ASCII letter. |
 | `config::key_name_byte` | Config variable names admit ASCII alphanumerics and hyphen. |
@@ -90,7 +95,7 @@ path, including temporary copies, and requires a non-underflowing subtraction
 for both `Sub` and `SubUnchecked`. Comparison operands can be reversed and
 all six integer comparisons are supported on the three pairs.
 
-The eleven arithmetic proofs use `checkRegion` to follow the symbolic
+The fourteen arithmetic proofs use `checkRegion` to follow the symbolic
 tree for each combination of comparison outcomes. Each `WordModel`
 identifies intermediate words, comparison ranks and the expected return.
 `Models` requires a proof that these agree with concrete evaluation,
@@ -144,6 +149,14 @@ A reftable continuation accepts digits through 127 and sums through
 the next digit. Rust tests cover the terminal byte, consumed length
 and overflow before truncation.
 
+For REQ-DAG-886, `checkLayerEndTree` proves the base and remaining-space
+guards before adding the split-layer length. `checkClampLevelTree` compares
+the level with its supplied ceiling. `checkSelectOffsetTree` splits on
+2³¹ to select the inline word or the supplied GDO2 value. The latter
+assumes no bound on either input. Chunk indexing remains a reader check.
+Each arithmetic root has three independent negative mutations. Exhaustive
+byte certificates cover the direct parent cutoff and the index mask.
+
 For `commit_graph::checked_chunk_span` (REQ-ANNEAL-730), 27 regions
 compare the offset with the cursor, the next offset and the body limit
 in sequence. The proof admits subtraction only on nondecreasing offsets
@@ -174,7 +187,7 @@ obligations. These include the OR with the prior size accumulator and the
 translation of each sentinel to its pack error. The existing byte shift
 predicate cross-checks accepted shifts in debug builds. Unsupported
 expressions, calls and cuts cannot produce a passing certificate.
-The eleven arithmetic soundness theorems use only `propext` and
+The fourteen arithmetic soundness theorems use only `propext` and
 `Quot.sound`. Split negated conjunctions with explicit decidability
 before invoking `omega` to keep `Classical.choice` out of these proofs.
 

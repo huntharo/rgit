@@ -246,6 +246,16 @@ def correctedDate (parent time : Nat) : Val :=
   let date := max time (parent + 1)
   word (if date < 2^64 then date else 0)
 
+def layerEnd (a b : Nat) : Val := word (if a + b < 1879048192 then a + b else 0)
+
+def clampLevel (a b : Nat) : Val := word (if a < b then a else b)
+
+def directParent (n : Nat) : Val := .bool (decide (n < 112))
+
+def indexHigh (n : Nat) : Val := byte (n % 128)
+
+def selectOffset (a b : Nat) : Val := word (if a < 2147483648 then a else b)
+
 noncomputable def returnsFourWords (p : Program) (identity : String)
     (result : Nat → Nat → Nat → Nat → Val) : Prop :=
   ∃ (id : Nat) (body : Body),
@@ -272,7 +282,12 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::bundle::capability_value_byte" bundleValueByte ∧
     returnsFourWords p "rust-path-v1::commit_graph::checked_chunk_span" chunkSpan ∧
     returnsWords p "rust-path-v1::commit_graph::checked_corrected_date" correctedDate ∧
+    returnsWords p "rust-path-v1::commit_graph::checked_layer_end" layerEnd ∧
+    returnsWords p "rust-path-v1::commit_graph::clamp_level" clampLevel ∧
+    returnsByteFunction p "rust-path-v1::commit_graph::direct_parent" directParent ∧
+    returnsByteFunction p "rust-path-v1::commit_graph::index_high" indexHigh ∧
     returnsByteFunction p "rust-path-v1::commit_graph::last_edge" terminalEdge ∧
+    returnsWords p "rust-path-v1::commit_graph::select_offset" selectOffset ∧
     returnsByteFunction p "rust-path-v1::commit_graph::time_high" timeHigh ∧
     returnsByteFunction p "rust-path-v1::config::key_first_byte" configKeyFirstByte ∧
     returnsByteFunction p "rust-path-v1::config::key_name_byte" configKeyNameByte ∧

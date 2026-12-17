@@ -690,6 +690,41 @@ pub(crate) fn try_clone_file_data(source: &File, destination: &File) -> Result<b
     unix::try_clone_file_data(source, destination)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use rgit_fs_macos::Snapshot;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) type Snapshot = Vec<u8>;
+
+impl Anchor {
+    pub(crate) fn snapshot(&self, path: &[u8]) -> Result<Option<Snapshot>, Error> {
+        let (file, meta) = match self.open_read(path) {
+            Ok(pair) => pair,
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if meta.len == 0 || meta.len > isize::MAX as u64 {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into());
+        }
+        let len = meta.len as usize;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let bytes = Snapshot::read(file, len)?;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let bytes = {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(len)
+                .map_err(std::io::Error::other)?;
+            file.take(meta.len).read_to_end(&mut bytes)?;
+            if bytes.len() != len {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            bytes
+        };
+        Ok(Some(bytes))
+    }
+}
+
 #[cfg(test)]
 mod read_regular_tests {
     use super::*;

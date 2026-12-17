@@ -255,9 +255,13 @@ clone directory until its final rename.
 
 A reachability bitmap is computed from a closed object set and synced in
 its own lockfile. The pack and its index are visible before the bitmap.
-For a MIDX bitmap, the new bitmap is visible before the MIDX referencing
-its checksum. An interruption between those publications can leave an
-unreferenced sidecar. Bitmap lookup requires a matching source checksum.
+For ordinary and geometric repack, the synced MIDX becomes visible before
+its optional bitmap. A reader in this interval can use the MIDX without
+acceleration. Repack holds or reacquires the MIDX lock and validates the
+published manifest before cleanup. Loose duplicates go first, followed by
+obsolete packs from the original snapshot. Standalone MIDX writing and
+cruft repack can publish the sidecar first, leaving an unreferenced bitmap
+on interruption. Bitmap lookup requires a matching source checksum.
 
 Rerere syncs preimages and postimages under the shared Git directory and
 publishes each image before changing the worktree's `MERGE_RR`. Rerere
@@ -282,7 +286,9 @@ stage in the index and the replayed file in the worktree. Rerunning
 | Failpoint | Observable boundary |
 | --- | --- |
 | `maintenance.before-loose-validation` | Loose names have been enumerated and no maintenance files have been written. The scan can refresh a replaced inventory. |
-| `maintenance.before-bitmap` | The pack and index are durable and the bitmap lock contains the complete sidecar. The MIDX and loose inventory are unchanged. |
+| `maintenance.before-midx` | Ordinary repack has published the pack and index. The previous MIDX and loose inventory remain visible. |
+| `maintenance.before-bitmap` | The pack and index are durable and the bitmap lock contains the complete sidecar. Ordinary repack has published any requested MIDX. Loose copies remain. |
+| `maintenance.before-retire` | Ordinary repack has finished loose cleanup and still holds the manifest guard before retiring superseded packs. |
 | `rerere.before-image` | Complete image in the lockfile. The old cache contents and tracking record are visible. |
 | `rerere.before-worktree` | The cached resolution was found and the original conflict file is visible. |
 | `rerere.before-tracking` | For recording, updated cache images are durable and the old tracking record is visible. For `forget`, the reusable cache pair is intact and the old tracking record is visible. |

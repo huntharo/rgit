@@ -1544,7 +1544,7 @@ impl Repository {
                     continue;
                 }
                 mark_visited(pos)?;
-                for &parent in graph.parents(pos) {
+                for &parent in graph.parents(pos).iter() {
                     if !excluded.contains(parent) {
                         stack.push(parent);
                     }
@@ -2399,7 +2399,7 @@ fn eval_graph_path(
     let parents = if first_parent {
         &raw_parents[..raw_parents.len().min(1)]
     } else {
-        raw_parents
+        &raw_parents[..]
     };
     let result =
         if parents.len() == 1 && raw_parents.len() == 1 && use_bloom && graph.unchanged(pos) {
