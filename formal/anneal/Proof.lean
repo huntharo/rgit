@@ -1896,16 +1896,22 @@ private theorem sortSuffixCorrect (q : Query) (hValid : ValidEntryArgsV2 Capture
       Specs.returns (entryProgForBody Captured.program 62) q (Specs.sortSuffix n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem writeNeedsHeadLockCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_63 q) :
+private theorem userExecutableCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_63 q) :
     WellFormedV2 (entryProgForBody Captured.program 63) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 63) q (Specs.writeNeedsHeadLock n) :=
+      Specs.returns (entryProgForBody Captured.program 63) q (Specs.userExecutable n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem requiresHeadMatchCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_64 q) :
+private theorem writeNeedsHeadLockCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_64 q) :
     WellFormedV2 (entryProgForBody Captured.program 64) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 64) q (Specs.requiresHeadMatch n) :=
+      Specs.returns (entryProgForBody Captured.program 64) q (Specs.writeNeedsHeadLock n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
+private theorem requiresHeadMatchCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_65 q) :
+    WellFormedV2 (entryProgForBody Captured.program 65) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 65) q (Specs.requiresHeadMatch n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
 public theorem verify : Expected.claim := by
@@ -2167,12 +2173,16 @@ public theorem verify : Expected.claim := by
     | 63, hFound =>
       have hEq : Captured.body_63 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (writeNeedsHeadLockCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (userExecutableCorrect q hv).1⟩
     | 64, hFound =>
       have hEq : Captured.body_64 = body := Option.some.inj hFound
       subst body
+      exact ⟨hFound, rfl, fun q hv _ => (writeNeedsHeadLockCorrect q hv).1⟩
+    | 65, hFound =>
+      have hEq : Captured.body_65 = body := Option.some.inj hFound
+      subst body
       exact ⟨hFound, rfl, fun q hv _ => (requiresHeadMatchCorrect q hv).1⟩
-    | _ + 65, hFound => cases hFound
+    | _ + 66, hFound => cases hFound
   · exact ⟨⟨0, Captured.body_0, rfl, rfl, fun q h => (bundleDelimiterCorrect q h).2⟩,
       ⟨1, Captured.body_1, rfl, rfl, fun q h => (bundleKeyByteCorrect q h).2⟩,
       ⟨2, Captured.body_2, rfl, rfl, fun q h => (bundleValueByteCorrect q h).2⟩,
@@ -2236,7 +2246,8 @@ public theorem verify : Expected.claim := by
       ⟨60, Captured.body_60, rfl, rfl, fun q h => (treeModeSeparatorCorrect q h).2⟩,
       ⟨61, Captured.body_61, rfl, rfl, fun q h => (treeNameTerminatorCorrect q h).2⟩,
       ⟨62, Captured.body_62, rfl, rfl, fun q h => (sortSuffixCorrect q h).2⟩,
-      ⟨63, Captured.body_63, rfl, rfl, fun q h => (writeNeedsHeadLockCorrect q h).2⟩,
-      ⟨64, Captured.body_64, rfl, rfl, fun q h => (requiresHeadMatchCorrect q h).2⟩⟩
+      ⟨63, Captured.body_63, rfl, rfl, fun q h => (userExecutableCorrect q h).2⟩,
+      ⟨64, Captured.body_64, rfl, rfl, fun q h => (writeNeedsHeadLockCorrect q h).2⟩,
+      ⟨65, Captured.body_65, rfl, rfl, fun q h => (requiresHeadMatchCorrect q h).2⟩⟩
 
 end Proof

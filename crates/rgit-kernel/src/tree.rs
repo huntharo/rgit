@@ -25,16 +25,35 @@ impl TreeMode {
         }
     }
 
-    fn parse(bytes: &[u8]) -> Result<Self, KernelError> {
+    /// Decode a wire mode. Early writers stored all nine permission bits
+    /// for regular files. Only owner execute survives in the index.
+    pub fn parse(bytes: &[u8]) -> Result<Self, KernelError> {
         match bytes {
             b"40000" => Ok(Self::Tree),
-            b"100644" => Ok(Self::File),
-            b"100755" => Ok(Self::Executable),
+            [
+                b'1',
+                b'0',
+                b'0',
+                owner @ b'0'..=b'7',
+                b'0'..=b'7',
+                b'0'..=b'7',
+            ] => {
+                if user_executable(*owner) {
+                    Ok(Self::Executable)
+                } else {
+                    Ok(Self::File)
+                }
+            }
             b"120000" => Ok(Self::Symlink),
             b"160000" => Ok(Self::Gitlink),
             _ => Err(KernelError::InvalidTreeMode),
         }
     }
+}
+
+/// ASCII octal digits retain the low bit of their numerical value.
+fn user_executable(owner: u8) -> bool {
+    owner & 1 != 0
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,7 +91,7 @@ fn sort_suffix(mode: u8) -> u8 {
     if mode == DIRECTORY { b'/' } else { 0 }
 }
 
-fn validate_order(entries: &[TreeEntry<'_>]) -> Result<(), KernelError> {
+pub fn validate_order(entries: &[TreeEntry<'_>]) -> Result<(), KernelError> {
     let mut offset = 1;
     while offset < entries.len() {
         if compare(&entries[offset - 1], &entries[offset]) != Ordering::Less {
@@ -115,8 +134,72 @@ pub fn name_terminator(byte: u8) -> bool {
     byte == 0
 }
 
+/// Per-tree findings for fsck. Numeric modes that normal readers reject
+/// can still identify edges for connectivity checks. Never materialize
+/// entries decoded through this interface.
+#[derive(Default)]
+pub struct ModeAudit {
+    pub zero_padded: bool,
+    pub bad_mode: bool,
+    pub legacy_664: bool,
+}
+
+impl ModeAudit {
+    pub fn parse_entry<'a>(
+        &mut self,
+        bytes: &'a [u8],
+        kind: HashKind,
+    ) -> Result<(TreeEntry<'a>, &'a [u8]), KernelError> {
+        parse_entry_with_audit(bytes, kind, Some(self))
+    }
+
+    pub fn inspect(&mut self, bytes: &[u8]) -> Result<TreeMode, KernelError> {
+        self.zero_padded |= bytes.first() == Some(&b'0');
+        let mut digits = bytes;
+        while let [b'0', rest @ ..] = digits {
+            digits = rest;
+        }
+        let mode = match TreeMode::parse(digits) {
+            Ok(mode) => mode,
+            Err(_) => {
+                if bytes.is_empty() || digits.len() > 6 {
+                    return Err(KernelError::InvalidTreeMode);
+                }
+                let mut value = 0u32;
+                for &digit in digits {
+                    if !crate::resolve_undo::mode_digit(digit) {
+                        return Err(KernelError::InvalidTreeMode);
+                    }
+                    value = value * 8 + u32::from(digit - b'0');
+                }
+                // Unknown types, like gitlinks, contribute no local edge.
+                match value & 0o170000 {
+                    0o040000 => TreeMode::Tree,
+                    0o100000 => TreeMode::File,
+                    0o120000 => TreeMode::Symlink,
+                    _ => TreeMode::Gitlink,
+                }
+            }
+        };
+        if digits == b"100664" {
+            self.legacy_664 = true;
+        } else if digits != mode.wire() {
+            self.bad_mode = true;
+        }
+        Ok(mode)
+    }
+}
+
 /// Parse one raw tree entry and return the remaining bytes.
 pub fn parse_entry(bytes: &[u8], kind: HashKind) -> Result<(TreeEntry<'_>, &[u8]), KernelError> {
+    parse_entry_with_audit(bytes, kind, None)
+}
+
+fn parse_entry_with_audit<'a>(
+    bytes: &'a [u8],
+    kind: HashKind,
+    audit: Option<&mut ModeAudit>,
+) -> Result<(TreeEntry<'a>, &'a [u8]), KernelError> {
     let mut separator = 0;
     while separator < bytes.len() && !mode_separator(bytes[separator]) {
         separator += 1;
@@ -124,7 +207,10 @@ pub fn parse_entry(bytes: &[u8], kind: HashKind) -> Result<(TreeEntry<'_>, &[u8]
     if separator == bytes.len() {
         return Err(KernelError::Truncated);
     }
-    let mode = TreeMode::parse(&bytes[..separator])?;
+    let mode = match audit {
+        Some(checks) => checks.inspect(&bytes[..separator])?,
+        None => TreeMode::parse(&bytes[..separator])?,
+    };
     let start = separator + 1;
     let mut end = start;
     while end < bytes.len() && !name_terminator(bytes[end]) {
@@ -266,4 +352,37 @@ fn only_directories_sort_after_a_dot_suffix() {
         };
         assert_eq!(compare(&entry, &sibling).is_gt(), mode == TreeMode::Tree);
     }
+}
+
+#[test]
+fn historic_permissions_preserve_only_owner_execute() -> Result<(), KernelError> {
+    for bits in 0..=0o777 {
+        let raw = alloc::format!("100{bits:03o}");
+        let expected = if bits & 0o100 == 0 {
+            b"100644"
+        } else {
+            b"100755"
+        };
+        assert_eq!(TreeMode::parse(raw.as_bytes())?.wire(), expected);
+    }
+    for slot in 3..6 {
+        for byte in 0..=255 {
+            let mut raw = *b"100664";
+            raw[slot] = byte;
+            assert_eq!(TreeMode::parse(&raw).is_ok(), (b'0'..=b'7').contains(&byte));
+        }
+    }
+    for raw in [
+        b"040000".as_slice(),
+        b"0100644",
+        b"000000",
+        b"10064",
+        b"104755",
+        b"120777",
+        b"140000",
+        b"160001",
+    ] {
+        assert_eq!(TreeMode::parse(raw), Err(KernelError::InvalidTreeMode));
+    }
+    Ok(())
 }

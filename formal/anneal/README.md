@@ -1,7 +1,7 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-The 65 roots comprise 54 byte functions and eleven arithmetic routines over unrestricted u64 inputs.
+The 66 roots comprise 55 byte functions and eleven arithmetic routines over unrestricted u64 inputs.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
@@ -69,6 +69,7 @@ Each call returns the specified value with caller memory unchanged.
 | `tree::mode_separator` | ASCII space separates the mode from the name. |
 | `tree::name_terminator` | NUL separates the name from the binary object ID. |
 | `tree::sort_suffix` | Directory names sort with a trailing slash, all other names with NUL. |
+| `tree::user_executable` | The low bit of the ASCII owner permission digit selects executable files. |
 | `write_plan::needs_head_lock` | Either the reflog or required HEAD-target match option requires the HEAD lock for a named ref. |
 | `write_plan::requires_head_match` | Bit 1 requires a HEAD target match independently of reflog bit 0. |
 
@@ -203,7 +204,7 @@ python3 formal/anneal/check_mutations.py \
   --receipt-out target/anneal-receipts/dag-mutant.json
 ```
 
-The mutation gate includes 94 mutations, at least one per root across all 19 kernel modules.
+The mutation gate includes 95 mutations, at least one per root across all 19 kernel modules.
 Each mutant changes one selected routine in a separate temporary copy. The
 verifier runs each copy against the same Lean specification and proof. The gate
 requires exit 1 with an untainted Receipt v3 audit failure at the exact
@@ -223,7 +224,7 @@ Date mutations allow successor overflow, omit the increment or choose
 the earlier date. Decimal mutations admit digit 10, relax the last
 prefix guard, reject the maximum or change the radix. Tree mutations
 drop the fixed-field guard, reject the last fit, ignore fixed bytes in
-the name budget or omit a delimiter.
+the name budget, omit a delimiter or test owner write instead of execute.
 Each boundary check requires successful symbolic
 execution and tests concrete witnesses independently of branch layout.
 Run `python3 formal/anneal/check_mutations.py --dry-run` to check root

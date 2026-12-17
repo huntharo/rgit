@@ -1404,20 +1404,50 @@ fn valid_unix_component(component: &[u8]) -> bool {
     rgit_kernel::path::validate_component(&portable).is_ok()
 }
 
+#[cfg(unix)]
+#[test]
+fn historic_modes_in_unix_only_tree_names() -> Result<(), Error> {
+    for kind in [HashKind::Sha1, HashKind::Sha256] {
+        let mut bytes = b"100664 a:b\0".to_vec();
+        bytes.extend_from_slice(&[1; 32][..kind.byte_len()]);
+        let entries = decode_tree(&bytes, kind)?;
+        assert_eq!(entries[0].mode, tree::TreeMode::File);
+        assert_eq!(entries[0].name, b"a:b");
+        let mut audit = tree::ModeAudit::default();
+        assert_eq!(
+            decode_tree_entries(&bytes, kind, Some(&mut audit))?,
+            entries
+        );
+        assert!(audit.legacy_664 && !audit.bad_mode && !audit.zero_padded);
+        bytes.insert(0, b'0');
+        assert!(matches!(
+            decode_tree(&bytes, kind),
+            Err(Error::Kernel(KernelError::InvalidTreeMode))
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static DECODED_TREE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(unix)]
-fn unix_tree_entry<'a>(rest: &mut &'a [u8], kind: HashKind) -> Result<tree::TreeEntry<'a>, Error> {
+fn unix_tree_entry<'a>(
+    rest: &mut &'a [u8],
+    kind: HashKind,
+    audit: Option<&mut tree::ModeAudit>,
+) -> Result<tree::TreeEntry<'a>, Error> {
     let space = rest
         .iter()
         .position(|&byte| byte == b' ')
         .ok_or(KernelError::InvalidTreeMode)?;
-    let raw_mode =
-        std::str::from_utf8(take(rest, space)?).map_err(|_| KernelError::InvalidTreeMode)?;
-    let mode = u32::from_str_radix(raw_mode, 8).map_err(|_| KernelError::InvalidTreeMode)?;
+    let raw = take(rest, space)?;
+    let mode = match audit {
+        Some(checks) => checks.inspect(raw)?,
+        None => tree::TreeMode::parse(raw)?,
+    };
     take(rest, 1)?;
     let nul = rest
         .iter()
@@ -1429,51 +1459,59 @@ fn unix_tree_entry<'a>(rest: &mut &'a [u8], kind: HashKind) -> Result<tree::Tree
     }
     take(rest, 1)?;
     let oid = Oid::from_bytes(kind, take(rest, kind.byte_len())?)?;
-    let entry = tree::TreeEntry {
-        mode: tree_mode(mode)?,
-        name,
-        oid,
-    };
-    Ok(entry)
+    Ok(tree::TreeEntry { mode, name, oid })
 }
 
 pub(crate) fn next_tree_entry<'a>(
     rest: &mut &'a [u8],
     kind: HashKind,
 ) -> Result<tree::TreeEntry<'a>, Error> {
-    match tree::parse_entry(rest, kind) {
+    next_tree_entry_with_audit(rest, kind, None)
+}
+
+fn next_tree_entry_with_audit<'a>(
+    rest: &mut &'a [u8],
+    kind: HashKind,
+    mut audit: Option<&mut tree::ModeAudit>,
+) -> Result<tree::TreeEntry<'a>, Error> {
+    let result = match &mut audit {
+        Some(checks) => checks.parse_entry(rest, kind),
+        None => tree::parse_entry(rest, kind),
+    };
+    match result {
         Ok((entry, tail)) => {
             *rest = tail;
             Ok(entry)
         }
         #[cfg(unix)]
-        Err(KernelError::InvalidPath) => unix_tree_entry(rest, kind),
+        Err(KernelError::InvalidPath) => unix_tree_entry(rest, kind, audit),
         Err(err) => Err(err.into()),
     }
+}
+
+/// Use the same name and order checks for fsck and native Unix names.
+pub(crate) fn decode_tree_entries<'a>(
+    mut rest: &'a [u8],
+    kind: HashKind,
+    mut audit: Option<&mut tree::ModeAudit>,
+) -> Result<Vec<tree::TreeEntry<'a>>, Error> {
+    let mut entries = Vec::new();
+    while !rest.is_empty() {
+        let entry = next_tree_entry_with_audit(&mut rest, kind, audit.as_deref_mut())?;
+        entries
+            .try_reserve(1)
+            .map_err(|_| KernelError::Allocation)?;
+        entries.push(entry);
+    }
+    tree::validate_order(&entries)?;
+    Ok(entries)
 }
 
 pub(crate) fn decode_tree(data: &[u8], kind: HashKind) -> Result<Vec<tree::TreeEntry<'_>>, Error> {
     let entries = match tree::decode(data, kind) {
         Ok(entries) => entries,
         #[cfg(unix)]
-        Err(KernelError::InvalidPath) => {
-            let mut rest = data;
-            let mut entries = Vec::new();
-            let mut names = BTreeSet::new();
-            while !rest.is_empty() {
-                let entry = next_tree_entry(&mut rest, kind)?;
-                let name = entry.name;
-                if !names.insert(name)
-                    || entries
-                        .last()
-                        .is_some_and(|previous| tree::compare(previous, &entry).is_ge())
-                {
-                    return Err(KernelError::InvalidTreeOrder.into());
-                }
-                entries.push(entry);
-            }
-            entries
-        }
+        Err(KernelError::InvalidPath) => decode_tree_entries(data, kind, None)?,
         Err(error) => return Err(error.into()),
     };
     #[cfg(test)]

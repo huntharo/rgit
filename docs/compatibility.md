@@ -828,6 +828,13 @@ PWR-488 adds one byte-preserving pathspec engine (`rgit-core::pathspec`) for
 - **Tree walks.** `log` and tree diffs also match a glob against the rest of a
   path whose leading directories equal the pattern's leading bytes, as C Git's
   tree walk does.
+- **Historic file modes (PWR-880).** Readers, including blame, diff,
+  checkout and merge, accept regular tree modes `100000` through `100777`
+  in octal. Only owner execute selects `100755`. All others become `100644`,
+  including early Linux's `100664`. This leaves existing object bytes intact.
+  Writers still emit canonical modes. Normal reads reject special permission
+  bits, unknown types, malformed digits and zero padding even where C Git
+  tolerates them. A directory is stored as `40000` and displayed as `040000`.
 - **ls-tree** accepts only literal items with `top` and `literal` magic; glob
   characters are literal and other magic refuses with C Git's wording.
   A trailing slash, dot or parent component selects directory contents.
@@ -2395,6 +2402,11 @@ another worktree's private refs; rgit retains them.
   graph, `rev-list` warns on stderr and uses the object walk (REQ-DAG-933).
   The library retains the cause in `RevList::graph_warning`. Filesystem
   errors and errors checking physical index coverage propagate (PWR-723).
+- Fsck checks the original mode bytes. It warns once per tree for
+  `badFilemode`, exempting `100664` unless `--strict` is set. This warning
+  leaves the exit status unchanged. `zeroPaddedFilemode` is a warning by
+  default and an error under `--strict`. Connectivity-only walks skip
+  these diagnostics.
 - Fsck checks physical loose objects and each indexed pack, including
   duplicate copies. It checks refs, reflogs, the index and its cache-tree,
   MIDX mappings, the commit-graph (single file and every chain layer,

@@ -34,6 +34,29 @@
         "index::stage_from_flags"
       ]
     },
+    "REQ-ANNEAL-880": {
+      "statement": "The owner permission byte selects an executable regular file exactly when its low bit is set.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.tree_user_executable",
+      "rust_symbol": "crates/rgit-kernel/src/tree.rs::user_executable",
+      "notes": "Linux CI inspects the v3 receipt and rejects tree-owner-execute-mutant.json. REQ-OBJ-880 tests the wire decoder.",
+      "anneal_roots": [
+        "tree::user_executable"
+      ]
+    },
+    "REQ-OBJ-880": {
+      "statement": "Every three-digit regular file permission decodes to its canonical mode. Padded, malformed and unsupported types are rejected.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/tree.rs::historic_permissions_preserve_only_owner_execute"
+    },
+    "REQ-PARITY-880": {
+      "statement": "Historical regular file modes match Git in tree listings, blame, diff, checkout, three-way merge and fsck.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::historic_modes_match_git_across_readers_and_worktree_updates"
+    },
     "REQ-ANNEAL-953": {
       "statement": "Only ASCII space separates a raw tree entry's mode from its name.",
       "tier": "anneal_mir",

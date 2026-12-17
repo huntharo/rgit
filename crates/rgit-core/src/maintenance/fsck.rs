@@ -98,6 +98,8 @@ pub struct FsckReport {
     pub checked: Vec<(crate::ObjectKind, ObjectId)>,
     pub auxiliary: Vec<&'static str>,
     pub errors: Vec<Error>,
+    /// At most one finding of each kind per tree, independent of entry count.
+    pub tree_modes: Vec<(ObjectId, TreeModeProblem)>,
     /// `.gitmodules` findings, with the kind and ID of the object at fault.
     pub gitmodules: Vec<(crate::ObjectKind, ObjectId, super::GitmodulesProblem)>,
     /// Bits for object/storage (1), connectivity (2), refs (8), and commit-graph (16).
@@ -184,6 +186,39 @@ impl Links {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum TreeModeProblem {
+    ZeroPadded { strict: bool },
+    BadFilemode,
+    Malformed,
+}
+
+fn inspect_tree<'a>(
+    id: ObjectId,
+    data: &'a [u8],
+    hash: rgit_kernel::oid::HashKind,
+    options: FsckOptions,
+    report: &mut FsckReport,
+) -> Result<Vec<rgit_kernel::tree::TreeEntry<'a>>, Error> {
+    let mut audit = rgit_kernel::tree::ModeAudit::default();
+    let entries = crate::inspection::decode_tree_entries(data, hash, Some(&mut audit))?;
+    if !options.connectivity_only {
+        if audit.zero_padded {
+            let strict = options.strict;
+            report
+                .tree_modes
+                .push((id, TreeModeProblem::ZeroPadded { strict }));
+            if strict {
+                report.status |= 1;
+            }
+        }
+        if audit.bad_mode || (options.strict && audit.legacy_664) {
+            report.tree_modes.push((id, TreeModeProblem::BadFilemode));
+        }
+    }
+    Ok(entries)
+}
+
 type DecodedCommits = HashMap<ObjectId, Result<rgit_kernel::commit_graph::Commit, Error>>;
 
 #[allow(clippy::too_many_arguments)]
@@ -206,7 +241,7 @@ fn inspect_object(
     }
     match object.kind {
         ObjectKind::Blob => Ok(None),
-        ObjectKind::Tree => match crate::inspection::decode_tree(&object.data, hash) {
+        ObjectKind::Tree => match inspect_tree(key, &object.data, hash, options, report) {
             Ok(entries) => {
                 if !options.connectivity_only {
                     for entry in &entries {
@@ -249,17 +284,16 @@ fn inspect_object(
                     .collect();
                 Ok(Some(links))
             }
+            Err(Error::Kernel(rgit_kernel::KernelError::InvalidTreeMode)) => {
+                report.tree_modes.push((key, TreeModeProblem::Malformed));
+                if !options.connectivity_only {
+                    report.status |= 1;
+                }
+                Ok(None)
+            }
             Err(err) => {
-                if options.strict {
-                    report.error(1, object_error(id, err));
-                }
-                match object_links(hash, object) {
-                    Ok(links) => Ok(Some(links)),
-                    Err(error) => {
-                        report.error(1, object_error(id, boxed(error)));
-                        Ok(None)
-                    }
-                }
+                report.error(1, object_error(id, err));
+                Ok(None)
             }
         },
         ObjectKind::Commit => {
@@ -440,6 +474,7 @@ impl Repository {
         if pre_scanned {
             report.status |= pack_report.status;
             report.errors.extend(pack_report.errors);
+            report.tree_modes.extend(pack_report.tree_modes);
             report.gitmodules.extend(pack_report.gitmodules);
             report.checked.extend(pack_report.checked);
         }
