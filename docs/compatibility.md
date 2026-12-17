@@ -2308,7 +2308,12 @@ another worktree's private refs; rgit retains them.
   with full contents or a previously emitted delta base. [Git pack format](https://git-scm.com/docs/gitformat-pack)
   `-a -d` preserves packs marked `.keep` and
   existing cruft packs. If an index already exists at `multi-pack-index`,
-  repack refreshes it. Pack and MIDX tables support up to 16,777,216
+  repack refreshes it. Ordinary repack builds the MIDX from installed
+  output and retained original packs, including the first pack in a
+  loose-only repository. A pack added concurrently outside that snapshot
+  stays on disk and need not be in this MIDX. Repack publishes the MIDX
+  before its optional bitmap, then prunes redundant loose copies before
+  retiring obsolete original packs. Pack and MIDX tables support up to 16,777,216
   objects. The file budget accommodates SHA-256 names, 64-bit offsets and
   reverse order. Forward indexes share a 2 GiB catalog budget. Large files
   undergo header and length checks before the reader allocates their tables.
