@@ -229,6 +229,22 @@ class HistoryTests(unittest.TestCase):
         self.assertTrue(all(r["status"] == "pass" for r in resumed))
         self.assertEqual(resumed, self.invoke(*args, "--resume"))
 
+    def test_resume_rejects_changed_binary_patch_before_cross_apply(self):
+        args = ["diff-apply-sweep", "--workers", 1, "--diff-modes", "renames-binary"]
+        self.fail("diff", kind="bytes")
+        original = self.invoke(*args)
+        self.assertEqual(original[1]["failure_signature"], "rgit_diff_to_git_apply:apply_failed")
+        path = self.state / "events.jsonl"
+        path.write_bytes(path.read_bytes().splitlines(keepends=True)[0])
+        measured, rejected, reverse = self.invoke(*args, "--resume")
+        self.assertEqual(measured, original[0])
+        self.assertEqual(rejected["failure_signature"], "rgit_diff_to_git_apply:patch_mismatch")
+        self.assertIsNone(rejected["git_exit"])
+        self.assertEqual(rejected["expected_patch_sha256"], measured["rgit"]["stdout_sha256"])
+        self.assertEqual(rejected["actual_patch_sha256"], measured["git"]["stdout_sha256"])
+        self.assertEqual(reverse["status"], "pass")
+        self.assertEqual(self.invoke(*args, "--resume"), [measured, rejected, reverse])
+
     def test_merge_clusters_keep_all_parents_and_separate_diagnostics(self):
         merges = self.merges()
         self.fail("merge")
@@ -392,6 +408,47 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual([r["op"] for r in rows if r["status"] == "fail"], ["add", "commit"])
         self.assertEqual(self.check_final(tip)["resync_count"], 2)
 
+    def test_walk_resume_after_transient_git_failure(self):
+        (self.source / "a").write_text("two\n")
+        self.commit("second")
+        (self.source / "a").write_text("three\n")
+        tip = self.commit("third")
+        args = ["walk", "--edit-source", "patch"]
+        run, step = audit.run, audit.Walk.step
+
+        def interrupt(walk):
+            step(walk)
+            raise KeyboardInterrupt
+
+        for fault in ("diff", "apply", "add", "commit"):
+            with self.subTest(fault=fault):
+                self.state = self.root / ("resume-" + fault)
+                self.invoke(*args, "--max-commits", 1, wrapper=False)
+                attempts = []
+
+                def transient(repo, binary, argv, **kwargs):
+                    if repo.name in ("git", "mirror") and argv[0] == fault:
+                        attempts.append(argv)
+                        if len(attempts) == 1:
+                            return run(repo, "git", ["unknown-command"], **kwargs)
+                    return run(repo, binary, argv, **kwargs)
+
+                with patch.object(audit, "run", transient):
+                    with patch.object(audit.Walk, "step", interrupt), self.assertRaises(KeyboardInterrupt):
+                        self.invoke(*args, "--resume", wrapper=False)
+                    path = self.state / "events.jsonl"
+                    prefix = path.read_bytes()
+                    rows = self.invoke(*args, "--resume", "--max-commits", 2, wrapper=False)
+                self.assertEqual(len(attempts), 1)
+                self.assertEqual(path.read_bytes(), prefix)
+                ops = [r["op"] for r in rows if r["step_index"] == 2]
+                self.assertEqual(ops, ["add", "commit"] if fault == "diff" else ["apply", "add", "commit"])
+                failures = [r["op"] for r in rows if r["status"] == "fail"]
+                self.assertEqual(failures, [] if fault == "diff" else [fault])
+                extended = self.invoke(*args, "--resume", wrapper=False)
+                self.assertTrue(all(r["status"] == "pass" for r in extended[len(rows):]))
+                self.assertEqual(self.check_final(tip)["resync_count"], len(failures))
+
     def test_reject_source_as_state(self):
         self.state = self.source / "state"
         with self.assertRaises(ValueError):
@@ -400,6 +457,34 @@ class HistoryTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_duplicate_merge_prefers_walk_replay_parents_in_either_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sweep = dict(
+                command="merge-sweep",
+                op="merge",
+                step_index=2,
+                base_oid="first",
+                commit_oid="merge",
+                source_parent_oids=["first", "second"],
+                status="fail",
+                failure_signature="merge:stage_mismatch",
+            )
+            walk = dict(sweep, command="walk", step_index=8, replay_parent_oids=["mapped1", "mapped2"])
+            paths = [root / "sweep", root / "walk"]
+            for path, row in zip(paths, (sweep, walk)):
+                path.write_text(json.dumps(row) + "\n")
+            audit.main(["report", *map(str, paths), "--out", str(root / "report")])
+            self.assertIn("replay parents `mapped1 mapped2`", (root / "report.md").read_text())
+            report = json.loads((root / "report.json").read_text())
+            self.assertEqual(report, audit.summarize(paths[::-1]))
+            (cluster,) = report["clusters"]
+            self.assertEqual(cluster["count"], 2)
+            (example,) = cluster["reproducers"]
+            self.assertEqual(example["source_parent_oids"], sweep["source_parent_oids"])
+            self.assertEqual(example["replay_parent_oids"], walk["replay_parent_oids"])
+            self.assertEqual((example["command"], example["step_index"]), ("walk", 8))
+
     def test_cluster_sort_top_five_and_depth(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

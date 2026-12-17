@@ -365,6 +365,7 @@ def diff_step(args, source, repos, log, ctx, done):
             if reason:
                 prepare(repos[1], base, source)
     # Each cross-apply row measures the consumer only. Producer timings belong to diff_parity.
+    recorded = done.get(("diff_parity", "renames-binary"))
     for slot, op, mode in pending:
         consumer = repos[slot]
         producer = producers[1 - slot]
@@ -378,6 +379,11 @@ def diff_step(args, source, repos, log, ctx, done):
         reason = None
         if producer["exit_code"]:
             reason = "diff_failed"
+        elif recorded and producer["stdout_sha256"] != recorded[writer]["stdout_sha256"]:
+            reason = "patch_mismatch"
+            row["expected_patch_sha256"] = recorded[writer]["stdout_sha256"]
+            row["actual_patch_sha256"] = producer["stdout_sha256"]
+        if reason:
             row[SIDES[slot] + "_exit"] = None
             row[SIDES[slot] + "_stderr"] = ""
         else:
@@ -579,7 +585,10 @@ class Walk:
             row = self.pending.popleft()
             if (row["step_index"], row["op"]) != (self.ctx["step_index"], op):
                 raise ValueError("unexpected walk operation in journal")
-            if op not in OPS:
+            # The caller rebuilds these failures from the base, tree or commit
+            # metadata. Retrying the failed write could change that decision.
+            fallback = row["git_exit"] and op in ("checkout", "apply", "add", "commit")
+            if op not in OPS and not fallback:
                 result = run(self.truth, "git", argv, env=env, patch=patch)
                 if result["exit_code"] != row["git_exit"]:
                     raise ValueError("Git exit changed during recovery")
@@ -670,7 +679,16 @@ class Walk:
         self.state["resync_count"] += 1
 
     def edit(self, edits, base):
-        if self.args.edit_source == "patch" and edits and not has_links(edits):
+        if self.pending:
+            # An add receipt means we used tree edits. Consume a failed
+            # apply without regenerating the patch that led to the fallback.
+            use_patch = self.pending[0]["op"] == "apply"
+            if use_patch and self.pending[0]["git_exit"]:
+                self.operation(["apply"])
+                use_patch = False
+        else:
+            use_patch = self.args.edit_source == "patch" and edits and not has_links(edits)
+        if use_patch:
             patch = self.source.parent / "edits.patch"
             diff = run(
                 self.source,
@@ -720,7 +738,7 @@ class Walk:
                 (repo / ".git/MERGE_MODE").write_text("no-ff")
         self.edit(edits, base)
         added = self.operation(["add", "-A", "-f"], edits=edits)
-        if added["git_tree_oid"] != ctx["historical_tree_oid"]:
+        if added["git_exit"] or added["git_tree_oid"] != ctx["historical_tree_oid"]:
             # Local clean conversions (e.g. text attributes) can prevent even
             # Git add from reproducing the original bytes. Import just the tree
             # delta from the private seed without preloading future history.
@@ -843,6 +861,7 @@ SUMMARIES = {
     "commit_mismatch": "The resulting HEAD object IDs differ",
     "apply_failed": "The consumer rejected the other implementation's patch",
     "diff_failed": "The patch producer failed before application",
+    "patch_mismatch": "The regenerated patch differs from the recorded output and was not applied",
 }
 
 
@@ -904,8 +923,16 @@ def summarize(inputs):
                     )
                     examples = cluster["reproducers"]
                     examples.append(example)
-                    examples.sort(key=lambda e: (e["commit_oid"] or "", json.dumps(e, sort_keys=True)))
-                    # Prefer five distinct transitions even if every diff mode failed.
+                    # Keep the walk's mapped parents and step for duplicate
+                    # transitions, independent of journal order.
+                    examples.sort(
+                        key=lambda e: (
+                            e["commit_oid"] or "",
+                            e["base_oid"] or "",
+                            not e["replay_parent_oids"],
+                            json.dumps(e, sort_keys=True),
+                        )
+                    )
                     unique = {}
                     for item in examples:
                         unique.setdefault((item["base_oid"], item["commit_oid"]), item)
@@ -947,6 +974,8 @@ def report(args):
         for e in c["reproducers"]:
             parents = " ".join(e["source_parent_oids"][1:])
             extra = f" · other parents `{parents}`" if parents else ""
+            if e["replay_parent_oids"] and e["replay_parent_oids"] != e["source_parent_oids"]:
+                extra += f" · replay parents `{' '.join(e['replay_parent_oids'])}`"
             lines.append(
                 f"- Step {e['step_index']} · `{e['base_oid']}` → `{e['commit_oid']}` {e['mode'] or ''}{extra}"
             )
