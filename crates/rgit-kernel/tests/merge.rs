@@ -93,14 +93,16 @@ fn line_merge_keeps_disjoint_edits_and_marks_overlapping_edits() {
 
 #[test]
 fn high_distance_repeated_lines_exhaust_the_search_budget() {
-    // Both symbols occur often on both sides, so there is no rare anchor
-    // or absent line. At most 100 lines survive in order.
-    let base = [b"a\n".repeat(3850), b"b\n".repeat(100)].concat();
-    let ours = [b"b\n".repeat(3850), b"a\n".repeat(100)].concat();
-    assert_eq!(
+    // Neither symbol is rare. The reversed runs share at most 100 lines in
+    // order, so the edit distance is 8192. Before meeting at depth 4096,
+    // the two waves visit 4096 * 4097 diagonals, over 16 million steps.
+    // The unequal lengths keep the old matrix below 16 million cells.
+    let base = [b"a\n".repeat(6144), b"b\n".repeat(100)].concat();
+    let ours = [b"b\n".repeat(2048), b"a\n".repeat(100)].concat();
+    assert!(matches!(
         merge_blob(&base, &ours, b"other\n", b"HEAD", b"side"),
         Err(MergeError::LineWorkLimit)
-    );
+    ));
 }
 
 mod strategy_options {
