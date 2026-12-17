@@ -605,3 +605,27 @@ fn clean_deletion_separates_nearby_conflicts() -> Result {
     compare_output(repo.path(), &["merge-file", "-p", "a", "o", "b"], 2)?;
     Ok(())
 }
+
+#[test]
+fn rename_content_conflicts_label_each_side_with_its_own_path() -> Result {
+    let base = &[("old", "one\ntwo\nthree\nbase\nfour\nfive\nsix\n")];
+    for (ours, theirs) in [("old", "new"), ("new", "old"), ("new", "new")] {
+        let left = &[(ours, "one\ntwo\nthree\nleft\nfour\nfive\nsix\n")];
+        let right = &[(theirs, "one\ntwo\nthree\nright\nfour\nfive\nsix\n")];
+        let a = fork(base, left, right)?;
+        let b = fork(base, left, right)?;
+        for style in ["merge", "diff3", "zdiff3"] {
+            for dir in [a.path(), b.path()] {
+                git(dir, &["reset", "--hard", "main"])?;
+                git(dir, &["config", "merge.conflictStyle", style])?;
+            }
+            integrate(a.path(), b.path(), &["merge", "--no-commit", "side"], 1)?;
+            compare_output(
+                b.path(),
+                &["merge-tree", "--write-tree", "-z", "HEAD", "side"],
+                1,
+            )?;
+        }
+    }
+    Ok(())
+}

@@ -1,5 +1,6 @@
 //! Three-way merge of commit trees with effects confined to the object store.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rgit_kernel::merge::{self, BlobPlan, EntryPlan, Stages};
@@ -471,6 +472,8 @@ impl Repository {
                         marker_width: 7 + 2 * depth,
                         ..Default::default()
                     };
+                    let [ours_label, ancestor, theirs_label] =
+                        aligned.marker_paths.labels(path, labels, base_label);
                     let outcome = driver
                         .apply(options, &left, &right, |options| {
                             merge::merge_blob_styled_with_options(
@@ -478,9 +481,9 @@ impl Repository {
                                 &left,
                                 &right,
                                 merge::MergeLabels {
-                                    ours: ours.as_ref(),
-                                    base: base_label,
-                                    theirs: theirs.as_ref(),
+                                    ours: &ours_label,
+                                    base: &ancestor,
+                                    theirs: &theirs_label,
                                 },
                                 style,
                                 options,
@@ -669,6 +672,33 @@ pub(super) struct Alignment {
     pub(super) tree: Tree,
     pub(super) conflicts: BTreeMap<Vec<u8>, Stages>,
     pub(super) messages: Vec<MergeTreeMessage>,
+    pub(super) marker_paths: MarkerPaths,
+}
+
+/// Alignment moves all entries to the destination. Markers still name the
+/// original paths when the two tips disagree about the file's name.
+#[derive(Default)]
+pub(super) struct MarkerPaths(BTreeMap<Vec<u8>, RenameSource>);
+
+impl MarkerPaths {
+    pub(super) fn labels<'a>(
+        &self,
+        path: &[u8],
+        [ours, theirs]: [&'a [u8]; 2],
+        base: &'a [u8],
+    ) -> [Cow<'a, [u8]>; 3] {
+        let labels = [ours, base, theirs];
+        let Some(source) = self.0.get(path) else {
+            return labels.map(Cow::Borrowed);
+        };
+        let old = source.from.as_slice();
+        let paths = if source.left {
+            [path, old, old]
+        } else {
+            [old, old, path]
+        };
+        [0, 1, 2].map(|i| Cow::Owned([labels[i], b":", paths[i]].concat()))
+    }
 }
 
 // Normalize file identities before entry selection in both planners. Only
@@ -781,6 +811,15 @@ pub(super) fn align(
                         moved.insert(to.clone(), modified);
                     }
                 } else if let Some(entry) = source {
+                    if entry != old {
+                        plan.marker_paths.0.insert(
+                            to.clone(),
+                            RenameSource {
+                                from: from.clone(),
+                                left: renamed_left,
+                            },
+                        );
+                    }
                     base.insert(to.clone(), old);
                     other.insert(to.clone(), entry);
                 } else {

@@ -9495,6 +9495,12 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-kernel/tests/merge.rs::high_distance_repeated_lines_exhaust_the_search_budget"
+    },
+    "REQ-MERGE-884": {
+      "statement": "Merge and merge-tree preserve C Git conflict labels across one-sided and matching renames in merge, diff3 and zdiff3 styles.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::rename_content_conflicts_label_each_side_with_its_own_path"
     }
   }
 }

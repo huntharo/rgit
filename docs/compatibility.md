@@ -4018,6 +4018,9 @@ computed from this text, so `rr-cache` entries interchange with C Git. `diff3` a
 `|||||||` with Git's labels: the abbreviated merge base for merges and
 `merge-tree`, `parent of <commit> (<subject>)` for cherry-pick and rebase,
 `<commit> (<subject>)` for revert and `constructed fake ancestor` for `am -3`.
+When one side renames a file and the edits conflict, `merge` and `merge-tree`
+append each side's path to its marker label. The base marker uses the old
+path. If both sides use the same name, the labels omit paths.
 Markers end with CRLF when the line before them does, or, at the start of a
 file, when the first line of every side does. Conflict hunk selection inside
 a region still uses rgit's line aligner and may differ from C Git where

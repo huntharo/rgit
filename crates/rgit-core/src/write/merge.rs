@@ -4254,10 +4254,12 @@ impl IntegrationPlan {
                             *bytes = rule.builtin.clean(decoded, false, false)?.0;
                         }
                     }
+                    let [ours_label, ancestor, theirs_label] =
+                        aligned.marker_paths.labels(path, labels, base_label);
                     let labels = merge::MergeLabels {
-                        ours: b"HEAD",
-                        base: base_label,
-                        theirs: label,
+                        ours: &ours_label,
+                        base: &ancestor,
+                        theirs: &theirs_label,
                     };
                     let result = driver.apply(strategy.blob_options(), &ours, &theirs, |options| {
                         if strategy.patience {
