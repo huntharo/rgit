@@ -280,7 +280,14 @@ exits 1, and a directory emptied by the removal is left in place.
 `--check` are read-only unless paired with `--apply`. `--allow-empty` accepts
 input with no patches. `--recount` derives hunk sizes from the body.
 `--binary` and `--allow-binary-replacement` are accepted for compatibility.
-The input and decoded binary payload limits remain 128 MiB.
+`apply` streams Git file sections from stdin and named files. Each section
+and decoded binary payload is limited to 128 MiB. Traditional unified diffs
+without Git headers share one section. The input and the transaction's
+retained blobs each have a 256 MiB aggregate budget. A section can contain
+up to one million lines. The parser also caps retained file, hunk and
+uncompressed line records at one million. Larger text hunks are compressed
+between files. Validation and publication still cover the entire patch.
+Mail input retains its 128 MiB limit.
 
 PWR-713 adds `--unidiff-zero` for hunks without surrounding context.
 A bare newline can stand for an empty context line. With `--whitespace=fix`,
@@ -988,8 +995,10 @@ Status detects renames by default and accepts `--no-renames`. Status accepts
 [pathspecs](#pathspecs) in every output format.
 
 Diffs support text patches, binary change notices, modes and symlink targets.
-`diff --binary` emits reversible Git binary patches with literal hunks and full
-object IDs. Apply accepts Git literal and pack-delta hunks and verifies the
+`diff --binary` emits reversible Git binary patches with full object IDs.
+For inputs up to 256 KiB it tries the pack writer's bounded delta matcher
+and emits a delta when smaller, otherwise a literal. Match choices and
+compressed bytes can differ from Git. Apply accepts Git literal and pack-delta hunks and verifies the
 full preimage and postimage IDs before worktree or index publication.
 Unmerged paths print combined conflict patches. Gitlinks render as in
 [submodule inspection](#submodule-status-and-diff). See
@@ -3705,7 +3714,9 @@ Index and worktree comparisons reject depth limits.
 `diff` supports order files (`-O` and `diff.orderFile`), `--rotate-to` and
 `--skip-to`. Order patterns apply to paths and directory prefixes.
 `--anchored=<prefix>` favors unique matching lines in patience alignment.
-Explicit indent heuristic settings adjust the placement of repeated lines.
+Patch index lines use unique prefixes with the repository's `core.abbrev`
+default, including automatic sizing from packed object counts. The indent
+heuristic is on by default. Use `--no-indent-heuristic` to disable scoring.
 Ambiguous blocks can still align differently. `--stat` accepts width,
 name width and count limits. `--ws-error-highlight` selects old, new
 and context lines for trailing whitespace coloring. Standalone comparisons

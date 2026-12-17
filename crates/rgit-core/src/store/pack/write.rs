@@ -457,6 +457,14 @@ fn literal(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
+/// Reuse the bounded pack matcher for Git binary patch records.
+pub(crate) fn patch_delta(base: &[u8], target: &[u8]) -> Option<Vec<u8>> {
+    if base.len().min(target.len()) < BLOCK || base.len().max(target.len()) > MAX_DELTA_INPUT {
+        return None;
+    }
+    Some(make_delta(&Base::new(0, 0, base.to_vec()), target))
+}
+
 fn make_delta(base: &Base, target: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     size_bytes(&mut out, base.data.len());

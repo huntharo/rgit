@@ -551,7 +551,7 @@ impl Repository {
         let mut abbreviations = request
             .content
             .abbreviation
-            .map(|n| self.abbreviations(Some(n)))
+            .map(|n| self.abbreviations((!request.content.auto_abbrev).then_some(n)))
             .transpose()?;
         let stat = report_pair(
             &mut report,
@@ -1035,7 +1035,14 @@ impl Repository {
         let mut whitespace = WhitespaceLookup::new(self, request)?;
         let mut abbreviations =
             if style == HistoryDiff::Patch && request.content.abbreviation.is_some() {
-                Some(self.abbreviations(request.content.abbreviation)?)
+                Some(
+                    self.abbreviations(
+                        request
+                            .content
+                            .abbreviation
+                            .filter(|_| !request.content.auto_abbrev),
+                    )?,
+                )
             } else {
                 None
             };

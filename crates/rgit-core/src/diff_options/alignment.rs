@@ -392,7 +392,36 @@ fn histogram(lines: Lines<'_>, budget: &mut usize) -> Option<(usize, usize, usiz
 // Move a pure insertion/deletion through identical context. Prefer a split
 // after a blank line and before a less indented line, breaking ties downward.
 pub(super) fn shift_blocks(ops: &mut Vec<DiffOp>, old: &[&[u8]], new: &[&[u8]], heuristic: bool) {
+    // Zero-length context lets the same slider reach the first and last
+    // boundary of a file. Prefer joining adjacent runs over splitting an
+    // insertion or deletion around one duplicated line.
+    if !matches!(ops.first(), Some(DiffOp::Equal { .. })) {
+        ops.insert(
+            0,
+            DiffOp::Equal {
+                old_index: 0,
+                new_index: 0,
+                len: 0,
+            },
+        );
+    }
+    if !matches!(ops.last(), Some(DiffOp::Equal { .. })) {
+        ops.push(DiffOp::Equal {
+            old_index: old.len(),
+            new_index: new.len(),
+            len: 0,
+        });
+    }
     for i in 1..ops.len().saturating_sub(1) {
+        let same = |j: usize| {
+            matches!(
+                (ops.get(i), ops.get(j)),
+                (Some(DiffOp::Insert { .. }), Some(DiffOp::Insert { .. }))
+                    | (Some(DiffOp::Delete { .. }), Some(DiffOp::Delete { .. }))
+            )
+        };
+        let join_before = i >= 2 && same(i - 2);
+        let join_after = same(i + 2);
         let [
             DiffOp::Equal { len: before, .. },
             edit,
@@ -441,7 +470,11 @@ pub(super) fn shift_blocks(ops: &mut Vec<DiffOp>, old: &[&[u8]], new: &[&[u8]], 
                 -indent
             }
         };
-        let pos = if heuristic {
+        let pos = if join_after && last == start + *after {
+            last
+        } else if join_before && first == start - *before {
+            first
+        } else if heuristic {
             (first..=last)
                 .max_by_key(|&p| score(p) + score(p + size))
                 .unwrap_or(start)

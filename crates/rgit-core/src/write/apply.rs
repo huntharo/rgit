@@ -1176,7 +1176,7 @@ pub(super) fn image_at(
 
 fn add_size(previous: usize, length: usize) -> Result<usize, Error> {
     let size = previous.saturating_add(length);
-    if size > DATA_LIMIT {
+    if length > DATA_LIMIT || size > 2 * DATA_LIMIT {
         return Err(Error::UnsupportedCapability("patch data limit"));
     }
     Ok(size)

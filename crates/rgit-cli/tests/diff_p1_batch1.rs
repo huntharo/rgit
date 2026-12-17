@@ -397,3 +397,124 @@ fn cached_whitespace_status() -> Result {
     )?;
     Ok(())
 }
+
+#[test]
+fn adaptive_patch_abbreviations() -> Result {
+    use std::{io::Write, process::Stdio};
+    let repo = base("sha1", "20738")?;
+    let root = repo.path();
+    git(root, &["config", "core.abbrev", "auto"])?;
+    fs::write(root.join("notes"), "37901")?;
+    git(root, &["add", "notes"])?;
+    // Both stored blobs start with 65ba8ca.
+    compare(root, &["diff", "--cached"], 0)?;
+    fs::write(root.join("notes"), "unique")?;
+    compare(root, &["diff"], 0)?;
+    let mut child = git_command(root)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    {
+        let mut pipe =
+            std::io::BufWriter::new(child.stdin.take().ok_or("missing fast-import stdin")?);
+        for i in 0..16384 {
+            writeln!(pipe, "blob\ndata 8\n{i:08}")?;
+        }
+        pipe.flush()?;
+    }
+    assert!(child.wait()?.success());
+    compare(root, &["diff"], 0)?;
+    compare(root, &["diff", "--abbrev=6"], 0)?;
+    git(root, &["clone", "--shared", ".", "borrower"])?;
+    let borrower = root.join("borrower");
+    fs::write(borrower.join("notes"), "unique")?;
+    compare(&borrower, &["diff"], 0)?;
+    Ok(())
+}
+
+#[test]
+fn slide_deletion_past_blank_separator() -> Result {
+    // orca 499bde7..001846c, reduced to the repeated separator.
+    let repo = base(
+        "sha1",
+        "one\ntwo\nthree\n\n// cache\nfunction drop() {\n  work()\n}\n\nfunction keep() {}\n",
+    )?;
+    let root = repo.path();
+    fs::write(
+        root.join("notes"),
+        "one\ntwo\nthree\n\nfunction keep() {}\n",
+    )?;
+    for option in [
+        "--full-index",
+        "--histogram",
+        "--patience",
+        "--no-indent-heuristic",
+    ] {
+        compare(root, &["diff", option], 0)?;
+    }
+    // Repeating the first line of the next block makes either split valid.
+    let repo = base("sha1", "one\ntwo\nthree\n\na\n\na\n}\n\nb\n")?;
+    fs::write(repo.path().join("notes"), "one\ntwo\nthree\n\na\n}\n\nb\n")?;
+    compare(repo.path(), &["diff", "--full-index"], 0)?;
+    Ok(())
+}
+
+#[test]
+fn binary_append_delta_matches_and_reverses() -> Result {
+    let mut seed = 12_u32;
+    let mut bytes = vec![0; 2048];
+    for b in &mut bytes[1..] {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *b = (seed >> 24) as u8;
+    }
+    let repo = base("sha1", &bytes)?;
+    let root = repo.path();
+    bytes.extend_from_slice(b"xyz");
+    fs::write(root.join("notes"), &bytes)?;
+    let patch = compare(root, &["diff", "--binary"], 0)?;
+    assert!(patch.windows(6).any(|w| w == b"delta "));
+    fs::write(root.join("p"), patch)?;
+    git(root, &["apply", "-R", "p"])?;
+    assert!(rgit(root, &["apply", "p"])?.status.success());
+    assert_eq!(fs::read(root.join("notes"))?, bytes);
+    Ok(())
+}
+
+#[test]
+#[ignore = "large patch differential, writes over 128 MiB"]
+fn apply_stream_over_128_mib() -> Result {
+    use std::io::Write;
+    let repo = tempdir()?;
+    let root = repo.path();
+    git(root, &["init"])?;
+    let mut patch = fs::File::create(root.join("large.patch"))?;
+    let body = vec![b'x'; 1024 * 1024];
+    for i in 0..129 {
+        writeln!(
+            patch,
+            "diff --git a/p{i} b/p{i}\nnew file mode 100644\n--- /dev/null\n+++ b/p{i}\n@@ -0,0 +1 @@"
+        )?;
+        write!(patch, "+{i}")?;
+        patch.write_all(&body)?;
+        writeln!(patch)?;
+    }
+    drop(patch);
+    git(root, &["apply", "--check", "large.patch"])?;
+    let out = crate::support::rgit_subprocess(root, &["apply", "large.patch"])?;
+    assert!(out.status.success(), "{out:?}");
+    git(root, &["apply", "--check", "-R", "large.patch"])?;
+    Ok(())
+}
+
+#[test]
+fn join_insertion_across_repeated_blank() -> Result {
+    // gitoxide 5cd746b..57737c2, reduced dependency table.
+    let repo = base("sha1", "[deps]\na\nb\n\n[bin]\nc\nd\ne\n")?;
+    let root = repo.path();
+    fs::write(
+        root.join("notes"),
+        "[deps]\na\nb\nextra\n\n[lib]\nx\ny\n\n[bin]\nc\nd\ne\n",
+    )?;
+    compare(root, &["diff", "--full-index"], 0)?;
+    Ok(())
+}

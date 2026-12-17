@@ -12,6 +12,8 @@ use crate::{
 pub(crate) mod binary;
 pub(crate) mod mail;
 mod select;
+mod stream;
+pub use stream::ApplyInput;
 mod whitespace;
 pub use whitespace::WhitespaceIssue;
 
@@ -58,6 +60,7 @@ pub struct FilePatch {
     options: ParseOptions,
     fix_eol: Option<bool>,
     pub similarity: Option<u8>,
+    packed: Option<stream::PackedLines>,
     hunks: Vec<Hunk>,
     binary: Option<binary::BinaryPatch>,
 }
@@ -120,6 +123,11 @@ impl FilePatch {
             removed: 0,
             binary: self.binary.is_some(),
         };
+        if let Some((added, removed)) = self.packed_counts() {
+            stat.added = added;
+            stat.removed = removed;
+            return stat;
+        }
         for line in self.hunks.iter().flat_map(|hunk| &hunk.lines) {
             stat.added += usize::from(line.kind == b'+');
             stat.removed += usize::from(line.kind == b'-');
@@ -167,6 +175,11 @@ impl FilePatch {
         path: &[u8],
         mut rejected: Option<&mut Vec<u8>>,
     ) -> Result<(Vec<u8>, usize), Error> {
+        if self.packed.is_some() {
+            let mut expanded = self.clone();
+            expanded.unpack_lines()?;
+            return expanded.edit_text(data, path, rejected);
+        }
         if self.hunks.is_empty() {
             return Ok((data.to_vec(), 0));
         }
@@ -650,6 +663,7 @@ pub fn parse_with(
             new_mode,
             ids: index_ids,
             options,
+            packed: None,
             fix_eol: None,
             similarity,
             hunks,

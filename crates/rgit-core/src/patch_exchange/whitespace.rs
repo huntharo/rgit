@@ -17,6 +17,16 @@ impl FilePatch {
         rules: WhitespaceRules,
         fix: bool,
     ) -> Result<Vec<WhitespaceIssue>, Error> {
+        if self.packed.is_some() {
+            let mut expanded = self.clone();
+            expanded.unpack_lines()?;
+            let issues = expanded.whitespace(rules, fix)?;
+            if fix {
+                expanded.pack_lines()?;
+                *self = expanded;
+            }
+            return Ok(issues);
+        }
         self.fix_eol =
             (fix && rules.blank_at_eol && !self.options.ignore_space).then_some(rules.cr_at_eol);
         let mut issues = Vec::new();

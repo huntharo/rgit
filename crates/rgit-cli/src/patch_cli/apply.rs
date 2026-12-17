@@ -56,10 +56,19 @@ pub(super) fn run_apply(
     {
         return Ok(0);
     }
-    let mut patches = Vec::new();
-    for input in sources(directory, &args.target.files)? {
-        patches.extend(patch_exchange::parse_with(
-            &input,
+    let mut input = patch_exchange::ApplyInput::default();
+    let stdin = [PathBuf::from("-")];
+    let files = &args.target.files;
+    for file in if files.is_empty() { &stdin[..] } else { files } {
+        let reader: Box<dyn std::io::BufRead> = if file == Path::new("-") {
+            crate::runner::stdin()
+        } else {
+            Box::new(std::io::BufReader::new(fs::File::open(
+                directory.join(file),
+            )?))
+        };
+        input.read(
+            reader,
             args.target.strip,
             args.target.reverse,
             patch_exchange::ParseOptions {
@@ -69,8 +78,9 @@ pub(super) fn run_apply(
                 inaccurate_eof: args.input.inaccurate_eof,
                 anchor: !args.input.unidiff_zero,
             },
-        )?);
+        )?;
     }
+    let mut patches = input.finish();
     if let Some(prefix) = &args.matching.patch_directory {
         let prefix = os_bytes(prefix)?;
         if prefix.starts_with(b"/") {
