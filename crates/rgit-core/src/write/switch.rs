@@ -826,6 +826,31 @@ impl Write for Count {
     }
 }
 
+// Keep small, authenticated outputs within a per-worker allowance.
+// Larger files are streamed again on publication, never accumulated.
+#[derive(Default)]
+struct VerifiedBlob {
+    bytes: Option<Vec<u8>>,
+    loose: bool,
+    size: u64,
+}
+
+impl Write for VerifiedBlob {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.size += data.len() as u64;
+        if self.size > 128 * 1024 {
+            self.bytes = None;
+        }
+        if let Some(bytes) = &mut self.bytes {
+            bytes.extend_from_slice(data);
+        }
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Change {
     // A deferred regular file is resolved from the pinned object database
     // or the private image spool. Never interpret an empty blob as missing.
@@ -1026,6 +1051,69 @@ impl Checkout {
         db: &ObjectDatabase,
     ) -> Result<Self, Error> {
         Self::with_blobs(repo, wt, source, target, paths, require_clean, (db, None))
+    }
+
+    // Verify both sides together, with identical content read just once.
+    // Only pure local blob streams participate. The ordinary planning
+    // loops still handle all conversions, symlinks and object syncs.
+    fn preflight_blobs(
+        &self,
+        db: &ObjectDatabase,
+        mut ids: Vec<Oid>,
+    ) -> Result<BTreeMap<Oid, VerifiedBlob>, Error> {
+        let outputs: BTreeSet<_> = self.write.values().map(|c| c.leaf.oid).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let keys = ReadSession::new(db)
+            .pack_positions(ids.iter().copied())
+            .map_err(boxed)?;
+        let mut jobs: Vec<_> = keys.into_iter().zip(ids).collect();
+        jobs.sort_unstable();
+        let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let io = crate::fsx::current_io_scope();
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            // Delta chains and large payloads cluster by pack offset.
+            // Stripe runs across lanes so no one worker owns the entire tail.
+            let lanes = lanes.min(jobs.len().div_ceil(512));
+            for lane in 0..lanes {
+                let runs = jobs.chunks(128).skip(lane).step_by(lanes);
+                let io = io.clone();
+                let outputs = &outputs;
+                workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    let mut remaining = 32 * 1024 * 1024;
+                    let mut reader = ReadSession::new(db);
+                    let mut verified = Vec::new();
+                    for &(_, id) in runs.flatten() {
+                        let mut blob = VerifiedBlob {
+                            bytes: (remaining >= 256 * 1024 && outputs.contains(&id))
+                                .then(Vec::new),
+                            ..Default::default()
+                        };
+                        blob.loose = reader.checkout_blob(id, &mut blob).map_err(boxed)?;
+                        if let Some(data) = &blob.bytes {
+                            if data.capacity() > remaining {
+                                blob.bytes = None;
+                            } else {
+                                remaining -= data.capacity();
+                            }
+                        }
+                        verified.push((id, blob));
+                    }
+                    Ok::<_, Error>(verified)
+                })?);
+            }
+            let mut sizes = BTreeMap::new();
+            for worker in workers {
+                sizes.extend(
+                    worker.join().map_err(|_| {
+                        Error::UnsupportedCapability("checkout verifier panicked")
+                    })??,
+                );
+            }
+            Ok(sizes)
+        })
     }
 
     pub(super) fn fast_forward(
@@ -1533,8 +1621,48 @@ impl Checkout {
         };
         let mut reader = ReadSession::new(db);
         let mut sync = BTreeSet::new();
+        let mut verified = if mode == CheckoutMode::FastForward
+            && plan.clean.len() + plan.write.len() >= 2048
+            && db.local_only()
+            && !super::object::failpoint_active()
+        {
+            let ids = [(&plan.clean, &input_rules), (&plan.write, &output_rules)]
+                .into_iter()
+                .flat_map(|(changes, rules)| {
+                    changes.iter().filter_map(move |(path, change)| {
+                        (change.leaf.mode != 0o120000
+                            && !rules
+                                .get(path.as_slice())
+                                .is_some_and(ConversionRule::needs_conversion))
+                        .then_some(change.leaf.oid)
+                    })
+                })
+                .collect();
+            plan.preflight_blobs(db, ids)?
+        } else {
+            BTreeMap::new()
+        };
         for (path, expected) in &mut plan.clean {
             let leaf = expected.leaf;
+            // With only EOL normalization, cleaning either preserves the
+            // bytes or shortens them. For equal lengths the ordinary full
+            // worktree hash below is therefore sufficient. A longer input
+            // (e.g. CRLF) still takes the canonical conversion path.
+            if leaf.mode != 0o120000
+                && let Some(blob) = verified.get(&leaf.oid)
+                && input_rules.get(path.as_slice()).is_none_or(|rule| {
+                    !rule.active()
+                        || (!rule.needs_conversion()
+                            && blob.size <= filter::OUTPUT_LIMIT as u64
+                            && plan
+                                .observed
+                                .get(path)
+                                .is_some_and(|meta| meta.is_some_and(|m| m.len == blob.size)))
+                })
+            {
+                expected.clean_worktree = Some((leaf.oid, blob.size));
+                continue;
+            }
             let oid = if plan.images.contains(leaf.oid) {
                 expected.data = plan.images.read(leaf.oid)?;
                 leaf.oid
@@ -1570,6 +1698,21 @@ impl Checkout {
         for (path, change) in &mut plan.write {
             let leaf = change.leaf;
             let rule = output_rules.get(path.as_slice());
+            if leaf.mode != 0o120000
+                && !rule.is_some_and(ConversionRule::needs_conversion)
+                && let Some(verified) = verified.get_mut(&leaf.oid)
+            {
+                if verified.loose {
+                    sync.insert(leaf.oid);
+                }
+                change.clean_worktree = Some((leaf.oid, verified.size));
+                change.smudged = rule.is_some_and(ConversionRule::active);
+                if let Some(bytes) = verified.bytes.take() {
+                    plan.images.cache_verified(leaf.oid, bytes);
+                }
+                change.deferred = true;
+                continue;
+            }
             let provided = blobs.map(|map| map.load(leaf.oid)).transpose()?.flatten();
             if !convert && plan.images.contains(leaf.oid) {
                 change.data = plan.images.read(leaf.oid)?;
@@ -1829,6 +1972,8 @@ impl Checkout {
         }
         let wt = repo.workdir()?;
         let mut changed = false;
+        #[cfg(unix)]
+        let mut parents = crate::fsx::DirCache::new(wt);
         for row in &mut index.entries {
             if row.stage != 0 || row.skip_worktree {
                 continue;
@@ -1843,10 +1988,24 @@ impl Checkout {
             {
                 continue;
             }
-            let Some(meta) = wt.lstat(row.path)? else {
+            #[cfg(unix)]
+            let (parent, name) = {
+                let (dir, name) = split_leaf(row.path);
+                (parents.get_held(dir)?, name)
+            };
+            #[cfg(not(unix))]
+            let (parent, name) = (wt, row.path);
+            let crate::fsx::OpenRegular::File(file, meta) = parent.open_regular(name)? else {
                 continue;
             };
-            if !matches_content(wt, row.path, change, true)? || wt.lstat(row.path)? != Some(meta) {
+            if !matches_regular(file, meta, change, true)? {
+                continue;
+            }
+            #[cfg(unix)]
+            let current = parents.lstat(row.path)?;
+            #[cfg(not(unix))]
+            let current = wt.lstat(row.path)?;
+            if current != Some(meta) {
                 continue;
             }
             let stat = super::index::stat_of_meta(&meta);
@@ -1954,7 +2113,7 @@ impl Checkout {
             .collect::<Vec<_>>();
         // A snapshot belongs to one planning pass. Recheck it from the
         // root at every confirm barrier, and again before each mutation.
-        let mut checked = BTreeSet::new();
+        let mut checked = HashSet::new();
         #[cfg(unix)]
         let mut cache = crate::fsx::DirCache::new(wt);
         for path in paths {
@@ -1963,11 +2122,22 @@ impl Checkout {
                 if checked.contains(parent) {
                     continue;
                 }
+                if self.observed.get(parent).is_some_and(Option::is_none) {
+                    blocked = true;
+                    break;
+                }
+                #[cfg(unix)]
+                let meta = cache.lstat(parent)?;
+                #[cfg(not(unix))]
                 let meta = observe(wt, parent)?;
                 self.observed.insert(parent.to_vec(), meta);
                 match meta.map(|meta| meta.kind) {
                     Some(Kind::Dir) => {
-                        if wt.lstat(&join(parent, b".git"))?.is_some() {
+                        #[cfg(unix)]
+                        let nested = cache.get_held(parent)?.lstat(b".git")?;
+                        #[cfg(not(unix))]
+                        let nested = wt.lstat(&join(parent, b".git"))?;
+                        if nested.is_some() {
                             return Err(Error::UnsupportedCapability(
                                 "checkout into a nested repository",
                             ));
@@ -1995,7 +2165,7 @@ impl Checkout {
                 continue;
             }
             #[cfg(unix)]
-            let meta = cache.lstat(&path)?;
+            let meta = cache.lstat_held(&path)?;
             #[cfg(not(unix))]
             let meta = observe(wt, &path)?;
             self.observed.insert(path.clone(), meta);
@@ -2092,16 +2262,13 @@ impl Checkout {
     }
 
     pub(super) fn confirm(&self, wt: &Anchor) -> Result<(), Error> {
-        #[cfg(unix)]
-        let mut cache = crate::fsx::DirCache::new(wt);
-        for (path, expected) in &self.observed {
-            #[cfg(unix)]
-            let current = cache.lstat(path)?;
-            #[cfg(not(unix))]
-            let current = observe(wt, path)?;
-            if !same_identity(*expected, current) {
-                return Err(WorkflowError::ChangedPath(path.clone()).into());
-            }
+        if self.observed.len() < 1024 || super::object::failpoint_active() {
+            self.confirm_bindings(wt, self.observed.iter())?;
+        } else {
+            let entries: Vec<_> = self.observed.iter().collect();
+            checkout_workers(&entries, |chunk| {
+                self.confirm_bindings(wt, chunk.iter().copied())
+            })?;
         }
         if self.clean.len() < 1024 || super::object::failpoint_active() {
             return self.confirm_files(wt, self.clean.iter());
@@ -2110,24 +2277,28 @@ impl Checkout {
         // Parallelize read-only comparisons within each barrier. Join in
         // path order before proceeding to the next publication step.
         let entries: Vec<_> = self.clean.iter().collect();
-        let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        let io = crate::fsx::current_io_scope();
-        std::thread::scope(|scope| {
-            let mut workers = Vec::new();
-            for chunk in entries.chunks(entries.len().div_ceil(lanes)) {
-                let io = io.clone();
-                workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let _guard = crate::fsx::enter_io_scope(io);
-                    self.confirm_files(wt, chunk.iter().copied())
-                })?);
-            }
-            for worker in workers {
-                worker.join().map_err(|_| {
-                    Error::UnsupportedCapability("checkout comparison worker panicked")
-                })??;
-            }
-            Ok(())
+        checkout_workers(&entries, |chunk| {
+            self.confirm_files(wt, chunk.iter().copied())
         })
+    }
+
+    fn confirm_bindings<'a>(
+        &self,
+        wt: &Anchor,
+        entries: impl Iterator<Item = (&'a Vec<u8>, &'a Option<Meta>)>,
+    ) -> Result<(), Error> {
+        #[cfg(unix)]
+        let mut cache = crate::fsx::DirCache::new(wt);
+        for (path, expected) in entries {
+            #[cfg(unix)]
+            let current = cache.lstat_held(path)?;
+            #[cfg(not(unix))]
+            let current = observe(wt, path)?;
+            if !same_identity(*expected, current) {
+                return Err(WorkflowError::ChangedPath(path.clone()).into());
+            }
+        }
+        Ok(())
     }
 
     fn confirm_files<'a>(
@@ -2147,26 +2318,25 @@ impl Checkout {
             let (wt, name) = if let Some(pos) = path.iter().rposition(|&b| b == b'/')
                 && !super::object::failpoint_active()
             {
-                held = if self.observed.contains_key(path) {
-                    crate::fsx::HeldAnchor::Owned(parents.get(&path[..pos])?)
-                } else {
-                    parents.get_held(&path[..pos])?
-                };
+                // confirm already validated observed bindings from the
+                // root. This pass compares file contents only. Mutation
+                // revalidates the complete directory chain separately.
+                held = parents.get_held(&path[..pos])?;
                 (&*held, &path[pos + 1..])
             } else {
                 (wt, path.as_slice())
             };
             #[cfg(not(unix))]
             let name = path.as_slice();
-            // Only the read-only cleanliness set can skip the pre-open
-            // stat. Publication paths retain their captured identity checks.
-            let matches = if !self.observed.contains_key(path)
-                && !expected.is_symlink()
-                && !super::object::failpoint_active()
-            {
+            // For an observed regular file compare the opened descriptor
+            // directly to the captured identity. Still hash every byte.
+            let matches = if !expected.is_symlink() && !super::object::failpoint_active() {
                 match wt.open_regular(name)? {
                     crate::fsx::OpenRegular::File(file, meta) => {
-                        matches_regular(file, meta, expected, self.trust_mode)?
+                        self.observed
+                            .get(path)
+                            .is_none_or(|prior| same_identity(*prior, Some(meta)))
+                            && matches_regular(file, meta, expected, self.trust_mode)?
                     }
                     _ => false,
                 }
@@ -2181,14 +2351,14 @@ impl Checkout {
     }
 
     fn was_missing(&self, path: &[u8]) -> bool {
-        self.observed
-            .get(path)
-            .is_some_and(|observed| observed.is_none())
-            || parents(path).any(|parent| {
-                self.observed
-                    .get(parent)
-                    .is_some_and(|observed| observed.is_none())
-            })
+        if let Some(meta) = self.observed.get(path) {
+            return meta.is_none();
+        }
+        parents(path).any(|parent| {
+            self.observed
+                .get(parent)
+                .is_some_and(|observed| observed.is_none())
+        })
     }
 
     pub(super) fn refuse_untracked_overwrites(&self, source: &Tree) -> Result<(), Error> {
@@ -2252,18 +2422,52 @@ impl Checkout {
     }
 
     fn apply_inner(&self, wt: &Anchor, donors: Option<&Donors>) -> Result<(), Error> {
-        for path in &self.remove {
-            if let Some(Some(expected)) = self.observed.get(path)
-                && expected.kind != Kind::Dir
-            {
-                let (parent, leaf) = self.open_parent(wt, path)?;
-                let parent = parent.as_ref().unwrap_or(wt);
-                require_identity(parent, leaf, Some(*expected))?;
-                self.confirm_leaf(path, parent, leaf)?;
-                parent.unlink(leaf)?;
-                parent.sync()?;
-                failpoint("checkout.after-leaf")?;
+        let remove = |paths: &[&Vec<u8>]| -> Result<(), Error> {
+            #[cfg(unix)]
+            let mut cache = crate::fsx::DirCache::new(wt);
+            for &path in paths {
+                if let Some(Some(expected)) = self.observed.get(path)
+                    && expected.kind != Kind::Dir
+                {
+                    #[cfg(unix)]
+                    let (parent, leaf) = {
+                        let (dir, leaf) = split_leaf(path);
+                        let parent = if dir.is_empty() {
+                            wt.clone()
+                        } else {
+                            cache.get(dir)?
+                        };
+                        if let Some(Some(meta)) = self.observed.get(dir)
+                            && parent.id()? != meta.id
+                        {
+                            return Err(WorkflowError::ChangedPath(dir.to_vec()).into());
+                        }
+                        (parent, leaf)
+                    };
+                    #[cfg(not(unix))]
+                    let (parent, leaf) = self.open_parent(wt, path)?;
+                    #[cfg(not(unix))]
+                    let parent = parent.as_ref().unwrap_or(wt);
+                    #[cfg(unix)]
+                    let parent = &parent;
+                    require_identity(parent, leaf, Some(*expected))?;
+                    self.confirm_leaf(path, parent, leaf)?;
+                    parent.unlink(leaf)?;
+                    parent.sync()?;
+                    failpoint("checkout.after-leaf")?;
+                }
             }
+            Ok(())
+        };
+        let paths: Vec<_> = self.remove.iter().collect();
+        if cfg!(unix)
+            && paths.len() >= 1024
+            && self.case_moves.is_empty()
+            && !super::object::failpoint_active()
+        {
+            checkout_workers(&paths, remove)?;
+        } else {
+            remove(&paths)?;
         }
         for (path, (common, pin)) in &self.replaced_modules {
             require_identity(wt, path, self.observed[path])?;
@@ -2287,7 +2491,7 @@ impl Checkout {
             && donors.is_none_or(|d| !d.has_donor());
         if parallel {
             let files: Vec<_> = self.write.iter().collect();
-            let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+            let lanes = checkout_lanes(files.len());
             let size = files.len().div_ceil(lanes);
             let mut shared = BTreeMap::new();
             for chunk in files.chunks(size).skip(1) {
@@ -2331,10 +2535,10 @@ impl Checkout {
         files: &[(&Vec<u8>, &Change)],
         mut created: BTreeMap<Vec<u8>, Meta>,
     ) -> Result<(), Error> {
-        // Bound live temp files and parent descriptors across four lanes.
+        // Bound live temp files and parent descriptors across lanes.
         let mut handles = Vec::new();
         let mut reader = ReadSession::new(&self.db);
-        for batch in files.chunks(16) {
+        for batch in files.chunks(rgit_fs_macos::checkout_batch()) {
             let mut staged = Vec::with_capacity(batch.len());
             for &(path, change) in batch {
                 let (parent, leaf) = cached_publication_parent(
@@ -2376,13 +2580,16 @@ impl Checkout {
                 } else if let Some(id) = change.image_id(&self.images) {
                     temp.file.write_all(&self.images.read(id)?)?;
                 } else {
+                    let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut temp.file);
                     reader
-                        .checkout_blob(change.leaf.oid, &mut temp.file)
+                        .checkout_blob(change.leaf.oid, &mut writer)
                         .map_err(boxed)?;
+                    writer.flush()?;
                 }
                 staged.push((path, expected, temp));
             }
             crate::fsx::sync_checkout_files(staged.iter().map(|(_, _, temp)| &temp.file))?;
+            let mut dirty = HashMap::new();
             for (path, expected, mut temp) in staged {
                 // Revalidate both bindings after the batch barrier.
                 let (parent, leaf) = cached_publication_parent(
@@ -2393,7 +2600,8 @@ impl Checkout {
                     &mut handles,
                 )?;
                 let parent = parent.as_ref().unwrap_or(wt);
-                if parent.id()? != temp.parent.id()? || !temp.owned()? {
+                let parent_id = parent.id()?;
+                if parent_id != temp.parent.id()? || !temp.owned()? {
                     return Err(WorkflowError::ChangedPath(path.clone()).into());
                 }
                 self.confirm_leaf(path, parent, leaf)?;
@@ -2404,6 +2612,9 @@ impl Checkout {
                     parent.rename_noreplace(&temp.name, leaf)?;
                 }
                 temp.published = true;
+                dirty.entry(parent_id).or_insert_with(|| parent.clone());
+            }
+            for parent in dirty.values() {
                 parent.sync()?;
             }
         }
@@ -2533,6 +2744,10 @@ pub(super) struct ConversionRule {
 }
 
 impl ConversionRule {
+    fn needs_conversion(&self) -> bool {
+        !self.builtin.plain_lf() || matches!(self.filter, Some(Attribute::Value(_)))
+    }
+
     fn active(&self) -> bool {
         self.builtin.active() || matches!(self.filter, Some(Attribute::Value(_)))
     }
@@ -3096,6 +3311,47 @@ fn write_file(
     result.map(|()| None)
 }
 
+fn checkout_workers<T: Sync>(
+    items: &[T],
+    run: impl Fn(&[T]) -> Result<(), Error> + Sync,
+) -> Result<(), Error> {
+    let lanes = checkout_lanes(items.len());
+    let io = crate::fsx::current_io_scope();
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for chunk in items.chunks(items.len().div_ceil(lanes)) {
+            let io = io.clone();
+            let run = &run;
+            workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _guard = crate::fsx::enter_io_scope(io);
+                run(chunk)
+            })?);
+        }
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| Error::UnsupportedCapability("checkout worker panicked"))??;
+        }
+        Ok(())
+    })
+}
+
+fn checkout_lanes(count: usize) -> usize {
+    #[cfg(target_os = "macos")]
+    if count >= 4096 && rgit_fs_macos::checkout_batch() >= 256 {
+        return std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    }
+    let _ = count;
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+}
+
+#[cfg(unix)]
+fn split_leaf(path: &[u8]) -> (&[u8], &[u8]) {
+    path.iter()
+        .rposition(|&b| b == b'/')
+        .map_or((&[][..], path), |i| (&path[..i], &path[i + 1..]))
+}
+
 fn publication_parent<'a>(
     wt: &Anchor,
     path: &'a [u8],
@@ -3252,7 +3508,7 @@ fn checkout_observations_share_ancestors_within_each_barrier() -> Result<(), Err
         result?;
         assert_eq!(plan.observed.len(), count + 3);
         assert!(io.dir_opens <= 6 && io.dir_opens > 0, "{io:?}");
-        assert!(io.lstats <= 8 * count + 12, "{io:?}");
+        assert!(io.lstats <= 2 * count + 12, "{io:?}");
         if let Some(last) = previous {
             assert!(io.lstats <= last * 10);
         }

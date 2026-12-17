@@ -613,6 +613,10 @@ impl ObjectDatabase {
         self.point_read(oid, false)
     }
 
+    pub(crate) fn local_only(&self) -> bool {
+        self.promisor.is_none() && self.alternates.is_empty() && self.replacements.is_empty()
+    }
+
     pub(crate) fn has_replacements(&self) -> bool {
         !self.replacements.is_empty()
     }
@@ -1364,6 +1368,27 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     /// for alternates, replacements and cross-pack dependencies.
     pub(crate) fn verify_packed_blob(&mut self, oid: Oid) -> Result<bool, Error> {
         self.stream_packed_blob(oid, &mut std::io::sink())
+    }
+
+    /// A scheduling hint only. Each worker looks the OID up again through
+    /// the normal resolver, including loose precedence and repack retries.
+    pub(crate) fn pack_positions(
+        &mut self,
+        ids: impl Iterator<Item = Oid>,
+    ) -> Result<Vec<(usize, u64)>, Error> {
+        let ids: Vec<_> = ids.collect();
+        self.with_points(|_, catalog| {
+            let mut positions = Vec::with_capacity(ids.len());
+            let mut catalog = catalog;
+            for &id in &ids {
+                let entry = match &mut catalog {
+                    Some(c) => c.lookup(id)?,
+                    None => None,
+                };
+                positions.push(entry.map_or((usize::MAX, 0), |(slot, e)| (slot, e.offset)));
+            }
+            Ok(positions)
+        })
     }
 
     /// The destination must be discardable on error (including a late hash
@@ -3662,6 +3687,48 @@ mod tests {
     fn record(mut header: Vec<u8>, data: &[u8]) -> Result<Vec<u8>, crate::Error> {
         crate::write::object::compress_at(&mut header, &[], data, 1)?;
         Ok(header)
+    }
+
+    #[test]
+    fn pack_order_retains_duplicates_and_checks_bloom_positives()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            for count in [10u8, 20, 40] {
+                let tmp = tempfile::tempdir()?;
+                let mut entries = Vec::new();
+                for value in 0..count {
+                    entries.push((
+                        loose::object_id(hash, ObjectKind::Blob, &[value])?,
+                        record(vec![0x31], &[value])?,
+                    ));
+                }
+                let db = header_fixture(tmp.path(), hash, &entries)?;
+                let mut reader = ReadSession::new(&db);
+                let mut ids: Vec<_> = entries.iter().rev().map(|r| r.0).collect();
+                ids.push(ids[0]);
+                // Both Bloom probes are identical, but only one key exists.
+                let mut raw = ids[0].as_bytes().to_vec();
+                raw[10] ^= 1;
+                let absent = Oid::from_bytes(hash, &raw).map_err(Error::from)?;
+                let mut bloom = OidBloom::with_capacity(ids.len(), 1024);
+                bloom.insert_bytes(ids[0].as_bytes());
+                assert!(bloom.may_contain(absent));
+                ids.push(absent);
+                let positions = reader.pack_positions(ids.iter().copied())?;
+                assert_eq!(positions.len(), ids.len());
+                let n = usize::from(count);
+                assert_eq!(positions[n + 1], (usize::MAX, 0));
+                assert_eq!(positions[n], positions[0]);
+                assert!(positions[..n].windows(2).all(|w| w[0] > w[1]));
+                let catalog = reader
+                    .catalog
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .ok_or("missing catalog")?;
+                assert_eq!(catalog.probes, n + 2);
+            }
+        }
+        Ok(())
     }
 
     #[test]

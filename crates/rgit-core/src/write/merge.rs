@@ -2652,11 +2652,17 @@ impl<'a> History<'a> {
         if delta_only {
             // Generic checkout can recreate missing files. A missing tracked
             // input here is an overlapping unstaged deletion.
+            #[cfg(unix)]
+            let mut cache = crate::fsx::DirCache::new(wt);
             for path in &paths {
-                if ours.contains_key(path)
-                    && !projection.skipped.contains(path)
-                    && wt.lstat(path)?.is_none()
-                {
+                if !ours.contains_key(path) || projection.skipped.contains(path) {
+                    continue;
+                }
+                #[cfg(unix)]
+                let meta = cache.lstat_held(path)?;
+                #[cfg(not(unix))]
+                let meta = wt.lstat(path)?;
+                if meta.is_none() {
                     return Err(WorkflowError::ChangedPath(path.clone()).into());
                 }
             }

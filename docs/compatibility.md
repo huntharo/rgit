@@ -283,6 +283,16 @@ buffer. Existing per-object, conversion, patch and index limits still apply.
 Filtered checkout can use temporary disk space proportional to the physical
 images needed for recovery.
 
+For a large local fast-forward, preflight deduplicates eligible blob IDs
+and orders verification by pack and offset. Each of up to eight readers
+can cache 32 MiB of verified regular file data for publication. A file
+over 128 KiB streams again. The limits bound this cache only. On macOS
+the descriptor limit controls the temporary file batch size. Each file
+still receives a barrier before the volume flush and rename. The writer
+syncs each affected directory in the batch before index publication.
+A failed or interrupted batch can leave some worktree paths updated.
+The integration journal and recovery procedure are unchanged.
+
 ### Orphan branches (PWR-599)
 
 `checkout --orphan <name> [<start-point>]` points HEAD at the unborn branch
@@ -4373,8 +4383,15 @@ For a single target, `merge --ff-only --progress` prints the updating range,
 fast-forward message and diffstat with summary. `--no-stat` and
 `merge.stat=false` suppress the statistics. The default large diff rename
 search pairs exact moves, then checks unambiguous basenames when the remaining
-source and destination product exceeds one million. The bounded line alignment
-can give different insertion and deletion counts from C Git on large files.
+source and destination product exceeds one million. For local full-ID
+fast-forwards the CLI can prepare statistics while the merge runs. It
+uses them only after success and only for the resulting HEAD.
+
+Default Myers statistics count common lines with a bounded bidirectional
+search. Frequent lines surrounded by unmatched records can be discarded.
+The patch renderer uses a separate alignment. A comparison over 32 MiB
+or beyond the search budget falls back to that alignment. Large or
+ambiguous edits can still produce counts that differ from C Git.
 
 Run `python3 scripts/bench_sync_fork.py /path/to/t3code target/release/rgit`
 under the benchmark CPU reservation on a POSIX host. Use a clean self-contained

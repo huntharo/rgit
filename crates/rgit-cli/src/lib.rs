@@ -2545,6 +2545,7 @@ fn run_command(
                 && policy == rgit_core::write::MergePolicy::FastForwardOnly;
             let show_stat =
                 show_forward && !no_stat && repo.config_bool("merge.stat")?.unwrap_or(true);
+            let mut prepared_stat = None;
             let old = show_forward
                 .then(|| repo.resolve(BStr::new(b"HEAD")))
                 .transpose()?;
@@ -2588,14 +2589,39 @@ fn run_command(
                         &merge_settings,
                     )
                 } else {
-                    repo.merge_heads_with_settings(
-                        &targets,
-                        policy,
-                        &request,
-                        hooks,
-                        None,
-                        &merge_settings,
-                    )
+                    let candidate = if show_stat
+                        && hooks.is_none()
+                        && overrides.is_empty()
+                        && repo.can_overlap_tree_diff()
+                    {
+                        old.zip(rgit_core::ObjectId::from_hex(targets[0]).ok())
+                    } else {
+                        None
+                    };
+                    std::thread::scope(|scope| {
+                        let stat = candidate.and_then(|(base, end)| {
+                            let repo = &repo;
+                            std::thread::Builder::new()
+                                .spawn_scoped(scope, move || {
+                                    let mut text = Vec::new();
+                                    power_cli::append_diffstat(repo, base, end, false, &mut text)
+                                        .ok()?;
+                                    Some((end, text))
+                                })
+                                .ok()
+                        });
+                        let result = repo.merge_heads_with_settings(
+                            &targets,
+                            policy,
+                            &request,
+                            hooks,
+                            None,
+                            &merge_settings,
+                        );
+
+                        prepared_stat = stat.and_then(|worker| worker.join().ok().flatten());
+                        result
+                    })
                 };
                 let result = match result {
                     Err(rgit_core::Error::OctopusConflict) => {
@@ -2666,9 +2692,13 @@ fn run_command(
                 )?;
                 writeln!(out, "Fast-forward")?;
                 if show_stat {
-                    let mut text = Vec::new();
-                    power_cli::append_diffstat(&repo, old, new, false, &mut text)?;
-                    out.write_all(&text)?;
+                    if let Some((_, text)) = prepared_stat.filter(|(end, _)| *end == new) {
+                        out.write_all(&text)?;
+                    } else {
+                        let mut text = Vec::new();
+                        power_cli::append_diffstat(&repo, old, new, false, &mut text)?;
+                        out.write_all(&text)?;
+                    }
                 }
             }
             return print_history(out, result, "merge");
