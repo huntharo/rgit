@@ -340,25 +340,32 @@ impl SelectedPack {
                     annotated.entry(target.oid()).or_default().push(id.oid());
                 }
             }
-            let mut todo: Vec<_> = wants.iter().map(|&id| (id, None)).collect();
-            // A tree edge can revisit the same ID many times. Keep
-            // membership independent of the output ordering and sort once.
+            let mut todo = Vec::new();
             let mut seen = HashSet::new();
-            let mut edges = 0;
+            let mut schedule = |id: Oid, kind, todo: &mut Vec<_>| -> Result<(), Error> {
+                if !excluded.contains(&id) && seen.insert(ObjectId::from(id)) {
+                    if seen.len() > store::pack::MAX_PACK_OBJECTS {
+                        return Err(Error::Protocol("transfer pack exceeds object count limit"));
+                    }
+                    todo.push((id, kind));
+                }
+                Ok(())
+            };
+            for &id in wants {
+                schedule(id, None, &mut todo)?;
+            }
+            let mut visited = 0;
             let mut remaining = wire::MAX_STREAM_PACK;
             while let Some((id, kind)) = todo.pop() {
                 cancel.check()?;
-                if excluded.contains(&id) || !seen.insert(ObjectId::from(id)) {
-                    continue;
-                }
-                if seen.len() == 4096 && known.is_empty() {
+                visited += 1;
+                if visited == 4096 && known.is_empty() {
                     reader.prepare_bulk_transfer()?;
                 }
-                if seen.len() > store::pack::MAX_PACK_OBJECTS {
-                    return Err(Error::Protocol("transfer pack exceeds object count limit"));
-                }
                 if let Some(tags) = annotated.remove(&id) {
-                    todo.extend(tags.into_iter().map(|id| (id, None)));
+                    for tag in tags {
+                        schedule(tag, None, &mut todo)?;
+                    }
                 }
                 // Blobs have no outgoing edges. Verify the type hint when
                 // encoding so a malformed tree cannot truncate the walk.
@@ -371,11 +378,9 @@ impl SelectedPack {
                     .checked_sub(object.data.len() as u64)
                     .ok_or(Error::Protocol("transfer pack exceeds inflated size limit"))?;
                 let links = scoped_links(hash, id, &object, boundaries)?;
-                edges += links.len();
-                if edges > store::pack::MAX_PACK_LINKS {
-                    return Err(Error::Protocol("transfer pack exceeds object link limit"));
+                for (target, kind) in links {
+                    schedule(target, Some(kind), &mut todo)?;
                 }
-                todo.extend(links.into_iter().map(|(id, kind)| (id, Some(kind))));
             }
             ids = seen.into_iter().map(ObjectId::oid).collect();
         } else {
@@ -509,10 +514,11 @@ pub(super) fn select_boundaries(
     let db = repo.inner.local_object_database()?;
     let mut reader = ReadSession::new(&db);
     let mut pending = VecDeque::new();
+    let mut visited = BTreeSet::new();
     for &id in wants {
         cancel.check()?;
         let (id, object) = reader.peel(id, None)?;
-        if object.kind == ObjectKind::Commit {
+        if object.kind == ObjectKind::Commit && visited.insert(id) {
             pending.push_back((id, 1u32));
         }
     }
@@ -533,13 +539,9 @@ pub(super) fn select_boundaries(
         }
     }
     let mut deepen = VecDeque::new();
-    let mut visited = BTreeSet::new();
-    let mut budget = WalkBudget::default();
+    let mut budget = 0;
     while let Some((id, level)) = pending.pop_front() {
         cancel.check()?;
-        if !visited.insert(id) {
-            continue;
-        }
         if matches!(depth, Depth::Relative(_)) && previous.contains(&id) && !source.contains(&id) {
             deepen.push_back((id, 0));
             continue;
@@ -566,42 +568,43 @@ pub(super) fn select_boundaries(
             next.insert(id);
         } else {
             next.remove(&id);
-            pending.extend(parents.into_iter().map(|parent| (parent, level + 1)));
+            pending.extend(
+                parents
+                    .into_iter()
+                    .filter(|&id| visited.insert(id))
+                    .map(|parent| (parent, level + 1)),
+            );
         }
     }
     if let Depth::Relative(limit) = depth {
-        let mut extended = BTreeSet::new();
+        let mut extended: BTreeSet<_> = deepen.iter().map(|&(id, _)| id).collect();
         while let Some((id, level)) = deepen.pop_front() {
             cancel.check()?;
-            if !extended.insert(id) {
-                continue;
-            }
             let parents = parents(&mut reader, id, repo.object_hash(), &mut budget)?;
             if source.contains(&id) || (level == limit.get() && !visited.contains(&id)) {
                 next.insert(id);
             } else {
                 next.remove(&id);
-                deepen.extend(parents.into_iter().map(|parent| (parent, level + 1)));
+                deepen.extend(
+                    parents
+                        .into_iter()
+                        .filter(|&id| extended.insert(id))
+                        .map(|parent| (parent, level + 1)),
+                );
             }
         }
     }
     Ok(next)
 }
 
-#[derive(Default)]
-struct WalkBudget {
-    commits: usize,
-    edges: usize,
-}
-
 fn parents(
     reader: &mut ReadSession<impl std::borrow::Borrow<store::odb::ObjectDatabase>>,
     id: Oid,
     hash: HashKind,
-    budget: &mut WalkBudget,
+    budget: &mut usize,
 ) -> Result<Vec<Oid>, Error> {
-    budget.commits += 1;
-    if budget.commits > store::pack::MAX_PACK_OBJECTS {
+    *budget += 1;
+    if *budget > store::pack::MAX_PACK_OBJECTS {
         return Err(Error::Protocol("shallow walk exceeds commit count limit"));
     }
     let commit = reader.read(id)?;
@@ -609,10 +612,6 @@ fn parents(
         return Err(Error::Protocol("shallow history parent is not a commit"));
     }
     let parents = crate::graph::commit_parents(&commit.data, hash)?;
-    budget.edges += parents.len();
-    if budget.edges > store::pack::MAX_PACK_LINKS {
-        return Err(Error::Protocol("shallow walk exceeds link limit"));
-    }
     Ok(parents.into_iter().map(ObjectId::oid).collect())
 }
 
@@ -657,12 +656,16 @@ fn excluded_commits(
         };
         pending.push(reader.peel(oid, Some(ObjectKind::Commit))?.0);
     }
-    let mut excluded = BTreeSet::new();
-    let mut budget = WalkBudget::default();
+    let mut excluded: BTreeSet<_> = pending.iter().copied().collect();
+    let mut budget = 0;
     while let Some(id) = pending.pop() {
         cancel.check()?;
-        if excluded.insert(id) && !source.contains(&id) {
-            pending.extend(parents(reader, id, repo.object_hash(), &mut budget)?);
+        if !source.contains(&id) {
+            pending.extend(
+                parents(reader, id, repo.object_hash(), &mut budget)?
+                    .into_iter()
+                    .filter(|&id| excluded.insert(id)),
+            );
         }
     }
     Ok(excluded)

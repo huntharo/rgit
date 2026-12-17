@@ -312,6 +312,12 @@ fn fsck(repo: &Repository, args: &Fsck, out: &mut impl Write) -> Result<u8> {
             report.checked.len()
         )?;
     }
+    for id in &report.missing_taggers {
+        writeln!(
+            crate::runner::Stderr,
+            "warning in tag {id}: missingTaggerEntry: invalid format - expected 'tagger' line"
+        )?;
+    }
     for (id, problem) in &report.tree_modes {
         use rgit_core::maintenance::TreeModeProblem;
         let (severity, message) = match problem {

@@ -135,44 +135,52 @@ pub(super) fn transfer(
     // object. The destination has no alternates and stays private until all
     // reachable refs and the complete checkout (if requested) are ready.
     let db = destination.inner.local_object_database()?;
-    validate_with_links(hash, &validation, &mut Vec::new(), cancel, |visit| {
-        if pairs.len() == 1
+    let mut replay = ReadSession::new(&db);
+    validate_with_links(
+        hash,
+        &validation,
+        &mut Vec::new(),
+        cancel,
+        |visit| {
+            if pairs.len() == 1
             && loose_ids.is_empty()
             && let Some((id, [pack, index])) = pairs.first_key_value()
             // Each parallel worker verifies the file digest. Avoid
             // multiplying that I/O on large packs.
             && root.sub(b"pack")?.lstat(pack)?.is_some_and(|meta| meta.len <= 512 * 1024 * 1024)
-        {
-            let sink = Mutex::new(&mut *visit);
-            ReadSession::<&crate::store::odb::ObjectDatabase>::inspect_local_pack(
-                &root.sub(b"pack")?,
-                hash,
-                pack,
-                index,
-                id.oid(),
-                |id, object| {
+            {
+                let sink = Mutex::new(&mut *visit);
+                ReadSession::<&crate::store::odb::ObjectDatabase>::inspect_local_pack(
+                    &root.sub(b"pack")?,
+                    hash,
+                    pack,
+                    index,
+                    id.oid(),
+                    |id, object| {
+                        cancel.check()?;
+                        let edges = links(hash, object)?;
+                        let mut insert = sink
+                            .lock()
+                            .map_err(|_| Error::Protocol("cloned pack worker failed"))?;
+                        insert(id, object.kind, edges)
+                    },
+                )?;
+            } else {
+                ReadSession::new(&db).visit_cloned_packs(|id, object| {
                     cancel.check()?;
-                    let edges = links(hash, object)?;
-                    let mut insert = sink
-                        .lock()
-                        .map_err(|_| Error::Protocol("cloned pack worker failed"))?;
-                    insert(id, object.kind, edges)
-                },
-            )?;
-        } else {
-            ReadSession::new(&db).visit_cloned_packs(|id, object| {
+                    visit(id, object.kind, links(hash, object)?)
+                })?;
+            }
+            for (id, _, _) in &loose_ids {
                 cancel.check()?;
-                visit(id, object.kind, links(hash, object)?)
-            })?;
-        }
-        for (id, _, _) in &loose_ids {
-            cancel.check()?;
-            let object = loose::read(root, id.oid())?
-                .ok_or(Error::Protocol("staged local loose object disappeared"))?;
-            visit(id.oid(), object.kind, links(hash, &object)?)?;
-        }
-        Ok(())
-    })?;
+                let object = loose::read(root, id.oid())?
+                    .ok_or(Error::Protocol("staged local loose object disappeared"))?;
+                visit(id.oid(), object.kind, links(hash, &object)?)?;
+            }
+            Ok(())
+        },
+        |_, id| Ok(replay.read(id)?),
+    )?;
     failpoint("transport.pack-validated")?;
     Ok(true)
 }

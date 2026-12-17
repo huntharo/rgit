@@ -26,7 +26,17 @@ pub(crate) const CHAIN_DIR: &[u8] = b"info/commit-graphs";
 pub(crate) const CHAIN: &[u8] = b"info/commit-graphs/commit-graph-chain";
 pub(crate) const MAX_FILE: usize = 128 * 1024 * 1024;
 pub(crate) const MAX_LAYERS: usize = 64;
-const MAX_COMMITS: usize = 1_000_000;
+// Bound decoded rows across split layers by the number of minimum-size
+// OIDL + CDAT records that fit in the existing single-file byte budget.
+// A SHA-1 row needs two 20-byte names and 16 bytes of parent/time data.
+const MAX_COMMITS: usize = MAX_FILE / (20 + 20 + 16);
+fn check_row_count(start: usize, count: usize) -> Result<(), Error> {
+    if count > MAX_COMMITS.saturating_sub(start) || start > MAX_COMMITS {
+        return Err(Error::Limit("commit-graph size"));
+    }
+    Ok(())
+}
+
 const NONE: u32 = 0x7000_0000;
 const EDGE: u32 = 1 << 31;
 pub(crate) const MAX_LEVEL: u64 = (1 << 30) - 1;
@@ -641,10 +651,7 @@ impl Graph {
             }
             let count = oids.len() / width;
             let start = self.levels.len();
-            start
-                .checked_add(count)
-                .filter(|&total| total <= MAX_COMMITS && total < NONE as usize)
-                .ok_or(Error::Limit("commit-graph size"))?;
+            check_row_count(start, count)?;
             let ids = oids
                 .chunks_exact(width)
                 .map(|id| Oid::from_bytes(hash, id))
@@ -1268,6 +1275,20 @@ mod tests {
             });
         }
         Ok(commits)
+    }
+
+    #[test]
+    fn graph_row_budget_accepts_linux_and_bounds_split_layers() -> Result<(), Error> {
+        check_row_count(0, 1_510_789)?;
+        check_row_count(1_000_000, 510_789)?;
+        check_row_count(0, MAX_FILE / 56)?;
+        for (base, count) in [(MAX_FILE / 56, 1), (1, usize::MAX), (usize::MAX, 1)] {
+            assert!(matches!(
+                check_row_count(base, count),
+                Err(Error::Limit("commit-graph size"))
+            ));
+        }
+        Ok(())
     }
 
     #[test]

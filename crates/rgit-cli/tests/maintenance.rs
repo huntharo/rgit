@@ -1115,3 +1115,102 @@ fn maintenance_gc_refuses_replaced_git_sentinel() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn strict_fsck_repeated_targets_and_historical_warnings_match_git() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let temp = fixture(hash, "files")?.ok_or("files refs")?;
+        let root = temp.path();
+        let blob = text(git(root, &["rev-parse", "HEAD:tracked"])?)?;
+        let id = rgit_core::ObjectId::from_hex(blob.as_bytes())?;
+        let mut tree = Vec::new();
+        for i in 0..4096 {
+            tree.extend_from_slice(format!("100664 file-{i:04}\0").as_bytes());
+            tree.extend_from_slice(id.as_bytes());
+        }
+        fs::write(root.join("wide"), tree)?;
+        let tree = text(git(
+            root,
+            &["hash-object", "-w", "-t", "tree", "--literally", "wide"],
+        )?)?;
+        fs::write(
+            root.join("tag"),
+            format!("object {tree}\ntype tree\ntag historic\n\nold\n"),
+        )?;
+        let tag = text(git(
+            root,
+            &["hash-object", "-w", "-t", "tag", "--literally", "tag"],
+        )?)?;
+        git(root, &["update-ref", "refs/tags/historic", &tag])?;
+        for packed in [false, true] {
+            if packed {
+                git(root, &["repack", "-ad"])?;
+            }
+            let args = ["fsck", "--strict", "--no-dangling"];
+            let expected = git(root, &args)?;
+            let actual = ok(root, &args)?;
+            let lines = |out: &Output| {
+                let mut warnings: Vec<_> = String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+                warnings.sort();
+                warnings
+            };
+            let warnings = lines(&expected);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|line| line.contains("missingTaggerEntry"))
+            );
+            assert!(warnings.iter().any(|line| line.contains("badFilemode")));
+            assert_eq!(actual.stdout, expected.stdout);
+            assert_eq!(lines(&actual), warnings);
+            assert!(!root.join(".git/rgit-apfs-gen").exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_tree_bitmap_and_quarantined_fetch_preserve_closure() -> Result {
+    let temp = fixture("sha1", "files")?.ok_or("files refs")?;
+    let root = temp.path();
+    for i in 0..64 {
+        let dir = root.join(format!("dir-{i:02}"));
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("shared"), b"same subtree\n")?;
+    }
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "wide tree"])?;
+    git(root, &["repack", "-ad"])?;
+    git(root, &["config", "pack.useBitmaps", "false"])?;
+    let destination = tempfile::tempdir()?;
+    git(
+        destination.path(),
+        &["init", "-qb", "main", "--object-format=sha1"],
+    )?;
+    ok(
+        destination.path(),
+        &[
+            "fetch",
+            root.to_str().ok_or("fixture path")?,
+            "refs/heads/main:refs/remotes/source/main",
+        ],
+    )?;
+    assert_eq!(ids(root)?, ids(destination.path())?);
+    git(destination.path(), &["fsck", "--strict"])?;
+    git(root, &["config", "pack.useBitmaps", "true"])?;
+    ok(root, &["repack", "-ad", "--write-bitmap-index"])?;
+    assert_eq!(paths(root, "bitmap")?.len(), 1);
+    let args = [
+        "rev-list",
+        "--use-bitmap-index",
+        "--count",
+        "--objects",
+        "HEAD",
+    ];
+    assert_eq!(text(git(root, &args)?)?, ids(root)?.len().to_string());
+    support::same(root, &args)?;
+    Ok(())
+}

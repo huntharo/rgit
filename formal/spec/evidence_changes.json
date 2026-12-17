@@ -382,5 +382,9 @@
     "from": "RgitSpec.Transport.published_ref_was_logged_first",
     "reason": "Observe fetch publication cuts instead of defining the phase ranks.",
     "to": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::fetch_head_and_fetch_reflog_failpoints_recover_after_lock_removal"
+  },
+  "REQ-PARITY-915": {
+    "revision_sha256": "c1e0be39e79126f679268f158b5fa7863a8645daef06699e5a0bf2a123f6b058",
+    "reason": "PWR-886 removes the aggregate link budget. The replacement oracle preserves conflicting kinds and bounds pending work by distinct objects."
   }
 }
