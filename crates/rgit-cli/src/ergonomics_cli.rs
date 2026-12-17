@@ -822,6 +822,8 @@ pub(crate) fn relative(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     "delete", "force_delete", "move_branch", "set_upstream_to", "unset_upstream", "show_current",
 ])))]
 pub(crate) struct BranchArgs {
+    #[arg(short,long,conflicts_with_all=["branch_action","list","copy","force_copy","force_move","recurse_submodules"],requires="names")]
+    force: bool,
     #[arg(long,conflicts_with_all=["branch_action","copy","force_copy","force_move","list","edit_description"])]
     recurse_submodules: bool,
     #[arg(short = 't', long, num_args = 0..=1, require_equals = true, default_missing_value = "direct", conflicts_with_all = ["branch_action", "no_track", "list", "copy", "recurse_submodules"])]
@@ -1168,7 +1170,9 @@ pub(crate) fn branch(
                 None if args.no_track => CheckoutTracking::Disabled,
                 None => CheckoutTracking::Auto,
             };
-            if let Some(upstream) = local()?.create_tracking_branch(name, start, mode)? {
+            if args.force {
+                local()?.force_branch(name, start)?;
+            } else if let Some(upstream) = local()?.create_tracking_branch(name, start, mode)? {
                 out.write_all(b"branch '")?;
                 out.write_all(name)?;
                 out.write_all(b"' set up to track '")?;

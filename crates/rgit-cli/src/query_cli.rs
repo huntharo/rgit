@@ -1148,6 +1148,7 @@ fn rev_parse(
         None
     };
     let mut verify = false;
+    let mut revs_only = false;
     let mut quiet = false;
     let mut short = None;
     let mut symbolic = None;
@@ -1216,8 +1217,12 @@ fn rev_parse(
                 prefix = Some(os_bytes(args.next().ok_or("--prefix needs an argument")?)?.as_ref());
                 false
             }
+            (true, b"--revs-only") => {
+                revs_only = true;
+                false
+            }
             (true, b"--") => {
-                if !verify {
+                if !verify && !revs_only {
                     writeln!(out, "--")?;
                     for path in args.by_ref() {
                         if !Path::new(path).is_absolute() {
@@ -1458,8 +1463,10 @@ fn rev_parse(
                 false
             }
             (true, raw) if raw != b"-" && raw.starts_with(b"-") => {
-                out.write_all(raw)?;
-                writeln!(out)?;
+                if !revs_only {
+                    out.write_all(raw)?;
+                    writeln!(out)?;
+                }
                 false
             }
             _ => true,
@@ -1549,6 +1556,9 @@ fn rev_parse(
                         )
                 ) {
                     return Err(error);
+                }
+                if revs_only {
+                    break;
                 }
                 out.write_all(raw)?;
                 writeln!(out)?;

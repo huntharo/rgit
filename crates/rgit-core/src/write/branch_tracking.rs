@@ -494,11 +494,12 @@ impl LocalRepository {
         let _guard = self.worktrees_lock()?;
         self.require_unused(&branch_name(name)?, false)?;
         let db = self.store.object_database()?;
-        super::ReftableBranches::new(&stack, &db).delete(
+        super::ReftableBranches::new(&stack, &db).delete_checked(
             name,
             force,
             self.hash(),
             self.table_log(b"branch: deleted")?,
+            |id| self.merged_upstream(name, id),
         )
     }
 

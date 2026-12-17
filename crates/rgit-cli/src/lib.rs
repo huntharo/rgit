@@ -415,6 +415,10 @@ struct MergeArgs {
 #[derive(Args)]
 #[group(skip)]
 struct MergeOptions {
+    #[arg(long, overrides_with = "no_progress")]
+    progress: bool,
+    #[arg(long)]
+    no_overwrite_ignore: bool,
     /// Progress output is already disabled.
     #[arg(long)]
     no_progress: bool,
@@ -547,6 +551,8 @@ struct InitArgs {
 
 #[derive(Args)]
 struct SwitchArgs {
+    #[arg(short, long)]
+    quiet: bool,
     #[command(flatten)]
     selection: ergonomics_cli::BranchSelection,
     #[arg(long, conflicts_with_all = ["create", "force_create", "detach", "orphan", "merge", "track"])]
@@ -994,6 +1000,16 @@ struct CloneReferenceArgs {
 
 #[derive(Args)]
 struct FetchArgs {
+    #[arg(long)]
+    atomic: bool,
+    #[arg(long)]
+    no_prune_tags: bool,
+    #[arg(long)]
+    progress: bool,
+    #[arg(long)]
+    refmap: Option<OsString>,
+    #[arg(long,conflicts_with_all=["all","multiple"])]
+    stdin: bool,
     /// Fetch the configured remotes that participate in default updates.
     #[arg(long, conflicts_with = "multiple")]
     all: bool,
@@ -1052,6 +1068,8 @@ struct FetchArgs {
 
 #[derive(Args)]
 struct PushArgs {
+    #[arg(short, long)]
+    quiet: bool,
     /// Configure tracking for successfully pushed branches.
     #[arg(short = 'u', long)]
     set_upstream: bool,
@@ -3492,6 +3510,7 @@ fn run_local(
         }
         Command::Switch(args) => {
             let SwitchArgs {
+                quiet,
                 selection,
                 force_create,
                 ignore_other_worktrees,
@@ -3541,7 +3560,7 @@ fn run_local(
             };
             let discovered = Repository::discover_history(directory)?;
             let hook = CheckoutHook::new(&discovered, directory, overrides)?;
-            if repo.switch_requested(request, options)? {
+            if repo.switch_requested(request, options)? && !quiet {
                 if let Some(branch) = orphan {
                     diagnostic!("Switched to a new branch '{}'", branch.to_string_lossy());
                 } else if !discard_changes {
@@ -4477,6 +4496,11 @@ fn run_transport(
         }
         Command::Transport(TransportCommand::Fetch(args)) => {
             let FetchArgs {
+                atomic,
+                no_prune_tags: _,
+                progress: _,
+                refmap,
+                stdin,
                 all,
                 multiple,
                 append,
@@ -4510,10 +4534,41 @@ fn run_transport(
             options.recurse_submodules = recursion.recurse_submodules;
             options.reflog_action = reflog_action("fetch");
             options.set_upstream = *set_upstream;
-            let refspecs = refspecs
+            let mut input = Vec::new();
+            let mut refspecs = refspecs
                 .iter()
                 .map(|arg| os_bytes(arg).map(AsRef::as_ref))
                 .collect::<Result<Vec<&[u8]>>>()?;
+            if *stdin {
+                use std::io::Read;
+                const LIMIT: u64 = 16 * 1024 * 1024;
+                crate::runner::stdin()
+                    .take(LIMIT + 1)
+                    .read_to_end(&mut input)?;
+                if input.len() as u64 > LIMIT || input.contains(&0) {
+                    return Err("invalid or excessive fetch refspec input".into());
+                }
+                refspecs.extend(
+                    input
+                        .split(|b| *b == b'\n')
+                        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+                        .filter(|line| !line.is_empty()),
+                );
+                if refspecs.is_empty() {
+                    return Err("empty fetch refspec input".into());
+                }
+            }
+            if refmap.as_ref().is_some_and(|value| !value.is_empty()) {
+                return Err("non-empty fetch --refmap is unsupported".into());
+            }
+            options.explicit_tracking_only = refmap.is_some();
+            options.atomic_fetch = *atomic;
+            if *atomic && (*all || *multiple || *set_upstream || options.recurse_submodules) {
+                return Err(
+                    "atomic fetch requires a single remote without recursion or upstream changes"
+                        .into(),
+                );
+            }
             use transport::FetchSelection;
             let remote: Option<&[u8]> = remote
                 .as_deref()
@@ -4792,6 +4847,7 @@ fn run_transport(
         ) => {
             let send_pack = matches!(kind, TransportCommand::SendPack(_));
             let PushArgs {
+                quiet,
                 set_upstream,
                 stdin,
                 all,
@@ -4968,6 +5024,7 @@ fn run_transport(
                     } else {
                         for (name, status) in result.refs {
                             match status {
+                                PushStatus::Accepted | PushStatus::UpToDate if *quiet => {}
                                 PushStatus::UpToDate => {
                                     write_transport_line(out, b"up to date ", &name, b"")?
                                 }
@@ -4984,7 +5041,9 @@ fn run_transport(
                                 }
                             }
                         }
-                        write_tag_differences(out, &result.tags)?;
+                        if !quiet {
+                            write_tag_differences(out, &result.tags)?;
+                        }
                     }
                     if let Some(error) = result.tracking_error {
                         failed = true;

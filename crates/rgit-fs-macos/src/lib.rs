@@ -54,17 +54,51 @@ pub fn write_generation(file: BorrowedFd<'_>) -> io::Result<Option<NonZeroU32>> 
     if !is_apfs(file)? {
         return Ok(None);
     }
+    Ok(decode_generation(attributes(
+        file,
+        libc::ATTR_CMN_GEN_COUNT,
+        0,
+    )?))
+}
+
+/// Darwin ATTR_CMNEXT_PRIVATESIZE returns an off_t counting unshared bytes.
+#[cfg(target_os = "macos")]
+pub fn private_size(file: BorrowedFd<'_>) -> Option<u64> {
+    const PRIVATE: u32 = 0x00000008;
+    let words: [u32; 8] = attributes(file, 0, PRIVATE).ok()?;
+    let [
+        32,
+        libc::ATTR_CMN_RETURNED_ATTRS,
+        0,
+        0,
+        0,
+        PRIVATE,
+        low,
+        high,
+    ] = words
+    else {
+        return None;
+    };
+    Some(u64::from(low) | (u64::from(high) << 32))
+}
+
+#[cfg(target_os = "macos")]
+fn attributes<const N: usize>(
+    file: BorrowedFd<'_>,
+    common: u32,
+    fork: u32,
+) -> io::Result<[u32; N]> {
     let mut attrs = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
-        commonattr: libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_GEN_COUNT,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS | common,
         volattr: 0,
         dirattr: 0,
         fileattr: 0,
-        forkattr: 0,
+        forkattr: fork,
     };
-    // Length, five words of returned attribute masks, optional generation.
-    let mut result = [0u32; 7];
+    // Length, five words of returned attribute masks, optional attribute.
+    let mut result = [0u32; N];
     // SAFETY: The borrowed fd is live and both pointers refer to initialized
     // writable storage. The result buffer is aligned to Darwin's 4-byte
     // attribute packing and the supplied byte length bounds all writes.
@@ -80,7 +114,7 @@ pub fn write_generation(file: BorrowedFd<'_>) -> io::Result<Option<NonZeroU32>> 
     if status != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(decode_generation(result))
+    Ok(result)
 }
 
 #[cfg(target_os = "macos")]

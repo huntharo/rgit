@@ -222,6 +222,47 @@ pub fn config_file_change(
     config_file_change_matching(path, key, value, all, None)
 }
 
+fn section_edits(config: &Config, name: &[u8]) -> Result<Vec<Edit>, Error> {
+    let (section, sub) = split_once(name, b'.').map_or((name, None), |(s, t)| (s, Some(t)));
+    if !valid_name(section) {
+        return Err(WorkflowError::Malformed("section name").into());
+    }
+    let matches = |s: &[u8], t: Option<&[u8]>| s.eq_ignore_ascii_case(section) && t == sub;
+    let mut edits = Vec::new();
+    for ((s, t), span) in &config.headers {
+        if matches(s, t.as_deref()) {
+            edits.push((span.clone(), Vec::new()));
+        }
+    }
+    for (entry, span) in config.entries().iter().zip(&config.variables) {
+        if matches(&entry.section, entry.subsection.as_deref()) {
+            edits.push((span.clone(), Vec::new()));
+        }
+    }
+    Ok(edits)
+}
+impl LocalRepository {
+    pub fn remove_config_section(&self, name: &[u8]) -> Result<bool, Error> {
+        self.edit_config(|config| section_edits(config, name))
+    }
+}
+pub fn config_file_remove_section(path: &std::path::Path, section: &[u8]) -> Result<bool, Error> {
+    let root = crate::fsx::Anchor::open(
+        path.parent()
+            .ok_or(WorkflowError::Malformed("config parent"))?,
+        crate::fsx::Root::ExplicitDiff,
+    )?;
+    let file = path
+        .file_name()
+        .ok_or(WorkflowError::Malformed("config file name"))?;
+    edit_named(
+        &root,
+        file.as_encoded_bytes(),
+        |config| Ok((section_edits(config, section)?, ())),
+        |()| Ok(()),
+    )
+}
+
 pub fn config_file_change_matching(
     path: &std::path::Path,
     key: &[u8],
@@ -355,4 +396,22 @@ fn quote(value: &[u8], escapes: bool) -> Result<Vec<u8>, Error> {
     }
     out.push(b'"');
     Ok(out)
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+    #[test]
+    fn section_matching_preserves_subsection_case() -> Result<(), Error> {
+        for spelling in ["TEST", "test", "TeSt"] {
+            for suffix in ["", ".with.dot", ".Mixed", ".mixed"] {
+                let raw =
+                    b"[test]\na=1\n[test \"with.dot\"]\nb=2\n[test \"Mixed\"]\nc=3\n".to_vec();
+                let config = Config::parse(raw).map_err(boxed)?;
+                let edits = section_edits(&config, format!("{spelling}{suffix}").as_bytes())?;
+                assert_eq!(edits.len(), if suffix == ".mixed" { 0 } else { 2 });
+            }
+        }
+        Ok(())
+    }
 }

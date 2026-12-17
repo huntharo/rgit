@@ -248,6 +248,10 @@ pub struct Options {
     pub pull_log: Option<usize>,
     /// Record a single explicitly fetched branch as the current branch's upstream.
     pub set_upstream: bool,
+    /// Ignore opportunistic configured tracking destinations (--refmap=).
+    pub explicit_tracking_only: bool,
+    /// Refuse any fetch requiring more than one ref publication.
+    pub atomic_fetch: bool,
     /// Reflog message prefix for fetched refs, such as `fetch origin`.
     pub reflog_action: Option<Vec<u8>>,
 }

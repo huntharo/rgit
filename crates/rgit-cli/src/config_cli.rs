@@ -20,7 +20,7 @@ use rgit_core::{
 use crate::{Result, os_bytes};
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("config_action").args(["get", "get_all", "get_regexp", "get_urlmatch", "list", "unset", "unset_all"])))]
+#[command(group(ArgGroup::new("config_action").args(["get", "get_all", "get_regexp", "get_urlmatch", "list", "unset", "unset_all", "remove_section"])))]
 #[command(group(ArgGroup::new("config_type").args(["value_type", "type_bool", "type_int", "type_bool_or_int", "type_path", "type_expiry_date"])))]
 pub struct Config {
     #[arg(long)]
@@ -73,6 +73,8 @@ pub struct Config {
     unset: bool,
     #[arg(long)]
     unset_all: bool,
+    #[arg(long, conflicts_with_all=["value","add","worktree"])]
+    remove_section: bool,
     #[arg(long)]
     name_only: bool,
     /// Terminate values with NUL and separate keys from values with a newline.
@@ -150,6 +152,7 @@ impl Config {
             && !self.reads()
             && !self.add
             && !self.unset
+            && !self.remove_section
             && !self.unset_all
             && self.value.is_none()
     }
@@ -546,7 +549,7 @@ fn write(
         return Err("writing config blobs is not supported".into());
     }
     let key: &[u8] = os_bytes(args.key.as_ref().ok_or("config requires a key")?)?.as_ref();
-    let value = if args.unset || args.unset_all {
+    let value = if args.remove_section || args.unset || args.unset_all {
         None
     } else {
         let Some(value) = &args.value else {
@@ -569,6 +572,18 @@ fn write(
         None
     };
     let all = args.all || args.unset_all;
+    if args.remove_section {
+        let changed = if let Some(path) = path {
+            rgit_core::write::config_file_remove_section(&path, key)?
+        } else {
+            LocalRepository::discover_tags(directory)?.remove_config_section(key)?
+        };
+        if !changed {
+            diagnostic!("fatal: no such section: {}", String::from_utf8_lossy(key));
+            return Ok(128);
+        }
+        return Ok(0);
+    }
     let result = if args.add {
         let value = value.ok_or("--add requires a value")?;
         if let Some(path) = path {

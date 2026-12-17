@@ -319,6 +319,15 @@ impl LocalRepository {
                 _ => Err(WorkflowError::Malformed("reftable branch").into()),
             };
         }
+        // A packed branch may have an empty directory at its loose
+        // path, including during a nested rename retry.
+        if self
+            .common
+            .lstat(name)?
+            .is_some_and(|meta| meta.kind == Kind::Dir)
+        {
+            return Ok(self.packed()?.value(name));
+        }
         if let Some(bytes) = read(&self.common, name, REF_LIMIT)? {
             return Ok(Some(parse_oid(self.hash(), bytes.trim_ascii_end())?));
         }
@@ -403,8 +412,10 @@ impl LocalRepository {
     pub(super) fn preflight_new_branch(&self, name: &[u8]) -> Result<(), Error> {
         validate_branch_ref(name)?;
         for existing in &self.branch_refs()? {
-            if existing.eq_ignore_ascii_case(name)
-                && (existing == name || self.store.settings().ignore_case)
+            if existing == name {
+                return Err(WorkflowError::BranchExists(name.to_vec()).into());
+            }
+            if existing.eq_ignore_ascii_case(name) && self.store.settings().ignore_case
                 || is_parent(existing, name)
                 || is_parent(name, existing)
             {
@@ -440,37 +451,94 @@ impl LocalRepository {
     }
 
     pub fn create_branch(&self, name: &[u8], revision: &[u8]) -> Result<(), Error> {
+        self.write_branch(name, revision, false)
+    }
+    pub fn force_branch(&self, name: &[u8], revision: &[u8]) -> Result<(), Error> {
+        self.write_branch(name, revision, true)
+    }
+    fn write_branch(&self, name: &[u8], revision: &[u8], force: bool) -> Result<(), Error> {
         self.preflight()?;
         let name = branch_name(name)?;
         let id = self.resolve_commit(revision)?;
         self.sync_object(id)?;
-        self.preflight_new_branch(&name)?;
-        preflight_path(&self.common, &join(b"logs", &name))?;
-        let signature = self.log_identity()?;
         let guard = self.worktrees_lock()?;
-        self.prepare_branch(&name)?;
-        let mut lock = self.lock_branch(&name, None)?;
+        let prior = if force {
+            self.require_unused(&name, false)?;
+            self.direct_ref(&name)?
+        } else {
+            None
+        };
+        let message = if prior.is_some() {
+            [b"branch: Reset to ".as_slice(), revision].concat()
+        } else {
+            b"branch: created".to_vec()
+        };
+        if let Some(stack) = self.store.transport_reftable()? {
+            let db = self.store.object_database()?;
+            read_commit(&db, id)?;
+            let head = stack.reference(HEAD).map_err(boxed)?;
+            if head == Some(RefValue::Symbolic(name.clone())) {
+                return Err(WorkflowError::InUse(name).into());
+            }
+            guard.confirm_ownership()?;
+            failpoint("branch.before-publish")?;
+            stack
+                .update(
+                    &[
+                        Change {
+                            name: name.clone(),
+                            expected: prior.map(|oid| RefValue::Direct(oid.as_bytes().to_vec())),
+                            value: RefValue::Direct(id.as_bytes().to_vec()),
+                        },
+                        Change {
+                            name: HEAD.to_vec(),
+                            expected: head.clone(),
+                            value: head.unwrap_or(RefValue::Deletion),
+                        },
+                    ],
+                    &[table_log(name, prior, Some(id), self.table_log(&message)?)],
+                )
+                .map_err(boxed)?;
+            return Ok(());
+        }
+        let signature = self.log_identity()?;
+        if prior.is_none() {
+            self.prepare_branch(&name)?;
+        } else {
+            create_ref_dirs(&self.common, &name)?;
+            create_ref_dirs(&self.common, &join(b"logs", &name))?;
+        }
+        let mut lock = self.lock_branch(&name, prior)?;
         lock.write_all(&direct(id)?)?;
         lock.sync_content()?;
         let head_guard = self.store.lock_ref(&self.git, HEAD)?;
         let packed_guard = self.store.lock_ref(&self.common, PACKED)?;
-        self.check_branch(&name, None)?;
+        self.check_branch(&name, prior)?;
+        if force {
+            self.require_unused(&name, false)?;
+        }
         failpoint("branch.before-publish")?;
         guard.confirm_ownership()?;
         head_guard.confirm_ownership()?;
         packed_guard.confirm_ownership()?;
         lock.confirm_ownership()?;
-        self.append_log(
-            &self.common,
-            &name,
-            None,
-            id,
-            &signature,
-            b"branch: created",
-        )?;
+        self.append_log(&self.common, &name, prior, id, &signature, &message)?;
         publish_logged(lock)
     }
 
+    pub(super) fn merged_upstream(&self, short: &[u8], id: Oid) -> Result<bool, Error> {
+        let Some((_, full)) = crate::status::upstream(self.store.config(), short) else {
+            return Ok(false);
+        };
+        if full == branch_name(short)? {
+            return Ok(false);
+        }
+        let Some(tip) = self.store.exact_ref_id(&full)? else {
+            return Ok(false);
+        };
+        self.check_full_history()?;
+        is_ancestor(&self.store.object_database()?, id, tip)
+    }
     pub fn delete_branch(&self, short: &[u8], force: bool) -> Result<Oid, Error> {
         self.preflight()?;
         let name = branch_name(short)?;
@@ -486,7 +554,7 @@ impl LocalRepository {
                 Some(tip) => is_ancestor(&db, id, tip)?,
                 None => false,
             };
-            if !merged {
+            if !merged && !self.merged_upstream(short, id)? {
                 return Err(WorkflowError::Unmerged(name).into());
             }
         }
@@ -582,13 +650,8 @@ impl LocalRepository {
         if old == new {
             return Ok(());
         }
-        // C Git frees the old path through a temporary name before creating
-        // the nested one; rgit has no such recovery journal, so it refuses
-        // before any write.
         if is_parent(&old, &new) || is_parent(&new, &old) {
-            return Err(Error::UnsupportedCapability(
-                "renaming a branch to a name nested with its old name",
-            ));
+            return self.rename_nested(&old, &new, id, current, ref_message);
         }
         // A file where `new` needs a directory is a name conflict, reported
         // by the new-branch preflight below rather than as an I/O failure.
@@ -663,6 +726,168 @@ impl LocalRepository {
                 }
                 .into()
             })
+    }
+
+    // Keep the old value visible through packed-refs while the loose
+    // namespace changes shape. The second packed image switches both names.
+    fn rename_nested(
+        &self,
+        old: &[u8],
+        new: &[u8],
+        id: Oid,
+        current: bool,
+        custom: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        let root = &self.common;
+        let guard = self.worktrees_lock()?;
+        if custom.is_none() {
+            self.require_unused(old, current)?;
+            self.require_unused(new, false)?;
+        }
+        let mut head = self.store.lock_ref(&self.git, HEAD)?;
+        if current && self.head()? != Head::Branch(old.to_vec()) {
+            return Err(WorkflowError::Conflict(HEAD.to_vec()).into());
+        }
+        let mut packed = self.store.lock_ref(root, PACKED)?;
+        if self
+            .branch_refs()?
+            .iter()
+            .any(|r| r != old && (r == new || is_parent(r, new) || is_parent(new, r)))
+        {
+            return Err(WorkflowError::BranchExists(new.to_vec()).into());
+        }
+        let old_log = join(b"logs", old);
+        let new_log = join(b"logs", new);
+        let old_guard = optional_lock(&self.store, root, old)?;
+        let log_guard = optional_lock(&self.store, root, &old_log)?;
+        self.check_branch(old, Some(id))?;
+        let loose = root.lstat(old)?.filter(|meta| meta.kind != Kind::Dir);
+        let mut ids = self.packed()?.into_ids();
+        ids.insert(old.to_vec(), id);
+        let before = super::refs::encode_atomic_packed(&ids).map_err(boxed)?;
+        ids.remove(old);
+        ids.insert(new.to_vec(), id);
+        let after = super::refs::encode_atomic_packed(&ids).map_err(boxed)?;
+        let signature = self.log_identity()?;
+        let message = custom.map_or_else(|| transfer_message(b"renamed", old, new), <[u8]>::to_vec);
+        let line = log_line(self.hash(), Some(id), id, &signature, &message)?;
+        let history = if root
+            .lstat(&old_log)?
+            .is_some_and(|meta| meta.kind == Kind::Dir)
+        {
+            None
+        } else {
+            read_log_history(root, &old_log)?
+        };
+        if current {
+            preflight_path(&self.git, b"logs/HEAD")?;
+            head.write_all(&Head::Branch(new.to_vec()).encode()?)?;
+            head.sync_content()?;
+        }
+        self.sync_object(id)?;
+        failpoint("branch.before-publish")?;
+        guard.confirm_ownership()?;
+        head.confirm_ownership()?;
+        confirm(&old_guard)?;
+        confirm(&log_guard)?;
+        if loose.is_some() {
+            packed.write_all(&before)?;
+            packed.sync_content()?;
+            packed.publish_synced()?;
+            packed = self.store.lock_ref(root, PACKED)?;
+            if read(root, PACKED, PACKED_LIMIT)?.as_ref() != Some(&before)
+                || root.lstat(old)? != loose
+            {
+                return Err(WorkflowError::Conflict(old.to_vec()).into());
+            }
+            confirm(&old_guard)?;
+            self.check_branch(old, Some(id))?;
+            remove_file(root, old)?;
+            sync_parent(root, old)?;
+        }
+        failpoint("branch.nested-packed")?;
+        // Unlink only empty directories on the old path. Never prune a
+        // sibling or another writer's lock to make room for the new leaf.
+        let source = if is_parent(old, new) {
+            old_guard
+        } else {
+            drop(old_guard);
+            None
+        };
+        prune_nested(root, old, new)?;
+        create_ref_dirs(root, new)?;
+        let dest = self.store.lock_ref(root, new)?;
+        if root.lstat(new)?.is_some() {
+            return Err(WorkflowError::Conflict(new.to_vec()).into());
+        }
+        packed.write_all(&after)?;
+        packed.sync_content()?;
+        // Keep a durable copy of the displaced history until the new log
+        // exists. An interrupted retry can recover it for this exact move.
+        const SAVE: &[u8] = b"rgit-nested-reflog";
+        let mut save = LockFile::acquire_at(root, SAVE)?;
+        let key = [old, b"\0", new, b"\0", &direct(id)?].concat();
+        let saved = read(root, SAVE, PACKED_LIMIT)?;
+        let expected = if let Some(bytes) = &saved {
+            let data = bytes
+                .strip_prefix(key.as_slice())
+                .ok_or_else(|| WorkflowError::Conflict(SAVE.to_vec()))?;
+            if history.as_deref().is_some_and(|h| !data.starts_with(h)) {
+                return Err(WorkflowError::Conflict(old_log).into());
+            }
+            data.to_vec()
+        } else {
+            let data = [history.as_deref().unwrap_or_default(), line.as_slice()].concat();
+            if key.len() + data.len() > PACKED_LIMIT {
+                return Err(WorkflowError::Limit("saved reflog").into());
+            }
+            save.write_all(&key)?;
+            save.write_all(&data)?;
+            save.commit_new()?;
+            save = LockFile::acquire_at(root, SAVE)?;
+            data
+        };
+        if history.is_some() {
+            confirm(&log_guard)?;
+            if read_log_history(root, &old_log)? != history {
+                return Err(WorkflowError::Conflict(old_log).into());
+            }
+            remove_file(root, &old_log)?;
+            sync_parent(root, &old_log)?;
+        }
+        drop(log_guard);
+        prune_nested(root, &old_log, &new_log)?;
+        create_ref_dirs(root, &new_log)?;
+        let mut log = LockFile::acquire_at(root, &new_log)?;
+
+        if let Some(existing) = read_log_history(root, &new_log)?
+            && (saved.is_none() || existing != expected)
+        {
+            return Err(WorkflowError::Conflict(new_log).into());
+        }
+        log.write_all(&expected)?;
+        log.sync_content()?;
+        guard.confirm_ownership()?;
+        confirm(&source)?;
+        dest.confirm_ownership()?;
+        head.confirm_ownership()?;
+        packed.confirm_ownership()?;
+        log.publish_synced()?;
+        failpoint("branch.nested-logged")?;
+        publish_logged(packed)?;
+        save.confirm_ownership()?;
+        if read(root, SAVE, PACKED_LIMIT)?.as_deref()
+            == Some([key.as_slice(), &expected].concat().as_slice())
+        {
+            remove_file(root, SAVE)?;
+            root.sync()?;
+        }
+        failpoint("branch.after-new-ref")?;
+        if current {
+            self.append_log(&self.git, HEAD, Some(id), id, &signature, &message)?;
+            publish_logged(head)?;
+        }
+        Ok(())
     }
 
     pub(super) fn remove_branch(
@@ -855,6 +1080,16 @@ pub(super) fn optional_lock<'a>(
 pub(super) fn confirm(lock: &Option<LockFile<'_>>) -> Result<(), Error> {
     if let Some(lock) = lock {
         lock.confirm_ownership()?;
+    }
+    Ok(())
+}
+
+fn prune_nested(root: &Anchor, old: &[u8], new: &[u8]) -> Result<(), Error> {
+    for dir in parents(old).rev().take_while(|dir| dir.len() >= new.len()) {
+        if root.lstat(dir)?.is_some_and(|m| m.kind == Kind::Dir) {
+            root.rmdir(dir)?;
+            sync_parent(root, dir)?;
+        }
     }
     Ok(())
 }
@@ -1139,6 +1374,16 @@ impl<'a> ReftableBranches<'a> {
         hash: HashKind,
         log: LogUpdate,
     ) -> Result<Oid, Error> {
+        self.delete_checked(short, force, hash, log, |_| Ok(false))
+    }
+    pub(super) fn delete_checked(
+        &self,
+        short: &[u8],
+        force: bool,
+        hash: HashKind,
+        log: LogUpdate,
+        upstream: impl FnOnce(Oid) -> Result<bool, Error>,
+    ) -> Result<Oid, Error> {
         let name = branch_name(short)?;
         let refs = self.snapshot()?;
         if refs.get(HEAD) == Some(&RefValue::Symbolic(name.clone())) {
@@ -1151,7 +1396,7 @@ impl<'a> ReftableBranches<'a> {
                 _ => HEAD,
             };
             let (_, tip) = table_branch(&refs, tip_ref, hash)?;
-            if !is_ancestor(self.objects, id, tip)? {
+            if !is_ancestor(self.objects, id, tip)? && !upstream(id)? {
                 return Err(WorkflowError::Unmerged(name).into());
             }
         }

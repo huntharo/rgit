@@ -56,6 +56,11 @@ pub struct ReshareSkip {
 #[derive(Debug, Default)]
 pub struct ReshareReport {
     pub dry_run: bool,
+    pub entries: Vec<PathBuf>,
+    pub root: PathBuf,
+    pub already: Vec<PathBuf>,
+    pub reduction: u64,
+    pub unknown: usize,
     pub shared: Vec<ReshareItem>,
     pub skipped: Vec<ReshareSkip>,
     /// Private entries of an interrupted run that were proven redundant
@@ -65,7 +70,28 @@ pub struct ReshareReport {
     pub retained: Vec<PathBuf>,
 }
 
+#[cfg(target_os = "macos")]
+fn private_size(tree: &Tree, member: &Member) -> Option<u64> {
+    use std::os::fd::AsFd;
+    let (file, meta) = tree.wt.open_read(&member.path).ok()?;
+    if meta.id != member.meta.id {
+        return None;
+    }
+    rgit_fs_macos::private_size(file.as_fd())
+}
+#[cfg(target_os = "linux")]
+fn private_size(_tree: &Tree, _member: &Member) -> Option<u64> {
+    None
+}
 impl ReshareReport {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn measure(&mut self, before: Option<u64>, after: Option<u64>) {
+        if let Some((a, b)) = before.zip(after) {
+            self.reduction += a.saturating_sub(b);
+        } else {
+            self.unknown += 1;
+        }
+    }
     pub fn bytes(&self) -> u64 {
         self.shared.iter().map(|item| item.bytes).sum()
     }
@@ -199,13 +225,24 @@ impl Member {
 }
 
 impl LocalRepository {
+    /// Restrict replacements and recovery to the calling checkout.
+    pub fn reflink_worktree(&self, dry_run: bool) -> Result<ReshareReport, Error> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if cow::PLATFORM {
+            return self.reshare_engine(dry_run, true);
+        }
+        let _ = dry_run;
+        Err(Error::UnsupportedCapability(
+            "worktree reflink on this platform",
+        ))
+    }
     /// Find clean tracked files that are byte-identical across the worktrees
     /// of this repository on one copy-on-write volume, and (unless
     /// `dry_run`) replace the duplicates with verified clones.
     pub fn reshare_worktrees(&self, dry_run: bool) -> Result<ReshareReport, Error> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if cow::PLATFORM {
-            return self.reshare_engine(dry_run);
+            return self.reshare_engine(dry_run, false);
         }
         let _ = dry_run;
         Err(Error::UnsupportedCapability(
@@ -368,19 +405,32 @@ impl LocalRepository {
         ledger::publish(lock, &records)
     }
 
-    fn reshare_engine(&self, dry_run: bool) -> Result<ReshareReport, Error> {
+    fn reshare_engine(&self, dry_run: bool, single: bool) -> Result<ReshareReport, Error> {
         let mut report = ReshareReport {
             dry_run,
             ..Default::default()
         };
         // One live reshare at a time; checkouts skip ledger updates while it
         // is held.
-        let lock = (!dry_run)
-            .then(|| LockFile::private(&self.common, cow::LEDGER))
-            .transpose()?;
+        let lock = if dry_run {
+            None
+        } else {
+            let started = std::time::Instant::now();
+            loop {
+                match LockFile::private(&self.common, cow::LEDGER) {
+                    Err(Error::Locked(_))
+                        if single && started.elapsed() < std::time::Duration::from_secs(10) =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(20))
+                    }
+                    result => break Some(result?),
+                }
+            }
+        };
         let known = ledger::load(&self.common)?;
         let uid = crate::fsx::current_owner()?;
 
+        let mut selected = None;
         let mut trees = Vec::new();
         let mut members = Vec::new();
         let mut directories = Vec::new();
@@ -410,6 +460,13 @@ impl LocalRepository {
                 .map(Config::for_diff);
             let mut attributes = AttributeCache::default();
             let tree = trees.len();
+            if single && wt.id()? == self.workdir()?.id()? {
+                selected = Some(tree);
+                report.root = path.clone();
+                for entry in &state.entries {
+                    report.entries.push(path.join(native_name(&entry.path)?));
+                }
+            }
             trees.push(Tree {
                 wt: wt.clone(),
                 path,
@@ -439,9 +496,21 @@ impl LocalRepository {
                     || entry.intent_to_add
                     || !matches!(entry.mode, 0o100644 | 0o100755)
                 {
+                    if selected == Some(tree) {
+                        report.skipped.push(ReshareSkip {
+                            path: shown(&trees[tree], &entry.path)?,
+                            reason: "index-entry",
+                        });
+                    }
                     continue;
                 }
                 let Some(meta) = wt.lstat(&entry.path).ok().flatten() else {
+                    if selected == Some(tree) {
+                        report.skipped.push(ReshareSkip {
+                            path: shown(&trees[tree], &entry.path)?,
+                            reason: "target-unavailable",
+                        });
+                    }
                     continue;
                 };
                 if meta.kind
@@ -474,6 +543,9 @@ impl LocalRepository {
         // Avoid a scan of all tracked files for every candidate.
         let peers = std::cell::OnceCell::new();
         for (tree, dirs, tracked_private) in &directories {
+            if single && selected != Some(*tree) {
+                continue;
+            }
             let root = &trees[*tree];
             for dir in dirs {
                 let Ok(entries) = root.wt.read_dir_types(dir) else {
@@ -522,7 +594,14 @@ impl LocalRepository {
                 .push(member);
         }
         let mut plans = Vec::new();
-        let mut fresh_records = BTreeMap::new();
+        if single && selected.is_none() {
+            return Err(WorkflowError::Malformed("current worktree index").into());
+        }
+        let mut fresh_records = if single {
+            known.clone()
+        } else {
+            BTreeMap::new()
+        };
         for group in groups.into_values() {
             if group.len() < 2 {
                 continue;
@@ -534,7 +613,9 @@ impl LocalRepository {
                 let digest = match self.verify_member(&root.wt, &member, uid)? {
                     Ok(digest) => digest,
                     Err(reason) => {
-                        report.skipped.push(ReshareSkip { path, reason });
+                        if !single || selected == Some(member.tree) {
+                            report.skipped.push(ReshareSkip { path, reason });
+                        }
                         continue;
                     }
                 };
@@ -561,10 +642,18 @@ impl LocalRepository {
                         slot.0 += 1;
                     }
                 }
-                let canonical = counts
-                    .values()
-                    .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
-                    .map_or(0, |&(_, position)| position);
+                let canonical = if single {
+                    let Some(position) = set.iter().position(|v| Some(v.member.tree) != selected)
+                    else {
+                        continue;
+                    };
+                    position
+                } else {
+                    counts
+                        .values()
+                        .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
+                        .map_or(0, |&(_, position)| position)
+                };
                 let donor = &set[canonical];
                 let lineage = lineage_of(&donor.member).unwrap_or(donor.member.meta.id);
                 fresh_records.insert(
@@ -572,10 +661,15 @@ impl LocalRepository {
                     ledger::Record::of(&donor.member.meta, lineage),
                 );
                 for (position, item) in set.iter().enumerate() {
-                    if position == canonical {
+                    if position == canonical || (single && Some(item.member.tree) != selected) {
                         continue;
                     }
                     if lineage_of(&item.member) == Some(lineage) {
+                        if single {
+                            report
+                                .already
+                                .push(shown(&trees[item.member.tree], &item.member.path)?);
+                        }
                         fresh_records.insert(
                             ledger::key(item.member.meta.id),
                             ledger::Record::of(&item.member.meta, lineage),
@@ -594,6 +688,9 @@ impl LocalRepository {
 
         if dry_run {
             for (donor, target, _, _) in &plans {
+                if single {
+                    report.measure(private_size(&trees[target.tree], target), Some(0));
+                }
                 report.shared.push(ReshareItem {
                     path: shown(&trees[target.tree], &target.path)?,
                     donor: shown(&trees[donor.tree], &donor.path)?,
@@ -619,6 +716,11 @@ impl LocalRepository {
             let donor_tree = &trees[donor.tree];
             let target_tree = &trees[target.tree];
             let path = shown(target_tree, &target.path)?;
+            let before = if single {
+                private_size(target_tree, &target)
+            } else {
+                None
+            };
             match self.replace_with_clone(
                 &target_tree.wt,
                 &target,
@@ -628,6 +730,11 @@ impl LocalRepository {
                 digest,
             )? {
                 Outcome::Shared(meta) => {
+                    if single {
+                        let mut replaced = target.clone();
+                        replaced.meta = meta;
+                        report.measure(before, private_size(target_tree, &replaced));
+                    }
                     fresh_records.insert(ledger::key(meta.id), ledger::Record::of(&meta, lineage));
                     report.shared.push(ReshareItem {
                         path,

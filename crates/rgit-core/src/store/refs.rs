@@ -53,7 +53,16 @@ pub(crate) type RefDefects = Vec<(Vec<u8>, RefDefect)>;
 
 impl Repository {
     pub fn references(&self) -> Result<Vec<Reference>, Error> {
-        let result = self.reference_names_and_ids()?;
+        self.validate_reference_objects(self.reference_names_and_ids()?)
+    }
+    pub(crate) fn transport_references(&self) -> Result<Vec<Reference>, Error> {
+        let refs = self.enumerate_targets(
+            |_| true,
+            |name| name.starts_with(b"refs/remotes/") && name.ends_with(b"/HEAD"),
+        )?;
+        self.validate_reference_objects(refs.into_iter().map(|(r, _)| r).collect())
+    }
+    fn validate_reference_objects(&self, result: Vec<Reference>) -> Result<Vec<Reference>, Error> {
         let db = self.raw_object_database()?;
         let mut reader = ReadSession::new(&db);
         for reference in &result {
@@ -208,6 +217,13 @@ impl Repository {
         select: impl Fn(&[u8]) -> bool,
         skip_dangling: bool,
     ) -> Result<Vec<RefAndSymref>, Error> {
+        self.enumerate_targets(select, |_| skip_dangling)
+    }
+    fn enumerate_targets(
+        &self,
+        select: impl Fn(&[u8]) -> bool,
+        skip: impl Fn(&[u8]) -> bool,
+    ) -> Result<Vec<RefAndSymref>, Error> {
         let refs = RefView::open(self)?;
         let mut names = BTreeSet::new();
         if let Some(table) = &refs.table {
@@ -249,7 +265,7 @@ impl Repository {
             let mut symbolic = None;
             let target = match refs.follow_recording(&name, &mut symbolic) {
                 Ok(Some(target)) => target,
-                Ok(None) | Err(Error::MissingRef(_)) if skip_dangling => continue,
+                Ok(None) | Err(Error::MissingRef(_)) if skip(&name) => continue,
                 Ok(None) => return Err(Error::MissingRef(name)),
                 Err(error) => return Err(error),
             };

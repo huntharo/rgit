@@ -1157,18 +1157,13 @@ fn update_ref_transactions_refuse_file_directory_overlaps() -> Result {
                 "{args:?}"
             );
         }
-        // Renaming a branch into its own directory: C Git frees the old path
-        // through a temporary name; rgit refuses before any write on the
-        // files backend and renames in one table update on reftable.
-        let before = refs_listing(actual.path())?;
-        let renamed = run(Tool::Rgit, actual.path(), &["branch", "-m", "x", "x/sub"])?;
-        let reference = run(Tool::Git, expected.path(), &["branch", "-m", "x", "x/sub"])?;
-        assert!(reference.status.success(), "{}", text(&reference));
-        if refs == "files" {
-            assert_eq!(renamed.status.code(), Some(128), "{}", text(&renamed));
-            assert!(stderr(&renamed).contains("nested"), "{}", text(&renamed));
-            assert_eq!(refs_listing(actual.path())?, before);
-        } else {
+        for args in [
+            ["branch", "-m", "x", "x/sub"],
+            ["branch", "-m", "x/sub", "x"],
+        ] {
+            let renamed = run(Tool::Rgit, actual.path(), &args)?;
+            let reference = run(Tool::Git, expected.path(), &args)?;
+            assert!(reference.status.success(), "{}", text(&reference));
             assert!(renamed.status.success(), "{}", text(&renamed));
             assert_eq!(refs_listing(actual.path())?, refs_listing(expected.path())?);
         }
@@ -2414,6 +2409,299 @@ fn split_commit_graph_with_a_missing_layer_fails_verification() -> Result {
                 assert_eq!(stdout(&b), stdout(&a));
             }
         }
+    }
+    Ok(())
+}
+
+fn maintenance_ok(root: &Path, args: &[&str]) -> Result<Output> {
+    let output = run(Tool::Rgit, root, args)?;
+    assert!(output.status.success(), "{args:?} {}", text(&output));
+    Ok(output)
+}
+
+#[test]
+fn maintenance_config_and_signing() -> Result {
+    for refs in BACKENDS {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        init(root, "sha1", refs)?;
+        for (scope, file) in [
+            (&["--local"][..], ".git/config"),
+            (&["--file", "settings"], "settings"),
+            (&["--global"], "no-global-config"),
+        ] {
+            let path = root.join(file);
+            let mut bytes = fs::read(&path).unwrap_or_default();
+            bytes.extend_from_slice(b"# keep\n[TeSt \"Foo.bar\"]\nx = 1\n; middle\n[test \"foo.bar\"]\ny = 2\n[test \"Foo.bar\"]\nz = 3\n");
+            fs::write(&path, &bytes)?;
+            let args = [
+                &["config"][..],
+                scope,
+                &["--remove-section", "TEST.Foo.bar"],
+            ]
+            .concat();
+            let cut = command(Tool::Rgit, root)
+                .env("RGIT_FAILPOINT", "config.before-publish:error")
+                .args(&args)
+                .output()?;
+            assert!(!cut.status.success());
+            assert_eq!(fs::read(&path)?, bytes);
+            maintenance_ok(root, &args)?;
+            let left = fs::read_to_string(&path)?;
+            assert!(
+                left.contains("# keep")
+                    && left.contains("; middle")
+                    && left.contains("foo.bar")
+                    && !left.contains("Foo.bar"),
+                "{left}"
+            );
+            assert_eq!(run(Tool::Rgit, root, &args)?.status.code(), Some(128));
+        }
+        for (key, val) in [
+            ("commit.gpgsign", "true"),
+            ("gpg.format", "ssh"),
+            ("user.signingkey", "ssh-rsa AAA"),
+            ("gpg.ssh.program", "op-ssh-sign"),
+        ] {
+            git(root, &["config", key, val])?;
+        }
+        let out = run(
+            Tool::Rgit,
+            root,
+            &["commit", "--allow-empty", "-m", "signed"],
+        )?;
+        assert!(
+            !out.status.success() && stderr(&out).contains("external SSH signing"),
+            "{}",
+            text(&out)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn maintenance_branch_lifecycle() -> Result {
+    for refs in BACKENDS {
+        for hash in HASHES {
+            let d = tempfile::tempdir()?;
+            let root = d.path();
+            init(root, hash, refs)?;
+            commit_file(root, "f", "one", "one")?;
+            maintenance_ok(root, &["branch", "-f", "feature"])?;
+            commit_file(root, "f", "two", "two")?;
+            let failed = command(Tool::Rgit, root)
+                .env("RGIT_FAILPOINT", "branch.before-publish:error")
+                .args(["branch", "-f", "feature"])
+                .output()?;
+            assert!(!failed.status.success());
+            assert_eq!(rev(root, "feature")?, rev(root, "HEAD^")?);
+            maintenance_ok(root, &["branch", "--force", "feature", "HEAD"])?;
+            assert_eq!(rev(root, "feature@{1}")?, rev(root, "HEAD^")?);
+            assert!(
+                !run(Tool::Rgit, root, &["branch", "-f", "main", "HEAD^"])?
+                    .status
+                    .success()
+            );
+            git(root, &["switch", "feature"])?;
+            git(root, &["config", "branch.feature.description", "retain"])?;
+            let tip = rev(root, "HEAD")?;
+            let lock = root.join(".git/config.lock");
+            fs::write(&lock, b"other writer")?;
+            assert!(
+                !run(Tool::Rgit, root, &["branch", "-m", "feature/sub"])?
+                    .status
+                    .success()
+            );
+            assert_eq!(fs::read(&lock)?, b"other writer");
+            fs::remove_file(lock)?;
+            assert_eq!(rev(root, "feature")?, tip);
+            if refs == "files" {
+                for point in ["branch.nested-packed:error", "branch.nested-logged:error"] {
+                    let cut = command(Tool::Rgit, root)
+                        .env("RGIT_FAILPOINT", point)
+                        .args(["branch", "-m", "feature/sub"])
+                        .output()?;
+                    assert!(!cut.status.success());
+                    assert_eq!(rev(root, "feature")?, tip);
+                }
+            }
+            for name in ["feature/sub", "feature", "feature/deep/sub", "feature"] {
+                maintenance_ok(root, &["branch", "-m", name])?;
+                assert_eq!(git_out(root, &["branch", "--show-current"])?.trim(), name);
+                assert_eq!(rev(root, "HEAD")?, tip);
+                assert_eq!(rev(root, &format!("{name}@{{1}}"))?, tip);
+                assert_eq!(
+                    git_out(root, &["config", &format!("branch.{name}.description")])?.trim(),
+                    "retain"
+                );
+            }
+            commit_file(root, "f", "three", "three")?;
+            git(root, &["switch", "main"])?;
+            assert!(
+                !run(Tool::Rgit, root, &["branch", "-d", "feature"])?
+                    .status
+                    .success()
+            );
+            git(root, &["branch", "tracked", "feature"])?;
+            git(root, &["branch", "-u", "tracked", "feature"])?;
+            maintenance_ok(root, &["branch", "-d", "feature"])?;
+            git(root, &["remote", "add", "origin", "../origin"])?;
+            git(
+                root,
+                &["update-ref", "refs/remotes/origin/topic", "tracked"],
+            )?;
+            git(root, &["branch", "-u", "origin/topic", "tracked"])?;
+            maintenance_ok(root, &["branch", "-d", "tracked"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn maintenance_dangling_push() -> Result {
+    for refs in BACKENDS {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        init(root, "sha1", refs)?;
+        commit_file(root, "f", "one", "one")?;
+        git(root, &["init", "--bare", "origin.git"])?;
+        git(root, &["remote", "add", "origin", "./origin.git"])?;
+        git(
+            root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/gone",
+            ],
+        )?;
+        maintenance_ok(root, &["push", "-u", "origin", "main"])?;
+        assert_eq!(rev(root, "origin/main")?, rev(root, "HEAD")?);
+    }
+    Ok(())
+}
+
+#[test]
+fn maintenance_reflink() -> Result {
+    for refs in BACKENDS {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        init(root, "sha1", refs)?;
+        commit_file(root, "f", "one", "one")?;
+        let help = stdout(&maintenance_ok(root, &["worktree", "-h"])?);
+        assert!(
+            help.contains("usage:")
+                && help.contains("[--[no-]reflink]")
+                && help.contains("git worktree reflink"),
+            "{help}"
+        );
+        maintenance_ok(
+            root,
+            &[
+                "-c",
+                "checkout.reflink=true",
+                "worktree",
+                "add",
+                "--no-reflink",
+                "-b",
+                "linked",
+                "wt",
+            ],
+        )?;
+        assert!(
+            !run(Tool::Rgit, root, &["branch", "-f", "linked"])?
+                .status
+                .success()
+        );
+        maintenance_ok(
+            root,
+            &[
+                "-c",
+                "checkout.reflink=false",
+                "worktree",
+                "add",
+                "--reflink",
+                "-b",
+                "other",
+                "wt2",
+            ],
+        )?;
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            let receipt = maintenance_ok(
+                &root.join("wt"),
+                &["worktree", "reflink", "--dry-run", "--porcelain", "-z"],
+            )?;
+            let fields = String::from_utf8(receipt.stdout)?;
+            assert!(
+                fields.starts_with("reflink 1\0backend clone-replace\0")
+                    && fields.contains("\0\0path f\0status eligible\0")
+                    && fields.contains("\0\0summary\0")
+                    && fields.ends_with("\0\0"),
+                "{fields:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn maintenance_fetch_is_limited_to_reviewed_destination() -> Result {
+    for backend in BACKENDS {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let source = root.join("source");
+        init(root, "sha1", backend)?;
+        init(&source, "sha1", backend)?;
+        commit_file(&source, "f", "one", "one")?;
+        let oid = rev(&source, "HEAD")?;
+        let inspect = [
+            "rev-parse",
+            "--git-path",
+            "MERGE_HEAD",
+            "--revs-only",
+            "HEAD",
+            "--symbolic-full-name",
+            "HEAD",
+            "--",
+        ];
+        assert_eq!(
+            maintenance_ok(&source, &inspect)?.stdout,
+            git(&source, &inspect)?.stdout
+        );
+        git(root, &["remote", "add", "origin", "./source"])?;
+        let args = [
+            "fetch",
+            "--atomic",
+            "--no-prune",
+            "--no-prune-tags",
+            "--no-write-fetch-head",
+            "--no-tags",
+            "--refmap=",
+            "--stdin",
+            "--progress",
+            "origin",
+        ];
+        let two = run_input(
+            Tool::Rgit,
+            root,
+            &args,
+            b"+refs/heads/main:refs/remotes/origin/a\n+refs/heads/main:refs/remotes/origin/b\n",
+        )?;
+        assert!(!two.status.success());
+        for (src, dst) in [("refs/heads/main", "one"), (oid.as_str(), "two")] {
+            let out = run_input(
+                Tool::Rgit,
+                root,
+                &args,
+                format!("+{src}:refs/remotes/origin/{dst}\n").as_bytes(),
+            )?;
+            assert!(out.status.success(), "{}", text(&out));
+            assert_eq!(rev(root, &format!("origin/{dst}"))?, oid);
+        }
+        assert_eq!(
+            git_out(root, &["for-each-ref", "--format=%(refname)"])?.trim(),
+            "refs/remotes/origin/one\nrefs/remotes/origin/two"
+        );
+        assert!(!root.join(".git/FETCH_HEAD").exists());
     }
     Ok(())
 }

@@ -383,6 +383,7 @@ fn fetch_with_heads(
         .collect();
     let specs = remote_name
         .as_deref()
+        .filter(|_| !options.explicit_tracking_only)
         .map(|name| tracking_specs(repo, name))
         .transpose()?
         .unwrap_or_default();
@@ -392,6 +393,27 @@ fn fetch_with_heads(
         .iter()
         .map(|raw| FetchSpec::parse(raw, repo.object_hash()))
         .collect::<Result<Vec<_>, _>>()?;
+    if options.explicit_tracking_only && requested.is_empty() {
+        return Err(Error::Protocol("empty refmap requires explicit refspecs"));
+    }
+    if options.atomic_fetch {
+        let [spec] = requested.as_slice() else {
+            return Err(Error::Protocol("atomic fetch requires a single refspec"));
+        };
+        if !options.explicit_tracking_only
+            || !fetch.no_tags
+            || !fetch.no_write_fetch_head
+            || fetch.prune
+            || spec.source.contains(&b'*')
+            || !spec
+                .target
+                .is_some_and(|name| name.starts_with(b"refs/remotes/"))
+        {
+            return Err(Error::Protocol(
+                "atomic fetch requires a single tracking destination, --refmap=, --no-tags and --no-write-fetch-head",
+            ));
+        }
+    }
     let mut peer = Peer::open(&url, executable, options, Some(repo))?;
     let announced = peer.list_for_fetch(filter.is_some())?;
     if peer.legacy()
@@ -453,8 +475,26 @@ fn fetch_with_heads(
         let mut fetch_ref = false;
         let mut targets = BTreeMap::new();
         let mut chosen = false;
+        let mut pinned = false;
         for (i, spec) in requested.iter().enumerate() {
             if spec.negative {
+                continue;
+            }
+            if options.explicit_tracking_only
+                && spec.source.len() == repo.object_hash().byte_len() * 2
+                && spec.source.iter().all(u8::is_ascii_hexdigit)
+            {
+                // A pinned object selects one advertised tip and only its
+                // explicit destination, even if HEAD advertises it too.
+                if !found[i] && spec.source.eq_ignore_ascii_case(new.to_string().as_bytes()) {
+                    found[i] = true;
+                    chosen = true;
+                    pinned = true;
+                    selected.entry(reference.name.clone()).or_insert(i);
+                    if let Some(target) = spec.target {
+                        targets.insert(target.to_vec(), spec.force || fetch.force);
+                    }
+                }
                 continue;
             }
             if let Some(capture) = spec.capture(&reference.name) {
@@ -488,7 +528,9 @@ fn fetch_with_heads(
             refs.push(reference);
             continue;
         }
-        if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
+        if pinned {
+            // No opportunistic configured tracking ref for an object ID.
+        } else if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
             let integrated = Some(short) == branch;
             if integrated {
                 integration_target = Some(new);
@@ -2787,7 +2829,7 @@ pub(super) fn tracking_prefix(remote: &[u8]) -> Result<Vec<u8>, Error> {
 pub(super) fn local_refs(repo: &Repository) -> Result<BTreeMap<Vec<u8>, ObjectId>, Error> {
     Ok(repo
         .inner
-        .references()?
+        .transport_references()?
         .into_iter()
         .map(|reference| (reference.name, reference.oid.into()))
         .collect())
