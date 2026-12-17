@@ -764,6 +764,7 @@ fn autosquash_interrupted_publication_restarts_without_repeating_fold() -> Resul
                 let contents = fs::read(&stale)?;
                 live_writer.try_lock()?;
                 check(a, &["rebase", "--continue"], 128)?;
+                live_writer.unlock()?;
                 drop(live_writer);
                 assert_eq!(fs::read(&stale)?, contents);
 

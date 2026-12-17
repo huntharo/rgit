@@ -947,6 +947,7 @@ fn crashed_no_commit_resolution_keeps_its_lock_and_resumes() -> Result {
             let index_lock = a.join(".git/index.lock");
             let refused = rgit(a, &["cherry-pick", "--continue"])?;
             assert_eq!(refused.status.code(), Some(128), "{refused:?}");
+            live_writer.unlock()?;
             drop(live_writer);
             if index_lock.exists() {
                 fs::remove_file(index_lock)?;

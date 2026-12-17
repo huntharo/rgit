@@ -311,6 +311,7 @@ fn interrupted_merge_and_rebase_recover_from_fresh_processes() -> Result {
         let owner = fs::File::open(root.join(".git/.guard-worktrees.rgit"))?;
         owner.try_lock()?;
         expect(root, &[args[0], "--abort"], 128)?;
+        owner.unlock()?;
         drop(owner);
         expect(root, &[args[0], "--abort"], 0)?;
         assert_eq!(rev(root, "HEAD")?, original);

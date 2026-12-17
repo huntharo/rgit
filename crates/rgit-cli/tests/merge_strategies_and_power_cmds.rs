@@ -643,6 +643,7 @@ fn interrupted_squash_recovers_with_continue_or_abort() -> Result {
             live_writer.try_lock()?;
             let refused = run(rgit(a), &["merge", "--continue"])?;
             assert_eq!(refused.status.code(), Some(128), "{refused:?}");
+            live_writer.unlock()?;
             drop(live_writer);
             assert_eq!(fs::read(&stale)?, contents);
 

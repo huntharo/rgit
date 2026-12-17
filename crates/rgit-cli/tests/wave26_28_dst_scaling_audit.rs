@@ -373,6 +373,7 @@ mod cow {
             let writer = fs::File::open(root.join(".git/.guard-rgit-cow-ledger"))?;
             writer.try_lock()?;
             assert!(!rgit(root, &args)?.status.success());
+            writer.unlock()?;
             drop(writer);
             for retry in [false, true] {
                 if retry {

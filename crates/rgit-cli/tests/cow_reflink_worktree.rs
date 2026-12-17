@@ -800,6 +800,7 @@ fn reshare_crashes_never_lose_bytes_and_recover_on_the_next_run() -> Result {
         writer.try_lock()?;
         let blocked = rgit_failing(&main, &["worktree", "reshare"])?;
         assert!(!blocked.stderr.is_empty());
+        writer.unlock()?;
         drop(writer);
         let recovered = rgit(&main, &["worktree", "reshare", "--verbose"])?;
         assert!(

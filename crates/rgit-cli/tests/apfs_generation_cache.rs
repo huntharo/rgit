@@ -433,6 +433,7 @@ fn corrupt_stale_locked_and_readonly_cache_fall_back() -> Result {
             TRIPWIRE,
         )?;
     }
+    writer.unlock()?;
     drop(writer);
     no_leaf_open(root, DIFF, b"")?;
 
@@ -590,6 +591,7 @@ fn publication_crashes_leave_old_or_complete_images_and_preserve_index() -> Resu
             clean(root, DIFF)?;
             assert!(guard.exists());
             assert_eq!(fs::read(&cache)?, old, "{point}");
+            writer.unlock()?;
             drop(writer);
         }
         if !published {

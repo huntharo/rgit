@@ -245,6 +245,7 @@ fn prune_recovers_at_both_unlink_cuts() -> Result {
             let writer = fs::File::open(root.join(".git/objects/.guard-maintenance"))?;
             writer.try_lock()?;
             assert!(!rgit(root, &["prune"])?.status.success());
+            writer.unlock()?;
             drop(writer);
             prune(root, &[])?;
             assert!(!loose(root, &id).exists() && !loose(root, &other).exists());

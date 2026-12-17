@@ -674,13 +674,13 @@ fn interactive_rebase_recovers_a_durable_cursor_by_continuing_or_aborting() -> R
                     .iter()
                     .map(fs::File::open)
                     .collect::<std::io::Result<Vec<_>>>()?;
-                for writer in &writers {
-                    writer.try_lock()?;
-                }
                 let before_locks = locks
                     .iter()
                     .map(fs::read)
                     .collect::<std::io::Result<Vec<_>>>()?;
+                for writer in &writers {
+                    writer.try_lock()?;
+                }
                 assert!(
                     !repo
                         .command(RGIT)
@@ -689,10 +689,13 @@ fn interactive_rebase_recovers_a_durable_cursor_by_continuing_or_aborting() -> R
                         .status
                         .success()
                 );
+                for writer in &writers {
+                    writer.unlock()?;
+                }
+                drop(writers);
                 for (lock, bytes) in locks.iter().zip(before_locks) {
                     assert_eq!(fs::read(lock)?, bytes);
                 }
-                drop(writers);
                 checked(
                     repo.command(RGIT)
                         .args(["rebase", action])

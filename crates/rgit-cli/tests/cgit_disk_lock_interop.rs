@@ -778,6 +778,7 @@ fn worktree_removal_excludes_live_guards_but_accepts_abandoned_ones() -> Result 
     let args = ["worktree", "remove", "--force", "linked"];
     assert!(!command(root, &args).output()?.status.success());
     assert!(guard.exists() && root.join("linked/base").exists());
+    owner.unlock()?;
     drop(owner);
     rust(root, &args)?;
     assert!(!guard.exists() && !root.join("linked").exists());

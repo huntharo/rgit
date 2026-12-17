@@ -404,6 +404,7 @@ fn crash(root: &Path, branch: &str, point: &str) -> Result {
     live_writer.try_lock()?;
     let refused = run(Rgit, root, &["merge", "--abort"], b"")?;
     assert_eq!(refused.status.code(), Some(128));
+    live_writer.unlock()?;
     drop(live_writer);
     assert_eq!(fs::read(&lock)?, owner);
 

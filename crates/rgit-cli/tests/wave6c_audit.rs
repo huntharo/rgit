@@ -188,6 +188,7 @@ fn sparse_journal_recovers_aborted_writers_across_ref_backends() -> Result {
                     &["sparse-checkout", "set", "app"][..]
                 };
                 assert_eq!(rgit(root, args)?.status.code(), Some(128));
+                live_writer.unlock()?;
                 drop(live_writer);
                 for name in [
                     "index.lock",

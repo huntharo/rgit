@@ -38,9 +38,9 @@ impl<'a> Advisory<'a> {
         if opened.id != meta.id || file.try_lock_shared().is_err() {
             return Ok(true);
         }
-        Ok(root
-            .lstat(&name)?
-            .is_none_or(|current| current.id != opened.id))
+        let current = root.lstat(&name);
+        let _ = file.unlock();
+        Ok(current?.is_none_or(|current| current.id != opened.id))
     }
 
     pub(crate) fn acquire(root: &'a Anchor, target: &[u8]) -> Result<Self, Error> {
@@ -81,13 +81,14 @@ impl<'a> Advisory<'a> {
         file: File,
         created: bool,
     ) -> Result<Self, Error> {
+        let identity = Identity::of_file(&file)?;
         file.try_lock().map_err(|err| match err {
             std::fs::TryLockError::WouldBlock => Error::Locked(display(root, &name)),
             std::fs::TryLockError::Error(e) => Error::Io(e),
         })?;
         let guard = Self {
             root,
-            identity: Identity::of_file(&file)?,
+            identity,
             name,
             _file: file,
             created,
@@ -117,6 +118,9 @@ impl Drop for Advisory<'_> {
         if self.created && self.confirm_ownership().is_ok() {
             let _ = self.root.unlink(&self.name);
         }
+        // A sibling thread's fork can keep flock(2) alive after close until
+        // exec. Explicit unlock releases it immediately across duplicates.
+        let _ = self._file.unlock();
     }
 }
 
@@ -1260,6 +1264,29 @@ mod tests {
         assert!(matches!(writer.commit(), Err(Error::Locked(_))));
         assert!(!dir.join("rgit-apply").exists());
         assert_eq!(std::fs::read(path)?, b"successor");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn advisory_drop_unlocks_even_with_an_open_duplicate() -> Result<(), Error> {
+        let dir = scratch("advisory-duplicate")?;
+        let anchor = Anchor::open(&dir, crate::fsx::Root::GitDir)?;
+        // Reuse an existing inode so unlink and recreation cannot mask a stale lock.
+        let path = dir.join(".guard-rgit-apply");
+        std::fs::write(&path, b"existing")?;
+        let owner = Advisory::acquire(&anchor, b"rgit-apply")?;
+        let inherited = owner._file.try_clone()?;
+        assert!(matches!(
+            Advisory::acquire(&anchor, b"rgit-apply"),
+            Err(Error::Locked(_))
+        ));
+        drop(owner);
+        let successor = Advisory::acquire(&anchor, b"rgit-apply")?;
+        drop(inherited);
+        drop(successor);
+        assert_eq!(std::fs::read(path)?, b"existing");
+        drop(anchor);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

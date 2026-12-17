@@ -654,6 +654,7 @@ fn am_abort_skip_and_manual_resolution_handle_a_stopped_series() -> Result {
         owner.try_lock()?;
         rg(root, &["am", "--abort"], b"", 128)?;
         assert!(session.join("rgit-state").is_file());
+        owner.unlock()?;
         drop(owner);
         assert_eq!(fs::read(&temp)?, b"partial");
         rg(root, &["am", "--abort"], b"", 0)?;
