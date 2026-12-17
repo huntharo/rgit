@@ -37,6 +37,13 @@ theorem tree_mode_separator (mode name oid : List Nat)
     (mode ++ 32 :: (name ++ 0 :: oid)).takeWhile (· != 32) = mode :=
   take_until 32 mode (name ++ 0 :: oid) clean
 
+/-- Only the owner execute bit of the three octal permission digits matters. -/
+theorem tree_user_executable (owner group other : Nat)
+    (g : group < 8) (o : other < 8) :
+    (48 + owner) % 2 = 1 ↔ (64 * owner + 8 * group + other).testBit 6 = true := by
+  simp [Nat.testBit_eq_decide_div_mod_eq]
+  omega
+
 theorem tree_name_terminator (name oid : List Nat) (clean : ∀ b ∈ name, b ≠ 0) :
     (name ++ 0 :: oid).takeWhile (· != 0) = name :=
   take_until 0 name oid clean

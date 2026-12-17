@@ -162,6 +162,8 @@ def pushScheme (n : Nat) : Val := .bool ([0, 1, 2].contains n)
 
 def sortSuffix (n : Nat) : Val := byte (if n = 0 then 47 else 0)
 
+def userExecutable (n : Nat) : Val := .bool (decide (n % 2 = 1))
+
 def requiresHeadMatch (n : Nat) : Val := .bool (decide (2 ≤ n % 4))
 
 /-- The call reaches the specified return, and every terminal outcome equals it. -/
@@ -328,6 +330,7 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::tree::mode_separator" treeModeSeparator ∧
     returnsByteFunction p "rust-path-v1::tree::name_terminator" treeNameTerminator ∧
     returnsByteFunction p "rust-path-v1::tree::sort_suffix" sortSuffix ∧
+    returnsByteFunction p "rust-path-v1::tree::user_executable" userExecutable ∧
     returnsByteFunction p "rust-path-v1::write_plan::needs_head_lock" writeNeedsHeadLock ∧
     returnsByteFunction p "rust-path-v1::write_plan::requires_head_match" requiresHeadMatch⟩
 

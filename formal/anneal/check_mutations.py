@@ -209,6 +209,8 @@ MUTATIONS = (
      "tree-name-overflow-mutant.json"),
     ("src/tree.rs", "fixed + name_len + 2", "fixed + name_len + 1",
      "tree-delimiter-mutant.json"),
+    ("src/tree.rs", "owner & 1 != 0", "owner & 2 != 0",
+     "tree-owner-execute-mutant.json"),
     ("src/tree.rs", "mode == DIRECTORY", "mode != DIRECTORY",
      "tree-sort-suffix-mutant.json"),
     ("src/tree.rs", "byte == b' '", "byte == b'\\t'",

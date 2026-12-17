@@ -1238,14 +1238,7 @@ fn scan_tree_entry(
             .iter()
             .position(|&b| b == b' ')
             .ok_or(rgit_kernel::KernelError::InvalidTreeMode)?;
-        let mode = match &rest[..space] {
-            b"40000" => TreeMode::Tree,
-            b"100644" => TreeMode::File,
-            b"100755" => TreeMode::Executable,
-            b"120000" => TreeMode::Symlink,
-            b"160000" => TreeMode::Gitlink,
-            _ => return Err(rgit_kernel::KernelError::InvalidTreeMode.into()),
-        };
+        let mode = TreeMode::parse(&rest[..space])?;
         let after_space = &rest[space + 1..];
         let nul = after_space
             .iter()

@@ -312,6 +312,34 @@ fn fsck(repo: &Repository, args: &Fsck, out: &mut impl Write) -> Result<u8> {
             report.checked.len()
         )?;
     }
+    for (id, problem) in &report.tree_modes {
+        use rgit_core::maintenance::TreeModeProblem;
+        let (severity, message) = match problem {
+            TreeModeProblem::ZeroPadded { strict } => (
+                if *strict { "error" } else { "warning" },
+                "zeroPaddedFilemode: contains zero-padded file modes",
+            ),
+            TreeModeProblem::Malformed => {
+                // Git diagnoses parsing during both full checks and again
+                // when walking connectivity.
+                let mut err = crate::runner::Stderr;
+                let malformed = "error: malformed mode in tree entry";
+                if !args.connectivity_only {
+                    writeln!(err, "{malformed}")?;
+                    writeln!(err, "error in tree {id}: broken links")?;
+                    writeln!(err, "{malformed}")?;
+                    writeln!(
+                        err,
+                        "error in tree {id}: badTree: cannot be parsed as a tree"
+                    )?;
+                }
+                writeln!(err, "{malformed}")?;
+                continue;
+            }
+            TreeModeProblem::BadFilemode => ("warning", "badFilemode: contains bad file modes"),
+        };
+        writeln!(crate::runner::Stderr, "{severity} in tree {id}: {message}")?;
+    }
     for (kind, id, problem) in &report.gitmodules {
         let mut err = crate::runner::Stderr;
         let severity = if problem.error { "error" } else { "warning" };

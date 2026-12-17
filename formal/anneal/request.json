@@ -95,6 +95,7 @@
       "tree::mode_separator",
       "tree::name_terminator",
       "tree::sort_suffix",
+      "tree::user_executable",
       "write_plan::needs_head_lock",
       "write_plan::requires_head_match"
     ]

@@ -955,3 +955,153 @@ fn seeded_index_edit_sequences_match_an_independent_path_model() -> Result {
     }
     Ok(())
 }
+
+// Write the exact wire bytes. Git's normal tree builders can normalize modes.
+fn historic_topic(root: &Path, hash: &str, backend: &str, modes: &[&str]) -> Result {
+    init(root, hash, backend, false)?;
+    git(root, &["commit", "--allow-empty", "-qm", "base"])?;
+    let mut data = Vec::new();
+    let blob = pipe(
+        git_command(root),
+        &["hash-object", "-w", "--stdin"],
+        b"historic\n",
+    )?;
+    assert!(blob.status.success());
+    let blob = String::from_utf8(blob.stdout)?;
+    for (i, mode) in modes.iter().enumerate() {
+        let id = match *mode {
+            "40000" | "040000" => rev(root, "HEAD^{tree}")?,
+            "160000" => rev(root, "HEAD")?,
+            _ => blob.trim().to_owned(),
+        };
+        write!(data, "{mode} file{i}\0")?;
+        for pair in id.as_bytes().as_chunks::<2>().0 {
+            data.push(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?);
+        }
+    }
+    let tree = pipe(
+        git_command(root),
+        &["hash-object", "--literally", "-w", "-t", "tree", "--stdin"],
+        &data,
+    )?;
+    assert!(tree.status.success());
+    let tree = String::from_utf8(tree.stdout)?;
+    let topic = git(
+        root,
+        &["commit-tree", tree.trim(), "-p", "HEAD", "-m", "topic"],
+    )?;
+    git(
+        root,
+        &[
+            "update-ref",
+            "refs/heads/topic",
+            String::from_utf8(topic.stdout)?.trim(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn compare_mode_diagnostics(root: &Path) -> Result {
+    for args in [
+        &["fsck"][..],
+        &["fsck", "--strict"],
+        &["fsck", "--strict", "--connectivity-only"],
+    ] {
+        let expected = git_command(root).args(args).output()?;
+        let actual = rgit(root, args)?;
+        assert_eq!(
+            actual.status.code(),
+            expected.status.code(),
+            "{args:?}: {actual:?}"
+        );
+        assert_eq!(actual.stderr, expected.stderr, "{args:?}");
+        assert_eq!(actual.stdout, expected.stdout, "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn historic_modes_match_git_across_readers_and_worktree_updates() -> Result {
+    for (hash, backend) in [("sha1", "files"), ("sha256", "reftable")] {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let modes = ["100664", "100640", "100600", "100775", "100645"];
+        historic_topic(root, hash, backend, &modes)?;
+        same(root, &["ls-tree", "topic"])?;
+        same(root, &["cat-file", "-p", "topic^{tree}"])?;
+        same(root, &["diff", "main", "topic"])?;
+        same(root, &["blame", "--line-porcelain", "topic", "--", "file0"])?;
+        compare_mode_diagnostics(root)?;
+
+        git(root, &["checkout", "-q", "topic"])?;
+        let expected = index(root)?;
+        git(root, &["checkout", "-q", "main"])?;
+        rg(root, &["checkout", "topic"], 0)?;
+        assert_eq!(index(root)?, expected);
+        for i in 0..modes.len() {
+            assert_eq!(fs::read(root.join(format!("file{i}")))?, b"historic\n");
+        }
+        rg(root, &["checkout", "main"], 0)?;
+        fs::write(root.join("ours"), b"ours\n")?;
+        commit(root, "ours")?;
+        git(root, &["config", "user.name", "Test"])?;
+        git(root, &["config", "user.email", "test@example.invalid"])?;
+        let ours = rev(root, "HEAD")?;
+        git(root, &["merge", "-m", "merge", "topic"])?;
+        let merged = rev(root, "HEAD^{tree}")?;
+        let staged = index(root)?;
+        git(root, &["reset", "--hard", &ours])?;
+        rg(root, &["merge", "-m", "merge", "topic"], 0)?;
+        assert_eq!(rev(root, "HEAD^{tree}")?, merged);
+        assert_eq!(index(root)?, staged);
+    }
+    Ok(())
+}
+
+#[test]
+fn historic_modes_keep_non_regular_types_distinct() -> Result {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    historic_topic(
+        root,
+        "sha1",
+        "files",
+        &["40000", "120000", "160000", "100664"],
+    )?;
+    same(root, &["ls-tree", "topic"])?;
+    compare_mode_diagnostics(root)
+}
+
+#[test]
+fn historic_modes_fsck_preserves_the_100664_exception() -> Result {
+    let fixture = tempfile::tempdir()?;
+    historic_topic(fixture.path(), "sha1", "files", &["100664", "100664"])?;
+    compare_mode_diagnostics(fixture.path())?;
+    git(fixture.path(), &["repack", "-adq"])?;
+    compare_mode_diagnostics(fixture.path())
+}
+
+#[test]
+fn historic_modes_reject_invalid_wire_modes_before_writing() -> Result {
+    for mode in ["000000", "0100644", "040000", "140000", "100888", "104755"] {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        historic_topic(root, "sha1", "files", &[mode])?;
+        let head = rev(root, "HEAD")?;
+        for args in [
+            &["ls-tree", "topic"][..],
+            &["diff", "main", "topic"],
+            &["blame", "topic", "--", "file0"],
+            &["checkout", "topic"],
+            &["merge", "topic"],
+        ] {
+            let output = rgit(root, args)?;
+            assert!(!output.status.success(), "{mode} {args:?}: {output:?}");
+        }
+        assert_eq!(rev(root, "HEAD")?, head);
+        assert!(index(root)?.is_empty());
+        assert!(!root.join("file0").exists());
+        compare_mode_diagnostics(root)?;
+    }
+    Ok(())
+}
