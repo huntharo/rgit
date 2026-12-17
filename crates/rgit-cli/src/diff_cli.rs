@@ -440,6 +440,7 @@ impl DiffArgs {
                         .map(|name| DiffAlgorithm::parse(name.as_bytes()))
                         .transpose()?
                 },
+                auto_abbrev: self.output.abbrev.is_none() && !self.selection.no_index,
                 abbreviation: if self.output.full_index || self.content.binary {
                     None
                 } else {
@@ -494,6 +495,14 @@ impl DiffArgs {
                 rgit_core::store::config_query::parse_integer(value)?,
             )?)
         };
+        if request.content.indent_heuristic.is_none() {
+            request.content.indent_heuristic = Some(
+                setting(b"indentheuristic")
+                    .map(|e| e.boolean())
+                    .transpose()?
+                    .unwrap_or(true),
+            );
+        }
         if let Some(entry) = setting(b"suppressblankempty") {
             request.content.suppress_blank_empty = entry.boolean()?;
         }

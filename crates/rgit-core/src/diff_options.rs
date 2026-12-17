@@ -72,6 +72,8 @@ pub struct ContentDiff<'a> {
     pub big_file_threshold: usize,
     /// An explicit algorithm overrides the repository's configured default.
     pub algorithm: Option<DiffAlgorithm>,
+    /// Resolve abbreviated patch IDs using the repository default.
+    pub auto_abbrev: bool,
     /// Printed ID length in patch headers. None retains full IDs.
     pub abbreviation: Option<usize>,
 }
@@ -92,6 +94,7 @@ impl Default for ContentDiff<'_> {
             binary: false,
             big_file_threshold: 512 * 1024 * 1024,
             algorithm: None,
+            auto_abbrev: false,
             abbreviation: None,
         }
     }

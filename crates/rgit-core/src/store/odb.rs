@@ -1529,7 +1529,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     }
 
     pub(crate) fn auto_abbrev(&mut self) -> Result<usize, Error> {
-        let count = self.with_points(|_, catalog| {
+        // Shared clones borrow their packs through a flattened alternates list.
+        let mut count = self.local_packed_count()?;
+        for alternate in &mut self.alternates {
+            count = count.saturating_add(alternate.local_packed_count()?);
+        }
+        Ok(auto_abbrev_digits(count))
+    }
+
+    fn local_packed_count(&mut self) -> Result<usize, Error> {
+        self.with_points(|_, catalog| {
             let Some(c) = catalog else { return Ok(0usize) };
             let mut count = 0usize;
             for i in 0..c.slots.len() {
@@ -1541,8 +1550,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 count = count.saturating_add(n);
             }
             Ok(count.max(c.midx.iter().map(Midx::object_count).sum()))
-        })?;
-        Ok(auto_abbrev_digits(count))
+        })
     }
 
     fn with_points<T>(

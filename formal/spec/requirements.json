@@ -9501,6 +9501,36 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::rename_content_conflicts_label_each_side_with_its_own_path"
+    },
+    "REQ-PARITY-930": {
+      "statement": "Diff patch IDs use unique prefixes and grow with the packed object count.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::adaptive_patch_abbreviations"
+    },
+    "REQ-PARITY-931": {
+      "statement": "Diff places a deletion after a repeated blank separator.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::slide_deletion_past_blank_separator"
+    },
+    "REQ-PARITY-932": {
+      "statement": "Diff keeps an insertion together across repeated blank lines.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::join_insertion_across_repeated_blank"
+    },
+    "REQ-PARITY-933": {
+      "statement": "A binary append produces Git-compatible forward and reverse delta records.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::binary_append_delta_matches_and_reverses"
+    },
+    "REQ-PARITY-934": {
+      "statement": "Apply accepts multi-file Git patches larger than 128 MiB within the aggregate transaction budget.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::apply_stream_over_128_mib"
     }
   }
 }

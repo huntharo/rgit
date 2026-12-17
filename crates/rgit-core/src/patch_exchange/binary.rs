@@ -131,7 +131,7 @@ fn decode_line(line: &[u8], output: &mut Vec<u8>) -> Result<(), Error> {
 
 pub(crate) fn write_patch(out: &mut Vec<u8>, old: &[u8], new: &[u8]) -> Result<(), Error> {
     out.extend_from_slice(b"GIT binary patch\n");
-    for data in [new, old] {
+    for (base, data) in [(old, new), (new, old)] {
         if data.len() > PATCH_LIMIT {
             return Err(Error::UnsupportedCapability(
                 "oversized binary patch payload",
@@ -139,7 +139,18 @@ pub(crate) fn write_patch(out: &mut Vec<u8>, old: &[u8], new: &[u8]) -> Result<(
         }
         let mut compressed = Vec::new();
         crate::write::object::compress_object(&mut compressed, b"", data)?;
-        writeln!(out, "literal {}", data.len())?;
+        let mut header = ("literal", data.len());
+        if let Some(delta) = store::pack::write::patch_delta(base, data)
+            && delta.len() < compressed.len()
+        {
+            let mut candidate = Vec::new();
+            crate::write::object::compress_object(&mut candidate, b"", &delta)?;
+            if candidate.len() < compressed.len() {
+                compressed = candidate;
+                header = ("delta", delta.len());
+            }
+        }
+        writeln!(out, "{} {}", header.0, header.1)?;
         for line in compressed.chunks(52) {
             let size = line.len() as u8;
             out.push(if size <= 26 {
