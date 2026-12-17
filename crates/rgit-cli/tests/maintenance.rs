@@ -1116,6 +1116,170 @@ fn maintenance_gc_refuses_replaced_git_sentinel() -> Result {
     Ok(())
 }
 
+const REPACK_MIDX: &[&str] = &["repack", "-ad", "--write-midx", "--write-bitmap-index"];
+
+#[cfg(debug_assertions)]
+#[test]
+fn loose_repack_revalidates_staged_bytes_after_metadata_drift() -> Result {
+    use lifecycle_support::crash::Paused;
+
+    for corrupt in [false, true] {
+        let tmp = fixture("sha1", "files")?.ok_or("files refs")?;
+        let root = tmp.path();
+        let pack = root.join(".git/objects/pack");
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+        cmd.current_dir(root).args(REPACK_MIDX);
+        let paused = Paused::spawn(&mut cmd, "maintenance.temp-pack-synced")?;
+        let staged = fs::read_dir(&pack)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .find(|e| e.file_name().to_string_lossy().starts_with(".rgit-pack-"))
+            .ok_or("missing private pack")?
+            .path()
+            .join("pack");
+        let mut bytes = fs::read(&staged)?;
+        if corrupt {
+            bytes[12] ^= 1;
+        }
+        // Exercise a changed stat observation deterministically, including
+        // the same-length edit whose trailer still holds the expected hash.
+        fs::write(&staged, bytes)?;
+        fs::File::options()
+            .write(true)
+            .open(&staged)?
+            .set_modified(std::time::UNIX_EPOCH)?;
+        let result = paused.release()?;
+        assert_eq!(result.status.success(), !corrupt, "{result:?}");
+        assert_eq!(pack.join("multi-pack-index").exists(), !corrupt);
+        if !corrupt {
+            git(root, &["rev-list", "--test-bitmap", "HEAD"])?;
+        }
+        git(root, &["fsck", "--strict"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn loose_only_midx_repack_matches_git() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            let Some(reference) = fixture(hash, backend)? else {
+                continue;
+            };
+            let temp = fixture(hash, backend)?.ok_or("missing matching fixture")?;
+            let root = temp.path();
+            let before = ids(root)?;
+            assert!(!before.is_empty());
+            assert!(paths(root, "pack")?.is_empty());
+            assert!(before.iter().all(|id| loose_path(root, id).is_file()));
+            git(reference.path(), REPACK_MIDX)?;
+            ok(root, REPACK_MIDX)?;
+            for repo in [root, reference.path()] {
+                assert_eq!(ids(repo)?, before);
+                assert!(before.iter().all(|id| !loose_path(repo, id).exists()));
+                assert_eq!(paths(repo, "pack")?.len(), 1);
+                assert_eq!(paths(repo, "bitmap")?.len(), 1);
+                assert!(repo.join(".git/objects/pack/multi-pack-index").is_file());
+                pack_oracle(repo)?;
+                git(repo, &["rev-list", "--test-bitmap", "HEAD"])?;
+            }
+            ok(root, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn midx_repack_crash_cuts_preserve_objects_and_publication_order() -> Result {
+    use lifecycle_support::crash::{expect_abort, with_failpoint};
+    for (point, midx, bitmap, loose, old_index) in [
+        ("maintenance.before-midx", false, false, true, true),
+        ("maintenance.before-bitmap", true, false, true, true),
+        ("maintenance.before-prune", true, true, true, true),
+        ("maintenance.loose-pruned", true, true, false, true),
+        ("maintenance.before-retire", true, true, false, true),
+        ("maintenance.old-index-removed", true, true, false, false),
+    ] {
+        let temp = fixture("sha1", "files")?.ok_or("files refs")?;
+        let root = temp.path();
+        git(root, &["repack", "-ad"])?;
+        let original = paths(root, "idx")?.pop().ok_or("missing old pack")?;
+        fs::write(root.join("tracked"), b"second\n")?;
+        git(root, &["commit", "-qam", "second"])?;
+        let before = ids(root)?;
+        let inputs: Vec<_> = before
+            .iter()
+            .map(|id| loose_path(root, id))
+            .filter(|path| path.is_file())
+            .collect();
+        assert!(!inputs.is_empty());
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+        cmd.current_dir(root).args(REPACK_MIDX);
+        with_failpoint(&mut cmd, &format!("{point}:abort"));
+        expect_abort(&cmd.output()?, point)?;
+        assert_eq!(ids(root)?, before, "{point}");
+        assert_eq!(original.exists(), old_index, "{point}");
+        assert_eq!(paths(root, "pack")?.len(), 2, "{point}");
+        assert_eq!(
+            root.join(".git/objects/pack/multi-pack-index").exists(),
+            midx,
+            "{point}"
+        );
+        assert_eq!(!paths(root, "bitmap")?.is_empty(), bitmap, "{point}");
+        assert_eq!(inputs.iter().all(|p| p.exists()), loose, "{point}");
+        if point == "maintenance.before-retire" || !old_index {
+            assert!(inputs.iter().all(|p| !p.exists()));
+        }
+        pack_oracle(root)?;
+        if bitmap {
+            git(root, &["rev-list", "--test-bitmap", "HEAD"])?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn midx_repack_protects_matching_and_concurrent_pack_identities() -> Result {
+    use lifecycle_support::crash::Paused;
+    let tmp = fixture("sha1", "files")?.ok_or("files refs")?;
+    let root = tmp.path();
+    let head = text(git(root, &["rev-parse", "HEAD"])?)?;
+    let loose = loose_path(root, &head);
+    let bytes = fs::read(&loose)?;
+    ok(root, REPACK_MIDX)?;
+    let original = paths(root, "idx")?.pop().ok_or("missing pack")?;
+    // Force generation even though the output has the original identity.
+    fs::create_dir_all(loose.parent().ok_or("fanout")?)?;
+    fs::write(&loose, bytes)?;
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+    cmd.current_dir(root).args(REPACK_MIDX);
+    let paused = Paused::spawn(&mut cmd, "maintenance.temp-pack-synced")?;
+    let other = fixture("sha1", "files")?.ok_or("files refs")?;
+    fs::write(other.path().join("tracked"), b"independent\n")?;
+    git(other.path(), &["commit", "-qam", "external"])?;
+    git(other.path(), &["repack", "-ad"])?;
+    let external = paths(other.path(), "idx")?.pop().ok_or("external pack")?;
+    let added = original.with_file_name(external.file_name().ok_or("index")?);
+    assert_ne!(original, added);
+    for ext in ["pack", "idx"] {
+        fs::copy(external.with_extension(ext), added.with_extension(ext))?;
+    }
+    let result = paused.release()?;
+    assert!(result.status.success(), "{result:?}");
+    assert!(!loose.exists());
+    let midx = fs::read(root.join(".git/objects/pack/multi-pack-index"))?;
+    for (path, included) in [(original, true), (added, false)] {
+        assert!(path.is_file() && path.with_extension("pack").is_file());
+        let name = path.file_name().ok_or("index")?.as_encoded_bytes();
+        assert_eq!(midx.windows(name.len()).any(|w| w == name), included);
+    }
+    pack_oracle(root)?;
+    git(root, &["rev-list", "--test-bitmap", "HEAD"])?;
+    Ok(())
+}
+
 #[test]
 fn strict_fsck_repeated_targets_and_historical_warnings_match_git() -> Result {
     for hash in ["sha1", "sha256"] {

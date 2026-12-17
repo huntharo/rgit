@@ -834,6 +834,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/submodule_zip_bundle.rs::bundle_quarantine_failure_leaves_the_receiver_readable_and_retryable"
     },
+    "REQ-OBJ-885": {
+      "statement": "At every repack cut each initially available local object remains available, assuming durable installation and correct encoding of selected objects.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Repack.crash_safety"
+    },
+    "REQ-OBJ-886": {
+      "statement": "Repack can prune loose copies or delete obsolete packs only after pack, MIDX and bitmap publication.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Repack.cleanup_order"
+    },
+    "REQ-OBJ-887": {
+      "statement": "Neither a generated identity nor an external identity absent from the original snapshot is obsolete or deleted at any cut.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Repack.protected_pack"
+    },
+    "REQ-OBJ-888": {
+      "statement": "With loose input and no original packs, the intended MIDX inventory is nonempty and consists exactly of generated identities.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Repack.loose_only"
+    },
+    "REQ-OBJ-889": {
+      "statement": "From loose-only inputs C Git and rgit publish a readable MIDX and bitmap and preserve all objects across both hashes and ref formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::loose_only_midx_repack_matches_git"
+    },
+    "REQ-OBJ-890": {
+      "statement": "A staged pack with changed metadata must still match the expected content checksum before the index becomes visible.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::loose_repack_revalidates_staged_bytes_after_metadata_drift"
+    },
+    "REQ-OBJ-891": {
+      "statement": "Process aborts at pack, MIDX, bitmap, loose pruning and retirement boundaries preserve C Git object availability and publication order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::midx_repack_crash_cuts_preserve_objects_and_publication_order"
+    },
+    "REQ-OBJ-892": {
+      "statement": "A regenerated original identity remains indexed and an outside pack arriving during staging survives outside the selected MIDX.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::midx_repack_protects_matching_and_concurrent_pack_identities"
+    },
     "REQ-OBJ-451": {
       "statement": "The first pack record byte supplies a three-bit type and a four-bit initial size.",
       "tier": "anneal_mir",
