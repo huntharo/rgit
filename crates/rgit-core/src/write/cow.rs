@@ -213,7 +213,7 @@ pub(super) struct Donors {
 }
 
 impl Donors {
-    // Only the Linux and macOS backends support verified donor clones.
+    // Platforms without the donor sampling module cannot clone checkout files.
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn has_donor(&self) -> bool {
         false

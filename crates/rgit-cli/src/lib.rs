@@ -1093,6 +1093,8 @@ struct PushArgs {
 #[derive(Args)]
 #[group(skip)]
 struct PushPolicyArgs {
+    #[arg(long)]
+    progress: bool,
     #[arg(short, long)]
     quiet: bool,
     /// Configure tracking for successfully pushed branches.
@@ -2451,6 +2453,7 @@ fn run_command(
                 ..
             } = args;
             let MergeOptions {
+                progress,
                 signoff,
                 quit,
                 no_commit,
@@ -2465,6 +2468,7 @@ fn run_command(
                 file,
                 log,
                 no_log,
+                no_stat,
                 ..
             } = *message;
             if quit {
@@ -2535,6 +2539,15 @@ fn run_command(
                 .as_ref()
                 .filter(|runner| runner.any())
                 .map(|runner| rgit_core::write::CommitHooks { runner, no_verify });
+            let show_forward = progress
+                && !squash
+                && target.len() == 1
+                && policy == rgit_core::write::MergePolicy::FastForwardOnly;
+            let show_stat =
+                show_forward && !no_stat && repo.config_bool("merge.stat")?.unwrap_or(true);
+            let old = show_forward
+                .then(|| repo.resolve(BStr::new(b"HEAD")))
+                .transpose()?;
             let result = if !target.is_empty() {
                 let targets = target
                     .iter()
@@ -2639,6 +2652,24 @@ fn run_command(
             if result == HistoryOutcome::Paused {
                 diagnostic!("Automatic merge went well; stopped before committing as requested");
                 return Ok(0);
+            }
+            if let Some(old) = old
+                && result == HistoryOutcome::Complete
+            {
+                let new = repo.resolve(BStr::new(b"HEAD"))?;
+                let mut ids = repo.abbreviations(None)?;
+                writeln!(
+                    out,
+                    "Updating {}..{}",
+                    ids.abbreviate(old)?,
+                    ids.abbreviate(new)?
+                )?;
+                writeln!(out, "Fast-forward")?;
+                if show_stat {
+                    let mut text = Vec::new();
+                    power_cli::append_diffstat(&repo, old, new, false, &mut text)?;
+                    out.write_all(&text)?;
+                }
             }
             return print_history(out, result, "merge");
         }
@@ -4879,6 +4910,7 @@ fn run_transport(
         ) => {
             let send_pack = matches!(kind, TransportCommand::SendPack(_));
             let PushPolicyArgs {
+                progress,
                 quiet,
                 set_upstream,
                 stdin,
@@ -5059,6 +5091,14 @@ fn run_transport(
                         for (name, status) in result.refs {
                             match status {
                                 PushStatus::Accepted | PushStatus::UpToDate if *quiet => {}
+                                PushStatus::Accepted | PushStatus::UpToDate if *progress => {
+                                    write_transport_line(
+                                        &mut crate::runner::Stderr,
+                                        b"ok ",
+                                        &name,
+                                        b"",
+                                    )?
+                                }
                                 PushStatus::UpToDate => {
                                     write_transport_line(out, b"up to date ", &name, b"")?
                                 }
@@ -5491,7 +5531,12 @@ fn fetch_selected(
     quiet: bool,
     out: &mut impl Write,
 ) -> Result<u8> {
-    let mut display = |result: transport::FetchOutcome| -> Result<()> {
+    fn display(
+        out: &mut impl Write,
+        result: transport::FetchOutcome,
+        porcelain: bool,
+        quiet: bool,
+    ) -> Result<()> {
         if porcelain {
             for change in result.changes {
                 use transport::FetchChangeKind;
@@ -5510,10 +5555,15 @@ fn fetch_selected(
             print_fetch(out, result)?;
         }
         Ok(())
-    };
+    }
     match transport::fetch_targets(repo, selection, options)? {
         transport::FetchTargets::Single(name) => {
-            display(transport::fetch_with(repo, name, fetch, options)?)?;
+            display(
+                out,
+                transport::fetch_with(repo, name, fetch, options)?,
+                porcelain,
+                quiet,
+            )?;
             Ok(0)
         }
         transport::FetchTargets::Batch(names) => {
@@ -5522,9 +5572,16 @@ fn fetch_selected(
             }
             let mut failed = false;
             for name in names {
+                if !quiet && !porcelain {
+                    write_transport_line(out, b"Fetching ", &name, b"")?;
+                }
                 match transport::fetch_with(repo, &name, fetch, options) {
                     Ok(result) => {
-                        display(result)?;
+                        if !quiet && !porcelain {
+                            print_fetch(&mut crate::runner::Stderr, result)?;
+                        } else {
+                            display(out, result, porcelain, quiet)?;
+                        }
                         fetch.append = true;
                     }
                     Err(error) => {
