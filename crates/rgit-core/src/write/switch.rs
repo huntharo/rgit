@@ -2406,7 +2406,7 @@ fn checkout_attributes(
             #[cfg(unix)]
             let parent = held.as_mut().and_then(|cache| cache.get_held(dir).ok());
             #[cfg(not(unix))]
-            let parent: Option<&Anchor> = None;
+            let parent: Option<Anchor> = None;
             if let Some(parent) = parent {
                 before = read(&parent, b".gitattributes", limit)?;
             } else {
@@ -2917,6 +2917,9 @@ fn publication_checks_each_directory_handle_once() -> Result<(), Error> {
         drop(result?);
         assert_eq!(io.dir_opens, depth.saturating_sub(12));
         assert_eq!(io.lstats, depth.min(12));
+        // Windows cannot move the ancestor while its descendants are open.
+        #[cfg(windows)]
+        handles.clear();
         // Reattach the original leaf directory under a substituted ancestor.
         // Checking just the final handle would miss this change.
         let old = tmp.path().join("old");

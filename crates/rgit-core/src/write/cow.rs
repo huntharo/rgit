@@ -213,6 +213,12 @@ pub(super) struct Donors {
 }
 
 impl Donors {
+    // Platforms without the donor sampling module cannot clone checkout files.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub(crate) fn has_donor(&self) -> bool {
+        false
+    }
+
     /// Find donors for writes below `dest`, excluding a live destination.
     /// Refuse invalid settings and unsupported `always` volumes before
     /// the caller's first write.
