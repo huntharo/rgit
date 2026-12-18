@@ -26,6 +26,10 @@ impl Images {
         }
     }
 
+    pub(super) fn cached(&self, id: Oid) -> Option<&[u8]> {
+        self.small.get(&id).map(Vec::as_slice)
+    }
+
     pub(in crate::write) fn contains(&self, id: Oid) -> bool {
         self.small.contains_key(&id) || self.offsets.contains_key(&id)
     }
