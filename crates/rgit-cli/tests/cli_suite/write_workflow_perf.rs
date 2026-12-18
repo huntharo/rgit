@@ -551,10 +551,17 @@ fn long_path_rss(n: usize) -> Result {
     );
     fs::write(root.join("file"), b"updated")?;
     let image = fs::metadata(root.join(".git/index"))?.len();
+    // Ubuntu's debug CLI peaks around 40–45 MiB even on small inputs.
+    // Budget that fixed cost separately from the two index images.
+    let fixed_mib = if cfg!(all(target_os = "linux", debug_assertions)) {
+        48
+    } else {
+        32
+    };
     assert_rss_below(
         root,
         &["add", "file"],
-        (32 + (2 * image).div_ceil(1 << 20)).min(64),
+        (fixed_mib + (2 * image).div_ceil(1 << 20)).min(64),
     )?;
     // Repeat with a cache tree. Only the selected record needs encoding,
     // even if the first add and this one share an mtime second.
