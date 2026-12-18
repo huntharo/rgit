@@ -314,10 +314,16 @@ impl PointIndex {
             for name in block.chunks_exact(width) {
                 let i = rest.partition_point(|&pos| id_at(pos).as_bytes() < name);
                 rest = &mut rest[i..];
-                let Some(first) = rest.first_mut() else { break };
-                if id_at(*first).as_bytes() == name {
+                // Distinct positions can request the same object. Consume
+                // the entire equal run before moving to the next pack name.
+                while let Some(first) = rest.first_mut()
+                    && id_at(*first).as_bytes() == name
+                {
                     *first = u32::MAX;
                     rest = &mut rest[1..];
+                }
+                if rest.is_empty() {
+                    break;
                 }
             }
             return Ok(());
@@ -437,6 +443,23 @@ mod tests {
                     assert_eq!(pos, if present.contains(&i) { u32::MAX } else { i });
                 }
                 assert!(probes.get() <= present.len() * (size.ilog2() as usize + 2));
+            }
+            // Repeated hits and misses interleave, including a final hit
+            // that exhausts the pending suffix before the pack ends.
+            let mut pending: Vec<_> = (0..100).collect();
+            PointIndex::mark_rows(&mut file, 0..present.len(), width, &mut pending, &|pos| {
+                oid(pos / 10)
+            })?;
+            for (i, &pos) in pending.iter().enumerate() {
+                let i = i as u32;
+                assert_eq!(
+                    pos,
+                    if present.contains(&(i / 10)) {
+                        u32::MAX
+                    } else {
+                        i
+                    }
+                );
             }
         }
         Ok(())
