@@ -1,0 +1,153 @@
+//! Stage directly from a validated, plain v2 index. Each unchanged record is
+//! already canonical. Keep paths borrowed until the new checksum is complete.
+use super::*;
+use rgit_kernel::index::{Version, encode_body};
+
+pub(super) fn encode(
+    view: &IndexView,
+    state: &IndexState,
+    changes: &BTreeMap<Vec<u8>, Change>,
+) -> Result<AddImage, Error> {
+    let mut output = Image::new(view);
+    let mut pending = changes.iter().peekable();
+    let mut position = 0;
+    let mut count = 0usize;
+    let mut encoded = 0;
+    let mut error = None;
+    let second = state
+        .modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut rows = std::iter::from_fn(|| {
+        loop {
+            let old = view.get(position);
+            let Some((path, change)) =
+                pending.next_if(|(path, _)| old.is_none_or(|row| path.as_slice() <= row.path))
+            else {
+                let row = old?;
+                // Same conservative whole-second rule as smudge_with. Only the
+                // four-byte stat size changes. The cached tree ignores stat data.
+                if row.mode != crate::submodule::GITLINK
+                    && u64::from(row.stat.mtime.secs) >= second
+                    && row.stat.size != 0
+                {
+                    output.replace(view.record_offset(position) + 36, 4, &[0; 4]);
+                    encoded += 1;
+                }
+                position += 1;
+                count += 1;
+                return Some(row);
+            };
+            let start = view.record_offset(position);
+            let existing = old.filter(|row| row.path == path);
+            position += usize::from(existing.is_some());
+            let width = view.record_offset(position) - start;
+            let row = match change {
+                Change::Remove => {
+                    output.replace(start, width, &[]);
+                    continue;
+                }
+                Change::RefreshStat { stat } => {
+                    let Some(row) = existing else {
+                        error = Some(Error::Injected("stat refresh missing index row"));
+                        return None;
+                    };
+                    EntryRef { stat: *stat, ..row }
+                }
+                Change::Stage { id, mode, stat, .. } => EntryRef {
+                    path,
+                    mode: *mode,
+                    id: *id,
+                    stat: *stat,
+                    stage: 0,
+                    assume_valid: false,
+                    skip_worktree: false,
+                    intent_to_add: false,
+                },
+            };
+            match encode_body(&[row.to_stored().kernel_entry()], Version::V2, state.hash) {
+                Ok(record) => output.replace(start, width, &record[12..]),
+                Err(e) => {
+                    error = Some(e.into());
+                    return None;
+                }
+            }
+            encoded += 1;
+            count += 1;
+            return Some(row);
+        }
+    });
+    let tail = if state.cache_tree.is_empty() {
+        rows.by_ref().for_each(drop);
+        Vec::new()
+    } else {
+        tree_extension(state, &mut rows)?
+    };
+    if let Some(error) = error {
+        return Err(error);
+    }
+    let count =
+        u32::try_from(count).map_err(|_| Error::UnsupportedCapability("index entry count"))?;
+    crate::store::count_work(|work| work.add_encoded_rows += encoded);
+    output.finish(state.hash, count, tail)
+}
+
+/// A few equal-width changes can reuse the original allocation after CAS.
+/// On the first length change or a large smudge batch, switch once to a
+/// contiguous output and copy each untouched span just once.
+struct Image<'a> {
+    original: &'a [u8],
+    patches: Vec<(usize, Vec<u8>)>,
+    full: Option<Vec<u8>>,
+    cursor: usize,
+    end: usize,
+}
+
+impl<'a> Image<'a> {
+    fn new(view: &'a IndexView) -> Self {
+        Self {
+            original: view.image(),
+            patches: Vec::new(),
+            full: None,
+            cursor: 0,
+            end: view.record_offset(view.len()),
+        }
+    }
+
+    fn replace(&mut self, start: usize, width: usize, bytes: &[u8]) {
+        if self.full.is_none() && width == bytes.len() && self.patches.len() < 512 {
+            self.patches.push((start, bytes.to_vec()));
+            return;
+        }
+        let out = self.full.get_or_insert_with(|| {
+            let mut out = Vec::with_capacity(self.original.len());
+            out.extend_from_slice(&self.original[..start]);
+            for (pos, data) in self.patches.drain(..) {
+                out[pos..pos + data.len()].copy_from_slice(&data);
+            }
+            self.cursor = start;
+            out
+        });
+        out.extend_from_slice(&self.original[self.cursor..start]);
+        out.extend_from_slice(bytes);
+        self.cursor = start + width;
+    }
+
+    fn finish(self, hash: crate::HashKind, count: u32, tail: Vec<u8>) -> Result<AddImage, Error> {
+        if let Some(mut out) = self.full {
+            out[8..12].copy_from_slice(&count.to_be_bytes());
+            out.extend_from_slice(&self.original[self.cursor..self.end]);
+            out.extend_from_slice(&tail);
+            out.extend_from_slice(crate::inspection::hash_bytes(hash, &out)?.as_slice());
+            Ok(AddImage::Full(out))
+        } else {
+            Ok(AddImage::Edits(IndexEdits::checksummed(
+                hash,
+                self.original,
+                self.patches,
+                self.end,
+                tail,
+            )?))
+        }
+    }
+}

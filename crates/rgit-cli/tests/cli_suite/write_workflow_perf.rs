@@ -191,6 +191,11 @@ fn orca_scale_commit() -> Result {
     git(root, &["read-tree", "HEAD"])?;
     git(root, &["update-index", "--force-remove", "d0/f0"])?;
     let want = git(root, &["write-tree"])?.stdout;
+    let hit = measure(root, COMMIT)?;
+    assert_eq!(git(root, &["rev-parse", "HEAD^{tree}"])?.stdout, want);
+    assert_eq!(hit.commit_blob_candidates, 99);
+    git(root, &["reset", "--soft", "HEAD^"])?;
+    crate::support::uncached_index(root)?;
     let w = measure(root, COMMIT)?;
     assert_eq!(w.odb_blob_reads, 0);
     assert_eq!(w.commit_blob_candidates, 47_403);
@@ -499,6 +504,11 @@ fn add_retains_untouched_cache_tree_across_two_edits() -> Result {
             );
         }
         let expected = git(root, &["write-tree"])?.stdout;
+        let cached = measure(root, COMMIT)?;
+        assert_eq!(cached.header_lookups, 2);
+        assert_eq!(git(root, &["rev-parse", "HEAD^{tree}"])?.stdout, expected);
+        git(root, &["reset", "--soft", "HEAD^"])?;
+        crate::support::uncached_index(root)?;
         let work = measure(root, COMMIT)?;
         assert_eq!(work.header_lookups, n);
         assert_eq!(work.odb_blob_reads, 0);
@@ -512,6 +522,14 @@ fn add_retains_untouched_cache_tree_across_two_edits() -> Result {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn narrow_add_bounds_rss_on_long_index_paths() -> Result {
+    for n in [8192, 16384, 32768] {
+        long_path_rss(n)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn long_path_rss(n: usize) -> Result {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     git(root, &["init", "-qb", "main"])?;
@@ -520,7 +538,7 @@ fn narrow_add_bounds_rss_on_long_index_paths() -> Result {
     let id = String::from_utf8(git(root, &["rev-parse", ":file"])?.stdout)?;
     let mut rows = tempfile::tempfile()?;
     let prefix = "link".repeat(40);
-    for i in 0..32_768 {
+    for i in 0..n {
         writeln!(rows, "100644 {}\t{prefix}/{i}", id.trim())?;
     }
     rows.rewind()?;
@@ -532,7 +550,12 @@ fn narrow_add_bounds_rss_on_long_index_paths() -> Result {
             .success()
     );
     fs::write(root.join("file"), b"updated")?;
-    assert_bounded_rss(root, &["add", "file"])?;
+    let image = fs::metadata(root.join(".git/index"))?.len();
+    assert_rss_below(
+        root,
+        &["add", "file"],
+        (32 + (2 * image).div_ceil(1 << 20)).min(64),
+    )?;
     // Repeat with a cache tree. Only the selected record needs encoding,
     // even if the first add and this one share an mtime second.
     git(root, &["write-tree"])?;
@@ -543,7 +566,7 @@ fn narrow_add_bounds_rss_on_long_index_paths() -> Result {
     assert_eq!(w.add_encoded_rows, 1);
     git(root, &["write-tree"])?;
     assert_eq!(
-        git(root, &["rev-parse", &format!(":{prefix}/32767")])?.stdout,
+        git(root, &["rev-parse", &format!(":{prefix}/{}", n - 1)])?.stdout,
         id.as_bytes()
     );
     assert_eq!(git(root, &["show", ":file"])?.stdout, b"again");
@@ -658,5 +681,129 @@ fn incremental_transfer_reads_common_record_once() -> Result {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn narrow_stage_and_commit_scale_with_changed_paths() -> Result {
+    for n in [32, 64, 128] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fixture(root, n)?;
+        // Start with zero stat sizes so same-second smudging cannot
+        // change the number of encoded records on faster machines.
+        git(root, &["read-tree", "--empty"])?;
+        git(root, &["read-tree", "HEAD"])?;
+        git(root, &["write-tree"])?;
+        fs::write(root.join("d0/file"), "next\n")?;
+        let add = measure(root, &["add", "d0/file"])?;
+        let commit = measure(root, COMMIT)?;
+        assert_eq!(add.add_candidates, 1);
+        assert_eq!(add.add_encoded_rows, 1, "{add:?}");
+        assert_eq!(commit.commit_blob_candidates, 1, "{commit:?}");
+        assert_eq!(commit.tree_builds, 2);
+        assert_eq!(
+            git(root, &["rev-parse", "HEAD^{tree}"])?.stdout,
+            git(root, &["write-tree"])?.stdout
+        );
+        git(root, &["fsck", "--strict"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn staged_edits_match_independent_git_indexes() -> Result {
+    let runs = std::env::var("RGIT_MBT_RUNS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4);
+    for format in ["sha1", "sha256"] {
+        let actual = tempfile::tempdir()?;
+        let oracle = tempfile::tempdir()?;
+        let roots = [actual.path(), oracle.path()];
+        for root in roots {
+            git(
+                root,
+                &["init", "-qb", "main", &format!("--object-format={format}")],
+            )?;
+            for d in ["a", "a-", "a/b", "z"] {
+                fs::create_dir_all(root.join(d))?;
+                fs::write(root.join(d).join("base"), d)?;
+            }
+            git(root, &["add", "."])?;
+            git(root, &["commit", "-qm", "base"])?;
+            git(root, &["repack", "-adq"])?;
+        }
+        for seed in 0..runs {
+            let mut x = (seed as u64).wrapping_add(0x9e3779b97f4a7c15);
+            for step in 0..3 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let dir = ["a", "a-", "a/b", "z"][(x >> 32) as usize % 4];
+                let leaf = ["base", "new", "new-file"][(x >> 48) as usize % 3];
+                let path = format!("{dir}/{leaf}");
+                for root in roots {
+                    let file = root.join(&path);
+                    if file.exists() && x & 2 == 0 {
+                        fs::remove_file(file)?;
+                    } else {
+                        fs::write(file, format!("{seed}-{step}"))?;
+                    }
+                }
+                let args = ["add", "--", &path];
+                measure(actual.path(), &args)?;
+                git(oracle.path(), &args)?;
+                let staged = |root| git(root, &["ls-files", "-s", "-z"]).map(|o| o.stdout);
+                assert_eq!(
+                    staged(actual.path())?,
+                    staged(oracle.path())?,
+                    "{format} seed={seed} step={step} {path}"
+                );
+            }
+            let want = git(oracle.path(), &["write-tree"])?.stdout;
+            measure(actual.path(), &["commit", "--allow-empty", "-qm", "edit"])?;
+            assert_eq!(
+                git(actual.path(), &["rev-parse", "HEAD^{tree}"])?.stdout,
+                want,
+                "{format} seed={seed}"
+            );
+        }
+        git(actual.path(), &["fsck", "--strict"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_ids_and_missing_trees_do_not_cover_staged_edits() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fixture(root, 8)?;
+    git(root, &["write-tree"])?;
+    // Simulate a client preserving a stale TREE with an omitted checksum.
+    let index = root.join(".git/index");
+    let mut image = fs::read(&index)?;
+    let len = image.len();
+    image[len - 20..].fill(0);
+    image[12 + 40..12 + 60].fill(1);
+    fs::write(&index, &image)?;
+    let before = git(root, &["rev-parse", "HEAD"])?.stdout;
+    assert!(!run(root, COMMIT)?.status.success());
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, before);
+    assert_eq!(fs::read(&index)?, image);
+    git(root, &["read-tree", "--empty"])?;
+    git(root, &["read-tree", "HEAD"])?;
+    fs::write(root.join("d0/file"), "changed")?;
+    git(root, &["add", "d0/file"])?;
+    let tree = git(root, &["write-tree"])?.stdout;
+    let tree_hex = std::str::from_utf8(&tree)?.trim();
+    let object = root
+        .join(".git/objects")
+        .join(&tree_hex[..2])
+        .join(&tree_hex[2..]);
+    fs::remove_file(&object)?;
+    let work = measure(root, COMMIT)?;
+    assert_eq!(work.tree_writes, 1);
+    assert!(object.exists());
+    assert_eq!(git(root, &["rev-parse", "HEAD^{tree}"])?.stdout, tree);
+    git(root, &["fsck", "--strict"])?;
     Ok(())
 }

@@ -190,3 +190,24 @@ pub fn write_executable(path: &Path, contents: impl AsRef<[u8]>) -> Result {
     fs::write(path, contents)?;
     Ok(())
 }
+
+/// Rebuild a disposable index from its stage listing without a TREE hint.
+/// Keep the full header-verification oracle independent of cached commits.
+pub fn uncached_index(root: &Path) -> Result {
+    use std::io::{Seek, Write};
+    use std::process::Stdio;
+    let rows = git(root, &["ls-files", "-s", "-z"])?.stdout;
+    let mut input = tempfile::tempfile()?;
+    input.write_all(&rows)?;
+    input.rewind()?;
+    fs::remove_file(root.join(".git/index"))?;
+    assert!(
+        git_command(root)
+            .args(["update-index", "-z", "--index-info"])
+            .stdin(Stdio::from(input))
+            .status()?
+            .success()
+    );
+    assert_eq!(git(root, &["ls-files", "-s", "-z"])?.stdout, rows);
+    Ok(())
+}

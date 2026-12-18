@@ -248,25 +248,48 @@ impl<'a> Inspection<'a> {
     ) -> Option<bool> {
         let (parent, leaf) = parent_leaf(entry.path);
         let (stat, generation) = self.batches.get(parent)?.as_ref()?.get(leaf)?;
+        Some(self.matches_observation(policy, entry, monitor_clean, stat, *generation))
+    }
+
+    /// Consume a single directory's observations before dropping the names.
+    /// Use precisely the same eligibility checks as a retained walk batch.
+    pub(crate) fn stage_match(
+        &self,
+        policy: &super::StatPolicy,
+        entry: &EntryRef<'_>,
+        batch: &WalkBatch,
+        leaf: &[u8],
+    ) -> bool {
+        batch.entries.get(leaf).is_some_and(|(stat, generation)| {
+            self.matches_observation(policy, entry, false, stat, *generation)
+        })
+    }
+
+    fn matches_observation(
+        &self,
+        policy: &super::StatPolicy,
+        entry: &EntryRef<'_>,
+        monitor_clean: bool,
+        stat: &FileStat,
+        generation: Option<NonZeroU32>,
+    ) -> bool {
         if generation.is_none() || !self.permit_apfs_stat || !self.stat_eligible(entry) {
-            return Some(false);
+            return false;
         }
-        Some(
-            monitor_clean
-                || policy.unchanged_fields(
-                    entry,
-                    Kind::File {
-                        executable: stat.executable,
-                    },
-                    stat.size,
-                    crate::fsx::FileId {
-                        volume: stat.dev as u64,
-                        index: stat.ino.into(),
-                    },
-                    stat.mtime,
-                    stat.ctime,
-                ),
-        )
+        monitor_clean
+            || policy.unchanged_fields(
+                entry,
+                Kind::File {
+                    executable: stat.executable,
+                },
+                stat.size,
+                crate::fsx::FileId {
+                    volume: stat.dev as u64,
+                    index: stat.ino.into(),
+                },
+                stat.mtime,
+                stat.ctime,
+            )
     }
 
     fn observed(&mut self, path: &[u8]) -> Option<(FileStat, Option<NonZeroU32>)> {
@@ -395,7 +418,7 @@ pub(crate) struct WalkBatch {
 /// Only a complete enumeration can replace read_dir_types. Darwin vnode
 /// types other than regular files, directories and links are uncommon and
 /// use the ordinary listing, as do unavailable or ambiguous observations.
-pub(super) fn listing(dir: &Anchor) -> Option<(super::Listing, WalkBatch)> {
+pub(crate) fn listing(dir: &Anchor) -> Option<(super::Listing, WalkBatch)> {
     let entries = dir.apfs_fresh_entries(8192)?;
     listed(dir, entries)
 }

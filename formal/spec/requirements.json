@@ -9244,6 +9244,24 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::orca_scale_commit"
     },
+    "REQ-IDX-919": {
+      "statement": "Staging one changed file across 32, 64 and 128 packed directories encodes one row and committing checks only one uncovered blob and builds two trees.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::narrow_stage_and_commit_scale_with_changed_paths"
+    },
+    "REQ-IDX-920": {
+      "statement": "Seeded staged inserts, edits and deletions match independent C Git stage listings and committed trees with both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::staged_edits_match_independent_git_indexes"
+    },
+    "REQ-IDX-921": {
+      "statement": "A stale cache-tree ID cannot hide an absent newly staged blob and a missing root tree is restored before publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::stale_ids_and_missing_trees_do_not_cover_staged_edits"
+    },
     "REQ-PARITY-840": {
       "statement": "Archive emits a gitlink as an empty directory beneath a directory prefix.",
       "tier": "os_oracle",

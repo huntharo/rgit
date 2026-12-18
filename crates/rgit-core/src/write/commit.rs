@@ -296,8 +296,78 @@ impl Repository {
         parent: Option<ObjectId>,
     ) -> Result<TreePlan, Error> {
         let index = self.read_index_view(&anchors.git)?;
+        if parent.is_some()
+            && !super::object::failpoint_active()
+            && let Some(cache) = index.extension(b"TREE").and_then(|data| {
+                crate::status::cache_tree::CacheTree::parse(data, self.object_hash())
+            })
+            && index.iter().all(|entry| {
+                entry.stage == 0 && check_index_entry(entry, self.object_hash()).is_ok()
+            })
+        {
+            return self.plan_cached_index(anchors, &index, cache);
+        }
         let reuse = parent.is_some() || index.extension(b"TREE").is_some();
         self.plan_tree_from_entries(anchors, index.iter(), &HashSet::new(), reuse)
+    }
+
+    /// A TREE record can propose an identity, never a path range or
+    /// availability. Derive both the ID and range from validated rows. An
+    /// existing packed tree needs no write or durability barrier. Loose
+    /// trees still go through the same authentication and sync batch.
+    fn plan_cached_index(
+        &self,
+        anchors: &RefAnchors,
+        index: &crate::store::index::IndexView,
+        cache: crate::status::cache_tree::CacheTree<'_>,
+    ) -> Result<TreePlan, Error> {
+        use crate::status::cache_tree::CacheTree;
+        let hash = self.object_hash();
+        let known: HashSet<_> = cache.valid_ids().into_iter().collect();
+        let mut plan = TreePlan {
+            root: ObjectId::empty_tree(hash),
+            objects: Vec::new(),
+            seen: HashSet::new(),
+        };
+        let mut batch = TreeBatch {
+            parallel: true,
+            ..TreeBatch::default()
+        };
+        let mut ranges = Vec::new();
+        CacheTree::visit_rows(index.iter(), hash, |range, id, data| {
+            plan.root = id;
+            if known.contains(&id) {
+                ranges.push((range, id));
+            }
+            if plan.seen.insert(id) {
+                batch.bytes += data.len();
+                batch.rows.push((id, data));
+                if batch.bytes >= 4 * 1024 * 1024 || batch.rows.len() >= 8192 {
+                    batch.flush(hash, anchors, &mut plan)?;
+                }
+            }
+            Ok(())
+        })?;
+        batch.flush(hash, anchors, &mut plan)?;
+        // Only a tree resolved from durable storage can cover leaves.
+        // Descendants close first. A loose or missing ancestor must not
+        // override a reusable sibling or child.
+        let pending: HashSet<_> = plan.objects.iter().map(|(id, _)| *id).collect();
+        let mut covered = vec![false; index.len()];
+        let mut end = index.len();
+        for (range, id) in ranges.into_iter().rev() {
+            if range.end <= end && !pending.contains(&id) {
+                end = range.start;
+                covered[range].fill(true);
+            }
+        }
+        let mut blobs = Vec::new();
+        for (position, cached) in covered.into_iter().enumerate() {
+            if !cached && let Some(entry) = index.get(position) {
+                blobs.push((position, entry.id));
+            }
+        }
+        self.verify_staged(anchors, blobs, || Ok(plan))
     }
 
     fn plan_tree_from_entries<'a>(
@@ -332,6 +402,17 @@ impl Repository {
         if let Some(error) = invalid {
             return Err(error);
         }
+        self.verify_staged(anchors, blobs, || {
+            Self::plan_with_existing(hash, &files, reuse.then_some(anchors))
+        })
+    }
+
+    fn verify_staged(
+        &self,
+        anchors: &RefAnchors,
+        mut blobs: Vec<(usize, ObjectId)>,
+        plan: impl FnOnce() -> Result<TreePlan, Error>,
+    ) -> Result<TreePlan, Error> {
         crate::store::count_work(|w| w.commit_blob_candidates += blobs.len());
         // Large batches already need pack order. Fold duplicates into that
         // sort, retaining the earliest index position for error precedence.
@@ -345,9 +426,7 @@ impl Repository {
             let mut checked = HashSet::with_capacity(blobs.len());
             blobs.retain(|row| checked.insert(row.1));
         }
-        self.check_staged_blobs(anchors, &mut blobs, || {
-            Self::plan_with_existing(hash, &files, reuse.then_some(anchors))
-        })
+        self.check_staged_blobs(anchors, &mut blobs, plan)
     }
 
     /// Group scattered pack lookups by index page. Each lane owns its
@@ -415,18 +494,7 @@ impl Repository {
                 let (result, counts) = worker.join().map_err(|_| {
                     Error::UnsupportedCapability("blob verification worker panicked")
                 })?;
-                crate::store::count_work(|w| {
-                    w.header_lookups += counts.header_lookups;
-                    w.loose_header_probes += counts.loose_header_probes;
-                    w.pack_headers += counts.pack_headers;
-                    w.delta_header_bytes += counts.delta_header_bytes;
-                    w.pack_catalog_opens += counts.pack_catalog_opens;
-                    w.pack_record_reads += counts.pack_record_reads;
-                    w.odb_blob_reads += counts.odb_blob_reads;
-                    w.object_reads += counts.object_reads;
-                    w.pack_verifies += counts.pack_verifies;
-                    w.pack_verify_bytes += counts.pack_verify_bytes;
-                });
+                merge_counts(counts);
                 if let Err((index, error)) = result
                     && first.as_ref().is_none_or(|(i, _)| index < *i)
                 {
@@ -1261,12 +1329,72 @@ impl Repository {
     }
 }
 
+fn merge_counts(counts: crate::store::HotpathCounters) {
+    crate::store::count_work(|w| {
+        w.tree_builds += counts.tree_builds;
+        w.odb_tree_reads += counts.odb_tree_reads;
+        w.header_lookups += counts.header_lookups;
+        w.loose_header_probes += counts.loose_header_probes;
+        w.pack_headers += counts.pack_headers;
+        w.delta_header_bytes += counts.delta_header_bytes;
+        w.pack_catalog_opens += counts.pack_catalog_opens;
+        w.pack_record_reads += counts.pack_record_reads;
+        w.odb_blob_reads += counts.odb_blob_reads;
+        w.object_reads += counts.object_reads;
+        w.pack_verifies += counts.pack_verifies;
+        w.pack_verify_bytes += counts.pack_verify_bytes;
+    });
+}
+
 /// Coalesce positional pack index reads without reordering publication.
 /// Every ID was reconstructed from canonical staged names, modes and IDs.
 #[derive(Default)]
 struct TreeBatch {
+    parallel: bool,
     rows: Vec<(ObjectId, Vec<u8>)>,
     bytes: usize,
+}
+
+type TreeReader = crate::store::odb::ReadSession<std::sync::Arc<crate::store::odb::ObjectDatabase>>;
+
+/// Check in ID order for pack locality. Only loose and missing trees need
+/// to survive into publication, which still follows the original postorder.
+fn tree_checks(
+    session: &mut TreeReader,
+    objects: &Anchor,
+    rows: &[(ObjectId, Vec<u8>)],
+    order: &[usize],
+) -> Result<Vec<usize>, Error> {
+    let mut keep = Vec::new();
+    for &i in order {
+        let id = rows[i].0;
+        if !id.is_empty_tree() {
+            let loose = (super::object::failpoint_active() || session.may_be_loose(id.oid()))
+                && super::object::check_loose_path(objects, &id)?.is_some();
+            if !loose && session.packed_kind(id.oid())? == Some(crate::store::ObjectKind::Tree) {
+                continue;
+            }
+            match session.read_with_origin(id.oid()).map_err(Error::from) {
+                Ok((object, local)) if object.kind == crate::store::ObjectKind::Tree => {
+                    if local {
+                        keep.push(i);
+                    }
+                    continue;
+                }
+                Ok((object, _)) => {
+                    return Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Tree,
+                        actual: object.kind.into(),
+                    });
+                }
+                Err(Error::MissingObject(missing)) if missing == id => {}
+                Err(error) => return Err(error),
+            }
+        }
+        crate::store::count_work(|w| w.tree_builds += 1);
+        keep.push(i);
+    }
+    Ok(keep)
 }
 
 impl TreeBatch {
@@ -1279,36 +1407,48 @@ impl TreeBatch {
         let mut order: Vec<_> = (0..self.rows.len()).collect();
         order.sort_unstable_by_key(|&i| self.rows[i].0);
         let mut keep = vec![false; self.rows.len()];
+        if order.is_empty() {
+            return Ok(());
+        }
+        let objects = anchors.objects()?;
         let mut reader = anchors.reader.borrow_mut();
-        for i in order {
-            let id = self.rows[i].0;
-            if !id.is_empty_tree() {
-                let session = reader.session(&anchors.common, hash)?;
-                let loose = (super::object::failpoint_active() || session.may_be_loose(id.oid()))
-                    && super::object::check_loose_path(anchors.objects()?, &id)?.is_some();
-                if !loose && session.packed_kind(id.oid())? == Some(crate::store::ObjectKind::Tree)
-                {
-                    continue;
-                }
-                // Authenticate loose trees before any write, then verify
-                // and sync them again during batch installation.
-                match reader.read_with_origin(&anchors.common, id) {
-                    Ok((object, local)) if object.kind == crate::store::ObjectKind::Tree => {
-                        keep[i] = local;
-                        continue;
-                    }
-                    Ok((object, _)) => {
-                        return Err(Error::UnexpectedKind {
-                            expected: ObjectKind::Tree,
-                            actual: object.kind.into(),
-                        });
-                    }
-                    Err(Error::MissingObject(missing)) if missing == id => {}
-                    Err(error) => return Err(error),
-                }
+        let session = reader.session(&anchors.common, hash)?;
+        let rows = &self.rows;
+        let lanes = if !self.parallel || order.len() < 512 || super::object::failpoint_active() {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(order.len().div_ceil(256).min(6)))
+        };
+        if lanes == 1 {
+            for pos in tree_checks(session, objects, rows, &order)? {
+                keep[pos] = true;
             }
-            crate::store::count_work(|w| w.tree_builds += 1);
-            keep[i] = true;
+        } else {
+            let io = crate::fsx::current_io_scope();
+            std::thread::scope(|scope| {
+                let mut workers = Vec::new();
+                for chunk in order.chunks(order.len().div_ceil(lanes)) {
+                    let io = io.clone();
+                    let db = session.shared_database();
+                    workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let _guard = crate::fsx::enter_io_scope(io);
+                        let mut lane = TreeReader::for_writes(db);
+                        let result = tree_checks(&mut lane, objects, rows, chunk);
+                        (result, crate::store::hotpath_counters())
+                    })?);
+                }
+                for worker in workers {
+                    let (result, counts) = worker.join().map_err(|_| {
+                        Error::UnsupportedCapability("tree verification worker panicked")
+                    })?;
+                    merge_counts(counts);
+                    for pos in result? {
+                        keep[pos] = true;
+                    }
+                }
+                Ok::<_, Error>(())
+            })?;
         }
         plan.objects.extend(
             self.rows
