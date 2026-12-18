@@ -172,6 +172,16 @@ impl<'a> CacheTree<'a> {
         entries: impl Iterator<Item = crate::store::index::EntryRef<'a>>,
         hash: HashKind,
     ) -> Result<Self, Error> {
+        Self::visit_rows(entries, hash, |_, _, _| Ok(()))
+    }
+
+    /// Stream the independently derived identities and their stage-zero
+    /// ranges in postorder. Never infer a range from an untrusted TREE count.
+    pub(crate) fn visit_rows(
+        entries: impl Iterator<Item = crate::store::index::EntryRef<'a>>,
+        hash: HashKind,
+        mut visit: impl FnMut(std::ops::Range<usize>, ObjectId, Vec<u8>) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         struct Level<'a> {
             path: &'a [u8],
             node: usize,
@@ -185,6 +195,7 @@ impl<'a> CacheTree<'a> {
             hash: HashKind,
             nodes: &mut [Node<'a>],
             next: usize,
+            visit: &mut impl FnMut(std::ops::Range<usize>, ObjectId, Vec<u8>) -> Result<(), Error>,
         ) -> Result<(), Error> {
             let Some(level) = stack.pop() else {
                 return Ok(());
@@ -193,6 +204,9 @@ impl<'a> CacheTree<'a> {
                 .valid
                 .then(|| crate::write::hash_object(hash, ObjectKind::Tree, &level.data))
                 .transpose()?;
+            if let Some(id) = id {
+                visit(level.start..end, id, level.data)?;
+            }
             if let Some(node) = nodes.get_mut(level.node) {
                 node.valid = id.map(|id| (end - level.start, id));
                 node.end = next;
@@ -241,7 +255,7 @@ impl<'a> CacheTree<'a> {
                 && !(directory.starts_with(open) && directory.get(open.len()) == Some(&b'/'))
             {
                 let next = nodes.len();
-                close(&mut stack, position, hash, &mut nodes, next)?;
+                close(&mut stack, position, hash, &mut nodes, next, &mut visit)?;
             }
             let open = stack.last().map_or(0, |level| level.path.len());
             if directory.len() > open {
@@ -286,7 +300,7 @@ impl<'a> CacheTree<'a> {
         }
         while !stack.is_empty() {
             let next = nodes.len();
-            close(&mut stack, count, hash, &mut nodes, next)?;
+            close(&mut stack, count, hash, &mut nodes, next, &mut visit)?;
         }
         Ok(Self { nodes })
     }

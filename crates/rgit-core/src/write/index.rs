@@ -21,6 +21,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 mod large;
+mod slab;
+use crate::store::index::{EntryRef, IndexView};
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -368,6 +370,7 @@ struct Tracked {
 /// conflicts and commit -a's additional parent paths need a merged table.
 enum TrackedIndex<'a> {
     Direct(&'a [StoredEntry]),
+    Slab(&'a IndexView),
     Merged(Vec<(&'a [u8], Tracked)>),
 }
 
@@ -395,6 +398,7 @@ impl<'a> TrackedIndex<'a> {
     fn len(&self) -> usize {
         match self {
             Self::Direct(rows) => rows.len(),
+            Self::Slab(view) => view.len(),
             Self::Merged(rows) => rows.len(),
         }
     }
@@ -408,12 +412,35 @@ impl<'a> TrackedIndex<'a> {
                     conflicted: false,
                 },
             ),
+            Self::Slab(view) => (
+                view.path(i),
+                Tracked {
+                    stage0: Some(i),
+                    conflicted: false,
+                },
+            ),
             Self::Merged(rows) => rows[i],
         }
     }
 
+    fn entry(&self, state: &'a IndexState, position: usize) -> Option<EntryRef<'a>> {
+        match self {
+            Self::Slab(view) => view.get(position),
+            _ => state.entries.get(position).map(stat_row),
+        }
+    }
+
+    fn rows(&self, state: &'a IndexState) -> impl Iterator<Item = EntryRef<'a>> + '_ {
+        let len = match self {
+            Self::Slab(view) => view.len(),
+            _ => state.entries.len(),
+        };
+        (0..len).filter_map(move |position| self.entry(state, position))
+    }
+
     fn starting_at(&self, path: &[u8]) -> impl ExactSizeIterator<Item = (&'a [u8], Tracked)> + '_ {
         let start = match self {
+            Self::Slab(view) => view.lower_bound(path),
             Self::Direct(rows) => rows.partition_point(|row| row.path.as_slice() < path),
             Self::Merged(rows) => rows.partition_point(|row| row.0 < path),
         };
@@ -454,11 +481,21 @@ enum Change {
     Remove,
 }
 
+/// An ordinary add borrows its rows directly from the validated view.
+/// Other operations own the rows and retain the original bytes separately.
+struct AddIndex {
+    state: IndexState,
+    slab: Option<IndexView>,
+    snapshot: Option<Vec<u8>>,
+    policy_uses_snapshot: bool,
+}
+
 /// Everything decided in preflight, ready to publish.
 pub(super) struct Prepared {
     pub(super) snapshot: Option<Vec<u8>>,
     policy_uses_snapshot: bool,
     dirty_rows: Option<Vec<usize>>,
+    slab_image: Option<AddImage>,
     pub(super) state: IndexState,
     /// Blobs to make durable before the index names them.
     pub(super) blobs: Vec<StagedBlob>,
@@ -740,11 +777,20 @@ impl Repository {
             return Ok(None);
         };
         let hash = prepared.state.hash;
-        let snapshot_digest = prepared
-            .snapshot
-            .as_ref()
-            .map(|bytes| crate::inspection::hash_bytes(hash, bytes).map(ObjectId::oid))
-            .transpose()?;
+        // The view already authenticated the index trailer. Use that ID
+        // for the plan, retaining the full locked byte comparison even when
+        // the trailer was omitted and a digest must be computed here.
+        let snapshot_digest = match &prepared.snapshot {
+            Some(bytes) => {
+                let (_, stored) = rgit_kernel::index::split_checksum(bytes, hash)?;
+                Some(if stored.as_bytes().iter().all(|&byte| byte == 0) {
+                    crate::inspection::hash_bytes(hash, bytes)?.oid()
+                } else {
+                    stored
+                })
+            }
+            None => None,
+        };
         let mut actions = Vec::new();
         let mut paths = BTreeMap::new();
         for blob in &prepared.blobs {
@@ -771,6 +817,10 @@ impl Repository {
                 Effect::Preflight => {
                     if prepared.changed {
                         use crate::index_ext::policy::{self, IndexPolicy};
+                        if let Some(image) = prepared.slab_image.take() {
+                            contents = Some(image);
+                            continue;
+                        }
                         let policy = IndexPolicy::read(&self.inner)?;
                         let snapshot = prepared.snapshot.as_deref();
                         let edits = if !prepared.policy_uses_snapshot && policy.keeps_plain_image()
@@ -915,19 +965,42 @@ impl Repository {
     /// intermediate kernel entry for each path. Split/sparse indexes still
     /// require the full reader. Only link and UNTR need the prior image in
     /// index extension policy. The CAS always retains the complete image.
-    fn add_index(&self, git: &Anchor) -> Result<(IndexState, Option<Vec<u8>>, bool), Error> {
+    fn add_index(&self, git: &Anchor, compact: bool) -> Result<AddIndex, Error> {
         use crate::store::index::{Decoded, IndexView};
         let Some((bytes, modified)) = read_index_bytes(git)? else {
-            return Ok((self.decode_read_index(None)?, None, false));
+            return Ok(AddIndex {
+                state: self.decode_read_index(None)?,
+                snapshot: None,
+                slab: None,
+                policy_uses_snapshot: false,
+            });
         };
         let hash = self.object_hash();
         let view = match IndexView::read(bytes, hash, modified)? {
             Decoded::Sparse(bytes) => {
-                return Ok((self.decode_index(&bytes, modified)?, Some(bytes), true));
+                return Ok(AddIndex {
+                    state: self.decode_index(&bytes, modified)?,
+                    snapshot: Some(bytes),
+                    slab: None,
+                    policy_uses_snapshot: true,
+                });
             }
             Decoded::View(view) => view,
         };
-        let entries = view.iter().map(|row| row.to_stored()).collect::<Vec<_>>();
+        let extensions = crate::index_ext::extensions(view.extension_bytes())?;
+        let untracked = extensions.iter().any(|(tag, _)| tag == b"UNTR");
+        let borrowed = compact
+            && !untracked
+            && !extensions.iter().any(|(tag, _)| tag == b"REUC")
+            && view.image().starts_with(b"DIRC\0\0\0\x02")
+            && self.index_write_version(Some(view.image()))? == 2
+            && (0..view.len()).all(|i| view.plain(i))
+            && crate::index_ext::policy::IndexPolicy::read(&self.inner)?.keeps_plain_image();
+        let entries = if borrowed {
+            Vec::new()
+        } else {
+            view.iter().map(|row| row.to_stored()).collect::<Vec<_>>()
+        };
         let state = IndexState {
             hash,
             modified,
@@ -944,10 +1017,17 @@ impl Repository {
                 .map_or_else(Vec::new, |tree| tree.valid_ids()),
             entries,
         };
-        let untracked = crate::index_ext::extensions(view.extension_bytes())?
-            .iter()
-            .any(|(tag, _)| tag == b"UNTR");
-        Ok((state, Some(view.into_image()), untracked))
+        let (slab, snapshot) = if borrowed {
+            (Some(view), None)
+        } else {
+            (None, Some(view.into_image()))
+        };
+        Ok(AddIndex {
+            state,
+            slab,
+            snapshot,
+            policy_uses_snapshot: untracked,
+        })
     }
 
     fn prepare_add(
@@ -962,14 +1042,26 @@ impl Repository {
         let wt = anchors.worktree;
         // Decode exactly the bytes read through the Git directory anchor;
         // the index is never opened by path (a FIFO swapped in cannot block).
-        let (mut state, snapshot, policy_uses_snapshot) = self.add_index(anchors.git)?;
-        state.version = self.index_write_version(snapshot.as_deref())?;
+        let AddIndex {
+            mut state,
+            snapshot,
+            slab,
+            policy_uses_snapshot,
+        } = self.add_index(anchors.git, !config.tracked_only && !config.intent_to_add)?;
+        state.version = self.index_write_version(
+            snapshot
+                .as_deref()
+                .or_else(|| slab.as_ref().map(IndexView::image)),
+        )?;
         // Like C Git, info/ is read from the common directory only. A
         // symlinked or special info/ is refused rather than read through
         // (or silently treated as absent).
         let (info_exclude, info_attributes) = read_info_metadata(anchors.common)?;
 
-        let tracked = TrackedIndex::new(&state.entries, selection.parent);
+        let tracked = match &slab {
+            Some(view) => TrackedIndex::Slab(view),
+            None => TrackedIndex::new(&state.entries, selection.parent),
+        };
         // Snapshot every metadata file a lookup can consult before use.
         let mut metadata = MetadataSnapshot::new(config.ignorecase, info_exclude, info_attributes);
         for path in pathspecs {
@@ -977,7 +1069,11 @@ impl Repository {
                 if tracked
                     .get(ancestor)
                     .and_then(|slot| slot.stage0)
-                    .is_some_and(|i| state.entries[i].mode == crate::submodule::GITLINK)
+                    .is_some_and(|i| {
+                        tracked
+                            .entry(&state, i)
+                            .is_some_and(|entry| entry.mode == crate::submodule::GITLINK)
+                    })
                 {
                     return Err(refuse(AddRefusal::InsideSubmodule(
                         path.clone(),
@@ -994,7 +1090,7 @@ impl Repository {
             config.symlinks,
         )?;
         #[cfg(target_os = "macos")]
-        let mut preloaded = (state.entries.len() >= PARALLEL_ADD_THRESHOLD
+        let mut preloaded = (tracked.len() >= PARALLEL_ADD_THRESHOLD
             && matches!(pathspecs, [root] if root.is_empty())
             && !config.tracked_only
             && !super::object::failpoint_active()
@@ -1003,6 +1099,14 @@ impl Repository {
             && !config.resolved
             && config.chmod.is_none())
         .then(|| crate::status::apfs::Inspection::new(self, wt, anchors.git, state.modified));
+        #[cfg(target_os = "macos")]
+        let clean = if preloaded.is_some() && slab.is_some() {
+            (0..tracked.len())
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let listings = metadata.prescan(
             wt,
             pathspecs,
@@ -1010,7 +1114,11 @@ impl Repository {
             config.tracked_only,
             need_ignore,
             #[cfg(target_os = "macos")]
-            preloaded.as_mut(),
+            preloaded.as_mut().map(|inspection| StageScan {
+                inspection,
+                policy: &stat_policy,
+                clean: &clean,
+            }),
         )?;
 
         // Expand pathspecs into tracked paths to refresh and new paths.
@@ -1054,13 +1162,34 @@ impl Repository {
         }
 
         let mut reader = super::object::WriteReader::default();
-        for entry in &state.entries {
+        // Only directories in the metadata snapshot can contribute an
+        // indexed attribute fallback. Avoid scanning unrelated rows for
+        // literal pathspecs and keep index order for error reporting.
+        let mut attributes: Vec<_> = if metadata.scanned.len() < tracked.len() / 8 {
+            metadata
+                .scanned
+                .iter()
+                .filter_map(|dir| {
+                    let slot = tracked.get(&join(dir, b".gitattributes"))?;
+                    tracked.entry(&state, slot.stage0?)
+                })
+                .collect()
+        } else {
+            tracked
+                .rows(&state)
+                .filter(|entry| {
+                    let (dir, name) = split_parent_leaf(entry.path);
+                    name == b".gitattributes" && metadata.scanned.contains(dir)
+                })
+                .collect()
+        };
+        attributes.sort_unstable_by_key(|entry| entry.path);
+        for entry in attributes {
             if entry.stage == 0
                 && !entry.intent_to_add
                 && entry.mode & 0o170000 == 0o100000
-                && entry.path.rsplit(|&byte| byte == b'/').next() == Some(b".gitattributes")
-                && metadata.bytes(&entry.path).is_none()
-                && crate::status::tracked_parents(wt, &entry.path, |_| Ok(()))?
+                && metadata.bytes(entry.path).is_none()
+                && crate::status::tracked_parents(wt, entry.path, |_| Ok(()))?
             {
                 let object = reader.read(anchors.common, entry.id)?;
                 if object.kind != rgit_kernel::oid::ObjectKind::Blob {
@@ -1071,7 +1200,7 @@ impl Repository {
                 if object.data.len() as u64 > METADATA_LIMIT {
                     return Err(Error::UnsupportedCapability("oversized indexed attributes"));
                 }
-                metadata.insert(entry.path.clone(), object.data);
+                metadata.insert(entry.path.to_vec(), object.data);
             }
         }
 
@@ -1111,6 +1240,8 @@ impl Repository {
             stat_policy,
             #[cfg(target_os = "macos")]
             apfs_guard: std::sync::RwLock::new(preloaded),
+            #[cfg(target_os = "macos")]
+            clean: &clean,
         };
         let failpoint_active = super::object::failpoint_active();
         let allow_parallel = candidates.len() >= PARALLEL_ADD_THRESHOLD
@@ -1120,7 +1251,7 @@ impl Repository {
         let workers = if allow_parallel {
             std::thread::available_parallelism()
                 .map_or(1, std::num::NonZeroUsize::get)
-                .min(if candidates.len() >= 8192 && state.entries.len() >= 8192 {
+                .min(if candidates.len() >= 8192 && tracked.len() >= 8192 {
                     12
                 } else {
                     PARALLEL_ADD_MAX_WORKERS
@@ -1143,15 +1274,14 @@ impl Repository {
             let mut inspection =
                 crate::status::apfs::Inspection::new(self, wt, anchors.git, state.modified);
             inspection.preload(
-                state
-                    .entries
-                    .iter()
+                tracked
+                    .rows(&state)
                     .filter(|entry| {
-                        verify_ctx.stat_policy.candidate(&stat_row(entry))
+                        verify_ctx.stat_policy.candidate(entry)
                             && (matches!(pathspecs, [root] if root.is_empty())
-                                || selected.binary_search(&entry.path.as_slice()).is_ok())
+                                || selected.binary_search(&entry.path).is_ok())
                     })
-                    .map(|entry| split_parent_leaf(&entry.path).0),
+                    .map(|entry| split_parent_leaf(entry.path).0),
                 stat_workers,
             );
             *verify_ctx
@@ -1270,21 +1400,18 @@ impl Repository {
                 let Some(slot) = tracked.get(victim.as_slice()) else {
                     continue;
                 };
-                check_replaceable(&state, &victim, slot, config.resolve_conflicts)?;
+                check_replaceable(&tracked, &state, &victim, slot, config.resolve_conflicts)?;
                 changes.entry(victim).or_insert(Change::Remove);
             }
         }
 
         // Classify and drop no-op restages.
         changes.retain(|path, change| {
-            let existing = tracked
-                .get(path.as_slice())
+            let slot = tracked.get(path.as_slice());
+            let existing = slot
                 .and_then(|slot| slot.stage0)
-                .map(|position| &state.entries[position]);
-            if tracked
-                .get(path.as_slice())
-                .is_some_and(|slot| slot.conflicted)
-            {
+                .and_then(|position| tracked.entry(&state, position));
+            if slot.is_some_and(|slot| slot.conflicted) {
                 match change {
                     Change::Remove => outcome.removed.push(path.clone()),
                     Change::Stage { .. } => outcome.staged.push(path.clone()),
@@ -1322,7 +1449,16 @@ impl Repository {
                 let version = bytes.get(7).copied();
                 version != Some(state.version) && (version == Some(4) || state.version != 2)
             });
-        let dirty_rows = if changed {
+        let mut slab_image = None;
+        let snapshot = if let Some(view) = slab {
+            if changed {
+                slab_image = Some(slab::encode(&view, &state, &changes)?);
+            }
+            Some(view.into_image())
+        } else {
+            snapshot
+        };
+        let dirty_rows = if changed && slab_image.is_none() {
             apply_changes(
                 &mut state,
                 &changes,
@@ -1371,6 +1507,7 @@ impl Repository {
             snapshot,
             policy_uses_snapshot,
             dirty_rows,
+            slab_image,
             state,
             blobs,
             outcome,
@@ -1455,6 +1592,7 @@ struct AddAnchors<'a> {
 }
 
 fn check_replaceable(
+    tracked: &TrackedIndex<'_>,
     state: &IndexState,
     path: &[u8],
     slot: Tracked,
@@ -1464,7 +1602,9 @@ fn check_replaceable(
         return Err(Error::UnmergedIndex);
     }
     if let Some(position) = slot.stage0 {
-        let entry = &state.entries[position];
+        let entry = tracked
+            .entry(state, position)
+            .ok_or(Error::Injected("missing tracked entry"))?;
         if entry.skip_worktree {
             return Err(refuse(AddRefusal::SkipWorktree(path.to_vec())));
         }
@@ -1540,33 +1680,55 @@ fn plain_index_edits(state: &IndexState, snapshot: &[u8], dirty: &[usize]) -> Op
         return None;
     }
     crate::store::count_work(|w| w.add_encoded_rows += rows.len());
-    let mut tail = add_tree_extension(state).ok()?;
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    for (pos, bytes) in &rows {
-        chunks.push(&snapshot[start..*pos]);
-        chunks.push(bytes.as_slice());
-        start = pos + bytes.len();
-    }
-    chunks.push(&snapshot[start..offset]);
-    chunks.push(&tail);
-    let checksum = crate::inspection::hash_chunks(state.hash, &chunks).ok()?;
-    tail.extend_from_slice(checksum.as_slice());
-    Some(IndexEdits {
+    IndexEdits::checksummed(
+        state.hash,
+        snapshot,
         rows,
-        end: offset,
-        tail,
-    })
+        offset,
+        add_tree_extension(state).ok()?,
+    )
+    .ok()
+}
+
+impl IndexEdits {
+    fn checksummed(
+        hash: crate::HashKind,
+        snapshot: &[u8],
+        rows: Vec<(usize, Vec<u8>)>,
+        offset: usize,
+        mut tail: Vec<u8>,
+    ) -> Result<Self, Error> {
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        for (pos, bytes) in &rows {
+            chunks.push(&snapshot[start..*pos]);
+            chunks.push(bytes.as_slice());
+            start = pos + bytes.len();
+        }
+        chunks.push(&snapshot[start..offset]);
+        chunks.push(&tail);
+        let checksum = crate::inspection::hash_chunks(hash, &chunks)?;
+        tail.extend_from_slice(checksum.as_slice());
+        Ok(IndexEdits {
+            rows,
+            end: offset,
+            tail,
+        })
+    }
 }
 
 fn add_tree_extension(state: &IndexState) -> Result<Vec<u8>, Error> {
+    tree_extension(state, state.entries.iter().map(stat_row))
+}
+
+fn tree_extension<'a>(
+    state: &IndexState,
+    entries: impl Iterator<Item = EntryRef<'a>>,
+) -> Result<Vec<u8>, Error> {
     let mut image = Vec::new();
     if !state.cache_tree.is_empty() {
-        let tree = crate::status::cache_tree::CacheTree::retained(
-            state.entries.iter().map(stat_row),
-            &state.cache_tree,
-            state.hash,
-        )?;
+        let tree =
+            crate::status::cache_tree::CacheTree::retained(entries, &state.cache_tree, state.hash)?;
         let length = u32::try_from(tree.len())
             .map_err(|_| Error::UnsupportedCapability("cache-tree size"))?;
         image.extend_from_slice(b"TREE");
@@ -1828,14 +1990,14 @@ fn check_spelling(
         }
     }
     let mut folded = Vec::new();
-    for entry in &state.entries {
-        if matches!(changes.get(&entry.path), Some(Change::Remove)) {
+    for entry in tracked.rows(state) {
+        if matches!(changes.get(entry.path), Some(Change::Remove)) {
             continue;
         }
         folded.clear();
-        folded.extend_from_slice(&entry.path);
+        folded.extend_from_slice(entry.path);
         folded.make_ascii_lowercase();
-        for end in prefixes(&entry.path) {
+        for end in prefixes(entry.path) {
             if let Some(&(spelling, position)) = requested.get(&folded[..end])
                 && spelling != &entry.path[..end]
             {
@@ -1864,6 +2026,8 @@ struct VerifyContext<'a> {
     stat_policy: crate::status::StatPolicy,
     #[cfg(target_os = "macos")]
     apfs_guard: std::sync::RwLock<Option<crate::status::apfs::Inspection<'a>>>,
+    #[cfg(target_os = "macos")]
+    clean: &'a [std::sync::atomic::AtomicBool],
 }
 
 #[derive(Default)]
@@ -2155,8 +2319,9 @@ fn verify_candidates_chunk(
         if config.intent_to_add && is_tracked {
             continue;
         }
-        let slot = if let TrackedIndex::Direct(rows) = ctx.tracked
-            && rows.get(next_row).is_some_and(|entry| entry.path == path)
+        let slot = if !matches!(ctx.tracked, TrackedIndex::Merged(_))
+            && next_row < ctx.tracked.len()
+            && ctx.tracked.at(next_row).0 == path
         {
             Some(ctx.tracked.at(next_row).1)
         } else {
@@ -2165,7 +2330,7 @@ fn verify_candidates_chunk(
         next_row = slot.and_then(|s| s.stage0).map_or(0, |i| i + 1);
         let existing_entry = slot
             .and_then(|s| s.stage0)
-            .map(|position| &ctx.state.entries[position]);
+            .and_then(|position| ctx.tracked.entry(ctx.state, position));
         let conflicted = slot.is_some_and(|s| s.conflicted);
         let gitlink = existing_entry.is_some_and(|entry| entry.mode == crate::submodule::GITLINK);
         if gitlink {
@@ -2190,7 +2355,7 @@ fn verify_candidates_chunk(
                 && !config.renormalize
                 && !config.resolved
                 && config.chmod.is_none()
-                && ctx.stat_policy.candidate(&stat_row(entry))
+                && ctx.stat_policy.candidate(entry)
         });
         // For a positive APFS generation the same bulk row supplies every
         // field of the regular-file stat comparison. Keep attribute and
@@ -2199,14 +2364,18 @@ fn verify_candidates_chunk(
         #[cfg(target_os = "macos")]
         if let Some(entry) = candidate
             && matches!(entry.mode, 0o100644 | 0o100755)
-            && ctx
-                .apfs_guard
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .is_some_and(|apfs| {
-                    apfs.guarded_match(&ctx.stat_policy, &stat_row(entry), false) == Some(true)
-                })
+            && (slot
+                .and_then(|s| s.stage0)
+                .and_then(|pos| ctx.clean.get(pos))
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                || ctx
+                    .apfs_guard
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|apfs| {
+                        apfs.guarded_match(&ctx.stat_policy, &entry, false) == Some(true)
+                    }))
         {
             let attrs = ctx.metadata.attributes(path)?;
             if ctx.no_drivers || !attrs.contains_key(b"filter".as_slice()) {
@@ -2321,7 +2490,7 @@ fn verify_candidates_chunk(
 
         if let Some(entry) = candidate
             && !has_filter
-            && ctx.stat_policy.unchanged(&stat_row(entry), &before)
+            && ctx.stat_policy.unchanged(&entry, &before)
         {
             #[cfg(target_os = "macos")]
             let stat_safe = {
@@ -2335,7 +2504,7 @@ fn verify_candidates_chunk(
                         ctx.state.modified,
                     )
                 });
-                let row = stat_row(entry);
+                let row = entry;
                 apfs.unchanged(row, config.filemode) || apfs.permits_stat_match(row)
             };
             #[cfg(not(target_os = "macos"))]
@@ -2762,6 +2931,13 @@ impl TrackedPathBloom {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct StageScan<'a, 'w> {
+    inspection: &'a mut crate::status::apfs::Inspection<'w>,
+    policy: &'a crate::status::StatPolicy,
+    clean: &'a [std::sync::atomic::AtomicBool],
+}
+
 type Listings = HashMap<Vec<u8>, Vec<(Vec<u8>, Kind)>>;
 
 struct Expander<'a, 'paths> {
@@ -2858,7 +3034,13 @@ impl Expander<'_, '_> {
             if self.config.resolved && !slot.conflicted {
                 continue;
             }
-            check_replaceable(self.state, path, slot, self.config.resolve_conflicts)?;
+            check_replaceable(
+                self.tracked,
+                self.state,
+                path,
+                slot,
+                self.config.resolve_conflicts,
+            )?;
             self.selected.push(path);
         }
 
@@ -2898,7 +3080,11 @@ impl Expander<'_, '_> {
                 .tracked
                 .get(spec)
                 .and_then(|slot| slot.stage0)
-                .is_some_and(|i| self.state.entries[i].mode == crate::submodule::GITLINK)
+                .is_some_and(|i| {
+                    self.tracked
+                        .entry(self.state, i)
+                        .is_some_and(|entry| entry.mode == crate::submodule::GITLINK)
+                })
         {
             return Ok(());
         }
@@ -2982,7 +3168,10 @@ impl Expander<'_, '_> {
             }
             if let Some(slot) = self.tracked.get(prefix.as_slice())
                 && let Some(position) = slot.stage0
-                && self.state.entries[position].mode == 0o160000
+                && self
+                    .tracked
+                    .entry(self.state, position)
+                    .is_some_and(|entry| entry.mode == 0o160000)
             {
                 return Err(refuse(AddRefusal::InsideSubmodule(spec.to_vec(), prefix)));
             }
@@ -3070,7 +3259,10 @@ impl Expander<'_, '_> {
                         }
                         if let Some(slot) = self.tracked_get(&path)
                             && let Some(position) = slot.stage0
-                            && self.state.entries[position].mode == 0o160000
+                            && self
+                                .tracked
+                                .entry(self.state, position)
+                                .is_some_and(|entry| entry.mode == 0o160000)
                         {
                             // Never descend into a gitlink.
                             continue;
@@ -3612,7 +3804,7 @@ impl MetadataSnapshot {
         tracked: &TrackedIndex<'_>,
         tracked_only: bool,
         need_ignore: bool,
-        #[cfg(target_os = "macos")] inspection: Option<&mut crate::status::apfs::Inspection<'_>>,
+        #[cfg(target_os = "macos")] inspection: Option<StageScan<'_, '_>>,
     ) -> Result<Listings, Error> {
         let mut dirs = WorktreeDirs::new(wt);
         let mut checked: HashMap<Vec<u8>, bool> = HashMap::new();
@@ -3636,7 +3828,11 @@ impl MetadataSnapshot {
             let io = crate::fsx::current_io_scope();
             let snapshot = std::sync::Mutex::new(&mut *self);
             #[cfg(target_os = "macos")]
-            let inspection = inspection.map(std::sync::Mutex::new);
+            let (compact, inspection) = match inspection {
+                Some(scan) if !scan.clean.is_empty() => (Some(scan), None),
+                Some(scan) => (None, Some(std::sync::Mutex::new(scan.inspection))),
+                None => (None, None),
+            };
             let scanned = AtomicUsize::new(0);
             let scan = |dirs: &mut WorktreeDirs<'_>, directory: &[u8]| {
                 let handle = dirs.get_held(directory)?;
@@ -3650,14 +3846,57 @@ impl MetadataSnapshot {
                 // Only a complete listing replaces read_dir_types. The same
                 // observations still pass the live generation and stat gates.
                 #[cfg(target_os = "macos")]
-                let entries = if let Some(inspection) = &inspection
-                    && let Some((entries, batch)) = crate::status::apfs::cached_listing(&handle)
-                {
-                    inspection
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remember(directory, batch);
-                    entries
+                let entries = if (inspection.is_some() || compact.is_some())
+                    && let Some((entries, batch)) = if directory.is_empty() {
+                        crate::status::apfs::cached_listing(&handle)
+                    } else {
+                        // The prescan visits each subdirectory exactly once.
+                        // Its descriptor has only been used for relative opens.
+                        crate::status::apfs::listing(&handle)
+                    } {
+                    if let Some(inspection) = &inspection {
+                        inspection
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remember(directory, batch);
+                        entries
+                    } else if let Some(scan) = &compact
+                        && let TrackedIndex::Slab(view) = tracked
+                    {
+                        let mut path = directory.to_vec();
+                        if !path.is_empty() {
+                            path.push(b'/');
+                        }
+                        let prefix = path.len();
+                        // Classify tracked names while we still have the
+                        // directory batch. Keep metadata leaves for the
+                        // shared preflight, and collect new names as usual.
+                        let mut entries = entries;
+                        let observed = entries.len();
+                        entries.retain(|(name, kind)| {
+                            if !matches!(kind, Kind::File { .. }) {
+                                return true;
+                            }
+                            path.truncate(prefix);
+                            path.extend_from_slice(name);
+                            let pos = view.lower_bound(&path);
+                            let Some(entry) = view.get(pos).filter(|row| row.path == path) else {
+                                return true;
+                            };
+                            if scan
+                                .inspection
+                                .stage_match(scan.policy, &entry, &batch, name)
+                            {
+                                scan.clean[pos].store(true, Ordering::Relaxed);
+                            }
+                            name.eq_ignore_ascii_case(b".gitignore")
+                                || name.eq_ignore_ascii_case(b".gitattributes")
+                        });
+                        scanned.fetch_add(observed - entries.len(), Ordering::Relaxed);
+                        entries
+                    } else {
+                        entries
+                    }
                 } else {
                     handle.read_dir_types(b"")?
                 };

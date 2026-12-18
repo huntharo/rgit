@@ -150,6 +150,29 @@ it checks affected paths against the fetched tree. Unrelated attribute
 rules do not require running a driver.
 A projected file requiring unsupported conversion still blocks checkout.
 
+### Narrow staging and cached commits (PWR-918)
+
+Ordinary add can borrow plain stage-zero v2 records from the validated
+index, including their native path bytes. It merges sorted edits with the
+original records, clears racy sizes and rebuilds the extension area. Small
+equal-width changes reuse the input allocation after byte comparison under
+the lock. A change in record length or a large batch uses a sequential
+output buffer. Split, sparse and extended entries, resolve-undo records,
+untracked-cache policy and commit path projections retain owned decoding.
+
+On APFS a full scan can retain one stat-match flag per index position
+instead of retaining every directory's file metadata. Exact path lookup,
+generation, baseline eligibility, stat, attributes and filters still gate
+reuse. A missing observation falls back to anchored inspection.
+
+For an ordinary commit with a parent and a cache tree, rgit independently
+derives tree IDs and row ranges from the staged paths, modes and IDs.
+A matching cached tree available from packed storage covers its leaves.
+An invalid or absent tree still needs planning. Loose trees still pass
+through authentication and sync, including descendants of reused trees.
+Unmerged, intent-to-add and gitlink refusals, partial commits and active
+failpoints retain the general planner.
+
 ### Index reuse during add and commit (PWR-858)
 
 For a stage-zero index, `add` looks up paths in index order. A narrow
@@ -165,8 +188,8 @@ chunks below the configured packing threshold. This leaves the choice
 of loose or packed storage unchanged.
 
 For large batches, `commit` groups duplicate staged IDs during pack ordering
-and keeps the first index position for error reporting. It still checks each
-distinct blob and reconstructs tree IDs from staged entries.
+and keeps the first index position for error reporting. It checks each distinct
+blob outside reused subtrees and reconstructs tree IDs from staged entries.
 
 ### Commit in repositories with loose history (PWR-881)
 
@@ -207,8 +230,8 @@ uncached rows from the verified pack or the receiver.
 
 When the index has a cache tree, `add` keeps directory IDs it can reproduce
 from the updated entries. A changed directory can have an invalid parent
-and valid children. `commit` still checks each distinct staged blob header
-and derives tree IDs from the staged entries before publishing objects.
+and valid children. Without cache-tree reuse, `commit` checks each distinct
+staged blob header before publishing objects.
 
 A local push may select a delta without its original packed base. Private
 staging can write the first selected object in full and reuse subsequent

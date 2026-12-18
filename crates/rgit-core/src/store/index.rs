@@ -518,6 +518,17 @@ impl IndexView {
         Ok(view)
     }
 
+    pub(crate) fn image(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// End of the last row doubles as the insertion point at EOF.
+    pub(crate) fn record_offset(&self, position: usize) -> usize {
+        self.rows
+            .get(position)
+            .map_or(self.extensions.0, |row| row.record as usize)
+    }
+
     /// Return the original, checksummed image for byte-for-byte write CAS.
     pub(crate) fn into_image(self) -> Vec<u8> {
         self.data

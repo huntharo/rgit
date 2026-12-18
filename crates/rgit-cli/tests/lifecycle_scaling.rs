@@ -331,6 +331,8 @@ fn incremental_work(dirs: usize) -> Result<BTreeMap<String, HotpathCounters>> {
     };
     fs::write(root.join("d0/f0"), "ours\n")?;
     run(root, &["add", "-A", "-f"]);
+    // Exercise the complete header oracle even when add retained sibling IDs.
+    crate::support::uncached_index(root)?;
     run(root, &["commit", "-m", "ours"]);
     run(root, &["push", url, "HEAD:refs/heads/next"]);
     git(remote.path(), &["fsck", "--strict"])?;
