@@ -128,3 +128,42 @@ fn compacted_origins_conserve_lines_and_order() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn frequent_separator_inside_a_rewrite() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let mut seed = 917u64;
+        let mut files = Vec::new();
+        for n in [16, 32, 64] {
+            for width in [3, 4, 8] {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let separator = if seed >> 63 == 0 { "\n" } else { "x\n" };
+                let version = |word: &str| {
+                    let run = word.repeat(width);
+                    format!(
+                        "{run}{separator}{run}{}",
+                        format!("s\n{separator}").repeat(n)
+                    )
+                };
+                files.push((version("a\n"), version("b\n")));
+            }
+        }
+        let dir = history(hash, &files)?;
+        for i in 0..files.len() {
+            for mode in ["--minimal", "--diff-algorithm=myers"] {
+                same(
+                    dir.path(),
+                    &[
+                        "blame",
+                        mode,
+                        "--line-porcelain",
+                        "HEAD",
+                        "--",
+                        &i.to_string(),
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}

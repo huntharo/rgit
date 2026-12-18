@@ -296,7 +296,7 @@ fn rev_list_count_uses_dense_bitset_walk_with_zero_odb_commit_reads() -> Result 
             );
         }
 
-        // Uncovered tip falls back cleanly (`Ok(None)`) and `rev_list` matches C Git.
+        // An uncovered tip uses the object reader up to the graph boundary.
         fs::write(root.join("f.txt"), "uncovered tip\n")?;
         git_with_ts(root, &["commit", "-qam", "uncovered"], ts)?;
         let expected_uncovered: usize =
@@ -310,7 +310,7 @@ fn rev_list_count_uses_dense_bitset_walk_with_zero_odb_commit_reads() -> Result 
                 &RevListOptions::default(),
                 GraphLimits::default(),
             )?,
-            None
+            Some(expected_uncovered)
         );
         assert_eq!(
             repo2

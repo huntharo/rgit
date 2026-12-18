@@ -59,10 +59,21 @@ fn trim<'a>(a: &'a [usize], b: &'a [usize]) -> (&'a [usize], &'a [usize], usize)
     (&a[..a.len() - tail], &b[..b.len() - tail], start + tail)
 }
 
+fn reduce(lines: &[usize], freq: &[[usize; 2]], side: usize, len: usize) -> Vec<usize> {
+    candidate_positions(lines, freq, side, len)
+        .map(|i| lines[i])
+        .collect()
+}
+
 // A line absent from the other file cannot match. A very frequent
 // line (e.g. a blank line) in a mostly unmatched run can create a
 // misleading match. Look a bounded distance to either side of it.
-fn reduce(lines: &[usize], freq: &[[usize; 2]], side: usize, len: usize) -> Vec<usize> {
+pub(crate) fn candidate_positions(
+    lines: &[usize],
+    freq: &[[usize; 2]],
+    side: usize,
+    len: usize,
+) -> impl Iterator<Item = usize> {
     let threshold = scale(len).min(1024);
     let classes: Vec<_> = lines
         .iter()
@@ -72,38 +83,34 @@ fn reduce(lines: &[usize], freq: &[[usize; 2]], side: usize, len: usize) -> Vec<
             _ => 1,
         })
         .collect();
-    lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &id)| {
-            if classes[i] != 2 {
-                return (classes[i] == 1).then_some(id);
-            }
-            // Count the current frequent line once for each direction.
-            let mut unmatched = 0;
-            let mut frequent = 2;
-            for direction in [false, true] {
-                let mut absent = 0;
-                for distance in 1..=100 {
-                    let j = if direction {
-                        i + distance
-                    } else {
-                        i.wrapping_sub(distance)
-                    };
-                    match classes.get(j) {
-                        Some(0) => absent += 1,
-                        Some(2) => frequent += 1,
-                        _ => break,
-                    }
+    (0..lines.len()).filter(move |&i| {
+        if classes[i] != 2 {
+            return classes[i] == 1;
+        }
+        // Count the current frequent line once for each direction.
+        let mut unmatched = 0;
+        let mut frequent = 2;
+        for direction in [false, true] {
+            let mut absent = 0;
+            for distance in 1..=100 {
+                let j = if direction {
+                    i + distance
+                } else {
+                    i.wrapping_sub(distance)
+                };
+                match classes.get(j) {
+                    Some(0) => absent += 1,
+                    Some(2) => frequent += 1,
+                    _ => break,
                 }
-                if absent == 0 {
-                    return Some(id);
-                }
-                unmatched += absent;
             }
-            (unmatched <= 3 * frequent).then_some(id)
-        })
-        .collect()
+            if absent == 0 {
+                return true;
+            }
+            unmatched += absent;
+        }
+        unmatched <= 3 * frequent
+    })
 }
 
 fn matches<'a>(

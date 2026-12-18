@@ -111,6 +111,18 @@ impl PrettyArgs {
         overrides: &[OsString],
         filter_identity: bool,
     ) -> Result<Format<'a>> {
+        let settings = crate::external_git::settings(directory, Some(repo), overrides)?;
+        self.format_with_settings(repo, directory, overrides, filter_identity, &settings)
+    }
+
+    pub(crate) fn format_with_settings<'a>(
+        &'a self,
+        repo: &'a Repository,
+        directory: &Path,
+        overrides: &[OsString],
+        filter_identity: bool,
+        settings: &[rgit_core::store::config_stack::Setting],
+    ) -> Result<Format<'a>> {
         let layout = match self.format.as_deref() {
             None if self.oneline => Layout::Oneline,
             None | Some("medium") => Layout::Medium,
@@ -164,9 +176,8 @@ impl PrettyArgs {
         } else {
             None
         };
-        let settings = crate::external_git::settings(directory, Some(repo), overrides)?;
         let configured = |name| {
-            crate::external_git::setting(&settings, b"i18n", None, name)
+            crate::external_git::setting(settings, b"i18n", None, name)
                 .and_then(|s| s.entry.value.as_deref())
         };
         let encoding = Encoding::parse(
@@ -189,7 +200,7 @@ impl PrettyArgs {
             ) as usize
         };
         let slot = |name: &[u8], default: &[u8]| {
-            crate::external_git::setting(&settings, b"color", Some(b"decorate"), name)
+            crate::external_git::setting(settings, b"color", Some(b"decorate"), name)
                 .and_then(|setting| setting.entry.value.as_deref())
                 .and_then(rgit_core::store::config_query::color)
                 .unwrap_or_else(|| default.to_vec())
@@ -211,10 +222,10 @@ impl PrettyArgs {
             date_selected: self.date.is_some(),
             abbreviate_header: self.oneline && !self.no_abbrev_commit,
             abbreviation: self.abbrev,
-            color: self.color.mode_from_settings(b"ui", &settings)?,
+            color: self.color.mode_from_settings(b"ui", settings)?,
             show_parents: false,
             children: HashMap::new(),
-            moved: crate::external_git::setting(&settings, b"diff", None, b"colormoved")
+            moved: crate::external_git::setting(settings, b"diff", None, b"colormoved")
                 .map(|s| {
                     rgit_core::diff_options::moved::ColorMoved::parse(
                         s.entry.value.as_deref().unwrap_or(b"true"),
@@ -222,7 +233,7 @@ impl PrettyArgs {
                 })
                 .transpose()?
                 .unwrap_or_default(),
-            patch_color: self.color.mode_from_settings(b"diff", &settings)?.enabled(),
+            patch_color: self.color.mode_from_settings(b"diff", settings)?.enabled(),
             terminal: terminal::is_terminal(),
             repo,
             short_ids: RefCell::new(HashMap::new()),

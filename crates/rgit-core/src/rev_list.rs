@@ -1787,7 +1787,7 @@ impl Repository {
         } else {
             self.inner.open_ref_view()?
         };
-        let resolve_pos = |raw: &[u8]| -> Result<Option<u32>, Error> {
+        let resolve_id = |raw: &[u8]| -> Result<Option<ObjectId>, Error> {
             let name = if raw.is_empty() {
                 b"HEAD".as_slice()
             } else {
@@ -1796,7 +1796,7 @@ impl Repository {
             if let Ok(id) = ObjectId::from_hex(name)
                 && id.kind() == self.object_hash()
             {
-                return Ok(graph.position(id.oid()));
+                return Ok(Some(id));
             }
             if name.contains(&b':')
                 || name.contains(&b'~')
@@ -1808,8 +1808,12 @@ impl Repository {
             Ok(self
                 .inner
                 .resolve_name_only(name, &refs)?
-                .and_then(|oid| graph.position(oid)))
+                .map(ObjectId::from))
         };
+        let resolve_pos = |name: &[u8]| -> Result<Option<u32>, Error> {
+            Ok(resolve_id(name)?.and_then(|id| graph.position(id.oid())))
+        };
+        let mut uncovered = None;
         let mut positive = Vec::new();
         let mut negative = Vec::new();
         for &revision in revisions {
@@ -1835,10 +1839,16 @@ impl Repository {
                 };
                 negative.push(pos);
             } else {
-                let Some(pos) = resolve_pos(raw)? else {
+                let Some(id) = resolve_id(raw)? else {
                     return Ok(None);
                 };
-                positive.push(pos);
+                if let Some(pos) = graph.position(id.oid()) {
+                    positive.push(pos);
+                } else if revisions.len() == 1 && !options.has_ref_selectors() {
+                    uncovered = Some(id);
+                } else {
+                    return Ok(None);
+                }
             }
         }
         for (id, _) in self.history_refs(options)? {
@@ -1847,78 +1857,87 @@ impl Repository {
             };
             positive.push(pos);
         }
-        let mut visited = BitSet::with_bits(graph.len());
-        let mut excluded = if negative.is_empty() {
-            BitSet::default()
+        let mut rows = 0;
+        let mut edges = 0;
+        let mut count = 0;
+        let parent_limit = if options.first_parent { 1 } else { usize::MAX };
+        // After a fetch the newest commits may precede the next graph
+        // refresh. Walk that fringe once, checking each crossing against
+        // the real commit before handing its position to the dense walk.
+        let graph = if let Some(tip) = uncovered {
+            let mut walk = QueryWalk::open(self, limits, options.read_grafts)?;
+            walk.checked.resize_bits(graph.len());
+            walk.visited.resize_bits(graph.len());
+            walk.graph = graph;
+            let mut pending = vec![tip];
+            while let Some(id) = pending.pop() {
+                if walk.nodes.contains_key(&id) {
+                    continue;
+                }
+                match walk.enter(id) {
+                    Ok(Visit::Row(pos)) => positive.push(pos),
+                    Ok(Visit::Object(_)) => {
+                        let node = match walk.node(id) {
+                            Ok(node) => node,
+                            // Let the full resolver peel tags and diagnose
+                            // missing revision names and object IDs.
+                            Err(Error::UnexpectedKind { .. } | Error::MissingObject(_)) => {
+                                return Ok(None);
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        count += usize::from(options.selects_parent_count(node.parents.len()));
+                        pending.extend(node.parents.iter().take(parent_limit).copied());
+                    }
+                    Err(Error::Other(err)) if err.is::<StaleGraph>() => return Ok(None),
+                    Err(err) => return Err(err),
+                }
+            }
+            rows = walk.nodes.len();
+            edges = walk.edges;
+            walk.graph
         } else {
-            BitSet::with_bits(graph.len())
+            graph
         };
-        let mut stack: Vec<u32> = Vec::new();
-        let mut rows = 0usize;
-        let mut edges = 0usize;
-        if !negative.is_empty() {
-            let exclude_limit = if options.exclude_first_parent_only {
+        // Exclusions are visited first and stop the positive traversal.
+        // Both passes can therefore share one visited set and one budget.
+        let mut visited = BitSet::with_bits(graph.len());
+        let mut stack = negative;
+        for exclude in [true, false] {
+            if !exclude {
+                stack.append(&mut positive);
+            }
+            let limit = if !exclude {
+                parent_limit
+            } else if options.exclude_first_parent_only {
                 1
             } else {
                 usize::MAX
             };
-            stack.extend(negative);
             while let Some(pos) = stack.pop() {
-                if !excluded.insert(pos) {
+                if !visited.insert(pos) {
                     continue;
                 }
-                if visited.insert(pos) {
-                    rows += 1;
-                    if rows > limits.max_commits {
-                        return Err(Error::GraphLimit {
-                            resource: "commits",
-                            limit: limits.max_commits,
-                        });
-                    }
-                    edges += graph.parents(pos).len();
-                    if edges > limits.max_parent_links {
-                        return Err(Error::GraphLimit {
-                            resource: "parent links",
-                            limit: limits.max_parent_links,
-                        });
-                    }
+                rows += 1;
+                if rows > limits.max_commits {
+                    return Err(Error::GraphLimit {
+                        resource: "commits",
+                        limit: limits.max_commits,
+                    });
                 }
                 let parents = graph.parents(pos);
-                for &parent in &parents[..parents.len().min(exclude_limit)] {
-                    if !excluded.contains(parent) {
-                        stack.push(parent);
-                    }
+                edges += parents.len();
+                if edges > limits.max_parent_links {
+                    return Err(Error::GraphLimit {
+                        resource: "parent links",
+                        limit: limits.max_parent_links,
+                    });
                 }
-            }
-        }
-        let mut seen = BitSet::with_bits(graph.len());
-        let mut count = 0usize;
-        let parent_limit = if options.first_parent { 1 } else { usize::MAX };
-        stack.extend(positive);
-        while let Some(pos) = stack.pop() {
-            if (!excluded.contains(pos)) && seen.insert(pos) {
-                if visited.insert(pos) {
-                    rows += 1;
-                    if rows > limits.max_commits {
-                        return Err(Error::GraphLimit {
-                            resource: "commits",
-                            limit: limits.max_commits,
-                        });
-                    }
-                    edges += graph.parents(pos).len();
-                    if edges > limits.max_parent_links {
-                        return Err(Error::GraphLimit {
-                            resource: "parent links",
-                            limit: limits.max_parent_links,
-                        });
-                    }
-                }
-                let parents = graph.parents(pos);
-                if options.selects_parent_count(parents.len()) {
+                if !exclude && options.selects_parent_count(parents.len()) {
                     count += 1;
                 }
-                for &parent in &parents[..parents.len().min(parent_limit)] {
-                    if !excluded.contains(parent) && !seen.contains(parent) {
+                for &parent in parents.iter().take(limit) {
+                    if !visited.contains(parent) {
                         stack.push(parent);
                     }
                 }
@@ -2776,6 +2795,32 @@ mod tests {
             repo.write_commit_graph_with(&options)?;
             set_tip(size - 1)?;
             run(2)?;
+            // The tip and its first parent lie outside the graph. Their
+            // overlapping parent sets must not force a full listing.
+            for (options, expected) in [
+                (RevListOptions::default(), size),
+                (
+                    RevListOptions {
+                        merges: true,
+                        ..Default::default()
+                    },
+                    size - 2,
+                ),
+                (
+                    RevListOptions {
+                        first_parent: true,
+                        ..Default::default()
+                    },
+                    size,
+                ),
+            ] {
+                COMMITS_DECODED.set(0);
+                assert_eq!(
+                    repo.rev_list_count(&[BStr::new(b"main")], &options, GraphLimits::default())?,
+                    Some(expected)
+                );
+                assert_eq!(COMMITS_DECODED.get(), 2, "size={size}");
+            }
             repo.write_commit_graph_with(&options)?;
             run(0)?;
             for limits in [

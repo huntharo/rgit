@@ -404,6 +404,25 @@ fn framing_edge_cases_match_owned_reader() -> TestResult {
         body.extend_from_slice(checksum.as_slice());
         Ok(body)
     };
+    // Prefixes can stay live past punctuation and nested prefixes.
+    for (last, valid) in [
+        (b"a/c".as_slice(), false),
+        (b"a-/c", false),
+        (b"a0/c", true),
+    ] {
+        let mut rows = [
+            entry(b"a"),
+            entry(b"a-"),
+            entry(b"a-.b"),
+            entry(b"a.d"),
+            entry(last),
+        ];
+        rows.sort_by_key(|e| e.path);
+        for version in [2, 3, 4] {
+            let encoded = encode_native_index_with_sparse(&rows, version, hash, false, &[])?;
+            assert_eq!(agree(&seal(encoded)?, hash, "stage-zero prefixes"), valid);
+        }
+    }
     // Version 4 writes IEOT and EOIE; both readers keep the rows.
     let v4 = seal(encode_native_index_with_sparse(
         &entries,

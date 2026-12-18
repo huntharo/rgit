@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{
-    ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand,
+    ArgGroup, Args, Command as ClapCommand, CommandFactory, FromArgMatches, Parser, Subcommand,
     builder::{PathBufValueParser, TypedValueParser},
 };
 use rgit_core::dates::parse_date;
@@ -1675,6 +1675,25 @@ fn dispatch(
     result
 }
 
+// Build only the selected command for ordinary read queries. Use the
+// same derived argument definitions and extraction as the full parser.
+// Help, diagnostics and all other invocations need the complete command.
+fn query_matches(argv: &[OsString]) -> Option<clap::ArgMatches> {
+    let name = argv.get(subcommand_index(argv)?)?.to_str()?;
+    let command = match name {
+        "log" => daily::Log::augment_args(ClapCommand::new("log")),
+        "diff" => diff_cli::DiffArgs::augment_args(ClapCommand::new("diff")),
+        "rev-list" => history_cli::RevList::augment_args(ClapCommand::new("rev-list")),
+        "grep" => plumbing_cli::Grep::augment_args(ClapCommand::new("grep")),
+        "blame" => blame_cli::BlameArgs::augment_args(ClapCommand::new("blame")),
+        _ => return None,
+    };
+    CliOptions::augment_args(ClapCommand::new("rgit"))
+        .subcommand(command)
+        .try_get_matches_from(argv)
+        .ok()
+}
+
 fn dispatch_args(
     mut argv: Vec<OsString>,
     start: &Path,
@@ -1684,7 +1703,9 @@ fn dispatch_args(
 ) -> Result<u8> {
     let mut visited = std::collections::HashSet::new();
     loop {
-        let mut matches = match Cli::command().try_get_matches_from(&argv) {
+        let mut matches = match query_matches(&argv)
+            .map_or_else(|| Cli::command().try_get_matches_from(&argv), Ok)
+        {
             Ok(matches) => matches,
             Err(error)
                 if error.use_stderr()
@@ -1727,7 +1748,8 @@ fn dispatch_args(
         };
         let subcommand = matches.subcommand_name().unwrap_or_default().to_owned();
         let inputs = matches
-            .subcommand_matches("rev-list")
+            .subcommand()
+            .and_then(|(name, args)| (name == "rev-list").then_some(args))
             .map(query_cli::ordered_inputs)
             .transpose()?;
         let mut cli = match Cli::from_arg_matches_mut(&mut matches) {
@@ -2024,7 +2046,6 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
         Command::Listing(_)
             | Command::Reset(_)
             | Command::TreePlumbing(_)
-            | Command::History(history_cli::HistoryCommand::Log(_))
             | Command::Daily(daily::DailyCommand::Show(_))
     ) && let Ok(repo) = Repository::discover_history(&directory)
     {
@@ -5853,11 +5874,29 @@ mod tests {
         check_parser_stack(256 * 1024)
     }
 
+    #[inline(never)]
+    fn check_query_parser() {
+        for args in [
+            &["rgit", "diff", "--stat"][..],
+            &["rgit", "-C", ".", "diff", "--cached", "--stat"],
+            &["rgit", "blame", "--line-porcelain", "HEAD", "--", "a"],
+            &["rgit", "rev-list", "--count", "HEAD"],
+            &["rgit", "log", "-n", "50", "--oneline"],
+            &["rgit", "grep", "-F", "the"],
+        ] {
+            let argv: Vec<_> = args.iter().map(OsString::from).collect();
+            let mut matches = query_matches(&argv).unwrap_or_else(|| panic!("{args:?}"));
+            assert!(Cli::from_arg_matches_mut(&mut matches).is_ok(), "{args:?}");
+        }
+        assert!(query_matches(&["rgit".into(), "diff".into(), "--help".into()]).is_none());
+    }
+
     fn check_parser_stack(bytes: usize) -> io::Result<()> {
         let parser = std::thread::Builder::new()
             .name(format!("cli-parser-{bytes}"))
             .stack_size(bytes);
         let worker = parser.spawn(|| {
+            check_query_parser();
             let clone = Cli::try_parse_from(["rgit", "clone", "--depth=2", "./source"]);
             assert!(matches!(
                 clone.map(|cli| cli.command),

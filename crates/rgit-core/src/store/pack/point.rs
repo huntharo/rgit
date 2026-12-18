@@ -305,6 +305,29 @@ impl PointIndex {
     ) -> Result<(), Error> {
         const ROWS: usize = 32_768;
         let mut block = vec![0; width * ROWS.min(rows.len())];
+        // Small incremental packs can be dwarfed by the pending graph.
+        // Search the sorted graph suffix for each pack name in that case.
+        // Advance past every hit so the sentinel never enters a later search.
+        if rows.len() <= ROWS && rows.len() <= pending.len() / 8 {
+            file_read_exact_at(file, &mut block, (START + rows.start * width) as u64)?;
+            let mut rest = pending;
+            for name in block.chunks_exact(width) {
+                let i = rest.partition_point(|&pos| id_at(pos).as_bytes() < name);
+                rest = &mut rest[i..];
+                // Distinct positions can request the same object. Consume
+                // the entire equal run before moving to the next pack name.
+                while let Some(first) = rest.first_mut()
+                    && id_at(*first).as_bytes() == name
+                {
+                    *first = u32::MAX;
+                    rest = &mut rest[1..];
+                }
+                if rest.is_empty() {
+                    break;
+                }
+            }
+            return Ok(());
+        }
         let mut positions = pending.iter_mut().peekable();
         let end = rows.end;
         for row in rows.step_by(ROWS) {
@@ -320,16 +343,24 @@ impl PointIndex {
                 // Consecutive graph IDs are often only a few rows apart.
                 // Bracket the next one from the previous lower bound before
                 // binary searching, without assuming uniform distribution.
+                // Almost all probes differ in the first word. Even for
+                // colliding prefixes the full name orders the search.
+                let key = word(id.as_bytes(), 0)?;
+                let before = |i: usize| -> Result<bool, Error> {
+                    let at = i * width;
+                    let prefix = word(bytes, at)?;
+                    Ok(prefix < key || (prefix == key && &bytes[at..][..width] < id.as_bytes()))
+                };
                 let mut step = 1;
                 let mut end = (first + step).min(n);
-                while end < n && &bytes[(end - 1) * width..][..width] < id.as_bytes() {
+                while end < n && before(end - 1)? {
                     first = end;
                     step *= 2;
                     end = (first + step).min(n);
                 }
                 while first < end {
                     let mid = (first + end) / 2;
-                    if &bytes[mid * width..][..width] < id.as_bytes() {
+                    if before(mid)? {
                         first = mid + 1;
                     } else {
                         end = mid;
@@ -377,6 +408,62 @@ impl PointIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_pack_coverage_does_not_probe_every_graph_position()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        // A small incremental pack and a much larger graph. All names
+        // share a four-byte prefix, so a prefix test alone is insufficient.
+        for width in [20, 32] {
+            let oid = |pos: u32| {
+                let mut bytes = [0; 32];
+                bytes[width - 4..width].copy_from_slice(&pos.to_be_bytes());
+                if width == 20 {
+                    Oid::Sha1(bytes[..20].try_into().unwrap_or_default())
+                } else {
+                    Oid::Sha256(bytes)
+                }
+            };
+            let mut file = tempfile::tempfile()?;
+            file.write_all(&[0; START])?;
+            let present = [0, 1, 9, 2048, 4095, 65535];
+            for pos in present {
+                file.write_all(oid(pos).as_bytes())?;
+            }
+            for size in [1024u32, 2048, 4096] {
+                let probes = std::cell::Cell::new(0);
+                let mut pending: Vec<_> = (0..size).collect();
+                PointIndex::mark_rows(&mut file, 0..present.len(), width, &mut pending, &|pos| {
+                    probes.set(probes.get() + 1);
+                    oid(pos)
+                })?;
+                for (i, &pos) in pending.iter().enumerate() {
+                    let i = i as u32;
+                    assert_eq!(pos, if present.contains(&i) { u32::MAX } else { i });
+                }
+                assert!(probes.get() <= present.len() * (size.ilog2() as usize + 2));
+            }
+            // Repeated hits and misses interleave, including a final hit
+            // that exhausts the pending suffix before the pack ends.
+            let mut pending: Vec<_> = (0..100).collect();
+            PointIndex::mark_rows(&mut file, 0..present.len(), width, &mut pending, &|pos| {
+                oid(pos / 10)
+            })?;
+            for (i, &pos) in pending.iter().enumerate() {
+                let i = i as u32;
+                assert_eq!(
+                    pos,
+                    if present.contains(&(i / 10)) {
+                        u32::MAX
+                    } else {
+                        i
+                    }
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn sparse_large_index_checks_lengths_before_reading_tables()

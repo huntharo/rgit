@@ -518,7 +518,9 @@ ancestor of B. This mode requires committed contents.
 
 Blame aligns raw byte lines using Myers diff, with deterministic ordering of
 merge parents. For Myers, fixed matching tail blocks are excluded from
-candidate selection and hunk compaction. Across repeated lines, blame
+candidate selection and hunk compaction. Default Myers can discard a
+frequent separator surrounded by unmatched lines in a rewrite. The
+minimal algorithm keeps these candidates. Across repeated lines, blame
 merges adjacent changes and prefers to keep insertions paired with deletions.
 For unpaired changes it favors the end of the comparison or boundaries
 after blank separators, breaking ties downward. Attribution can still
@@ -2511,6 +2513,11 @@ Both keep validated bytes stable across truncation or replacement. Memory
 includes the encoded files, octopus edges and query state. Full object
 fallbacks, graph maintenance and mixed chains requiring generation
 recomputation can use additional O(V + E) storage.
+
+For a single positive revision outside the graph, `rev-list --count`
+walks commit objects until reaching covered history. It checks the tree,
+parents and timestamp at each crossing, counts shared ancestors once and
+checks that visited graph commits are present in the object store.
 
 Shallow boundaries and grafts disable commit-graph acceleration for
 ancestry queries, including `merge-base --is-ancestor` and `--independent`.

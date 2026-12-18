@@ -274,7 +274,7 @@ fn worker_count(query: &Query<'_>) -> usize {
     // Each lane retains its own directory chain and bounded output queue.
     // Extra lanes hide blocking worktree reads on wide checkouts.
     if query.threads == 0 {
-        threads.min(16)
+        threads.min(12)
     } else {
         threads.min(4)
     }
@@ -574,9 +574,12 @@ fn partition_by_dir<'a>(mut paths: &'a [&'a [u8]]) -> Vec<&'a [&'a [u8]]> {
     let mut batches = Vec::with_capacity(paths.len().div_ceil(TARGET));
     while paths.len() >= PARALLEL_FILE_MIN {
         // Keep medium-sized siblings together even with the smaller target.
-        let split = (TARGET * 3 / 4..=PARALLEL_FILE_MIN * 5 / 8)
-            .filter(|&i| parent_dir(paths[i]) != parent_dir(paths[i - 1]))
-            .min_by_key(|i| i.abs_diff(TARGET))
+        let split = (0..=PARALLEL_FILE_MIN * 5 / 8 - TARGET)
+            .flat_map(|d| [TARGET.saturating_sub(d), TARGET + d])
+            .find(|&i| {
+                (TARGET * 3 / 4..=PARALLEL_FILE_MIN * 5 / 8).contains(&i)
+                    && parent_dir(paths[i]) != parent_dir(paths[i - 1])
+            })
             .unwrap_or(TARGET);
         let (batch, rest) = paths.split_at(split);
         batches.push(batch);
@@ -746,21 +749,22 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
             let mut batch: Vec<&[u8]> = Vec::new();
             let mut prev_path: Option<&[u8]> = None;
             let mut prefixed = Vec::new();
-            for entry in index.iter() {
-                if prev_path == Some(entry.path) {
+            for pos in 0..index.len() {
+                let path = index.path(pos);
+                if prev_path == Some(path) {
                     continue;
                 }
-                prev_path = Some(entry.path);
+                prev_path = Some(path);
                 let full_path: &[u8] = if prefix.is_empty() {
-                    entry.path
+                    path
                 } else {
                     prefixed.clear();
                     prefixed.extend_from_slice(prefix);
-                    prefixed.extend_from_slice(entry.path);
+                    prefixed.extend_from_slice(path);
                     &prefixed
                 };
-                if entry.mode == GITLINK
-                    && entry.stage == 0
+                if index.mode(pos) == GITLINK
+                    && index.stage(pos) == 0
                     && self.query.recurse_submodules
                     && self.specs.may_select_within(full_path)
                 {
@@ -776,22 +780,22 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
                                 .insert(crate::submodule::module_paths(data.unwrap_or_default())?)
                         }
                     };
-                    let Some(name) = modules.get(entry.path) else {
+                    let Some(name) = modules.get(path) else {
                         continue;
                     };
-                    if !repo.submodule_active(name, entry.path)? {
+                    if !repo.submodule_active(name, path)? {
                         continue;
                     }
                     let common_anchor = match &common {
                         Some(anchor) => anchor,
                         None => common.insert(repo.common_anchor()?),
                     };
-                    if let Some(child) = open_child(&root, common_anchor, entry.path)? {
+                    if let Some(child) = open_child(&root, common_anchor, path)? {
                         let child_prefix = [full_path, b"/"].concat();
                         self.repository(&child, source, revision, None, &child_prefix, depth + 1)?;
                     }
-                } else if regular(entry.mode) && self.includes(full_path)? {
-                    batch.push(entry.path);
+                } else if regular(index.mode(pos)) && self.includes(full_path)? {
+                    batch.push(path);
                 }
             }
             if !batch.is_empty() {
