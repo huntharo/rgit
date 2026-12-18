@@ -93,8 +93,10 @@ impl<'a> CacheTree<'a> {
 
     /// A repeated sibling name makes a path ambiguous.
     fn unique_siblings(&self) -> bool {
+        let mut names = Vec::new();
         (0..self.nodes.len()).all(|node| {
-            let mut names: Vec<&[u8]> = self.children(node).map(|(name, _)| name).collect();
+            names.clear();
+            names.extend(self.children(node).map(|(name, _)| name));
             names.sort_unstable();
             names.windows(2).all(|pair| pair[0] != pair[1])
         })
@@ -422,11 +424,12 @@ fn shared_range(
     }
     let (start, end) = index.directory_range(directory);
     (end - start == count
-        && (start..end).all(|position| {
-            index.stage(position) == 0
-                && index.mode(position) & 0o170000 != 0o040000
-                && !index.intent_to_add(position)
-        }))
+        && (index.fully_staged()
+            || (start..end).all(|position| {
+                index.stage(position) == 0
+                    && index.mode(position) & 0o170000 != 0o040000
+                    && !index.intent_to_add(position)
+            })))
     .then_some((start, end))
 }
 
@@ -581,6 +584,20 @@ mod tests {
         };
         let rows = [entry(b"a/x"), entry(b"a/y"), entry(b"b"), entry(b"c/z")];
         let index = crate::store::index::view_of(&rows, HashKind::Sha1)?;
+        assert!(index.fully_staged());
+        // An otherwise matching root must never hide an unmerged or
+        // intent-to-add entry, even at the very end of the range.
+        let tree = CacheTree::from_index(&index, HashKind::Sha1)?;
+        let (_, root) = tree.nodes[0].valid.ok_or("missing root")?;
+        assert_eq!(shared_range(&tree, 0, b"", root, &index), Some((0, 4)));
+        for stage in [0, 1, 2, 3] {
+            let mut changed = rows.clone();
+            changed[3].stage = stage;
+            changed[3].intent_to_add = stage == 0;
+            let other = crate::store::index::view_of(&changed, HashKind::Sha1)?;
+            assert!(!other.fully_staged());
+            assert_eq!(shared_range(&tree, 0, b"", root, &other), None);
+        }
         let view = HeadView {
             entries: vec![entry(b"b")],
             shared: vec![(0, 2), (3, 4)],

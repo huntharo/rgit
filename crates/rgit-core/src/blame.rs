@@ -1105,7 +1105,9 @@ impl Repository {
     }
 }
 
-type TreeEntryCache = HashMap<ObjectId, Vec<(Vec<u8>, Option<(TreeMode, ObjectId)>)>>;
+// A walk revisits the same few components across thousands of trees.
+// Own each component once, including when caching absent entries.
+type TreeEntryCache = HashMap<Vec<u8>, HashMap<ObjectId, Option<(TreeMode, ObjectId)>>>;
 
 // After a sustained linear walk, look ahead at most one batch. A merge,
 // root or a negative Bloom filter ends the run. Workers only populate the
@@ -1126,7 +1128,7 @@ fn batch_tree_entries(
             break;
         };
         let tree = graph.tree(parent)?.into();
-        if cache.contains_key(&tree) {
+        if cache.get(path).is_some_and(|rows| rows.contains_key(&tree)) {
             break;
         }
         trees.push(tree);
@@ -1177,8 +1179,12 @@ fn batch_tree_entries(
                 work.pack_record_reads += counts.pack_record_reads;
                 work.pack_catalog_opens += counts.pack_catalog_opens;
             });
-            for (tree, entries) in entries {
-                cache.entry(tree).or_insert(entries);
+            for (name, rows) in entries {
+                let dest = cache.entry(name).or_default();
+                dest.reserve(rows.len());
+                for (tree, found) in rows {
+                    dest.entry(tree).or_insert(found);
+                }
             }
         }
         Ok(())
@@ -1194,11 +1200,12 @@ fn find_tree_entry_cached(
 ) -> Result<Option<(TreeMode, ObjectId)>, Error> {
     let mut components = path.split(|&b| b == b'/').peekable();
     while let Some(name) = components.next() {
-        let found = if let Some(cached) = cache
-            .get(&tree)
-            .and_then(|entries| entries.iter().find(|(k, _)| k.as_slice() == name))
-        {
-            cached.1
+        let rows = match cache.get_mut(name) {
+            Some(rows) => rows,
+            None => cache.entry(name.to_vec()).or_default(),
+        };
+        let found = if let Some(cached) = rows.get(&tree) {
+            *cached
         } else {
             let (actual, data) = objects.read(tree)?;
             if actual != ObjectKind::Tree {
@@ -1209,7 +1216,7 @@ fn find_tree_entry_cached(
             }
             crate::store::bump_blame_tree_scans();
             let entry = scan_tree_entry(&data, hash, name)?;
-            cache.entry(tree).or_default().push((name.to_vec(), entry));
+            rows.insert(tree, entry);
             entry
         };
         let Some((mode, id)) = found else {
@@ -1806,25 +1813,37 @@ fn match_middle(
     front: usize,
     back: usize,
     mapping: &mut [Option<usize>],
+    minimal: bool,
 ) -> Result<(), Error> {
     if front + back == old.len().min(new.len()) {
         return Ok(());
     }
     let mut ids = HashMap::new();
-    for line in old.iter().chain(new) {
-        let next = ids.len();
-        ids.entry(line.as_ref()).or_insert(next);
-    }
-    let a: Vec<_> = old.iter().map(|l| ids[l.as_ref()]).collect();
-    let b: Vec<_> = new.iter().map(|l| ids[l.as_ref()]).collect();
-    let candidates = |lines: &[usize], others: &[usize]| {
-        let available: HashSet<_> = others.iter().copied().collect();
-        (front..lines.len() - back)
-            .filter(|&i| available.contains(&lines[i]))
-            .collect::<Vec<_>>()
+    let mut freq = Vec::new();
+    let mut intern = |line, side: usize| {
+        let id = *ids.entry(line).or_insert_with(|| {
+            freq.push([0usize; 2]);
+            freq.len() - 1
+        });
+        freq[id][side] += 1;
+        id
     };
-    let left = candidates(&a, &b);
-    let right = candidates(&b, &a);
+    let a: Vec<_> = old.iter().map(|l| intern(l.as_ref(), 0)).collect();
+    let b: Vec<_> = new.iter().map(|l| intern(l.as_ref(), 1)).collect();
+    drop(ids);
+    let candidates = |lines: &[usize], side: usize| {
+        let middle = &lines[front..lines.len() - back];
+        if minimal {
+            return (front..lines.len() - back)
+                .filter(|&i| freq[lines[i]][side] != 0)
+                .collect::<Vec<_>>();
+        }
+        crate::diff_options::counts::candidate_positions(middle, &freq, side, lines.len())
+            .map(|i| front + i)
+            .collect()
+    };
+    let left = candidates(&a, 1);
+    let right = candidates(&b, 0);
     let x: Vec<_> = left.iter().map(|&i| a[i]).collect();
     let y: Vec<_> = right.iter().map(|&i| b[i]).collect();
     let mut stack = vec![(0..x.len(), 0..y.len())];
@@ -1881,7 +1900,6 @@ fn line_matches(
     if (a - front - back).saturating_mul(b - front - back) > 16_000_000 {
         return Err(store_corrupt("Blame line alignment limit exceeded"));
     }
-    // The Myers alignment below is already minimal.
     if matches!(
         algorithm,
         DiffAlgorithm::Patience | DiffAlgorithm::Histogram
@@ -1910,7 +1928,14 @@ fn line_matches(
     // keys in candidate selection can change the Myers crossing.
     let (old_head, new_head) = (&old_keys[..a - fixed], &new_keys[..b - fixed]);
     let mapping_head = &mut mapping[..b - fixed];
-    match_middle(old_head, new_head, front, back - fixed, mapping_head)?;
+    match_middle(
+        old_head,
+        new_head,
+        front,
+        back - fixed,
+        mapping_head,
+        algorithm == DiffAlgorithm::Minimal,
+    )?;
     compact_matches(mapping_head, old_head, new_head);
     Ok(mapping)
 }

@@ -1887,7 +1887,9 @@ impl Repository {
             let merge = all_parents.len() > 1;
             if walk.selects_parent_count(all_parents.len())
                 && filter.within_date_filter(time)
-                && filter.matches_with_mailmap(&Commit::parse(&nodes[&id].data, hash)?, mailmap)?
+                && (!options.filters.requires_commit()
+                    || filter
+                        .matches_with_mailmap(&Commit::parse(&nodes[&id].data, hash)?, mailmap)?)
             {
                 let first_parent_tree = if (!merge || walk.first_parent)
                     && (options.diff != HistoryDiff::None || pickaxe.is_some())
@@ -1964,7 +1966,12 @@ impl Repository {
                             shallow: nodes[&id].shallow,
                             abbreviation: abbreviations.abbreviate(id)?,
                             source: tips[source].1.clone(),
-                            data: nodes[&id].data.clone(),
+                            data: std::mem::take(
+                                &mut nodes
+                                    .get_mut(&id)
+                                    .ok_or_else(|| store_corrupt("missing log node"))?
+                                    .data,
+                            ),
                             display_parents: all_parents.clone(),
                             graph_parents: None,
                             decorations: decorations.remove(&id).unwrap_or_default(),

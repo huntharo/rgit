@@ -126,6 +126,7 @@ pub(crate) struct IndexView {
     /// Expanded version 4 paths; empty otherwise.
     v4_paths: Vec<u8>,
     rows: Vec<Row>,
+    fully_staged: bool,
     /// Range of `data` holding the framed optional extensions.
     extensions: (usize, usize),
     fsmonitor: Option<crate::fsmonitor::Token>,
@@ -212,6 +213,7 @@ impl IndexView {
             data: Vec::new(),
             v4_paths: Vec::new(),
             rows: Vec::new(),
+            fully_staged: true,
             extensions: (0, 0),
             fsmonitor: None,
         }
@@ -371,6 +373,7 @@ impl IndexView {
         let mut v4_paths = Vec::new();
         let mut cursor = HEADER;
         let mut sparse_rows = false;
+        let mut fully_staged = true;
         for _ in 0..count {
             let record = cursor;
             let fixed = record
@@ -378,12 +381,14 @@ impl IndexView {
                 .filter(|&fixed| fixed <= body.len())
                 .ok_or(KernelError::Truncated)?;
             let flags = halfword(body, fixed - 2);
+            fully_staged &= flags & 0x3000 == 0;
             cursor = fixed;
             if flags & EXTENDED != 0 {
                 if body.len() < cursor + 2 {
                     return Err(KernelError::Truncated.into());
                 }
                 let extra = halfword(body, cursor);
+                fully_staged &= extra & INTENT_TO_ADD == 0;
                 cursor += 2;
                 if version == 2 || extra & !(SKIP_WORKTREE | INTENT_TO_ADD) != 0 {
                     return Err(KernelError::InvalidIndexEntry.into());
@@ -478,6 +483,7 @@ impl IndexView {
         }
         let parts = Parts {
             version,
+            fully_staged,
             rows,
             v4_paths,
             extensions,
@@ -563,6 +569,12 @@ impl IndexView {
             0
         };
         (flags, extra)
+    }
+
+    /// Every published view has already expanded sparse directories.
+    /// The decoder checked stage and intent bits while reading the flags.
+    pub(crate) fn fully_staged(&self) -> bool {
+        self.fully_staged
     }
 
     /// The conflict stage of row `position`.
@@ -698,6 +710,7 @@ impl IndexView {
 struct Parts {
     version: u8,
     rows: Vec<Row>,
+    fully_staged: bool,
     v4_paths: Vec<u8>,
     extensions: (usize, usize),
     sparse: bool,
@@ -729,6 +742,7 @@ impl Parts {
             data,
             v4_paths: self.v4_paths,
             rows: self.rows,
+            fully_staged: self.fully_staged,
             extensions: self.extensions,
             fsmonitor,
         }
@@ -745,6 +759,38 @@ impl Parts {
             .unwrap_or_default()
     }
 
+    /// A stage-zero index needs strictly increasing paths. While checking
+    /// order, remember only prefixes that could still have a descendant.
+    /// For example, `a`, `a-b`, `a.b`, `a/c` conflicts despite the gap.
+    /// Each prefix enters and leaves the stack at most once. A possible
+    /// conflict defers to the normal check after mode and path validation.
+    fn staged_order(&self, data: &[u8]) -> Result<bool, Error> {
+        let mut prefixes: Vec<&[u8]> = Vec::new();
+        let mut conflict = false;
+        let mut paths = self.rows.iter().map(|&row| self.path(data, row));
+        let Some(mut previous) = paths.next() else {
+            return Ok(false);
+        };
+        for path in paths {
+            if previous >= path {
+                return Err(KernelError::InvalidIndexOrder.into());
+            }
+            if path.get(previous.len()).is_some_and(|&c| c <= b'/') && path.starts_with(previous) {
+                prefixes.push(previous);
+            }
+            while let Some(&prefix) = prefixes.last() {
+                match path.strip_prefix(prefix).and_then(|rest| rest.first()) {
+                    Some(b'/') => conflict = true,
+                    Some(&c) if c < b'/' => break,
+                    _ => {}
+                }
+                prefixes.pop();
+            }
+            previous = path;
+        }
+        Ok(conflict)
+    }
+
     /// The checks `inspection::decode_index` applies after framing, in its
     /// order: entry order, then each row's mode and path, then conflicts
     /// between a file and a directory, then resolve-undo records.
@@ -752,7 +798,10 @@ impl Parts {
         let width = hash.byte_len();
         let stage =
             |row: Row| ((halfword(data, row.record as usize + STAT_LEN + width) >> 12) & 3) as u8;
-        let order = || -> Result<(), Error> {
+        let order = || -> Result<bool, Error> {
+            if self.fully_staged && !self.sparse {
+                return self.staged_order(data);
+            }
             let mut previous: Option<(&[u8], u8)> = None;
             for &row in &self.rows {
                 let next = (self.path(data, row), stage(row));
@@ -763,10 +812,10 @@ impl Parts {
                 }
                 previous = Some(next);
             }
-            Ok(())
+            Ok(true)
         };
         if self.sparse {
-            return order();
+            return order().map(|_| ());
         }
         let paths = || -> Result<(), Error> {
             let mut components = ComponentCache::default();
@@ -797,8 +846,7 @@ impl Parts {
         if self.rows.len() >= 16_384 {
             std::thread::scope(|scope| {
                 let worker = std::thread::Builder::new().spawn_scoped(scope, paths);
-                order()?;
-                let checked = conflicts();
+                let checked = if order()? { conflicts() } else { Ok(()) };
                 let valid = match worker {
                     Ok(handle) => handle
                         .join()
@@ -809,9 +857,11 @@ impl Parts {
                 checked
             })?;
         } else {
-            order()?;
+            let check_conflicts = order()?;
             paths()?;
-            conflicts()?;
+            if check_conflicts {
+                conflicts()?;
+            }
         }
         let mut rest = data
             .get(self.extensions.0..self.extensions.1)

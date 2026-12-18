@@ -735,8 +735,9 @@ impl Repository {
                     self,
                     &anchor,
                     &common,
-                    view.iter()
-                        .filter(|entry| entry.path.ends_with(b".gitattributes"))
+                    (0..view.len())
+                        .filter(|&pos| view.path(pos).ends_with(b".gitattributes"))
+                        .filter_map(|pos| view.get(pos))
                         .map(EntryRef::to_index_entry),
                 )?;
                 worktree.enable_diff_warnings();
@@ -756,11 +757,24 @@ impl Repository {
                 let mut dirs = crate::status::DirCache::new(&anchor);
                 let mut checks = ContentChecks::new(&view, &trust, paths.is_empty());
                 let parallel_stat = checks.parallel_stat();
-                for (pos, entry) in view
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, entry)| selected(entry.path))
-                {
+                for pos in 0..view.len() {
+                    let path = view.path(pos);
+                    if !selected(path) {
+                        continue;
+                    }
+                    // A guarded row is plain, regular, and already verified
+                    // against this index. There is no baseline tree to merge
+                    // for index-to-worktree comparisons.
+                    #[cfg(target_os = "macos")]
+                    if from_index && parallel_stat {
+                        checks.prefetch_stats(&mut worktree, pos);
+                        if matches!(checks.stats[pos - checks.stat_start], StatCheck::Guarded)
+                            && !worktree.monitor.contains(path)
+                        {
+                            continue;
+                        }
+                    }
+                    let Some(entry) = view.get(pos) else { continue };
                     while baseline
                         .peek()
                         .is_some_and(|row| row.path.as_slice() < entry.path)
@@ -2188,9 +2202,7 @@ impl<'a> ContentChecks<'a> {
         result
     }
 
-    fn fill(&mut self, reader: &mut WorktreeRead<'_>, start: usize) {
-        self.start = start;
-        self.rows.clear();
+    fn prefetch_stats(&mut self, reader: &mut WorktreeRead<'_>, start: usize) {
         let index = self.index;
         // Check the entire metadata prefetch in one scope. Dirty payloads
         // and attribute decisions still use the smaller ordered window.
@@ -2199,10 +2211,24 @@ impl<'a> ContentChecks<'a> {
             let count = (index.len() - start).min(Self::WINDOW * 8);
             self.stats = self.stat_candidates(reader, start, count);
         }
+    }
+
+    fn fill(&mut self, reader: &mut WorktreeRead<'_>, start: usize) {
+        self.start = start;
+        self.rows.clear();
+        let index = self.index;
+        self.prefetch_stats(reader, start);
         let end = (self.stat_start + self.stats.len()).min(start + Self::WINDOW);
         let candidates = &self.stats[start - self.stat_start..];
         let mut pending_reads = 0usize;
         for position in start..end {
+            #[cfg(target_os = "macos")]
+            if matches!(candidates[position - start], StatCheck::Guarded)
+                && !reader.monitor.contains(index.path(position))
+            {
+                self.rows.push(Ok(Check::Clean));
+                continue;
+            }
             let plan = if index.plain(position)
                 && matches!(index.mode(position), 0o100644 | 0o100755)
                 && let Some(entry) = index.get(position)

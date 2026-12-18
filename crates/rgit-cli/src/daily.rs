@@ -437,11 +437,14 @@ pub fn run(
         Command::History(HistoryCommand::Log(args)) => {
             let search = &args.search;
             let repo = Repository::discover_history(directory)?;
-            let mut format = args.pretty.format(
+            let settings = crate::external_git::settings(directory, Some(&repo), overrides)?;
+            crate::configure_quoting(&settings)?;
+            let mut format = args.pretty.format_with_settings(
                 &repo,
                 directory,
                 overrides,
                 args.filters.has_identity_pattern(),
+                &settings,
             )?;
             format.show_parents = search.show_parents;
             if args.walk_reflogs {

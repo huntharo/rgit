@@ -346,7 +346,12 @@ impl WalkGraph {
                 let mut level = 0;
                 let mut date = 0;
                 for &parent in layer.parents(i).iter() {
-                    let (p, j) = self.local(parent);
+                    // Edges within the current layer need no chain search.
+                    let (p, j) = if (parent as usize) >= layer.start {
+                        (layer, parent as usize - layer.start)
+                    } else {
+                        self.local(parent)
+                    };
                     level = level.max(p.level(j));
                     if layer.offsets.is_some() {
                         date = date.max(p.date(j)?);
@@ -391,6 +396,12 @@ impl WalkGraph {
         self.layers.iter().rev().find_map(|l| l.position(id))
     }
     fn local(&self, pos: u32) -> (&WalkLayer, usize) {
+        // The oldest layer typically covers almost all positions.
+        if let Some(first) = self.layers.first()
+            && (pos as usize) < first.end
+        {
+            return (first, pos as usize);
+        }
         let i = self.layers.partition_point(|l| l.end <= pos as usize);
         let l = &self.layers[i];
         (l, pos as usize - l.start)
@@ -399,7 +410,22 @@ impl WalkGraph {
         if self.layers.len() == 1 {
             positions.sort_unstable();
         } else {
-            positions.sort_by_key(|&p| self.id(p));
+            // Each layer is already in OID order. Preserve these sorted
+            // runs and compare full IDs only for ties in the first word.
+            let mut keys: Vec<_> = positions
+                .iter()
+                .map(|&pos| {
+                    let (layer, row) = self.local(pos);
+                    (
+                        be(&layer.raw, layer.names + row * layer.hash.byte_len()),
+                        pos,
+                    )
+                })
+                .collect();
+            keys.sort_by(|&(a, i), &(b, j)| a.cmp(&b).then_with(|| self.id(i).cmp(&self.id(j))));
+            for (out, (_, pos)) in positions.iter_mut().zip(keys) {
+                *out = pos;
+            }
         }
     }
     pub(crate) fn id(&self, pos: u32) -> Oid {

@@ -363,7 +363,7 @@ fn now() -> Result<i64> {
 }
 
 fn porcelain(
-    out: &mut impl Write,
+    out: &mut Vec<u8>,
     blame: &Blame,
     mailmap: &Mailmap,
     display: &Display<'_>,
@@ -372,6 +372,13 @@ fn porcelain(
     let mut seen = HashSet::new();
     // The file name last reported for each commit.
     let mut named: std::collections::HashMap<_, &[u8]> = std::collections::HashMap::new();
+    // Line porcelain repeats the same metadata for each origin. Refer
+    // back to the first rendered bytes, including its exact path identity.
+    let mut metadata: Vec<Option<std::ops::Range<usize>>> = if layout == Layout::Lines {
+        vec![None; blame.origins.len()]
+    } else {
+        Vec::new()
+    };
     let mut group_end = 0;
     let now = now()?;
     for (i, line) in blame.lines.iter().enumerate() {
@@ -395,42 +402,52 @@ fn porcelain(
             write!(out, " {}", group_end - i)?;
         }
         writeln!(out)?;
-        let first = seen.insert(origin.id);
-        let renamed = starts && named.insert(origin.id, &origin.path) != Some(&origin.path);
-        if layout == Layout::Lines || first {
-            if let Some(data) = &origin.commit {
-                let commit = Commit::parse(data, origin.id.kind())?;
-                person(out, "author", &mailmap.map_person(&commit.author))?;
-                person(out, "committer", &mailmap.map_person(&commit.committer))?;
-                out.write_all(b"summary ")?;
-                out.write_all(&subject(commit.message))?;
-                out.write_all(b"\n")?;
-            } else {
-                let (name, email) = uncommitted(origin);
-                for label in ["author", "committer"] {
-                    write!(out, "{label} ")?;
-                    out.write_all(name)?;
-                    write!(out, "\n{label}-mail <")?;
-                    out.write_all(email)?;
-                    write!(out, ">\n{label}-time {now}\n{label}-tz +0000\n")?;
+        if let Some(Some(range)) = metadata.get(line.origin) {
+            out.extend_from_within(range.clone());
+        } else {
+            let start = out.len();
+            let first = layout == Layout::Lines || seen.insert(origin.id);
+            let renamed = layout != Layout::Lines
+                && starts
+                && named.insert(origin.id, &origin.path) != Some(&origin.path);
+            if first {
+                if let Some(data) = &origin.commit {
+                    let commit = Commit::parse(data, origin.id.kind())?;
+                    person(out, "author", &mailmap.map_person(&commit.author))?;
+                    person(out, "committer", &mailmap.map_person(&commit.committer))?;
+                    out.write_all(b"summary ")?;
+                    out.write_all(&subject(commit.message))?;
+                    out.write_all(b"\n")?;
+                } else {
+                    let (name, email) = uncommitted(origin);
+                    for label in ["author", "committer"] {
+                        write!(out, "{label} ")?;
+                        out.write_all(name)?;
+                        write!(out, "\n{label}-mail <")?;
+                        out.write_all(email)?;
+                        write!(out, ">\n{label}-time {now}\n{label}-tz +0000\n")?;
+                    }
+                    out.write_all(b"summary Version of ")?;
+                    out.write_all(&origin.path)?;
+                    out.write_all(b" from ")?;
+                    out.write_all(origin.contents.as_deref().unwrap_or(&origin.path))?;
+                    out.write_all(b"\n")?;
                 }
-                out.write_all(b"summary Version of ")?;
-                out.write_all(&origin.path)?;
-                out.write_all(b" from ")?;
-                out.write_all(origin.contents.as_deref().unwrap_or(&origin.path))?;
-                out.write_all(b"\n")?;
+                if boundary(origin, display) {
+                    out.write_all(b"boundary\n")?;
+                }
             }
-            if boundary(origin, display) {
-                out.write_all(b"boundary\n")?;
+            if layout == Layout::Incremental || first || renamed {
+                if let Some((parent, path)) = &origin.previous {
+                    write!(out, "previous {parent} ")?;
+                    write_entry_path(out, path, false, false)?;
+                }
+                out.write_all(b"filename ")?;
+                write_entry_path(out, &origin.path, false, false)?;
             }
-        }
-        if layout == Layout::Incremental || layout == Layout::Lines || first || renamed {
-            if let Some((parent, path)) = &origin.previous {
-                write!(out, "previous {parent} ")?;
-                write_entry_path(out, path, false, false)?;
+            if let Some(slot) = metadata.get_mut(line.origin) {
+                *slot = Some(start..out.len());
             }
-            out.write_all(b"filename ")?;
-            write_entry_path(out, &origin.path, false, false)?;
         }
         if layout == Layout::Incremental {
             continue;
