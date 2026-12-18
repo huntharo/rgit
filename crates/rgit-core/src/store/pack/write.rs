@@ -184,30 +184,10 @@ impl<W: Write> PackWriter<W> {
 
     /// Immediately emit an authenticated full object as the new base of
     /// a selected suffix of a delta chain. No external base enters the pack.
-    pub(in crate::store) fn write_base(&mut self, id: Oid, object: &Object) -> Result<(), Error> {
+    pub(in crate::store) fn emit_base(&mut self, object: &Object) -> Result<(u64, u32, u8), Error> {
+        let start = self.offset;
         let record = self.full_record(object)?;
-        self.write_record(id, &record)
-    }
-
-    pub(in crate::store) fn reuse_record(
-        &mut self,
-        id: Oid,
-        record: &CompressedRecord<'_>,
-        base: Option<(Oid, u8)>,
-    ) -> Result<Option<u8>, Error> {
-        if self.entries.contains_key(&id) {
-            return Ok(None);
-        }
-        let base = base.and_then(|(id, depth)| {
-            self.entries
-                .get(&id)
-                .map(|&(offset, _)| (id, offset, depth))
-        });
-        let Some((offset, crc, depth)) = self.emit_reused(record, base)? else {
-            return Ok(None);
-        };
-        self.entries.insert(id, (offset, crc));
-        Ok(Some(depth))
+        Ok((start, self.emit_parts(&[], &record)?, 0))
     }
 
     /// Emit a checked record. Dense repacks can collect the resulting index

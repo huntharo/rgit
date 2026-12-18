@@ -36,6 +36,9 @@ const DELTA_LIMIT: usize = 512;
 const PEEL_LIMIT: usize = 64;
 const DELTA_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const DELTA_CACHE_MAX_ENTRIES: usize = 256;
+const SHARED_BASE_MIN: usize = 256 * 1024;
+// Leave room for neighboring roots even after one oversized object.
+const SHARED_BASE_MAX: usize = DELTA_CACHE_MAX_BYTES * 3 / 4;
 const HEADER_CACHE_MAX_ENTRIES: usize = 32_768;
 const PACK_BLOOM_MAX_BYTES: usize = 256 * 1024;
 const LOOSE_SHARD_BLOOM_MAX_BYTES: usize = 16 * 1024;
@@ -798,6 +801,7 @@ pub(crate) struct ReadSession<D> {
     verify_packs: bool,
     pub(crate) long_walk: bool,
     pub(crate) inspection: bool,
+    connectivity: bool,
     stream_tip: bool,
     cached_tip: Option<(Oid, Object)>,
     loose_shards: Option<LooseShards>,
@@ -917,6 +921,26 @@ impl DeltaBaseCache {
     }
 }
 
+// A large, frequently copied delta can cost more to reconstruct than
+// its root. Keep these in separate bounded LRUs so neither evicts the
+// other. No lock is held while following dependencies.
+struct SharedBases {
+    roots: std::sync::Mutex<DeltaBaseCache>,
+    deltas: std::sync::Mutex<DeltaBaseCache>,
+}
+
+impl Default for SharedBases {
+    fn default() -> Self {
+        Self {
+            roots: Default::default(),
+            deltas: std::sync::Mutex::new(DeltaBaseCache {
+                max_bytes: DELTA_CACHE_MAX_BYTES / 2,
+                ..Default::default()
+            }),
+        }
+    }
+}
+
 enum BaseCache<'a> {
     None,
     Session,
@@ -928,7 +952,11 @@ impl BaseCache<'_> {
     fn get(&mut self, catalog: &mut Catalog, key: (usize, u64), is_top: bool) -> Option<Resolved> {
         match self {
             Self::None => None,
-            Self::Session | Self::Connectivity => catalog.delta_cache.get(key),
+            Self::Session => catalog.delta_cache.get(key),
+            Self::Connectivity => catalog
+                .delta_cache
+                .get(key)
+                .or_else(|| catalog.shared_bases.as_ref()?.deltas.lock().ok()?.get(key)),
             Self::Batch(bases) => {
                 let cached = bases.entries.get(&key).cloned()?;
                 if is_top {
@@ -946,6 +974,10 @@ impl BaseCache<'_> {
             Self::None => {}
             // Large intermediate images can evict their own shared root.
             // A later sibling then has to inflate the root all over again.
+            Self::Connectivity
+                if catalog.connectivity
+                    && value.depth != 0
+                    && value.object.data.len() > SHARED_BASE_MIN => {}
             Self::Connectivity
                 if value.depth != 0 && value.object.data.len() > DELTA_CACHE_MAX_BYTES / 4 => {}
             Self::Session | Self::Connectivity => catalog.delta_cache.insert(key, value),
@@ -1047,14 +1079,62 @@ impl ReadSession<ObjectDatabase> {
     /// Independent cursors over an already opened local pack catalog.
     /// Never speculate on a database that can trigger a promisor fetch.
     pub(crate) fn history_reader(&self) -> Option<Self> {
+        let mut reader = Self::bounded(
+            ObjectDatabase::own(self.db.objects.clone(), self.db.kind),
+            self.object_limit,
+        );
+        reader.catalog = Some(Some(self.fork_catalog(8)?));
+        Some(reader)
+    }
+}
+
+impl ReadSession<&ObjectDatabase> {
+    /// Speculative tree reads must use the same local pack snapshot.
+    /// Decline alternate and lazy stores and leave wide trees to the
+    /// ordinary reader. Selections of 128 trees retain at most 4 MiB.
+    #[cfg(unix)]
+    pub(crate) fn tree_reader(&self) -> Option<Self> {
+        let mut catalog = self.fork_catalog(PACK_LIMIT)?;
+        catalog.connectivity = true;
+        catalog.delta_cache.max_bytes = 512 * 1024;
+        let mut reader = Self::bounded(self.db, 32 * 1024);
+        reader.connectivity = true;
+        reader.catalog = Some(Some(catalog));
+        Some(reader)
+    }
+
+    /// The ordering pass has already populated the point indexes. Workers
+    /// can share immutable tables but must keep their own file cursors.
+    pub(crate) fn connectivity_reader(&mut self) -> Self {
+        let mut reader = Self::new(self.db);
+        reader.connectivity = true;
+        #[cfg(unix)]
+        if let Some(mut catalog) = self.fork_catalog(PACK_LIMIT) {
+            catalog.connectivity = true;
+            catalog.long_walk = false;
+            // Only forks of this catalog generation share physical keys.
+            // A retry after pack retirement opens a fresh, private cache.
+            if let Some(Some(parent)) = &mut self.catalog {
+                catalog.shared_bases = Some(parent.shared_bases.get_or_insert_default().clone());
+                catalog.delta_cache.max_bytes = SHARED_BASE_MIN;
+            }
+            reader.catalog = Some(Some(catalog));
+        }
+        reader
+    }
+}
+
+#[cfg(unix)]
+impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
+    fn fork_catalog(&self, max_slots: usize) -> Option<Catalog> {
         let c = self.catalog.as_ref()?.as_ref()?;
         if !self.long_walk
             || self.verify_packs
             || !c.midx.is_empty()
-            || self.db.promisor.is_some()
-            || !self.db.alternates.is_empty()
-            || !self.db.replacements.is_empty()
-            || c.slots.len() > 8
+            || self.db.borrow().promisor.is_some()
+            || !self.db.borrow().alternates.is_empty()
+            || !self.db.borrow().replacements.is_empty()
+            || c.slots.len() > max_slots
             || !c.slots.iter().any(|slot| slot.point.is_some())
         {
             return None;
@@ -1073,11 +1153,7 @@ impl ReadSession<ObjectDatabase> {
                 pack: None,
             });
         }
-        let mut reader = Self::bounded(
-            ObjectDatabase::own(self.db.objects.clone(), self.db.kind),
-            self.object_limit,
-        );
-        reader.catalog = Some(Some(Catalog {
+        Some(Catalog {
             pack_dir: c.pack_dir.clone(),
             hash: c.hash,
             midx: Vec::new(),
@@ -1093,9 +1169,11 @@ impl ReadSession<ObjectDatabase> {
             delta_cache: DeltaBaseCache::default(),
             long_walk: true,
             inspection: c.inspection,
+            connectivity: false,
             bulk_transfer: false,
-        }));
-        Some(reader)
+            shared_bases: None,
+            reuse_positions: None,
+        })
     }
 }
 
@@ -1138,6 +1216,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             verify_packs: false,
             long_walk: false,
             inspection: false,
+            connectivity: false,
             stream_tip: false,
             cached_tip: None,
             loose_shards: None,
@@ -1726,6 +1805,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     });
                     if let Some(Some(catalog)) = &mut self.catalog {
                         catalog.inspection = self.inspection;
+                        catalog.connectivity = self.connectivity;
                     }
                     if self.long_walk
                         && let Some(Some(catalog)) = &mut self.catalog
@@ -1804,6 +1884,29 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if !visited.insert(key) {
                 return Err(Error::DeltaCycle.into());
             }
+            // Only share full, positional OFS bases. Indexed reads must
+            // still authenticate their own CRC and object ID. Check the
+            // header using the worker's window before taking the lock so
+            // ordinary blobs and delta instructions decode in parallel.
+            let shared = if matches!(cache, BaseCache::Connectivity)
+                && entry.oid.is_none()
+                && catalog.shared_bases.is_some()
+                && catalog.slots[slot].point.is_some()
+                && matches!(
+                    catalog.open_pack(slot)?.record_header(entry)?,
+                    (
+                        pack::Kind::Object(ObjectKind::Blob),
+                        SHARED_BASE_MIN..=SHARED_BASE_MAX
+                    )
+                ) {
+                catalog.shared_bases.clone()
+            } else {
+                None
+            };
+            let mut bases = shared.as_ref().and_then(|cache| cache.roots.lock().ok());
+            if let Some(base) = bases.as_mut().and_then(|cache| cache.get(key)) {
+                break base;
+            }
             let (kind, data) = match record {
                 Some(record) => record.inflate(catalog.decode.get_or_insert_default())?,
                 None => catalog.read(
@@ -1822,7 +1925,11 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     loose::verify(oid, &object)?;
                 }
                 let resolved = Resolved::from_verified(object, entry.oid);
-                cache.insert(catalog, key, &resolved);
+                if let Some(mut bases) = bases {
+                    bases.insert(key, &resolved);
+                } else {
+                    cache.insert(catalog, key, &resolved);
+                }
                 break resolved;
             }
             if deltas.len() == DELTA_LIMIT {
@@ -1878,7 +1985,17 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 delta_bytes: resolved.delta_bytes + delta.len(),
                 verified_oid: id,
             };
-            cache.insert(catalog, key, &resolved);
+            if matches!(cache, BaseCache::Connectivity)
+                && id.is_none()
+                && delta.len() >= SHARED_BASE_MIN
+                && resolved.object.data.len() <= DELTA_CACHE_MAX_BYTES / 4
+                && let Some(shared) = &catalog.shared_bases
+                && let Ok(mut cache) = shared.deltas.lock()
+            {
+                cache.insert(key, &resolved);
+            } else {
+                cache.insert(catalog, key, &resolved);
+            }
         }
         Ok(resolved)
     }
@@ -1966,6 +2083,30 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             return Err(Err(err));
         }
         result.map_err(Ok)
+    }
+
+    /// Keep transfer bitmap validation linear after a full repack.
+    /// Additional packs still require the complete inventory checks.
+    pub(super) fn validate_bitmap_inventory(
+        &self,
+        midx: &Midx,
+        order: &[usize],
+    ) -> Result<(), Error> {
+        let db = self.db.borrow();
+        if let [name] = midx.pack_names()
+            && let Some(mut catalog) = Catalog::open_with_midx(&db.objects, db.kind, false)?
+            && catalog.slots.len() == 1
+            && catalog.slots[0].idx_name == *name
+        {
+            let index = catalog
+                .index_ordered(0, Some(order))?
+                .ok_or(Error::Malformed("MIDX pack has no index"))?;
+            if index.pack_hash() != idx_oid(name, db.kind)? {
+                return Err(Error::Checksum("pack index name"));
+            }
+            return midx.validate_single_index(index);
+        }
+        midx.validate_inventory(db.kind, &self.physical_pack_inventory(false)?)
     }
 
     pub(crate) fn physical_pack_inventory(&self, verify: bool) -> Result<PackInventory, Error> {
@@ -2226,6 +2367,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 .ok_or(Error::Malformed("missing verified index"))?;
             let pack = catalog.open_pack(slot).map_err(Error::from)?;
             pack.verify()?;
+            let mut offsets = None;
             for entry in index.entries_in_pack_order() {
                 let entry = entry?;
                 let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
@@ -2238,7 +2380,12 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 let record = pack.read_compressed(entry, &mut compressed)?;
                 let base = match record.kind {
                     pack::Kind::Object(_) => None,
-                    pack::Kind::Offset(offset) => index.at(offset)?.oid,
+                    pack::Kind::Offset(offset) => {
+                        offsets
+                            .get_or_insert_with(|| pack::PackPositions::new(&index))
+                            .at(&index, offset)?
+                            .oid
+                    }
                     pack::Kind::Reference(id) => Some(id),
                 }
                 .and_then(|base| {
@@ -2282,7 +2429,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     /// Plan in physical order before emitting anything, so a disappearing
     /// pack can restart catalog discovery without duplicating output. MIDX
     /// offsets alone cannot establish a CRC or an exact record boundary.
-    fn reuse_plan(&mut self, selected: &BTreeSet<Oid>) -> Result<Vec<(usize, u64)>, Error> {
+    fn reuse_plan(&mut self, selected: &BTreeSet<Oid>) -> Result<Vec<Vec<(u32, u32)>>, Error> {
         let shards = self.shards();
         let mut loose = LooseShardBloomCache::new();
         self.with_catalog(|db, catalog| {
@@ -2303,7 +2450,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     }
                 }
             }
-            for &id in selected {
+            plan.resize_with(catalog.slots.len(), Vec::new);
+            for (row, &id) in selected.iter().enumerate() {
                 if !catalog.verified && shards.contains(id) {
                     // Fresh negative filters per plan. Unreadable or
                     // oversized shards and all positives still use lstat.
@@ -2322,12 +2470,14 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     && catalog.index(slot)?.is_some()
                 {
                     catalog.open_pack(slot)?.verify()?;
-                    // Keep one physical address per selected record. The
-                    // immutable index already holds the ID, end and CRC.
-                    plan.push((slot, entry.offset));
+                    // Both ordinals fit the pack object limit. A plan
+                    // survives sorting without retaining a second OID set.
+                    plan[slot].push((entry.position, row as u32));
                 }
             }
-            plan.sort_unstable();
+            for rows in &mut plan {
+                rows.sort_unstable();
+            }
             Ok(plan)
         })
     }
@@ -2365,115 +2515,128 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         deltas: bool,
         mut checks: CopyChecks<'_, E>,
     ) -> Result<BTreeSet<Oid>, E> {
-        let mut plan = self.reuse_plan(selected)?;
+        let plan = self.reuse_plan(selected)?;
         let Some(Some(catalog)) = self.catalog.as_mut() else {
             return Ok(BTreeSet::new());
         };
-        let mut reused = BTreeMap::new();
-        let mut cache = ResolvedBases::default();
-        // A REF_DELTA can precede its base. Defer it and its descendants
-        // until the base is emitted. Depth and verification bound retries.
-        let mut pending = BTreeMap::<Oid, Vec<(usize, u64)>>::new();
+        let mut output = vec![None; selected.len()];
         let mut compressed = Vec::new();
-        plan.reverse();
-        while let Some((slot, offset)) = plan.pop() {
-            let entry = catalog.at(slot, offset, None).map_err(Error::from)?;
-            if let CopyChecks::Quarantine(check) = &checks {
-                check()?;
+        let mut cache = ResolvedBases::default();
+        for (slot, mut records) in plan.into_iter().enumerate() {
+            if records.is_empty() {
+                continue;
             }
-            let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
-            let record = catalog
-                .open_pack(slot)
-                .map_err(Error::from)?
-                .read_compressed(entry, &mut compressed)?;
-            let base = match record.kind {
-                pack::Kind::Object(_) => None,
-                _ if !deltas => continue,
-                pack::Kind::Offset(offset) => {
-                    catalog.at(slot, offset, None).map_err(Error::from)?.oid
+            let index = catalog.slots[slot]
+                .index
+                .clone()
+                .ok_or(Error::Malformed("missing reuse index"))?;
+            catalog.reuse_positions = None;
+            let mut rows = vec![u32::MAX; index.object_count()];
+            for &(pos, row) in &records {
+                rows[pos as usize] = row;
+            }
+            // REF_DELTA can point forward. Wake it only when this
+            // physical base was emitted. Another pack's copy never
+            // authorizes a dependency in the quarantined stream.
+            let mut waiting = BTreeMap::<u32, Vec<(u32, u32)>>::new();
+            records.reverse();
+            while let Some((pos, row)) = records.pop() {
+                if let CopyChecks::Quarantine(check) = &checks {
+                    check()?;
                 }
-                pack::Kind::Reference(base) => {
-                    if catalog
-                        .index(slot)
-                        .map_err(Error::from)?
-                        .map(|index| index.find(base))
-                        .transpose()?
-                        .flatten()
-                        .is_none()
-                    {
+                let entry = index.entry_at(pos as usize)?;
+                let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
+                let record = catalog
+                    .open_pack(slot)
+                    .map_err(Error::from)?
+                    .read_compressed(entry, &mut compressed)?;
+                let base_offset = match record.kind {
+                    pack::Kind::Object(_) => None,
+                    _ if !deltas => continue,
+                    pack::Kind::Offset(offset) => Some(offset),
+                    pack::Kind::Reference(id) => {
+                        let Some(offset) = index.find_offset(id)? else {
+                            continue;
+                        };
+                        Some(offset)
+                    }
+                };
+                let dependency = if let Some(offset) = base_offset {
+                    let (_, positions) = catalog
+                        .reuse_positions
+                        .get_or_insert_with(|| (slot, pack::PackPositions::new(&index)));
+                    let base = positions.at(&index, offset)?;
+                    let base_row = rows[base.position as usize];
+                    let base_id = base.oid.ok_or(Error::Malformed("missing indexed base"))?;
+                    if base_row == u32::MAX {
+                        if matches!(checks, CopyChecks::Quarantine(_))
+                            && !selected.contains(&base_id)
+                        {
+                            // A branch cut can exclude the physical base.
+                            // Authenticate the first selected record in full.
+                            let resolved = Self::resolve_entry(
+                                Some(self.db.borrow()),
+                                catalog,
+                                slot,
+                                entry,
+                                BaseCache::Session,
+                                Some(&record),
+                                self.object_limit,
+                            )
+                            .map_err(Error::from)?;
+                            output[row as usize] = Some(writer.emit_base(&resolved.object)?);
+                            if let Some(pending) = waiting.remove(&pos) {
+                                records.extend(pending);
+                            }
+                        }
                         continue;
                     }
-                    Some(base)
-                }
-            };
-            let dependency = if let Some(base) = base {
-                let Some(&(base_slot, depth)) = reused.get(&base) else {
-                    if selected.contains(&base) {
-                        pending.entry(base).or_default().push((slot, offset));
-                    } else if matches!(checks, CopyChecks::Quarantine(_)) {
-                        // A branch cut can exclude a physical base but keep
-                        // many of its descendants. Reconstruct only the first
-                        // selected object, then reuse the compressed suffix.
-                        let resolved = Self::resolve_entry(
+                    let Some((offset, _, depth)) = output[base_row as usize] else {
+                        waiting.entry(base.position).or_default().push((pos, row));
+                        continue;
+                    };
+                    Some((base_id, offset, depth))
+                } else {
+                    None
+                };
+                let verified = if matches!(checks, CopyChecks::Outgoing(_))
+                    || (!catalog.verified && matches!(checks, CopyChecks::Inventory))
+                {
+                    Some(
+                        Self::resolve_entry(
                             Some(self.db.borrow()),
                             catalog,
                             slot,
                             entry,
-                            BaseCache::Session,
+                            BaseCache::Batch(&mut cache),
                             Some(&record),
                             self.object_limit,
                         )
-                        .map_err(Error::from)?;
-                        writer.write_base(id, &resolved.object)?;
-                        reused.insert(id, (slot, 0));
-                        if let Some(waiting) = pending.remove(&id) {
-                            plan.extend(waiting);
-                        }
-                    }
-                    continue;
-                };
-                // Never defer verification of a delta against a different
-                // physical copy of its base. Re-encode through read() instead.
-                if matches!(checks, CopyChecks::Quarantine(_)) && base_slot != slot {
-                    continue;
-                }
-                Some((base, depth))
-            } else {
-                None
-            };
-            // Repack visits and verifies every record in this same catalog
-            // before copying. read_compressed also rechecks its framing and CRC.
-            let verified = if matches!(checks, CopyChecks::Outgoing(_))
-                || (!catalog.verified && matches!(checks, CopyChecks::Inventory))
-            {
-                Some(
-                    Self::resolve_entry(
-                        Some(self.db.borrow()),
-                        catalog,
-                        slot,
-                        entry,
-                        BaseCache::Batch(&mut cache),
-                        Some(&record),
-                        self.object_limit,
+                        .map_err(Error::from)?,
                     )
-                    .map_err(Error::from)?,
-                )
-            } else {
-                None
-            };
-            if let Some(depth) = writer.reuse_record(id, &record, dependency)? {
-                if let (CopyChecks::Outgoing(visit), Some(checked)) = (&mut checks, verified) {
-                    visit(id, &checked.object)?;
-                }
-                reused.insert(id, (slot, depth));
-                if let Some(waiting) = pending.remove(&id) {
-                    plan.extend(waiting);
+                } else {
+                    None
+                };
+                if let Some(result) = writer.emit_reused(&record, dependency)? {
+                    if let (CopyChecks::Outgoing(visit), Some(checked)) = (&mut checks, verified) {
+                        visit(id, &checked.object)?;
+                    }
+                    output[row as usize] = Some(result);
+                    if let Some(pending) = waiting.remove(&pos) {
+                        records.extend(pending);
+                    }
                 }
             }
         }
-        drop(plan);
-        drop(pending);
-        Ok(reused.into_keys().collect())
+        catalog.reuse_positions = None;
+        let entries = selected
+            .iter()
+            .zip(output)
+            .filter_map(|(&id, row)| row.map(|(offset, crc, _)| (id, (offset, crc))))
+            .collect::<BTreeMap<_, _>>();
+        let reused = entries.keys().copied().collect();
+        writer.install_reused(entries);
+        Ok(reused)
     }
 
     /// Inventory has already parsed or reconstructed each forward index.
@@ -3121,7 +3284,10 @@ struct Catalog {
     delta_cache: DeltaBaseCache,
     long_walk: bool,
     inspection: bool,
+    connectivity: bool,
     bulk_transfer: bool,
+    shared_bases: Option<Arc<SharedBases>>,
+    reuse_positions: Option<(usize, pack::PackPositions)>,
 }
 
 impl Catalog {
@@ -3180,7 +3346,10 @@ impl Catalog {
             delta_cache: DeltaBaseCache::default(),
             long_walk: false,
             inspection: false,
+            connectivity: false,
             bulk_transfer: false,
+            shared_bases: None,
+            reuse_positions: None,
         }
     }
 
@@ -3358,11 +3527,22 @@ impl Catalog {
             delta_cache: DeltaBaseCache::default(),
             long_walk: false,
             inspection: false,
+            connectivity: false,
             bulk_transfer: false,
+            shared_bases: None,
+            reuse_positions: None,
         }))
     }
 
     fn index(&mut self, slot: usize) -> Result<Option<&Index>, CatalogError> {
+        self.index_ordered(slot, None)
+    }
+
+    fn index_ordered(
+        &mut self,
+        slot: usize,
+        order: Option<&[usize]>,
+    ) -> Result<Option<&Index>, CatalogError> {
         let slot = self
             .slots
             .get_mut(slot)
@@ -3376,7 +3556,7 @@ impl Catalog {
             )?
             .ok_or(CatalogError::Unavailable("disappearing pack index"))?;
             self.index_budget -= raw.len();
-            slot.index = Some(Arc::new(Index::parse(self.hash, raw)?));
+            slot.index = Some(Arc::new(Index::parse_ordered(self.hash, raw, order)?));
         }
         Ok(slot.index.as_deref())
     }
@@ -3385,15 +3565,20 @@ impl Catalog {
         if self.slots[slot].point.is_some() {
             return Ok(Entry::from_offset(offset, oid));
         }
-        if let Some(index) = self.index(slot)? {
-            let entry = index.at(offset)?;
-            if oid.is_some() && entry.oid != oid {
-                return Err(Error::Malformed("multi-pack-index does not match pack index").into());
-            }
-            Ok(entry)
+        let entry = if let Some((active, positions)) = &self.reuse_positions
+            && *active == slot
+            && let Some(index) = &self.slots[slot].index
+        {
+            positions.at(index, offset)?
+        } else if let Some(index) = self.index(slot)? {
+            index.at(offset)?
         } else {
-            Ok(Entry::from_offset(offset, oid))
+            return Ok(Entry::from_offset(offset, oid));
+        };
+        if oid.is_some() && entry.oid != oid {
+            return Err(Error::Malformed("multi-pack-index does not match pack index").into());
         }
+        Ok(entry)
     }
 
     fn pack_order(&mut self, slot: usize) -> Result<Vec<Entry>, CatalogError> {
@@ -3584,6 +3769,7 @@ impl Catalog {
                 slot.index.as_deref(),
                 slot.point.as_deref(),
                 self.inspection,
+                self.connectivity,
             );
             slot.pack = Some(match pack {
                 Ok(mut pack) => {
@@ -3950,6 +4136,172 @@ mod tests {
             let work = super::super::hotpath_counters();
             assert_eq!((work.object_reads, work.odb_blob_reads), (1, 1));
             assert_eq!(work.streamed_blob_bytes, usize::from(byte != b'c'));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seeded_partial_reuse_preserves_exact_object_set() -> Result<(), Box<dyn std::error::Error>> {
+        let runs = std::env::var("RGIT_MBT_RUNS").map_or(Ok(12), |s| s.parse::<u64>())?;
+        for seed in 0..runs {
+            let hash = if seed.is_multiple_of(2) {
+                HashKind::Sha1
+            } else {
+                HashKind::Sha256
+            };
+            let root = tempfile::tempdir()?;
+            let id = |byte| loose::object_id(hash, ObjectKind::Blob, &[byte]);
+            let mut state = seed;
+            let mut next = || {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            };
+            // Permute physical order independently of the acyclic REF
+            // dependencies. Selection can cut at any level in the DAG.
+            let mut rows = Vec::new();
+            let mut expected = BTreeMap::new();
+            for byte in 0..32u8 {
+                let data = if byte == 0 {
+                    record(vec![0x31], &[byte])?
+                } else {
+                    let mut header = vec![0x74];
+                    header.extend_from_slice(id(next() as u8 % byte)?.as_bytes());
+                    record(header, &[1, 1, 1, byte])?
+                };
+                rows.push((id(byte)?, data));
+                let j = next() as usize % rows.len();
+                rows.swap(byte as usize, j);
+                if !next().is_multiple_of(3) || byte == 31 {
+                    expected.insert(id(byte)?, vec![byte]);
+                }
+            }
+            let db = header_fixture(root.path(), hash, &rows)?;
+            let mut session = ReadSession::new(&db);
+            let selected = expected.keys().copied().collect();
+            let file = std::fs::File::create(root.path().join("pack"))?;
+            let stream = pack::PackStream::start(file, hash, expected.len())?;
+            let mut writer = pack::write::PackWriter::new(stream, u64::MAX);
+            let copied =
+                session.stage_selected(&selected, &mut writer, || Ok::<_, crate::Error>(()))?;
+            assert_eq!(copied, selected, "seed={seed}");
+            let (stream, _, entries) = writer.finish()?;
+            let index = pack::transfer::encode_index(stream.finish()?, &entries)?;
+            let anchor = Anchor::open(root.path(), crate::fsx::Root::CommonDir)?;
+            let received = std::sync::Mutex::new(BTreeMap::new());
+            ReadSession::<&ObjectDatabase>::inspect_indexed_pack(
+                &anchor,
+                hash,
+                index,
+                |oid, object| {
+                    received
+                        .lock()
+                        .map_err(|_| Error::Malformed("test receiver lock"))?
+                        .insert(oid, object.data.clone());
+                    Ok::<_, Error>(())
+                },
+            )?;
+            assert_eq!(
+                received.into_inner().map_err(|_| "test receiver lock")?,
+                expected,
+                "seed={seed}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_reuse_positions_scale_with_selected_rows() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            for n in [32, 64, 128] {
+                let root = tempfile::tempdir()?;
+                let id = |byte| loose::object_id(hash, ObjectKind::Blob, &[byte]);
+                let mut rows = vec![(id(0)?, record(vec![0x31], &[0])?)];
+                let mut distance = rows[0].1.len();
+                for byte in 1..=n {
+                    let mut header = vec![0x64];
+                    if distance >= 128 {
+                        header.push(0x80 | ((distance >> 7) - 1) as u8);
+                    }
+                    header.push((distance & 127) as u8);
+                    let delta = record(header, &[1, 1, 1, byte])?;
+                    distance += delta.len();
+                    rows.push((id(byte)?, delta));
+                }
+                let db = header_fixture(root.path(), hash, &rows)?;
+                let selected = rows.iter().step_by(2).map(|r| r.0).collect::<BTreeSet<_>>();
+                let mut session = ReadSession::new(&db);
+                let stream = pack::PackStream::start(std::io::sink(), hash, selected.len())?;
+                let mut writer = pack::write::PackWriter::new(stream, u64::MAX);
+                pack::OFFSET_SEARCHES.set(0);
+                super::super::reset_hotpath_counters();
+                let copied =
+                    session.stage_selected(&selected, &mut writer, || Ok::<_, crate::Error>(()))?;
+                assert_eq!(copied, selected);
+                let hits = pack::OFFSET_SEARCHES.get();
+                assert!(hits <= selected.len(), "{hash:?} n={n} searches={hits}");
+                let work = super::super::hotpath_counters();
+                assert_eq!(
+                    (work.pack_record_reads, work.packed_objects),
+                    (selected.len(), 0)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_reuse_workers_share_one_large_offset_base() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let root = tempfile::tempdir()?;
+            let base = vec![0; 256 * 1024];
+            let mut rows = vec![(
+                loose::object_id(hash, ObjectKind::Blob, &base)?,
+                record(vec![0xb0, 0x80, 0x80, 1], &base)?,
+            )];
+            let mut distance = rows[0].1.len();
+            for byte in 1..=64 {
+                assert!((128..16384).contains(&distance));
+                let header = vec![
+                    0x66,
+                    0x80 | ((distance >> 7) - 1) as u8,
+                    (distance & 127) as u8,
+                ];
+                let delta = record(header, &[0x80, 0x80, 0x10, 1, 1, byte])?;
+                distance += delta.len();
+                rows.push((loose::object_id(hash, ObjectKind::Blob, &[byte])?, delta));
+            }
+            let db = header_fixture(root.path(), hash, &rows)?;
+            // Force the positional path even on this tiny pack.
+            let mut catalog = Catalog::open_points(&db.objects, hash)?.ok_or("no catalog")?;
+            let mut budget = INDEX_BUDGET;
+            let point = pack::point::PointIndex::open(
+                &catalog.pack_dir,
+                &catalog.slots[0].idx_name,
+                hash,
+                &mut budget,
+            )?;
+            catalog.slots[0].point = Some(Box::new(point));
+            let mut hints = ReadSession::new(&db);
+            hints.long_walk = true;
+            hints.catalog = Some(Some(catalog));
+            super::super::reset_hotpath_counters();
+            // Independent cursors, deterministic ordering for work counts.
+            for group in rows[1..].chunks(8) {
+                let mut worker = hints.connectivity_reader();
+                for &(oid, _) in group {
+                    assert!(worker.verify_packed_blob(oid)?);
+                }
+            }
+            assert_eq!(
+                super::super::hotpath_counters().pack_record_reads,
+                rows.len()
+            );
         }
         Ok(())
     }

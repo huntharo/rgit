@@ -51,8 +51,12 @@ impl Layout {
     }
 
     fn inverse(&self) -> Vec<usize> {
-        let mut result = vec![0; self.ids.len()];
-        for (pos, &row) in self.order.iter().enumerate() {
+        Self::invert(&self.order)
+    }
+
+    fn invert(order: &[usize]) -> Vec<usize> {
+        let mut result = vec![0; order.len()];
+        for (pos, &row) in order.iter().enumerate() {
             result[row] = pos;
         }
         result
@@ -398,7 +402,7 @@ struct Bitmap<'a> {
 }
 
 impl<'a> Bitmap<'a> {
-    fn parse(checksum: Oid, raw: &'a [u8], layout: &Layout) -> Result<Self, Error> {
+    fn parse(checksum: Oid, raw: &'a [u8], order: &[usize]) -> Result<Self, Error> {
         let body = verify_index(checksum.kind(), raw).map_err(|error| match error {
             Error::Checksum(_) => Error::Checksum("bitmap"),
             error => error,
@@ -418,7 +422,7 @@ impl<'a> Bitmap<'a> {
             return Err(Error::Unsupported("bitmap options"));
         }
         let length = take_u32(&mut input)? as usize;
-        let objects = layout.ids.len();
+        let objects = order.len();
         if length > objects || objects > MAX_OBJECTS || length > input.len() / 26 {
             return Err(Error::Malformed("bitmap entry count"));
         }
@@ -462,7 +466,7 @@ impl<'a> Bitmap<'a> {
         }
         let mut entries = Vec::with_capacity(length);
         let mut rows = BTreeMap::new();
-        let inverse = layout.inverse();
+        let inverse = Layout::invert(order);
         for i in 0..length {
             let offset = entries_end - input.len();
             let row = take_u32(&mut input)? as usize;
@@ -521,6 +525,9 @@ impl<'a> Bitmap<'a> {
         layout: &Layout,
         set: &mut Bits,
     ) -> Result<bool, Error> {
+        if roots.is_empty() {
+            return Ok(true);
+        }
         let objects = layout.ids.len();
         let inverse = layout.inverse();
         let mut work = 0;
@@ -781,7 +788,7 @@ pub(crate) fn verify_all(objects: &Anchor, kind: HashKind) -> Result<usize, Erro
                 let layout = midx
                     .bitmap_layout(kind, &pack, id)?
                     .ok_or(Error::Malformed("MIDX bitmap without a reverse index"))?;
-                Bitmap::parse(id, &bytes, &layout)?;
+                Bitmap::parse(id, &bytes, &layout.order)?;
                 checked += 1;
             }
             Some(name.into_bytes())
@@ -812,7 +819,7 @@ pub(crate) fn verify_all(objects: &Anchor, kind: HashKind) -> Result<usize, Erro
             return Err(Error::Checksum("bitmap pack index"));
         }
         let layout = Layout::pack(index.rows().collect::<Result<Vec<_>, _>>()?);
-        Bitmap::parse(id, &bytes, &layout)?;
+        Bitmap::parse(id, &bytes, &layout.order)?;
         checked += 1;
     }
     Ok(checked)
@@ -851,16 +858,21 @@ impl BitmapFiles {
     ) -> Result<Option<Answer>, Error> {
         let Self { pack, names } = self;
         if let Some(midx) = super::midx::read(&pack, b"multi-pack-index", kind, PACK_INDEX_LIMIT)? {
-            let trailer = verify_index(kind, &midx)?.len();
+            // Use the trailer only to locate the candidate. Parsing verifies
+            // the checksum before any rows are used, including on a miss.
+            let trailer = midx
+                .len()
+                .checked_sub(kind.byte_len())
+                .ok_or(Error::Malformed("object index trailer"))?;
             let id = Oid::from_bytes(kind, &midx[trailer..])?;
             let name = format!("multi-pack-index-{}.bitmap", crate::ObjectId::from(id));
             if let Some(bytes) = read(&pack, name.as_bytes())? {
                 let midx = Midx::parse(kind, midx, 96)?;
                 {
-                    let layout = midx
-                        .bitmap_layout(kind, &pack, id)?
+                    let order = midx
+                        .bitmap_order(kind, &pack, id)?
                         .ok_or(Error::Malformed("MIDX bitmap without a reverse index"))?;
-                    let bitmap = Bitmap::parse(id, &bytes, &layout)?;
+                    let bitmap = Bitmap::parse(id, &bytes, &order)?;
                     let mut indexed = true;
                     for index in &midx.names {
                         let stem = index
@@ -877,16 +889,27 @@ impl BitmapFiles {
                     if indexed && matches!(query, Query::Pack | Query::Transfer) {
                         // Check MIDX positions against the physical indexes before
                         // using them to select data for a new pack.
-                        let inventory = ReadSession::new(db).physical_pack_inventory(false)?;
-                        midx.validate_inventory(kind, &inventory)?;
+                        ReadSession::new(db).validate_bitmap_inventory(&midx, &order)?;
                     }
+                    // The first root examined by add_roots may be loose.
+                    // On a miss, avoid expanding the MIDX into a second
+                    // array of every OID. All structural checks ran above.
                     if indexed
-                        && let Some(answer) =
-                            bitmap.answer(db, &layout, positive, negative, query)?
+                        && match positive.last() {
+                            Some(&oid) => midx.find(oid)?.is_some(),
+                            None => true,
+                        }
                     {
-                        return Ok(Some(answer));
+                        let layout = midx.layout_for_order(kind, order)?;
+                        if let Some(answer) =
+                            bitmap.answer(db, &layout, positive, negative, query)?
+                        {
+                            return Ok(Some(answer));
+                        }
                     }
                 }
+            } else {
+                verify_index(kind, &midx)?;
             }
         }
         for name in names {
@@ -921,7 +944,7 @@ impl BitmapFiles {
                 return Err(Error::Checksum("bitmap pack index"));
             }
             let layout = Layout::pack(index.rows().collect::<Result<Vec<_>, _>>()?);
-            if let Some(answer) = Bitmap::parse(id, &bytes, &layout)?
+            if let Some(answer) = Bitmap::parse(id, &bytes, &layout.order)?
                 .answer(db, &layout, positive, negative, query)?
             {
                 return Ok(Some(answer));

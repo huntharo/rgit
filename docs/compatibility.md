@@ -179,6 +179,30 @@ Existing loose trees are verified and synced in bounded groups before
 publishing new objects. Each file and touched directory retains its
 durability barrier. Active failpoints keep the serial order.
 
+### Partial pack reuse during push (PWR-919)
+
+The sender plans selected records in physical pack order. Offset deltas
+use an exact record start in that pack and can only reuse a base already
+written to the output. A forward reference waits for its base. A missing
+or unusable dependency still requires reconstruction or a fresh encoding.
+A bitmap over a single indexed pack must agree with every object ID and
+offset in its forward index. For one potentially loose tip, bitmap
+validation can overlap the bounded local selection walk. A malformed
+bitmap still aborts the transfer before staging.
+
+Local push still authenticates the receiver's omitted blobs before
+publishing refs. Parallel readers share immutable index tables where
+available and read small pack windows independently. On Unix, workers
+that share positional indexes may also share up to 16 MiB of decoded
+offset bases and 8 MiB of intermediate deltas per catalog generation.
+Workers interleave small batches from four regions of the pack.
+On a wide tree walk, local readers can prefetch up to 128 trees of at
+most 32 KiB each. The walk consumes results in discovery order and
+retries failed or oversized reads with the ordinary reader.
+Every requested blob still needs its own object ID check. Quarantine
+caches at most 16,777,216 same-kind edges for cycle detection and replays
+uncached rows from the verified pack or the receiver.
+
 ### Staging and initial local push (PWR-851)
 
 When the index has a cache tree, `add` keeps directory IDs it can reproduce

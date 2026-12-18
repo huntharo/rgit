@@ -472,12 +472,16 @@ type Edges = Vec<(Oid, ObjectKind)>;
 // Only same-kind links can participate in a cycle (tag -> commit ->
 // tree -> blob). Check every kind, but replay wide rows from the already
 // verified source instead of retaining an unbounded adjacency list.
-const CACHE_CHILDREN: usize = 16;
+// Share a bounded flat edge array across rows. Leaves use no slots,
+// leaving room for common directory fanouts without a second inflation.
+const CACHE_CHILDREN: usize = 256;
+const MAX_CACHED_EDGES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Connectivity {
     positions: std::collections::HashMap<ObjectId, u32>,
     rows: Vec<Node>,
+    children: Vec<u32>,
 }
 
 struct Node {
@@ -489,12 +493,14 @@ struct Node {
     received: bool,
     incoming: u64,
     tag_target: Option<u32>,
-    children: Option<Box<[u32]>>,
+    children: Option<std::ops::Range<u32>>,
 }
 
 impl Connectivity {
     fn intern(&mut self, id: Oid, kind: Option<ObjectKind>) -> Result<u32, Error> {
-        if let Some(&row) = self.positions.get(&ObjectId::from(id)) {
+        let slot = self.positions.entry(ObjectId::from(id));
+        if let std::collections::hash_map::Entry::Occupied(ref occupied) = slot {
+            let row = *occupied.get();
             let node = &mut self.rows[row as usize];
             if node.kind.is_some() && kind.is_some() && node.kind != kind {
                 return Err(Error::Protocol(
@@ -508,7 +514,7 @@ impl Connectivity {
             return Err(Error::Protocol("pack connectivity exceeds object limit"));
         }
         let row = self.rows.len() as u32;
-        self.positions.insert(id.into(), row);
+        slot.or_insert(row);
         self.rows.push(Node {
             id,
             kind,
@@ -518,7 +524,7 @@ impl Connectivity {
             received: false,
             incoming: 0,
             tag_target: None,
-            children: Some(Box::default()),
+            children: Some(0..0),
         });
         Ok(row)
     }
@@ -529,7 +535,8 @@ impl Connectivity {
             // Every physical copy was already independently hash-verified.
             return Ok(());
         }
-        let mut children = Vec::new();
+        let start = self.children.len();
+        let mut cache = true;
         for (target, expected) in edges {
             let child = self.intern(target, Some(expected))?;
             self.rows[child as usize].referenced = true;
@@ -539,14 +546,20 @@ impl Connectivity {
             if kind == expected {
                 // At most MAX_PACK_OBJECTS objects of OBJECT_LIMIT bytes.
                 self.rows[child as usize].incoming += 1;
-                if children.len() <= CACHE_CHILDREN {
-                    children.push(child);
+                if cache {
+                    if self.children.len() - start == CACHE_CHILDREN
+                        || self.children.len() == MAX_CACHED_EDGES
+                    {
+                        self.children.truncate(start);
+                        cache = false;
+                    } else {
+                        self.children.push(child);
+                    }
                 }
             }
         }
         self.rows[row].present = true;
-        self.rows[row].children =
-            (children.len() <= CACHE_CHILDREN).then(|| children.into_boxed_slice());
+        self.rows[row].children = cache.then_some(start as u32..self.children.len() as u32);
         Ok(())
     }
 
@@ -571,8 +584,9 @@ impl Connectivity {
             cancel.check()?;
             visited += 1;
             let node = &mut self.rows[row];
+            let replayed;
             let children = match node.children.take() {
-                Some(children) => children,
+                Some(range) => &self.children[range.start as usize..range.end as usize],
                 None => {
                     let mut ids = Vec::new();
                     for (target, kind) in replay(node)? {
@@ -585,10 +599,11 @@ impl Connectivity {
                             );
                         }
                     }
-                    ids.into_boxed_slice()
+                    replayed = ids;
+                    &replayed[..]
                 }
             };
-            for child in children {
+            for &child in children {
                 let index = child as usize;
                 let count = &mut self.rows[index].incoming;
                 *count = count
@@ -683,8 +698,9 @@ fn verify_existing_blobs(
     if rows.len() >= VERIFY_FRONTIER {
         let batch = ids(graph, &rows[..VERIFY_FRONTIER]);
         std::thread::scope(|scope| -> Result<(), Error> {
-            let worker = std::thread::Builder::new()
-                .spawn_scoped(scope, move || verify_blob_ids(db, batch, cancel))?;
+            let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                verify_blob_ids(&mut ReadSession::new(db), batch, cancel)
+            })?;
             finish(graph, rows)?;
             worker
                 .join()
@@ -697,7 +713,7 @@ fn verify_existing_blobs(
     // Bound both ID materialization and the non-interruptible sort.
     for batch in rows[verified..].chunks(64 * 1024) {
         cancel.check()?;
-        verify_blob_ids(db, ids(graph, batch), cancel)?;
+        verify_blob_ids(&mut ReadSession::new(db), ids(graph, batch), cancel)?;
     }
     cancel.check()?;
     for &row in rows.iter() {
@@ -706,29 +722,46 @@ fn verify_existing_blobs(
     Ok(())
 }
 
+// Keep nearby records together but interleave four regions of the
+// pack. Large related deltas often cluster, and starting all of those
+// batches at once multiplies the number of live intermediate buffers.
+fn blob_batches(ids: &[Oid]) -> Vec<&[Oid]> {
+    const BATCH: usize = 48;
+    let width = ids.len().div_ceil(4).max(1);
+    let mut batches = Vec::new();
+    for start in (0..width).step_by(BATCH) {
+        for region in ids.chunks(width) {
+            if start < region.len() {
+                batches.push(&region[start..(start + BATCH).min(region.len())]);
+            }
+        }
+    }
+    batches
+}
+
 fn verify_blob_ids(
-    db: &ObjectDatabase,
+    hints: &mut ReadSession<&ObjectDatabase>,
     mut ids: Vec<Oid>,
     cancel: &Cancellation,
 ) -> Result<(), Error> {
-    let mut hints = ReadSession::new(db);
+    hints.long_walk = true;
     hints.order_by_pack(&mut ids, || cancel.check())?;
     let lanes = hints.reader_lanes(12);
-    drop(hints);
+
     cancel.check()?;
-    let ordered = ids.as_slice();
+    let ordered = blob_batches(&ids);
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| -> Result<(), Error> {
         let mut workers = Vec::new();
         let next = &next;
-        for _ in 0..lanes.min(ordered.len().div_ceil(512)) {
+        let ordered = &ordered;
+        for _ in 0..lanes.min(ids.len().div_ceil(512)) {
+            let mut reader = hints.connectivity_reader();
             workers.push(std::thread::Builder::new().spawn_scoped(
                 scope,
                 move || -> Result<(), Error> {
-                    let mut reader = ReadSession::new(db);
-                    while let Some(chunk) = ordered
-                        .chunks(128)
-                        .nth(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    while let Some(&chunk) =
+                        ordered.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                     {
                         for &oid in chunk {
                             cancel.check()?;
@@ -766,6 +799,58 @@ fn verify_blob_ids(
     })
 }
 
+// Read independent sibling trees together once the local walk has
+// opened positional indexes. Consume the results in discovery order:
+// errors, large trees and races still use the original reader.
+#[cfg(unix)]
+fn read_tree_batch(
+    reader: &ReadSession<&ObjectDatabase>,
+    nodes: &[Node],
+    cancel: &Cancellation,
+) -> Result<Vec<(Oid, Option<Object>)>, Error> {
+    let mut jobs: Vec<_> = nodes
+        .iter()
+        .take(1024)
+        .filter(|node| !node.present && node.kind == Some(ObjectKind::Tree))
+        .take(128)
+        .map(|node| (node.id, None))
+        .collect();
+    if jobs.len() < 32 {
+        return Ok(Vec::new());
+    }
+    let lanes = reader.reader_lanes(4);
+    if lanes < 2 {
+        return Ok(Vec::new());
+    }
+    let batch = jobs.len().div_ceil(lanes);
+    std::thread::scope(|scope| -> Result<(), Error> {
+        let mut workers = Vec::new();
+        for chunk in jobs.chunks_mut(batch) {
+            let Some(mut fork) = reader.tree_reader() else {
+                break;
+            };
+            workers.push(std::thread::Builder::new().spawn_scoped(
+                scope,
+                move || -> Result<(), Error> {
+                    for (id, object) in chunk {
+                        cancel.check()?;
+                        *object = fork.read(*id).ok();
+                    }
+                    Ok(())
+                },
+            )?);
+        }
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| Error::Protocol("tree reader panicked"))??;
+        }
+        Ok(())
+    })?;
+    jobs.reverse();
+    Ok(jobs)
+}
+
 fn validate_graph<'r>(
     hash: HashKind,
     validation: &Validation<'_, 'r>,
@@ -778,6 +863,12 @@ fn validate_graph<'r>(
     let received_pack = pack.is_some();
     let mut graph = pack.unwrap_or_default();
     let mut existing = validation.destination.map(ReadSession::new);
+    if received_pack
+        && validation.common_tips.is_some()
+        && let Some(reader) = &mut existing
+    {
+        reader.long_walk = true;
+    }
     followed.extend(validation.optional.iter().copied().filter(|reference| {
         reference
             .id
@@ -814,6 +905,9 @@ fn validate_graph<'r>(
                         leaves: &mut Vec<u32>,
                         limit: usize|
      -> Result<(), Error> {
+        let mut trees: Vec<(Oid, Option<Object>)> = Vec::new();
+        #[cfg(unix)]
+        let mut probe = 0;
         while cursor < graph.rows.len() && leaves.len() < limit {
             cancel.check()?;
             let node = &graph.rows[cursor];
@@ -833,7 +927,7 @@ fn validate_graph<'r>(
                     && validation.common_tips.is_some()
                     && validation.filter.is_none()
                     && node.kind == Some(ObjectKind::Blob)
-                    && graph.rows.len() >= 1024
+                    && graph.rows.len() >= 128
                 {
                     leaves.push((cursor - 1) as u32);
                     continue;
@@ -845,7 +939,25 @@ fn validate_graph<'r>(
                     graph.insert(oid, ObjectKind::Blob, Vec::new())?;
                     continue;
                 }
-                let object = match reader.read(oid) {
+                #[cfg(unix)]
+                if trees.is_empty()
+                    && limit == VERIFY_FRONTIER
+                    && cursor >= probe
+                    && node.kind == Some(ObjectKind::Tree)
+                    && received_pack
+                    && validation.common_tips.is_some()
+                    && validation.filter.is_none()
+                    && graph.rows.len() >= cursor + 64
+                {
+                    trees = read_tree_batch(reader, &graph.rows[cursor - 1..], cancel)?;
+                    probe = cursor + 64;
+                }
+                let prefetched = if trees.last().is_some_and(|(id, _)| *id == oid) {
+                    trees.pop().and_then(|(_, object)| object)
+                } else {
+                    None
+                };
+                let object = match prefetched.map_or_else(|| reader.read(oid), Ok) {
                     Err(crate::store::Error::MissingObject(missing))
                         if missing == oid && optional =>
                     {
@@ -878,10 +990,23 @@ fn validate_graph<'r>(
         Ok(())
     };
     discover(&mut graph, &mut leaves, VERIFY_FRONTIER)?;
-    if let Some(db) = validation.destination {
-        verify_existing_blobs(db, &mut graph, &mut leaves, cancel, |graph, leaves| {
-            discover(graph, leaves, usize::MAX)
-        })?;
+    if leaves.len() >= VERIFY_FRONTIER {
+        if let Some(db) = validation.destination {
+            verify_existing_blobs(db, &mut graph, &mut leaves, cancel, |graph, leaves| {
+                discover(graph, leaves, usize::MAX)
+            })?;
+        }
+    } else if !leaves.is_empty()
+        && let Some(reader) = &mut existing
+    {
+        // Discovery finished in one frontier. Reuse its promoted indexes
+        // instead of building a second copy to schedule blob checks.
+        let ids = leaves.iter().map(|&i| graph.rows[i as usize].id).collect();
+        verify_blob_ids(reader, ids, cancel)?;
+        cancel.check()?;
+        for i in leaves {
+            graph.rows[i as usize].present = true;
+        }
     }
     for reference in validation.required.iter().chain(followed.iter()).copied() {
         let Some(id) = reference.id else {
@@ -973,6 +1098,26 @@ pub(super) fn preflight(repo: &Repository) -> Result<Anchor, Error> {
 #[cfg(test)]
 mod boundary_policy_matrix_audit {
     use super::*;
+
+    #[test]
+    fn blob_batches_cover_every_row_once() {
+        let ids: Vec<_> = (0..65536u32)
+            .map(|i| {
+                let mut bytes = [0; 20];
+                bytes[..4].copy_from_slice(&i.to_be_bytes());
+                Oid::Sha1(bytes)
+            })
+            .collect();
+        for n in [
+            0, 1, 3, 4, 47, 48, 49, 191, 192, 193, 511, 512, 513, 4095, 65536,
+        ] {
+            let batches = blob_batches(&ids[..n]);
+            assert!(batches.iter().all(|batch| (1..=48).contains(&batch.len())));
+            let mut actual: Vec<_> = batches.into_iter().flatten().copied().collect();
+            actual.sort_unstable();
+            assert_eq!(actual, &ids[..n]);
+        }
+    }
 
     #[test]
     fn deferred_blob_checks_are_all_or_nothing() -> Result<(), Error> {

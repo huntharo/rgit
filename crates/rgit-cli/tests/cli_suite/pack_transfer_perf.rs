@@ -111,7 +111,35 @@ fn indexed_transfer_bounds_memory_and_rejects_swapped_blob_rows() -> Result {
     )?;
     let url = remote.path().to_str().ok_or("non-UTF8 path")?;
     let push = ["push", url, "main"];
-    for args in [push.as_slice(), REPACK] {
+    for (step, args) in [push.as_slice(), REPACK, push.as_slice()]
+        .into_iter()
+        .enumerate()
+    {
+        if step == 2 {
+            // Exercise incremental selection and parallel authentication
+            // of the 136 MiB receiver snapshot after bitmap repack.
+            let tree = git(root, &["rev-parse", "HEAD^{tree}"])?.stdout;
+            let tip = git(
+                root,
+                &[
+                    "commit-tree",
+                    std::str::from_utf8(&tree)?.trim(),
+                    "-p",
+                    "HEAD",
+                    "-m",
+                    "next",
+                ],
+            )?
+            .stdout;
+            git(
+                root,
+                &[
+                    "update-ref",
+                    "refs/heads/main",
+                    std::str::from_utf8(&tip)?.trim(),
+                ],
+            )?;
+        }
         let result = Command::new("python3").current_dir(root)
             .env("GIT_CONFIG_NOSYSTEM","1").env("GIT_CONFIG_GLOBAL",root.join("no-config"))
             .args(["-c",r#"import resource, subprocess, sys
@@ -125,9 +153,27 @@ print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // (1024 if sys.pla
         );
         let kib = std::str::from_utf8(&result.stdout)?.trim().parse::<u64>()?;
         eprintln!("{args:?} peak {kib} KiB");
-        assert!((1..128 * 1024).contains(&kib), "{args:?} peak {kib} KiB");
+        let limit = if step == 2 { 96 } else { 128 };
+        assert!((1..limit * 1024).contains(&kib), "{args:?} peak {kib} KiB");
     }
     git(remote.path(), &["fsck", "--strict"])?;
+    // The loose tip can be walked independently of the bitmap.
+    // A broken bitmap must still veto the update before publication.
+    let bitmap = fs::read_dir(root.join(".git/objects/pack"))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .find(|path| path.extension().is_some_and(|ext| ext == "bitmap"))
+        .ok_or("missing bitmap")?;
+    let mut raw = fs::read(&bitmap)?;
+    *raw.last_mut().ok_or("empty bitmap")? ^= 1;
+    fs::write(&bitmap, raw)?;
+    let rejected = rgit_subprocess(root, &["push", url, "main:refs/heads/rejected"])?;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("bitmap"));
+    assert!(
+        git(remote.path(), &["for-each-ref", "refs/heads/rejected"])?
+            .stdout
+            .is_empty()
+    );
     // Swap offsets and CRCs of two full blobs, leaving both the pack
     // trailer and the recomputed index checksum valid. Only reconstructing
     // and hashing the objects can expose the false ID assignments.
