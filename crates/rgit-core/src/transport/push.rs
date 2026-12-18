@@ -1332,21 +1332,54 @@ pub(super) fn local_delta(
         return Ok(None);
     }
     let db = source.inner.local_object_database()?;
-    // Keep the bitmap selector responsible for covered and malformed maps.
+    let mut reader = ReadSession::new(&db);
     if source.config_bool("pack.usebitmaps")? != Some(false)
-        && crate::store::bitmap::objects(
-            &source.inner.shared().sub(b"objects")?,
-            &db,
-            hash,
-            &wants.iter().copied().collect::<Vec<_>>(),
-            &haves.iter().copied().collect::<Vec<_>>(),
-            crate::store::bitmap::Query::Transfer,
-        )?
-        .is_some()
+        && let Some(files) =
+            crate::store::bitmap::BitmapFiles::open(&source.inner.shared().sub(b"objects")?)?
     {
-        return Ok(None);
+        let covered = || {
+            files
+                .query(
+                    &db,
+                    hash,
+                    &wants.iter().copied().collect::<Vec<_>>(),
+                    &haves.iter().copied().collect::<Vec<_>>(),
+                    crate::store::bitmap::Query::Transfer,
+                )
+                .map(|answer| answer.is_some())
+        };
+        // A loose tip usually postdates the bitmap. Overlap the bounded
+        // read-only walk with validation, but always join before staging.
+        // A covered tip or a malformed map takes precedence over the walk.
+        if wants.len() == 1 && wants.first().is_some_and(|&id| reader.may_be_loose(id)) {
+            return std::thread::scope(|scope| {
+                let bitmap = std::thread::Builder::new().spawn_scoped(scope, covered)?;
+                let pending = walk_local_delta(reader, destination, wants, haves, cancel);
+                if bitmap
+                    .join()
+                    .map_err(|_| Error::Protocol("bitmap reader panicked"))??
+                {
+                    Ok(None)
+                } else {
+                    pending
+                }
+            });
+        }
+        if covered()? {
+            return Ok(None);
+        }
     }
-    let mut reader = ReadSession::new(db);
+    walk_local_delta(reader, destination, wants, haves, cancel)
+}
+
+fn walk_local_delta(
+    mut reader: ReadSession<&crate::store::odb::ObjectDatabase>,
+    destination: &Repository,
+    wants: &BTreeSet<Oid>,
+    haves: &BTreeSet<Oid>,
+    cancel: &Cancellation,
+) -> Result<Option<LocalDelta>, Error> {
+    let hash = destination.object_hash();
     let mut receiver = ReadSession::new(destination.inner.local_object_database()?);
     let mut todo: Vec<_> = wants.iter().map(|&id| (id, None)).collect();
     let mut seen = BTreeSet::new();

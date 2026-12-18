@@ -506,6 +506,9 @@ pub(super) struct Index {
 
 #[derive(Clone, Copy)]
 pub(super) struct Entry {
+    /// Physical ordinal in a complete index. Point and MIDX-only reads
+    /// never participate in compressed record reuse.
+    pub(super) position: u32,
     pub(super) oid: Option<Oid>,
     pub(super) offset: u64,
     end: Option<u64>,
@@ -524,6 +527,7 @@ impl Entry {
     /// OID, the expected object ID. It has no per-entry CRC or boundary.
     pub(super) fn from_offset(offset: u64, oid: Option<Oid>) -> Self {
         Self {
+            position: u32::MAX,
             oid,
             offset,
             end: None,
@@ -614,6 +618,46 @@ pub(crate) fn read_metadata(
     Ok(Some(raw))
 }
 
+/// Directory of physical ordinals for one open pack. A page contains
+/// strictly increasing record starts, so the exact check never leaves
+/// 4 KiB of pack address space, even on a malformed input. Only build
+/// after opening the pack has checked the last offset against its length.
+pub(super) struct PackPositions {
+    first: Vec<u32>,
+}
+
+impl PackPositions {
+    const SHIFT: u32 = 12;
+
+    pub(super) fn new(index: &Index) -> Self {
+        let pages = index.by_offset.last().map_or(0, |&row| {
+            (index.offsets[row as usize] >> Self::SHIFT) as usize + 1
+        });
+        let mut first = Vec::with_capacity(pages + 1);
+        for (pos, &row) in index.by_offset.iter().enumerate() {
+            let page = (index.offsets[row as usize] >> Self::SHIFT) as usize;
+            if page >= first.len() {
+                first.resize(page + 1, pos as u32);
+            }
+        }
+        first.push(index.object_count() as u32);
+        Self { first }
+    }
+
+    pub(super) fn at(&self, index: &Index, offset: u64) -> Result<Entry, Error> {
+        let page = (offset >> Self::SHIFT) as usize;
+        let invalid = Error::Malformed("pack offset outside index");
+        let Some(&end) = self.first.get(page + 1) else {
+            return Err(invalid);
+        };
+        let start = self.first[page];
+        let pos = (start..end)
+            .find(|&pos| index.offsets[index.by_offset[pos as usize] as usize] == offset)
+            .ok_or(invalid)?;
+        index.entry_at(pos as usize)
+    }
+}
+
 impl Index {
     /// Stream a checked OID table for bulk presence checks. No reverse
     /// offset map or retained index bytes are needed for this merge.
@@ -663,6 +707,16 @@ impl Index {
     }
 
     pub(super) fn parse(kind: HashKind, raw: Vec<u8>) -> Result<Self, Error> {
+        Self::parse_ordered(kind, raw, None)
+    }
+
+    /// A single-pack MIDX already contains a candidate physical order.
+    /// Strictly increasing offsets over all rows prove it is a permutation.
+    pub(super) fn parse_ordered(
+        kind: HashKind,
+        raw: Vec<u8>,
+        order: Option<&[usize]>,
+    ) -> Result<Self, Error> {
         let body = verify_index(kind, &raw)?;
         if !body.starts_with(b"\xfftOc") || word(body, 4)? != 2 {
             return Err(Error::Unsupported("pack index format other than v2"));
@@ -719,14 +773,22 @@ impl Index {
             return Err(Error::Malformed("unused pack index large offset"));
         }
         // Fanout counts are u32 on disk, including on 64-bit hosts.
-        let mut by_offset: Vec<_> = (0..count as u32).collect();
-        by_offset.sort_unstable_by_key(|&row| offsets[row as usize]);
+        let by_offset: Vec<u32> = if let Some(order) = order {
+            if order.len() != count || order.iter().any(|&row| row >= count) {
+                return Err(Error::Malformed("MIDX disagrees with pack index"));
+            }
+            order.iter().map(|&row| row as u32).collect()
+        } else {
+            let mut rows: Vec<_> = (0..count as u32).collect();
+            rows.sort_unstable_by_key(|&row| offsets[row as usize]);
+            rows
+        };
         if by_offset
             .first()
             .is_some_and(|&row| offsets[row as usize] != PACK_HEADER)
             || by_offset
                 .windows(2)
-                .any(|pair| offsets[pair[0] as usize] == offsets[pair[1] as usize])
+                .any(|pair| offsets[pair[0] as usize] >= offsets[pair[1] as usize])
         {
             return Err(Error::Malformed("pack index offsets"));
         }
@@ -762,6 +824,10 @@ impl Index {
         self.offsets.len()
     }
 
+    pub(super) fn offsets(&self) -> impl Iterator<Item = u64> + '_ {
+        self.offsets.iter().copied()
+    }
+
     pub(super) fn rows(&self) -> impl Iterator<Item = Result<(Oid, u64), Error>> + '_ {
         self.raw[self.oids.clone()]
             .chunks_exact(self.kind.byte_len())
@@ -769,14 +835,19 @@ impl Index {
             .map(|(bytes, offset)| Ok((Oid::from_bytes(self.kind, bytes)?, offset)))
     }
 
-    pub(super) fn find(&self, oid: Oid) -> Result<Option<Entry>, Error> {
-        find_oid(
+    pub(super) fn find_offset(&self, oid: Oid) -> Result<Option<u64>, Error> {
+        Ok(find_oid(
             &self.raw[8..8 + FANOUT_SIZE],
             &self.raw[self.oids.clone()],
             oid,
         )?
-        .map(|row| self.at(self.offsets[row]))
-        .transpose()
+        .map(|row| self.offsets[row]))
+    }
+
+    pub(super) fn find(&self, oid: Oid) -> Result<Option<Entry>, Error> {
+        self.find_offset(oid)?
+            .map(|offset| self.at(offset))
+            .transpose()
     }
 
     pub(super) fn with_prefix<'a>(
@@ -788,6 +859,8 @@ impl Index {
     }
 
     pub(super) fn at(&self, offset: u64) -> Result<Entry, Error> {
+        #[cfg(test)]
+        OFFSET_SEARCHES.set(OFFSET_SEARCHES.get() + 1);
         let order = self
             .by_offset
             .binary_search_by_key(&offset, |&row| self.offsets[row as usize])
@@ -801,7 +874,7 @@ impl Index {
         (0..self.by_offset.len()).map(|order| self.entry_at(order))
     }
 
-    fn entry_at(&self, order: usize) -> Result<Entry, Error> {
+    pub(super) fn entry_at(&self, order: usize) -> Result<Entry, Error> {
         let row = self.by_offset[order] as usize;
         let offset = self.offsets[row];
         let width = self.kind.byte_len();
@@ -815,6 +888,7 @@ impl Index {
             .map(|&row| self.offsets[row as usize]);
         let crc = word(&self.raw, self.crc + row * 4)?;
         Ok(Entry {
+            position: order as u32,
             oid: Some(oid),
             offset,
             end,
@@ -1095,6 +1169,7 @@ pub(super) struct RecordHeader {
 
 pub(super) struct Pack {
     file: File,
+    connectivity: bool,
     windows: PackWindowCache,
     verified: bool,
     expected: Oid,
@@ -1156,6 +1231,28 @@ impl DecodeBuffers {
             return Err(Error::Malformed("pack entry size"));
         }
         Ok(data)
+    }
+
+    // A worker only needs one contiguous base. Reserve the validated
+    // upper bound once and touch pages only as output arrives. This
+    // avoids keeping all decoded blocks alongside their concatenation.
+    fn inflate_base(&mut self, input: &mut impl BufRead, size: usize) -> Result<Vec<u8>, Error> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size)
+            .map_err(|_| Error::Limit("inflated object allocation"))?;
+        super::loose::inflate_chunks(
+            input,
+            size,
+            &mut self.stream,
+            &mut self.scratch,
+            |_| {},
+            |chunk| {
+                bytes.extend_from_slice(chunk);
+                Ok(())
+            },
+        )?;
+        Ok(bytes)
     }
 
     // Growing a contiguous allocation geometrically can leave several
@@ -1234,7 +1331,7 @@ impl Pack {
         hash: HashKind,
         index: Option<&Index>,
     ) -> Result<Self, Error> {
-        Self::open_indexed(anchor, name, hash, index, None, false)
+        Self::open_indexed(anchor, name, hash, index, None, false, false)
     }
 
     pub(super) fn open_indexed(
@@ -1244,6 +1341,7 @@ impl Pack {
         index: Option<&Index>,
         point: Option<&point::PointIndex>,
         inspection: bool,
+        connectivity: bool,
     ) -> Result<Self, Error> {
         let (mut file, meta) = anchor.open_read(name)?;
         if meta.len > MAX_STREAM_PACK {
@@ -1255,7 +1353,7 @@ impl Pack {
             .checked_sub(width)
             .filter(|&n| n >= PACK_HEADER)
             .ok_or(Error::Malformed("pack trailer"))?;
-        let (count, trailer, whole_buf) = if meta.len <= WHOLE_PACK_THRESHOLD {
+        let (count, trailer, whole_buf) = if !connectivity && meta.len <= WHOLE_PACK_THRESHOLD {
             let mut buf = vec![0u8; meta.len as usize];
             file_read_exact_at(&mut file, &mut buf, 0)?;
             let count = read_pack_header(&mut &buf[..PACK_HEADER as usize])?;
@@ -1308,6 +1406,14 @@ impl Pack {
             }
             // Large positional indexes serve scattered object reads. Avoid
             // fetching a full MiB for each unrelated commit or subtree.
+            // Each connectivity worker can touch every incremental
+            // pack. Never replicate whole packs across those readers.
+            None if connectivity => PackWindowCache {
+                window_size: 16 * 1024,
+                max_windows: 4,
+                whole_pack_threshold: 0,
+                ..PackWindowCache::new(meta.len)
+            },
             None if point.is_some() => PackWindowCache {
                 window_size: 8 * 1024,
                 ..PackWindowCache::new(meta.len)
@@ -1317,6 +1423,7 @@ impl Pack {
         };
         let mut pack = Self {
             file,
+            connectivity,
             windows,
             verified: false,
             expected,
@@ -1333,6 +1440,7 @@ impl Pack {
     fn from_verified_file(file: File, len: u64, end: u64, expected: Oid, hash: HashKind) -> Self {
         Self {
             file,
+            connectivity: false,
             windows: PackWindowCache::new(len),
             verified: true,
             expected,
@@ -1504,7 +1612,9 @@ impl Pack {
             return Err(Error::Limit("object size"));
         }
         decode.stream.reset(true);
-        let data = if size > 2 * 1024 * 1024 {
+        let data = if self.connectivity && size > 128 * 1024 {
+            decode.inflate_base(&mut reader, size)?
+        } else if size > 2 * 1024 * 1024 {
             decode.inflate_large(&mut reader, size)?
         } else {
             inflate_buffered(&mut reader, size, &mut decode.stream, &mut decode.scratch)?
@@ -1940,6 +2050,7 @@ pub(crate) fn index_received(
             for &pos in chain.iter().rev() {
                 let frame = &rows[pos];
                 let entry = Entry {
+                    position: pos as u32,
                     offset: frame.offset,
                     end: rows.get(pos + 1).map(|next| next.offset),
                     crc: Some(frame.crc),
@@ -2303,6 +2414,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reuse_pages_require_exact_record_starts_across_gaps() -> Result<(), Error> {
+        let offsets = [12, 4080, 4096, 4110, 16384, 16396];
+        let entries = offsets
+            .iter()
+            .enumerate()
+            .map(|(i, &offset)| (Oid::Sha1([100 - i as u8; 20]), (offset, i as u32)))
+            .collect();
+        let raw = transfer::encode_index(Oid::Sha1([0; 20]), &entries)?;
+        let order = [5, 4, 3, 2, 1, 0];
+        let index = Index::parse_ordered(HashKind::Sha1, raw.clone(), Some(&order))?;
+        for invalid in [[5, 4, 4, 2, 1, 0], [5, 3, 4, 2, 1, 0], [5, 4, 3, 2, 1, 6]] {
+            assert!(Index::parse_ordered(HashKind::Sha1, raw.clone(), Some(&invalid)).is_err());
+        }
+        let positions = PackPositions::new(&index);
+        for offset in 0..=20480 {
+            let found = positions.at(&index, offset);
+            let expected = offsets.iter().position(|&start| start == offset);
+            assert_eq!(
+                found.ok().map(|entry| entry.position as usize),
+                expected,
+                "{offset}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn verify_packed_delta_rejects_corrupt_copies_and_literals() -> Result<(), Error> {
         for hash in [HashKind::Sha1, HashKind::Sha256] {
             let id = crate::store::loose::object_id(hash, ObjectKind::Blob, b"bXYe!ab")?;
@@ -2512,6 +2650,7 @@ mod tests {
 
 #[cfg(test)]
 std::thread_local! {
+    pub(super) static OFFSET_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RECORD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OID_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FULL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

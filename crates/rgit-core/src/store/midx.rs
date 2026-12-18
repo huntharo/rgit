@@ -397,6 +397,17 @@ impl Midx {
         pack: &Anchor,
         checksum: Oid,
     ) -> Result<Option<Layout>, Error> {
+        self.bitmap_order(hash, pack, checksum)?
+            .map(|order| self.layout_for_order(hash, order))
+            .transpose()
+    }
+
+    pub(super) fn bitmap_order(
+        &self,
+        hash: HashKind,
+        pack: &Anchor,
+        checksum: Oid,
+    ) -> Result<Option<Vec<usize>>, Error> {
         let external;
         let reverse = if let Some(range) = &self.reverse {
             &self.raw[range.clone()]
@@ -464,11 +475,19 @@ impl Midx {
                 }
             }
         }
+        Ok(Some(order))
+    }
+
+    pub(super) fn layout_for_order(
+        &self,
+        hash: HashKind,
+        order: Vec<usize>,
+    ) -> Result<Layout, Error> {
         let ids = self.raw[self.oids.clone()]
             .chunks_exact(hash.byte_len())
             .map(|id| Oid::from_bytes(hash, id))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(Layout::midx(ids, order)))
+        Ok(Layout::midx(ids, order))
     }
 
     pub(super) fn with_prefix<'a>(
@@ -503,6 +522,20 @@ impl Midx {
             oid,
         )?;
         row.map(|row| self.location(row)).transpose()
+    }
+
+    /// A one-pack bitmap has identical OID order in both indexes.
+    /// Compare the tables directly, including every large offset.
+    pub(super) fn validate_single_index(&self, index: &super::pack::Index) -> Result<(), Error> {
+        if self.raw[self.oids.clone()] != *index.raw_oids() {
+            return Err(Error::Malformed("MIDX disagrees with pack index"));
+        }
+        for (row, offset) in index.offsets().enumerate() {
+            if self.location(row)? != (0, offset) {
+                return Err(Error::Malformed("MIDX disagrees with pack index"));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn validate_inventory(

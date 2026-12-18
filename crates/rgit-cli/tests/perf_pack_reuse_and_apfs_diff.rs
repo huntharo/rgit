@@ -169,6 +169,70 @@ fn verbatim_full_selection_and_upload() -> Result {
 }
 
 #[test]
+fn selected_pushes_match_git_and_leave_closed_packs() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for ofs in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            source(root, hash, ofs)?;
+            for dst in ["oracle", "receiver"] {
+                git(
+                    root,
+                    &[
+                        "init",
+                        "--bare",
+                        "-qb",
+                        "main",
+                        "--object-format",
+                        hash,
+                        dst,
+                    ],
+                )?;
+            }
+            // Start inside a packed history, then advance, reject a stale
+            // lease, and rewind with the actual advertised tip.
+            let rev = |name: &str| -> Result<String> {
+                Ok(String::from_utf8(git(root, &["rev-parse", name])?.stdout)?
+                    .trim()
+                    .to_string())
+            };
+            let stale = rev("HEAD~3")?;
+            let current = rev("HEAD")?;
+            for (src, lease, accepted) in [
+                ("HEAD~3", "", true),
+                ("HEAD", stale.as_str(), true),
+                ("HEAD~1", stale.as_str(), false),
+                ("HEAD~1", current.as_str(), true),
+            ] {
+                let flag = format!("--force-with-lease=refs/heads/main:{lease}");
+                let spec = format!("{src}:refs/heads/main");
+                let oracle = git_command(root)
+                    .args(["push", &flag, "oracle", &spec])
+                    .output()?;
+                let actual = rgit(root, &["push", &flag, "receiver", &spec])?;
+                assert_eq!(
+                    (oracle.status.success(), actual.status.success()),
+                    (accepted, accepted),
+                    "{hash} ofs={ofs} {src} {flag} {}",
+                    String::from_utf8_lossy(&actual.stderr)
+                );
+                let snapshot = |dst: &str| -> Result<_> {
+                    let dir = root.join(dst);
+                    git(&dir, &["fsck", "--full", "--strict", "--no-dangling"])?;
+                    Ok(git(&dir, &["rev-list", "--objects", "--all"])?.stdout)
+                };
+                assert_eq!(
+                    snapshot("oracle")?,
+                    snapshot("receiver")?,
+                    "{hash} ofs={ofs} {src} {flag}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn partial_selection_and_reuse_controls() -> Result {
     for hash in ["sha1", "sha256"] {
         let dir = tempfile::tempdir()?;
