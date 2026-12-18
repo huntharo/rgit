@@ -1661,11 +1661,18 @@ impl Checkout {
         } else {
             BTreeMap::new()
         };
+        // A rename can use the same authenticated bytes as a preimage
+        // and as an output. Share the bounded output cache across barriers.
+        for (&id, blob) in &mut verified {
+            if let Some(bytes) = blob.bytes.take() {
+                plan.images.cache_verified(id, bytes);
+            }
+        }
         for (path, expected) in &mut plan.clean {
             let leaf = expected.leaf;
             // With only EOL normalization, cleaning either preserves the
-            // bytes or shortens them. For equal lengths the ordinary full
-            // worktree hash below is therefore sufficient. A longer input
+            // bytes or shortens them. For equal lengths a full comparison
+            // against the blob is therefore sufficient. A longer input
             // (e.g. CRLF) still takes the canonical conversion path.
             if leaf.mode != 0o120000
                 && let Some(blob) = verified.get(&leaf.oid)
@@ -1719,16 +1726,13 @@ impl Checkout {
             let rule = output_rules.get(path.as_slice());
             if leaf.mode != 0o120000
                 && !rule.is_some_and(ConversionRule::needs_conversion)
-                && let Some(verified) = verified.get_mut(&leaf.oid)
+                && let Some(verified) = verified.get(&leaf.oid)
             {
                 if verified.loose {
                     sync.insert(leaf.oid);
                 }
                 change.clean_worktree = Some((leaf.oid, verified.size));
                 change.smudged = rule.is_some_and(ConversionRule::active);
-                if let Some(bytes) = verified.bytes.take() {
-                    plan.images.cache_verified(leaf.oid, bytes);
-                }
                 change.deferred = true;
                 continue;
             }
@@ -2017,7 +2021,7 @@ impl Checkout {
             let crate::fsx::OpenRegular::File(file, meta) = parent.open_regular(name)? else {
                 continue;
             };
-            if !matches_regular(file, meta, change, true)? {
+            if !matches_regular(file, meta, change, true, Some(&self.images))? {
                 continue;
             }
             #[cfg(unix)]
@@ -2271,10 +2275,35 @@ impl Checkout {
     }
 
     pub(super) fn confirm(&self, wt: &Anchor) -> Result<(), Error> {
+        // Merge the two sorted walks. For present regular preimages,
+        // confirm_files already checks the opened handle's identity and
+        // mode against this observation. Keep all ancestor, absence and
+        // symlink checks, including the separate failpoint path.
+        let mut clean = self.clean.iter().peekable();
+        let separate = !cfg!(unix) || super::object::failpoint_active();
+        let bindings = self.observed.iter().filter(|&(path, meta)| {
+            if separate
+                || !matches!(
+                    meta,
+                    Some(Meta {
+                        kind: Kind::File { .. },
+                        ..
+                    })
+                )
+            {
+                return true;
+            }
+            while clean.peek().is_some_and(|&(name, _)| name < path) {
+                clean.next();
+            }
+            clean
+                .peek()
+                .is_none_or(|&(name, change)| name != path || change.is_symlink())
+        });
         if self.observed.len() < 1024 || super::object::failpoint_active() {
-            self.confirm_bindings(wt, self.observed.iter())?;
+            self.confirm_bindings(wt, bindings)?;
         } else {
-            let entries: Vec<_> = self.observed.iter().collect();
+            let entries: Vec<_> = bindings.collect();
             checkout_workers(&entries, |chunk| {
                 self.confirm_bindings(wt, chunk.iter().copied())
             })?;
@@ -2318,7 +2347,8 @@ impl Checkout {
         #[cfg(unix)]
         let mut parents = crate::fsx::DirCache::new(wt);
         for (path, expected) in files {
-            if self.was_missing(path) {
+            let prior = self.observed.get(path);
+            if prior.map_or_else(|| self.was_missing(path), Option::is_none) {
                 continue;
             }
             #[cfg(unix)]
@@ -2327,8 +2357,8 @@ impl Checkout {
             let (wt, name) = if let Some(pos) = path.iter().rposition(|&b| b == b'/')
                 && !super::object::failpoint_active()
             {
-                // confirm already validated observed bindings from the
-                // root. This pass compares file contents only. Mutation
+                // Ancestors were checked in confirm_bindings. Check the
+                // leaf identity on the same descriptor we read. Mutation
                 // revalidates the complete directory chain separately.
                 held = parents.get_held(&path[..pos])?;
                 (&*held, &path[pos + 1..])
@@ -2337,26 +2367,32 @@ impl Checkout {
             };
             #[cfg(not(unix))]
             let name = path.as_slice();
-            // For an observed regular file compare the opened descriptor
-            // directly to the captured identity. Still hash every byte.
-            let matches = if !expected.is_symlink() && !super::object::failpoint_active() {
-                match wt.open_regular(name)? {
-                    crate::fsx::OpenRegular::File(file, meta) => {
-                        self.observed
-                            .get(path)
-                            .is_none_or(|prior| same_identity(*prior, Some(meta)))
-                            && matches_regular(file, meta, expected, self.trust_mode)?
-                    }
-                    _ => false,
-                }
-            } else {
-                matches_content(wt, name, expected, self.trust_mode)?
-            };
+            let matches = self.matches_preimage(wt, name, expected, prior)?;
             if !matches {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
             }
         }
         Ok(())
+    }
+
+    fn matches_preimage(
+        &self,
+        parent: &Anchor,
+        name: &[u8],
+        expected: &Change,
+        prior: Option<&Option<Meta>>,
+    ) -> Result<bool, Error> {
+        if expected.is_symlink() || super::object::failpoint_active() {
+            return matches_content(parent, name, expected, self.trust_mode);
+        }
+        let crate::fsx::OpenRegular::File(file, meta) = parent.open_regular(name)? else {
+            return Ok(false);
+        };
+        if prior.is_some_and(|prior| !same_identity(*prior, Some(meta))) {
+            return Ok(false);
+        }
+        // Re-read live content on every check, even for a stat match.
+        matches_regular(file, meta, expected, self.trust_mode, Some(&self.images))
     }
 
     pub(super) fn was_missing(&self, path: &[u8]) -> bool {
@@ -2500,7 +2536,7 @@ impl Checkout {
             && donors.is_none_or(|d| !d.has_donor());
         if parallel {
             let files: Vec<_> = self.write.iter().collect();
-            let lanes = checkout_lanes(files.len());
+            let lanes = checkout_lanes();
             let size = files.len().div_ceil(lanes);
             let mut shared = BTreeMap::new();
             for chunk in files.chunks(size).skip(1) {
@@ -2588,7 +2624,11 @@ impl Checkout {
                 if !change.deferred {
                     temp.file.write_all(&change.data)?;
                 } else if let Some(id) = change.image_id(&self.images) {
-                    temp.file.write_all(&self.images.read(id)?)?;
+                    if let Some(data) = self.images.cached(id) {
+                        temp.file.write_all(data)?;
+                    } else {
+                        temp.file.write_all(&self.images.read(id)?)?;
+                    }
                 } else {
                     let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut temp.file);
                     reader
@@ -2687,7 +2727,7 @@ impl Checkout {
     fn confirm_leaf(&self, path: &[u8], parent: &Anchor, leaf: &[u8]) -> Result<(), Error> {
         if let Some(expected) = self.clean.get(path)
             && !self.was_missing(path)
-            && !matches_content(parent, leaf, expected, self.trust_mode)?
+            && !self.matches_preimage(parent, leaf, expected, self.observed.get(path))?
         {
             return Err(WorkflowError::ChangedPath(path.to_vec()).into());
         }
@@ -3121,7 +3161,7 @@ fn matches_content(
             if opened.id != meta.id {
                 return Ok(false);
             }
-            matches_regular(file, opened, expected, trust_mode)
+            matches_regular(file, opened, expected, trust_mode, None)
         }
         _ => Ok(false),
     }
@@ -3132,6 +3172,7 @@ fn matches_regular(
     meta: Meta,
     expected: &Change,
     trust_mode: bool,
+    images: Option<&Images>,
 ) -> Result<bool, Error> {
     let Kind::File { executable } = meta.kind else {
         return Ok(false);
@@ -3145,6 +3186,9 @@ fn matches_regular(
         return Ok(false);
     }
     if let Some((id, len)) = expected.clean_worktree {
+        if let Some(data) = images.and_then(|images| images.cached(id)) {
+            return file_matches(file, data);
+        }
         let size =
             usize::try_from(len).map_err(|_| WorkflowError::Limit("clean comparison bytes"))?;
         Ok(hash_file(file, id.kind(), size)? == Some(id))
@@ -3163,8 +3207,19 @@ pub(super) fn hash_file(file: File, hash: HashKind, size: usize) -> Result<Optio
         }
         .encode()?,
     );
+    if size < 64 * 1024 {
+        let mut file = file;
+        let mut bytes = Vec::new();
+        if !crate::fsx::read_regular_into_bounded(&mut file, len, len, &mut bytes)?
+            || bytes.len() != size
+        {
+            return Ok(None);
+        }
+        digest.update(&bytes);
+        return Ok(Some(digest.finish()?));
+    }
     let mut input = file.take(len + 1);
-    let mut buffer = vec![0; size.clamp(1, 64 * 1024)];
+    let mut buffer = vec![0; 64 * 1024];
     loop {
         let count = input.read(&mut buffer)?;
         if count == 0 {
@@ -3175,11 +3230,17 @@ pub(super) fn hash_file(file: File, hash: HashKind, size: usize) -> Result<Optio
     Ok((input.limit() == 1).then(|| digest.finish()).transpose()?)
 }
 
-fn file_matches(file: File, expected: &[u8]) -> Result<bool, Error> {
+fn file_matches(mut file: File, expected: &[u8]) -> Result<bool, Error> {
+    let len = expected.len() as u64;
     let mut bytes = Vec::new();
-    file.take(expected.len() as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes == expected)
+    if len > 128 * 1024 {
+        file.take(len + 1).read_to_end(&mut bytes)?;
+        return Ok(bytes == expected);
+    }
+    Ok(
+        crate::fsx::read_regular_into_bounded(&mut file, len, len, &mut bytes)?
+            && bytes == expected,
+    )
 }
 
 pub(super) fn replace_regular(
@@ -3325,11 +3386,11 @@ fn checkout_workers<T: Sync>(
     items: &[T],
     run: impl Fn(&[T]) -> Result<(), Error> + Sync,
 ) -> Result<(), Error> {
-    let lanes = checkout_lanes(items.len());
+    let lanes = checkout_lanes();
     let io = crate::fsx::current_io_scope();
     std::thread::scope(|scope| {
         let mut workers = Vec::new();
-        for chunk in items.chunks(items.len().div_ceil(lanes)) {
+        for chunk in items.chunks(items.len().div_ceil(lanes).max(1)) {
             let io = io.clone();
             let run = &run;
             workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
@@ -3362,12 +3423,8 @@ fn staged_leaf_pairs_leave_room_for_readers() {
     }
 }
 
-fn checkout_lanes(count: usize) -> usize {
-    #[cfg(target_os = "macos")]
-    if count >= 4096 && crate::fsx::descriptor_limit() >= 4096 {
-        return std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    }
-    let _ = count;
+fn checkout_lanes() -> usize {
+    // More simultaneous APFS mutations mostly add kernel contention.
     std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
 }
 
@@ -3577,6 +3634,71 @@ mod directory_replacement_tests {
             trust_mode: true,
             filter_attributes: false,
         })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_barrier_checks_each_regular_binding_once() -> Result<(), Error> {
+        for n in [16, 32, 64] {
+            let tmp = tempfile::tempdir()?;
+            std::fs::create_dir(tmp.path().join("objects"))?;
+            std::fs::create_dir(tmp.path().join("dir"))?;
+            let root = Anchor::open(tmp.path(), crate::fsx::Root::Worktree)?;
+            let mut source = Tree::new();
+            for i in 0..n {
+                let path = format!("dir/{i}");
+                std::fs::write(tmp.path().join(&path), b"keep")?;
+                source.insert(path.into_bytes(), LEAF);
+            }
+            let mut plan = replacement_plan(&root, &source, &[b"new".to_vec()])?;
+            plan.observe(&root, &source, true, None, false)?;
+            let id =
+                super::super::hash_object(HashKind::Sha1, crate::ObjectKind::Blob, b"keep")?.oid();
+            plan.images.cache_verified(id, b"keep".to_vec());
+            for path in source.keys() {
+                let mut change = Change::new(Leaf { oid: id, ..LEAF }, Vec::new());
+                change.clean_worktree = Some((id, 4));
+                plan.clean.insert(path.clone(), change);
+            }
+            let (result, io) = crate::fsx::measure_io(|| plan.confirm(&root));
+            result?;
+            assert_eq!(io.file_opens, n);
+            assert_eq!(io.file_reads, n);
+            // Only the directory and the absent target need separate stats.
+            assert_eq!(io.lstats, 2, "{io:?}");
+
+            // A fresh barrier must see same-length edits, even on the same
+            // inode. Restore the bytes between adversarial observations.
+            let mut seed = 916u32;
+            let rounds = std::env::var("RGIT_MBT_RUNS")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(8);
+            for step in 0..rounds {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let path = tmp.path().join(format!("dir/{}", seed as usize % n));
+                let contents =
+                    [b"edit".as_slice(), b"", b"keep!", b"keep"][(seed >> 8) as usize % 4];
+                std::fs::write(&path, contents)?;
+                assert_eq!(
+                    plan.confirm(&root).is_ok(),
+                    contents == b"keep",
+                    "step={step}, seed={seed}"
+                );
+                std::fs::write(&path, b"keep")?;
+                plan.confirm(&root)?;
+            }
+            // Eviction changes only the comparison method.
+            plan.images = Images::default();
+            let (result, io) = crate::fsx::measure_io(|| plan.confirm(&root));
+            result?;
+            assert_eq!((io.file_reads, io.lstats), (n, 2));
+            let path = tmp.path().join("dir/0");
+            std::fs::rename(&path, tmp.path().join("held"))?;
+            std::fs::write(&path, b"keep")?;
+            assert!(plan.confirm(&root).is_err());
+        }
+        Ok(())
     }
 
     #[test]
