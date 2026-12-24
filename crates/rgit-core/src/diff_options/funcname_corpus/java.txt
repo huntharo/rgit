@@ -1,0 +1,293 @@
+public class Foo {	public class Foo {
+class Foo {	class Foo {
+class Foo	class Foo
+class
+class\s	class
+classx Foo
+public final class Foo extends Bar implements Baz {	public final class Foo extends Bar implements Baz {
+  public static class Inner {	public static class Inner {
+interface Foo {	interface Foo {
+public interface Foo {	public interface Foo {
+enum Foo {	enum Foo {
+public enum Foo {	public enum Foo {
+record Foo(int x) {	record Foo(int x) {
+public record Foo(int x) {	public record Foo(int x) {
+@interface Foo {
+public @interface Foo {
+abstract class Foo {	abstract class Foo {
+final class Foo<T> {	final class Foo<T> {
+class Foo<T extends Bar> {	class Foo<T extends Bar> {
+static class Foo {	static class Foo {
+x class Foo	x class Foo
+x.class Foo
+int class Foo	int class Foo
+a b class Foo	a b class Foo
+a b c d class Foo	a b c d class Foo
+a b c d e f class Foo	a b c d e f class Foo
+classy Foo
+subclass Foo
+class\tFoo	class\tFoo
+class  Foo	class  Foo
+class Foo;	class Foo;
+class Foo {}	class Foo {}
+class Foo { int x; }	class Foo { int x; }
+class Foo // c	class Foo // c
+class 9	class 9
+class \xe9	class\s
+enumx Foo
+interfacex Foo
+record Foo	record Foo
+recordx Foo
+public void foo() {	public void foo() {
+void foo() {	void foo() {
+void foo()	void foo()
+void foo();
+void foo() {}	void foo() {}
+void foo() { x; }
+void foo(int a, int b) {	void foo(int a, int b) {
+  void foo() {	void foo() {
+\tpublic static void main(String[] args) {	public static void main(String[] args) {
+public static <T> T foo(T x) {	public static <T> T foo(T x) {
+public <T> void foo() {	public <T> void foo() {
+<T> void foo() {	<T> void foo() {
+List<String> foo() {	List<String> foo() {
+Map<String, List<Integer>> foo() {	Map<String, List<Integer>> foo() {
+String[] foo() {	String[] foo() {
+int[][] foo() {	int[][] foo() {
+java.util.List foo() {	java.util.List foo() {
+foo() {
+Foo() {
+public Foo() {	public Foo() {
+  Foo(int x) {
+foo(x)
+foo(x);
+foo (x)
+x = foo(y);
+x = foo(y)
+int x = foo(y);
+int x = foo(y)
+return foo(x);
+return foo(x)
+new Foo(x)
+new Foo(x) {
+throw new Foo(x);
+if (x) {
+if(x) {
+} else if (x) {
+else if (x) {	else if (x) {
+for (int i = 0;;) {
+while (x) {
+switch (x) {
+catch (Exception e) {
+} catch (Exception e) {
+do {
+try {
+synchronized (x) {
+foo.bar(x);
+foo.bar(x)
+this.foo(x)
+super(x);
+super(x)
+void foo(	void foo(
+void foo
+void
+int x;
+int x = 1;
+private int x;
+@Override
+@Override public void foo() {
+@Test void foo() {
+public void foo() throws Exception {	public void foo() throws Exception {
+void foo() throws A, B {	void foo() throws A, B {
+void foo(int... a) {	void foo(int... a) {
+void foo(final int a) {	void foo(final int a) {
+void foo(@Nullable int a) {	void foo(@Nullable int a) {
+void foo(List<String> a) {	void foo(List<String> a) {
+void foo(int a,	void foo(int a,
+\t\tint b) {
+static {
+{
+}
+// void foo() {
+/* void foo() { */
+* void foo() {
+ * void foo() {
+package foo;
+import foo.Bar;
+void foo ( int x ) {	void foo ( int x ) {
+void  foo() {	void  foo() {
+void\tfoo() {	void\tfoo() {
+void foo() {\s\s	void foo() {
+a b c d e f g() {	a b c d e f g() {
+void $foo() {
+void _foo() {	void _foo() {
+void foo$1() {
+void \xe9() {
+\xe9 foo() {
+void foo(\xe9) {	void foo(
+void foo() { \xe9	void foo() {\s
+Foo::bar() {
+foo->bar() {
+*foo() {
+&foo() {
+&foo bar() {	&foo bar() {
+<foo bar() {	<foo bar() {
+>foo bar() {	>foo bar() {
+foo & bar() {	foo & bar() {
+foo* bar() {
+foo *bar() {
+foo &bar() {
+foo< bar() {	foo< bar() {
+foo > bar() {	foo > bar() {
+foo, bar() {	foo, bar() {
+foo: bar() {
+foo; bar() {
+foo= bar() {
+foo-bar() {
+foo+bar baz() {
+foo.bar baz() {	foo.bar baz() {
+foo[] baz() {	foo[] baz() {
+foo[1] baz() {	foo[1] baz() {
+foo<a,b> baz() {	foo<a,b> baz() {
+foo<a, b> baz() {	foo<a, b> baz() {
+foo ? baz() {
+case foo:
+default:
+label:
+->
+int Bar9\s
+whileswitch(interfacestatic ,
+\tint ifthrow,
+ \t{throwcatch
+ foo=int )(
+\\x,dointerface \r
+=
+\tpublic static void |new\s
+void #
+catch% Foo;int $if
+{Foo \xc3\xa9catch
+<T>int\s
+<
+.public\s
+;new Fooenum\x0binterfacepublic instanceof
+  \x0b[]
+_q:
+Foo
+@public switchFoo\t
+)void foo
+return .throw//enumswitch
+,
+  =):
+fooifint ^*[]
+ public\s
+&do
+\t?for\tFoovoid :)}
+&\xe9
+ \tenumthrow\t/
+\r
+if{\tfor
+interface
+foopublic ?(switch\r
+return :
+FooFoovoid //int\s
+\s
+@
+interface{^\s
+  foo){{
+throw=
+do)while-interfacereturn\s
+instanceof9iffoo@xthrow]
+enumstatic %
+catch@instanceof&'
+<T>
+  foo_q(doenumnew -while
+- interfacevoid */'  int\s
+=new @foovoid\s
+<T>))class{
+if\t
+public static class@[]@)public\s
+==Bar9class-?
+*
+ \t\\]{ \r
+//Foo[]+[]\twhile[]
+if//<T>\s
+new\s
+throw/
+for
+enum
+[+<T>throwrecord
+_q+)catch=interfacedo)
+(return |);\t&;
+void record
+ 9
+;;switch\t*-static &\s
+,\x0bcatch
+.
+>f&oo bar() {	>f&oo bar() {
+enum Fo[o {	enum Fo[o {
+* void foo( {
+fo#.barx)
+cla!s
+int x = 91;
+foo; bar) {
+switc<h (x) {
+static\r class Foo {
+class { Foo	class { Foo
+@\rOverride public void foo()#{
+ voi@ foo() {
+ * v.id foo() {
+Foo:(:bar() {
+f-oo[] baz() !
+a b class Fo=	a b class Fo=
+*\roo() {
+  Foo(i-nt /) {
+foo ? baz( {
+cl$ass 9
+class Fo // c	class Fo // c
+// void foo(,) {
+<foo bar(); {
+/* void foo()x { */
+ab class Foo	ab class Foo
+Foo::ba() #
+void $foo() ${
+xabel$:
+  Foo(in x){
+static cla)s Foo {
+c\tass Fo
+void foo(final 9nt a) {	void foo(final 9nt a) {
+try{
+ap<String, List<Integer>> foo) {
+void\t'f)oo() {
+foo< ba<r() {
+;uper(x)9
+i\tnt x=
+foo(_x)
+tis.oo(x)
+fial c{lass Foo<T> {
+foo* ba() {
+[foo() {
+oo-ba.() {
+@Test void f'o() {
+interface,x Foo
+public void f*oo() {
+public interfa#e Foo {
+void foo&(int a, int b) {
+java.util.Lis foo() {	java.util.Lis foo() {
+for (i9t i = 0;;) {
+// void foo()<{
+subclassFoo
+cla<ss Foo {
+class ;\xe9	class ;
+cl@asAs\s
+Sting[] foo() {	Sting[] foo() {
+a b c d class, Foo
+cl-ass Foo { int x; }
+>foo bar()/ {	>foo bar()/ {
+&foo bar() <{	&foo bar() <{
+class Foo<T extends Bar>/ {	class Foo<T extends Bar>/ {
+foo-bar()A {
+foo[] baz()\s	foo[] baz()
+sw'tch (x$ {
+  Foo(int x@\r {
+#ublic interface Foo {
+v/oid $foo() {

@@ -1,0 +1,207 @@
+func main() {	func main() {
+func (r *Recv) Method(a int) error {	func (r *Recv) Method(a int) error {
+\tfunc inner() {	func inner() {
+  func inner() {	func inner() {
+func	func
+func\s	func
+func(	func(
+func(x int) {	func(x int) {
+funcx	funcx
+func\tx	func\tx
+function foo	function foo
+function	function
+functionx	functionx
+type Foo struct {	type Foo struct {
+type Foo interface {	type Foo interface {
+type Foo int
+type Foo = Bar
+type (
+type
+type\s
+typex
+\ttype Foo struct {	type Foo struct {
+  type Foo struct {	type Foo struct {
+type Foo struct	type Foo struct
+type Foo interface	type Foo interface
+type Foo struct{	type Foo struct{
+type Foo struct {}	type Foo struct {
+type Foo struct { x int }	type Foo struct {
+type Foo[T any] struct {	type Foo[T any] struct {
+type\tFoo\tstruct\t{	type\tFoo\tstruct\t{
+type Foo  struct  {	type Foo  struct  {
+type foo.Bar struct {	type foo.Bar struct {
+type \xe9 struct {	type\s
+type 9 struct {	type 9 struct {
+type _ struct {	type _ struct {
+type struct {	type struct {
+type Foo structx {	type Foo struct
+type Foo xstruct {	type Foo xstruct {
+type Foo interface{	type Foo interface{
+type Foo interfacex {	type Foo interface
+type Foo func(x int) error
+type Foo map[string]int
+var x = 1
+const x = 1
+package main
+import "fmt"
+var (
+const (
+go func() {
+defer func() {
+x := func() {
+func() {	func() {
+func main() { // c\s\s	func main() { // c
+Func x
+TYPE Foo struct {
+type Foo STRUCT {
+type Foo struct{\s\s	type Foo struct{
+type Foo struct {\t	type Foo struct {
+type Foo struct{ // c	type Foo struct{
+type Foo struct // c	type Foo struct
+func x;	func x;
+func {	func {
+func_x	func_x
+func9	func9
+func.x	func.x
+func-x	func-x
+func:	func:
+func*	func*
+func[	func[
+func)	func)
+func{	func{
+func"	func"
+type a b struct {	type a b struct {
+type a struct b	type a struct
+type a struct b {	type a struct
+type a interface b {	type a interface
+type  a struct {	type  a struct {
+\s\s\s
+struct\t{foo\t
+()}
+}interface${foo<{type{
+}[// c\t}Bar9:
+{
+func\xe9) {	func
+[T any]
+[T any])}
+{ func!{// c+x
+),[type(
+//:
+  ====foofoostruct\xe9
+"struct[T any]
+\t//funcinterface- }// c
+}
+(type
+struct->+
+)(type\t
+foo)struct( \r
+struct\x0b\\type\s\s
+(+[T any]
+$\t  type!x
+[T any] { \\
+(
+<type=>funcinterfacefoo(&
+{\t\tstruct
+// c(typeinterface
+struct // c(func(}::
+func type	func type
+// c
+\t // c\s
+interface
+[T any]\t
+interface{)foo/*
+  \t
+foo)struct  struct::\t}
+  \tfunc))  };	func))  };
+{(
+'// c@{\s\s\s\s
+)({}*
+ )
+  func	func
+type// ctype) \t[T any].
+9{
+\ttype}\t// c};
+\tstructstruct;structtype}\s
+(foo=\s\s
+{type\r
+interface(foostruct}typeinterface{
+\t^  [T any]
+)@
+interface// c
+[T any]\s\s
+interfacefunctype?funcfoo{}
+foo[T any]
+ //==
+\t_q
+  [T any]\t
+{funcx)&func
+type    foo\\}
+[T any])
+  )}
+<pe\s
+typ{e a struct b {
+packa{e)main
+f#u-ctionx
+typ
+funciox	funciox
+typ;e foo.Bar struct {
+t$ype"
+fun9{
+function f"o	function f"o
+type Fo' (struct{ // c	type Fo' (struct{
+!,ar (
+fu\tn;c)
+_unc
+type Foo @tructx {
+f unc[
+unctionx
+type F!o st@uct
+fun)
+defer func()"{
+type Fo struct{ // c	type Fo struct{
+typ' Foo[T an] struct {
+type \xe9 struct\s	type\s
+t*ype Foo[T any] struct {
+func ;	func ;
+fnc !x;
+!type (
+type\rFoo = Bar
+t=ype Foo sruct{\s\s
+_unc"
+const <(
+ty.pe  a struct {
+type a interface b \t{	type a interface
+ty)e"\s
+typ*e Foo structx {
+fnc main() { // c\s\s
+type Foo fun$(x int) error
+type Fo9 str)uct
+var;(
+fun[Ac() {
+  fu\rnc inner() {
+x := fnc() {
+fun:ction foo
+type Foo)[T a!ny] struct {	type Foo)[T a!ny] struct {
+tpe\s
+t/ype struct {
+type@Foo int
+type Foo struct/ _{	type Foo struct
+f$nc"
+t@px
+$type
+type Foo struc{\s\s
+fu=cx
+f@nc.x
+:u{nc"
+fu-c.x
+defer. fu\tc() {
+f\tunct&on
+fun,9
+tp\s
+t_ype\tFoo\tstruct\t{
+type  a struxct {
+cont& (
+unc
+type Foo stuc {\t
+Func{x
+unc*

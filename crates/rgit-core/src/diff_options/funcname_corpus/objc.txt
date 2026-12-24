@@ -1,0 +1,241 @@
+- (void)foo {	- (void)foo {
++ (void)foo {	+ (void)foo {
+-(void)foo {	-(void)foo {
+- (void) foo {	- (void) foo {
+- (void)foo:(int)x {	- (void)foo:(int)x {
+- (void)foo:(int)x bar:(int)y {	- (void)foo:(int)x bar:(int)y {
+-  (void)foo {	-  (void)foo {
+- foo {
+-foo
++foo
+- (void)foo;	- (void)foo;
+- (void)foo	- (void)foo
+ - (void)foo {	- (void)foo {
+\t- (void)foo {	- (void)foo {
+- (id<Foo>)foo {
+- (NSArray *)foo {	- (NSArray *)foo {
+- (void (^)(int))foo {
+-
++
+-\s
+-x
+-(
+-()
+-(x)
+-(x)y	-(x)y
+-(x)y;	-(x)y;
+- (x) y	- (x) y
+- (x)9
+- (x)_y	- (x)_y
+- (x)
+-9
+--x
+- -x
+-\t(void)foo	-\t(void)foo
+@interface Foo	@interface Foo
+@interface Foo : NSObject	@interface Foo : NSObject
+@interface Foo (Category)	@interface Foo (Category)
+@interface Foo ()	@interface Foo ()
+@implementation Foo	@implementation Foo
+@implementation Foo (Cat)	@implementation Foo (Cat)
+@protocol Foo	@protocol Foo
+@protocol Foo <NSObject>	@protocol Foo <NSObject>
+@protocol Foo;	@protocol Foo;
+@interface Foo;	@interface Foo;
+@class Foo;
+@end
+@property (nonatomic) int x;
+@interface
+@interface\s	@interface
+@interfacex
+@interface\tFoo	@interface\tFoo
+ @interface Foo
+\t@implementation Foo
+@implementation Foo {	@implementation Foo {
+@interface 9	@interface 9
+@interface \xe9	@interface\s
+@Interface Foo
+void foo() {	void foo() {
+void foo()	void foo()
+void foo();
+static void foo(int x) {	static void foo(int x) {
+int main(int argc, char **argv) {	int main(int argc, char **argv) {
+int main(int argc, char *argv[])	int main(int argc, char *argv[])
+foo() {
+foo(x)
+foo(x);
+x = foo(y);
+int x = foo(y)
+return foo(x)
+if (x) {
+else if (x) {
+else {
+for (;;) {
+while (x) {
+switch (x) {
+do {
+NSString *foo(int x) {
+NSString* foo(int x) {
+NSString * foo(int x) {
+static inline NSString *foo(int x) {
+void *foo(void) {
+void **foo(void) {
+struct foo *bar(void) {
+struct foo {
+typedef struct {
+enum foo {
+#define FOO(x) y
+#import <Foo/Foo.h>
+[self foo];
+[self foo:x]
+self.x = y;
+foo bar(x) baz {	foo bar(x) baz {
+foo bar(x) ;
+foo bar(x) { y; }
+foo bar (x)	foo bar (x)
+foo bar  (x	foo bar  (x
+foo bar(	foo bar(
+foo bar
+a b c d(x)	a b c d(x)
+*a b(x)
+a *b(x)
+a* b(x)
+a * b(x)
+a &b(x)
+a b*(x)
+a::b c(x)
+a.b c(x)
+a<b> c(x)
+a[1] c(x)
+a, b(x)
+int (
++)
+switch
+(
+returnwhile@implementation
+:void
+{ @implementation@interface{
+@implementation
+if_\s
+9do
+  ^(\xe9
+=->/
+^
+::elsefoodo
+forreturnvoid)
+=Foo\s
+int int (	int int (
+*Foo %voiddo-
+\xe9$/*@interface)switch
+9
+\\@interface
+ Foo =/*switch{{
+:,Foo\s
+\tif-
+@protocolelse\t
+-- int =
+'while(*@protocol//
+ ;)void =returnif) {
+ )-;;
+ for*/\s
+;else)
+return
+while
+Foo 9
+]do
+ifif@implementation@ifFoo ,\\
+ \t \xe9{
+  )else
+int for+void^-
+@interface.$
+ 9
+@protocol@interfaceint 9
+\s
+@protocol9]; \xc3\xa9;= \r
+fooif@protocol:"while9for
+  +-*@;Bar9
+!xFoo =$
+@protocolif>$
+~\\
+]for*
+ %~elsevoid@
+\t-.
+while$
+9\tvoid@
++/(@implementation
+(//
+:Foo @protocol
+  return };
+ \t)\t{Foo \telseif\t
+!voidelse
+forvoid>
+Foo do-"
+switch_+Foo\s
+$__+fordo*void
+@protocol?@interface
+@implementation(Foo
+@interf_ce 9
+-\t(oid)foo	-\t(oid)foo
+@in terface
+foo bar . (x
+-* (x)9
+*nterface
+$@interface Foo : NSObject
+@Interfa[e Foo
+foo(\tx)
+stati inline NSString *foo(int x) {
+@in(erfac'e \xe9
+struct *foo *bar\t(void) {
+@implementation Foo\s	@implementation Foo
+a_b= c(x)
+a:b c($x)
+@-(")
+. b(x)
+@class Foo'
+- (NSA"ray *)fo {
+-(void)<foo {
+#void foo();
+foo bar < (x
+@interface Foo : NSO!j=ct	@interface Foo : NSO!j=ct
+@iner;ace 9
+@I-nterface Foo
+/
+\t- (oid)foo {	- (oid)foo {
+@interfce\s
+re)tur foo(x)
+@)clas Foo;
+@interfacx
+@en
+str:uct foo {
+- (void)foo [{	- (void)foo [{
+e\rse {
+@iner\race\s
+oo(x);
+- (NSArra *)foo {	- (NSArra *)foo {
+i:f (x) {
+switch(x) {
+e.'e {
+- (NSArray" *foo {
+- (void $^)(int))foo {
+@interface Foo (Category$)	@interface Foo (Category$)
+stat$c inline NSStrin. *foo(int x) {
+- NSArra, *)foo {
+d/{
+-[(x)y;
+@interface Foo_: NSObject	@interface Foo_: NSObject
+@in(erface Foo ()
+- foo _{
+@nterface Foo ()
+ *9b(x)
+typedef struct& {
+\t-)(void)foo {
+- ()
+. * b()
+if (x).{
+{oo\r() {
+-[x
+@interfae
+a<\tbA> c(x)
+foo"(x-
+-x(x
+@interf)ce 9

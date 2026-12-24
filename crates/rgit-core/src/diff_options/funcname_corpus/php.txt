@@ -1,0 +1,218 @@
+function foo() {	function foo() {
+function foo()	function foo()
+  function foo() {	function foo() {
+\tfunction foo() {	function foo() {
+function	function
+function\s	function
+functionx	functionx
+function\tx	function\tx
+function(	function(
+function &foo() {	function &foo() {
+public function foo() {	public function foo() {
+  public function foo() {	public function foo() {
+private function foo() {	private function foo() {
+protected function foo() {	protected function foo() {
+static function foo() {	static function foo() {
+public static function foo() {	public static function foo() {
+static public function foo() {	static public function foo() {
+final public function foo() {	final public function foo() {
+abstract public function foo();	abstract public function foo();
+abstract function foo();	abstract function foo();
+final function foo() {	final function foo() {
+public final static function foo() {	public final static function foo() {
+var function foo
+public  function foo	public  function foo
+public\tfunction foo	public\tfunction foo
+publicfunction foo
+public function	public function
+public functionx	public functionx
+readonly function foo
+async function foo
+class Foo {	class Foo {
+class Foo extends Bar {	class Foo extends Bar {
+  class Foo {	class Foo {
+abstract class Foo {	abstract class Foo {
+final class Foo {	final class Foo {
+  abstract class Foo {	abstract class Foo {
+readonly class Foo {
+final readonly class Foo {
+abstract final class Foo {
+class	class
+class\s	class
+classx	classx
+classdef	classdef
+interface Foo {	interface Foo {
+interfacex	interfacex
+trait Foo {	trait Foo {
+traitx	traitx
+enum Foo {	enum Foo {
+enum Foo: string {	enum Foo: string {
+enumx	enumx
+enumeration	enumeration
+namespace Foo;
+namespace Foo {
+use Foo\\Bar;
+const X = 1;
+<?php
+$x = function() {
+$this->foo();
+public $x;
+public const X = 1;
+Function foo
+CLASS Foo
+Public Function foo
+PUBLIC function foo
+public FUNCTION foo
+final interface Foo
+abstract trait Foo
+abstract enum Foo
+static class Foo
+public class Foo
+fn($x) => $x
+function foo()\s\s	function foo()
+function \xe9	function\s
+final abstract class X
+abstract abstract class X
+final  class X	final  class X
+final\tclass X	final\tclass X
+finalclass X
+public protected function x	public protected function x
+public static final function x	public static final function x
+static static function x	static static function x
+~foo{
+foofoo
+interface\s\s	interface
+)$private
+foo
+<
+  interfacepublictraitabstract*/public(;	interfacepublictraitabstract*/public(;
+(-
+final)"\t {
+trait\s	trait
+ :(\xe9))
+->static\\enumpublic  )private
+(foo
+  privateprotected
+~public  abstract(  )\x0b
+^interface)
+abstract({trait\s\s
+{staticpublic(
+*fooprotectedabstractstatic  staticpublic
+&finalfoo
+\xe9
+protectedstaticenum
+public finaltraittrait
+\t;staticprotectedtrait{(*\r
+ \tprotected=
+  foointerface {
+ ((foo{protectedfunctionfinal
+public
+\s\s
+staticfunction$
+\tenum==\t\rstaticprivate?\s	enum==\t\rstaticprivate?
+)>protectedprotected
+  \t//publicabstractpublic
+ \t>)abstract
+//.enum
+;private
+ \t?enumfinal"interfacefoo
+abstract{
+$
+\xe9)\s
+static\r
+{abstract\t foo\xc3\xa9staticprotected
+abstract {)public
+enum&	enum&
+  class{&   protectedpublic\r	class{&   protectedpublic
+/\tpublicenum(\t=private
+\tfoo
+interfaceabstractclass\xe9\r	interfaceabstractclass
+  staticstatic\tstatic
+  )
+$)traitfinalpublic
+publicenumstatic traitfoo
+  [
+!*\xc3\xa9publictraitprivateinterface{
+final
+)  (
+_q)trait
+enum9_q	enum9_q
+ \tpublicclass
+\tabstractenum{}^\s\s
+protectedclassfunction\t
+enuminterface  {	enuminterface  {
+\t  {
+    protected?(
+  functionprotected)enum	functionprotected)enum
+abstract
+enum9;	enum9;
+ \t'<publictrait\s
+Publ"c Function foo
+fi.nal  clas_ X
+fnction &foo() {
+reado*ly f;unction foo
+  fnction foo() {
+abst_act abstract class9X
+  abstrac class Fo {
+class'	class'
+namesace oo;
+  Apublic function fo() {
+publ\ric\tfunctio*n foo
+fuctionA
+fn($x) =>$x
+  function foo()!{	function foo()!{
+u$se Foo@Bar;
+abstrct function fo@o();
+va'r fu)ction foo
+  classA Foo {	classA Foo {
+fin$l\tclass X
+,classdef
+clas-s@x
+final public function fo() {	final public function fo() {
+static functi)n foo() {
+$this->foo());
+clas,sdef
+  fun(/tion foo() {
+final functionfoo() {	final functionfoo() {
+abstract final cla ss Foo {
+tAraitx
+,unc<ion(
+CLSS Foo
+public\tfunction .foo	public\tfunction .foo
+C<ASS Foo
+:unctionx
+<_?php
+CL(SS Fo
+functio9
+readonly f\runction foo
+pblic final static function foo(){
+publicx;
+static public function foo()\s	static public function foo()
+publi=c f;nctionx
+$his->foo();
+trxitx
+en=u Foo {
+funcxion foo() {
+{<?ph;p
+public\t{unction foo
+public FUNCTIO= foo
+s'atic function foo() {
+!las,
+final readonly clas#s F'o {
+trait oo {	trait oo {
+enxueration
+f*nal functio'n foo() {
+static function foo[) {	static function foo[) {
+final readonly class F\to!{
+*unct"ion \xe9
+public\tfunctionfoo	public\tfunctionfoo
+static f"unction oo() {
+trai!tx
+public cnst X = 1;
+sta[ic public function foo() {
+functinx
+inte$facex
+  clas[ Foo {
+int!r&facex
+function _oo() {	function _oo() {
+static ,function foo() {

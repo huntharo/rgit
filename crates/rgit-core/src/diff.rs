@@ -664,6 +664,9 @@ impl Repository {
         let mut dirty = BTreeMap::new();
         let mut probe = None;
         let mut tree_objects = None;
+        // Index rows that stand in for `.gitattributes` files missing from
+        // the worktree. Git consults them only when it reads the index.
+        let mut indexed_attributes = Vec::new();
         if matches!(source, Trees(..) | TreesById(..)) {
             let mut walk = crate::history_filter::TreeChanges::new(self)?;
             let (left, right) = match source {
@@ -725,6 +728,18 @@ impl Repository {
                 Ok((Vec::new(), Some((objects, root))))
             })?;
             let (entries, baseline) = baseline?;
+            if style == HistoryDiff::Patch {
+                indexed_attributes.extend(
+                    (0..view.len())
+                        .filter(|&pos| {
+                            view.path(pos)
+                                .strip_suffix(b".gitattributes")
+                                .is_some_and(|dir| dir.is_empty() || dir.ends_with(b"/"))
+                        })
+                        .filter_map(|pos| view.get(pos))
+                        .map(EntryRef::to_index_entry),
+                );
+            }
             if matches!(source, IndexToWorktree | TreeToWorktree(_)) {
                 old = entries;
                 let anchor = self.worktree_anchor()?;
@@ -1075,7 +1090,7 @@ impl Repository {
                 None
             };
         let mut headings = if style == HistoryDiff::Patch {
-            Headings::new(self, request.content.textconv_drivers)?
+            Headings::new(self, request.content.textconv_drivers, indexed_attributes)
         } else {
             Headings::default()
         };

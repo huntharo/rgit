@@ -1,15 +1,38 @@
-//! Repository-local function context for ordinary two-sided patch hunks.
+//! Function context for ordinary two-sided patch hunks.
+//!
+//! A path's `diff` attribute names its driver. Repository configuration
+//! defines a driver's expressions and overrides a built-in language of the
+//! same name.
 use std::collections::BTreeMap;
 
+use super::funcname::{self, Builtin};
 use crate::{
-    Error, Repository, check_meta::MetadataQuery, grep::Pattern, store::attributes::Attribute,
+    Error, IndexEntry, ObjectKind, Repository,
+    grep::Pattern,
+    inspection::{InspectionObjects, store_corrupt},
+    status::DirCache,
+    store::attributes::{Attribute, AttributeCache},
 };
 
 #[derive(Default)]
 pub(crate) struct Headings<'a> {
-    query: Option<MetadataQuery<'a>>,
+    source: Option<Source<'a>>,
     textconv: &'a [&'a [u8]],
     drivers: BTreeMap<&'a [u8], Driver<'a>>,
+    builtin: Option<Heading>,
+}
+
+/// Where a path's `diff` attribute comes from.
+struct Source<'a> {
+    repo: &'a Repository,
+    attributes: AttributeCache,
+    /// Stage-zero `.gitattributes` rows of the compared index, by path.
+    indexed: Vec<IndexEntry>,
+    objects: Option<InspectionObjects>,
+    /// Held ancestors of the last path, so that each directory's rules
+    /// cost one open instead of a walk from the root.
+    dirs: Option<DirCache<'a>>,
+    directory: Vec<u8>,
 }
 
 struct Driver<'a> {
@@ -18,9 +41,12 @@ struct Driver<'a> {
     compiled: Option<Heading>,
 }
 
-pub(crate) struct Heading(Vec<Rule>);
+pub(crate) enum Heading {
+    Rules(Vec<Rule>),
+    Builtin(Builtin),
+}
 
-struct Rule {
+pub(crate) struct Rule {
     negative: bool,
     search: Pattern,
     prefix: Option<Pattern>,
@@ -28,15 +54,34 @@ struct Rule {
 }
 
 impl<'a> Headings<'a> {
-    pub(crate) fn new(repo: &'a Repository, textconv: &'a [&'a [u8]]) -> Result<Self, Error> {
+    /// Attributes come from the worktree's `.gitattributes` files and
+    /// `info/attributes`. A comparison that reads the index passes its
+    /// `.gitattributes` rows as `indexed`; they stand in for files missing
+    /// from the worktree. A comparison of two trees passes none.
+    pub(crate) fn new(
+        repo: &'a Repository,
+        textconv: &'a [&'a [u8]],
+        mut indexed: Vec<IndexEntry>,
+    ) -> Self {
+        indexed.retain(|entry| entry.stage == 0 && matches!(entry.mode, 0o100644 | 0o100755));
+        indexed.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let mut lookup = Self {
+            source: Some(Source {
+                repo,
+                attributes: AttributeCache::default(),
+                indexed,
+                objects: None,
+                // Holding directories open can block renames on Windows.
+                dirs: repo
+                    .inner
+                    .worktree_anchor()
+                    .filter(|_| cfg!(unix))
+                    .map(DirCache::new),
+                directory: Vec::new(),
+            }),
             textconv,
             ..Self::default()
         };
-        // Avoid loading a second index on the ordinary patch path.
-        if repo.work_dir().is_none() {
-            return Ok(lookup);
-        }
         for config in std::iter::once(repo.inner.config()).chain(repo.inner.worktree_config()) {
             for entry in config.entries() {
                 let Some(name) = entry.subsection.as_deref() else {
@@ -60,18 +105,16 @@ impl<'a> Headings<'a> {
                 );
             }
         }
-        if !lookup.drivers.is_empty() || !textconv.is_empty() {
-            lookup.query = Some(repo.metadata_query(true)?);
-        }
-        Ok(lookup)
+        lookup
     }
 
     pub(crate) fn for_path(&mut self, path: &[u8]) -> Result<Option<&Heading>, Error> {
-        let Some(query) = &mut self.query else {
-            return Ok(None);
-        };
-        let Some((_, Attribute::Value(name))) =
-            query.check_attributes(path, &[b"diff"], false)?.pop()
+        let Some(name) = self
+            .source
+            .as_mut()
+            .map(|source| source.driver(path))
+            .transpose()?
+            .flatten()
         else {
             return Ok(None);
         };
@@ -81,7 +124,8 @@ impl<'a> Headings<'a> {
             ));
         }
         let Some(driver) = self.drivers.get_mut(name.as_slice()) else {
-            return Ok(None);
+            self.builtin = Builtin::named(&name).map(Heading::Builtin);
+            return Ok(self.builtin.as_ref());
         };
         // An unused driver's expression must not fail unrelated diffs.
         if driver.compiled.is_none() {
@@ -121,10 +165,80 @@ impl<'a> Headings<'a> {
                     "negative final diff function pattern",
                 ));
             }
-            driver.compiled = Some(Heading(patterns));
+            driver.compiled = Some(Heading::Rules(patterns));
         }
         Ok(driver.compiled.as_ref())
     }
+}
+
+impl Source<'_> {
+    /// The `diff` attribute's driver name. Each directory's rules are read
+    /// once. A path with no rule costs no object or index access.
+    fn driver(&mut self, path: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let directory = parent(path);
+        if self.dirs.is_some() && directory != self.directory.as_slice() {
+            // Load each new ancestor's rules through its held parent.
+            let shared = boundaries(directory)
+                .take_while(|&end| {
+                    self.directory.starts_with(&directory[..end])
+                        && matches!(self.directory.get(end), None | Some(b'/'))
+                })
+                .last()
+                .unwrap_or(0);
+            for end in boundaries(directory).filter(|&end| end > shared) {
+                self.query(&directory[..end])?;
+            }
+            self.directory = directory.to_vec();
+        }
+        self.query(path)
+    }
+
+    fn query(&mut self, path: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let Self {
+            repo,
+            attributes,
+            indexed,
+            objects,
+            dirs,
+            ..
+        } = self;
+        let held = dirs.as_mut().and_then(|dirs| dirs.get(parent(path)).ok());
+        let (mut values, _) =
+            attributes.query_with_parent(&repo.inner, path, false, held, |name| {
+                let Ok(row) = indexed.binary_search_by(|entry| entry.path.as_slice().cmp(name))
+                else {
+                    return Ok(None);
+                };
+                let objects = match objects {
+                    Some(objects) => objects,
+                    None => objects.insert(InspectionObjects::new(repo, &repo.common_anchor()?)?),
+                };
+                let (kind, bytes) = objects.read(indexed[row].id)?;
+                if kind != ObjectKind::Blob {
+                    return Err(store_corrupt("Attributes index entry is not a blob").into());
+                }
+                Ok(Some(bytes))
+            })?;
+        Ok(match values.remove(b"diff".as_slice()) {
+            Some(Attribute::Value(name)) => Some(name),
+            _ => None,
+        })
+    }
+}
+
+/// The directory part of `path`, without its trailing slash.
+fn parent(path: &[u8]) -> &[u8] {
+    let end = path.iter().rposition(|&byte| byte == b'/').unwrap_or(0);
+    &path[..end]
+}
+
+/// The end of each leading directory in `directory`, shallowest first.
+fn boundaries(directory: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    let ends = directory
+        .iter()
+        .enumerate()
+        .filter_map(|(at, &byte)| (byte == b'/').then_some(at));
+    ends.chain((!directory.is_empty()).then_some(directory.len()))
 }
 
 impl Heading {
@@ -134,8 +248,12 @@ impl Heading {
         states: &mut Vec<bool>,
         budget: &mut usize,
     ) -> Result<Option<&'a [u8]>, Error> {
-        let line = line.strip_suffix(b"\n").unwrap_or(line);
-        for rule in &self.0 {
+        let line = funcname::body(line);
+        let rules = match self {
+            Self::Builtin(language) => return Ok(language.select(line)),
+            Self::Rules(rules) => rules,
+        };
+        for rule in rules {
             if !rule.search.matches(line, states, budget)? {
                 continue;
             }

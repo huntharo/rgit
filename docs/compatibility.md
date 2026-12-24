@@ -3829,13 +3829,43 @@ For patch output, `diff` refuses `diff.external` and `GIT_EXTERNAL_DIFF`
 before running any external command. Use `--no-ext-diff` to request the built-in
 renderer. Quiet and name-only comparisons stay internal.
 
-In a working repository, ordinary two-sided patches use the path's `diff`
-attribute to select repository-local `diff.<driver>.funcname` (basic) or
-`diff.<driver>.xfuncname` (extended) expressions. The last setting wins.
-The bounded grep engine selects the matched text and honors leading
-exclusion expressions. Capture-group extraction and built-in language
-patterns are outside this surface. `--ignore-cr-at-eol` ignores one CR before
-LF and preserves other whitespace and unterminated lines.
+Ordinary two-sided patches use the path's `diff` attribute to choose the
+text after each hunk's `@@` range. Repository-local `diff.<driver>.funcname`
+(basic) or `diff.<driver>.xfuncname` (extended) expressions come first. The
+last setting wins. The bounded grep engine selects the matched text and
+honors leading exclusion expressions. Capture-group extraction is outside
+this surface.
+
+Without such a setting, the built-in driver names `bash`, `cpp`, `css`,
+`dts`, `golang`, `html`, `java`, `markdown`, `objc`, `perl`, `php`, `python`,
+`ruby` and `rust` select the same lines and text as Git 2.56 (PWR-917).
+Their rules are hand-written matchers derived from black-box probes, which
+`crates/rgit-core/src/diff_options/funcname_corpus/` records. Driver names
+are case-sensitive. The built-in names `ada`, `bibtex`, `csharp`, `elixir`,
+`fortran`, `fountain`, `kotlin`, `matlab`, `pascal`, `scheme`, `swift` and
+`tex` have no matcher yet. They use the default rule (a line that starts
+with a letter, `_` or `$`), as unknown names do, so their headings can
+differ from C Git.
+
+The rules match bytes, as C Git's do in the C locale. In a UTF-8 locale C
+Git selects no line that holds malformed UTF-8, and rgit still does. As in
+C Git, the heading is cut to 80 bytes, loses trailing blanks and ends before
+the first malformed UTF-8 sequence.
+
+As in C Git, heading attributes come from the worktree's `.gitattributes`
+files, tracked or not, and from `info/attributes`. A comparison that reads
+the index (`diff`, `diff --cached`, `diff <commit>`) also uses an index
+`.gitattributes` entry whose worktree file is missing. A comparison of two
+trees does not. A bare repository reads only `info/attributes`, and a
+`.gitattributes` file that exists only in a compared commit never applies.
+Global or command-line `core.attributesFile`, drivers defined outside the
+repository's configuration, `attr.tree` and `GIT_ATTR_SOURCE` are not
+consulted, and `--attr-source` is refused. Only `diff` applies drivers:
+`diff-tree -p` uses the default rule, and `show`, `log -p` and
+`format-patch` print no heading text.
+
+`--ignore-cr-at-eol` ignores one CR before LF and preserves other
+whitespace and unterminated lines.
 
 `diff` selects line alignment with `--diff-algorithm` (`myers`,
 `minimal`, `patience`, or `histogram`), the aliases `--minimal`,

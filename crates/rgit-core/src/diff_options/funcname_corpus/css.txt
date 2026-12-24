@@ -1,0 +1,243 @@
+body {	body {
+.class {	.class {
+#id {	#id {
+a:hover {	a:hover {
+a, b {	a, b {
+a,	a,
+@media screen {	@media screen {
+@font-face {	@font-face {
+  .nested {
+\t.nested {
+  color: red;
+color: red;
+color: red	color: red
+  color: red
+}
+{
+*
+* {
+> a {
+[x] {	[x] {
+:root {	:root {
+::before {
+a:hover	a:hover
+a { color: red; }	a { color: red; }
+a { color: red }	a { color: red }
+a{}	a{}
+a{	a{
+a;
+a:b;
+a;b	a;b
+a:b	a:b
+a: b	a: b
+x: y; z {	x: y; z {
+.a.b	.a.b
+h1	h1
+1	1
+_x	_x
+-x {
+--var: 1;
+/* c */
+/* c { */
+// x
+& x {
+\xe9 {
+a {\s\s	a {
+a \xe9 {	a\s
+:x	:x
+;x
+x:
+x :y	x :y
+x: y	x: y
+x:y	x:y
+x:y{	x:y{
+x:y {	x:y {
+x :y {	x :y {
+ab:hover, cd:focus {	ab:hover, cd:focus {
+x:;
+:
+a::b	a::b
+a:b:c	a:b:c
+a:b;c	a:b;c
+a::b;
+@import "x";
+@charset "x";
+a b c	a b c
+a > b	a > b
+a + b {	a + b {
+a ~ b {	a ~ b {
+0% {	0% {
+100% {	100% {
+from {	from {
+to {	to {
+.-x
+:-x
+[x	[x
+@-x
+@x	@x
+#x	#x
+#-x
+.x	.x
+..x
+.#x
+x-	x-
+a-b	a-b
+a {:
+a;\s
+a:\s\s
+a;\t
+a ;
+a: ;
+a;;
+a;:
+a:;
+a:x	a:x
+a;x	a;x
+a; x	a; x
+a;}	a;}
+a:}	a:}
+a; }	a; }
+a: }	a: }
+a }	a }
+a ;}	a ;}
+a:/	a:/
+a /* x */;
+a; /* x */	a; /* x */
+a\xe9;
+a;\xe9	a;
+a:
+9;
+_	_
+_;
+A	A
+[
+.
+#
+@
+:a	:a
+:a:
+:a;
+a\\	a\\
+a;\x0b
+a;\x0c
+a;\r
+a;\r\r
+a:\x0b
+a;\xc2\xa0	a;\xc2\xa0
+a\x0b	a\x0b
+\x0ba
+a;x\r	a;x
+a:\r
+\t+[]-]\x0b#[
+foo\xc3\xa9	foo\xc3\xa9
+9}\t9] foo\r	9}\t9] foo
+\tfoo
+[ \t;a
+@<}\r<
+},?
+; >#]
+-*]:
+-
+]>}9\x0b@
+)-
+::] \r
+::x>
+fooa	fooa
+\x0b/*
+a	a
+@;foo}a>
+[@\x0b>,\r
+/*,$\x0b>\r\x0b,
+ 9;\xe9>\x0b _//
+\t-
+?[#\x0b:;
+ ]
+-::
+\t9a
+foo{#::@9}\t	foo{#::@9}
+@-\r>\t
+@#
+-9{
+\x0b#
+foo{	foo{
+[%;\r-
+\t
+\t:\xe9\x0c{;
+9@	9@
+foo\r]	foo\r]
+]
+::-$<*\r
+\x0b
+\xe9;
+{*
+.\x0b$foo
+ -
+*\x0b
+a[>*99foo@;
+*"}
+a_[;
+*:
+   ;{@\t] :
+a_ a}	a_ a}
+=
+  ]#
+ \t],{ {
+ #/*<a]
+\t\r
+::-.}
+\rfoo\t*{{\t,
+ [/*@>}@
+&a
+x y {	x y {
+.x: y;  {	.x: y;  {
+--var: 1
+x-x	x-x
+(;
+a > "	a > "
+;
+x:${	x:${
+a::
+a# b )	a# b )
+ ;
+a::\tb	a::\tb
+a::\s
+ }
+xA:y {	xA:y {
+a;/\xc2\xa0	a;/\xc2\xa0
+:#)
+x;x\r	x;x
+x	x
+a:  }	a:  }
+x:y.	x:y.
+\\
+// $
+{:
+frm {	frm {
+x:$	x:$
+a; \xe9 {	a;\s
+1=00%\s	1=00%
+":{
+a\r::b;
+  .neAted {
+--vr: 1;
+ab:h[v@er, cd:focus {	ab:h[v@er, cd:focus {
+!a:b:c
+a: ;\s
+ /* x */;
+.=
+:\t;
+\t.nested( {
+color:< red	color:< red
+a +b '	a +b '
+root {	root {
+>[ a {
+/* c. { */
+xa;.	xa;.
+a > (b	a > (b
+9<;
+$a;\xe9
+:";
+a (+ b {	a (+ b {
+/#
+a;x<	a;x<
+x:A	x:A

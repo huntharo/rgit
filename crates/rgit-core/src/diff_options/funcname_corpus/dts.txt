@@ -1,0 +1,228 @@
+gpu: gpu@1800000 {	gpu: gpu@1800000 {
+\tgpu: gpu@1800000 {	gpu: gpu@1800000 {
+/ {	/ {
+\t/ {	/ {
+&uart0 {	&uart0 {
+\t&uart0 {	&uart0 {
+node {	node {
+node{	node{
+node@0 {	node@0 {
+node {\s\s	node {
+node { /* c */	node { /* c */
+node { // c	node { // c
+\tcpus {	cpus {
+\t\tcpu@0 {	cpu@0 {
+\tcompatible = "foo";
+\treg = <0x0 0x100>;
+\tstatus = "okay";
+\tfoo;
+foo;
+foo	foo
+foo bar	foo bar
+foo bar {	foo bar {
+/dts-v1/;
+/include/ "foo.dtsi"
+#include "foo.dtsi"
+#define FOO 1
+/memreserve/ 0x1 0x2;
+label: node {	label: node {
+label:node {	label:node {
+l1: l2: node@1 {	l1: l2: node@1 {
+/delete-node/ foo;
+\t/delete-node/ foo;
+/omit-if-no-ref/ node {
+};
+\t};
+}
+{
+ {
+/ { foo	/ { foo
+/{	/{
+/  {	/  {
+//  {
+/* { */
+// foo {
+node-name {	node-name {
+node_name {	node_name {
+node,name {	node,name {
+node.name {	node.name {
+node+name {	node+name {
+node#name {	node#name {
+node?name {	node?name {
+9node {
+#node {
+&{/soc} {
+&{/soc/uart@0} {
+\t&{/soc} {
+&label{	&label{
+&label	&label
+& label {
+foo = <1>; bar {
+foo = "{";
+foo = <&bar>;
+foo: bar = <1>;
+node { prop = <1>; };
+node {};
+node { }	node { }
+aliases {	aliases {
+\t__overlay__ {	__overlay__ {
+\tfragment@0 {	fragment@0 {
+A {	A {
+a	a
+a{	a{
+ a {	a {
+a =\s
+a =
+a=
+a =b
+= {
+a b c {	a b c {
+a\t{	a\t{
+node {{	node {{
+node {x	node {x
+node { x	node { x
+node {\t	node {
+node {\t // x	node {\t // x
+node @0 {	node @0 {
+NODE_MACRO(x) {	NODE_MACRO(x) {
+node: {	node: {
+: {
+node@ {	node@ {
+node@0,1 {	node@0,1 {
+node@0x1f.2 {	node@0x1f.2 {
+/ {\\r	/ {\\r
+/soc/ {
+/soc {
+/soc
+/
+///9<1>\r
+&label\xc3\xa9<1>;/
+_{	_{
+  ;node&label/*{
+&=
+}-\s
+;
+=9\s\s
+ \tnode@0(	node@0(
+//->
+-,&;"s" \r
+node	node
+, {//label: [,<1>->;
+':,
+<1>label: } {/
+} {nodenode==//&label/*
+9
+/*}9
+\t[/{
+#+  {
+/  <1>node=@\r~
+node//node@0\t}_	node//node@0\t}_
+}label: ;;node@0node@0node&
+\xe9 "<node@0"
+#{node@0,
+ \tnode@0_"s"\t label:\s	node@0_"s"\t label:
+label:\s	label:
+;&label.& ;-#
+\s
+<1>===/*node@0}
+  ]\t_\xe9\x0b:
+-\t,;
+#,\t?;/
+  <1>\t
+\r-
+&=/9 <
+//\t-
+=
+/*//label:\s
+ 9;}\t; {
+&label//{\s\s	&label//{
+label: \xe9<1>#	label:\s
+=>
+;<1>=>/
+  /* !9/*
+]=/*label: }
+/*/*\t_\s
+label: #&label_"-	label: #&label_"-
+&
+ &node@0|"s"0x1f /	&node@0|"s"0x1f /
+ {,
+-label: '|label:\s
+`
+ { label:\s
+;?Bar9/!&-node
+/node@0/{
+= {9
+_\tnode@0\t9\x0b	_\tnode@0\t9\x0b
+9_/
+node-#\t<	node-#\t<
+/*0x1f
+node@0	node@0
+#\r%]} \r
+:_}]\t
+={//\r=<1> _
+  /*<1>
+node .{	node .{
+od@ {	od@ {
+&{ /soc} '{
+${
+NDE_M'ACRO(x) {	NDE_M'ACRO(x) {
+\tstatus = "o_kay";
+\t'_'overlay__ {
+/s.:c {
+{no{de {
+\too = "{";
+/ .{
+&{/soc} ;
+<
+a \t=
+&{/so} {
+\tuart0 {	uart0 {
+node@x {	node@x {
+\tgp"u: gpu@1800000 {	gp"u: gpu@1800000 {
+/dlete-node/ foo;
+node@0#{	node@0#{
+A\t{	A\t{
+/={
+/!
+fo	fo
+\tpus {	pus {
+/ {@	/ {@
+// {
+#inclu{e "foo.dtsi"
+n{od {x	n{od {x
+a b	a b
+ode?name {	ode?name {
+//.  {
+\t\rfo;
+$,=
+ode { x	ode { x
+node,nam"e {	node,nam"e {
+\t__overlay__{	__overlay__{
+a b9 c{	a b9 c{
+,/
+fo/o	fo/o
+foo = <1>; bar :{
+nod, { /* c */	nod, { /* c */
+nod {\t	nod {
+a b c' {	a b c' {
+'
+nod$\t { /* c */	nod$\t { /* c */
+&node {{	&node {{
+/* " */
+9no'de,name {
+\t/delxete-nodeA/ foo;
+gp&u: gpu@1800000 {	gp&u: gpu@1800000 {
+nde:({	nde:({
+/delete-node/ f_o;
+&uart0 9	&uart0 9
+/delete-node/ fo;
+#node( {
+/delete;node/ foo;
+\t@&uart0 {
+&{/socuart@0} {
+node@name {	node@name {
+foo{= "{;
+/$
+\tgpu: gpu@180!0000 {	gpu: gpu@180!0000 {
+node { prop = <;1>; };
+node { _	node { _

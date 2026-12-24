@@ -9,6 +9,7 @@ use crate::{Error, log_show::FileStat};
 
 pub(crate) mod alignment;
 pub(crate) mod counts;
+pub(crate) mod funcname;
 pub(crate) mod heading;
 pub mod moved;
 
@@ -543,13 +544,15 @@ impl<'a> TextChanges<'a> {
             for &line in &self.old[scanned..old.start] {
                 let matches = title(line, pattern, &mut states, &mut budget)?;
                 if let Some(title) = matches {
-                    heading = Some(title.trim_ascii_end());
+                    heading = Some(funcname::clip(title));
                 }
             }
             scanned = old.start;
-            if let Some(heading) = heading {
+            // A selected line whose text clips to nothing still ends the
+            // search, and prints no separator.
+            if let Some(heading) = heading.filter(|text| !text.is_empty()) {
                 out.push(b' ');
-                out.extend_from_slice(&heading[..heading.len().min(80)]);
+                out.extend_from_slice(heading);
             }
             out.push(b'\n');
             for op in hunk {
