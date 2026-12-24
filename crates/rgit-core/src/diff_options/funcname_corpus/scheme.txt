@@ -1,0 +1,368 @@
+(	(
+(\s	(
+(x	(x
+ (x
+\t(define x	(define x
+  (define (f x)	(define (f x)
+x (define y
+(define	(define
+ (define	(define
+ (define)	(define)
+ (define(	(define(
+ (definex y	(definex y
+ (define-x y	(define-x y
+ (define/x y	(define/x y
+ (define*x y	(define*x y
+ (DEFINE x	(DEFINE x
+ ( define x
+;; (define x
+#| (define x
+'(define x
+`(define x
+[define x
+ [define x
+((x	((x
+ ((define x
+ (let ((x 1))
+ (lambda (x)
+ (define-syntax foo	(define-syntax foo
+ (library (foo)	(library (foo)
+ (module foo	(module foo
+)
+()	()
+(\r	(
+ (def x	(def x
+ (de x
+ (defi x	(defi x
+ (definition x	(definition x
+ (defun x	(defun x
+ (defmacro x	(defmacro x
+ (define\tx	(define\tx
+ (define\x0bx	(define\x0bx
+.x
+..x
+. x
+.
+.\t
+ .x
+INT. HOUSE - DAY
+ INT. HOUSE
+\tEXT. x
+int. house
+Title: x
+> THE END <
+# Act
+## Seq
+= synopsis
+!action
+@CHAR
+~lyric
+.X.
+..
+. .
+.\x0b
+INT.
+INT
+INTx
+EST x
+(define x	(define x
+(def	(def
+(library x	(library x
+(define-syntax (f x)	(define-syntax (f x)
+(DEFUN x	(DEFUN x
+(struct x y)	(struct x y)
+(class x	(class x
+(define)	(define)
+(defstruct x	(defstruct x
+(defprotocol x	(defprotocol x
+(defproto x	(defproto x
+(module+ x	(module+ x
+(module* x	(module* x
+(library-x	(library-x
+(define*	(define*
+(def/x	(def/x
+(DEFINE x	(DEFINE x
+(Def x	(Def x
+ (define x	(define x
+ (def	(def
+ (library x	(library x
+ (define-syntax (f x)	(define-syntax (f x)
+ (DEFUN x	(DEFUN x
+ (struct x y)	(struct x y)
+ (class x	(class x
+ (defstruct x	(defstruct x
+ (defprotocol x	(defprotocol x
+ (defproto x	(defproto x
+ (module+ x	(module+ x
+ (module* x	(module* x
+ (library-x
+ (define*	(define*
+ (def/x	(def/x
+ (Def x	(Def x
+  (define x	(define x
+  (def	(def
+  (library x	(library x
+  (x
+  (define-syntax (f x)	(define-syntax (f x)
+  (DEFUN x	(DEFUN x
+  (struct x y)	(struct x y)
+  (class x	(class x
+  (define	(define
+  (define)	(define)
+  (defstruct x	(defstruct x
+  (defprotocol x	(defprotocol x
+  (defproto x	(defproto x
+  (module+ x	(module+ x
+  (module* x	(module* x
+  (library-x
+  (define*	(define*
+  (def/x	(def/x
+  (DEFINE x	(DEFINE x
+  (Def x	(Def x
+   (define x	(define x
+   (def
+   (library x	(library x
+   (x
+   (define-syntax (f x)	(define-syntax (f x)
+   (DEFUN x
+   (struct x y)	(struct x y)
+   (class x	(class x
+   (define
+   (define)
+   (defstruct x	(defstruct x
+   (defprotocol x
+   (defproto x	(defproto x
+   (module+ x	(module+ x
+   (module* x	(module* x
+   (library-x
+   (define*	(define*
+   (def/x	(def/x
+   (DEFINE x
+   (Def x
+    (define x	(define x
+    (def
+    (library x	(library x
+    (x
+    (define-syntax (f x)	(define-syntax (f x)
+    (DEFUN x
+    (struct x y)	(struct x y)
+    (class x	(class x
+    (define
+    (define)
+    (defstruct x	(defstruct x
+    (defprotocol x
+    (defproto x	(defproto x
+    (module+ x	(module+ x
+    (module* x	(module* x
+    (library-x
+    (define*	(define*
+    (def/x	(def/x
+    (DEFINE x
+    (Def x
+\t(def
+\t(library x	(library x
+\t(x
+\t(define-syntax (f x)	(define-syntax (f x)
+\t(DEFUN x
+\t(struct x y)	(struct x y)
+\t(class x	(class x
+\t(define
+\t(define)
+\t(defstruct x	(defstruct x
+\t(defprotocol x
+\t(defproto x	(defproto x
+\t(module+ x	(module+ x
+\t(module* x	(module* x
+\t(library-x
+\t(define*	(define*
+\t(def/x	(def/x
+\t(DEFINE x
+\t(Def x
+\t\t(define x	(define x
+\t\t(def
+\t\t(library x	(library x
+\t\t(x
+\t\t(define-syntax (f x)	(define-syntax (f x)
+\t\t(DEFUN x
+\t\t(struct x y)	(struct x y)
+\t\t(class x	(class x
+\t\t(define
+\t\t(define)
+\t\t(defstruct x	(defstruct x
+\t\t(defprotocol x
+\t\t(defproto x	(defproto x
+\t\t(module+ x	(module+ x
+\t\t(module* x	(module* x
+\t\t(library-x
+\t\t(define*	(define*
+\t\t(def/x	(def/x
+\t\t(DEFINE x
+\t\t(Def x
+ \t(define x	(define x
+ \t(def
+ \t(library x	(library x
+ \t(x
+ \t(define-syntax (f x)	(define-syntax (f x)
+ \t(DEFUN x
+ \t(struct x y)	(struct x y)
+ \t(class x	(class x
+ \t(define
+ \t(define)
+ \t(defstruct x	(defstruct x
+ \t(defprotocol x
+ \t(defproto x	(defproto x
+ \t(module+ x	(module+ x
+ \t(module* x	(module* x
+ \t(library-x
+ \t(define*	(define*
+ \t(def/x	(def/x
+ \t(DEFINE x
+ \t(Def x
+\t (define x	(define x
+\t (def
+\t (library x	(library x
+\t (x
+\t (define-syntax (f x)	(define-syntax (f x)
+\t (DEFUN x
+\t (struct x y)	(struct x y)
+\t (class x	(class x
+\t (define
+\t (define)
+\t (defstruct x	(defstruct x
+\t (defprotocol x
+\t (defproto x	(defproto x
+\t (module+ x	(module+ x
+\t (module* x	(module* x
+\t (library-x
+\t (define*	(define*
+\t (def/x	(def/x
+\t (DEFINE x
+\t (Def x
+\r(
+  \t  ((Define(class
+/
+(module	(module
+ \t(def(define (x\s
+record
+alias
+\s
+class; {
+ def\xe9~(define \t
++x\x0b
+alias\r_q
+/record//-)\x0b((library
+  alias\r
+->\\\s
+method\x0b
+(define(module\t  (defstruct	(define(module\t  (defstruct
+\t~=
+(define-syntax\s	(define-syntax
+?\s\s
+rulesfoo
+ine(defmacro\s
+ine`  //\x0b
+]/(DEFaliasrulesmethodsyntaxrules
+syntax
+\xe9method9
+\t)ine(\t
+-
+ class\r(define-syntax(define \t
+method
+proto
+class)protorules](defun(moduleclass
+(defmacro* {	(defmacro* {
+9/*Bar9 (Define
+foo(defun\r
+\x0b&\t
+&class\r
+(defun(class(defmacro(classdef(module	(defun(class(defmacro(classdef(module
+(moduleine/*(module\t x\s	(moduleine/*(module\t x
+rulesx
+ (define-syntax(define-syntax*(defstruct	(define-syntax(define-syntax*(defstruct
+(librarysyntax(definestruct(define9=(defstruct	(librarysyntax(definestruct(define9=(defstruct
+_q
+foo(DEF(librarysyntax
+  (rules(defstruct@ine
+syntax\t\x0b(defstruct/
+proto(librarydef\tclass
+(defrules\s\s	(defrules
+|struct(Define
+ \t(defun9(def
+   \t*(Define(x(def
+~:
+(module\r  \r(def-class	(module\r  \r(def-class
+ -(define-syntax\s
+(class rules	(class rules
+;(module>
+\t::alias(define-syntax
+(class(defstruct	(class(defstruct
+proto*def"ine
+(xrecordx	(xrecordx
+ )ine
+(define ((x/(x*==(Define	(define ((x/(x*==(Define
+ proto|class
+(defunrulesx\x0bclass\t	(defunrulesx\x0bclass
+(x)(Define	(x)(Define
+@(define-syntax
+structrecord
+    (mod/le* x
+(De\tf x	(De\tf x
+ \t(def/	(def/
+(d{f	(d{f
+ { (def/x
+#|; (define x
+  (defstuct x	(defstuct x
+;; ,(define x
+\t (def/9	(def/9
+   @ (def/x
+  (struct xy)	(struct xy)
+ (defi.ex y	(defi.ex y
+#\t (define
+   (libr-ary(x
+x (efine y
+\t\t(_{ibrary x
+\t\t(de=fstruct\s
+ \tdefstruct x
+    (class [	(class [
+(.EFINE x	(.EFINE x
+ \t(d;ef/x
+"   (defi&e)
+ (dAfproto x
+ \t(defp[roto x
+(def 'x	(def 'x
+ ['efxne x
+    (libr)ary-x
+ (ef x
+ ( efine*x y
+9.
+\t(deine)
+I\rT.
+ (defne"x	(defne"x
+ ((d;fine x
+\t\txx
+ (strut x y)
+    (defi\te*
+ \t(cla&s x
+ &(define(
+\t(\tibrar_y-x
+ (D{ef x
+\t(!ef/"
+\t(cl/ass x
+.\t (define
+ (define-synta#x foo	(define-synta#x foo
+> TE E:ND <
+(module*\s	(module*
+  (;irary x
+\t(-
+    ;struct x y)
+defproto x
+\t\t(de<fine
+\tA\t(defx
+ \t(defpro"o x
+\t (strut x y\r
+#(
+!\t(class x
+IN;T
+ (defprotoo@l x	(defprotoo@l x
+ &. (defstruct x
+ (define-syntax (f x@)	(define-syntax (f x@)

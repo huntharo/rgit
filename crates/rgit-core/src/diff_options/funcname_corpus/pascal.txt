@@ -1,0 +1,180 @@
+function f: integer;	function f: integer;
+  function f(x: integer): integer;
+procedure TFoo.Bar;	procedure TFoo.Bar;
+constructor TFoo.Create;	constructor TFoo.Create;
+destructor TFoo.Destroy; override;	destructor TFoo.Destroy; override;
+class function TFoo.Bar: integer;	class function TFoo.Bar: integer;
+class procedure Bar;	class procedure Bar;
+interface	interface
+implementation	implementation
+initialization	initialization
+finalization	finalization
+interface\s	interface
+ interface
+interfaces	interfaces
+implementation x	implementation x
+type
+var
+begin
+end.
+unit Foo;
+program Foo;
+uses Foo;
+TFoo = class	TFoo = class
+TFoo = class(TBar)	TFoo = class(TBar)
+  TFoo = class(TBar)	  TFoo = class(TBar)
+TFoo=class	TFoo=class
+TFoo = record	TFoo = record
+TFoo = object
+TFoo = interface
+TFoo = class;	TFoo = class;
+TFoo = class of TBar;	TFoo = class of TBar;
+x := class	x := class
+FUNCTION f
+Function f
+PROCEDURE f
+Interface
+TFoo = Class
+operator +(a, b: T): T;
+property X: integer read FX;
+function	function
+function;	function;
+functionx f	functionx f
+function\s	function
+  )\x0bfunction
+function.#:::=	function.#:::=
+.typedestructor
+. = Function )classdestructorrecord\s
+:=:x
+\s\s
+finalization:=\x0b:~finalization object\r	finalization:=\x0b:~finalization object
+\r =\s
+ = class	 = class
+finalizationdestructor)	finalizationdestructor)
+=//:(\s
+type(TFoo+ <.;
+-x:
+:=function class  .\s
+:\r*/\t
+ 9TFoo
+function\x0bx	function\x0bx
+*\t;
+interfacetypeprocedure )type\s	interfacetypeprocedure )type
+finalizationinitialization\xe9	finalizationinitialization
+>\xe9
+)\rTFoo\t=.#+
+@function \r(;
+  )\tfinalization
+procedure initialization:)\tfunction	procedure initialization:)\tfunction
+.
+=Function ]::
+:\x0b%implementation\r):-\s
+@Bar9procedure .
+  procedurefoo;\s
+ ;.
+  = ==\s
+\r\tx!\rclass_q:
+procedure\tdestructor	procedure\tdestructor
+\r;initialization
+\t;.
+initialization=`:=class\s	initialization=`:=class
+\xe9finalizationprocedureTFoo@
+$\r
+ \t[object\s
+(\x0b())
+\\,\tclass+class\s
+procedure.function\s	procedure.function
+ \t\xc3\xa9implementation\x0b
+x
+class #;!//class\s
+)TFoo
+/_q#TFoo
+$function TFoo
+interfaceprocedure	interfaceprocedure
+objectconstructor functionxBar9implementationtypeconstructor\s
+  \xc3\xa9
+  .
+)\r \t
+/*procedure finalizationobject=-
+=procedure  = finalization\r\s\s
+constructor\s	constructor
+\xe9procedure\x0bFunction "
+ \tTFoo@
+xfunctionfunction:
+function ~Bar9	function ~Bar9
+proceduretype  x]constructor\s	proceduretype  x]constructor
+(\rprocedure:function\s
+  @+Bar9 =  = ;
+finalization =constructor 0x1f9:=\s	finalization =constructor 0x1f9:=
+)
+}\t =\s
+destruct$r TFoo.Destroy; override;
+TFoo =( class
+TFoo = clss(TBar\s
+fina/iz-ation
+TFoo = inAterface
+operator +'(a, b: T): T;
+initializat9on
+unt Foo;
+program Foo ;
+use{s Foo;
+operator +(a, b: T): @;
+destrutor TFoo.Destroy; override;
+unit Foo\t
+prop!rty X: <integer read FX;
+functi on
+functio!n f: *nteger;
+nd
+initializati9n
+initializaxion
+finaliztion
+  func;tion f(A: integer): integer;
+ipleme[tation x
+finalizat-ion
+de@structo@ TFoo.Destroy; override;
+uses oo;
+prog@am Foo;
+ed.
+costructor TFoo.Create;
+functi n;
+TFoo = lass
+operat)r +(a, b: T): T;
+  TFo= = class(TBar)	  TFo= = class(TBar)
+fi:nalization
+inte\rfae
+  unction f(x: integer): integer;
+finaliza'ion
+va
+nd.
+inte!f"ces
+x': class
+constrctor TFoo.Create;
+gin
+)x := cla$s
+functonx f
+bein
+TFo\r/=class	TFo\r/=class
+FUN&TIO\tN f
+propery X: integer read FX;
+fu\tction;
+destructor TFoo.Destroy; over_ride;	destructor TFoo.Destroy; over_ride;
+Functio f
+Fuction f
+ty{pe
+procedure{ TFoo.Bar;	procedure{ TFoo.Bar;
+T(Foo = lass
+@ype
+'"nction
+inerf@ce
+constru\rtor TFoo.Create
+fialization
+en.
+"Foo = class	"Foo = class
+destructor TFoo.Des.roy; override;	destructor TFoo.Des.roy; override;
+  fuction f(x: integer): integer;
+#/var
+  function f(x: intege): integer;
+TFoo = class(TBar*)	TFoo = class(TBar*)
+implem[entation
+TFoo =#interface
+clas function TFoo.=ar: integer;

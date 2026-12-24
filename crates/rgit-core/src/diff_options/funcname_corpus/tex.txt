@@ -1,0 +1,186 @@
+\\section{x}	\\section{x}
+\\subsection{x}	\\subsection{x}
+\\subsubsubsection{x}	\\subsubsubsection{x}
+\\section*{x}	\\section*{x}
+\\part*{x}	\\part*{x}
+\\chapter{	\\chapter{
+\\paragraph{x}
+\\section {x}
+ \\section{x}
+\\subpart{x}
+\\section[short]{x}
+\\section**{x}
+\\subchapter{x}
+\\sub{x}
+\\subsection
+\\section{Introduction}	\\section{Introduction}
+\\subsection{Related work}	\\subsection{Related work}
+\\subsubsection{Details}	\\subsubsection{Details}
+\\chapter{One}	\\chapter{One}
+\\part{I}	\\part{I}
+\\chapter*{Preface}	\\chapter*{Preface}
+\\part*{Appendix}	\\part*{Appendix}
+\\subsection*{Unnumbered}	\\subsection*{Unnumbered}
+\\subsubsubsection{Deep}	\\subsubsubsection{Deep}
+\\section{	\\section{
+\\section{}	\\section{}
+\\section{A} \\label{sec:a}	\\section{A} \\label{sec:a}
+\\section{caf\xc3\xa9}	\\section{caf\xc3\xa9}
+\\section{bad\xe9}	\\section{bad
+\\section{x}\s\s\s	\\section{x}
+\\section{x}\r	\\section{x}
+\\subpart*{x}
+\\Section{x}
+\\SECTION{x}
+\\section  {x}
+\\section*[toc]{x}
+\\sectionx{y}
+\\subsectionx{y}
+\\sub section{y}
+\\chapter{x}{y}	\\chapter{x}{y}
+\\part{}	\\part{}
+\\partial{x}
+\\chapters{x}
+%\\section{x}
+\\\\section{x}
+\\section{x} % comment	\\section{x} % comment
+\\subsubsection*{x}	\\subsubsection*{x}
+text \\section{x}
+\\section*{	\\section*{
+\\section*
+\\sub
+\\subsub
+*section]$section.paragraphsub
+}
+x
+paragraph'chapter
+*{
+-begin{
+ Intropart\t
+&%{paragraph
+{[\x0bpart
+=\\subsection*{\\section{chapter {
+section\\ \r
+%]paragraph{
+   }/\r
+ *]\t\x0c?
+ \x0b*\x0b
+*begin\t
+=>:[section]\s
+\s
+section
+Intro{
+!}<
+\t=>\r\t]
+- ~\\part\xe9
+ \tsection
+\rx//
+0x1fbegin-}[
+\s\s
+part subbeginbegin
+paragraph\\%\x0csub
+\\[~section%x->*
+]
+\x0c \tpart%\\&{
+*%{
+partchapter=>{
+\r\\\\
+::
+%*\\section{
+}Bar9x
+\x0b**paragraph
+subsection'\\section{chapter\r
+>chapter\\section{.:
+=paragraph\r\r
+*Intro]\\subsection*{part]
+part}\\\rbeginx~\\subsection*{
+\tBar9
+@
+\\\xc3\xa9
+paragraph\\subsection*{Intro
+paragraph*0x1fpart{\\subsection*{\rchapter
+%^
+}beginpart
+ \t\\
+x{;
+}]paragraph}part
+}x]part\\section{],[
+\t}
+\\section{]\xc3\xa9?::	\\section{]\xc3\xa9?::
+.*!
+\tsection\\
+ \t\r,@]chapterchapter>*
+part"
+sub|[xchapter\tsub}
+{"\\
+x*
+\tsectionIntro}
+\\chapte,r*{Pr9eface}
+\\s.cti-n{}
+part*{I}
+"section*{x}
+ubsection
+\\sectio"*{
+\\secion{x}
+ \\subpart*{x}
+\\sectionx{}
+\\c&!pters{x}
+\\section
+'chapters{x}
+\\subsubsu#section{=x}
+\\sect\ron  {x&
+\\sect9ion*{x}
+\\secti:n[shot]{x}
+\\part*Appendix}
+\\sectn*
+\\se<tion{x\r\r
+\\chapter*{P_reface}	\\chapter*{P_reface}
+\\sect,on*#{
+\\chapte{x}{y*
+text \\sec\rion{x}
+&\\section*[toc]{x}
+\\sectio=x{y}
+\\(chapter{
+\\part*{Ap9endix}	\\part*{Ap9endix}
+\\subsbsectixon*{x}
+\\section{A} #label{sec:a}	\\section{A} #label{sec:a}
+\\chap#ter{
+\\\rpart*{x}
+\\section  {9}
+\\aragraph{x}
+x\\sectio&n{x}
+\\part*{Appen'dix}	\\part*{Appen'dix}
+\\par_*{x}
+\\SECTION{}
+\\chapters{'}
+,section['short]{x}
+\\s'ctionxxy}
+\\sec'tion{Introduction}
+\\subsection*{Unnum(bered}	\\subsection*{Unnum(bered}
+\\section{caf\xc3\xa9#	\\section{caf\xc3\xa9#
+\\'ection{}
+%\\sectio[n{x}
+\\u section{x}
+\\su\tpart*{x}
+\\prt{}
+\\subsubsection{Dtails}	\\subsubsection{Dtails}
+\\part*{Appenix}	\\part*{Appenix}
+\\se.tin*[toc]{x}
+\\subsubsubsecti=n{x}
+\\secti-;n{x}\r
+\\secti-on  {x
+\\sctin{x}\r
+\\9ub{x}
+\\sec"tion {x}
+\\subsecti&*{Unnumbered}
+\\subpar@t{x}
+\\part"ial{x}
+\\hap;ers{x}
+%\\scion{x}
+\\SECTIONx}
+\\subsu*subsection{Deep}
+\\sectio*{x}
+%\\sectio*{x}
+\\sb
+\\section{(af\xc3\xa9}	\\section{(af\xc3\xa9}
+se(ction*

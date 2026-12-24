@@ -3836,16 +3836,15 @@ last setting wins. The bounded grep engine selects the matched text and
 honors leading exclusion expressions. Capture-group extraction is outside
 this surface.
 
-Without such a setting, the built-in driver names `bash`, `cpp`, `css`,
-`dts`, `golang`, `html`, `java`, `markdown`, `objc`, `perl`, `php`, `python`,
-`ruby` and `rust` select the same lines and text as Git 2.56 (PWR-917).
-Their rules are hand-written matchers derived from black-box probes, which
+Without such a setting, every built-in driver name that gitattributes(5)
+lists selects the same lines and text as Git 2.56 (PWR-917): `ada`, `bash`,
+`bibtex`, `cpp`, `csharp`, `css`, `dts`, `elixir`, `fortran`, `fountain`,
+`golang`, `html`, `java`, `kotlin`, `markdown`, `matlab`, `objc`, `pascal`,
+`perl`, `php`, `python`, `ruby`, `rust`, `scheme`, `swift` and `tex`. Their
+rules are hand-written matchers derived from black-box probes, which
 `crates/rgit-core/src/diff_options/funcname_corpus/` records. Driver names
-are case-sensitive. The built-in names `ada`, `bibtex`, `csharp`, `elixir`,
-`fortran`, `fountain`, `kotlin`, `matlab`, `pascal`, `scheme`, `swift` and
-`tex` have no matcher yet. They use the default rule (a line that starts
-with a letter, `_` or `$`), as unknown names do, so their headings can
-differ from C Git.
+are case-sensitive. Any other name uses the default rule (a line that
+starts with a letter, `_` or `$`).
 
 The rules match bytes, as C Git's do in the C locale. In a UTF-8 locale C
 Git selects no line that holds malformed UTF-8, and rgit still does. As in

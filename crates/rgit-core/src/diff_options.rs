@@ -543,14 +543,13 @@ impl<'a> TextChanges<'a> {
             // long file with no section headings is scanned only once.
             for &line in &self.old[scanned..old.start] {
                 let matches = title(line, pattern, &mut states, &mut budget)?;
+                // A selected line that shows nothing still ends the search.
                 if let Some(title) = matches {
-                    heading = Some(funcname::clip(title));
+                    heading = funcname::clip(title);
                 }
             }
             scanned = old.start;
-            // A selected line whose text clips to nothing still ends the
-            // search, and prints no separator.
-            if let Some(heading) = heading.filter(|text| !text.is_empty()) {
+            if let Some(heading) = heading {
                 out.push(b' ');
                 out.extend_from_slice(heading);
             }

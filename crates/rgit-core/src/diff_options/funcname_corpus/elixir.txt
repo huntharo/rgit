@@ -1,0 +1,149 @@
+def foo do	def foo do
+defp foo(x) do	defp foo(x) do
+defmodule Foo do	defmodule Foo do
+defmacro m(x) do	defmacro m(x) do
+defimpl P, for: X do	defimpl P, for: X do
+defprotocol P do	defprotocol P do
+  test "x" do	test "x" do
+describe "x" do
+defstruct [:a]
+def
+def(x)
+  def foo, do: 1	def foo, do: 1
+doend,Foodefp\x0b
+'(
+  defmodule def?	defmodule def?
+\t
+def defstruct def`\xc3\xa9:	def defstruct def`\xc3\xa9:
+defmacro \rdefimpl "x"foo@defstruct =>	defmacro \rdefimpl "x"foo@defstruct =>
+\r:defdelegate  \r
+ \tdefmacrop :end
+  defdefp\s
+\t(,
+"x"&def
+)testfoo
+]defmacrop\s
+@   ]
+ @\s
+-=Foo
+"x"defmacrop\s
+describe :)defstruct\s
+defdelegate Bar9\x0bdef \x0b=x?
+test\s	test
+  defmacro Fooend	defmacro Fooend
+test @}test\s	test @}test
+defstruct def
+   do:"x" \t
+end
+\rdo@defprotocol test {
+defmacrop Foo
+  defmodule defmacrop <defmodule\s	defmodule defmacrop <defmodule
+)testdefmodule `Foo,
+\r
+)
+defguard defimpl ::
+==:
+defmodule\s	defmodule
+.+\t
+\r, :&\s
+Footest \rdefdefdelegate\s
+defimpl defguard  :	defimpl defguard  :
+defmacro /(defdelegate :defmacrop\s	defmacro /(defdelegate :defmacrop
+\t)
+testfoodefmacro\s
+]
+defmacrop def :defmodule\s
+end(do /*(defdelegate def\s
+@"x"->defmacrop defmodule ?(defmodule\s
+ \\defmacrop //
+:
+defimpl \x0b)	defimpl \x0b)
+/*~
+\x0b\t
+\\do!
+//\t[enddo\s
+def ->	def ->
+,describe\s
+:Foodefp\s
+("x"testdefmodule\s
+(defdelegate defmodule .def=
+|;
+\t@
+~test@defp <
+defpdefmacrop Foo
+defmodule defp 9.foodef@test\s	defmodule defp 9.foodef@test
+do
+x@, {
+==->def\s
+`:test \r
+"x"
+defguard defmacro Foo:=test  {
+def,(x)
+de.cribe "x" do
+defimpl P, for: )X do	defimpl P, for: )X do
+descrbe "x" do
+de  foo do
+d(ef
+de;fp foo(x) <do
+!defx)
+de"fmacr m(x) do
+deffoo(x) do
+*escribe "x" do
+d{f f;oo do
+deprotocol P do
+defprotocol P o	defprotocol P o
+df(x)
+describe "x{ {do
+describe\r"x"do
+destruct [:a]
+efmodule Foo do
+<defm<cro m(x) do
+defp fo$o(x) do	defp fo$o(x) do
+describe "x" d*o
+defimp.l P, for: * do
+,efmacro m(x) do
+describe;"x" do
+de;f(x)
+df foo o
+  deffoo, do: 1
+'def foo d/
+def f:oo o	def f:oo o
+ def foo, do: 1	def foo, do: 1
+defimpl P,[for: X do	defimpl P,[for: X do
+defp foo!(x) do	defp foo!(x) do
+defmac:ro m(x) do
+des<rbe "x" do
+defmacrom(x) do
+defimpl P,*for: X do	defimpl P,*for: X do
+defmacro m(x)do	defmacro m(x)do
+defimpl <@, for: X do	defimpl <@, for: X do
+def fo!o do	def fo!o do
+def fo o	def fo o
+de;f
+defstru)t [:a(]
+defpro@ocol P do
+def fo_o do	def fo_o do
+dfmacro m(x) do
+defprot)ocol P do
+9de(x)
+defprotocol P d=	defprotocol P d=
+defprot9col P do
+ef
+"efstruct [:a]
+defimpl P, for: X d@	defimpl P, for: X d@
+defmacr" m(x) do
+defm.aco m(x) do
+defstru&t [:a]
+efp foo(x) do
+  def f-o, do:1	def f-o, do:1
+df(x
+dscrib$ "x" do
+ def; foo, do: 1
+/defs,truct [:a]
+defmacro mx) do	defmacro mx) do
+  def \too, d: 1	def \too, d: 1
+defipl P,, for: X do
+defmaro m(x) do
+efimpl P, for: X do
+describe "x"(do
+df

@@ -22,16 +22,12 @@ macro_rules! corpus {
 }
 
 /// One probe per line: the candidate, then a tab and the heading that Git
-/// 2.56.0 printed for it. Only the candidates are used here.
-const CORPUS: [(&str, &str); 14] = corpus![
-    "bash", "cpp", "css", "dts", "golang", "html", "java", "markdown", "objc", "perl", "php",
-    "python", "ruby", "rust",
-];
-
-/// Built-in names without a matcher. They keep the default rule.
-const UNIMPLEMENTED: [&str; 12] = [
-    "ada", "bibtex", "csharp", "elixir", "fortran", "fountain", "kotlin", "matlab", "pascal",
-    "scheme", "swift", "tex",
+/// 2.56.0 printed for it. Only the candidates are used here. These are
+/// all the driver names that gitattributes(5) lists.
+const CORPUS: [(&str, &str); 26] = corpus![
+    "ada", "bash", "bibtex", "cpp", "csharp", "css", "dts", "elixir", "fortran", "fountain",
+    "golang", "html", "java", "kotlin", "markdown", "matlab", "objc", "pascal", "perl", "php",
+    "python", "ruby", "rust", "scheme", "swift", "tex",
 ];
 
 /// A function, a label that only the default rule selects, then a change.
@@ -242,9 +238,15 @@ fn other_driver_names_keep_the_default_rule() -> Result {
     fs::write(root.join("a.x"), SOURCE.replace("old", "new"))?;
     let default = [" label:"];
     assert_eq!(headings(root, &["diff", "-U0"])?, default);
-    let plain = rgit(root, &["diff", "-U0"])?.stdout;
     // Names are case-sensitive, and a bare or reset attribute names nothing.
-    for attribute in ["diff=CPP", "diff=Rust", "diff=nosuch", "diff", "!diff"] {
+    for attribute in [
+        "diff=CPP",
+        "diff=Rust",
+        "diff=c",
+        "diff=nosuch",
+        "diff",
+        "!diff",
+    ] {
         fs::write(root.join(".gitattributes"), format!("*.x {attribute}\n"))?;
         assert_eq!(headings(root, &["diff", "-U0"])?, default, "{attribute}");
     }
@@ -253,14 +255,6 @@ fn other_driver_names_keep_the_default_rule() -> Result {
         headings(root, &["diff", "-U0"])?,
         [" static int outer(void)"]
     );
-    // Git has rules for these names. rgit does not yet, and says so in
-    // docs/compatibility.md, so only its own fallback is pinned here.
-    for name in UNIMPLEMENTED {
-        fs::write(root.join(".gitattributes"), format!("*.x diff={name}\n"))?;
-        let actual = rgit(root, &["diff", "-U0"])?;
-        assert_eq!(actual.status.code(), Some(0), "{name}: {actual:?}");
-        assert!(actual.stdout == plain, "{name}: {actual:?}");
-    }
     Ok(())
 }
 
@@ -320,16 +314,31 @@ fn heading_text_is_clipped_like_git() -> Result {
             assert_eq!(shown[9], " lone");
         }
     }
-    // A selected line whose text clips to nothing still ends the search.
+    // A selected line that shows nothing still ends the search. Blanks
+    // leave no separator, and malformed text leaves the separator alone.
     fs::write(
         root.join(".gitattributes"),
         "*.c diff=cpp\nplain diff=gap\n",
     )?;
-    git(root, &["config", "diff.gap.xfuncname", "^(stop|  )$"])?;
-    fs::write(root.join("plain"), "stop\n\n\n  \n\n\n\n\nold\n")?;
+    git(
+        root,
+        &["config", "diff.gap.xfuncname", "^(stop|  |.*mark)$"],
+    )?;
+    let gap = |state: &str| {
+        let filler = "\n".repeat(8);
+        [
+            b"stop\n\n\n  ".as_slice(),
+            format!("{filler}first {state}\n").as_bytes(),
+            b"\xe9mark",
+            format!("{filler}second {state}\n").as_bytes(),
+        ]
+        .concat()
+    };
+    fs::write(root.join("plain"), gap("old"))?;
     commit(root, "gap")?;
-    fs::write(root.join("plain"), "stop\n\n\n  \n\n\n\n\nnew\n")?;
-    assert_eq!(headings(root, &["diff", "-U0", "--", "plain"])?, [""]);
+    fs::write(root.join("plain"), gap("new"))?;
+    assert_eq!(headings(root, &["diff", "-U0", "--", "plain"])?, ["", " "]);
+    assert_eq!(headings(root, &["diff", "--", "plain"])?, ["", " "]);
     Ok(())
 }
 

@@ -1,0 +1,167 @@
+func foo() {	func foo() {
+@objc func f()	@objc func f()
+@objc(foo) func f()	@objc(foo) func f()
+@available(iOS 13, *) func f()	@available(iOS 13, *) func f()
+@MainActor class Foo	@MainActor class Foo
+public final class Foo	public final class Foo
+private(set) func f()
+init?	init?
+init!(	init!(
+init<T>(	init<T>(
+deinit
+deinit {	deinit {
+subscript(i: Int) -> Int {	subscript(i: Int) -> Int {
+convenience init?(x: Int)	convenience init?(x: Int)
+class func f()	class func f()
+static func ==(a: A, b: A)	static func ==(a: A, b: A)
+@a() func f()	@a() func f()
+@a(() func f()
+@a(b)(c) func f()
+@a (b) func f()
+@a(b)func f()
+@a(b c) func f()	@a(b c) func f()
+extension Foo: Bar {	extension Foo: Bar {
+  init() {	init() {
+enum E: Int {	enum E: Int {
+func?	func?
+funcs f()
+x init
+x init(	x init(
+1)@a(_*/
+<T>{-init`<
+\t@available(iOS 13, *) ~
+()class\s
+\tlet *struct\s
+class =\rx`	class =\rx`
+ \t9
+%
+ enum enum <:'(	enum enum <:'(
+private (set)
+ ((set)
+>
+struct\s	struct
+ static \x0b1\t mutating ()?
+\t\\>foo {
+final\s\s
+override (set)
+let func <class\s	let func <class
+()
+]
+x
+subscriptpublic:=xprotocol @objcmutating\s
+  ;\x0b& {
+\xc3\xa9protocol\s
+(set)@available(iOS 13, *) mutating @objc@objc \x0b1<
+ @available(iOS 13, *) ->funcstruct `\tvar\s
+)
+  @objc override\s
+  class :	class :
+\s
+static <?@available(iOS 13, *) !x
+)override class extension\s
+  @a(foo!protocol func
+extension Fooenum :	extension Fooenum :
+  (set)
+enum extension\s	enum extension
+ enum\s	enum
+public<T>+#
+ \t{(set)var\s
+( = 1(_()
+extension func\t	extension func
+deinitextension (
+<
+ \tactor struct (set)	actor struct (set)
+\t[.
+ override ()()
+\x0bvar  1x
+ foo=init_q\s
+struct  override\s	struct  override
+ {@a(_foo
+\tenum deinit(set)@available(iOS 13, *)\s	enum deinit(set)@available(iOS 13, *)
+enum @available(iOS 13, *)\s	enum @available(iOS 13, *)
+(set)foofoo
+(set)<init*/
+private foo@available(iOS 13, *) ?>static 1override\s
+@a(
+=.Aprivate xstatic\s
+deinit@objcstatic\s
+funcdeinit\s\s
+@objc .
+enum \x0b>class 1	enum \x0b>class 1
+static final@objcFoo
+{@objc#-(set)<
+=>#
+deinit()static\s	deinit()static
+-
+Foo\t{
+)struct <
+deinit [{	deinit [{
+@a (b) func f<)
+extension Fo/o: Bar {	extension Fo/o: Bar {
+convenince init?(x: Int)	convenince init?(x: Int)
+stati/c func ==(a: A, b A)
+@ax() func f()	@ax() func f()
+@a (b) func f;)
+  init(x {	init(x {
+@objc(foo) fu=nc ()
+@MainActor class F-o	@MainActor class F-o
+extens!on Foo: Bar {
+@a()func f()
+xi9nit
+static funcx==(a: A, b: A)
+conveni;nce init?(x: Int)
+@a(b)(c) fun&cf()
+private(set) fc f()
+in!t?
+@ob9c func f()	@ob9c func f()
+@ob'c func f()
+xinit(
+func fo"() 9{	func fo"() 9{
+@obc func f()	@obc func f()
+<init!(
+@a& (b) fun f()
+@objc(foo) fnc f()
+@a(b)(c< func f()
+@a(b)f,_c f()
+a(){func f()
+x ini*
+initT>(
+funcs f(x)
+@a ( ) func\tf()
+x )n<t
+f$uncs f()
+*a(() fu*c f()
+static func ==(a: A  b: A)	static func ==(a: A  b: A)
+@vailable(iO( 13, *) func f()
+private(set) func f((
+iit*
+sus@ript(i: Int) -> Int {
+d&einit
+extension Fo=o: Bar {	extension Fo=o: Bar {
+@a_(() fuc f()
+extesion Foo: Bar {
+subscript(i: Int) > Int {	subscript(i: Int) > Int {
+A=extension Foo: Bar {
+convenience init?(x: I<nt)	convenience init?(x: I<nt)
+:un&c?
+_[ init
+{a(b)fun"c f()
+p@ivte(set) func f()
+nit?
+public final cla\ts Foo
+public fial cla ss Foo
+in$9?
+@a(b(c) ;func f()
+class func f(	class func f(
+@a(b.(c) func f()
+$init!(
+enu E: Int {
+funcfoo() {
+clas func f()	clas func f()
+@a() func =()	@a() func =()
+dxini
+@available(iOS( 13, *) func f()
+deiit
+funcs [)
+x i,nit
+unc?

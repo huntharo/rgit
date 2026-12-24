@@ -1,0 +1,192 @@
+procedure Foo is	procedure Foo is
+  procedure Foo (X : Integer) is	procedure Foo (X : Integer) is
+\tprocedure Foo;	procedure Foo;
+PROCEDURE FOO IS	PROCEDURE FOO IS
+Procedure Foo Is	Procedure Foo Is
+function F (X : Integer) return Integer is	function F (X : Integer) return Integer is
+function F return Integer;	function F return Integer;
+package Foo is	package Foo is
+package body Foo is	package body Foo is
+package Foo is new Bar (X);
+package Foo renames Bar;
+procedure Foo is new Bar (X);
+function F is new G (X);
+procedure Foo is separate;	procedure Foo is separate;
+procedure Foo is abstract;	procedure Foo is abstract;
+procedure Foo is null;	procedure Foo is null;
+procedure Foo renames Bar;
+task Foo is	task Foo is
+task type Foo is	task type Foo is
+task body Foo is	task body Foo is
+protected Foo is	protected Foo is
+protected type Foo is	protected type Foo is
+protected body Foo is	protected body Foo is
+overriding procedure Foo;
+not overriding function F return X;
+generic
+type Foo is record
+subtype Foo is Bar;
+begin
+end Foo;
+with Ada.Text_IO;
+use Ada.Text_IO;
+-- procedure Foo
+  -- function F
+x := function;
+procedure
+procedurex y
+function
+package
+task
+protected
+entry Foo;
+accept Foo do
+procedure Foo is -- new	procedure Foo is -- new
+procedure Foo is new
+procedure Foo is newer	procedure Foo is newer
+procedure Foo isnew x	procedure Foo isnew x
+procedure Foo is  new x
+procedure Foo is\tnew x
+procedure Foo is separate
+procedure Foo is separated	procedure Foo is separated
+procedure Foo is abstract	procedure Foo is abstract
+procedure Foo is null	procedure Foo is null
+access procedure (X : Integer);
+type P is access procedure;
+X : access function return Y;
+\t
+)
+0x1f}RENAMES
+separatepackage\s
+\t:
+task type  new\s	task type  new
+:--Procedure task overriding\s
+is
+ \t; renames\s
+FUNCTION is  is\s	FUNCTION is  is
+FUNCTION  new\s	FUNCTION  new
+=
+\t\t)
+ \toverriding\s
+return package body (\r@--
+package task )\x0b	package task )\x0b
+::New: ::
+procedure  renames task\s
+ task \r	task
+@
+Procedure package )?	Procedure package )?
+\x0bfunction--task new#function*/
+;task type\s
+\rreturn\s
+\r
+"function\s
+`task 'newFUNCTION\s
+ package body\s	package body
+ separatepackage\s
+overriding\s
+x new return  renames\s
+;Procedure protected  \r
+\r  _qx \r
+ \t:
+\s
+\tProcedure\s	Procedure
+ new  separate
+\t  is procedure\s
+renames
+separate task type  Procedure\s
+return \x0babstractprocedurefoooverriding protected )
+null
+0x1fFUNCTION -> protected (
+>?package\s
+*/<renamesfunction\s
+(IS;
+^task type task Newabstract\r
+\\function\s
+ |package FUNCTION\s
+ separatetask type New|
+Fooabstract>(\x0btask\s
+nullIS) is /*Procedure\s
+ procedure\s	procedure
+function (/Procedure ] separate\t separate	function (/Procedure ] separate\t separate
+ \t\s\s
+x
+task \r::functiontask type\s	task \r::functiontask type
+\t= \r
+package body FUNCTION \x0c:	package body FUNCTION \x0c:
+ procedurextask type ?xoverriding $
+ is \r}->->IS
+ renames function
+Procedure procedure ==	Procedure procedure ==
+ renames\s
+function\s	function
+  return\s
+p{ckage body Foo is
+rocedure Foo is\tnew x
+rocedure Foo is abstract;
+access procedure (X : Intege);
+procedure Foo<is new Bar- (X);	procedure Foo<is new Bar- (X);
+sbtype Foo is Bar;
+proedure Foo is abstract;
+procedur Foo is null
+proce<#rex y
+\rbegin
+poedure
+procedure Foo is  &ewx	procedure Foo is  &ewx
+access procedure (X : Inteer)&
+x := func:*on;
+package Fo is	package Fo is
+Procedure Fo: Is	Procedure Fo: Is
+-- proce.ure Foo
+tak Foo i/
+procedu!re F!o is null
+procedur Foo i)s null
+with da.Text_IO;
+x := functio[n;
+$ackage
+func.tion F is new G (X);
+acces procedure (X : Integer);
+protec-ted body Foo is
+fun<ction
+protected body Foois	protected body Foois
+functio F (X : Integer) return nteger is
+type Foo is ecord
+function  return Integer	function  return Integer
+xunction F is new G (X);
+not (verriding fu\rnction F return X;
+fuction
+pro#edure Foo i/ null;
+entr# oo;
+procedure Foo is[ separated	procedure Foo is[ separated
+functio.
+task type Foo i	task type Foo i
+  procedure Foo (X : Integ*r) is	procedure Foo (X : Integ*r) is
+procedure F[oo is abst.ract	procedure F[oo is abst.ract
+ackage Foo is new Bar (XA);
+procedure Foo is  \rn'w x	procedure Foo is  \rn'w x
+packag
+  -procedure Foo (X : Integer) i
+task t[ype Foo is	task t[ype Foo is
+ed xoo;
+procedure Foo isaxstract;	procedure Foo isaxstract;
+typeFoo is record
+prot9cted type Foo# is
+  -- functio{ F
+procedure<F\ro is separate
+access procedure (X @: Integer);
+procedure Foo is new Bar'(X);
+PROCEDUR FOO IS
+procedure Foo is nul	procedure Foo is nul
+procedure Foo is )null	procedure Foo is )null
+function F (X : I'nteger) return Ineger is	function F (X : I'nteger) return Ineger is
+task b;ody Foo is	task b;ody Foo is
+.proc$edure Foo;
+p$rocedure Foo is\tnew x
+procedu$r Foo renames Bar;
+\tprocedure "Foo;	procedure "Foo;
+package Foo renames Bar\r;
+p9ocedure Foo renam9s Bar;
+procedur Foo is abstract
+geeric
+proedure Foo is null;
+package Foo is new Bar (X)
+etry Foo;
