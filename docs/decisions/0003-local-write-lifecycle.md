@@ -288,6 +288,7 @@ stage in the index and the replayed file in the worktree. Rerunning
 | `maintenance.before-loose-validation` | Loose names have been enumerated and no maintenance files have been written. The scan can refresh a replaced inventory. |
 | `maintenance.before-midx` | Ordinary repack has published the pack and index. The previous MIDX and loose inventory remain visible. |
 | `maintenance.before-bitmap` | The pack and index are durable and the bitmap lock contains the complete sidecar. Ordinary repack has published any requested MIDX. Loose copies remain. |
+| `maintenance.loose-pruned` | One more packed loose object has been unlinked. Its fanout sync may still be pending. Superseded packs remain. |
 | `maintenance.before-retire` | Ordinary repack has finished loose cleanup and still holds the manifest guard before retiring superseded packs. |
 | `rerere.before-image` | Complete image in the lockfile. The old cache contents and tracking record are visible. |
 | `rerere.before-worktree` | The cached resolution was found and the original conflict file is visible. |
@@ -383,7 +384,10 @@ for a changed image. Pruning still requires a locked comparison of the
 published snapshot before removing any loose names. Each loose ref is
 checked under its own lock against the packed value and observed file
 identity. Every object removed from loose storage has a checked durable
-pack copy. Prefetch uses the same pack quarantine and expected-ref checks
+pack copy. Loose object removal syncs each fanout directory once, after
+the last unlink there, including when an error stops the command. A crash
+before that sync can only bring back a redundant or unreachable name. All
+fanouts are synced before any superseded pack is retired. Prefetch uses the same pack quarantine and expected-ref checks
 as fetch, with a dedicated ref namespace.
 
 Fast import validates framed input, tree and object kinds, ancestry,
@@ -554,7 +558,8 @@ may leave a prefix of the planned removals. Rerun prune to recompute reachabilit
 | Failpoint | Observable boundary |
 | --- | --- |
 | `prune.before-unlink` | The deletion plan is complete. The snapshot still needs revalidation and all original objects remain. |
-| `prune.after-unlink` | One more unreachable loose object has been unlinked and its fanout synced where supported. |
+| `prune.after-unlink` | One more unreachable loose object has been unlinked. Its fanout is synced after the last unlink in that directory. |
+| `prune-packed.after-unlink` | One more redundant loose object has been unlinked. The verified pack snapshot still holds it. |
 
 ## Large worktree blobs (PWR-652)
 

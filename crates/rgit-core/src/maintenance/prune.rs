@@ -145,16 +145,11 @@ impl Repository {
             if storage.pack_snapshot()? != packs {
                 return Err(changed("pack inventory"));
             }
-            let mut touched = BTreeSet::new();
-            for (_, meta, path) in &candidates {
-                let (dir, leaf) = path.split_at(2);
-                let fan = storage.objects.sub(dir)?;
-                guard.confirm_ownership()?;
-                check_file(&fan, &leaf[1..], Some(*meta))?;
-                fan.unlink(&leaf[1..])?;
-                fan.sync()?;
-                touched.insert(dir.to_vec());
-            }
+            let touched = storage.unlink_loose(
+                candidates.iter().map(|&(id, meta, _)| (id, meta)),
+                "prune-packed.after-unlink",
+                |_, _, _| guard.confirm_ownership().map(|()| true),
+            )?;
             for dir in touched {
                 guard.confirm_ownership()?;
                 if storage.objects.read_dir(&dir)?.is_empty() {
@@ -174,6 +169,18 @@ impl Repository {
 
         Ok(report)
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Fanout directory syncs after loose unlinks (scaling oracle).
+    pub(super) static FANOUT_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn sync_fanout(fan: &Anchor) -> Result<(), Error> {
+    #[cfg(test)]
+    FANOUT_SYNCS.with(|work| work.set(work.get() + 1));
+    fan.sync()
 }
 
 impl Storage<'_> {
@@ -302,24 +309,61 @@ impl Storage<'_> {
         Ok(known)
     }
 
+    /// Unlink loose files in ID order and sync each fanout directory once,
+    /// after its last unlink. Until then a crash can bring back a name, and
+    /// the object is either packed or unreachable, so nothing depends on the
+    /// removal being durable. All of them are durable on return, including
+    /// after an error, so callers can order pack retirement behind this.
+    ///
+    /// `admit` runs before each unlink. It confirms locks and any replacement
+    /// copy, and returns false to leave that file alone.
+    pub(super) fn unlink_loose(
+        &self,
+        files: impl IntoIterator<Item = (Oid, Meta)>,
+        unlinked: &'static str,
+        mut admit: impl FnMut(Oid, &[u8], Meta) -> Result<bool, Error>,
+    ) -> Result<BTreeSet<Vec<u8>>, Error> {
+        let mut touched = BTreeSet::new();
+        let mut open: Option<(Vec<u8>, Anchor)> = None;
+        let result = files.into_iter().try_for_each(|(id, meta)| {
+            let path = loose_path(id);
+            if !admit(id, &path, meta)? {
+                return Ok(());
+            }
+            let (dir, leaf) = path.split_at(2);
+            let fan = match &mut open {
+                Some((name, fan)) if name == dir => fan,
+                _ => {
+                    if let Some((_, fan)) = open.take() {
+                        sync_fanout(&fan)?;
+                    }
+                    let fan = self.objects.sub(dir)?;
+                    &mut open.insert((dir.to_vec(), fan)).1
+                }
+            };
+            check_file(fan, &leaf[1..], Some(meta))?;
+            fan.unlink(&leaf[1..])?;
+            touched.insert(dir.to_vec());
+            failpoint(unlinked)
+        });
+        let synced = open.map_or(Ok(()), |(_, fan)| sync_fanout(&fan));
+        result.and(synced).map(|()| touched)
+    }
+
     fn remove_unreachable(
         &self,
         guard: &crate::write::Advisory,
         loose: &BTreeMap<Oid, Meta>,
         report: &PruneReport,
     ) -> Result<(), Error> {
-        let mut touched = BTreeSet::new();
-        for (id, _) in &report.objects {
-            let path = loose_path(id.oid());
-            let (dir, leaf) = path.split_at(2);
-            let fan = self.objects.sub(dir)?;
-            guard.confirm_ownership()?;
-            check_file(&fan, &leaf[1..], Some(loose[&id.oid()]))?;
-            fan.unlink(&leaf[1..])?;
-            fan.sync()?;
-            touched.insert(dir.to_vec());
-            failpoint("prune.after-unlink")?;
-        }
+        let touched = self.unlink_loose(
+            report
+                .objects
+                .iter()
+                .map(|(id, _)| (id.oid(), loose[&id.oid()])),
+            "prune.after-unlink",
+            |_, _, _| guard.confirm_ownership().map(|()| true),
+        )?;
         for dir in touched {
             guard.confirm_ownership()?;
             // rmdir is atomic and fails harmlessly if a writer has added
@@ -336,6 +380,107 @@ impl Storage<'_> {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maintenance::{RepackOptions, test_git as git};
+
+    type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    /// Unreferenced loose blobs, so every command below can retire them all.
+    fn loose_blobs(count: usize) -> Result<(tempfile::TempDir, Repository, usize)> {
+        let temp = tempfile::tempdir()?;
+        git(temp.path(), &["init", "-q"], "")?;
+        let blobs: String = (0..count)
+            .map(|i| format!("blob\ndata 4\n{i:04}\n"))
+            .collect();
+        let args = [
+            "-c",
+            "core.fsync=none",
+            "-c",
+            "fastimport.unpackLimit=100000",
+            "fast-import",
+            "--quiet",
+        ];
+        git(temp.path(), &args, &blobs)?;
+        let shards = std::fs::read_dir(temp.path().join(".git/objects"))?
+            .filter(|entry| entry.as_ref().is_ok_and(|e| e.file_name().len() == 2))
+            .count();
+        let repo = Repository::discover(temp.path())?;
+        Ok((temp, repo, shards))
+    }
+
+    fn remaining(root: &std::path::Path) -> Result<usize> {
+        let out = git(root, &["count-objects"], "")?;
+        Ok(out.split(' ').next().ok_or("count")?.parse()?)
+    }
+
+    #[test]
+    fn loose_retirement_syncs_each_fanout_once() -> Result {
+        // 600 objects cover most of the 256 shards more than twice over.
+        for count in [16, 600] {
+            for command in ["repack", "cruft", "prune-packed", "prune"] {
+                let (temp, repo, shards) = loose_blobs(count)?;
+                assert_eq!(remaining(temp.path())?, count);
+                let mut options = RepackOptions {
+                    all: true,
+                    delete: command != "prune-packed",
+                    ..Default::default()
+                };
+                FANOUT_SYNCS.set(0);
+                match command {
+                    "repack" => repo.repack(options)?,
+                    "cruft" => repo.repack_cruft(options, None)?,
+                    "prune" => {
+                        let report = repo.prune(PruneOptions::default())?;
+                        assert_eq!(report.objects.len(), count);
+                    }
+                    _ => {
+                        options.write_midx = true;
+                        repo.repack(options)?;
+                        assert_eq!((remaining(temp.path())?, FANOUT_SYNCS.get()), (count, 0));
+                        assert_eq!(repo.prune_packed(false)?.removed.len(), count);
+                    }
+                }
+                assert_eq!(remaining(temp.path())?, 0, "{command}");
+                assert_eq!(FANOUT_SYNCS.get(), shards, "{command} of {count}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_interrupted_shard_is_synced_before_the_error_returns() -> Result {
+        let (temp, repo, _) = loose_blobs(64)?;
+        let storage = Storage::open(&repo)?;
+        let loose = storage.loose()?;
+        let mut seen = 0;
+        FANOUT_SYNCS.set(0);
+        let result = storage.unlink_loose(
+            loose.iter().map(|(&id, &meta)| (id, meta)),
+            "prune.after-unlink",
+            |_, _, _| {
+                seen += 1;
+                if seen == 40 {
+                    return Err(changed("test input"));
+                }
+                // Skipped files cost no sync and stay in place.
+                Ok(seen % 2 == 1)
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(remaining(temp.path())?, 64 - 20);
+        let shards: BTreeSet<_> = loose
+            .keys()
+            .take(39)
+            .step_by(2)
+            .map(|id| id.as_bytes()[0])
+            .collect();
+        assert_eq!(FANOUT_SYNCS.get(), shards.len());
         Ok(())
     }
 }

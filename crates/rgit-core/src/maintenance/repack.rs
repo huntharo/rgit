@@ -18,7 +18,7 @@ use crate::{
 };
 
 use super::{
-    MAX_OBJECTS, Storage, changed, check_file, loose_path,
+    MAX_OBJECTS, Storage, changed, check_file,
     pack_plumbing::{
         filter_cruft_by_expiration, mtime_u32, parse_cruft_expiration, publish_sidecar_at,
         write_rev_index_configured,
@@ -643,27 +643,27 @@ impl<'a> Inputs<'a> {
                 return Err(changed("published pack inventory"));
             }
             drop(visible);
-            for (&id, &meta) in &self.loose {
-                if prune(id) && (selected.contains(&id) || self.packed_ids.contains(&id)) {
-                    let path = loose_path(id);
-                    if storage.objects.lstat(&path)? == Some(meta)
-                        && matches!(meta.kind, Kind::File { .. })
-                    {
-                        // Validate the replacement and object identity even
-                        // when this is a duplicate of an older pack.
-                        // Never accept an alternate copy as proof that the
-                        // local loose object is redundant.
-                        read.read_packed_local(id)?;
-                        let (dir, leaf) = path.split_at(2);
-                        let fan = storage.objects.sub(dir)?;
-                        let leaf = &leaf[1..];
-                        check_file(&fan, leaf, Some(meta))?;
-                        fan.unlink(leaf)?;
-                        fan.sync()?;
-                        failpoint("maintenance.loose-pruned")?;
+            // Every unlink is synced before any superseded pack is retired.
+            storage.unlink_loose(
+                self.loose
+                    .iter()
+                    .map(|(&id, &meta)| (id, meta))
+                    .filter(|(id, _)| {
+                        prune(*id) && (selected.contains(id) || self.packed_ids.contains(id))
+                    }),
+                "maintenance.loose-pruned",
+                |id, path, meta| {
+                    if !unchanged_loose(storage, path, meta)? {
+                        return Ok(false);
                     }
-                }
-            }
+                    // Validate the replacement and object identity even
+                    // when this is a duplicate of an older pack.
+                    // Never accept an alternate copy as proof that the
+                    // local loose object is redundant.
+                    read.read_packed_local(id)?;
+                    Ok(true)
+                },
+            )?;
         }
         if !retire.is_empty() {
             failpoint("maintenance.before-retire")?;
@@ -1002,26 +1002,24 @@ impl<'a> Inputs<'a> {
         if options.delete && !self.loose.is_empty() {
             let mut read = ReadSession::new(&storage.db);
             read.pack_inventory(false)?;
-            for (&id, &meta) in &self.loose {
-                let packed_now = reachable_selected.contains(&id)
-                    || cruft_selected.contains(&id)
-                    || kept_pack_ids.contains(&id);
-                if packed_now {
-                    let path = loose_path(id);
-                    if storage.objects.lstat(&path)? == Some(meta)
-                        && matches!(meta.kind, Kind::File { .. })
-                    {
-                        read.read_packed_local(id)?;
-                        let (dir, leaf) = path.split_at(2);
-                        let fan = storage.objects.sub(dir)?;
-                        let leaf = &leaf[1..];
-                        check_file(&fan, leaf, Some(meta))?;
-                        fan.unlink(leaf)?;
-                        fan.sync()?;
-                        failpoint("maintenance.loose-pruned")?;
+            storage.unlink_loose(
+                self.loose
+                    .iter()
+                    .map(|(&id, &meta)| (id, meta))
+                    .filter(|(id, _)| {
+                        reachable_selected.contains(id)
+                            || cruft_selected.contains(id)
+                            || kept_pack_ids.contains(id)
+                    }),
+                "maintenance.loose-pruned",
+                |id, path, meta| {
+                    if !unchanged_loose(storage, path, meta)? {
+                        return Ok(false);
                     }
-                }
-            }
+                    read.read_packed_local(id)?;
+                    Ok(true)
+                },
+            )?;
             if prune_expired_loose && !expired_ids.is_empty() {
                 self.prune_expired_loose_files(storage, &expired_ids)?;
             }
@@ -1034,22 +1032,14 @@ impl<'a> Inputs<'a> {
         storage: &Storage<'_>,
         expired_ids: &BTreeSet<Oid>,
     ) -> Result<(), Error> {
-        for (&id, &meta) in &self.loose {
-            if !expired_ids.contains(&id) {
-                continue;
-            }
-            let path = loose_path(id);
-            if storage.objects.lstat(&path)? == Some(meta) && matches!(meta.kind, Kind::File { .. })
-            {
-                let (dir, leaf) = path.split_at(2);
-                let fan = storage.objects.sub(dir)?;
-                let leaf = &leaf[1..];
-                check_file(&fan, leaf, Some(meta))?;
-                fan.unlink(leaf)?;
-                fan.sync()?;
-                failpoint("maintenance.loose-pruned")?;
-            }
-        }
+        storage.unlink_loose(
+            self.loose
+                .iter()
+                .map(|(&id, &meta)| (id, meta))
+                .filter(|(id, _)| expired_ids.contains(id)),
+            "maintenance.loose-pruned",
+            |_, path, meta| unchanged_loose(storage, path, meta),
+        )?;
         Ok(())
     }
 
@@ -1217,6 +1207,11 @@ fn repack_policy(storage: &Storage<'_>, allow_incremental_midx: bool) -> Result<
         }
     }
     Ok(())
+}
+
+/// A loose name another writer replaced or removed is no longer ours to retire.
+fn unchanged_loose(storage: &Storage<'_>, path: &[u8], meta: Meta) -> Result<bool, Error> {
+    Ok(matches!(meta.kind, Kind::File { .. }) && storage.objects.lstat(path)? == Some(meta))
 }
 
 fn sibling(index: &[u8], extension: &[u8]) -> Vec<u8> {
@@ -1434,4 +1429,97 @@ fn verify_pack_checksum(dir: &Anchor, path: &[u8], hash: Oid) -> Result<(), Erro
         return Err(crate::store::Error::Checksum("published pack").into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        maintenance::test_git as git,
+        store::{bitmap::BITMAP_ROW_LOADS, hotpath_counters, reset_hotpath_counters},
+    };
+
+    type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    fn commits(range: std::ops::Range<usize>) -> String {
+        let mut stream = String::new();
+        for i in range.clone() {
+            stream.push_str(&format!(
+                "commit refs/heads/main\ncommitter T <t@example.org> {} +0000\ndata 1\nx\n",
+                1_700_000_000 + i
+            ));
+            if i == range.start && i != 0 {
+                stream.push_str("from refs/heads/main^0\n");
+            }
+            for file in (0..100).filter(|file| i == 0 || *file == i % 100) {
+                let body = format!("{}{file} {i}", "shared line\n".repeat(20));
+                let len = body.len();
+                stream.push_str(&format!(
+                    "M 100644 inline wide/f{file:03}\ndata {len}\n{body}\n"
+                ));
+            }
+        }
+        stream
+    }
+
+    fn count(root: &std::path::Path, key: &str) -> Result<usize> {
+        let out = git(root, &["count-objects", "-v"], "")?;
+        let line = out.lines().find_map(|line| line.strip_prefix(key));
+        Ok(line.ok_or("count-objects")?.trim().parse()?)
+    }
+
+    /// One packed history plus a loose tail, as each maintenance run sees it.
+    #[test]
+    fn bitmapped_repack_work_is_linear_in_objects() -> Result {
+        let mut previous = None;
+        for scale in [100, 200, 400] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            git(root, &["init", "-qb", "main"], "")?;
+            git(root, &["fast-import", "--quiet"], &commits(0..scale))?;
+            git(root, &["repack", "-adq"], "")?;
+            let unpack = [
+                "-c",
+                "fastimport.unpackLimit=100000",
+                "-c",
+                "core.fsync=none",
+            ];
+            let args = [&unpack[..], &["fast-import", "--quiet"]].concat();
+            git(root, &args, &commits(scale..scale + 10))?;
+            let (packed, loose) = (count(root, "in-pack:")?, count(root, "count:")?);
+            assert_eq!(loose, 40);
+
+            let repo = Repository::discover(root)?;
+            reset_hotpath_counters();
+            BITMAP_ROW_LOADS.set(0);
+            repo.repack(RepackOptions {
+                all: true,
+                delete: true,
+                write_midx: true,
+                write_bitmap: true,
+                ..Default::default()
+            })?;
+            let work = hotpath_counters();
+            let rows = BITMAP_ROW_LOADS.get();
+            assert_eq!(count(root, "in-pack:")?, packed + loose);
+            assert_eq!(count(root, "count:")?, 0);
+            git(root, &["rev-list", "--test-bitmap", "HEAD"], "")?;
+            // Existing records, deltas included, are copied. Only the loose
+            // tail is compressed again, and only it was missing from the scan.
+            assert_eq!(work.packed_objects, loose);
+            assert!(
+                rows <= loose,
+                "{rows} bitmap rows for {loose} loose objects"
+            );
+            // One scan and one copy per packed record. Reading back a retired
+            // loose object may follow a short delta chain in the new pack.
+            let budget = 2 * packed + 8 * loose;
+            assert!(work.pack_record_reads <= budget, "{work:?} over {budget}");
+            if let Some((objects, reads)) = previous {
+                assert!(work.pack_record_reads - reads <= 2 * (packed - objects) + loose);
+            }
+            previous = Some((packed, work.pack_record_reads));
+        }
+        Ok(())
+    }
 }

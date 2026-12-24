@@ -524,6 +524,43 @@ fn publish(
 }
 
 #[cfg(test)]
+pub(crate) use test_support::git as test_git;
+
+/// Independent fixtures and oracles for unit tests.
+#[cfg(test)]
+mod test_support {
+    pub(crate) fn git(
+        root: &std::path::Path,
+        args: &[&str],
+        input: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        use std::{io::Write, process::Stdio};
+        let mut child = std::process::Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().ok_or("git stdin")?;
+        let input = input.to_owned();
+        // Write from another thread so a full output pipe cannot block both sides.
+        let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+        let output = child.wait_with_output()?;
+        let written = writer.join().map_err(|_| "git input writer")?;
+        if !output.status.success() {
+            return Err(
+                format!("git {args:?}: {}", String::from_utf8_lossy(&output.stderr)).into(),
+            );
+        }
+        written?;
+        Ok(String::from_utf8(output.stdout)?)
+    }
+}
+
+#[cfg(test)]
 mod scaling_tests {
     use super::*;
     use crate::{
