@@ -35,6 +35,16 @@ std::thread_local! {
     pub(crate) static BITMAP_WORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Objects decoded by `encode` because no pass had retained their links.
     pub(crate) static BITMAP_ROW_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Exhaust the link cache on small fixtures.
+    pub(crate) static LINK_BUDGET: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_CACHED_LINKS) };
+}
+
+fn link_budget() -> usize {
+    #[cfg(test)]
+    return LINK_BUDGET.get();
+    #[cfg(not(test))]
+    MAX_CACHED_LINKS
 }
 
 pub(crate) struct Layout {
@@ -114,7 +124,7 @@ impl Default for Inventory {
             ids: HashMap::new(),
             rows: Vec::new(),
             links: std::sync::atomic::AtomicUsize::new(0),
-            limit: MAX_CACHED_LINKS,
+            limit: link_budget(),
         }
     }
 }
@@ -197,7 +207,7 @@ pub(crate) fn encode(
     // Rows the inventory could not supply share what is left of its budget.
     let mut room = match known {
         Some(Known::Packed(cache)) => cache.room(),
-        _ => MAX_CACHED_LINKS,
+        _ => link_budget(),
     };
     let mut retained = HashMap::<u32, (ObjectKind, Box<[u32]>)>::new();
     // Count predecessors, then replay one row at a time in topological

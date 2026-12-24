@@ -171,16 +171,23 @@ impl Repository {
     }
 }
 
-#[cfg(test)]
-std::thread_local! {
-    /// Fanout directory syncs after loose unlinks (scaling oracle).
-    pub(super) static FANOUT_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+/// Remove `leaf` from `anchor`, which is `dir` in the objects directory.
+pub(super) fn unlink_in(anchor: &Anchor, dir: &[u8], leaf: &[u8]) -> Result<(), Error> {
+    anchor.unlink(leaf)?;
+    #[cfg(test)]
+    super::simulation::observe(super::simulation::DirOp::Unlink(join(dir, leaf)))?;
+    #[cfg(not(test))]
+    let _ = dir;
+    Ok(())
 }
 
-fn sync_fanout(fan: &Anchor) -> Result<(), Error> {
+/// Make every earlier unlink in `dir` durable.
+pub(super) fn sync_dir(anchor: &Anchor, dir: &[u8]) -> Result<(), Error> {
     #[cfg(test)]
-    FANOUT_SYNCS.with(|work| work.set(work.get() + 1));
-    fan.sync()
+    super::simulation::observe(super::simulation::DirOp::Sync(dir.to_vec()))?;
+    #[cfg(not(test))]
+    let _ = dir;
+    anchor.sync()
 }
 
 impl Storage<'_> {
@@ -334,19 +341,19 @@ impl Storage<'_> {
             let fan = match &mut open {
                 Some((name, fan)) if name == dir => fan,
                 _ => {
-                    if let Some((_, fan)) = open.take() {
-                        sync_fanout(&fan)?;
+                    if let Some((name, fan)) = open.take() {
+                        sync_dir(&fan, &name)?;
                     }
                     let fan = self.objects.sub(dir)?;
                     &mut open.insert((dir.to_vec(), fan)).1
                 }
             };
             check_file(fan, &leaf[1..], Some(meta))?;
-            fan.unlink(&leaf[1..])?;
             touched.insert(dir.to_vec());
+            unlink_in(fan, dir, &leaf[1..])?;
             failpoint(unlinked)
         });
-        let synced = open.map_or(Ok(()), |(_, fan)| sync_fanout(&fan));
+        let synced = open.map_or(Ok(()), |(name, fan)| sync_dir(&fan, &name));
         result.and(synced).map(|()| touched)
     }
 
@@ -387,7 +394,7 @@ impl Storage<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::maintenance::{RepackOptions, test_git as git};
+    use crate::maintenance::{RepackOptions, simulation::journal, test_git as git};
 
     type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -431,7 +438,7 @@ mod tests {
                     delete: command != "prune-packed",
                     ..Default::default()
                 };
-                FANOUT_SYNCS.set(0);
+                journal::take();
                 match command {
                     "repack" => repo.repack(options)?,
                     "cruft" => repo.repack_cruft(options, None)?,
@@ -442,12 +449,15 @@ mod tests {
                     _ => {
                         options.write_midx = true;
                         repo.repack(options)?;
-                        assert_eq!((remaining(temp.path())?, FANOUT_SYNCS.get()), (count, 0));
+                        assert_eq!(
+                            (remaining(temp.path())?, journal::fanout_syncs()),
+                            (count, 0)
+                        );
                         assert_eq!(repo.prune_packed(false)?.removed.len(), count);
                     }
                 }
                 assert_eq!(remaining(temp.path())?, 0, "{command}");
-                assert_eq!(FANOUT_SYNCS.get(), shards, "{command} of {count}");
+                assert_eq!(journal::fanout_syncs(), shards, "{command} of {count}");
             }
         }
         Ok(())
@@ -459,7 +469,7 @@ mod tests {
         let storage = Storage::open(&repo)?;
         let loose = storage.loose()?;
         let mut seen = 0;
-        FANOUT_SYNCS.set(0);
+        journal::take();
         let result = storage.unlink_loose(
             loose.iter().map(|(&id, &meta)| (id, meta)),
             "prune.after-unlink",
@@ -480,7 +490,7 @@ mod tests {
             .step_by(2)
             .map(|id| id.as_bytes()[0])
             .collect();
-        assert_eq!(FANOUT_SYNCS.get(), shards.len());
+        assert_eq!(journal::fanout_syncs(), shards.len());
         Ok(())
     }
 }

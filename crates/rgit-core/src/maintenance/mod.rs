@@ -9,6 +9,8 @@ mod pack_refs;
 mod prune;
 mod repack;
 mod run;
+#[cfg(test)]
+mod simulation;
 
 pub use clean::{CleanMode, CleanOptions};
 pub use commit_graph::{CommitGraphOptions, CommitGraphOutcome, SplitStrategy};

@@ -1239,6 +1239,66 @@ fn midx_repack_crash_cuts_preserve_objects_and_publication_order() -> Result {
     Ok(())
 }
 
+/// Kill the process after an unlink that no directory sync covers, then also
+/// restore that file, as a power cut may.
+#[cfg(debug_assertions)]
+#[test]
+fn crash_cuts_inside_a_loose_shard_recover() -> Result {
+    use lifecycle_support::crash::{expect_abort, with_failpoint};
+    let cases: [(&str, &[&str]); 4] = [
+        ("maintenance.loose-pruned", REPACK_MIDX),
+        ("maintenance.loose-pruned", &["repack", "--cruft", "-d"]),
+        ("prune-packed.after-unlink", &["prune-packed"]),
+        ("prune.after-unlink", &["prune", "--expire=now"]),
+    ];
+    for (point, args) in cases {
+        for restore in [false, true] {
+            let context = format!("{point} {args:?} restore={restore}");
+            let temp = fixture("sha1", "files")?.ok_or("files refs")?;
+            let root = temp.path();
+            git(root, &["repack", "-a"])?;
+            orphan(root, "orphan")?;
+            let before = ids(root)?;
+            let loose: Vec<_> = before
+                .iter()
+                .map(|id| loose_path(root, id))
+                .filter(|path| path.is_file())
+                .map(|path| fs::read(&path).map(|bytes| (path, bytes)))
+                .collect::<std::result::Result<_, _>>()?;
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+            cmd.current_dir(root).args(args);
+            with_failpoint(&mut cmd, &format!("{point}:abort"));
+            expect_abort(&cmd.output()?, point)?;
+            let gone: Vec<_> = loose.iter().filter(|(path, _)| !path.exists()).collect();
+            assert_eq!(gone.len(), 1, "{context}");
+            if restore {
+                fs::write(&gone[0].0, &gone[0].1)?;
+            }
+            if restore || args[0] != "prune" {
+                assert_eq!(ids(root)?, before, "{context}");
+            }
+            git(root, &["fsck", "--strict", "--full"])?;
+            for dir in [".git/objects", ".git/objects/pack"] {
+                for entry in fs::read_dir(root.join(dir))? {
+                    let path = entry?.path();
+                    if path.extension().is_some_and(|ext| ext == "lock") {
+                        fs::remove_file(path)?;
+                    }
+                }
+            }
+            ok(root, args)?;
+            git(root, &["fsck", "--strict", "--full"])?;
+            assert_eq!(ids(root)? == before, args[0] != "prune", "{context}");
+            assert_eq!(
+                loose.iter().any(|(path, _)| path.exists()),
+                args[0] == "prune" || args[0] == "prune-packed",
+                "{context}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn midx_repack_protects_matching_and_concurrent_pack_identities() -> Result {

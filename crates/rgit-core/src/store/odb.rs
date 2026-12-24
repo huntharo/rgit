@@ -63,6 +63,8 @@ pub struct OdbPerfCounters {
     pub loose_bloom_skips: usize,
     pub loose_probes: usize,
     pub loose_shard_scans: usize,
+    /// Index rows decoded in physical pack order.
+    pub pack_index_rows: usize,
 }
 
 std::thread_local! {
@@ -81,6 +83,7 @@ std::thread_local! {
             loose_bloom_skips: 0,
             loose_probes: 0,
             loose_shard_scans: 0,
+            pack_index_rows: 0,
         }) };
 }
 
@@ -107,6 +110,14 @@ pub(super) fn bump_pack_window_fill(bytes: usize) {
         let mut v = c.get();
         v.pack_window_bytes = v.pack_window_bytes.saturating_add(bytes);
         v.pack_window_fills = v.pack_window_fills.saturating_add(1);
+        c.set(v);
+    });
+}
+
+pub(super) fn bump_pack_index_row() {
+    ODB_PERF_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.pack_index_rows = v.pack_index_rows.saturating_add(1);
         c.set(v);
     });
 }
@@ -2823,9 +2834,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     break;
                 }
                 let batch = index
-                    .entries_in_pack_order()
-                    .skip(first)
-                    .take(chunk)
+                    .entries_in(first..count.min(first + chunk))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut bases = local.delta_cache(0, &batch).map_err(Error::from)?;
                 for entry in batch {
@@ -2900,6 +2909,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 total.pack_window_hits += counters.pack_window_hits;
                 total.pack_window_fills += counters.pack_window_fills;
                 total.delta_applies += counters.delta_applies;
+                total.pack_index_rows += counters.pack_index_rows;
                 ODB_PERF_COUNTERS.set(total);
             }
             Ok(true)
@@ -2955,7 +2965,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         }
         let scan = |start, len| {
             let mut catalog = Catalog::indexed_transfer(anchor, name, hash, index.clone())?;
-            let entries = index.entries_in_pack_order().skip(start).take(len);
+            let entries = index.entries_in(start..count.min(start + len));
             Self::visit_index(None, &mut catalog, 0, entries, &inspect)
         };
         let workers = if count >= 512 {
@@ -4249,6 +4259,32 @@ mod tests {
                     (selected.len(), 0)
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_scans_decode_each_index_row_once() -> Result<(), Box<dyn std::error::Error>> {
+        for n in [4_096u32, 8_192, 16_384] {
+            let root = tempfile::tempdir()?;
+            let hash = HashKind::Sha1;
+            let mut rows = Vec::new();
+            for i in 0..n {
+                let body = i.to_be_bytes();
+                let id = loose::object_id(hash, ObjectKind::Blob, &body)?;
+                rows.push((id, record(vec![0x34], &body)?));
+            }
+            let db = header_fixture(root.path(), hash, &rows)?;
+            reset_odb_perf_counters();
+            let found = ReadSession::new(&db).pack_inventory(true)?;
+            assert_eq!(found.values().map(BTreeMap::len).sum::<usize>(), rows.len());
+            // One pass checks for external bases and one hands out batches.
+            let decoded = odb_perf_counters().pack_index_rows;
+            assert!(
+                (rows.len()..=3 * rows.len()).contains(&decoded),
+                "{decoded} rows for {n} objects"
+            );
         }
         Ok(())
     }

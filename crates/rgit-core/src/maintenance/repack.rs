@@ -23,6 +23,7 @@ use super::{
         filter_cruft_by_expiration, mtime_u32, parse_cruft_expiration, publish_sidecar_at,
         write_rev_index_configured,
     },
+    prune::{sync_dir, unlink_in},
 };
 
 const MIDX: &[u8] = b"multi-pack-index";
@@ -1173,12 +1174,12 @@ impl<'a> Inputs<'a> {
         check_file(pack, name, self.pack_files.get(name).copied())?;
         lock.confirm_ownership()?;
         if self.pack_files.contains_key(name) {
-            pack.unlink(name)?;
-            pack.sync()?;
+            unlink_in(pack, b"pack", name)?;
+            sync_dir(pack, b"pack")?;
             failpoint("maintenance.old-index-removed")?;
         }
         check_file(pack, &data, self.pack_files.get(&data).copied())?;
-        pack.unlink(&data)?;
+        unlink_in(pack, b"pack", &data)?;
         let sidecars: &[&[u8]] = if include_cruft {
             &[b".rev", b".bitmap", b".mtimes"]
         } else {
@@ -1188,10 +1189,10 @@ impl<'a> Inputs<'a> {
             let sidecar = sibling(name, ext);
             if let Some(&meta) = self.pack_files.get(&sidecar) {
                 check_file(pack, &sidecar, Some(meta))?;
-                pack.unlink(&sidecar)?;
+                unlink_in(pack, b"pack", &sidecar)?;
             }
         }
-        pack.sync()
+        sync_dir(pack, b"pack")
     }
 }
 
