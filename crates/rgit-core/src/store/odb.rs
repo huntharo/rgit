@@ -1893,7 +1893,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         && let Some(Some(catalog)) = &mut self.catalog
                     {
                         catalog.long_walk = true;
-                        let mut budget = 80 * 1024 * 1024;
+                        let mut budget = 128 * 1024 * 1024;
                         for point in catalog
                             .slots
                             .iter_mut()

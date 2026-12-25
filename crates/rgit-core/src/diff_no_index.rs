@@ -136,6 +136,7 @@ pub fn diff_no_index_with_hash(
             rename: display_rename.as_ref(),
             copy: false,
             dissimilarity: None,
+            unhashed: false,
         };
         let display = rename_stat_path(&from, &to);
         let stat = report_pair(&mut report, &pair, display, status, request, None, None)?;

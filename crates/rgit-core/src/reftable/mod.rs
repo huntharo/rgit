@@ -6,6 +6,7 @@
 
 mod file;
 mod linked;
+pub(crate) mod scan;
 
 use std::collections::{BTreeMap, BTreeSet, hash_map::RandomState};
 use std::hash::BuildHasher;
@@ -550,22 +551,8 @@ impl Stack {
 
     fn load(&self, dir: &Anchor, list: &[u8]) -> Result<Vec<Layer>, Error> {
         let mut layers = Vec::new();
-        let mut seen = BTreeSet::new();
-        if list.is_empty() {
-            return Ok(layers);
-        }
-        let names = list.strip_suffix(b"\n").ok_or(Error::InvalidList)?;
-        for name in names.split(|&b| b == b'\n') {
-            let name = name.strip_suffix(b"\r").unwrap_or(name);
-            if !table_name(name) || !seen.insert(name.to_ascii_lowercase()) {
-                return Err(Error::InvalidList);
-            }
-            let bytes = match read(dir, name) {
-                Err(Error::Filesystem(error)) if missing(&error) => {
-                    return Err(Error::MissingTable(name.to_vec()));
-                }
-                result => result?,
-            };
+        for name in table_names(list)? {
+            let bytes = read_table(dir, name)?;
             let table = file::decode(&bytes)?;
             if table.header.hash != self.hash {
                 return Err(FormatError::Hash.into());
@@ -749,6 +736,31 @@ fn current_refs(layers: &[Layer]) -> CurrentRefs<'_> {
         }
     }
     current
+}
+
+/// The tables of one list, oldest first.
+fn table_names(list: &[u8]) -> Result<Vec<&[u8]>, Error> {
+    let mut names = Vec::new();
+    if list.is_empty() {
+        return Ok(names);
+    }
+    let mut seen = BTreeSet::new();
+    let list = list.strip_suffix(b"\n").ok_or(Error::InvalidList)?;
+    for name in list.split(|&b| b == b'\n') {
+        let name = name.strip_suffix(b"\r").unwrap_or(name);
+        if !table_name(name) || !seen.insert(name.to_ascii_lowercase()) {
+            return Err(Error::InvalidList);
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
+fn read_table(dir: &Anchor, name: &[u8]) -> Result<Vec<u8>, Error> {
+    match read(dir, name) {
+        Err(Error::Filesystem(error)) if missing(&error) => Err(Error::MissingTable(name.to_vec())),
+        result => result,
+    }
 }
 
 fn table_name(name: &[u8]) -> bool {

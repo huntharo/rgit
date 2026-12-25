@@ -410,17 +410,21 @@ impl<'a> TextChanges<'a> {
                 });
             }
         }
-        let mut hunks = group_diff_ops(ops, options.context.min(old.len().max(new.len())));
-        if options.ignore_blank_lines {
-            hunks.retain(|hunk| {
-                edits(hunk.iter()).any(|op| {
-                    old[op.old_range()]
-                        .iter()
-                        .chain(&new[op.new_range()])
-                        .any(|line| !line.trim_ascii().is_empty())
-                })
-            });
-        }
+        let context = options.context.min(old.len().max(new.len()));
+        let hunks = if options.ignore_blank_lines {
+            let blank = |op: &DiffOp| {
+                old[op.old_range()]
+                    .iter()
+                    .chain(&new[op.new_range()])
+                    .all(|line| blank_line(line, options.whitespace))
+            };
+            without_blank_changes(ops, options.context, blank)
+                .into_iter()
+                .flat_map(|ops| group_diff_ops(ops, context))
+                .collect()
+        } else {
+            group_diff_ops(ops, context)
+        };
         Self { old, new, hunks }
     }
 
@@ -634,15 +638,14 @@ impl<'a> TextChanges<'a> {
                 } else {
                     content
                 };
-                if rules.blank_at_eol && body.last().is_some_and(|byte| byte.is_ascii_whitespace())
-                {
+                if rules.blank_at_eol && body.last().is_some_and(|&byte| is_space(byte)) {
                     errors.push(WhitespaceError::Trailing);
                 }
                 let indent = &content[..content
                     .iter()
                     .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
                     .count()];
-                let text = !content.trim_ascii().is_empty();
+                let text = !content.iter().all(|&byte| is_space(byte));
                 let space_tab = text && indent.windows(2).any(|pair| pair == b" \t");
                 if rules.space_before_tab && space_tab {
                     errors.push(WhitespaceError::Indent);
@@ -679,20 +682,83 @@ impl<'a> TextChanges<'a> {
     }
 }
 
+/// Git's whitespace, which has neither form feeds nor vertical tabs.
+pub(crate) const fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// Whether `--ignore-blank-lines` takes `line` as blank. Without a
+/// whitespace option Git asks only that the line has at most one byte,
+/// which also holds for a one-byte last line without a newline.
+fn blank_line(line: &[u8], mode: Whitespace) -> bool {
+    match mode {
+        Whitespace::Exact => line.len() <= 1,
+        _ => line.iter().all(|&byte| is_space(byte)),
+    }
+}
+
+/// Drop the changes `--ignore-blank-lines` hides. A blank change stays only
+/// when fewer than `context` lines separate it from a change that stays. A
+/// dropped change always ends a hunk, so the result is one list per side.
+fn without_blank_changes(
+    ops: Vec<DiffOp>,
+    context: usize,
+    blank: impl Fn(&DiffOp) -> bool,
+) -> Vec<Vec<DiffOp>> {
+    let equal = |op: &DiffOp| op.tag() == DiffTag::Equal;
+    // Runs of equal lines and runs of edits alternate.
+    let runs: Vec<&[DiffOp]> = ops
+        .chunk_by(|left, right| equal(left) == equal(right))
+        .collect();
+    let mut keep: Vec<bool> = runs
+        .iter()
+        .map(|run| equal(&run[0]) || !run.iter().all(&blank))
+        .collect();
+    let near = |gap: usize| {
+        let lines: usize = runs[gap].iter().map(|op| op.old_range().len()).sum();
+        lines < context
+    };
+    for index in 2..runs.len() {
+        if !equal(&runs[index][0]) {
+            keep[index] |= keep[index - 2] && near(index - 1);
+        }
+    }
+    for index in (2..runs.len()).rev() {
+        if !equal(&runs[index][0]) {
+            keep[index - 2] |= keep[index] && near(index - 1);
+        }
+    }
+    let mut sides = Vec::new();
+    let mut side = Vec::new();
+    for (run, keep) in runs.iter().zip(keep) {
+        if keep {
+            side.extend_from_slice(run);
+        } else {
+            sides.push(std::mem::take(&mut side));
+        }
+    }
+    sides.push(side);
+    sides
+}
+
+/// Lines compare equal exactly when these keys do. Every mode but `Exact`
+/// also ignores a missing final newline.
 fn normalized(line: &[u8], mode: Whitespace) -> Vec<u8> {
     if mode == Whitespace::CrAtEol {
-        return match line.strip_suffix(b"\r\n") {
-            Some(body) => [body, b"\n"].concat(),
-            None => line.to_vec(),
+        let body = match line.strip_suffix(b"\n") {
+            Some(body) => body.strip_suffix(b"\r").unwrap_or(body),
+            // A CR without its LF is content.
+            None => line,
         };
+        return body.to_vec();
     }
     if mode == Whitespace::AtEol {
-        return line.trim_ascii_end().to_vec();
+        return crate::log_show::trim_line(line).to_vec();
     }
     let mut normalized = Vec::with_capacity(line.len());
     let mut space = false;
     for &byte in line {
-        if byte.is_ascii_whitespace() {
+        if is_space(byte) {
             space = true;
         } else {
             if space && mode == Whitespace::Change {
@@ -830,7 +896,7 @@ fn trailing_blank_start(lines: &[&[u8]]) -> usize {
         - lines
             .iter()
             .rev()
-            .take_while(|line| line.trim_ascii().is_empty())
+            .take_while(|line| line.iter().all(|&byte| is_space(byte)))
             .count()
 }
 

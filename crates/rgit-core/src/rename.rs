@@ -26,27 +26,51 @@ pub struct Rename {
 struct Signature {
     chunks: BTreeMap<u64, usize>,
     size: usize,
+    /// Bytes in `chunks`, which leave out the CR of a CRLF in text.
+    counted: usize,
 }
 
 impl Signature {
     fn new(mut bytes: &[u8]) -> Self {
+        const SPAN: usize = 64;
         let size = bytes.len();
+        let text = !crate::diff_options::is_binary(bytes, b"");
         let mut chunks = BTreeMap::new();
+        let mut counted = 0;
         while !bytes.is_empty() {
-            let limit = bytes.len().min(64);
-            let end = bytes[..limit]
+            // Git compares text lines without the CR before their LF, which
+            // does not count toward the length of the span.
+            let newline = bytes[..bytes.len().min(SPAN + 1)]
                 .iter()
-                .position(|&byte| byte == b'\n')
-                .map_or(limit, |offset| offset + 1);
-            let (chunk, rest) = bytes.split_at(end);
-            // Deterministic FNV-1a fingerprint of a short content span.
-            let key = chunk.iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
-                (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+                .position(|&byte| byte == b'\n');
+            let line = newline.map(|end| {
+                let cr = text && bytes[..end].ends_with(b"\r");
+                (end + 1, end - usize::from(cr))
             });
-            *chunks.entry(key).or_default() += chunk.len();
-            bytes = rest;
+            let (used, kept, ending) = match line {
+                Some((used, kept)) if kept < SPAN => (used, kept, &b"\n"[..]),
+                _ => {
+                    let span = bytes.len().min(SPAN);
+                    (span, span, &b""[..])
+                }
+            };
+            // Deterministic FNV-1a fingerprint of a short content span.
+            let key = bytes[..kept]
+                .iter()
+                .chain(ending)
+                .fold(0xcbf29ce484222325_u64, |hash, byte| {
+                    (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+                });
+            let length = kept + ending.len();
+            *chunks.entry(key).or_default() += length;
+            counted += length;
+            bytes = &bytes[used..];
         }
-        Self { chunks, size }
+        Self {
+            chunks,
+            size,
+            counted,
+        }
     }
 
     fn seeds(&self) -> impl Iterator<Item = &u64> {
@@ -122,21 +146,18 @@ pub(crate) fn detect(
     threshold: u8,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(removed, added, threshold, Mode::Plain, None, read_blob)?.0)
+    Ok(detect_with_work(removed, added, threshold, Mode::Plain, read_blob)?.0)
 }
 
-/// Pairs renames for `diff`. When copies are also wanted, `copy_sources`
-/// names every source Git offers a destination, so those that cannot be
-/// renamed still hold candidate slots.
+/// Pairs renames for `diff`, `status` and blame.
 pub(crate) fn detect_diff(
     removed: &[&IndexEntry],
     added: &[&IndexEntry],
     threshold: u8,
-    copy_sources: Option<&[&IndexEntry]>,
+    mode: Mode<'_>,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    let mode = Mode::Renames;
-    Ok(detect_with_work(removed, added, threshold, mode, copy_sources, read_blob)?.0)
+    Ok(detect_with_work(removed, added, threshold, mode, read_blob)?.0)
 }
 
 pub(crate) fn copies(
@@ -145,18 +166,25 @@ pub(crate) fn copies(
     threshold: u8,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(sources, added, threshold, Mode::Copies, None, read_blob)?.0)
+    Ok(detect_with_work(sources, added, threshold, Mode::Copies, read_blob)?.0)
+}
+
+/// Bytes removed from `old` plus bytes added in `new`, whatever their order.
+pub(crate) fn changed_bytes(old: &[u8], new: &[u8]) -> usize {
+    let (old, new) = (Signature::new(old), Signature::new(new));
+    let common = old.common_bytes(&new);
+    (old.size - common) + (new.counted - common)
 }
 
 pub(crate) fn rewrite_scores(old: &[u8], new: &[u8]) -> Option<(u8, u8)> {
-    if old.is_empty() || new.len() < 400 {
+    if old.is_empty() || old.len().max(new.len()) < 400 {
         return None;
     }
     let old = Signature::new(old);
     let new = Signature::new(new);
     let common = old.common_bytes(&new);
     let deleted = old.size - common;
-    let changed = deleted.saturating_add(new.size - common);
+    let changed = deleted.saturating_add(new.counted - common);
     let score = |value, total| (100 * value as u128 / total as u128).min(100) as u8;
     Some((
         score(changed, old.size.max(new.size)),
@@ -164,119 +192,167 @@ pub(crate) fn rewrite_scores(old: &[u8], new: &[u8]) -> Option<(u8, u8)> {
     ))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
+#[derive(Clone, Copy)]
+pub(crate) enum Mode<'a> {
     /// Pair each source once. Equal candidates keep path order.
     Plain,
     /// `diff` renames: pair each source once, with Git's candidate slots.
     Renames,
+    /// `diff -B` renames once a file was broken. A shared basename earns no
+    /// early match. This lists `removed` and every broken file, since those
+    /// that cannot be renamed still hold candidate slots.
+    Rewrites(&'a [&'a IndexEntry]),
+    /// `diff` renames when copies are also wanted, with every source.
+    WithCopies(&'a [&'a IndexEntry]),
     /// `diff` copies: sources are reusable, with Git's candidate slots.
     Copies,
+}
+
+/// Pair each destination, in path order, whose content some source has.
+/// Git prefers a source with the same basename and then the first by path.
+///
+/// `copy_sources` lists every source when copies are wanted. Any of them can
+/// then serve twice: being free and having the same basename count the same.
+/// A source that is not `removed` stays where it is, so it is never free.
+fn pair_exact(
+    removed: &[&IndexEntry],
+    added: &[&IndexEntry],
+    copy_sources: Option<&[&IndexEntry]>,
+) -> (BTreeSet<usize>, BTreeMap<Vec<u8>, Rename>) {
+    #[derive(Default)]
+    struct Twins {
+        first: usize,
+        /// Entries taken through the other queue are dropped at the front.
+        free: VecDeque<usize>,
+    }
+    let gone: BTreeMap<&[u8], usize> = removed
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (entry.path.as_slice(), index))
+        .collect();
+    let all = copy_sources.unwrap_or(removed);
+    let mut twins: BTreeMap<_, Twins> = BTreeMap::new();
+    for (index, entry) in all.iter().enumerate() {
+        let content = (entry.id, file_type(entry));
+        for key in [(content, None), (content, Some(basename(&entry.path)))] {
+            let twins = twins.entry(key).or_insert_with(|| Twins {
+                first: index,
+                ..Twins::default()
+            });
+            if gone.contains_key(entry.path.as_slice()) {
+                twins.free.push_back(index);
+            }
+        }
+    }
+    let mut taken = BTreeSet::new();
+    let mut used = BTreeSet::new();
+    let mut paired = BTreeMap::new();
+    for entry in added {
+        let content = (entry.id, file_type(entry));
+        let mut look = |name| {
+            let twins = twins.get_mut(&(content, name))?;
+            while twins
+                .free
+                .front()
+                .is_some_and(|index| taken.contains(index))
+            {
+                twins.free.pop_front();
+            }
+            Some((twins.first, twins.free.front().copied()))
+        };
+        let Some((first, free)) = look(None) else {
+            continue;
+        };
+        let source = match look(Some(basename(&entry.path))) {
+            Some((_, Some(both))) => both,
+            _ if copy_sources.is_none() => match free {
+                Some(free) => free,
+                None => continue,
+            },
+            Some((named, None)) => free.map_or(named, |free| free.min(named)),
+            None => free.unwrap_or(first),
+        };
+        taken.insert(source);
+        used.extend(gone.get(all[source].path.as_slice()));
+        paired.insert(
+            entry.path.clone(),
+            Rename {
+                from: all[source].path.clone(),
+                score: 100,
+            },
+        );
+    }
+    (used, paired)
 }
 
 fn detect_with_work(
     removed: &[&IndexEntry],
     added: &[&IndexEntry],
     threshold: u8,
-    mode: Mode,
-    copy_sources: Option<&[&IndexEntry]>,
+    mode: Mode<'_>,
     mut read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<(BTreeMap<Vec<u8>, Rename>, usize), Error> {
-    let reusable = mode == Mode::Copies;
-    let diff_limit = mode == Mode::Renames;
-    let slotted = mode != Mode::Plain;
-    let mut exact: BTreeMap<(ObjectId, u32), VecDeque<usize>> = BTreeMap::new();
-    let mut names: BTreeMap<_, VecDeque<usize>> = BTreeMap::new();
-    for (index, entry) in removed.iter().enumerate() {
-        let key = (entry.id, file_type(entry));
-        exact.entry(key).or_default().push_back(index);
-        names
-            .entry((key, basename(&entry.path)))
-            .or_default()
-            .push_back(index);
-    }
-    let mut used = BTreeSet::new();
-    let mut paired = BTreeMap::new();
-    // Give duplicate blobs a same-basename match before taking the first
-    // remaining source by pathname.
-    for same_name in [true, false] {
-        for entry in added {
-            if paired.contains_key(&entry.path) {
-                continue;
-            }
-            let key = (entry.id, file_type(entry));
-            let sources = if same_name {
-                names.get_mut(&(key, basename(&entry.path)))
-            } else {
-                exact.get_mut(&key)
-            };
-            if let Some(source) = sources.and_then(|queue| {
-                if reusable {
-                    return queue.front().copied();
-                }
-                while let Some(source) = queue.pop_front() {
-                    if used.insert(source) {
-                        return Some(source);
-                    }
-                }
-                None
-            }) {
-                paired.insert(
-                    entry.path.clone(),
-                    Rename {
-                        from: removed[source].path.clone(),
-                        score: 100,
-                    },
-                );
-            }
-        }
-    }
+    let reusable = matches!(mode, Mode::Copies);
+    let diff_limit = !matches!(mode, Mode::Plain | Mode::Copies);
+    let slotted = !matches!(mode, Mode::Plain);
+    let reused = match mode {
+        Mode::Copies => Some(removed),
+        Mode::WithCopies(all) => Some(all),
+        _ => None,
+    };
+    let (mut used, mut paired) = pair_exact(removed, added, reused);
     let mut work = 0;
     if threshold == 100 || used.len() == removed.len() || paired.len() == added.len() {
         return Ok((paired, work));
     }
-    // Beyond the default diff.renameLimit, retain exact moves and the
-    // unique-basename pass without building a repository-wide signature index.
-    if diff_limit
-        && (removed.len() - used.len()).saturating_mul(added.len() - paired.len()) > 1_000_000
-    {
+    // A name that is unique on both sides needs only half of the remaining
+    // similarity to pair, even when another file is closer.
+    if matches!(mode, Mode::Plain | Mode::Renames) {
         let mut old = BTreeMap::new();
         let mut new = BTreeMap::new();
         for (index, entry) in removed.iter().enumerate() {
             if !used.contains(&index) {
                 old.entry(basename(&entry.path))
-                    .and_modify(|e| *e = None)
-                    .or_insert(Some(*entry));
+                    .and_modify(|only| *only = None)
+                    .or_insert(Some(index));
             }
         }
         for entry in added {
             if !paired.contains_key(&entry.path) {
                 new.entry(basename(&entry.path))
-                    .and_modify(|e| *e = None)
+                    .and_modify(|only| *only = None)
                     .or_insert(Some(*entry));
             }
         }
+        let minimum = (u32::from(threshold) + 100) * (MAX_SCORE / 200);
         for (name, dest) in new {
-            let (Some(Some(source)), Some(dest)) = (old.get(name), dest) else {
+            let (Some(Some(index)), Some(dest)) = (old.get(name).copied(), dest) else {
                 continue;
             };
+            let source = removed[index];
             if file_type(source) != 0o100000 || file_type(dest) != 0o100000 {
                 continue;
             }
             let a = Signature::new(&read_blob(source)?);
             let b = Signature::new(&read_blob(dest)?);
             work += a.chunks.len() + b.chunks.len();
-            let score = a.similarity(&b);
-            if score >= 50 + threshold / 2 {
+            if a.score(&b, minimum) >= minimum {
+                used.insert(index);
                 paired.insert(
                     dest.path.clone(),
                     Rename {
                         from: source.path.clone(),
-                        score,
+                        score: a.similarity(&b),
                     },
                 );
             }
         }
+    }
+    // Beyond the default diff.renameLimit, stop there rather than build a
+    // repository-wide signature index.
+    if diff_limit
+        && (removed.len() - used.len()).saturating_mul(added.len() - paired.len()) > 1_000_000
+    {
         return Ok((paired, work));
     }
     let mut sources = BTreeMap::new();
@@ -298,8 +374,8 @@ fn detect_with_work(
     // Git offers a destination every source still in play, whatever its
     // type or size. An exact rename takes its source out of play only when
     // no copies are wanted. Each offer names its pairable source, if any.
-    let offered: Vec<(Option<usize>, &IndexEntry)> = match copy_sources {
-        Some(all) => {
+    let offered: Vec<(Option<usize>, &IndexEntry)> = match mode {
+        Mode::Rewrites(all) | Mode::WithCopies(all) => {
             let pairable: BTreeMap<_, _> = (0..removed.len())
                 .filter(|index| !used.contains(index))
                 .map(|index| (removed[index].path.as_slice(), index))
@@ -308,7 +384,7 @@ fn detect_with_work(
                 .map(|entry| (pairable.get(entry.path.as_slice()).copied(), *entry))
                 .collect()
         }
-        None => (0..removed.len())
+        _ => (0..removed.len())
             .filter(|index| !used.contains(index))
             .map(|index| (Some(index), removed[index]))
             .collect(),
@@ -319,6 +395,7 @@ fn detect_with_work(
             *twins.entry(source.id).or_default() += 1;
         }
     }
+    let crowded = offered.iter().any(|(pairable, _)| pairable.is_none());
     let mut unpairable: BTreeMap<usize, Signature> = BTreeMap::new();
     let replay = slotted && offered.len() > SLOTS && offered.len() <= SLOT_SOURCES;
     let minimum = u32::from(threshold) * (MAX_SCORE / 100);
@@ -330,12 +407,18 @@ fn detect_with_work(
         }
         let signature = Signature::new(&read_blob(entry)?);
         work += signature.chunks.len();
-        let mut votes = BTreeMap::new();
-        for seed in signature.seeds() {
-            if let Some(posting) = inverted.get(seed) {
-                work += posting.len();
-                for &source in posting {
-                    *votes.entry(source).or_insert(0_u8) += 1;
+        // Compare every source when there are few, as Git does. Seeds pick
+        // the likely ones among many.
+        let mut votes: BTreeMap<usize, u8> = BTreeMap::new();
+        if sources.len() <= CANDIDATES {
+            votes.extend(sources.keys().map(|&source| (source, 0)));
+        } else {
+            for seed in signature.seeds() {
+                if let Some(posting) = inverted.get(seed) {
+                    work += posting.len();
+                    for &source in posting {
+                        *votes.entry(source).or_default() += 1;
+                    }
                 }
             }
         }
@@ -376,14 +459,15 @@ fn detect_with_work(
         ranked.sort_unstable();
         // Distinct candidates fill the slots best first, so only equal ones
         // need the replay: two shortlisted sources that rank alike, or one
-        // whose blob another offered source shares.
+        // whose blob another offered source shares. A source that cannot
+        // pair can also take a slot from one that could.
         let tied = ranked
             .windows(2)
             .any(|pair| (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1))
             || ranked
                 .iter()
                 .any(|&(_, _, source)| twins.get(&removed[source].id).is_some_and(|&n| n > 1));
-        if replay && tied && slot_work > 0 {
+        if replay && (tied || crowded) && slot_work > 0 {
             // Once one replay does not fit, later destinations skip theirs
             // too, so the outcome never depends on what remains.
             let budget = slot_work;
@@ -490,7 +574,7 @@ mod tests {
                 &old.iter().collect::<Vec<_>>(),
                 &new.iter().collect::<Vec<_>>(),
                 50,
-                None,
+                Mode::Renames,
                 |entry| {
                     reads += 1;
                     Ok([
@@ -529,7 +613,6 @@ mod tests {
                 &added.iter().collect::<Vec<_>>(),
                 50,
                 Mode::Plain,
-                None,
                 |entry| {
                     Ok([
                         b"content shared by every candidate\n".as_slice(),
@@ -673,7 +756,7 @@ mod tests {
             .collect()
     }
 
-    fn tie_source(mode: Mode, scores: &[u32], extra: usize) -> Result<Option<Vec<u8>>, Error> {
+    fn tie_source(mode: Mode<'_>, scores: &[u32], extra: usize) -> Result<Option<Vec<u8>>, Error> {
         let removed = tie_entries(scores, extra)?;
         let mut added = tie_entries(&[100], 0)?;
         added[0].path = b"z/to.c".to_vec();
@@ -682,7 +765,6 @@ mod tests {
             &added.iter().collect::<Vec<_>>(),
             50,
             mode,
-            None,
             |entry| Ok(tie_blob(entry)),
         )?;
         Ok(pairs
@@ -712,8 +794,8 @@ mod tests {
         added[0].path = b"z/to.c".to_vec();
         let added = [&added[0]];
         let mut reads = 0;
-        let mut source = |copy_sources| -> Result<_, Error> {
-            let pairs = detect_diff(&removed, &added, 50, copy_sources, |entry| {
+        let mut source = |mode| -> Result<_, Error> {
+            let pairs = detect_diff(&removed, &added, 50, mode, |entry| {
                 reads += 1;
                 Ok(tie_blob(entry))
             })?;
@@ -721,11 +803,79 @@ mod tests {
                 .get(b"z/to.c".as_slice())
                 .map(|pair| pair.from.clone()))
         };
-        assert_eq!(source(None)?, Some(b"p0002/f.c".to_vec()));
-        assert_eq!(source(Some(&all))?, Some(b"p0004/f.c".to_vec()));
-        // Three blobs without copy sources, then those and the other three.
-        assert_eq!(reads, 9);
+        assert_eq!(source(Mode::Renames)?, Some(b"p0002/f.c".to_vec()));
+        for mode in [Mode::WithCopies(&all), Mode::Rewrites(&all)] {
+            assert_eq!(source(mode)?, Some(b"p0004/f.c".to_vec()));
+        }
+        // Three blobs for plain renames, then those and the other three.
+        assert_eq!(reads, 15);
         Ok(())
+    }
+
+    #[test]
+    fn closer_sources_that_cannot_pair_crowd_out_a_farther_one() -> Result<(), Error> {
+        let all = tie_entries(&[90, 95, 85, 60, 80], 0)?;
+        let all: Vec<_> = all.iter().collect();
+        let mut added = tie_entries(&[100], 0)?;
+        added[0].path = b"z/to.c".to_vec();
+        let pair = |mode| {
+            detect_diff(&[all[3]], &[&added[0]], 50, mode, |entry| {
+                Ok(tie_blob(entry))
+            })
+        };
+        assert_eq!(pair(Mode::Renames)?.len(), 1);
+        assert_eq!(pair(Mode::Rewrites(&all[1..]))?.len(), 1);
+        assert_eq!(pair(Mode::Rewrites(&all))?.len(), 0);
+        assert_eq!(pair(Mode::WithCopies(&all))?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_pairs_follow_destination_order_and_copies_reuse_sources() -> Result<(), Error> {
+        let entry = |path: &str| -> Result<_, Error> {
+            let mut entry = tie_entries(&[100], 0)?.remove(0);
+            entry.path = path.as_bytes().to_vec();
+            Ok(entry)
+        };
+        let from = |pairs: &BTreeMap<Vec<u8>, Rename>, path: &str| {
+            pairs
+                .get(path.as_bytes())
+                .map(|pair| String::from_utf8_lossy(&pair.from).into_owned())
+        };
+        let (kept, gone) = (entry("k/b")?, entry("m/c")?);
+        let added = [entry("n/a")?, entry("n/b")?, entry("n/c")?];
+        let added: Vec<_> = added.iter().collect();
+        let (used, pairs) = pair_exact(&[&gone], &added, None);
+        assert_eq!((used.len(), pairs.len()), (1, 1));
+        // The first destination takes it, whoever shares its basename.
+        assert_eq!(from(&pairs, "n/a").as_deref(), Some("m/c"));
+        let (used, pairs) = pair_exact(&[&gone], &added, Some(&[&kept, &gone]));
+        assert_eq!(used.len(), 1);
+        for (to, source) in [("n/a", "m/c"), ("n/b", "k/b"), ("n/c", "m/c")] {
+            assert_eq!(from(&pairs, to).as_deref(), Some(source), "{to}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn similarity_ignores_the_carriage_return_of_crlf_text_only() {
+        let lf = b"alpha\nbeta\ngamma\n".repeat(20);
+        let crlf = String::from_utf8_lossy(&lf)
+            .replace('\n', "\r\n")
+            .into_bytes();
+        // Nothing was lost or added, whichever side has the CRs. The CRs of
+        // the old side still count as removed, as in Git.
+        assert_eq!(changed_bytes(&lf, &crlf), 0);
+        assert_eq!(changed_bytes(&crlf, &lf), 60);
+        let binary = |text: &[u8]| [b"\0", text].concat();
+        assert_eq!(
+            changed_bytes(&binary(&lf), &binary(&crlf)),
+            binary(&lf).len() + binary(&crlf).len()
+        );
+        for length in [62, 63, 64, 65] {
+            let line = |end: &[u8]| [&vec![b'z'; length][..], end, b"tail\n"].concat();
+            assert_eq!(changed_bytes(&line(b"\n"), &line(b"\r\n")), 0, "{length}");
+        }
     }
 
     #[test]

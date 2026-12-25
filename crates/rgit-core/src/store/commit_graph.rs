@@ -901,37 +901,14 @@ fn murmur(path: &[u8], mut hash: u32) -> u32 {
     hash ^ (hash >> 16)
 }
 
-/// Offsets and header have already passed verify_bloom. An empty filter
-/// carries no information. V1 signed-byte hashing is portable for ASCII only.
-/// A row is marked set iff EVERY requested path misses the filter.
-fn bloom_misses_all(paths: &[&[u8]], index: &[u8], data: &[u8]) -> Result<BitSet, Error> {
-    let hashes = word(data, 4)?;
-    if hashes > 32 || (word(data, 0)? == 1 && paths.iter().any(|path| !path.is_ascii())) {
-        return Ok(BitSet::default());
-    }
-    let keys: Vec<(u32, u32)> = paths.iter().map(|path| bloom_hashes(path)).collect();
-    let count = index.len() / 4;
-    let mut misses = BitSet::with_bits(count);
-    let mut begin = 0usize;
-    for (row, offset) in index.as_chunks::<4>().0.iter().enumerate() {
-        let end = u32::from_be_bytes(*offset) as usize;
-        let filter = &data[12 + begin..12 + end];
-        begin = end;
-        if filter.is_empty() {
-            continue;
-        }
-        let bits = filter.len() * 8;
-        let all_miss = keys.iter().all(|&(start, step)| {
-            (0..hashes).any(|i| {
-                let bit = start.wrapping_add(i.wrapping_mul(step)) as usize % bits;
-                filter[bit / 8] & (1 << (bit % 8)) == 0
-            })
-        });
-        if all_miss {
-            misses.insert(row as u32);
-        }
-    }
-    Ok(misses)
+/// Whether a non-empty filter proves that its commit left the hashed path
+/// alone. V1 signed-byte hashing is portable for ASCII paths only.
+fn bloom_misses(filter: &[u8], hashes: u32, (start, step): (u32, u32)) -> bool {
+    let bits = filter.len() * 8;
+    (0..hashes).any(|i| {
+        let bit = start.wrapping_add(i.wrapping_mul(step)) as usize % bits;
+        filter[bit / 8] & (1 << (bit % 8)) == 0
+    })
 }
 
 fn verify_bloom(index: Option<&[u8]>, data: Option<&[u8]>, count: usize) -> Result<(), Error> {
@@ -1304,6 +1281,9 @@ mod tests {
                     let eager = judge(WalkGraph::load(&objects, hash), false);
                     let deferred = judge(WalkGraph::load_deferred(&objects, hash), true);
                     assert_eq!(eager, deferred, "{hash:?} split={split:?} {label}");
+                    let paths = [b"file".as_slice()];
+                    let limited = WalkGraph::load_deferred_for_paths(&objects, hash, &paths);
+                    assert_eq!(eager, judge(limited, true), "{hash:?} paths {label}");
                     let ok = matches!(eager, Verdict::Accepted(_));
                     (eager, ok)
                 };

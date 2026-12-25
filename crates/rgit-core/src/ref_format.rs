@@ -6,16 +6,17 @@
 //! selects, filters and sorts references; and rendering evaluates each atom
 //! against one reference. Callers own presentation of the returned rows.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::{
     BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
     date_format::Date,
-    inspection::{InspectionObjects, object_link},
+    inspection::{IdMap, InspectionObjects, object_link},
     log_show::{Commit, Person, commit_subject, split_message},
     rev_list::QueryWalk,
-    store::{config::Config, glob::wild},
+    store::{config::Config, glob::wild, refs::Listed},
     trailers,
 };
 
@@ -829,11 +830,11 @@ pub struct RefQuery<'a> {
     pub config_overrides: &'a [std::ffi::OsString],
 }
 
-struct Candidate {
+struct Candidate<'a> {
     peeled: Option<ObjectId>,
-    name: Vec<u8>,
+    name: Cow<'a, [u8]>,
     /// Text substituted for every name atom (the detached HEAD row).
-    label: Option<Vec<u8>>,
+    label: Option<Box<[u8]>>,
     id: ObjectId,
 }
 
@@ -842,17 +843,42 @@ struct Loaded {
     data: Vec<u8>,
 }
 
+/// Formatted references in listing order, in one buffer.
+#[derive(Default)]
+pub struct RefRows {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl RefRows {
+    /// Every row, each followed by a newline.
+    pub fn as_lines(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The rows without their line terminators.
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let row = &self.bytes[start..end - 1];
+            start = end;
+            row
+        })
+    }
+}
+
 /// Per-listing state reused across rows.
 struct Context<'r> {
     repo: &'r Repository,
     objects: InspectionObjects,
-    headers: HashMap<ObjectId, (ObjectKind, u64)>,
-    peels: HashMap<ObjectId, ObjectId>,
-    names: BTreeSet<Vec<u8>>,
+    headers: IdMap<(ObjectKind, u64)>,
+    peels: IdMap<ObjectId>,
+    /// Every listed name in order, for shortening.
+    names: Vec<Cow<'r, [u8]>>,
     strict: bool,
     head: Option<Vec<u8>>,
     symrefs: BTreeMap<Vec<u8>, Vec<u8>>,
-    refs: Option<crate::store::refs::RefView<'r>>,
+    refs: Option<&'r crate::store::refs::RefView<'r>>,
     abbreviations: Option<crate::log_show::Abbreviations>,
     trailer_config: trailers::Config,
     ahead_behind: HashMap<(ObjectId, ObjectId), (usize, usize)>,
@@ -876,7 +902,11 @@ const SHORTEN_RULES: [(&[u8], &[u8]); 6] = [
 /// Shorten `full` to the shortest unambiguous name among `names`, as
 /// `refname:short` presents it. In strict mode every other rule must fail.
 pub fn shorten(full: &[u8], names: &BTreeSet<Vec<u8>>, strict: bool) -> Vec<u8> {
-    let exists = |candidate: &[u8]| candidate == b"HEAD" || names.contains(candidate);
+    shorten_among(full, |name| names.contains(name), strict)
+}
+
+fn shorten_among(full: &[u8], listed: impl Fn(&[u8]) -> bool, strict: bool) -> Vec<u8> {
+    let mut candidate = Vec::with_capacity(full.len() + b"refs/remotes//HEAD".len());
     for i in (1..SHORTEN_RULES.len()).rev() {
         let (prefix, suffix) = SHORTEN_RULES[i];
         let Some(short) = full
@@ -891,7 +921,11 @@ pub fn shorten(full: &[u8], names: &BTreeSet<Vec<u8>>, strict: bool) -> Vec<u8> 
         let limit = if strict { SHORTEN_RULES.len() } else { i };
         let ambiguous = (0..limit).filter(|&j| j != i).any(|j| {
             let (prefix, suffix) = SHORTEN_RULES[j];
-            exists(&[prefix, short, suffix].concat())
+            candidate.clear();
+            candidate.extend_from_slice(prefix);
+            candidate.extend_from_slice(short);
+            candidate.extend_from_slice(suffix);
+            candidate == b"HEAD" || listed(&candidate)
         });
         if !ambiguous {
             return short.to_vec();
@@ -984,56 +1018,65 @@ fn header<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
         .find_map(|line| line.strip_prefix(key)?.strip_prefix(b" "))
 }
 
-/// Natural ordering that compares runs of ASCII digits by value.
+/// The order of `strverscmp(3)`. Digits compare as numbers, except that a
+/// run which starts with a zero compares as a fraction: 000, 00, 01, 010,
+/// 09, 0, 1, 9, 10.
 pub fn version_compare(left: &[u8], right: &[u8]) -> Ordering {
-    let (mut i, mut j) = (0, 0);
-    while i < left.len() && j < right.len() {
-        if left[i].is_ascii_digit() && right[j].is_ascii_digit() {
-            let start_i = i;
-            while i < left.len() && left[i].is_ascii_digit() {
-                i += 1;
-            }
-            let start_j = j;
-            while j < right.len() && right[j].is_ascii_digit() {
-                j += 1;
-            }
-            let a = left[start_i..i].trim_ascii_start();
-            let b = right[start_j..j].trim_ascii_start();
-            let a = &a[a.iter().position(|&d| d != b'0').unwrap_or(a.len())..];
-            let b = &b[b.iter().position(|&d| d != b'0').unwrap_or(b.len())..];
-            let order = a.len().cmp(&b.len()).then_with(|| a.cmp(b));
-            if order != Ordering::Equal {
-                return order;
-            }
-        } else {
-            let order = left[i].cmp(&right[j]);
-            if order != Ordering::Equal {
-                return order;
-            }
-            i += 1;
-            j += 1;
-        }
+    let same = left.iter().zip(right).take_while(|(a, b)| a == b).count();
+    let run = |text: &[u8]| {
+        text[same..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count()
+    };
+    let (a, b) = (run(left), run(right));
+    let bytes = left.get(same).cmp(&right.get(same));
+    // The digits just before the difference belong to both runs.
+    let before = left[..same]
+        .iter()
+        .rposition(|byte| !byte.is_ascii_digit())
+        .map_or(0, |at| at + 1);
+    let shared = &left[before..same];
+    if a == 0 && b == 0 || (shared.is_empty() && (a == 0 || b == 0)) {
+        return bytes;
     }
-    (left.len() - i).cmp(&(right.len() - j))
+    if shared.first() == Some(&b'0') {
+        if (a == 0) != (b == 0) && shared.iter().all(|&byte| byte == b'0') {
+            // One more digit after nothing but zeros is a smaller fraction.
+            return b.cmp(&a);
+        }
+        return if a == 0 || b == 0 { a.cmp(&b) } else { bytes };
+    }
+    if shared.is_empty() && (left[same] == b'0' || right[same] == b'0') {
+        return bytes;
+    }
+    a.cmp(&b).then(bytes)
 }
 
 /// Matches a reference against a `for-each-ref` pattern: an exact name,
 /// a prefix ending at a component boundary, or a glob.
+/// A pattern names a directory of refs in its exact case, even if `fold` lets
+/// whole names match in any case.
 fn matches_full(pattern: &[u8], name: &[u8], fold: bool) -> bool {
-    let (pattern, name) = if fold {
-        (pattern.to_ascii_lowercase(), name.to_ascii_lowercase())
-    } else {
-        (pattern.to_vec(), name.to_vec())
-    };
     name == pattern
+        || fold && name.eq_ignore_ascii_case(pattern)
         || name
-            .strip_prefix(pattern.as_slice())
+            .strip_prefix(pattern)
             .is_some_and(|suffix| suffix.starts_with(b"/") || pattern.ends_with(b"/"))
-        || wild(&pattern, &name, false, true)
+        || (literal_prefix(pattern).len() < pattern.len() && wild(pattern, name, fold, true))
 }
 
-struct Row {
-    candidate: Candidate,
+/// The part of a pattern before its first wildcard or escape. Every name it
+/// matches starts with these bytes.
+fn literal_prefix(pattern: &[u8]) -> &[u8] {
+    let end = pattern
+        .iter()
+        .position(|byte| matches!(byte, b'*' | b'?' | b'[' | b'\\'));
+    &pattern[..end.unwrap_or(pattern.len())]
+}
+
+struct Row<'a> {
+    candidate: Candidate<'a>,
     keys: Vec<(Vec<u8>, Option<i128>)>,
 }
 
@@ -1048,7 +1091,7 @@ impl Repository {
     ) -> Result<Vec<u8>, Error> {
         let candidate = Candidate {
             peeled: None,
-            name: name.to_vec(),
+            name: Cow::Borrowed(name),
             label: None,
             id: object.id,
         };
@@ -1061,11 +1104,11 @@ impl Repository {
             peeled: None,
         };
         let mut context = Context {
-            headers: HashMap::from([(candidate.id, header)]),
-            peels: HashMap::new(),
+            headers: IdMap::from_iter([(candidate.id, header)]),
+            peels: IdMap::default(),
             repo: self,
             objects: InspectionObjects::new(self, &self.common_anchor()?)?,
-            names: BTreeSet::new(),
+            names: Vec::new(),
             strict: true,
             head: None,
             symrefs: BTreeMap::new(),
@@ -1084,11 +1127,11 @@ impl Repository {
         Ok(output)
     }
 
-    fn ref_candidates(
+    fn ref_candidates<'r>(
         &self,
         query: &RefQuery<'_>,
-        references: Vec<crate::store::refs::Reference>,
-    ) -> Result<Vec<Candidate>, Error> {
+        references: Vec<Listed<'r>>,
+    ) -> Result<Vec<Candidate<'r>>, Error> {
         let mut budget = crate::store::glob::budget();
         let mut charge = |name: &[u8], pattern: &[u8]| {
             budget = budget
@@ -1108,8 +1151,8 @@ impl Repository {
             if matched {
                 result.push(Candidate {
                     peeled: None,
-                    name: b"HEAD".to_vec(),
-                    label: Some(self.detached_branch_label(head.into())?),
+                    name: Cow::Borrowed(b"HEAD"),
+                    label: Some(self.detached_branch_label(head.into())?.into()),
                     id: head.into(),
                 });
             }
@@ -1118,7 +1161,7 @@ impl Repository {
             let name = &reference.name;
             if query
                 .start_after
-                .is_some_and(|after| name.as_slice() <= after)
+                .is_some_and(|after| name.as_ref() <= after)
             {
                 continue;
             }
@@ -1198,7 +1241,8 @@ impl Repository {
     /// Select, filter, sort and render references. Each returned row is the
     /// formatted text without a line terminator.
     pub fn ref_rows(&self, query: &RefQuery<'_>) -> Result<Vec<Vec<u8>>, Error> {
-        self.ref_rows_with_warnings(query, &mut Vec::new())
+        let rows = self.ref_rows_with_warnings(query, &mut Vec::new())?;
+        Ok(rows.iter().map(<[u8]>::to_vec).collect())
     }
 
     /// List readable names even when a loose sibling is malformed. Retain
@@ -1207,14 +1251,41 @@ impl Repository {
         &self,
         query: &RefQuery<'_>,
         warnings: &mut Vec<RefWarning>,
-    ) -> Result<Vec<Vec<u8>>, Error> {
-        use crate::store::{Error as StoreError, refs::RefDefect};
-        let refs = crate::store::refs::RefView::open(&self.inner)?;
+    ) -> Result<RefRows, Error> {
+        use crate::store::{
+            Error as StoreError,
+            refs::{RefDefect, RefView},
+        };
+        // Only shortening needs all names, and only tracking needs the
+        // original ref snapshot while rendering.
+        let uses = |needs: fn(&Field) -> bool| {
+            query.sort.iter().any(|key| needs(&key.atom.field))
+                || query.format.nodes.iter().any(|node| node.uses(needs))
+        };
+        let tracking = uses(|f| matches!(f, Field::Upstream(_) | Field::Push(_)));
+        let shortens = uses(|f| {
+            matches!(
+                f,
+                Field::RefName(Name::Short)
+                    | Field::Symref(Name::Short)
+                    | Field::Upstream(Tracking::Name(Name::Short))
+                    | Field::Push(Tracking::Name(Name::Short))
+            )
+        });
+        // Patterns bound the names worth reading. Git also reports damaged
+        // references only below them.
+        let prefixes = (matches!(query.source, RefSource::All)
+            && !query.patterns.is_empty()
+            && !query.ignore_case
+            && !shortens)
+            .then(|| {
+                let literal = |pattern: &Vec<u8>| literal_prefix(pattern).to_vec();
+                query.patterns.iter().map(literal).collect()
+            });
+        let refs = RefView::open_for(&self.inner, prefixes)?;
         let mut symrefs = BTreeMap::new();
         let references = if matches!(query.source, RefSource::All) {
-            let (refs, defects) =
-                self.inner
-                    .list_references(query.include_root, &mut symrefs, &refs)?;
+            let (listed, defects) = refs.list(query.include_root, &mut symrefs)?;
             for (name, defect) in defects {
                 match defect {
                     RefDefect::BadName => warnings.push(RefWarning::BadName(name)),
@@ -1227,38 +1298,27 @@ impl Repository {
                     RefDefect::BadContent(error) => return Err(error.into()),
                 }
             }
-            refs
+            listed
         } else {
-            self.inner.listed_references()?
-        };
-        // Only shortening needs all names, and only tracking needs the
-        // original ref snapshot while rendering. Avoid retaining two copies
-        // of every packed ref alongside the metadata cache in plain listings.
-        let uses = |needs: fn(&Field) -> bool| {
-            query.sort.iter().any(|key| needs(&key.atom.field))
-                || query.format.nodes.iter().any(|node| node.uses(needs))
-        };
-        let tracking = uses(|f| matches!(f, Field::Upstream(_) | Field::Push(_)));
-        let names = if uses(|f| {
-            matches!(
-                f,
-                Field::RefName(Name::Short)
-                    | Field::Symref(Name::Short)
-                    | Field::Upstream(Tracking::Name(Name::Short))
-                    | Field::Push(Tracking::Name(Name::Short))
-            )
-        }) {
-            references
-                .iter()
-                .map(|reference| reference.name.clone())
+            self.inner
+                .listed_references()?
+                .into_iter()
+                .map(|reference| Listed {
+                    name: Cow::Owned(reference.name),
+                    oid: reference.oid,
+                    peeled: reference.peeled,
+                })
                 .collect()
+        };
+        let names = if shortens {
+            references.iter().map(|row| row.name.clone()).collect()
         } else {
-            BTreeSet::new()
+            Vec::new()
         };
         let mut candidates = self.ref_candidates(query, references)?;
         let common = self.common_anchor()?;
         let mut objects = InspectionObjects::new(self, &common)?;
-        let mut headers = HashMap::new();
+        let mut headers = IdMap::default();
         let hash = self.object_hash();
 
         if !query.points_at.is_empty() {
@@ -1398,7 +1458,7 @@ impl Repository {
         // Keep the same packed-refs or reftable snapshot for every
         // tracking atom, including sort keys and rendered rows.
         if !matches!(query.source, RefSource::All) {
-            symrefs = refs.symbolic_targets(candidates.iter().map(|c| c.name.as_slice()))?;
+            symrefs = refs.symbolic_targets(candidates.iter().map(|c| c.name.as_ref()))?;
         }
         // Git names the end of a symbolic chain, for a listed reference
         // and for the current branch alike.
@@ -1412,14 +1472,14 @@ impl Repository {
             .map(|branch| refs.referent(&branch));
         let mut context = Context {
             headers,
-            peels: HashMap::new(),
+            peels: IdMap::default(),
             repo: self,
             objects,
             names,
             strict,
             head,
             symrefs,
-            refs: tracking.then_some(refs),
+            refs: tracking.then_some(&refs),
             abbreviations: None,
             trailer_config,
             ahead_behind: HashMap::new(),
@@ -1432,9 +1492,22 @@ impl Repository {
 
         // The comparator already uses the full reference name as its
         // final tie-breaker. Avoid a duplicate key allocation per row.
-        let sort = query.sort;
-        let mut rows = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
+        // Ascending full names sort by the name itself, so they need no
+        // stored key either.
+        let by_name = |key: &SortKey| {
+            !key.version && !key.atom.deref && matches!(key.atom.field, Field::RefName(Name::Full))
+        };
+        let sort = match query.sort {
+            [key] if by_name(key) && !key.descending => &[],
+            sort => sort,
+        };
+        let keyed = if sort.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut candidates)
+        };
+        let mut rows = Vec::with_capacity(keyed.len());
+        for candidate in keyed {
             let mut loaded = RowObjects::default();
             let mut keys = Vec::with_capacity(sort.len());
             for key in sort {
@@ -1456,13 +1529,15 @@ impl Repository {
                 left.cmp(right)
             }
         };
-        rows.sort_by(|left, right| {
-            // A detached HEAD row always leads a branch listing.
-            let head = right
-                .candidate
-                .label
-                .is_some()
-                .cmp(&left.candidate.label.is_some());
+        // A detached HEAD row always leads a branch listing.
+        let compare_head = |left: &Candidate<'_>, right: &Candidate<'_>| {
+            right.label.is_some().cmp(&left.label.is_some())
+        };
+        let compare_name = |left: &Candidate<'_>, right: &Candidate<'_>| {
+            compare_text(&left.name, &right.name).then_with(|| left.name.cmp(&right.name))
+        };
+        rows.sort_by(|left: &Row<'_>, right: &Row<'_>| {
+            let head = compare_head(&left.candidate, &right.candidate);
             if head != Ordering::Equal {
                 return head;
             }
@@ -1483,14 +1558,20 @@ impl Repository {
                     };
                 }
             }
-            compare_text(&left.candidate.name, &right.candidate.name)
-                .then_with(|| left.candidate.name.cmp(&right.candidate.name))
+            compare_name(&left.candidate, &right.candidate)
         });
+        if sort.is_empty() {
+            candidates.sort_by(|left, right| {
+                compare_head(left, right).then_with(|| compare_name(left, right))
+            });
+        } else {
+            candidates = rows.into_iter().map(|row| row.candidate).collect();
+        }
         let limit = query.count.filter(|&n| n != 0).unwrap_or(usize::MAX);
         // Batch unconditional metadata in OID order so neighboring lookups
         // reuse positional index pages. Never look past --count or speculate
         // on conditional atoms.
-        if rows.len().min(limit) >= 1024
+        if candidates.len().min(limit) >= 1024
             && query.format.nodes.iter().any(|node| {
                 matches!(
                     node,
@@ -1501,11 +1582,7 @@ impl Repository {
                 )
             })
         {
-            let mut ids: Vec<_> = rows
-                .iter()
-                .take(limit)
-                .map(|row| row.candidate.id)
-                .collect();
+            let mut ids: Vec<_> = candidates.iter().take(limit).map(|row| row.id).collect();
             ids.sort_unstable();
             ids.dedup();
             context
@@ -1514,35 +1591,16 @@ impl Repository {
             ids.retain(|id| !context.headers.contains_key(id));
             context.objects.batch_headers(&ids, &mut context.headers)?;
         }
-        let plain = query.quote.is_none()
-            && matches!(query.source, RefSource::All)
-            && matches!(query.format.nodes.as_slice(), [
-                Node::Atom(Atom { deref: false, field: Field::ObjectName(Abbrev::Full) }),
-                Node::Literal(space),
-                Node::Atom(Atom { deref: false, field: Field::ObjectType }),
-                Node::Literal(tab),
-                Node::Atom(Atom { deref: false, field: Field::RefName(Name::Full) }),
-            ] if space == b" " && tab == b"\t");
-        let mut output = Vec::with_capacity(rows.len().min(limit));
-        for row in rows.into_iter().take(limit) {
-            if plain {
-                let id = row.candidate.id;
-                let mut line =
-                    Vec::with_capacity(id.as_bytes().len() * 2 + 8 + row.candidate.name.len());
-                for &byte in id.as_bytes() {
-                    line.extend_from_slice(&rgit_kernel::oid::hex_byte(byte));
-                }
-                line.push(b' ');
-                line.extend_from_slice(context.metadata(id)?.0.as_str().as_bytes());
-                line.push(b'\t');
-                line.extend_from_slice(&row.candidate.name);
-                output.push(line);
-                continue;
-            }
+        let count = candidates.len().min(limit);
+        let mut output = RefRows {
+            bytes: Vec::with_capacity(count.saturating_mul(96)),
+            ends: Vec::with_capacity(count),
+        };
+        let mut value = Vec::new();
+        for candidate in candidates.iter().take(limit) {
             let mut loaded = RowObjects::default();
-            let mut line = Vec::new();
+            let line = &mut output.bytes;
             if let Some(quote) = query.quote {
-                let mut value = Vec::new();
                 for node in &query.format.nodes {
                     if let Node::Literal(bytes) = node {
                         line.extend_from_slice(bytes);
@@ -1550,17 +1608,18 @@ impl Repository {
                         value.clear();
                         context.render(
                             std::slice::from_ref(node),
-                            &row.candidate,
+                            candidate,
                             &mut loaded,
                             &mut value,
                         )?;
-                        quote.append(&value, &mut line);
+                        quote.append(&value, line);
                     }
                 }
             } else {
-                context.render(&query.format.nodes, &row.candidate, &mut loaded, &mut line)?;
+                context.render(&query.format.nodes, candidate, &mut loaded, line)?;
             }
-            output.push(line);
+            line.push(b'\n');
+            output.ends.push(line.len());
         }
         Ok(output)
     }
@@ -1583,7 +1642,7 @@ struct RowObjects {
 
 fn cached_header(
     objects: &mut InspectionObjects,
-    headers: &mut HashMap<ObjectId, (ObjectKind, u64)>,
+    headers: &mut IdMap<(ObjectKind, u64)>,
     id: ObjectId,
 ) -> Result<(ObjectKind, u64), Error> {
     use std::collections::hash_map::Entry;
@@ -1600,7 +1659,7 @@ impl Context<'_> {
 
     fn peeled_id(
         &mut self,
-        candidate: &Candidate,
+        candidate: &Candidate<'_>,
         row: &mut RowObjects,
     ) -> Result<Option<ObjectId>, Error> {
         if let Some(&id) = self.peels.get(&candidate.id) {
@@ -1630,7 +1689,7 @@ impl Context<'_> {
 
     fn direct<'a>(
         &mut self,
-        candidate: &Candidate,
+        candidate: &Candidate<'_>,
         row: &'a mut RowObjects,
     ) -> Result<&'a Loaded, Error> {
         if row.direct.is_none() {
@@ -1645,7 +1704,7 @@ impl Context<'_> {
 
     fn peeled<'a>(
         &mut self,
-        candidate: &Candidate,
+        candidate: &Candidate<'_>,
         row: &'a mut RowObjects,
     ) -> Result<Option<(&'a Loaded, ObjectId)>, Error> {
         if row.peeled.is_none() {
@@ -1664,7 +1723,12 @@ impl Context<'_> {
     }
 
     fn short_name(&self, full: &[u8]) -> Vec<u8> {
-        shorten(full, &self.names, self.strict)
+        let listed = |name: &[u8]| {
+            self.names
+                .binary_search_by(|listed| listed.as_ref().cmp(name))
+                .is_ok()
+        };
+        shorten_among(full, listed, self.strict)
     }
 
     fn name(&self, full: &[u8], style: Name) -> Vec<u8> {
@@ -1790,7 +1854,7 @@ impl Context<'_> {
 
     fn track(
         &mut self,
-        candidate: &Candidate,
+        candidate: &Candidate<'_>,
         tracking: &[u8],
         style: Tracking,
     ) -> Result<Vec<u8>, Error> {
@@ -1844,7 +1908,7 @@ impl Context<'_> {
 
     fn tracking_value(
         &mut self,
-        candidate: &Candidate,
+        candidate: &Candidate<'_>,
         style: Tracking,
         push: bool,
     ) -> Result<Vec<u8>, Error> {
@@ -1890,7 +1954,7 @@ impl Context<'_> {
     fn value(
         &mut self,
         atom: &Atom,
-        candidate: &Candidate,
+        candidate: &Candidate<'_>,
         row: &mut RowObjects,
     ) -> Result<Vec<u8>, Error> {
         match &atom.field {
@@ -1926,7 +1990,7 @@ impl Context<'_> {
             }
             Field::RefName(style) => {
                 let mut value = match &candidate.label {
-                    Some(label) => label.clone(),
+                    Some(label) => label.to_vec(),
                     None => self.name(&candidate.name, *style),
                 };
                 if atom.deref {
@@ -1935,7 +1999,7 @@ impl Context<'_> {
                 return Ok(value);
             }
             Field::Symref(style) => {
-                return Ok(match self.symrefs.get(&candidate.name) {
+                return Ok(match self.symrefs.get(candidate.name.as_ref()) {
                     Some(target) if candidate.label.is_none() => {
                         let target = target.clone();
                         self.name(&target, *style)
@@ -1961,7 +2025,7 @@ impl Context<'_> {
                 return Ok(self
                     .worktrees
                     .as_ref()
-                    .and_then(|paths| paths.get(&candidate.name))
+                    .and_then(|paths| paths.get(candidate.name.as_ref()))
                     .cloned()
                     .unwrap_or_default());
             }
@@ -1991,7 +2055,7 @@ impl Context<'_> {
             }
             Field::Head => {
                 let current = candidate.label.is_some()
-                    || self.head.as_deref() == Some(candidate.name.as_slice());
+                    || self.head.as_deref() == Some(candidate.name.as_ref());
                 return Ok(if current { b"*" } else { b" " }.to_vec());
             }
             Field::Describe(options) => {
@@ -2200,7 +2264,7 @@ impl Context<'_> {
     fn number(
         &mut self,
         atom: &Atom,
-        candidate: &Candidate,
+        candidate: &Candidate<'_>,
         row: &mut RowObjects,
         value: &[u8],
     ) -> Result<i128, Error> {
@@ -2230,17 +2294,39 @@ impl Context<'_> {
     fn render(
         &mut self,
         nodes: &[Node],
-        candidate: &Candidate,
+        candidate: &Candidate<'_>,
         row: &mut RowObjects,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
         for node in nodes {
             match node {
                 Node::Literal(bytes) => out.extend_from_slice(bytes),
-                Node::Atom(atom) => {
-                    let value = self.value(atom, candidate, row)?;
-                    out.extend_from_slice(&value);
-                }
+                Node::Atom(atom) => match atom {
+                    // The default listing needs no intermediate values.
+                    Atom {
+                        deref: false,
+                        field: Field::ObjectName(Abbrev::Full),
+                    } => {
+                        for &byte in candidate.id.as_bytes() {
+                            out.extend_from_slice(&rgit_kernel::oid::hex_byte(byte));
+                        }
+                    }
+                    Atom {
+                        deref: false,
+                        field: Field::RefName(Name::Full),
+                    } if candidate.label.is_none() => out.extend_from_slice(&candidate.name),
+                    Atom {
+                        deref: false,
+                        field: Field::ObjectType,
+                    } if row.direct.is_none() => {
+                        let (kind, _) = self.metadata(candidate.id)?;
+                        out.extend_from_slice(kind.as_str().as_bytes());
+                    }
+                    _ => {
+                        let value = self.value(atom, candidate, row)?;
+                        out.extend_from_slice(&value);
+                    }
+                },
                 Node::If {
                     condition,
                     test,
@@ -2574,7 +2660,7 @@ mod tests {
     #[test]
     fn version_order_compares_numbers_by_value() {
         assert_eq!(version_compare(b"v1.10", b"v1.9"), Ordering::Greater);
-        assert_eq!(version_compare(b"v1.009", b"v1.9"), Ordering::Equal);
+        assert_eq!(version_compare(b"v1.009", b"v1.9"), Ordering::Less);
         assert_eq!(version_compare(b"v2", b"v10"), Ordering::Less);
         assert_eq!(version_compare(b"a", b"ab"), Ordering::Less);
     }

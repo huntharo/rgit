@@ -9798,22 +9798,22 @@
       "rust_symbol": "crates/rgit-core/src/store/pack.rs::indexed_incremental_pack_bounds_scattered_reads"
     },
     "REQ-PERF-912": {
-      "statement": "Large sorted packed reference files retain all ten thousand SHA-1 or SHA-256 names without serial replay on the calling thread.",
+      "statement": "Large packed reference files retain all ten thousand SHA-1 or SHA-256 names in one row table.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/src/store/refs.rs::packed_runs_keep_peels_and_reject_cross_run_duplicates"
+      "rust_symbol": "crates/rgit-core/src/store/refs/packed.rs::large_files_keep_peels_and_reject_duplicates"
     },
     "REQ-PERF-913": {
-      "statement": "CRLF peeled IDs stay attached across packed reference run boundaries.",
+      "statement": "CRLF peeled IDs stay attached to the packed reference above them.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/src/store/refs.rs::packed_runs_keep_peels_and_reject_cross_run_duplicates"
+      "rust_symbol": "crates/rgit-core/src/store/refs/packed.rs::large_files_keep_peels_and_reject_duplicates"
     },
     "REQ-PERF-914": {
-      "statement": "Duplicate names across packed reference runs are rejected with the serial error.",
+      "statement": "Duplicate packed reference names are rejected even far apart in the file.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/src/store/refs.rs::packed_runs_keep_peels_and_reject_cross_run_duplicates"
+      "rust_symbol": "crates/rgit-core/src/store/refs/packed.rs::large_files_keep_peels_and_reject_duplicates"
     },
     "REQ-PERF-934": {
       "statement": "SHA-1 and SHA-256 graphs with corrected dates check both generation recurrences in one file-order pass and reject a cycle even with a valid checksum.",

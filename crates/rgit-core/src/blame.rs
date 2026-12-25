@@ -1,10 +1,13 @@
 //! Attribute lines by carrying matching spans back through their commit parents.
 
 use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
     ops::{Range, RangeInclusive},
-    sync::Arc,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    },
 };
 
 use rgit_kernel::tree::TreeMode;
@@ -13,8 +16,8 @@ use similar::DiffOp;
 use crate::{
     BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
     diff::WorktreeRead,
-    diff_options::{DiffAlgorithm, alignment::align_text},
-    inspection::{InspectionObjects, decode_tree, store_corrupt, validate_path},
+    diff_options::{DiffAlgorithm, alignment::align_ids},
+    inspection::{IdMap, InspectionObjects, decode_tree, store_corrupt, validate_path},
     log_show::Commit,
     store::commit_graph::{BitSet, WalkGraph},
 };
@@ -86,11 +89,15 @@ pub const DEFAULT_COPY_SCORE: usize = 40;
 
 const IGNORED: u8 = 1;
 const UNBLAMABLE: u8 = 2;
-const MAX_COPY_SOURCES: usize = 4096;
+const MAX_COPY_SOURCES: usize = 262_144;
 const BLOCK_WORK_LIMIT: usize = 64_000_000;
 /// Readers resolving one look-ahead batch of tree paths.
 #[cfg(unix)]
 const BATCH_WORKERS: usize = 4;
+/// Root trees in one look-ahead batch. Batches double up to this size, so a
+/// walk that ends early has read at most a constant factor too much.
+#[cfg(unix)]
+const MAX_BATCH: usize = 16 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Source {
@@ -101,64 +108,283 @@ struct Source {
 struct Revision {
     tree: ObjectId,
     parents: Vec<ObjectId>,
+    time: i64,
     graph_pos: Option<u32>,
     data: Option<Vec<u8>>,
 }
 
+/// One version of a blamed file, split into lines with interned keys.
 struct File {
     id: ObjectId,
     data: Vec<u8>,
-    lines: Vec<Range<usize>>,
+    /// Where each line starts, followed by the length of `data`.
+    starts: Vec<u32>,
+    /// Equal keys mean equal lines, across every version in one blame.
+    keys: Vec<u32>,
+    live: Arc<AtomicUsize>,
 }
 
 impl File {
-    fn new(id: ObjectId, data: Vec<u8>) -> Result<Self, Error> {
-        if data.contains(&0) {
-            return Err(Error::UnsupportedCapability("blaming binary content"));
-        }
-        let mut start = 0;
-        let mut lines = Vec::new();
-        for line in data.split_inclusive(|&b| b == b'\n') {
-            let end = start + line.len();
-            lines.push(start..end);
-            start = end;
-        }
-        if lines.len() > 1_000_000 {
-            return Err(store_corrupt("Blame line count limit exceeded"));
-        }
-        Ok(Self { id, data, lines })
+    fn len(&self) -> usize {
+        self.keys.len()
     }
 
     fn line(&self, i: usize) -> &[u8] {
-        &self.data[self.lines[i].clone()]
+        &self.data[self.starts[i] as usize..self.starts[i + 1] as usize]
     }
 
-    fn keys(&self, whitespace: bool) -> Vec<Cow<'_, [u8]>> {
-        (0..self.lines.len())
-            .map(|i| line_key(self.line(i), whitespace))
-            .collect()
+    fn lines(&self, count: usize) -> Vec<&[u8]> {
+        (0..count).map(|i| self.line(i)).collect()
     }
 }
 
-fn line_key(line: &[u8], whitespace: bool) -> Cow<'_, [u8]> {
-    if whitespace {
-        Cow::Owned(
-            line.iter()
+impl Drop for File {
+    fn drop(&mut self) {
+        self.live.fetch_sub(self.data.len(), Relaxed);
+    }
+}
+
+/// Interns lines so that comparing two versions compares integers.
+#[derive(Default)]
+struct LineKeys {
+    whitespace: bool,
+    ids: HashMap<Vec<u8>, u32>,
+    /// Zeroed between alignments, with one slot for each key.
+    counts: Vec<[u32; 2]>,
+    /// Bytes held by the versions that are still in memory.
+    live: Arc<AtomicUsize>,
+}
+
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    const BLOCK: usize = 64;
+    let (a_blocks, b_blocks) = (a.as_chunks::<BLOCK>().0, b.as_chunks::<BLOCK>().0);
+    let blocks = a_blocks
+        .iter()
+        .zip(b_blocks)
+        .take_while(|(a, b)| a == b)
+        .count()
+        * BLOCK;
+    let rest = a[blocks..].iter().zip(&b[blocks..]);
+    blocks + rest.take_while(|(a, b)| a == b).count()
+}
+
+fn common_suffix(a: &[u8], b: &[u8]) -> usize {
+    const BLOCK: usize = 64;
+    let blocks = a
+        .rchunks_exact(BLOCK)
+        .zip(b.rchunks_exact(BLOCK))
+        .take_while(|(a, b)| a == b)
+        .count()
+        * BLOCK;
+    let rest = a[..a.len() - blocks]
+        .iter()
+        .rev()
+        .zip(b[..b.len() - blocks].iter().rev());
+    blocks + rest.take_while(|(a, b)| a == b).count()
+}
+
+impl LineKeys {
+    fn new(whitespace: bool) -> Self {
+        Self {
+            whitespace,
+            ..Self::default()
+        }
+    }
+
+    /// Split `data` into lines. Neighbouring versions share most of their
+    /// bytes, so lines in a prefix or suffix equal to `near` reuse its
+    /// boundaries and keys. Only the lines in between are hashed.
+    fn file(&mut self, id: ObjectId, data: Vec<u8>, near: Option<&File>) -> Result<File, Error> {
+        if u32::try_from(data.len()).is_err() {
+            return Err(store_corrupt("Blame content limit exceeded"));
+        }
+        let mut starts = Vec::new();
+        let mut keys = Vec::new();
+        let mut middle = 0..data.len();
+        let mut tail = None;
+        if let Some(near) = near {
+            // Whole lines only. The last line may lack its newline and
+            // continue in the other version.
+            let shared = common_prefix(&near.data, &data);
+            let mut head = near.starts.partition_point(|&at| at as usize <= shared) - 1;
+            if head > 0 && data[near.starts[head] as usize - 1] != b'\n' {
+                head -= 1;
+            }
+            let begin = near.starts[head] as usize;
+            starts.reserve(near.starts.len() + 16);
+            keys.reserve(near.keys.len() + 16);
+            starts.extend_from_slice(&near.starts[..head]);
+            keys.extend_from_slice(&near.keys[..head]);
+            let shared = common_suffix(&near.data[begin..], &data[begin..]);
+            // The newline before the first shared line is shared as well.
+            let cut = near.data.len() - shared;
+            let first = near.starts.partition_point(|&at| at as usize <= cut);
+            let end = near
+                .starts
+                .get(first)
+                .map_or(near.data.len(), |&at| at as usize);
+            middle = begin..data.len() - (near.data.len() - end);
+            tail = (first < near.len()).then_some((near, first));
+        }
+        let mut at = middle.start;
+        // Between two distant edits most lines still match `near`. Follow it
+        // with a cursor and hash only the lines that differ.
+        let mut cursor = keys.len();
+        for line in data[middle].split_inclusive(|&b| b == b'\n') {
+            starts.push(at as u32);
+            at += line.len();
+            if let Some(near) = near
+                && cursor < near.len()
+                && near.line(cursor) == line
+            {
+                keys.push(near.keys[cursor]);
+                cursor += 1;
+                continue;
+            }
+            let key = self.key(line);
+            keys.push(key);
+            if let Some(near) = near {
+                const RESYNC: usize = 32;
+                let ahead = near.keys[cursor.min(near.len())..].iter().take(RESYNC);
+                if let Some(skip) = ahead.into_iter().position(|&other| other == key) {
+                    cursor += skip + 1;
+                }
+            }
+        }
+        if let Some((near, first)) = tail {
+            let from = near.starts[first];
+            starts.extend(
+                near.starts[first..near.len()]
+                    .iter()
+                    .map(|&s| s - from + at as u32),
+            );
+            keys.extend_from_slice(&near.keys[first..]);
+        }
+        starts.push(data.len() as u32);
+        if keys.len() > 1_000_000 {
+            return Err(store_corrupt("Blame line count limit exceeded"));
+        }
+        self.live.fetch_add(data.len(), Relaxed);
+        Ok(File {
+            id,
+            data,
+            starts,
+            keys,
+            live: Arc::clone(&self.live),
+        })
+    }
+
+    fn key(&mut self, line: &[u8]) -> u32 {
+        let stripped: Vec<u8>;
+        let line = if self.whitespace {
+            stripped = line
+                .iter()
                 .copied()
-                .filter(|b| !b.is_ascii_whitespace())
-                .collect(),
-        )
-    } else {
-        Cow::Borrowed(line)
+                .filter(|&byte| !crate::diff_options::is_space(byte))
+                .collect();
+            &stripped
+        } else {
+            line
+        };
+        if let Some(&key) = self.ids.get(line) {
+            return key;
+        }
+        let key = self.ids.len() as u32;
+        self.ids.insert(line.to_vec(), key);
+        self.counts.push([0; 2]);
+        key
     }
 }
 
-/// A claim follows one final line back through history: `(line, destination)`
-/// where `line` indexes the file currently held responsible.
-type Claim = (usize, usize);
+/// One version of the file and the claims to explain there.
+type Step = (Source, Arc<File>, Vec<Claim>);
+
+/// Files whose claims have not reached their origin, newest commit first.
+/// Several children can pass lines to one version of a file. Taking
+/// children before parents joins those claims, so that the shared history
+/// below is walked once rather than once per branch.
+#[derive(Default)]
+struct Pending {
+    order: BinaryHeap<(Rank, usize)>,
+    entries: Vec<Option<Step>>,
+    index: HashMap<Source, usize>,
+}
+
+/// Topological level, then commit time. A commit outside the commit-graph
+/// cannot be an ancestor of one inside it and ranks above them all.
+type Rank = (u64, i64);
+
+impl Pending {
+    fn push(&mut self, rank: Rank, source: Source, file: Arc<File>, mut claims: Vec<Claim>) {
+        let mut last = None;
+        for claim in &mut claims {
+            claim.first = last.is_none_or(|last| !claim.follows(last));
+            last = Some(*claim);
+        }
+        if claims.is_empty() {
+            return;
+        }
+        if let Some(&at) = self.index.get(&source)
+            && let Some((_, _, waiting)) = &mut self.entries[at]
+        {
+            waiting.extend(claims);
+            return;
+        }
+        let at = self.entries.len();
+        self.index.insert(source.clone(), at);
+        self.entries.push(Some((source, file, claims)));
+        self.order.push((rank, at));
+    }
+
+    fn pop(&mut self) -> Option<Step> {
+        let (_, at) = self.order.pop()?;
+        let entry = self.entries[at].take()?;
+        self.index.remove(&entry.0);
+        if self.order.is_empty() {
+            self.entries.clear();
+        }
+        Some(entry)
+    }
+
+    fn next_rank(&self) -> Option<Rank> {
+        self.order.peek().map(|&(rank, _)| rank)
+    }
+}
+
+/// A claim follows one final line back through history.
+#[derive(Clone, Copy)]
+struct Claim {
+    /// The line of the file currently held responsible.
+    line: u32,
+    destination: u32,
+    /// Starts a run of its own. Git never joins two runs that reached a
+    /// version separately, even where they meet again, and it looks for the
+    /// source of moved lines one run at a time.
+    first: bool,
+}
+
+impl Claim {
+    fn at(self, line: usize) -> Self {
+        Self {
+            line: line as u32,
+            ..self
+        }
+    }
+
+    fn follows(self, last: Self) -> bool {
+        !self.first && (self.line, self.destination) == (last.line + 1, last.destination + 1)
+    }
+}
+
+/// Reads one of several candidate sources for moved lines.
+type Load<'a> = dyn FnMut(&mut LineKeys, usize) -> Result<Arc<File>, Error> + 'a;
+
+/// A source that explains moved lines, by position, and their claims.
+type Moved = (usize, Arc<File>, Vec<Claim>);
 
 struct Walk<'a> {
     options: &'a BlameOptions,
+    lines: LineKeys,
     marks: Vec<u8>,
     first: usize,
     block_work: usize,
@@ -169,128 +395,194 @@ impl Walk<'_> {
         self.marks[destination - self.first] |= flag;
     }
 
-    /// Pass claims that a line diff or an in-file move can explain.
-    fn pass(
-        &mut self,
-        previous: &File,
-        file: &File,
-        claims: &mut Vec<Claim>,
-    ) -> Result<Vec<Claim>, Error> {
+    /// Pass claims that a line diff can explain.
+    fn pass(&mut self, previous: &File, file: &File, claims: &mut Vec<Claim>) -> Vec<Claim> {
         let mapping = line_matches(
             previous,
             file,
-            self.options.ignore_whitespace,
+            &mut self.lines.counts,
             self.options.diff_algorithm,
-        )?;
+        );
         let mut passed = Vec::new();
-        claims.retain(|&(line, destination)| {
-            if let Some(parent_line) = mapping[line] {
-                passed.push((parent_line, destination));
+        claims.retain(|claim| {
+            if let Some(parent_line) = mapping[claim.line as usize] {
+                passed.push(claim.at(parent_line));
                 false
             } else {
                 true
             }
         });
-        let moves = self
+        passed
+    }
+
+    /// Pass claims whose lines moved within the file. This comes after every
+    /// parent has had its line diff.
+    fn moves(
+        &mut self,
+        previous: &Arc<File>,
+        file: &File,
+        claims: &mut Vec<Claim>,
+    ) -> Result<Vec<Claim>, Error> {
+        let threshold = self
             .options
             .moves
             .or(self.options.copies.map(|_| DEFAULT_MOVE_SCORE));
-        if let Some(threshold) = moves
-            && !claims.is_empty()
-        {
-            passed.extend(self.blocks(previous, file, claims, threshold)?);
-        }
-        Ok(passed)
+        let Some(threshold) = threshold else {
+            return Ok(Vec::new());
+        };
+        let load = &mut |_: &mut LineKeys, _| Ok(Arc::clone(previous));
+        let mut moved = self.blocks(vec![0], load, file, claims, threshold)?;
+        Ok(moved.pop().map_or_else(Vec::new, |(_, _, passed)| passed))
     }
 
-    /// Move claims onto the best-scoring identical blocks of `source`.
+    /// Move claims onto matching blocks of the `sources`, and return the
+    /// passed claims with the source that takes them. `load` reads a source.
+    ///
+    /// Each run of unexplained lines is compared with every source. The block
+    /// with the most alphanumeric characters wins, the last one if several
+    /// tie. The lines around it are runs of their own in the next round.
     fn blocks(
         &mut self,
-        source: &File,
+        mut sources: Vec<usize>,
+        load: &mut Load<'_>,
         file: &File,
         claims: &mut Vec<Claim>,
         threshold: usize,
-    ) -> Result<Vec<Claim>, Error> {
-        let whitespace = self.options.ignore_whitespace;
-        let source_keys = source.keys(whitespace);
-        let mut index: HashMap<&[u8], Vec<usize>> = HashMap::new();
-        for (i, key) in source_keys.iter().enumerate() {
-            index.entry(key.as_ref()).or_default().push(i);
+    ) -> Result<Vec<Moved>, Error> {
+        struct Block {
+            score: usize,
+            at: usize,
+            position: usize,
+            length: usize,
+            source: usize,
+            file: Arc<File>,
         }
-        claims.sort_unstable();
-        let lines: Vec<usize> = claims.iter().map(|&(line, _)| line).collect();
-        let keys: Vec<Cow<'_, [u8]>> = lines
+        claims.sort_unstable_by_key(|claim| claim.destination);
+        let keys: Vec<u32> = claims.iter().map(|c| file.keys[c.line as usize]).collect();
+        let text: Vec<&[u8]> = claims.iter().map(|c| file.line(c.line as usize)).collect();
+        let score: Vec<usize> = text
             .iter()
-            .map(|&line| line_key(file.line(line), whitespace))
+            .map(|line| line.iter().filter(|b| b.is_ascii_alphanumeric()).count())
             .collect();
-        let score: Vec<usize> = lines
-            .iter()
-            .map(|&line| {
-                file.line(line)
-                    .iter()
-                    .filter(|b| b.is_ascii_alphanumeric())
-                    .count()
-            })
-            .collect();
-        let mut assigned: Vec<Option<usize>> = vec![None; lines.len()];
-        // Each run is a maximal stretch of consecutive unexplained lines.
+        let wanted: HashSet<u32> = keys.iter().copied().collect();
+        // Each run is a maximal stretch of unexplained lines that follow each
+        // other both here and in the blamed file.
         let mut runs = Vec::new();
         let mut start = 0;
-        for i in 1..=lines.len() {
-            if i == lines.len() || lines[i] != lines[i - 1] + 1 {
+        for i in 1..=claims.len() {
+            if i == claims.len() || !claims[i].follows(claims[i - 1]) {
                 runs.push(start..i);
                 start = i;
             }
         }
-        while let Some(run) = runs.pop() {
-            if run.is_empty() {
-                continue;
-            }
-            let mut best: Option<(usize, usize, usize, usize)> = None;
-            for i in run.clone() {
-                let Some(positions) = index.get(keys[i].as_ref()) else {
+        runs.retain(|run| score[run.clone()].iter().sum::<usize>() >= threshold);
+        let mut assigned: Vec<Option<(usize, usize)>> = vec![None; claims.len()];
+        let mut passed: Vec<Moved> = Vec::new();
+        while !runs.is_empty() {
+            let mut best: Vec<Option<Block>> = runs.iter().map(|_| None).collect();
+            let mut useful = Vec::new();
+            for source in sources {
+                let candidate = load(&mut self.lines, source)?;
+                let mut index: HashMap<u32, usize> = HashMap::new();
+                for key in candidate.keys.iter().filter(|key| wanted.contains(key)) {
+                    *index.entry(*key).or_default() += 1;
+                }
+                if index.is_empty() {
                     continue;
-                };
-                for &position in positions {
-                    let mut length = 0;
-                    let mut total = 0;
-                    while i + length < run.end
-                        && position + length < source_keys.len()
-                        && keys[i + length] == source_keys[position + length]
-                    {
-                        total += score[i + length];
-                        length += 1;
+                }
+                useful.push(source);
+                let old = candidate.lines(candidate.len());
+                for (run, best) in runs.iter().zip(&mut best) {
+                    let pairs: usize = keys[run.clone()]
+                        .iter()
+                        .filter_map(|key| index.get(key))
+                        .sum();
+                    if pairs == 0 {
+                        continue;
                     }
-                    self.block_work = self.block_work.saturating_add(length.max(1));
+                    self.block_work = self
+                        .block_work
+                        .saturating_add(pairs + run.len() + old.len() / 64);
                     if self.block_work > BLOCK_WORK_LIMIT {
                         return Err(Error::UnsupportedHistory("blame copy detection limit"));
                     }
-                    if best.is_none_or(|(_, _, _, score)| total > score) {
-                        best = Some((i, position, length, total));
+                    let first = claims[run.start].line as usize;
+                    let fixed = fixed_tail(&candidate, file, first..first + run.len());
+                    let (a, b) = (old.len() - fixed, run.end - fixed);
+                    let mut ops = align_ids(
+                        &candidate.keys[..a],
+                        &keys[run.start..b],
+                        &mut self.lines.counts,
+                        self.options.diff_algorithm,
+                        &[],
+                        Some([&old[..a], &text[run.start..b]]),
+                    );
+                    // The fixed tail extends a block that reaches it.
+                    match ops.last_mut() {
+                        _ if fixed == 0 => {}
+                        Some(DiffOp::Equal { len, .. }) => *len += fixed,
+                        _ => ops.push(DiffOp::Equal {
+                            old_index: a,
+                            new_index: b - run.start,
+                            len: fixed,
+                        }),
+                    }
+                    for op in ops {
+                        let DiffOp::Equal {
+                            old_index,
+                            new_index,
+                            len,
+                        } = op
+                        else {
+                            continue;
+                        };
+                        let at = run.start + new_index;
+                        let score = score[at..at + len].iter().sum();
+                        if score >= threshold && best.as_ref().is_none_or(|b| score >= b.score) {
+                            *best = Some(Block {
+                                score,
+                                at,
+                                position: old_index,
+                                length: len,
+                                source,
+                                file: Arc::clone(&candidate),
+                            });
+                        }
                     }
                 }
             }
-            let Some((i, position, length, total)) = best else {
-                continue;
-            };
-            if total < threshold || length == 0 {
-                continue;
+            sources = useful;
+            let mut rest = Vec::new();
+            for (run, block) in std::mem::take(&mut runs).into_iter().zip(best) {
+                let Some(block) = block else {
+                    continue;
+                };
+                let slot = passed
+                    .iter()
+                    .position(|(source, ..)| *source == block.source)
+                    .unwrap_or_else(|| {
+                        passed.push((block.source, Arc::clone(&block.file), Vec::new()));
+                        passed.len() - 1
+                    });
+                for offset in 0..block.length {
+                    assigned[block.at + offset] = Some((slot, block.position + offset));
+                }
+                rest.push(run.start..block.at);
+                rest.push(block.at + block.length..run.end);
             }
-            for offset in 0..length {
-                assigned[i + offset] = Some(position + offset);
-            }
-            runs.push(run.start..i);
-            runs.push(i + length..run.end);
+            rest.retain(|run| {
+                !run.is_empty() && score[run.clone()].iter().sum::<usize>() >= threshold
+            });
+            runs = rest;
         }
-        let mut passed = Vec::new();
-        let mut kept = Vec::new();
-        for (claim, target) in claims.iter().zip(assigned) {
-            match target {
-                Some(line) => passed.push((line, claim.1)),
-                None => kept.push(*claim),
+        let mut targets = assigned.into_iter();
+        claims.retain(|claim| match targets.next().flatten() {
+            Some((slot, line)) => {
+                passed[slot].2.push(claim.at(line));
+                false
             }
-        }
-        *claims = kept;
+            None => true,
+        });
         Ok(passed)
     }
 
@@ -304,19 +596,20 @@ impl Walk<'_> {
         let mapping = line_matches(
             previous,
             file,
-            self.options.ignore_whitespace,
+            &mut self.lines.counts,
             self.options.diff_algorithm,
-        )?;
+        );
         let guesses = guess_lines(previous, file, &mapping);
         let mut passed = Vec::new();
         let mut kept = Vec::new();
-        for &(line, destination) in claims.iter() {
+        for &claim in claims.iter() {
+            let (line, destination) = (claim.line as usize, claim.destination as usize);
             match guesses[line] {
                 Some(parent_line) => {
                     self.mark(destination, IGNORED);
-                    passed.push((parent_line, destination));
+                    passed.push(claim.at(parent_line));
                 }
-                None => kept.push((line, destination)),
+                None => kept.push(claim),
             }
         }
         *claims = kept;
@@ -348,14 +641,14 @@ fn guess_lines(previous: &File, file: &File, mapping: &[Option<usize>]) -> Vec<O
             .get(n1)
             .copied()
             .flatten()
-            .unwrap_or(previous.lines.len())
+            .unwrap_or(previous.len())
             .max(o0);
         if o0 == o1 {
             for (i, slot) in guesses.iter_mut().enumerate().take(n1).skip(n0) {
                 let line = file.line(i);
                 let mut best = None;
                 let mut best_score = 0;
-                for parent in [o0.checked_sub(1), (o0 < previous.lines.len()).then_some(o0)]
+                for parent in [o0.checked_sub(1), (o0 < previous.len()).then_some(o0)]
                     .into_iter()
                     .flatten()
                 {
@@ -413,6 +706,21 @@ fn similarity(a: &[u8], b: &[u8]) -> usize {
         }
     }
     shared
+}
+
+/// What [`Repository::blame_with_work`] prepares for the walk.
+struct BlameWalk<'a> {
+    revision: Option<&'a BStr>,
+    path: &'a [u8],
+    options: &'a BlameOptions,
+    rename_limit: usize,
+    common: &'a crate::fsx::Anchor,
+    shallow: &'a HashSet<ObjectId>,
+    objects: InspectionObjects,
+    commit_graph: Option<&'a WalkGraph>,
+    use_bloom: bool,
+    /// Set when the check beside the walk refuses the commit-graph.
+    damaged: &'a AtomicBool,
 }
 
 impl Repository {
@@ -491,8 +799,6 @@ impl Repository {
         path: &[u8],
         options: &BlameOptions,
     ) -> Result<(Blame, usize), Error> {
-        use std::collections::hash_map::Entry;
-
         validate_path(path)?;
         self.inspection_execution_policy()?;
         for config in std::iter::once(self.inner.config())
@@ -524,14 +830,56 @@ impl Repository {
         let hash = self.object_hash();
         let use_bloom =
             !options.reverse && self.config_bool("commitgraph.readchangedpaths")? != Some(false);
-        let mut commit_graph = if shallow.is_empty()
+        let commit_graph = if shallow.is_empty()
             && self.config_bool("core.commitgraph")? != Some(false)
             && !objects.has_replacements()
         {
-            WalkGraph::load_for_path(&common.sub(b"objects")?, hash, use_bloom.then_some(path))?
+            // Only the requested path has filter keys. Each row it answers
+            // for skips reading that commit's trees.
+            let keys = if use_bloom { &[path][..] } else { &[] };
+            WalkGraph::load_deferred_for_paths(&common.sub(b"objects")?, hash, keys)?
         } else {
             None
         };
+        // Checksums and generation data are checked beside a long walk, and
+        // nothing is returned unless they pass.
+        let walk = |damaged: &AtomicBool| {
+            self.blame_walk(BlameWalk {
+                revision,
+                path,
+                options,
+                rename_limit,
+                common: &common,
+                shallow: &shallow,
+                objects,
+                commit_graph: commit_graph.as_ref(),
+                use_bloom,
+                damaged,
+            })
+        };
+        match &commit_graph {
+            Some(graph) => graph.verified_beside(walk)?,
+            None => walk(&AtomicBool::new(false)),
+        }
+    }
+
+    fn blame_walk(&self, request: BlameWalk<'_>) -> Result<(Blame, usize), Error> {
+        use std::collections::hash_map::Entry;
+
+        let BlameWalk {
+            revision,
+            path,
+            options,
+            rename_limit,
+            common,
+            shallow,
+            mut objects,
+            mut commit_graph,
+            use_bloom,
+            damaged,
+        } = request;
+        let limits = GraphLimits::default();
+        let hash = self.object_hash();
         let name: &[u8] = revision.map_or(b"HEAD".as_slice(), AsRef::as_ref);
         let mut children = HashMap::<ObjectId, Vec<ObjectId>>::new();
         let (tip, excluded, use_worktree) = if options.reverse {
@@ -555,20 +903,26 @@ impl Repository {
             // normal claim walk then starts at A and can only visit A's
             // descendants. Stop building the graph at A, even on merges.
             let mut graph = crate::rev_list::QueryWalk::new(self, limits)?;
-            let mut seen = HashSet::new();
-            let mut pending = vec![end];
-            while let Some(child) = pending.pop() {
-                if !seen.insert(child) || child == start {
+            let mut seen = HashSet::from([end]);
+            let mut pending = BinaryHeap::from([(graph.node(end)?.time, Reverse(0), end)]);
+            while let Some((_, _, child)) = pending.pop() {
+                if child == start {
                     continue;
                 }
-                for &parent in &graph.node(child)?.parents {
+                let mut parents = graph.node(child)?.parents.clone();
+                if options.first_parent {
+                    parents.truncate(1);
+                }
+                for parent in parents {
                     children.entry(parent).or_default().push(child);
-                    pending.push(parent);
-                    if options.first_parent {
-                        break;
+                    if seen.insert(parent) {
+                        let time = graph.node(parent)?.time;
+                        pending.push((time, Reverse(seen.len()), parent));
                     }
                 }
             }
+            // The oldest child comes first.
+            children.values_mut().for_each(|ids| ids.reverse());
             if !seen.contains(&start) {
                 return Err(Error::UnsupportedHistory(
                     "reverse blame start is not an ancestor",
@@ -603,10 +957,7 @@ impl Repository {
                 if let Some(head) = self.inner.head_id()? {
                     let head_id = ObjectId::from(head);
                     // Only peel through commit_id if HEAD is not directly a commit.
-                    if commit_graph
-                        .as_ref()
-                        .is_some_and(|g| g.position(head).is_some())
-                    {
+                    if commit_graph.is_some_and(|g| g.position(head).is_some()) {
                         head_id
                     } else {
                         self.commit_id(BStr::new(b"HEAD"))?
@@ -625,20 +976,33 @@ impl Repository {
             origins: Vec::new(),
             lines: Vec::new(),
         };
-        let mut revisions = HashMap::new();
-        let mut graph_seen = BitSet::with_bits(commit_graph.as_ref().map_or(0, WalkGraph::len));
+        let mut walk = Walk {
+            options,
+            lines: LineKeys::new(options.ignore_whitespace),
+            marks: Vec::new(),
+            first: 0,
+            block_work: 0,
+        };
+        let mut revisions = IdMap::default();
+        let mut graph_seen = BitSet::with_bits(commit_graph.map_or(0, WalkGraph::len));
         let mut seen_commits = 0usize;
-        let mut cached_files = HashMap::new();
+        let mut cached_files = IdMap::default();
         let mut tree_components = TreeEntryCache::new();
         #[cfg(unix)]
         let mut next_batch = 2048;
+        #[cfg(unix)]
+        let mut batch = 4096;
         let mut byte_count = 0usize;
         let mut link_count = 0usize;
         let mut parents = vec![tip];
         let working = if let Some(contents) = &options.contents {
             let id =
                 crate::write::hash_object(self.object_hash(), ObjectKind::Blob, &contents.data)?;
-            Some(Arc::new(File::new(id, contents.data.clone())?))
+            Some(Arc::new(walk.lines.file(
+                id,
+                contents.data.clone(),
+                None,
+            )?))
         } else if use_worktree && self.work_dir().is_some() {
             let index = self.read_index_view(&self.git_dir_anchor()?)?;
             let start = index.lower_bound(path);
@@ -688,19 +1052,19 @@ impl Repository {
                 }
             }
             let anchor = self.worktree_anchor()?;
-            let mut reader = WorktreeRead::new_lazy(self, &anchor, &common, attr_entries)?;
+            let mut reader = WorktreeRead::new_lazy(self, &anchor, common, attr_entries)?;
             reader.ensure_metadata(&entry.path)?;
             let version = reader
                 .blame_version(&entry)?
                 .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
-            Some(Arc::new(File::new(version.id, version.data)?))
+            Some(Arc::new(walk.lines.file(version.id, version.data, None)?))
         } else {
             None
         };
         let mut sources = Vec::new();
         for commit in parents {
-            let mut parent = read_commit(&mut objects, commit, &shallow)?;
-            if let Some(graph) = &commit_graph
+            let mut parent = read_commit(&mut objects, commit, shallow)?;
+            if let Some(graph) = commit_graph
                 && let Some(pos) = graph.position(commit.oid())
             {
                 let matches = graph.tree(pos)? == parent.tree.oid()
@@ -728,7 +1092,14 @@ impl Repository {
                 {
                     Arc::clone(working_file)
                 } else {
-                    read_file(&mut objects, &mut cached_files, file_id, &mut byte_count)?
+                    let near = working.as_deref();
+                    read_file(
+                        &mut objects,
+                        &mut cached_files,
+                        &mut walk.lines,
+                        file_id,
+                        near,
+                    )?
                 };
                 sources.push((
                     Source {
@@ -755,35 +1126,48 @@ impl Repository {
             .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
         let slice = if let Some(range) = options.range.clone() {
             let (first, last) = range.into_inner();
-            if first < 1 || first > last || last > tip_file.lines.len() {
+            if first < 1 || first > last || first > tip_file.len() {
                 return Err(Error::UnsupportedCapability("blame range outside file"));
             }
-            first - 1..last
+            first - 1..last.min(tip_file.len())
         } else {
-            0..tip_file.lines.len()
+            0..tip_file.len()
         };
-        let mut walk = Walk {
-            options,
-            marks: vec![0; slice.len()],
-            first: slice.start,
-            block_work: 0,
-        };
+        walk.marks = vec![0; slice.len()];
+        walk.first = slice.start;
         let mut owners = vec![None; slice.len()];
-        let mut claims: Vec<_> = slice.clone().map(|i| (i, i)).collect();
-        let mut pending = Vec::new();
+        let mut claims: Vec<_> = slice
+            .clone()
+            .map(|i| Claim {
+                line: i as u32,
+                destination: i as u32,
+                first: false,
+            })
+            .collect();
+        let mut pending = Pending::default();
+        // Reverse blame moves toward newer commits, so it takes the oldest
+        // first. Equal ranks take the latest entry first.
+        let rank_of = |revision: &Revision| match revision.graph_pos.zip(commit_graph) {
+            _ if options.reverse => (0, revision.time.saturating_neg()),
+            Some((pos, graph)) => (graph.level(pos), revision.time),
+            None => (u64::MAX, revision.time),
+        };
         let previous = sources
             .first()
             .map(|(source, _)| (source.commit, source.path.clone()));
-        for (source, file) in sources {
-            if claims.is_empty() {
-                break;
-            }
+        for (source, file) in &sources {
             let passed = if tip_file.id == file.id {
                 std::mem::take(&mut claims)
             } else {
-                walk.pass(&file, &tip_file, &mut claims)?
+                walk.pass(file, &tip_file, &mut claims)
             };
-            pending.push((source, file, passed));
+            let rank = rank_of(&revisions[&source.commit]);
+            pending.push(rank, source.clone(), Arc::clone(file), passed);
+        }
+        for (source, file) in sources {
+            let passed = walk.moves(&file, &tip_file, &mut claims)?;
+            let rank = rank_of(&revisions[&source.commit]);
+            pending.push(rank, source, file, passed);
         }
         if !claims.is_empty() {
             let origin = blame.origins.len();
@@ -799,20 +1183,18 @@ impl Repository {
                     .as_ref()
                     .map(|contents| contents.label.clone()),
             });
-            for (source, destination) in claims {
-                owners[destination - slice.start] = Some((origin, source));
+            for claim in claims {
+                let line = claim.line as usize;
+                owners[claim.destination as usize - slice.start] = Some((origin, line));
             }
         }
         let mut origins = HashMap::new();
         let mut steps = 0usize;
         while let Some((source, file, mut claims)) = pending.pop() {
-            if claims.is_empty() {
-                continue;
+            if damaged.load(Relaxed) {
+                return Err(store_corrupt("commit-graph changed during blame"));
             }
             steps = steps.saturating_add(claims.len());
-            if steps > 64_000_000 {
-                return Err(store_corrupt("Blame line traversal limit exceeded"));
-            }
             let revision = &revisions[&source.commit];
             let tree = revision.tree;
             let graph_pos = revision.graph_pos;
@@ -829,13 +1211,15 @@ impl Repository {
                 }
             };
             // Stay on dense graph positions while the first parent owns
-            // every claim. A Bloom miss proves this even for a merge.
-            // With no filter, check the actual path in a single parent.
-            // Reuse that lookup on the normal rename/diff path at a change.
+            // every claim. A filter miss proves this, and otherwise the
+            // parent's tree entry decides. Git gives the whole file to the
+            // first parent that has it unchanged, so a merge needs no look
+            // at its other parents. A changed path falls through to the
+            // general case, which finds these lookups cached.
             if !options.reverse
                 && !parents.is_empty()
                 && let Some(pos) = graph_pos
-                && let Some(graph) = &commit_graph
+                && let Some(graph) = commit_graph
             {
                 let mut cur_pos = pos;
                 let mut current_tree = tree;
@@ -847,42 +1231,39 @@ impl Repository {
                         break;
                     }
                     let next_tree = graph.tree(next)?.into();
-                    if !(use_bloom && source.path == path && graph.unchanged(cur_pos)) {
-                        if !options.first_parent && graph.parents(cur_pos).len() != 1 {
-                            break;
-                        }
-                        if next_tree != current_tree {
-                            #[cfg(unix)]
-                            if seen_commits >= next_batch && excluded.is_empty() {
-                                next_batch = seen_commits + 4096;
-                                batch_tree_entries(
-                                    &mut objects,
-                                    &mut tree_components,
-                                    graph,
-                                    cur_pos,
-                                    &source.path,
-                                    // Filters describe the requested path only.
-                                    use_bloom && source.path == path,
-                                    hash,
-                                )?;
-                            }
-                            let found = find_tree_entry_cached(
+                    if !(use_bloom && source.path == path && graph.unchanged(cur_pos))
+                        && next_tree != current_tree
+                    {
+                        #[cfg(unix)]
+                        if seen_commits >= next_batch && excluded.is_empty() {
+                            // Look no further ahead than the walk has come.
+                            next_batch = seen_commits + batch;
+                            batch_tree_entries(
                                 &mut objects,
                                 &mut tree_components,
-                                next_tree,
+                                graph,
+                                cur_pos,
                                 &source.path,
+                                // Filters describe the requested path only.
+                                use_bloom && source.path == path,
+                                batch,
                                 hash,
                             )?;
-                            if found.map(regular_file).transpose()? != Some(file.id) {
-                                break;
-                            }
+                            batch = (batch * 2).min(MAX_BATCH);
+                        }
+                        let found = find_tree_entry_cached(
+                            &mut objects,
+                            &mut tree_components,
+                            next_tree,
+                            &source.path,
+                            hash,
+                        )?;
+                        if found.map(regular_file).transpose()? != Some(file.id) {
+                            break;
                         }
                     }
-                    if cur_pos != pos {
-                        steps = steps.saturating_add(claims.len());
-                        if steps > 64_000_000 {
-                            return Err(store_corrupt("Blame line traversal limit exceeded"));
-                        }
+                    if damaged.load(Relaxed) {
+                        return Err(store_corrupt("commit-graph changed during blame"));
                     }
                     current_tree = next_tree;
                     cur_pos = next;
@@ -896,43 +1277,43 @@ impl Repository {
                             return Err(store_corrupt("Blame history limit exceeded"));
                         }
                     }
+                    // Let other branches catch up, so that claims meeting at
+                    // a shared ancestor continue together.
+                    if pending
+                        .next_rank()
+                        .is_some_and(|rank| rank >= (graph.level(cur_pos), graph.time(cur_pos)))
+                    {
+                        break;
+                    }
                 }
                 if cur_pos != pos {
                     let parent: ObjectId = graph.id(cur_pos).into();
                     if let Entry::Vacant(entry) = revisions.entry(parent) {
-                        entry.insert(Revision {
-                            tree: graph.tree(cur_pos)?.into(),
-                            parents: graph
-                                .parents(cur_pos)
-                                .iter()
-                                .map(|&p| graph.id(p).into())
-                                .collect(),
-                            graph_pos: Some(cur_pos),
-                            data: None,
-                        });
+                        entry.insert(graph_revision(graph, cur_pos)?);
                     }
-                    pending.push((
-                        Source {
-                            commit: parent,
-                            path: source.path,
-                        },
-                        file,
-                        claims,
-                    ));
+                    let source = Source {
+                        commit: parent,
+                        path: source.path,
+                    };
+                    let rank = (graph.level(cur_pos), graph.time(cur_pos));
+                    pending.push(rank, source, file, claims);
                     continue;
                 }
             }
-            let mut candidates = Vec::new();
             let mut parent_trees = Vec::new();
+            // A parent that keeps the path decides before any rename search:
+            // the first one with the same content takes every line.
+            let mut found = Vec::new();
+            let mut whole = None;
             for parent in &parents {
                 let previous = match revisions.entry(*parent) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
                         let revision = load_revision(
                             &mut objects,
-                            commit_graph.as_ref(),
+                            commit_graph,
                             *parent,
-                            &shallow,
+                            shallow,
                             &mut byte_count,
                         )?;
                         let newly_seen = match revision.graph_pos {
@@ -948,74 +1329,95 @@ impl Repository {
                         entry.insert(revision)
                     }
                 };
-                parent_trees.push((*parent, previous.tree));
+                let parent_tree = previous.tree;
+                let rank = rank_of(previous);
+                parent_trees.push((*parent, parent_tree));
                 link_count += 1;
                 if link_count > limits.max_parent_links {
                     return Err(store_corrupt("Blame parent link limit exceeded"));
                 }
-                if previous.tree == tree {
-                    candidates.push((
-                        Source {
-                            commit: *parent,
-                            path: source.path.clone(),
-                        },
-                        file.id,
-                    ));
-                    continue;
-                }
-                // The component cache already memoizes this exact lookup,
-                // including misses, for each root and subtree.
-                let parent_file = find_tree_entry_cached(
-                    &mut objects,
-                    &mut tree_components,
-                    previous.tree,
-                    &source.path,
-                    hash,
-                )?;
-                let candidate = match parent_file {
-                    Some(entry) => Some((source.path.clone(), regular_file(entry)?)),
-                    None => {
-                        let candidates = rename_candidates(
-                            &mut objects,
-                            tree,
-                            previous.tree,
-                            hash,
-                            file.id,
-                            rename_limit,
-                        )?;
-                        renamed_file(&mut objects, &file, candidates, &mut byte_count)?
-                    }
+                let id = if parent_tree == tree {
+                    Some(file.id)
+                } else {
+                    // The component cache already memoizes this exact lookup,
+                    // including misses, for each root and subtree.
+                    find_tree_entry_cached(
+                        &mut objects,
+                        &mut tree_components,
+                        parent_tree,
+                        &source.path,
+                        hash,
+                    )?
+                    .map(regular_file)
+                    .transpose()?
                 };
-                if let Some((path, id)) = candidate {
-                    candidates.push((
-                        Source {
-                            commit: *parent,
-                            path,
-                        },
-                        id,
-                    ));
+                if id == Some(file.id) {
+                    whole = Some((rank, *parent, source.path.clone()));
+                    break;
+                }
+                found.push((rank, id));
+            }
+            let mut candidates = Vec::new();
+            if whole.is_none() {
+                for (&(parent, parent_tree), (rank, id)) in parent_trees.iter().zip(found) {
+                    let candidate = match id {
+                        Some(id) => Some((source.path.clone(), id)),
+                        None => {
+                            let renames = rename_candidates(
+                                &mut objects,
+                                tree,
+                                parent_tree,
+                                hash,
+                                file.id,
+                                rename_limit,
+                            )?;
+                            renamed_file(&mut objects, &source.path, &file, &renames)?
+                        }
+                    };
+                    let Some((path, id)) = candidate else {
+                        continue;
+                    };
+                    if id == file.id {
+                        whole = Some((rank, parent, path));
+                        break;
+                    }
+                    let source = Source {
+                        commit: parent,
+                        path,
+                    };
+                    candidates.push((rank, source, id));
                 }
             }
-            if let Some((parent, _)) = candidates.iter().find(|(_, id)| *id == file.id) {
-                pending.push((parent.clone(), file, claims));
+            if let Some((rank, commit, path)) = whole {
+                pending.push(rank, Source { commit, path }, file, claims);
                 continue;
             }
             let mut loaded = Vec::new();
-            for (parent, id) in &candidates {
+            for (rank, parent, id) in &candidates {
                 if claims.is_empty() {
                     break;
                 }
-                let previous = read_file(&mut objects, &mut cached_files, *id, &mut byte_count)?;
-                let passed = walk.pass(&previous, &file, &mut claims)?;
+                let previous = read_file(
+                    &mut objects,
+                    &mut cached_files,
+                    &mut walk.lines,
+                    *id,
+                    Some(&file),
+                )?;
+                let passed = walk.pass(&previous, &file, &mut claims);
                 loaded.push(Arc::clone(&previous));
-                pending.push((parent.clone(), previous, passed));
+                pending.push(*rank, parent.clone(), previous, passed);
+            }
+            for ((rank, parent, _), previous) in candidates.iter().zip(&loaded) {
+                let passed = walk.moves(previous, &file, &mut claims)?;
+                pending.push(*rank, parent.clone(), Arc::clone(previous), passed);
             }
             if let Some((level, threshold)) = options.copies
                 && !claims.is_empty()
             {
                 let created = candidates
                     .iter()
-                    .all(|(candidate, _)| candidate.path != source.path);
+                    .all(|(_, candidate, _)| candidate.path != source.path);
                 for (parent, parent_tree) in &parent_trees {
                     if claims.is_empty() {
                         break;
@@ -1028,33 +1430,30 @@ impl Repository {
                         level >= 3 || (level >= 2 && created),
                         hash,
                     )?;
-                    for (other, id) in sources {
-                        if claims.is_empty() {
-                            break;
-                        }
-                        let previous =
-                            read_file(&mut objects, &mut cached_files, id, &mut byte_count)?;
-                        let passed = walk.blocks(&previous, &file, &mut claims, threshold)?;
-                        if !passed.is_empty() {
-                            pending.push((
-                                Source {
-                                    commit: *parent,
-                                    path: other,
-                                },
-                                previous,
-                                passed,
-                            ));
-                        }
+                    let rank = rank_of(&revisions[parent]);
+                    let load = &mut |lines: &mut LineKeys, at: usize| {
+                        read_file(&mut objects, &mut cached_files, lines, sources[at].1, None)
+                    };
+                    let all = (0..sources.len()).collect();
+                    let copied = walk.blocks(all, load, &file, &mut claims, threshold)?;
+                    for (at, previous, passed) in copied {
+                        let source = Source {
+                            commit: *parent,
+                            path: sources[at].0.clone(),
+                        };
+                        pending.push(rank, source, previous, passed);
                     }
                 }
             }
             if options.ignore_revs.contains(&source.commit) && !claims.is_empty() {
-                if let (Some((parent, _)), Some(previous)) = (candidates.first(), loaded.first()) {
+                if let (Some((rank, parent, _)), Some(previous)) =
+                    (candidates.first(), loaded.first())
+                {
                     let passed = walk.guess(previous, &file, &mut claims)?;
-                    pending.push((parent.clone(), Arc::clone(previous), passed));
+                    pending.push(*rank, parent.clone(), Arc::clone(previous), passed);
                 }
-                for &(_, destination) in &claims {
-                    walk.mark(destination, UNBLAMABLE);
+                for claim in &claims {
+                    walk.mark(claim.destination as usize, UNBLAMABLE);
                 }
             }
             if !claims.is_empty() {
@@ -1072,22 +1471,20 @@ impl Repository {
                             id: source.commit,
                             path: source.path,
                             commit: Some(commit_data),
-                            boundary: if options.reverse {
-                                source.commit == tip
-                            } else {
-                                parents.is_empty()
-                            },
-                            range_boundary,
+                            boundary: !options.reverse && parents.is_empty(),
+                            range_boundary: range_boundary
+                                || options.reverse && source.commit == tip,
                             previous: candidates
                                 .first()
-                                .map(|(source, _)| (source.commit, source.path.clone())),
+                                .map(|(_, source, _)| (source.commit, source.path.clone())),
                             contents: None,
                         });
                         *entry.insert(index)
                     }
                 };
-                for (line, destination) in claims {
-                    owners[destination - slice.start] = Some((origin, line));
+                for claim in claims {
+                    let line = claim.line as usize;
+                    owners[claim.destination as usize - slice.start] = Some((origin, line));
                 }
             }
         }
@@ -1108,15 +1505,16 @@ impl Repository {
 
 // A walk revisits the same few components across thousands of trees.
 // Own each component once, including when caching absent entries.
-type TreeEntryCache = HashMap<Vec<u8>, HashMap<ObjectId, Option<(TreeMode, ObjectId)>>>;
+type TreeEntryCache = HashMap<Vec<u8>, IdMap<Option<(TreeMode, ObjectId)>>>;
 
-// After a sustained linear walk, look ahead at most one batch. A merge,
-// root or a negative Bloom filter ends the run. Workers only populate the
+// After a sustained walk, look ahead at most one batch along first parents.
+// A root or a negative Bloom filter ends the run. Workers only populate the
 // ordinary tree component cache. The serial walk still owns attribution,
 // limits and error ordering, retrying any uncached lookup in history order.
 // A nested path resolves one component per level. Each worker memoizes the
 // subtrees its own run shares, so only chunk boundaries repeat a read.
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn batch_tree_entries(
     objects: &mut InspectionObjects,
     cache: &mut TreeEntryCache,
@@ -1124,12 +1522,13 @@ fn batch_tree_entries(
     mut pos: u32,
     path: &[u8],
     filtered: bool,
+    batch: usize,
     hash: crate::store::HashKind,
 ) -> Result<(), Error> {
     let root = path.split(|&b| b == b'/').next().unwrap_or(path);
     let mut trees = Vec::new();
-    while trees.len() < 4096 && !(filtered && graph.unchanged(pos)) {
-        let &[parent] = &graph.parents(pos)[..] else {
+    while trees.len() < batch && !(filtered && graph.unchanged(pos)) {
+        let Some(&parent) = graph.parents(pos).first() else {
             break;
         };
         let tree = graph.tree(parent)?.into();
@@ -1398,10 +1797,8 @@ fn collect_changed_parent_files(
             } else if matches!(entry.mode, TreeMode::File | TreeMode::Executable)
                 && full.as_slice() != exclude
             {
-                let unchanged = child_map
-                    .get(entry.name)
-                    .is_some_and(|&(_, cid)| cid == parent_id);
-                if !unchanged {
+                // A change of mode alone also offers the file.
+                if child_map.get(entry.name) != Some(&(entry.mode, parent_id)) {
                     out.push((full, parent_id));
                     if out.len() > MAX_COPY_SOURCES {
                         return Err(Error::UnsupportedHistory("blame copy source limit"));
@@ -1411,6 +1808,20 @@ fn collect_changed_parent_files(
         }
     }
     Ok(())
+}
+
+fn graph_revision(graph: &WalkGraph, pos: u32) -> Result<Revision, Error> {
+    Ok(Revision {
+        tree: graph.tree(pos)?.into(),
+        parents: graph
+            .parents(pos)
+            .iter()
+            .map(|&p| graph.id(p).into())
+            .collect(),
+        time: graph.time(pos),
+        graph_pos: Some(pos),
+        data: None,
+    })
 }
 
 fn load_revision(
@@ -1423,16 +1834,7 @@ fn load_revision(
     if let Some(graph) = commit_graph
         && let Some(pos) = graph.position(id.oid())
     {
-        return Ok(Revision {
-            tree: graph.tree(pos)?.into(),
-            parents: graph
-                .parents(pos)
-                .iter()
-                .map(|&p| graph.id(p).into())
-                .collect(),
-            graph_pos: Some(pos),
-            data: None,
-        });
+        return graph_revision(graph, pos);
     }
     let rev = read_commit(objects, id, shallow)?;
     *byte_count = byte_count.saturating_add(rev.data.as_ref().map_or(0, Vec::len));
@@ -1441,7 +1843,7 @@ fn load_revision(
 
 fn load_commit_data(
     objects: &mut InspectionObjects,
-    revisions: &mut HashMap<ObjectId, Revision>,
+    revisions: &mut IdMap<Revision>,
     id: ObjectId,
     byte_count: &mut usize,
 ) -> Result<Vec<u8>, Error> {
@@ -1488,6 +1890,7 @@ fn read_commit(
     Ok(Revision {
         tree: commit.tree,
         parents,
+        time: commit.committer.seconds,
         graph_pos: None,
         data: Some(data),
     })
@@ -1555,19 +1958,7 @@ fn rename_candidates(
                     .get(entry.name)
                     .is_none_or(|&(mode, _)| mode == TreeMode::Tree)
             {
-                let candidate = crate::IndexEntry {
-                    path: full,
-                    id: parent_id,
-                    mode: if entry.mode == TreeMode::Executable {
-                        0o100755
-                    } else {
-                        0o100644
-                    },
-                    stage: 0,
-                    assume_unchanged: false,
-                    skip_worktree: false,
-                    intent_to_add: false,
-                };
+                let candidate = regular_entry(full, parent_id, entry.mode == TreeMode::Executable);
                 if parent_id == target {
                     if exact.as_ref().is_none_or(|old| candidate.path < old.path) {
                         exact = Some(candidate);
@@ -1590,121 +1981,118 @@ fn rename_candidates(
     Ok(candidates)
 }
 
+/// The candidate that Git's rename detection pairs with `path`, if any.
 fn renamed_file(
     objects: &mut InspectionObjects,
+    path: &[u8],
     file: &File,
-    candidates: Vec<crate::IndexEntry>,
-    bytes: &mut usize,
+    candidates: &[crate::IndexEntry],
 ) -> Result<Option<(Vec<u8>, ObjectId)>, Error> {
-    if let Some(entry) = candidates.iter().find(|entry| entry.id == file.id) {
-        return Ok(Some((entry.path.clone(), entry.id)));
-    }
-    let mut best = None;
-    let mut score = 0usize;
-    for entry in candidates {
-        let (actual, data) = objects.read(entry.id)?;
-        if actual != ObjectKind::Blob {
-            return Err(Error::UnexpectedKind {
-                expected: ObjectKind::Blob,
-                actual,
-            });
-        }
-        *bytes = bytes.saturating_add(data.len());
-        if *bytes > 512 * 1024 * 1024 {
-            return Err(store_corrupt("Blame content limit exceeded"));
-        }
-        let size = file.data.len().max(data.len());
-        if size == 0 || file.data.len().min(data.len()) < size.div_ceil(2) || data.contains(&0) {
-            continue;
-        }
-        let old = File::new(entry.id, data)?;
-        let retained = line_matches(&old, file, false, DiffAlgorithm::Myers)?
-            .into_iter()
-            .flatten()
-            .map(|i| old.lines[i].len())
-            .sum::<usize>();
-        let similarity = retained.saturating_mul(10_000) / size;
-        if similarity >= 5000 && similarity > score {
-            best = Some((entry.path, entry.id));
-            score = similarity;
-        }
-    }
-    Ok(best)
-}
-
-fn read_file(
-    objects: &mut InspectionObjects,
-    cache: &mut HashMap<ObjectId, Arc<File>>,
-    id: ObjectId,
-    bytes: &mut usize,
-) -> Result<Arc<File>, Error> {
-    use std::collections::hash_map::Entry;
-    Ok(match cache.entry(id) {
-        Entry::Occupied(entry) => Arc::clone(entry.get()),
-        Entry::Vacant(entry) => {
-            let (actual, data) = objects.read(id)?;
+    let target = regular_entry(path.to_vec(), file.id, false);
+    let sources: Vec<_> = candidates.iter().collect();
+    let pairs = crate::rename::detect_diff(
+        &sources,
+        &[&target],
+        50,
+        crate::rename::Mode::Renames,
+        |entry| {
+            if entry.id == file.id {
+                return Ok(file.data.clone());
+            }
+            let (actual, data) = objects.read(entry.id)?;
             if actual != ObjectKind::Blob {
                 return Err(Error::UnexpectedKind {
                     expected: ObjectKind::Blob,
                     actual,
                 });
             }
-            *bytes = bytes.saturating_add(data.len());
-            if *bytes > 512 * 1024 * 1024 {
-                return Err(store_corrupt("Blame content limit exceeded"));
-            }
-            Arc::clone(entry.insert(Arc::new(File::new(id, data)?)))
-        }
-    })
+            Ok(data)
+        },
+    )?;
+    Ok(pairs.into_values().next().and_then(|pair| {
+        let source = candidates.iter().find(|entry| entry.path == pair.from)?;
+        Some((pair.from, source.id))
+    }))
+}
+
+fn regular_entry(path: Vec<u8>, id: ObjectId, executable: bool) -> crate::IndexEntry {
+    crate::IndexEntry {
+        path,
+        id,
+        mode: if executable { 0o100755 } else { 0o100644 },
+        stage: 0,
+        assume_unchanged: false,
+        skip_worktree: false,
+        intent_to_add: false,
+    }
+}
+
+/// Load one version of the blamed file. `near` is the version it will be
+/// compared with. The cache does not keep a version alive: it only joins
+/// claims that are waiting on the same content.
+fn read_file(
+    objects: &mut InspectionObjects,
+    cache: &mut IdMap<Weak<File>>,
+    lines: &mut LineKeys,
+    id: ObjectId,
+    near: Option<&File>,
+) -> Result<Arc<File>, Error> {
+    if let Some(file) = cache.get(&id).and_then(Weak::upgrade) {
+        return Ok(file);
+    }
+    let (actual, data) = objects.read(id)?;
+    if actual != ObjectKind::Blob {
+        return Err(Error::UnexpectedKind {
+            expected: ObjectKind::Blob,
+            actual,
+        });
+    }
+    let file = Arc::new(lines.file(id, data, near)?);
+    if lines.live.load(Relaxed) > 512 * 1024 * 1024 {
+        return Err(store_corrupt("Blame content limit exceeded"));
+    }
+    cache.insert(id, Arc::downgrade(&file));
+    Ok(file)
 }
 
 /// Git's zero-context line comparison leaves complete matching tail
 /// blocks outside hunk compaction. Keep the block's first (possibly
 /// partial) line in the comparison. This matters for repeated separators.
-fn fixed_tail(old: &File, new: &File) -> usize {
+fn fixed_tail(old: &File, new: &File, lines: Range<usize>) -> usize {
+    let end = new.starts[lines.end] as usize;
+    let data = &new.data[new.starts[lines.start] as usize..end];
     let blocks = old
         .data
         .rchunks_exact(1024)
-        .zip(new.data.rchunks_exact(1024))
+        .zip(data.rchunks_exact(1024))
         .take_while(|(a, b)| a == b)
         .count();
-    let boundary = new.data.len() - blocks * 1024;
-    new.lines.len() - new.lines.partition_point(|l| l.start <= boundary)
+    let boundary = end - blocks * 1024;
+    let inside = new.starts[lines.clone()].partition_point(|&at| at as usize <= boundary);
+    lines.len() - inside
 }
 
+/// The line of `old` that each line of `new` came from.
 fn line_matches(
     old: &File,
     new: &File,
-    whitespace: bool,
+    counts: &mut [[u32; 2]],
     algorithm: DiffAlgorithm,
-) -> Result<Vec<Option<usize>>, Error> {
-    let old_keys = old.keys(whitespace);
-    let new_keys = new.keys(whitespace);
-    let (a, b) = (old_keys.len(), new_keys.len());
-    let mut mapping = vec![None; b];
-    let fixed = fixed_tail(old, new);
-    let common = a.min(b) - fixed;
-    let front = (0..common)
-        .take_while(|&i| old_keys[i] == new_keys[i])
-        .count();
-    let back = fixed
-        + (fixed..a.min(b) - front)
-            .take_while(|&i| old_keys[a - i - 1] == new_keys[b - i - 1])
-            .count();
-    if (a - front - back).saturating_mul(b - front - back) > 16_000_000 {
-        return Err(store_corrupt("Blame line alignment limit exceeded"));
-    }
+) -> Vec<Option<usize>> {
     // Lines in the fixed tail cannot supply partners. Including their
     // keys can change which lines the search considers.
-    let old_text: Vec<_> = (0..a - fixed).map(|i| old.line(i)).collect();
-    let new_text: Vec<_> = (0..b - fixed).map(|i| new.line(i)).collect();
-    let ops = align_text(
-        &old_keys[..a - fixed],
-        &new_keys[..b - fixed],
+    let fixed = fixed_tail(old, new, 0..new.len());
+    let (a, b) = (old.len() - fixed, new.len() - fixed);
+    let text = [old.lines(a), new.lines(b)];
+    let ops = align_ids(
+        &old.keys[..a],
+        &new.keys[..b],
+        counts,
         algorithm,
         &[],
-        Some([&old_text, &new_text]),
+        Some([&text[0], &text[1]]),
     );
+    let mut mapping = vec![None; new.len()];
     for op in ops {
         if let DiffOp::Equal {
             old_index,
@@ -1717,10 +2105,10 @@ fn line_matches(
             }
         }
     }
-    for (i, slot) in mapping[b - fixed..].iter_mut().enumerate() {
-        *slot = Some(a - fixed + i);
+    for (i, slot) in mapping[b..].iter_mut().enumerate() {
+        *slot = Some(a + i);
     }
-    Ok(mapping)
+    mapping
 }
 
 #[cfg(test)]
@@ -1751,6 +2139,7 @@ mod tests {
         // Exhaust every pair of binary strings up to five lines. Use a
         // quadratic DP oracle independent of the bidirectional search.
         let mut files = Vec::new();
+        let mut lines = LineKeys::default();
         for bits in 1u32..64 {
             let mut data = Vec::new();
             for i in 0..bits.ilog2() {
@@ -1759,16 +2148,14 @@ mod tests {
                 }
                 data.push(b'\n');
             }
-            files.push(File::new(
-                ObjectId::empty_tree(crate::store::HashKind::Sha1),
-                data,
-            )?);
+            let id = ObjectId::empty_tree(crate::store::HashKind::Sha1);
+            files.push(lines.file(id, data, files.last())?);
         }
         for a in &files {
             for b in &files {
                 let mut lengths = [[0; 6]; 6];
-                for i in 0..a.lines.len() {
-                    for j in 0..b.lines.len() {
+                for i in 0..a.len() {
+                    for j in 0..b.len() {
                         lengths[i + 1][j + 1] = if a.line(i) == b.line(j) {
                             lengths[i][j] + 1
                         } else {
@@ -1776,12 +2163,9 @@ mod tests {
                         };
                     }
                 }
-                let matches = line_matches(a, b, false, DiffAlgorithm::Myers)?;
+                let matches = line_matches(a, b, &mut lines.counts, DiffAlgorithm::Myers);
                 let mut next = 0;
-                assert_eq!(
-                    matches.iter().flatten().count(),
-                    lengths[a.lines.len()][b.lines.len()]
-                );
+                assert_eq!(matches.iter().flatten().count(), lengths[a.len()][b.len()]);
                 for (j, i) in matches.iter().enumerate() {
                     if let Some(i) = i {
                         assert!(*i >= next);
@@ -1828,6 +2212,74 @@ mod tests {
             eprintln!("{count} retained lines: {visits} claim visits");
             assert_eq!(visits, 2 * count + 1);
         }
+        Ok(())
+    }
+
+    /// Both sides of each merge keep the untouched lines. Claims that meet
+    /// again below the merge must be walked once, or every merge would
+    /// double the work of the history under it.
+    #[test]
+    fn claims_that_meet_below_merges_are_walked_once() -> Result<(), Error> {
+        const LINES: usize = 40;
+        let mut visits = Vec::new();
+        for merges in [8, 16, 32] {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path();
+            git(root, &["init", "-q", "-b", "main"])?;
+            let mut stream = String::new();
+            let mut lines: Vec<_> = (0..LINES).map(|n| format!("line {n}\n")).collect();
+            let mut commit = |parents: &[usize], lines: &[String], mark: usize| {
+                let text = lines.concat();
+                let parents: String = parents
+                    .iter()
+                    .enumerate()
+                    .map(|(n, id)| format!("{} :{id}\n", ["from", "merge"][n]))
+                    .collect();
+                stream += &format!(
+                    "commit refs/heads/main\nmark :{mark}\n\
+                     committer T <t@example.invalid> {} +0000\ndata 1\nm\n{parents}\
+                     M 100644 inline file\ndata {}\n{text}\n",
+                    1_767_300_000 + 60 * mark,
+                    text.len()
+                );
+            };
+            commit(&[], &lines, 1);
+            for n in 0..merges {
+                let base = 3 * n + 1;
+                let mut left = lines.clone();
+                left[n % 20] = format!("left {n}\n");
+                commit(&[base], &left, base + 1);
+                let mut right = lines.clone();
+                right[20 + n % 20] = format!("right {n}\n");
+                commit(&[base], &right, base + 2);
+                lines[n % 20].clone_from(&left[n % 20]);
+                lines[20 + n % 20].clone_from(&right[20 + n % 20]);
+                commit(&[base + 1, base + 2], &lines, base + 3);
+            }
+            let mut child = Command::new("git")
+                .current_dir(root)
+                .args(["fast-import", "--quiet"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()?;
+            if let Some(mut input) = child.stdin.take() {
+                std::io::Write::write_all(&mut input, stream.as_bytes())?;
+            }
+            assert!(child.wait()?.success());
+            for graph in [false, true] {
+                if graph {
+                    git(root, &["commit-graph", "write", "--reachable"])?;
+                }
+                let repo = Repository::discover(root)?;
+                let head = Some(BStr::new(b"HEAD"));
+                let (blame, work) =
+                    repo.blame_with_work(head, b"file", &BlameOptions::default())?;
+                assert_eq!(blame.lines.len(), LINES);
+                // At most each line once per commit.
+                assert!(work <= LINES * (3 * merges + 1), "{merges}: {work}");
+                visits.push(work);
+            }
+        }
+        eprintln!("claim visits over merges [plain, graph] {visits:?}");
         Ok(())
     }
 

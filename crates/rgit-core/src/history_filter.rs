@@ -3,6 +3,7 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use crate::{
@@ -10,7 +11,9 @@ use crate::{
     diff::{diff_blob, render_change},
     diff_options::{ContentDiff, TextChanges, is_binary},
     grep::{Pattern, extended::Regex},
-    inspection::{InspectionObjects, decode_tree, store_corrupt, tree_mode_bits, validate_path},
+    inspection::{
+        IdMap, InspectionObjects, decode_tree, store_corrupt, tree_mode_bits, validate_path,
+    },
     log_show::{
         Commit, CommitDiff, Decorate, Decoration, DecorationKind, FileChange, HistoryDiff,
         HistoryEntry, HistoryOptions, file_stat,
@@ -367,6 +370,30 @@ impl TreeChanges {
         Ok(changes)
     }
 
+    /// Where `--follow` continues once it reaches the commit that added the
+    /// path: its rename or copy source, that source's entry, and whether the
+    /// source was copied.
+    fn follow_origin(
+        &mut self,
+        parent: ObjectId,
+        tree: ObjectId,
+        added: &IndexEntry,
+        options: &HistoryOptions<'_>,
+    ) -> Result<Option<(Rename, IndexEntry, bool)>, Error> {
+        let all = self.between(Some(parent), tree, &[])?;
+        if let Some(rename) = self.renames(&all)?.remove(&added.path) {
+            let source = all
+                .get(&rename.from)
+                .and_then(|row| row.before.clone())
+                .ok_or_else(|| store_corrupt("Missing rename source"))?;
+            return Ok(Some((rename, source, false)));
+        }
+        let threshold = options.similarity.copies.unwrap_or(50);
+        Ok(self
+            .follow_copy(parent, added, threshold)?
+            .map(|(copy, source)| (copy, source, true)))
+    }
+
     // Only a newly added path without a rename needs unchanged sources.
     // Charge the parent scan to the same tree budget as the rest of the walk.
     fn follow_copy(
@@ -720,6 +747,14 @@ struct Node {
 
 type LogTip = (ObjectId, Vec<u8>);
 
+/// Whether `--skip` lets the next selected commit through. Git counts skipped
+/// commits before it looks at any diff, so `-S` and `--follow` never see them.
+fn past_skip(skip: &mut usize) -> bool {
+    let past = *skip == 0;
+    *skip = skip.saturating_sub(1);
+    past
+}
+
 impl Repository {
     pub fn history_filtered(
         &self,
@@ -796,6 +831,7 @@ impl Repository {
         if !topo
             && !require_children
             && !options.follow
+            && !(walk.reverse && walk.max_count.is_some() && pickaxe.is_some())
             && !options.graph
             && !walk.boundary
             && !walk.uses_graph_selection()
@@ -803,6 +839,7 @@ impl Repository {
             && !walk.full_history
             && !options.show_pulls
             && !walk.rewrite_merges()
+            && !(walk.first_parent && walk.include_parents && !paths.is_empty())
             && options.line_trace.is_none()
             && stored_edges
             && self.config_bool("core.commitgraph")? != Some(false)
@@ -839,7 +876,7 @@ impl Repository {
         } else {
             self.log_tips(revisions, walk)?
         };
-        let selection = self.log_graph_selection(revisions, walk)?;
+        let selection = self.log_graph_selection(revisions, walk, options.filters.since)?;
         if options.line_trace.is_some()
             && (tips.len() != 1
                 || !paths.is_empty()
@@ -871,6 +908,7 @@ impl Repository {
             && !topo
             && !require_children
             && !options.follow
+            && !(walk.reverse && pickaxe.is_some())
             && !options.graph
             && !walk.boundary
             && selection.is_none()
@@ -932,6 +970,7 @@ impl Repository {
             );
         }
         let mut excluded = HashSet::new();
+        let bottoms: HashSet<_> = exclude.iter().copied().collect();
         pending.extend(exclude);
         while let Some(id) = pending.pop() {
             if excluded.insert(id) {
@@ -981,21 +1020,33 @@ impl Repository {
         } else {
             None
         };
+        let limiting = if options.follow { &[][..] } else { paths };
+        // --ancestry-path leaves out what lies off the path.
+        let off_path = |id: &ObjectId| {
+            walk.ancestry_path
+                && selection
+                    .as_ref()
+                    .is_some_and(|kept| !kept.contains_key(id))
+        };
         let mut decisions = if walk.rewrite_merges()
-            || (walk.full_history || options.show_pulls) && !paths.is_empty()
+            || (walk.full_history || walk.ancestry_path || options.show_pulls)
+                && !limiting.is_empty()
         {
             if options.follow || options.line_trace.is_some() {
                 return Err(Error::UnsupportedCapability(
                     "history simplification with --follow or -L",
                 ));
             }
-            use crate::rev_list::history_simplify::{Mode, simplify_history};
+            use crate::rev_list::history_simplify::{Mode, Range, simplify_history};
             Some(simplify_history(
                 self,
                 walk,
                 paths,
                 tips.iter().map(|t| t.0),
-                &excluded,
+                &Range {
+                    excluded: &|id| excluded.contains(&id) || off_path(&id),
+                    bottoms: &bottoms,
+                },
                 |id| {
                     let node = &nodes[&id];
                     let bloom_unchanged = bloom.as_ref().is_some_and(|graph| {
@@ -1010,7 +1061,7 @@ impl Repository {
                     Ok((node.tree, node.parents.clone(), bloom_unchanged))
                 },
                 Mode {
-                    graph: options.graph,
+                    graph: options.graph || walk.include_parents,
                     show_pulls: options.show_pulls,
                 },
             )?)
@@ -1020,15 +1071,23 @@ impl Repository {
         let mut visible = HashMap::new();
         let mut children = HashMap::<_, usize>::new();
         pending.extend(tips.iter().rev().map(|(id, _)| *id));
-        let mut followed = HashMap::new();
-        let mut renames = HashMap::new();
-        if options.follow
-            && let Some((tip, _)) = tips.first()
-        {
-            followed.insert(*tip, paths[0].clone());
-        }
+        // The path --follow shows at each commit still to come. A rename
+        // changes it for one parent only, and it never prunes the walk. A
+        // commit whose children were all filtered out takes `current`, the path
+        // that the last commit left behind.
+        let mut followed: HashMap<ObjectId, Vec<u8>> = HashMap::new();
+        let mut current = paths.first().cloned().unwrap_or_default();
+        // Following one parent or excluding a range affects the lanes, not the
+        // parent IDs in a commit header. Path simplification rewrites those
+        // IDs only on request, and then a parent outside the range stays.
+        let rewrite =
+            walk.rewrite_merges() || (!paths.is_empty() && (options.graph || walk.include_parents));
+        let mut cut: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
         while let Some(id) = pending.pop() {
-            if excluded.contains(&id) || visible.contains_key(&id) {
+            if excluded.contains(&id)
+                || visible.contains_key(&id)
+                || decisions.is_some() && off_path(&id)
+            {
                 continue;
             }
             let node = &nodes[&id];
@@ -1040,8 +1099,6 @@ impl Repository {
                 parents.truncate(1);
             }
             let mut show = true;
-            let tracked = followed.get(&id).cloned();
-            let active = tracked.as_ref().map_or(paths, std::slice::from_ref);
             let tree = node.tree;
             if let Some(trace) = &trace {
                 let Some(entry) = trace.get(&id) else {
@@ -1050,13 +1107,6 @@ impl Repository {
                 show = entry.output.is_some();
                 parents.clone_from(&entry.parents);
             }
-            let followed_specs;
-            let active_specs = if tracked.is_some() {
-                followed_specs = crate::pathspec::Pathspecs::new(active)?;
-                &followed_specs
-            } else {
-                &specs
-            };
             let mut parent_count = node.parents.len();
             if let Some(decisions) = &mut decisions {
                 let decision = decisions.remove(&id).ok_or(Error::GraphCycle)?;
@@ -1077,13 +1127,13 @@ impl Repository {
                 && graph.id(graph.parents(pos)[0]) == parents[0].oid()
             {
                 show = false;
-            } else if !active.is_empty() {
+            } else if !limiting.is_empty() {
                 if parents.is_empty() {
-                    show = !changes.between_with(None, tree, active_specs)?.is_empty();
+                    show = !changes.between_with(None, tree, &specs)?.is_empty();
                 }
                 for parent in &parents {
                     if changes
-                        .between_with(Some(nodes[parent].tree), tree, active_specs)?
+                        .between_with(Some(nodes[parent].tree), tree, &specs)?
                         .is_empty()
                     {
                         parents = vec![*parent];
@@ -1092,40 +1142,20 @@ impl Repository {
                     }
                 }
             }
-            if let Some(mut track) = tracked {
-                if show && let Some(parent) = parents.first() {
-                    let old = nodes[parent].tree;
-                    let local = changes.between(Some(old), tree, std::slice::from_ref(&track))?;
-                    if let Some(Change {
-                        before: None,
-                        after: Some(added),
-                        ..
-                    }) = local.get(&track)
-                    {
-                        let all = changes.between(Some(old), tree, &[])?;
-                        if let Some(rename) = changes.renames(&all)?.remove(&track) {
-                            let source = all
-                                .get(&rename.from)
-                                .and_then(|row| row.before.clone())
-                                .ok_or_else(|| store_corrupt("Missing rename source"))?;
-                            track = rename.from.clone();
-                            renames.insert(id, (rename, source, false));
-                        } else if let Some((copy, source)) = changes.follow_copy(
-                            old,
-                            added,
-                            options.similarity.copies.unwrap_or(50),
-                        )? {
-                            track = copy.from.clone();
-                            renames.insert(id, (copy, source, true));
-                        }
-                    }
-                }
-                for parent in &parents {
-                    followed.entry(*parent).or_insert_with(|| track.clone());
+            let outside = |parent: &ObjectId| {
+                excluded.contains(parent) || decisions.is_some() && off_path(parent)
+            };
+            if rewrite {
+                // `--first-parent` leaves the other parents of a merge alone.
+                let others = match show && walk.first_parent {
+                    true => node.parents.get(1..).unwrap_or_default(),
+                    false => &[],
+                };
+                if !others.is_empty() || parents.iter().any(outside) {
+                    cut.insert(id, [parents.as_slice(), others].concat());
                 }
             }
-            parents
-                .retain(|parent| !excluded.contains(parent) && !filter.too_old(nodes[parent].time));
+            parents.retain(|parent| !outside(parent) && !filter.too_old(nodes[parent].time));
             for &parent in &parents {
                 *children.entry(parent).or_default() += 1;
             }
@@ -1142,6 +1172,69 @@ impl Repository {
             } else {
                 Ok(node.time)
             }
+        };
+        // Simplification rewrites parents after the commits were put in order,
+        // so the unsimplified history decides the order of what remains. With
+        // --first-parent, another tip can reach the other parents of a merge.
+        let other_parents =
+            walk.first_parent && tips.len() > 1 && require_children && options.line_trace.is_none();
+        let mut fixed = if walk.rewrite_merges() || other_parents {
+            let within = |id: &ObjectId| !excluded.contains(id) && !off_path(id);
+            let mut waiting = HashMap::<_, usize>::new();
+            let mut reached = HashSet::new();
+            let mut pending: Vec<_> = tips.iter().map(|tip| tip.0).filter(within).collect();
+            while let Some(id) = pending.pop() {
+                if reached.insert(id) {
+                    let parents = nodes[&id].parents.iter().copied().filter(within);
+                    let take = if walk.first_parent { 1 } else { usize::MAX };
+                    pending.extend(parents.take(take));
+                }
+            }
+            // Every parent counts here, even with --first-parent.
+            for parent in reached.iter().flat_map(|id| &nodes[id].parents) {
+                if reached.contains(parent) {
+                    *waiting.entry(*parent).or_default() += 1;
+                }
+            }
+            let mut heads = tips.iter().map(|tip| tip.0).collect::<Vec<_>>();
+            heads.retain(|id| reached.remove(id) && !waiting.contains_key(id));
+            if topo {
+                heads.sort_by_key(|id| nodes[id].time);
+            }
+            let mut queue = BinaryHeap::new();
+            let mut serial = 0usize;
+            let mut order = Vec::new();
+            let mut next = heads;
+            loop {
+                for id in next.drain(..) {
+                    serial += 1;
+                    // Topological order takes the latest arrival first.
+                    let rank = if topo {
+                        (0, serial, Reverse(0))
+                    } else {
+                        (priority(id)?, 0, Reverse(serial))
+                    };
+                    queue.push((rank, id));
+                }
+                let Some((_, id)) = queue.pop() else {
+                    break;
+                };
+                for &parent in &nodes[&id].parents {
+                    if let Some(count) = waiting.get_mut(&parent) {
+                        *count -= 1;
+                        if *count == 0 {
+                            next.push(parent);
+                        }
+                    }
+                }
+                if visible.contains_key(&id) {
+                    order.push(id);
+                }
+            }
+            order.reverse();
+            Some(order)
+        } else {
+            None
         };
         let mut ready = BinaryHeap::new();
         let mut topological = Vec::new();
@@ -1166,12 +1259,32 @@ impl Repository {
         let mut decorations = self.history_decorations(options.decorate)?;
         let mut traversed = 0;
         let mut simplified = HashMap::new();
-        while let Some(id) = if topo {
-            topological.pop()
-        } else {
-            ready.pop().map(|(_, _, id)| id)
-        } {
-            traversed += 1;
+        // Git reverses the selected commits before it looks at any diff, so
+        // the diff filters neither extend the count nor see newer paths.
+        let hold = walk.reverse && (options.follow || pickaxe.is_some());
+        let mut held = Vec::new();
+        let mut replayed = false;
+        let mut full = false;
+        loop {
+            let next = if replayed || full {
+                None
+            } else if let Some(fixed) = &mut fixed {
+                fixed.pop()
+            } else if topo {
+                topological.pop()
+            } else {
+                ready.pop().map(|(_, _, id)| id)
+            };
+            traversed += usize::from(next.is_some());
+            let id = if let Some(id) = next {
+                id
+            } else {
+                replayed = true;
+                match held.pop() {
+                    Some(id) => id,
+                    None => break,
+                }
+            };
             let (parents, show, parent_count) = &visible[&id];
             let node = &nodes[&id];
             let source = sources[&id];
@@ -1189,26 +1302,66 @@ impl Repository {
                     }
                 })
             });
-            if *show
-                && walk.selects_parent_count(*parent_count)
-                && selection
-                    .as_ref()
-                    .is_none_or(|selected| selected.contains_key(&id))
-                && filter.within_date_filter(node.time)
-                && filter.matches_with_mailmap(
-                    &Commit::parse(&node.data, self.object_hash())?,
-                    mailmap,
-                )?
-            {
-                let followed_path = followed.get(&id);
-                let paths = followed_path.map_or(paths, std::slice::from_ref);
+            let selected = replayed
+                || *show
+                    && walk.selects_parent_count(*parent_count)
+                    && selection
+                        .as_ref()
+                        .is_none_or(|selected| selected.contains_key(&id))
+                    && filter.within_date_filter(node.time)
+                    && filter.matches_with_mailmap(
+                        &Commit::parse(&node.data, self.object_hash())?,
+                        mailmap,
+                    )?
+                    && past_skip(&mut skip);
+            if selected && hold && !replayed {
+                held.push(id);
+                full = held.len() == limit;
+            } else if selected {
+                // Only a commit that got this far passes a rename on.
+                let track = options.follow.then(|| {
+                    let path = followed.remove(&id);
+                    path.unwrap_or_else(|| current.clone())
+                });
+                let mut renamed = None;
+                if let Some(track) = &track {
+                    current.clone_from(track);
+                    let lines = if walk.first_parent {
+                        node.parents.len().min(1)
+                    } else {
+                        node.parents.len()
+                    };
+                    for (index, parent) in node.parents[..lines].iter().enumerate() {
+                        let old = nodes[parent].tree;
+                        let local =
+                            changes.between(Some(old), node.tree, std::slice::from_ref(track))?;
+                        let mut path = track.clone();
+                        if let Some(Change {
+                            before: None,
+                            after: Some(added),
+                            ..
+                        }) = local.get(track)
+                            && let Some(origin) =
+                                changes.follow_origin(old, node.tree, added, options)?
+                        {
+                            path.clone_from(&origin.0.from);
+                            if index == 0 {
+                                renamed = Some(origin);
+                            }
+                        }
+                        if lines == 1 {
+                            current.clone_from(&path);
+                        }
+                        followed.insert(*parent, path);
+                    }
+                }
                 let mut pair = if trace.is_none()
                     && (!merge || walk.first_parent)
-                    && (options.diff != HistoryDiff::None || pickaxe.is_some())
+                    && (options.diff != HistoryDiff::None || pickaxe.is_some() || options.follow)
                 {
                     let parent = node.parents.first().map(|id| nodes[id].tree);
-                    if followed_path.is_some() {
-                        changes.between(parent, node.tree, paths)?
+                    if let Some(track) = &track {
+                        changes.between(parent, node.tree, std::slice::from_ref(track))?
                     } else {
                         changes.between_listing(
                             parent,
@@ -1224,7 +1377,8 @@ impl Repository {
                     || options.similarity.copies.is_some()
                     || options.similarity.copies_harder;
                 let mut detected = if (!classified || pickaxe.is_some() || options.follow)
-                    && paths.is_empty()
+                    && limiting.is_empty()
+                    && !options.follow
                     && (pickaxe.is_some()
                         || matches!(
                             options.diff,
@@ -1243,8 +1397,7 @@ impl Repository {
                         after.before = before;
                     }
                 }
-                if let (Some(path), Some((rename, source, copied))) =
-                    (followed_path, renames.remove(&id))
+                if let (Some(path), Some((rename, source, copied))) = (&track, renamed)
                     && let Some(row) = pair.get_mut(path)
                 {
                     row.before = Some(source);
@@ -1254,72 +1407,76 @@ impl Repository {
                 if let Some(pickaxe) = &mut pickaxe {
                     pair = pickaxe.filter(&mut changes.objects, pair, options.pickaxe_all)?;
                 }
-                if pickaxe.is_none() || !pair.is_empty() {
-                    if skip > 0 {
-                        skip -= 1;
+                if pickaxe.is_none() && !options.follow || !pair.is_empty() {
+                    let (diff, files) = if let Some(trace) = &mut trace {
+                        trace
+                            .get_mut(&id)
+                            .and_then(|row| row.output.take())
+                            .ok_or_else(|| store_corrupt("Missing selected line history"))?
+                    } else if classified
+                        && options.diff != HistoryDiff::None
+                        && !options.follow
+                        && pickaxe.is_none()
+                    {
+                        render_classified_history(
+                            self,
+                            &mut changes.objects,
+                            pair,
+                            node.parents.first().map(|id| nodes[id].tree),
+                            options.diff,
+                            options.similarity,
+                        )?
                     } else {
-                        let (diff, files) = if let Some(trace) = &mut trace {
-                            trace
-                                .get_mut(&id)
-                                .and_then(|row| row.output.take())
-                                .ok_or_else(|| store_corrupt("Missing selected line history"))?
-                        } else if classified
-                            && options.diff != HistoryDiff::None
-                            && !options.follow
-                            && pickaxe.is_none()
-                        {
-                            render_classified_history(
-                                self,
-                                &mut changes.objects,
-                                pair,
-                                node.parents.first().map(|id| nodes[id].tree),
-                                options.diff,
-                                options.similarity,
-                            )?
-                        } else {
-                            render_history_diff(
-                                &mut changes.objects,
-                                pair,
-                                &detected,
-                                options.diff,
-                                Some(&mut abbreviations),
-                            )?
-                        };
-                        // Following one parent or excluding a range affects the
-                        // lanes, not the parent IDs in a commit header. Path
-                        // simplification rewrites those IDs only on request.
-                        let rewrite = walk.rewrite_merges()
-                            || (!paths.is_empty() && (options.graph || walk.include_parents));
-                        let display_parents = if rewrite {
-                            graph_parents(parents, &visible, &mut simplified)?
-                        } else {
-                            node.parents.clone()
-                        };
-                        let graph_parents =
-                            (options.graph && !rewrite && *parents != display_parents)
-                                .then(|| Box::from(parents.as_slice()));
-                        entries.push(HistoryEntry {
-                            id,
-                            shallow: node.shallow,
-                            abbreviation: abbreviations.abbreviate(id)?,
-                            source: tips[source].1.clone(),
-                            data: node.data.clone(),
-                            display_parents,
-                            graph_parents,
-                            decorations: decorations.remove(&id).unwrap_or_default(),
-                            files,
-                            name_status: options.diff == HistoryDiff::NameStatus,
-                            diff,
-                            mark,
-                        });
-                        if entries.len() == limit {
-                            break;
-                        }
+                        render_history_diff(
+                            &mut changes.objects,
+                            pair,
+                            &detected,
+                            options.diff,
+                            Some(&mut abbreviations),
+                        )?
+                    };
+                    let display_parents = if rewrite {
+                        rewritten_parents(id, &visible, &cut, &mut simplified)?
+                    } else {
+                        node.parents.clone()
+                    };
+                    let lanes: Vec<_> = if rewrite {
+                        let shown = display_parents.iter().copied();
+                        shown.filter(|id| visible.contains_key(id)).collect()
+                    } else {
+                        let walked = parents.iter().copied();
+                        walked.filter(|id| !off_path(id)).collect()
+                    };
+                    let graph_parents = (options.graph && lanes != display_parents)
+                        .then(|| Box::from(lanes.as_slice()));
+                    entries.push(HistoryEntry {
+                        id,
+                        shallow: node.shallow,
+                        abbreviation: abbreviations.abbreviate(id)?,
+                        source: tips[source].1.clone(),
+                        data: node.data.clone(),
+                        display_parents,
+                        graph_parents,
+                        decorations: decorations.remove(&id).unwrap_or_default(),
+                        files,
+                        name_status: options.diff == HistoryDiff::NameStatus,
+                        diff,
+                        mark,
+                    });
+                    if entries.len() == limit {
+                        full = true;
+                        break;
                     }
                 }
             }
+            if replayed {
+                continue;
+            }
             for &parent in parents {
                 sources.entry(parent).or_insert(source);
+                if fixed.is_some() {
+                    continue;
+                }
                 let count = children
                     .get_mut(&parent)
                     .ok_or_else(|| store_corrupt("Missing commit parent edge"))?;
@@ -1333,8 +1490,11 @@ impl Repository {
                 }
             }
         }
-        if entries.len() < limit && traversed != visible.len() {
+        if !full && traversed != visible.len() {
             return Err(store_corrupt("Cyclic commit history"));
+        }
+        if hold {
+            entries.reverse();
         }
         if walk.boundary {
             let shown: HashSet<_> = entries.iter().map(|entry| entry.id).collect();
@@ -1420,8 +1580,8 @@ impl Repository {
             return Ok(None);
         }
         let loaded = match &bloom_keys {
-            Some(keys) => WalkGraph::load_for_paths(&objects, self.object_hash(), keys),
-            None => WalkGraph::load(&objects, self.object_hash()),
+            Some(keys) => WalkGraph::load_deferred_for_paths(&objects, self.object_hash(), keys),
+            None => WalkGraph::load_deferred(&objects, self.object_hash()),
         };
         let graph = match loaded {
             Ok(Some(graph)) => graph,
@@ -1431,7 +1591,38 @@ impl Repository {
             Err(error) => return Err(error.into()),
         };
         let use_bloom = bloom_keys.is_some();
+        match graph.verified_beside(|damaged| {
+            self.history_walk_graph(
+                &graph, damaged, use_bloom, common, revisions, options, specs, filter, pickaxe,
+                mailmap, limits,
+            )
+        }) {
+            Ok(entries) => entries,
+            Err(crate::store::Error::Malformed("missing commit-graph chain layer")) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
 
+    /// The walk of [`Self::history_walk_graph_fast`]. Its result is valid
+    /// only once the graph is verified.
+    #[allow(clippy::too_many_arguments)]
+    fn history_walk_graph(
+        &self,
+        graph: &WalkGraph,
+        damaged: &AtomicBool,
+        use_bloom: bool,
+        common: &crate::fsx::Anchor,
+        revisions: &[&BStr],
+        options: &HistoryOptions<'_>,
+        specs: &crate::pathspec::Pathspecs<'_>,
+        filter: &mut Filter,
+        pickaxe: &mut Option<ChangeFilter>,
+        mailmap: Option<&Mailmap>,
+        limits: GraphLimits,
+    ) -> Result<Option<Vec<HistoryEntry>>, Error> {
+        let walk = &options.walk;
+        let paths = options.paths;
+        let limit = walk.max_count.unwrap_or(usize::MAX);
         let refs = if revisions.iter().all(|r| *r == b"HEAD".as_slice()) {
             self.inner.head_view()?
         } else {
@@ -1522,6 +1713,9 @@ impl Repository {
         let mut rows = 0usize;
         let mut edges = 0usize;
         let mut mark_visited = |pos: u32| -> Result<(), Error> {
+            if damaged.load(Ordering::Relaxed) {
+                return Err(store_corrupt("damaged commit-graph"));
+            }
             if visited.insert(pos) {
                 rows += 1;
                 edges = edges.saturating_add(graph.parents(pos).len());
@@ -1595,7 +1789,7 @@ impl Repository {
                 (true, raw_parents[..take].to_vec())
             } else {
                 eval_graph_path(
-                    &graph,
+                    graph,
                     pos,
                     walk.first_parent,
                     use_bloom,
@@ -1654,7 +1848,7 @@ impl Repository {
                         matched = filter.matches_with_mailmap(&commit, mailmap)?;
                     }
                 }
-                if matched {
+                if matched && past_skip(&mut skip) {
                     let merge = raw_parents.len() > 1;
                     let tree: ObjectId = graph.tree(pos)?.into();
                     let first_parent_tree = raw_parents
@@ -1697,20 +1891,16 @@ impl Repository {
                         pair = pickaxe.filter(&mut changes.objects, pair, options.pickaxe_all)?;
                     }
                     if pickaxe.is_none() || !pair.is_empty() {
-                        if skip > 0 {
-                            skip -= 1;
-                        } else {
-                            if ensure_commit(&mut objects, &mut loaded_data, &mut commit_bytes)?
-                                .is_none()
-                            {
-                                return Ok(None);
-                            }
-                            let Some(data) = loaded_data else {
-                                return Ok(None);
-                            };
-                            let (diff, files) = if classified
-                                && options.diff != HistoryDiff::None
-                                && pickaxe.is_none()
+                        if ensure_commit(&mut objects, &mut loaded_data, &mut commit_bytes)?
+                            .is_none()
+                        {
+                            return Ok(None);
+                        }
+                        let Some(data) = loaded_data else {
+                            return Ok(None);
+                        };
+                        let (diff, files) =
+                            if classified && options.diff != HistoryDiff::None && pickaxe.is_none()
                             {
                                 render_classified_history(
                                     self,
@@ -1729,43 +1919,42 @@ impl Repository {
                                     Some(&mut abbreviations),
                                 )?
                             };
-                            let display_parents = if paths.is_empty() || !walk.include_parents {
-                                raw_parents
-                                    .iter()
-                                    .map(|&pos| graph.id(pos).into())
-                                    .collect()
-                            } else {
-                                resolve_graph_display_parents(
-                                    &graph,
-                                    &follow,
-                                    &excluded,
-                                    filter,
-                                    walk.first_parent,
-                                    use_bloom,
-                                    specs,
-                                    &mut changes,
-                                    &mut eval_cache,
-                                    &mut simplified_cache,
-                                    &mut mark_visited,
-                                )?
-                            };
-                            entries.push(HistoryEntry {
-                                id,
-                                shallow: false,
-                                abbreviation: abbreviations.abbreviate(id)?,
-                                source: tips[source].1.clone(),
-                                data,
-                                display_parents,
-                                graph_parents: None,
-                                decorations: decorations.remove(&id).unwrap_or_default(),
-                                files,
-                                name_status: options.diff == HistoryDiff::NameStatus,
-                                diff,
-                                mark: None,
-                            });
-                            if entries.len() == limit {
-                                break;
-                            }
+                        let display_parents = if paths.is_empty() || !walk.include_parents {
+                            raw_parents
+                                .iter()
+                                .map(|&pos| graph.id(pos).into())
+                                .collect()
+                        } else {
+                            resolve_graph_display_parents(
+                                graph,
+                                &follow,
+                                &excluded,
+                                filter,
+                                walk.first_parent,
+                                use_bloom,
+                                specs,
+                                &mut changes,
+                                &mut eval_cache,
+                                &mut simplified_cache,
+                                &mut mark_visited,
+                            )?
+                        };
+                        entries.push(HistoryEntry {
+                            id,
+                            shallow: false,
+                            abbreviation: abbreviations.abbreviate(id)?,
+                            source: tips[source].1.clone(),
+                            data,
+                            display_parents,
+                            graph_parents: None,
+                            decorations: decorations.remove(&id).unwrap_or_default(),
+                            files,
+                            name_status: options.diff == HistoryDiff::NameStatus,
+                            diff,
+                            mark: None,
+                        });
+                        if entries.len() == limit {
+                            break;
                         }
                     }
                 }
@@ -1785,7 +1974,7 @@ impl Repository {
         }
         if rows != 0 {
             let db = self.inner.object_database()?;
-            if !db.covers_graph_positions(&graph, &visited.set_positions())? {
+            if !db.covers_graph_positions(graph, &visited.set_positions())? {
                 return Ok(None);
             }
         }
@@ -1814,11 +2003,11 @@ impl Repository {
     ) -> Result<Vec<HistoryEntry>, Error> {
         let walk = &options.walk;
         let limit = walk.max_count.unwrap_or(usize::MAX);
-        let mut nodes: HashMap<ObjectId, Node> = HashMap::new();
+        let mut nodes: IdMap<Node> = IdMap::default();
         let mut edges = 0usize;
         let mut bytes = 0usize;
         let hash = self.object_hash();
-        let mut load = |id: ObjectId, nodes: &mut HashMap<ObjectId, Node>| -> Result<(), Error> {
+        let mut load = |id: ObjectId, nodes: &mut IdMap<Node>| -> Result<(), Error> {
             if nodes.contains_key(&id) {
                 return Ok(());
             }
@@ -1854,14 +2043,14 @@ impl Repository {
             Ok(())
         };
 
-        let mut sources = HashMap::new();
+        let mut sources = IdMap::default();
         let mut ready = BinaryHeap::new();
-        let mut queued = HashSet::new();
+        let mut queued = IdMap::default();
         for (index, &(tip, _)) in tips.iter().enumerate() {
             sources.entry(tip).or_insert(index);
             load(tip, &mut nodes)?;
             let time = nodes[&tip].time;
-            if !filter.too_old(time) && queued.insert(tip) {
+            if !filter.too_old(time) && queued.insert(tip, ()).is_none() {
                 ready.push((time, Reverse(queued.len()), tip));
             }
         }
@@ -1890,6 +2079,7 @@ impl Repository {
                 && (!options.filters.requires_commit()
                     || filter
                         .matches_with_mailmap(&Commit::parse(&nodes[&id].data, hash)?, mailmap)?)
+                && past_skip(&mut skip)
             {
                 let first_parent_tree = if (!merge || walk.first_parent)
                     && (options.diff != HistoryDiff::None || pickaxe.is_some())
@@ -1938,57 +2128,52 @@ impl Repository {
                     pair = pickaxe.filter(&mut changes.objects, pair, options.pickaxe_all)?;
                 }
                 if pickaxe.is_none() || !pair.is_empty() {
-                    if skip > 0 {
-                        skip -= 1;
-                    } else {
-                        let (diff, files) =
-                            if classified && options.diff != HistoryDiff::None && pickaxe.is_none()
-                            {
-                                render_classified_history(
-                                    self,
-                                    &mut changes.objects,
-                                    pair,
-                                    first_parent_tree,
-                                    options.diff,
-                                    options.similarity,
-                                )?
-                            } else {
-                                render_history_diff(
-                                    &mut changes.objects,
-                                    pair,
-                                    &detected,
-                                    options.diff,
-                                    Some(abbreviations),
-                                )?
-                            };
-                        entries.push(HistoryEntry {
-                            id,
-                            shallow: nodes[&id].shallow,
-                            abbreviation: abbreviations.abbreviate(id)?,
-                            source: tips[source].1.clone(),
-                            data: std::mem::take(
-                                &mut nodes
-                                    .get_mut(&id)
-                                    .ok_or_else(|| store_corrupt("missing log node"))?
-                                    .data,
-                            ),
-                            display_parents: all_parents.clone(),
-                            graph_parents: None,
-                            decorations: decorations.remove(&id).unwrap_or_default(),
-                            files,
-                            name_status: options.diff == HistoryDiff::NameStatus,
-                            diff,
-                            mark: None,
-                        });
-                        if entries.len() == limit {
-                            break;
-                        }
+                    let (diff, files) =
+                        if classified && options.diff != HistoryDiff::None && pickaxe.is_none() {
+                            render_classified_history(
+                                self,
+                                &mut changes.objects,
+                                pair,
+                                first_parent_tree,
+                                options.diff,
+                                options.similarity,
+                            )?
+                        } else {
+                            render_history_diff(
+                                &mut changes.objects,
+                                pair,
+                                &detected,
+                                options.diff,
+                                Some(abbreviations),
+                            )?
+                        };
+                    entries.push(HistoryEntry {
+                        id,
+                        shallow: nodes[&id].shallow,
+                        abbreviation: abbreviations.abbreviate(id)?,
+                        source: tips[source].1.clone(),
+                        data: std::mem::take(
+                            &mut nodes
+                                .get_mut(&id)
+                                .ok_or_else(|| store_corrupt("missing log node"))?
+                                .data,
+                        ),
+                        display_parents: all_parents.clone(),
+                        graph_parents: None,
+                        decorations: decorations.remove(&id).unwrap_or_default(),
+                        files,
+                        name_status: options.diff == HistoryDiff::NameStatus,
+                        diff,
+                        mark: None,
+                    });
+                    if entries.len() == limit {
+                        break;
                     }
                 }
             }
             for &parent in follow {
                 sources.entry(parent).or_insert(source);
-                if queued.insert(parent) {
+                if queued.insert(parent, ()).is_none() {
                     load(parent, &mut nodes)?;
                     let parent_time = nodes[&parent].time;
                     if !filter.too_old(parent_time) {
@@ -2009,6 +2194,7 @@ impl Repository {
         &self,
         revisions: &[&BStr],
         walk: &RevListOptions,
+        since: Option<i64>,
     ) -> Result<Option<GraphSelection>, Error> {
         if !walk.uses_graph_selection() && !walk.left_right {
             return Ok(None);
@@ -2033,7 +2219,12 @@ impl Repository {
         } else {
             revisions
         };
-        let listed = self.rev_list(revisions, &options, GraphLimits::default())?;
+        let filters = FilterOptions {
+            since,
+            ..FilterOptions::default()
+        };
+        let limits = GraphLimits::default();
+        let listed = self.rev_list_filtered(revisions, &options, limits, &filters)?;
         Ok(Some(
             listed
                 .commits
@@ -2240,6 +2431,7 @@ pub(crate) fn render_classified_history(
         &new,
         Some(options.copies.unwrap_or(50)),
         options,
+        |_| false,
         |entry, _| Ok(diff_blob(objects, entry)?.data),
     )?;
     let mut result = DiffReport::default();
@@ -2458,7 +2650,11 @@ fn resolve_graph_display_parents(
         let mut current = parent;
         let mut chain = Vec::new();
         let destination = loop {
-            if excluded.contains(current) || filter.too_old(graph.time(current)) {
+            // A parent outside the range ends the search and is kept.
+            if excluded.contains(current) {
+                break Some(current);
+            }
+            if filter.too_old(graph.time(current)) {
                 break None;
             }
             if let Some(&dest) = simplified.get(&current) {
@@ -2498,28 +2694,36 @@ fn resolve_graph_display_parents(
     Ok(result)
 }
 
-fn graph_parents(
-    parents: &[ObjectId],
+/// The nearest shown commit behind each parent of `id`. `cut` holds the
+/// parents of commits at the edge of the range. A parent outside the range
+/// ends the search and is kept.
+fn rewritten_parents(
+    id: ObjectId,
     visible: &HashMap<ObjectId, (Vec<ObjectId>, bool, usize)>,
+    cut: &HashMap<ObjectId, Vec<ObjectId>>,
     simplified: &mut HashMap<ObjectId, Option<ObjectId>>,
 ) -> Result<Vec<ObjectId>, Error> {
+    let edges = |id: &ObjectId| {
+        let (parents, show, _) = visible.get(id)?;
+        Some((cut.get(id).unwrap_or(parents).as_slice(), *show))
+    };
     let mut result = Vec::new();
     let mut seen = HashSet::new();
-    for &parent in parents {
+    for &parent in edges(&id).map_or(&[][..], |(parents, _)| parents) {
         let mut current = parent;
         let mut chain = Vec::new();
         let destination = loop {
             if let Some(destination) = simplified.get(&current) {
                 break *destination;
             }
-            match visible.get(&current) {
-                Some((_, true, _)) => break Some(current),
-                Some((parents, false, _)) if parents.len() == 1 => {
+            match edges(&current) {
+                None | Some((_, true)) => break Some(current),
+                Some(([next], false)) => {
                     if chain.len() >= visible.len() {
                         return Err(store_corrupt("Cyclic simplified commit history"));
                     }
                     chain.push(current);
-                    current = parents[0];
+                    current = *next;
                 }
                 _ => break None,
             }

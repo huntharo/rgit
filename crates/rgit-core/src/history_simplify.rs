@@ -13,6 +13,35 @@ pub(crate) struct Decision {
     /// Differs from the first parent but agrees with a later one, before
     /// parent rewriting. The walk still follows the TREESAME edge.
     pub pulls: bool,
+    /// The one parent that children of a hidden commit take in its place.
+    /// Without one, a hidden commit stays in their parent list.
+    forward: Option<ObjectId>,
+}
+
+/// What a revision range leaves out.
+pub(crate) struct Range<'a> {
+    /// Commits that are never shown nor walked past.
+    pub excluded: &'a dyn Fn(ObjectId) -> bool,
+    /// Excluded commits that the command line names. As merge parents these
+    /// count like selected commits, and other excluded ones count only when
+    /// a merge has no such parent.
+    pub bottoms: &'a HashSet<ObjectId>,
+}
+
+impl Range<'_> {
+    fn relevant(&self, id: ObjectId) -> bool {
+        self.bottoms.contains(&id) || !(self.excluded)(id)
+    }
+
+    /// The only parent, or the only relevant one.
+    fn sole_parent(&self, parents: &[ObjectId]) -> Option<ObjectId> {
+        if let [only] = parents {
+            return Some(*only);
+        }
+        let mut relevant = parents.iter().filter(|&&id| self.relevant(id));
+        let first = relevant.next().copied();
+        first.filter(|_| relevant.next().is_none())
+    }
 }
 
 impl RevListOptions {
@@ -26,7 +55,7 @@ pub(crate) fn simplify(
     walk: &RevListOptions,
     paths: &[Vec<u8>],
     tips: impl Iterator<Item = ObjectId>,
-    excluded: &HashSet<ObjectId>,
+    range: &Range<'_>,
     node: impl FnMut(ObjectId) -> Result<(ObjectId, Vec<ObjectId>, bool), Error>,
     graph: bool,
 ) -> Result<HashMap<ObjectId, Decision>, Error> {
@@ -35,7 +64,7 @@ pub(crate) fn simplify(
         walk,
         paths,
         tips,
-        excluded,
+        range,
         node,
         Mode {
             graph,
@@ -50,18 +79,20 @@ pub(crate) struct Mode {
 }
 
 // Process parents before children without recursion, even with skewed dates.
-// A hidden commit forwards to its sole simplified parent. An irrelevant root
+// A hidden commit forwards to its sole relevant parent. An irrelevant root
 // forwards to nothing. Excluded range boundaries remain distinct parents.
 pub(crate) fn simplify_history(
     repo: &Repository,
     walk: &RevListOptions,
     paths: &[Vec<u8>],
     tips: impl Iterator<Item = ObjectId>,
-    excluded: &HashSet<ObjectId>,
+    range: &Range<'_>,
     mut node: impl FnMut(ObjectId) -> Result<(ObjectId, Vec<ObjectId>, bool), Error>,
     mode: Mode,
 ) -> Result<HashMap<ObjectId, Decision>, Error> {
     let rewrite = walk.rewrite_merges();
+    // An ancestry path needs every line that joins it.
+    let full_history = walk.full_history || walk.ancestry_path;
     let specs = Pathspecs::with_attributes(&repo.inner, paths)?;
     let mut changes = TreeChanges::new(repo)?;
     let decorated = if walk.simplify_by_decoration {
@@ -72,9 +103,9 @@ pub(crate) fn simplify_history(
     let mut pending: Vec<_> = tips.map(|id| (id, false)).collect();
     let mut visiting = HashSet::new();
     let mut decisions = HashMap::<ObjectId, Decision>::new();
-    let mut generation = HashMap::new();
+    let mut lines = Lines::default();
     while let Some((id, done)) = pending.pop() {
-        if excluded.contains(&id) || decisions.contains_key(&id) {
+        if (range.excluded)(id) || decisions.contains_key(&id) {
             continue;
         }
         let (tree, raw_parents, bloom_unchanged) = node(id)?;
@@ -94,12 +125,8 @@ pub(crate) fn simplify_history(
         visiting.remove(&id);
         let important =
             decorated.contains_key(&id) || (paths.is_empty() && !walk.simplify_by_decoration);
-        let mut show = important;
+        let mut changed = Changed::default();
         let mut edges = Vec::new();
-        if parents.is_empty() {
-            // A root is tested against the empty tree even if decorated.
-            show = paths.is_empty() || !changes.between_with(None, tree, &specs)?.is_empty();
-        }
         let mut first_differs = false;
         let mut pulls = false;
         let mut equal = HashSet::new();
@@ -116,28 +143,28 @@ pub(crate) fn simplify_history(
             } else if first_differs && same {
                 pulls = true;
             }
-            show |= !same;
-            if !rewrite && !walk.full_history && same {
-                edges = if mode.graph
-                    && let Some(step) = decisions.get(&parent)
-                    && !step.show
-                {
-                    step.parents.clone()
-                } else {
-                    vec![parent]
+            let relevant = range.relevant(parent);
+            changed.count(relevant, !same);
+            let step = decisions.get(&parent).filter(|step| !step.show);
+            // An excluded branch may have brought the whole change, so it
+            // never hides the others.
+            if !rewrite && !full_history && same && relevant {
+                edges = match step {
+                    Some(step) if mode.graph => step.parents.clone(),
+                    _ => vec![parent],
                 };
-                show = false;
+                changed = Changed::default();
                 break;
             }
             let mut target = parent;
             if (rewrite || mode.graph)
-                && let Some(step) = decisions.get(&parent)
-                && !step.show
+                && let Some(step) = step
             {
-                let Some(&next) = step.parents.first() else {
-                    continue;
-                };
-                target = next;
+                match step.forward {
+                    Some(next) => target = next,
+                    None if step.parents.is_empty() => continue,
+                    None => {}
+                }
             }
             if same {
                 equal.insert(target);
@@ -146,78 +173,147 @@ pub(crate) fn simplify_history(
                 edges.push(target);
             }
         }
-        if rewrite && !parents.is_empty() {
+        if rewrite {
+            for &edge in &edges {
+                if (range.excluded)(edge) {
+                    lines.measure(edge, &mut node)?;
+                }
+            }
+        }
+        let mut show = changed.differs();
+        let mut forward = range.sole_parent(&edges);
+        if parents.is_empty() {
+            // A root is tested against the empty tree even if decorated.
+            show = paths.is_empty() || !changes.between_with(None, tree, &specs)?.is_empty();
+        } else if rewrite {
             if edges.len() > 1 {
-                reduce(&mut edges, &equal, &decisions, &generation);
+                lines.reduce(&mut edges, &equal);
+                forward = range.sole_parent(&edges);
             }
             // Keep a merge joining independent lines, or an actual change
             // relative to its sole remaining parent.
-            show = match edges.as_slice() {
-                [] => {
+            show = match forward {
+                _ if edges.is_empty() => {
                     important
                         || (!paths.is_empty()
                             && !changes.between_with(None, tree, &specs)?.is_empty())
                 }
-                [parent] => !equal.contains(parent),
-                _ => true,
+                Some(parent) => !equal.contains(&parent),
+                None => true,
             };
-        } else if mode.graph && walk.full_history && parents.len() > 1 {
+        } else if mode.graph && changed.relevant > 1 {
+            // Rewritten parents need the merge that joins their lines.
             show = true;
         }
         // Retain a pull before rewriting its children. Delaying this until
         // rendering would bypass earlier pulls in a chain of merges.
         show |= mode.show_pulls && pulls;
-        let depth = edges
-            .iter()
-            .filter_map(|p| generation.get(p))
-            .max()
-            .copied()
-            .unwrap_or(0usize);
-        generation.insert(id, depth + 1);
+        lines.insert(id, edges.clone());
         decisions.insert(
             id,
             Decision {
                 parents: edges,
                 show,
                 pulls,
+                forward,
             },
         );
     }
     Ok(decisions)
 }
 
-// Eliminate parents reachable from other parents. Stop at the shallowest
-// candidate generation and preserve at least one TREESAME edge when a merge
-// discarded the other side's changes.
-fn reduce(
-    edges: &mut Vec<ObjectId>,
-    equal: &HashSet<ObjectId>,
-    decisions: &HashMap<ObjectId, Decision>,
-    generation: &HashMap<ObjectId, usize>,
-) {
-    let depth = |id: &ObjectId| generation.get(id).copied().unwrap_or(0);
-    let floor = edges.iter().map(depth).min().unwrap_or(0);
-    let mut redundant = HashSet::new();
-    let mut pending = edges.clone();
-    while let Some(id) = pending.pop() {
-        if depth(&id) <= floor {
-            continue;
+/// How a commit compares with the parents its simplified history follows.
+#[derive(Default)]
+struct Changed {
+    relevant: usize,
+    differs: bool,
+    differs_from_excluded: bool,
+}
+
+impl Changed {
+    fn count(&mut self, relevant: bool, differs: bool) {
+        if relevant {
+            self.relevant += 1;
+            self.differs |= differs;
+        } else {
+            self.differs_from_excluded |= differs;
         }
-        if let Some(step) = decisions.get(&id) {
-            for &parent in &step.parents {
-                if depth(&parent) >= floor && redundant.insert(parent) {
-                    pending.push(parent);
+    }
+
+    /// Excluded parents have a say only when there is no other.
+    fn differs(&self) -> bool {
+        if self.relevant == 0 {
+            self.differs_from_excluded
+        } else {
+            self.differs
+        }
+    }
+}
+
+/// Simplified parents, with each commit one deeper than its deepest parent.
+/// Excluded commits join with the parents they have.
+#[derive(Default)]
+struct Lines(HashMap<ObjectId, (usize, Vec<ObjectId>)>);
+
+impl Lines {
+    fn depth(&self, id: &ObjectId) -> usize {
+        self.0.get(id).map_or(0, |(depth, _)| *depth)
+    }
+
+    fn insert(&mut self, id: ObjectId, parents: Vec<ObjectId>) {
+        let depth = parents.iter().map(|p| self.depth(p)).max().unwrap_or(0);
+        self.0.insert(id, (depth + 1, parents));
+    }
+
+    /// Record an excluded commit and its ancestors, each once per walk.
+    fn measure(
+        &mut self,
+        id: ObjectId,
+        node: &mut impl FnMut(ObjectId) -> Result<(ObjectId, Vec<ObjectId>, bool), Error>,
+    ) -> Result<(), Error> {
+        let mut pending = vec![(id, None)];
+        while let Some((id, parents)) = pending.pop() {
+            if self.0.contains_key(&id) {
+                continue;
+            }
+            if let Some(parents) = parents {
+                self.insert(id, parents);
+                continue;
+            }
+            let (_, parents, _) = node(id)?;
+            let older: Vec<_> = parents.iter().map(|&parent| (parent, None)).collect();
+            pending.push((id, Some(parents)));
+            pending.extend(older);
+        }
+        Ok(())
+    }
+
+    /// Eliminate parents reachable from other parents. Stop at the depth of
+    /// the shallowest candidate, and preserve at least one TREESAME edge
+    /// when a merge discarded the other side's changes.
+    fn reduce(&self, edges: &mut Vec<ObjectId>, equal: &HashSet<ObjectId>) {
+        let floor = edges.iter().map(|id| self.depth(id)).min().unwrap_or(0);
+        let mut redundant = HashSet::new();
+        let mut pending = edges.clone();
+        while let Some(id) = pending.pop() {
+            if let Some((depth, parents)) = self.0.get(&id)
+                && *depth > floor
+            {
+                for &parent in parents {
+                    if self.depth(&parent) >= floor && redundant.insert(parent) {
+                        pending.push(parent);
+                    }
                 }
             }
         }
+        if !equal.is_empty()
+            && equal.is_subset(&redundant)
+            && let Some(parent) = edges.iter().find(|p| equal.contains(p))
+        {
+            redundant.remove(parent);
+        }
+        edges.retain(|p| !redundant.contains(p));
     }
-    if !equal.is_empty()
-        && equal.is_subset(&redundant)
-        && let Some(parent) = edges.iter().find(|p| equal.contains(p))
-    {
-        redundant.remove(parent);
-    }
-    edges.retain(|p| !redundant.contains(p));
 }
 
 pub(crate) fn selected(

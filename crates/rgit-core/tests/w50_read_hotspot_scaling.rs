@@ -7,6 +7,7 @@ use std::{fs, io::Write, path::Path, process::Stdio};
 
 use rgit_core::{
     BStr, GraphLimits, Repository,
+    log_show::HistoryDiff,
     ref_format::{Format, RefQuery, RefSource},
     rev_list::RevListOptions,
     store::{HotpathCounters, hotpath_counters, reset_hotpath_counters},
@@ -163,6 +164,28 @@ fn nested_blame_tree_scans_grow_linearly() -> Result {
     Ok(())
 }
 
+fn query<'a>(format: &'a Format, patterns: &'a [Vec<u8>]) -> RefQuery<'a> {
+    RefQuery {
+        source: RefSource::All,
+        patterns,
+        include_root: false,
+        exclude: &[],
+        start_after: None,
+        quote: None,
+        merged: &[],
+        no_merged: &[],
+        contains: &[],
+        no_contains: &[],
+        points_at: &[],
+        ignore_case: false,
+        sort: &[],
+        count: None,
+        format,
+        config_directory: None,
+        config_overrides: &[],
+    }
+}
+
 /// Listing refs opens the pack catalog once and reads each ref's object a
 /// bounded number of times, whether the refs are packed or loose.
 #[test]
@@ -206,25 +229,7 @@ fn ref_listing_work_is_linear_in_refs() -> Result {
             .stdout;
             let repo = Repository::discover(root)?;
             reset_hotpath_counters();
-            let listed = repo.ref_rows(&RefQuery {
-                source: RefSource::All,
-                patterns: &[],
-                include_root: false,
-                exclude: &[],
-                start_after: None,
-                quote: None,
-                merged: &[],
-                no_merged: &[],
-                contains: &[],
-                no_contains: &[],
-                points_at: &[],
-                ignore_case: false,
-                sort: &[],
-                count: None,
-                format: &format,
-                config_directory: None,
-                config_overrides: &[],
-            })?;
+            let listed = repo.ref_rows(&query(&format, &[]))?;
             let work = hotpath_counters();
             let mut text = Vec::new();
             for row in listed {
@@ -245,5 +250,78 @@ fn ref_listing_work_is_linear_in_refs() -> Result {
         rows.push(reads);
     }
     eprintln!("ref listing object work [packed, loose] {rows:?}");
+    Ok(())
+}
+
+/// A short log reads the commits it prints and the parents it must compare
+/// their dates with. The length of the history does not matter.
+#[test]
+fn bounded_log_work_ignores_history_length() -> Result {
+    const SHOWN: usize = 50;
+    for graph in [false, true] {
+        let mut reads = Vec::new();
+        for commits in [500, 1000, 2000] {
+            let dir = init()?;
+            let root = dir.path();
+            history(root, 0, commits)?;
+            if graph {
+                git(root, &["commit-graph", "write", "--reachable"])?;
+            }
+            let repo = Repository::discover(root)?;
+            reset_hotpath_counters();
+            let entries = repo.history(BStr::new(b"HEAD"), SHOWN, &[], HistoryDiff::None, false)?;
+            let work = hotpath_counters();
+            assert_eq!(entries.len(), SHOWN);
+            // Merges put a side commit beside the first-parent chain.
+            assert!(
+                work.odb_commit_reads <= SHOWN + 4,
+                "graph={graph} {commits}: {work:?}"
+            );
+            reads.push(work.odb_commit_reads);
+        }
+        assert!(
+            reads.iter().all(|&n| n == reads[0]),
+            "graph={graph}: {reads:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Listing one directory of refs examines only its own refs' objects.
+#[test]
+fn one_directory_of_refs_costs_the_same_in_any_repository() -> Result {
+    let format = Format::parse("%(refname) %(objecttype) %(objectname)")?;
+    for storage in ["packed", "loose"] {
+        let mut reads = Vec::new();
+        for groups in [10, 20, 40] {
+            let dir = init()?;
+            let root = dir.path();
+            history(root, 0, 8)?;
+            let mut stream = Vec::new();
+            for group in 0..groups {
+                for nth in 0..10 {
+                    // Every ref names its own object.
+                    write!(
+                        stream,
+                        "tag g{group:03}/t{nth}\nfrom refs/heads/main\ntagger Test <test@example.invalid> 1767300000 +0000\ndata 9\ntag {group:03}/{nth}\n"
+                    )?;
+                }
+            }
+            import(root, &stream)?;
+            if storage == "packed" {
+                git(root, &["pack-refs", "--all"])?;
+            }
+            let repo = Repository::discover(root)?;
+            reset_hotpath_counters();
+            let listed = repo.ref_rows(&query(&format, &[b"refs/tags/g005/".to_vec()]))?;
+            let work = hotpath_counters();
+            assert_eq!(listed.len(), 10, "{storage} {groups}");
+            reads.push(work.object_reads + work.header_lookups);
+        }
+        assert!(
+            reads[0] <= 40 && reads.iter().all(|&n| n == reads[0]),
+            "{storage}: {reads:?}"
+        );
+    }
     Ok(())
 }

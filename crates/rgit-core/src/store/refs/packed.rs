@@ -1,0 +1,623 @@
+//! A flat, sorted view of `packed-refs`. Names stay in the file's bytes,
+//! so listing many references allocates one row table instead of a map node
+//! and a name per reference.
+use std::{cell::RefCell, collections::BTreeMap, fs::File, ops::Range};
+
+use bstr::ByteSlice;
+
+use super::{
+    Error, HashKind, Oid, PACKED_REFS_LIMIT, PackedRef, REF_COUNT_LIMIT, REF_LIMIT,
+    is_per_worktree, oid_from_hex, validate_name,
+};
+use crate::store::pack::file_read_exact_at;
+
+/// The bytes of a line are found again by offset, so a row owns no name.
+struct Row {
+    name: Range<u32>,
+    value: PackedRef,
+}
+
+pub(super) struct PackedRefs {
+    kind: HashKind,
+    store: Store,
+}
+
+enum Store {
+    /// Every reference, validated and in name order.
+    All { bytes: Vec<u8>, rows: Vec<Row> },
+    /// The file declares name order. Lookups search it with positional
+    /// reads and validate only the lines they return. The open file stays
+    /// readable when a writer replaces it.
+    Sorted {
+        file: RefCell<File>,
+        first: usize,
+        len: usize,
+    },
+}
+
+/// Bytes read around each probe of a sorted file. A line needs at most
+/// `REF_LIMIT` bytes of name and one object name.
+const PROBE: usize = 2 * REF_LIMIT;
+
+/// Whether every byte is common in names and none can break a rule. Other
+/// names take the full validator.
+fn plain(name: &[u8]) -> bool {
+    const PLAIN: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut byte = 0;
+        while byte < 256 {
+            table[byte] = (byte as u8).is_ascii_alphanumeric()
+                || matches!(byte as u8, b'/' | b'-' | b'_' | b'+' | b'#' | b'=');
+            byte += 1;
+        }
+        table
+    };
+    let mut ok = name.starts_with(b"refs/") && name.len() <= REF_LIMIT;
+    let mut previous = b'/';
+    for &byte in name {
+        ok &= PLAIN[usize::from(byte)] & (byte != b'/' || previous != b'/');
+        previous = byte;
+    }
+    ok && previous != b'/'
+}
+
+pub(super) fn check_name(name: &[u8]) -> Result<(), Error> {
+    if plain(name) {
+        return Ok(());
+    }
+    validate_name(name)
+}
+
+fn line_end(bytes: &[u8], at: usize) -> usize {
+    bytes[at..].find_byte(b'\n').map_or(bytes.len(), |n| at + n)
+}
+
+/// Digits in the common spelling. Anything else takes the full decoder,
+/// which reports it.
+fn decode_oid(kind: HashKind, digits: &[u8]) -> Result<Oid, Error> {
+    const BAD: u8 = 0xff;
+    const VALUE: [u8; 256] = {
+        let mut table = [BAD; 256];
+        let mut digit = 0;
+        while digit < 16 {
+            table[b"0123456789abcdef"[digit] as usize] = digit as u8;
+            digit += 1;
+        }
+        table
+    };
+    let mut bytes = [0; 32];
+    let mut seen = 0;
+    for (byte, pair) in bytes.iter_mut().zip(digits.as_chunks::<2>().0) {
+        let (high, low) = (VALUE[usize::from(pair[0])], VALUE[usize::from(pair[1])]);
+        seen |= high | low;
+        *byte = high << 4 | (low & 0xf);
+    }
+    if digits.len() != kind.byte_len() * 2 || seen & 0xf0 != 0 {
+        return oid_from_hex(kind, digits);
+    }
+    Ok(Oid::from_bytes(kind, &bytes[..kind.byte_len()])?)
+}
+
+/// Decode every line, passing each reference with the offset of its name.
+pub(super) fn visit<'b>(
+    bytes: &'b [u8],
+    kind: HashKind,
+    mut found: impl FnMut(usize, &'b [u8], PackedRef),
+) -> Result<(), Error> {
+    let digits = kind.byte_len() * 2;
+    let line_at = |at: usize| {
+        // No reference line ends inside its object name.
+        let probe = (at + digits).min(bytes.len());
+        let end = match bytes[at..probe].find_byte(b'\n') {
+            Some(short) => at + short,
+            None => line_end(bytes, probe),
+        };
+        let line = &bytes[at..end];
+        (line.strip_suffix(b"\r").unwrap_or(line), end + 1)
+    };
+    let mut count = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        let (line, next) = line_at(at);
+        if line.is_empty() || line.starts_with(b"#") {
+            at = next;
+            continue;
+        }
+        if line.starts_with(b"^") {
+            return Err(Error::Malformed("packed-refs peeled line"));
+        }
+        let name = line
+            .get(digits..)
+            .and_then(|tail| tail.strip_prefix(b" "))
+            .ok_or(Error::Malformed("packed reference"))?;
+        check_name(name)?;
+        if name == b"HEAD" || is_per_worktree(name) {
+            return Err(Error::Malformed("packed per-worktree reference"));
+        }
+        if count == REF_COUNT_LIMIT {
+            return Err(Error::Limit("packed reference count"));
+        }
+        count += 1;
+        let mut value = PackedRef {
+            oid: decode_oid(kind, &line[..digits])?,
+            peeled: None,
+        };
+        let start = at + digits + 1;
+        at = next;
+        // A peeled value belongs to the reference directly above it.
+        if bytes.get(at) == Some(&b'^') {
+            let (line, next) = line_at(at);
+            value.peeled = Some(decode_oid(kind, &line[1..])?);
+            at = next;
+        }
+        found(start, name, value);
+    }
+    Ok(())
+}
+
+/// The smallest string above every string that starts with `prefix`.
+fn after_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
+    let end = prefix.iter().rposition(|&byte| byte != 0xff)?;
+    let mut after = prefix[..=end].to_vec();
+    after[end] += 1;
+    Some(after)
+}
+
+impl PackedRefs {
+    pub(super) fn empty(kind: HashKind) -> Self {
+        Self {
+            kind,
+            store: Store::All {
+                bytes: Vec::new(),
+                rows: Vec::new(),
+            },
+        }
+    }
+
+    /// Validate every line.
+    pub(super) fn parse(bytes: Vec<u8>, kind: HashKind) -> Result<Self, Error> {
+        let mut rows: Vec<Row> = Vec::with_capacity(bytes.len() / (kind.byte_len() * 2 + 32));
+        visit(&bytes, kind, |start, name, value| {
+            rows.push(Row {
+                name: start as u32..(start + name.len()) as u32,
+                value,
+            });
+        })?;
+        let name = |row: &Row| &bytes[row.name.start as usize..row.name.end as usize];
+        if !rows.is_sorted_by(|a, b| name(a) < name(b)) {
+            rows.sort_by(|a, b| name(a).cmp(name(b)));
+            if rows.windows(2).any(|pair| name(&pair[0]) == name(&pair[1])) {
+                return Err(Error::Malformed("duplicate packed reference"));
+            }
+        }
+        Ok(Self {
+            kind,
+            store: Store::All { bytes, rows },
+        })
+    }
+
+    /// Search a file that declares name order without reading all of it.
+    pub(super) fn open(mut file: File, len: u64, kind: HashKind) -> Result<Self, Error> {
+        let len = checked_len(len)?;
+        Ok(match sorted_lines(&mut file, len)? {
+            Some(first) => Self {
+                kind,
+                store: Store::Sorted {
+                    file: RefCell::new(file),
+                    first,
+                    len,
+                },
+            },
+            None => Self::parse(read_range(&mut file, 0..len)?, kind)?,
+        })
+    }
+
+    /// The complete parse of a sorted file whose search met something
+    /// unexpected. It reports the line, or restores the order.
+    fn complete(&self) -> Result<Self, Error> {
+        match &self.store {
+            Store::Sorted { file, len, .. } => {
+                Self::parse(read_range(&mut file.borrow_mut(), 0..*len)?, self.kind)
+            }
+            Store::All { .. } => Err(Error::Malformed("packed reference")),
+        }
+    }
+
+    /// A view holding at least the names that start with one of `prefixes`,
+    /// which are sorted and disjoint. `None` when `self` holds every name.
+    pub(super) fn subset(&self, prefixes: &[Vec<u8>]) -> Result<Option<Self>, Error> {
+        if matches!(self.store, Store::All { .. }) {
+            return Ok(None);
+        }
+        let mut lines = Vec::new();
+        for prefix in prefixes {
+            match self.between(prefix, after_prefix(prefix).as_deref())? {
+                Some(found) if lines.is_empty() => lines = found,
+                Some(found) => {
+                    // The last line of the file may lack its newline.
+                    if lines.last() != Some(&b'\n') {
+                        lines.push(b'\n');
+                    }
+                    lines.extend_from_slice(&found);
+                }
+                None => return self.complete().map(Some),
+            }
+        }
+        Self::parse(lines, self.kind).map(Some)
+    }
+
+    pub(super) fn get(&self, name: &[u8]) -> Result<Option<PackedRef>, Error> {
+        match &self.store {
+            Store::All { bytes, rows } => Ok(rows
+                .binary_search_by(|row| {
+                    bytes[row.name.start as usize..row.name.end as usize].cmp(name)
+                })
+                .ok()
+                .map(|at| rows[at].value)),
+            Store::Sorted { .. } => {
+                // The next possible name bounds the read to one reference.
+                let after = [name, b"\0"].concat();
+                let mut found = None;
+                match self.between(name, Some(&after))? {
+                    Some(bytes) => visit(&bytes, self.kind, |_, _, value| found = Some(value))?,
+                    None => found = self.complete()?.get(name)?,
+                }
+                Ok(found)
+            }
+        }
+    }
+
+    /// References whose names start with `prefix`, in name order, from a
+    /// file that was read completely.
+    pub(super) fn range(&self, prefix: &[u8]) -> impl Iterator<Item = (&[u8], PackedRef)> {
+        let (bytes, rows) = match &self.store {
+            Store::All { bytes, rows } => (bytes.as_slice(), rows.as_slice()),
+            Store::Sorted { .. } => (&[][..], &[][..]),
+        };
+        let name = |row: &Row| &bytes[row.name.start as usize..row.name.end as usize];
+        let first = rows.partition_point(|row| name(row) < prefix);
+        let count = rows[first..].partition_point(|row| name(row).starts_with(prefix));
+        rows[first..first + count]
+            .iter()
+            .map(move |row| (name(row), row.value))
+    }
+
+    /// Lines of names from `from` up to, but not including, `to`.
+    fn between(&self, from: &[u8], to: Option<&[u8]>) -> Result<Option<Vec<u8>>, Error> {
+        let Store::Sorted { file, first, len } = &self.store else {
+            return Ok(None);
+        };
+        let file = &mut file.borrow_mut();
+        let digits = self.kind.byte_len() * 2;
+        let Some(start) = seek(file, digits, *first..*len, from)? else {
+            return Ok(None);
+        };
+        let end = match to {
+            Some(to) => seek(file, digits, start..*len, to)?,
+            None => Some(*len),
+        };
+        match end {
+            Some(end) => read_range(file, start..end).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// How many names are held in memory.
+    pub(super) fn len(&self) -> usize {
+        match &self.store {
+            Store::All { rows, .. } => rows.len(),
+            Store::Sorted { .. } => 0,
+        }
+    }
+
+    pub(super) fn into_map(self) -> BTreeMap<Vec<u8>, PackedRef> {
+        self.range(b"")
+            .map(|(name, value)| (name.to_vec(), value))
+            .collect()
+    }
+}
+
+/// Offset within `lines` of the first reference line whose name is not
+/// below `name`, or its end. `None` when a probed line is unexpected.
+fn seek(
+    file: &mut File,
+    digits: usize,
+    lines: Range<usize>,
+    name: &[u8],
+) -> Result<Option<usize>, Error> {
+    let (mut low, mut high) = (lines.start, lines.end);
+    // Halve the range on disk, then finish within one small read. Every
+    // probe finds a line start before `high`.
+    while high - low > 4 * PROBE {
+        let middle = low + (high - low) / 2;
+        let bytes = read_range(file, middle..middle + 2 * PROBE)?;
+        let Some(mut at) = bytes.find_byte(b'\n').map(|end| end + 1) else {
+            return Ok(None);
+        };
+        if bytes.get(at) == Some(&b'^') {
+            at = line_end(&bytes, at) + 1;
+        }
+        let Some((found, _)) = line_name(&bytes, at, digits) else {
+            return Ok(None);
+        };
+        if found < name {
+            low = middle + at;
+        } else {
+            high = middle + at;
+        }
+    }
+    let bytes = read_range(file, low..high)?;
+    if bytes.starts_with(b"^") {
+        // A peeled value without a reference.
+        return Ok(None);
+    }
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'^' {
+            let Some((found, _)) = line_name(&bytes, at, digits) else {
+                return Ok(None);
+            };
+            if found >= name {
+                break;
+            }
+        }
+        at = line_end(&bytes, at) + 1;
+    }
+    Ok(Some(low + at.min(bytes.len())))
+}
+
+/// The name on the line at `at`, and the end of that line.
+fn line_name(bytes: &[u8], at: usize, digits: usize) -> Option<(&[u8], usize)> {
+    let end = line_end(bytes, at.min(bytes.len()));
+    let line = bytes.get(at..end)?;
+    let name = line
+        .strip_suffix(b"\r")
+        .unwrap_or(line)
+        .get(digits..)?
+        .strip_prefix(b" ")?;
+    Some((name, end))
+}
+
+fn read_range(file: &mut File, range: Range<usize>) -> Result<Vec<u8>, Error> {
+    let mut bytes = vec![0; range.len()];
+    file_read_exact_at(file, &mut bytes, range.start as u64)?;
+    Ok(bytes)
+}
+
+fn checked_len(len: u64) -> Result<usize, Error> {
+    if len > PACKED_REFS_LIMIT as u64 {
+        return Err(Error::Limit("repository file size"));
+    }
+    Ok(len as usize)
+}
+
+/// Where the reference lines start in a file whose header declares name
+/// order.
+fn sorted_lines(file: &mut File, len: usize) -> Result<Option<usize>, Error> {
+    let head = read_range(file, 0..len.min(PROBE))?;
+    let end = line_end(&head, 0);
+    let sorted = head[..end]
+        .strip_prefix(b"# pack-refs with:")
+        .is_some_and(|traits| {
+            traits
+                .split(|byte| byte.is_ascii_whitespace())
+                .any(|word| word == b"sorted")
+        });
+    Ok((sorted && end < head.len()).then_some(end + 1))
+}
+
+/// Whether a sorted file holds a name that starts with `prefix`. `None`
+/// when the file has no usable order.
+pub(super) fn sorted_has_prefix(
+    file: &mut File,
+    len: u64,
+    kind: HashKind,
+    prefix: &[u8],
+) -> Result<Option<bool>, Error> {
+    let len = checked_len(len)?;
+    let Some(first) = sorted_lines(file, len)? else {
+        return Ok(None);
+    };
+    let digits = kind.byte_len() * 2;
+    let Some(start) = seek(file, digits, first..len, prefix)? else {
+        return Ok(None);
+    };
+    let line = read_range(file, start..len.min(start + PROBE))?;
+    Ok(Some(
+        line_name(&line, 0, digits).is_some_and(|(name, _)| name.starts_with(prefix)),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    fn stored(raw: &[u8], kind: HashKind) -> Result<PackedRefs, Error> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(raw)?;
+        PackedRefs::open(file, raw.len() as u64, kind)
+    }
+
+    /// Files larger than one probe take the halving search.
+    #[test]
+    fn large_files_are_searched_with_few_bytes() -> Result<(), Error> {
+        for kind in [HashKind::Sha1, HashKind::Sha256] {
+            let oid = "a".repeat(kind.byte_len() * 2);
+            let mut raw = b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
+            for n in 0..20_000 {
+                writeln!(raw, "{oid} refs/tags/v{n:05}\n^{oid}")?;
+            }
+            let refs = stored(&raw, kind)?;
+            for n in [0, 1, 9_999, 10_000, 19_998, 19_999] {
+                let name = format!("refs/tags/v{n:05}");
+                assert!(refs.get(name.as_bytes())?.is_some(), "{name}");
+                assert!(refs.get(format!("{name}x").as_bytes())?.is_none());
+            }
+            for (prefix, count) in [
+                ("refs/tags/v000", 100),
+                ("refs/tags/v199", 100),
+                ("refs/heads/", 0),
+                ("refs/z", 0),
+            ] {
+                let prefixes = [prefix.as_bytes().to_vec()];
+                let found = refs.subset(&prefixes)?.ok_or(Error::Malformed("subset"))?;
+                let Store::All { bytes, rows } = &found.store else {
+                    return Err(Error::Malformed("subset"));
+                };
+                assert_eq!(rows.len(), count, "{prefix}");
+                assert!(bytes.len() <= count * 200, "{prefix} read {}", bytes.len());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_files_keep_peels_and_reject_duplicates() -> Result<(), Error> {
+        for kind in [HashKind::Sha1, HashKind::Sha256] {
+            let oid = "a".repeat(kind.byte_len() * 2);
+            let peel = "b".repeat(kind.byte_len() * 2);
+            let mut raw = Vec::new();
+            for n in 0..10_000 {
+                write!(raw, "{oid} refs/tags/v{n:05}\r\n^{peel}\r\n")?;
+            }
+            let expected = oid_from_hex(kind, peel.as_bytes())?;
+            let refs = PackedRefs::parse(raw.clone(), kind)?;
+            assert_eq!(refs.len(), 10_000);
+            let rows = refs.into_map();
+            assert_eq!(rows.len(), 10_000);
+            assert!(rows.values().all(|row| row.peeled == Some(expected)));
+            write!(raw, "{oid} refs/tags/v00000\n")?;
+            assert!(matches!(
+                PackedRefs::parse(raw, kind),
+                Err(Error::Malformed("duplicate packed reference"))
+            ));
+        }
+        Ok(())
+    }
+
+    fn next(state: &mut u64) -> usize {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*state >> 33) as usize
+    }
+
+    #[test]
+    fn plain_names_are_valid_names() {
+        let alphabet = b"ab/.-@{*~ \\\x7f:lock";
+        let mut state = 7;
+        let mut accepted = 0;
+        for _ in 0..50_000 {
+            let mut name = b"refs/".to_vec();
+            for _ in 0..next(&mut state) % 9 {
+                name.push(alphabet[next(&mut state) % alphabet.len()]);
+            }
+            if plain(&name) {
+                accepted += 1;
+                assert!(validate_name(&name).is_ok(), "{name:?}");
+            }
+        }
+        assert!(accepted > 250);
+    }
+
+    /// Seeking must return what a full parse returns, for every name and
+    /// prefix, with and without peeled lines, CRLF and a final newline.
+    #[test]
+    fn seeking_agrees_with_a_full_parse() -> Result<(), Error> {
+        for kind in [HashKind::Sha1, HashKind::Sha256] {
+            let digits = kind.byte_len() * 2;
+            for seed in 0..60u64 {
+                let mut state = seed;
+                let mut names = std::collections::BTreeSet::new();
+                for _ in 0..next(&mut state) % 30 {
+                    let depth = 1 + next(&mut state) % 3;
+                    let mut name = b"refs".to_vec();
+                    for _ in 0..depth {
+                        let count = 1 + next(&mut state) % 3;
+                        name.push(b'/');
+                        name.extend((0..count).map(|_| b"ab-.z"[next(&mut state) % 5]));
+                    }
+                    if validate_name(&name).is_ok() {
+                        names.insert(name);
+                    }
+                }
+                let ending: &[u8] = if seed % 5 == 0 { b"\r\n" } else { b"\n" };
+                let mut raw = b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
+                for name in &names {
+                    let digit = b"0123456789abcdef"[next(&mut state) % 16];
+                    raw.extend(std::iter::repeat_n(digit, digits));
+                    raw.push(b' ');
+                    raw.extend_from_slice(name);
+                    raw.extend_from_slice(ending);
+                    if next(&mut state).is_multiple_of(3) {
+                        raw.push(b'^');
+                        raw.extend(std::iter::repeat_n(b'f', digits));
+                        raw.extend_from_slice(ending);
+                    }
+                }
+                if seed % 7 == 0 && !names.is_empty() {
+                    raw.truncate(raw.len() - ending.len());
+                }
+                let full = PackedRefs::parse(raw.clone(), kind)?;
+                let lazy = stored(&raw, kind)?;
+                assert!(matches!(lazy.store, Store::Sorted { .. }));
+                let text = |refs: &PackedRefs, key: &[u8]| {
+                    refs.range(key)
+                        .map(|(name, value)| (name.to_vec(), value.oid, value.peeled))
+                        .collect::<Vec<_>>()
+                };
+                let mut keys: Vec<Vec<u8>> = vec![b"".to_vec(), b"a".to_vec(), b"zz".to_vec()];
+                for name in &names {
+                    keys.extend((0..=name.len()).map(|n| name[..n].to_vec()));
+                    keys.push([name.as_slice(), b"!"].concat());
+                }
+                for key in keys {
+                    let listed = text(&full, &key);
+                    let subset = lazy.subset(std::slice::from_ref(&key))?;
+                    assert_eq!(
+                        Some(&listed),
+                        subset.map(|refs| text(&refs, &key)).as_ref(),
+                        "seed {seed} prefix {key:?}"
+                    );
+                    let mut file = tempfile::tempfile()?;
+                    file.write_all(&raw)?;
+                    assert_eq!(
+                        sorted_has_prefix(&mut file, raw.len() as u64, kind, &key)?,
+                        Some(!listed.is_empty()),
+                        "seed {seed} prefix {key:?}"
+                    );
+                    let value = |refs: &PackedRefs| -> Result<_, Error> {
+                        Ok(refs.get(&key)?.map(|found| (found.oid, found.peeled)))
+                    };
+                    assert_eq!(value(&full)?, value(&lazy)?, "seed {seed} name {key:?}");
+                    assert_eq!(value(&full)?.is_some(), names.contains(&key));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A file that claims an order it does not have still lists every name
+    /// once the search notices, and never returns a row out of order.
+    #[test]
+    fn malformed_lines_are_reported_when_reached() {
+        let oid = "a".repeat(40);
+        let header = "# pack-refs with: peeled fully-peeled sorted \n";
+        for (body, prefix) in [
+            (format!("{oid} refs/heads/a\nzz broken\n"), "refs/heads/b"),
+            (format!("^{oid}\n{oid} refs/heads/a\n"), "refs/heads/a"),
+            (format!("{oid} refs/heads/a\n{oid}refs/b\n"), "refs/"),
+        ] {
+            let raw = format!("{header}{body}").into_bytes();
+            let result = stored(&raw, HashKind::Sha1)
+                .and_then(|refs| refs.subset(&[prefix.as_bytes().to_vec()]))
+                .map(|refs| refs.is_some());
+            assert!(
+                matches!(result, Err(Error::Malformed(_))),
+                "{body:?} {result:?}"
+            );
+        }
+    }
+}

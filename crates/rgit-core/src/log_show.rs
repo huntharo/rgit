@@ -134,14 +134,27 @@ impl Encoding {
     }
 }
 
-pub fn commit_subject(message: &[u8]) -> Vec<u8> {
+/// A message line without trailing whitespace. Git's whitespace has neither
+/// form feeds nor vertical tabs, so a line holding only those is not blank.
+pub fn trim_line(line: &[u8]) -> &[u8] {
+    let end = line
+        .iter()
+        .rposition(|&byte| !crate::diff_options::is_space(byte))
+        .map_or(0, |last| last + 1);
+    &line[..end]
+}
+
+/// The lines of a message's first paragraph, trimmed.
+pub fn subject_lines(message: &[u8]) -> impl Iterator<Item = &[u8]> {
     message
         .split(|&byte| byte == b'\n')
-        .skip_while(|line| line.trim_ascii().is_empty())
-        .take_while(|line| !line.trim_ascii().is_empty())
-        .map(<[u8]>::trim_ascii_end)
-        .collect::<Vec<_>>()
-        .join(&b' ')
+        .map(trim_line)
+        .skip_while(|line| line.is_empty())
+        .take_while(|line| !line.is_empty())
+}
+
+pub fn commit_subject(message: &[u8]) -> Vec<u8> {
+    subject_lines(message).collect::<Vec<_>>().join(&b' ')
 }
 
 pub fn split_message(data: &[u8]) -> Result<(&[u8], &[u8]), Error> {

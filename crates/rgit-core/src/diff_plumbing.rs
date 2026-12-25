@@ -449,7 +449,16 @@ fn pair_rows(
             dissimilarity: None,
         })
         .collect::<Vec<_>>();
-    classify_similarity(&mut changes, before, after, renames, similarity, read)?;
+    let unhashed = |_: &[u8]| false;
+    classify_similarity(
+        &mut changes,
+        before,
+        after,
+        renames,
+        similarity,
+        unhashed,
+        read,
+    )?;
     let mut pairs = BTreeMap::new();
     let mut used = BTreeSet::new();
     let mut scores = BTreeMap::new();
