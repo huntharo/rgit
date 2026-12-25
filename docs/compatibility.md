@@ -3844,7 +3844,8 @@ lists selects the same lines and text as Git 2.56 (PWR-917): `ada`, `bash`,
 rules are hand-written matchers derived from black-box probes, which
 `crates/rgit-core/src/diff_options/funcname_corpus/` records. Driver names
 are case-sensitive. Any other name uses the default rule (a line that
-starts with a letter, `_` or `$`).
+starts with a letter, `_` or `$`). Git 2.54 has other `scheme` rules and no
+`swift` driver, so its headings differ for those two names.
 
 The rules match bytes, as C Git's do in the C locale. In a UTF-8 locale C
 Git selects no line that holds malformed UTF-8, and rgit still does. As in

@@ -136,31 +136,48 @@ fn hunk_headings(patch: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// The corpus was recorded from Git 2.56.0, and Git 2.54.0 gives the same
-/// answers. Older releases were not checked and some have other rules.
-fn oracle_is_recent(root: &Path) -> Result<bool> {
+/// The corpus was recorded from Git 2.56.0. Git 2.54.0 gives the same
+/// answers except for `scheme`, and it has no `swift` driver. Older
+/// releases were not checked, and some have other rules.
+fn recorded(root: &Path) -> Result<Vec<(&'static str, &'static str)>> {
     let output = git(root, &["--version"])?;
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let mut parts = text
         .trim_start_matches("git version ")
         .split('.')
         .map(|part| part.parse::<u32>().ok());
-    let recent = (parts.next().flatten(), parts.next().flatten()) >= (Some(2), Some(54));
-    if !recent {
-        eprintln!("skip: {} predates the recorded built-in rules", text.trim());
+    let version = (parts.next().flatten(), parts.next().flatten());
+    let drivers: Vec<_> = CORPUS
+        .into_iter()
+        .filter(|(name, _)| {
+            let since = if matches!(*name, "scheme" | "swift") {
+                56
+            } else {
+                54
+            };
+            version >= (Some(2), Some(since))
+        })
+        .collect();
+    if drivers.len() < CORPUS.len() {
+        let skipped = CORPUS.len() - drivers.len();
+        eprintln!(
+            "skip: {} predates the recorded rules of {skipped} drivers",
+            text.trim()
+        );
     }
-    Ok(recent)
+    Ok(drivers)
 }
 
 #[test]
 fn corpus_headings_match_git() -> Result {
     let dir = repository()?;
     let root = dir.path();
-    if !oracle_is_recent(root)? {
+    let drivers = recorded(root)?;
+    if drivers.is_empty() {
         return Ok(());
     }
     let write = |state: &str| -> Result {
-        for (name, corpus) in CORPUS {
+        for (name, corpus) in &drivers {
             let candidates: Vec<Vec<u8>> = corpus
                 .lines()
                 .map(|row| unescape(row.split_once('\t').map_or(row, |(line, _)| line)))
@@ -172,7 +189,7 @@ fn corpus_headings_match_git() -> Result {
         }
         Ok(())
     };
-    let attributes: String = CORPUS
+    let attributes: String = drivers
         .iter()
         .map(|(name, _)| format!("probe.{name} diff={name}\n"))
         .collect();
@@ -180,7 +197,7 @@ fn corpus_headings_match_git() -> Result {
     write("old")?;
     commit(root, "old")?;
     write("new")?;
-    let probes: usize = CORPUS
+    let probes: usize = drivers
         .iter()
         .map(|(_, corpus)| corpus.lines().count())
         .sum();
