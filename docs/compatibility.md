@@ -4091,6 +4091,8 @@ Seeded comparisons with Git 2.56.0 and 2.56.1 leave these differences:
 - `--first-parent --full-history -- <path>` can omit a merge.
 - `--boundary` with `--topo-order` or `--simplify-merges` can list boundary
   commits in another order.
+- `--first-parent --topo-order A...B C` can order commits differently. This
+  affected 1 of 2,560 random queries that combined ordering options.
 
 ### Diff and history selection (PWR-712)
 
