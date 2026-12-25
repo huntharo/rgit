@@ -313,17 +313,30 @@ fn incremental_transfer_streams_and_authenticates_common_blobs() -> Result {
     for name in ["fetcher", "broken"] {
         git(root, &["clone", "-q", "--no-hardlinks", ".", name])?;
     }
+    // The payload moves, so the published tip no longer holds it in place
+    // and each receiver must authenticate its own copy (PWR-919).
     fs::write(root.join("delta"), "small")?;
+    git(root, &["mv", "payload", "moved"])?;
     git(root, &["add", "delta"])?;
     git(root, &["commit", "-qm", "increment"])?;
     let fetch = ["fetch", "origin"];
+    let push = ["push", "./receiver", "HEAD:refs/heads/main"];
     let fetched = measured_work(&root.join("fetcher"), &fetch)?;
-    let pushed = measured_work(root, &["push", "./receiver", "HEAD:refs/heads/main"])?;
+    let pushed = measured_work(root, &push)?;
     for work in [fetched, pushed] {
         // Check the incoming pack once, without rehashing the existing pack.
         assert_eq!(work.pack_verifies, 1, "{work:?}");
         assert!((1..1024).contains(&work.pack_verify_bytes), "{work:?}");
         assert_eq!(work.streamed_blob_bytes, 1024 * 1024, "{work:?}");
+    }
+    // An entry the published tip already holds in place is not read again.
+    fs::write(root.join("delta"), "smaller")?;
+    git(root, &["commit", "-qam", "in place"])?;
+    for work in [
+        measured_work(&root.join("fetcher"), &fetch)?,
+        measured_work(root, &push)?,
+    ] {
+        assert_eq!(work.streamed_blob_bytes, 0, "{work:?}");
     }
     let broken = root.join("broken");
     let pack_dir = broken.join(".git/objects/pack");
@@ -646,7 +659,15 @@ fn incremental_transfer_reads_common_record_once() -> Result {
     git(root, &["clone", "-n", "-q", ".", "fetcher"])?;
     git(root, &["clone", "--bare", "-q", ".", "receiver"])?;
     for round in 0..2 {
-        git(root, &["commit", "--allow-empty", "-qm", "tip"])?;
+        // Each round moves the record, so the receiver must authenticate
+        // the copy it already stores instead of accepting it in place.
+        let (from, to) = if round == 0 {
+            ("large", "moved")
+        } else {
+            ("moved", "large")
+        };
+        git(root, &["mv", from, to])?;
+        git(root, &["commit", "-qm", "tip"])?;
         for (dir, args, reference) in [
             ("fetcher", &["fetch", "origin"][..], "origin/main"),
             (

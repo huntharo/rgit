@@ -422,9 +422,10 @@ pub(super) struct Validation<'a, 'r> {
     pub destination: Option<&'a ObjectDatabase>,
     pub filter: Option<&'a Filter>,
     pub follow_seed_tags: bool,
-    /// Previously published, locally verified commit tips. Their parents
-    /// were already reachable before this fetch. Verify the tip and its
-    /// complete snapshot, without replaying its entire prior history.
+    /// Commit tips the destination already published under refs this
+    /// transfer keeps in place. Their closures were complete before the
+    /// transfer. Read each tip, accept what its snapshot holds in place,
+    /// and do not replay its prior history.
     pub common_tips: Option<&'a BTreeSet<Oid>>,
     pub wants: &'a BTreeSet<Oid>,
     /// Receives each validated commit's in-pack parent edges, which reflog
@@ -468,6 +469,51 @@ pub(super) fn validate_objects<'r>(
     .map(drop)
 }
 
+/// Deterministic work counts for the calling thread's pack validations.
+/// Tests use them to show that an incremental transfer inspects objects
+/// in proportion to its changes, not to the size of the snapshot.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ValidationCounters {
+    /// Objects accepted because a published snapshot holds them in place.
+    pub published: usize,
+    /// Trees compared with the published tree at the same path.
+    pub aligned_trees: usize,
+    /// Objects read from the destination and hash-checked.
+    pub existing_reads: usize,
+    /// Destination blobs among them, read or streamed.
+    pub existing_blob_checks: usize,
+    /// Rows in the connectivity table, the validation's dominant allocation.
+    pub rows: usize,
+}
+
+std::thread_local! {
+    static VALIDATION_COUNTERS: std::cell::Cell<ValidationCounters> =
+        const { std::cell::Cell::new(ValidationCounters {
+            published: 0,
+            aligned_trees: 0,
+            existing_reads: 0,
+            existing_blob_checks: 0,
+            rows: 0,
+        }) };
+}
+
+#[doc(hidden)]
+pub fn reset_validation_counters() {
+    VALIDATION_COUNTERS.set(ValidationCounters::default());
+}
+
+#[doc(hidden)]
+pub fn validation_counters() -> ValidationCounters {
+    VALIDATION_COUNTERS.get()
+}
+
+fn bump(update: impl FnOnce(&mut ValidationCounters)) {
+    let mut counters = VALIDATION_COUNTERS.get();
+    update(&mut counters);
+    VALIDATION_COUNTERS.set(counters);
+}
+
 type Edges = Vec<(Oid, ObjectKind)>;
 // Only same-kind links can participate in a cycle (tag -> commit ->
 // tree -> blob). Check every kind, but replay wide rows from the already
@@ -482,6 +528,8 @@ pub(super) struct Connectivity {
     positions: std::collections::HashMap<ObjectId, u32>,
     rows: Vec<Node>,
     children: Vec<u32>,
+    // Root tree rows of the commits inserted with their edges.
+    roots: Vec<u32>,
 }
 
 struct Node {
@@ -491,6 +539,8 @@ struct Node {
     required: bool,
     referenced: bool,
     received: bool,
+    // Shared with a published snapshot. Present, with no recorded edges.
+    published: bool,
     incoming: u64,
     tag_target: Option<u32>,
     children: Option<std::ops::Range<u32>>,
@@ -522,6 +572,7 @@ impl Connectivity {
             required: false,
             referenced: false,
             received: false,
+            published: false,
             incoming: 0,
             tag_target: None,
             children: Some(0..0),
@@ -543,6 +594,9 @@ impl Connectivity {
             if kind == ObjectKind::Tag {
                 self.rows[row].tag_target = Some(child);
             }
+            if kind == ObjectKind::Commit && expected == ObjectKind::Tree {
+                self.roots.push(child);
+            }
             if kind == expected {
                 // At most MAX_PACK_OBJECTS objects of OBJECT_LIMIT bytes.
                 self.rows[child as usize].incoming += 1;
@@ -560,6 +614,19 @@ impl Connectivity {
         }
         self.rows[row].present = true;
         self.rows[row].children = cache.then_some(start as u32..self.children.len() as u32);
+        Ok(())
+    }
+
+    /// Accept an object that a protected, already published snapshot holds
+    /// under the same path. Its edges stay inside that snapshot.
+    fn publish(&mut self, id: Oid, kind: ObjectKind) -> Result<(), Error> {
+        let row = self.intern(id, Some(kind))? as usize;
+        let node = &mut self.rows[row];
+        if !node.present {
+            node.present = true;
+            node.published = true;
+            bump(|counters| counters.published += 1);
+        }
         Ok(())
     }
 
@@ -675,6 +742,18 @@ pub(super) fn destination_complete(
     }
 }
 
+/// Validation found a dependency in neither the pack nor the destination.
+/// A sender that pruned its pack by receiver membership can then retry
+/// with a selection based on the receiver's refs alone.
+pub(super) fn missing_dependency(error: &Error) -> bool {
+    match error {
+        Error::Protocol(reason) => *reason == "pack object points to a missing or mistyped object",
+        Error::Store(error) => matches!(**error, crate::store::Error::MissingObject(_)),
+        Error::Repository(error) => matches!(**error, crate::Error::MissingObject(_)),
+        _ => false,
+    }
+}
+
 const VERIFY_FRONTIER: usize = 16 * 1024;
 
 // Blob nodes have no children. Once a wide frontier is known, verify
@@ -744,6 +823,7 @@ fn verify_blob_ids(
     mut ids: Vec<Oid>,
     cancel: &Cancellation,
 ) -> Result<(), Error> {
+    bump(|counters| counters.existing_blob_checks += ids.len());
     hints.long_walk = true;
     hints.order_by_pack(&mut ids, || cancel.check())?;
     let lanes = hints.reader_lanes(12);
@@ -851,6 +931,181 @@ fn read_tree_batch(
     Ok(jobs)
 }
 
+// A destination walk shorter than this keeps the bounded index page
+// caches. A longer one may load whole index tables and share them.
+const LONG_WALK: usize = 1024;
+
+struct Existing<'a> {
+    db: &'a ObjectDatabase,
+    reader: ReadSession<&'a ObjectDatabase>,
+    reads: usize,
+    promote: bool,
+}
+
+impl Existing<'_> {
+    fn count(&mut self) {
+        self.reads += 1;
+        if self.promote && self.reads == LONG_WALK {
+            self.reader = ReadSession::new(self.db);
+            self.reader.long_walk = true;
+        }
+    }
+}
+
+// A snapshot can be compared with at most this many published tips.
+const PUBLISHED_BASES: usize = 8;
+// Decoded bytes of published trees kept while comparing snapshots.
+const PUBLISHED_TREE_CACHE: usize = 4 * 1024 * 1024;
+
+/// Accept what a new snapshot shares with a published one.
+///
+/// A protected common tip was complete when its ref was published, and the
+/// transfer keeps that ref in place. An entry with the same name, kind and
+/// ID as the tip's tree at the same path therefore names an object, and a
+/// closure, the destination already published. Mark it present without
+/// reading it. Every other object keeps its full check: new commits and
+/// trees are read and hashed, and each blob has its ID recomputed.
+///
+/// Work is bounded by the changed paths. A missing or unreadable object
+/// only ends the comparison, so the ordinary walk still reports it.
+fn accept_published(
+    hash: HashKind,
+    validation: &Validation<'_, '_>,
+    tips: &BTreeSet<Oid>,
+    existing: &mut Existing<'_>,
+    graph: &mut Connectivity,
+    cancel: &Cancellation,
+    reload: &mut impl FnMut(Oid) -> Result<Object, Error>,
+) -> Result<(), Error> {
+    // Resolve the commit ancestry down to the published tips first, so
+    // every snapshot is compared before the tree walk reaches it.
+    let mut bases = Vec::new();
+    let mut cursor = 0;
+    while cursor < graph.rows.len() {
+        cancel.check()?;
+        let node = &graph.rows[cursor];
+        cursor += 1;
+        if node.present || matches!(node.kind, Some(ObjectKind::Tree | ObjectKind::Blob)) {
+            continue;
+        }
+        let oid = node.id;
+        existing.count();
+        let Ok(object) = existing.reader.read(oid) else {
+            continue;
+        };
+        bump(|counters| counters.existing_reads += 1);
+        let mut edges = scoped_links(hash, oid, &object, validation.boundaries)?;
+        if object.kind == ObjectKind::Commit && tips.contains(&oid) {
+            let tree = edges
+                .iter()
+                .find_map(|&(id, kind)| (kind == ObjectKind::Tree).then_some(id));
+            edges.clear();
+            graph.insert(oid, ObjectKind::Commit, edges)?;
+            if let Some(tree) = tree {
+                graph.publish(tree, ObjectKind::Tree)?;
+                if bases.len() < PUBLISHED_BASES && !bases.contains(&tree) {
+                    bases.push(tree);
+                }
+            }
+        } else {
+            graph.insert(oid, object.kind, edges)?;
+        }
+    }
+    let roots = std::mem::take(&mut graph.roots);
+    if bases.is_empty() {
+        return Ok(());
+    }
+    let mut todo = Vec::new();
+    for &root in &roots {
+        let id = graph.rows[root as usize].id;
+        todo.extend(bases.iter().map(|&base| (id, base)));
+    }
+    drop(roots);
+    let mut compared = BTreeSet::new();
+    let mut cache = BTreeMap::<Oid, std::rc::Rc<Object>>::new();
+    let mut cached = 0;
+    while let Some((new, base)) = todo.pop() {
+        cancel.check()?;
+        if new == base {
+            graph.publish(new, ObjectKind::Tree)?;
+            continue;
+        }
+        let Some(&row) = graph.positions.get(&ObjectId::from(new)) else {
+            continue;
+        };
+        let node = &graph.rows[row as usize];
+        let (received, present) = (node.received, node.present);
+        if node.published || node.kind != Some(ObjectKind::Tree) || !compared.insert((new, base)) {
+            continue;
+        }
+        let published = match cache.get(&base) {
+            Some(tree) => tree.clone(),
+            None => {
+                existing.count();
+                let Ok(tree) = existing.reader.read(base) else {
+                    continue;
+                };
+                if tree.kind != ObjectKind::Tree {
+                    continue;
+                }
+                if cached + tree.data.len() > PUBLISHED_TREE_CACHE {
+                    cache.clear();
+                    cached = 0;
+                }
+                cached += tree.data.len();
+                let tree = std::rc::Rc::new(tree);
+                cache.insert(base, tree.clone());
+                tree
+            }
+        };
+        let object = if received {
+            reload(new)?
+        } else {
+            existing.count();
+            let Ok(object) = existing.reader.read(new) else {
+                continue;
+            };
+            object
+        };
+        if object.kind != ObjectKind::Tree {
+            continue;
+        }
+        if !present {
+            bump(|counters| counters.existing_reads += 1);
+            graph.insert(
+                new,
+                ObjectKind::Tree,
+                scoped_links(hash, new, &object, validation.boundaries)?,
+            )?;
+        }
+        bump(|counters| counters.aligned_trees += 1);
+        let kind_of = |mode| match mode {
+            TreeMode::Tree => Some(ObjectKind::Tree),
+            TreeMode::Gitlink => None,
+            TreeMode::File | TreeMode::Executable | TreeMode::Symlink => Some(ObjectKind::Blob),
+        };
+        let earlier: std::collections::HashMap<_, _> = decode_tree(&published.data, hash)?
+            .into_iter()
+            .filter_map(|entry| Some((entry.name, (entry.oid, kind_of(entry.mode)?))))
+            .collect();
+        for entry in decode_tree(&object.data, hash)? {
+            let Some(kind) = kind_of(entry.mode) else {
+                continue;
+            };
+            match earlier.get(entry.name) {
+                Some(&(id, same)) if same == kind && id == entry.oid => {
+                    graph.publish(id, kind)?;
+                }
+                Some(&(id, ObjectKind::Tree)) if kind == ObjectKind::Tree => {
+                    todo.push((entry.oid, id));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_graph<'r>(
     hash: HashKind,
     validation: &Validation<'_, 'r>,
@@ -862,13 +1117,12 @@ fn validate_graph<'r>(
     // Even an empty received pack must satisfy the negotiated closure.
     let received_pack = pack.is_some();
     let mut graph = pack.unwrap_or_default();
-    let mut existing = validation.destination.map(ReadSession::new);
-    if received_pack
-        && validation.common_tips.is_some()
-        && let Some(reader) = &mut existing
-    {
-        reader.long_walk = true;
-    }
+    let mut existing = validation.destination.map(|db| Existing {
+        db,
+        reader: ReadSession::new(db),
+        reads: 0,
+        promote: received_pack && validation.common_tips.is_some(),
+    });
     followed.extend(validation.optional.iter().copied().filter(|reference| {
         reference
             .id
@@ -898,6 +1152,19 @@ fn validate_graph<'r>(
         let row = graph.intern(oid, None)?;
         graph.rows[row as usize].required = true;
     }
+    if let (Some(tips), Some(existing)) = (validation.common_tips, &mut existing)
+        && validation.filter.is_none()
+    {
+        accept_published(
+            hash,
+            validation,
+            tips,
+            existing,
+            &mut graph,
+            cancel,
+            &mut reload,
+        )?;
+    }
     let mut leaves = Vec::new();
     // Reading a seed can append further rows, each visited exactly once.
     let mut cursor = 0;
@@ -922,7 +1189,9 @@ fn validate_graph<'r>(
                         .filter
                         .is_some_and(|filter| filter.may_omit(kind))
                 });
-            if let Some(reader) = &mut existing {
+            if let Some(existing) = &mut existing {
+                existing.count();
+                let reader = &mut existing.reader;
                 if received_pack
                     && validation.common_tips.is_some()
                     && validation.filter.is_none()
@@ -936,6 +1205,7 @@ fn validate_graph<'r>(
                     && validation.common_tips.is_some()
                     && reader.verify_packed_blob(oid)?
                 {
+                    bump(|counters| counters.existing_blob_checks += 1);
                     graph.insert(oid, ObjectKind::Blob, Vec::new())?;
                     continue;
                 }
@@ -972,6 +1242,10 @@ fn validate_graph<'r>(
                     }
                     result => result?,
                 };
+                bump(|counters| {
+                    counters.existing_reads += 1;
+                    counters.existing_blob_checks += usize::from(object.kind == ObjectKind::Blob);
+                });
                 let mut edges = scoped_links(hash, oid, &object, validation.boundaries)?;
                 if object.kind == ObjectKind::Commit
                     && validation
@@ -997,7 +1271,7 @@ fn validate_graph<'r>(
             })?;
         }
     } else if !leaves.is_empty()
-        && let Some(reader) = &mut existing
+        && let Some(reader) = existing.as_mut().map(|existing| &mut existing.reader)
     {
         // Discovery finished in one frontier. Reuse its promoted indexes
         // instead of building a second copy to schedule blob checks.
@@ -1046,7 +1320,7 @@ fn validate_graph<'r>(
         }
     }
     if validation.follow_seed_tags
-        && let Some(reader) = &mut existing
+        && let Some(reader) = existing.as_mut().map(|existing| &mut existing.reader)
     {
         for reference in validation.optional {
             cancel.check()?;
@@ -1067,6 +1341,7 @@ fn validate_graph<'r>(
             followed.push(reference);
         }
     }
+    bump(|counters| counters.rows += graph.rows.len());
     graph.check_cycles(cancel, |node| {
         let object = if node.received {
             reload(node.id)?
@@ -1074,6 +1349,7 @@ fn validate_graph<'r>(
             existing
                 .as_mut()
                 .ok_or(Error::Protocol("missing seed reader"))?
+                .reader
                 .read(node.id)?
         };
         scoped_links(hash, node.id, &object, validation.boundaries)
@@ -1319,6 +1595,227 @@ mod boundary_policy_matrix_audit {
                 }
             }
         }
+        Ok(())
+    }
+
+    // SplitMix64, as in the other seeded audits.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut value = self.0;
+            value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((value ^ (value >> 31)) % bound as u64) as usize
+        }
+    }
+
+    // Root files and one level of directories. A value names a content.
+    type Files = BTreeMap<String, usize>;
+    #[derive(Clone, Default)]
+    struct Snapshot {
+        files: Files,
+        dirs: BTreeMap<String, Files>,
+    }
+
+    /// Every object of the model, and the closure of each stored root.
+    struct Model {
+        all: crate::Repository,
+        objects: BTreeMap<Oid, Object>,
+    }
+
+    impl Model {
+        fn put(&mut self, kind: ObjectKind, data: Vec<u8>) -> Result<Oid, Error> {
+            let id = self.all.write_loose_object(kind.into(), &data)?.oid();
+            self.objects.insert(id, Object { kind, data });
+            Ok(id)
+        }
+
+        fn tree(
+            &mut self,
+            files: &Files,
+            dirs: &[(String, Oid)],
+            closure: &mut BTreeSet<Oid>,
+        ) -> Result<Oid, Error> {
+            let mut entries = Vec::new();
+            for (name, content) in files {
+                let blob = self.put(ObjectKind::Blob, format!("content {content}\n").into())?;
+                closure.insert(blob);
+                entries.push((name.clone(), "100644", blob));
+            }
+            entries.extend(dirs.iter().map(|(name, id)| (name.clone(), "40000", *id)));
+            // Equal-length names: byte order is Git's tree order.
+            entries.sort();
+            let mut data = Vec::new();
+            for (name, mode, id) in entries {
+                data.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+                data.extend_from_slice(id.as_bytes());
+            }
+            let tree = self.put(ObjectKind::Tree, data)?;
+            closure.insert(tree);
+            Ok(tree)
+        }
+
+        fn commit(
+            &mut self,
+            snapshot: &Snapshot,
+            parent: Option<Oid>,
+        ) -> Result<(Oid, BTreeSet<Oid>), Error> {
+            let mut closure = BTreeSet::new();
+            let mut dirs = Vec::new();
+            for (name, files) in &snapshot.dirs {
+                dirs.push((name.clone(), self.tree(files, &[], &mut closure)?));
+            }
+            let root = self.tree(&snapshot.files, &dirs, &mut closure)?;
+            let mut data = format!("tree {}\n", ObjectId::from(root));
+            if let Some(parent) = parent {
+                data += &format!("parent {}\n", ObjectId::from(parent));
+            }
+            data += "author A <a@example.invalid> 0 +0000\n\
+                     committer A <a@example.invalid> 0 +0000\n\nmodel\n";
+            let commit = self.put(ObjectKind::Commit, data.into())?;
+            closure.insert(commit);
+            Ok((commit, closure))
+        }
+    }
+
+    // An adversarial sender chooses, for every object the published tip
+    // does not already hold, whether to send it, to rely on a copy the
+    // destination happens to store, or to leave it out. The independent
+    // oracle is the plain closure rule: accept exactly when every object
+    // of the new commit is in the pack or the destination. Edits keep,
+    // change, move, copy, add and delete entries, so new and published
+    // objects meet at the same and at different paths.
+    #[test]
+    fn published_snapshot_acceptance_matches_a_full_closure_check() -> Result<(), Error> {
+        let runs = std::env::var("RGIT_MBT_RUNS")
+            .ok()
+            .and_then(|runs| runs.parse().ok())
+            .unwrap_or(32u64);
+        let (mut accepted, mut refused) = (0, 0);
+        for seed in 0..runs {
+            let mut rng = Rng(0x919_1000 + seed);
+            let temp = tempfile::tempdir()?;
+            let options = crate::write::InitOptions::default();
+            let mut model = Model {
+                all: crate::write::init(&temp.path().join("all"), &options)?,
+                objects: BTreeMap::new(),
+            };
+            let mut snapshot = Snapshot::default();
+            for d in 0..3 {
+                let files = (0..3).map(|f| (format!("f{f}"), rng.below(5))).collect();
+                snapshot.dirs.insert(format!("d{d}"), files);
+            }
+            snapshot.files = (0..2).map(|f| (format!("f{f}"), rng.below(5))).collect();
+            let (tip, published) = model.commit(&snapshot, None)?;
+
+            for edit in 0..1 + rng.below(4) {
+                let dir = format!("d{}", rng.below(4));
+                let file = format!("f{}", rng.below(4));
+                match rng.below(7) {
+                    // A content the tip may hold elsewhere, or a new one.
+                    0 => drop(snapshot.files.insert(file, rng.below(5))),
+                    1 => drop(snapshot.files.insert(file, 100 + edit)),
+                    2 | 3 => {
+                        let content = if rng.below(2) == 0 {
+                            rng.below(5)
+                        } else {
+                            200 + edit
+                        };
+                        snapshot.dirs.entry(dir).or_default().insert(file, content);
+                    }
+                    // A published tree under a second name.
+                    4 => {
+                        if let Some(files) = snapshot.dirs.get(&dir).cloned() {
+                            snapshot
+                                .dirs
+                                .insert(format!("d{}", 4 + rng.below(2)), files);
+                        }
+                    }
+                    // A published blob under another name or directory.
+                    5 => {
+                        if let Some(content) = snapshot.files.remove(&file) {
+                            snapshot.dirs.entry(dir).or_default().insert(file, content);
+                        }
+                    }
+                    _ => drop(snapshot.dirs.remove(&dir)),
+                }
+            }
+            snapshot.dirs.retain(|_, files| !files.is_empty());
+            let (next, wanted) = model.commit(&snapshot, Some(tip))?;
+
+            let destination = crate::write::init(&temp.path().join("destination"), &options)?;
+            for id in &published {
+                let object = &model.objects[id];
+                destination.write_loose_object(object.kind.into(), &object.data)?;
+            }
+            let lossy = rng.below(3) != 0;
+            // Half the time the wanted commit is already stored, as when a
+            // fetch names a commit an earlier transfer left behind.
+            let stored_tip = rng.below(2) == 0;
+            let mut pack = BTreeMap::new();
+            let mut complete = true;
+            for id in &wanted {
+                let object = &model.objects[id];
+                if published.contains(id) {
+                    // Sending a published object again is harmless.
+                    if rng.below(8) == 0 {
+                        pack.insert(*id, object.clone());
+                    }
+                    continue;
+                }
+                let choice = if *id == next {
+                    if stored_tip { 4 } else { 0 }
+                } else {
+                    rng.below(if lossy { 9 } else { 6 })
+                };
+                match choice {
+                    0..=3 => drop(pack.insert(*id, object.clone())),
+                    4 | 5 => {
+                        destination.write_loose_object(object.kind.into(), &object.data)?;
+                    }
+                    _ => complete = false,
+                }
+            }
+            let db = destination.inner.local_object_database()?;
+            let tips = BTreeSet::from([tip]);
+            let validation = Validation {
+                required: &[],
+                optional: &[],
+                boundaries: &BTreeSet::new(),
+                previous: &BTreeSet::new(),
+                destination: Some(&db),
+                filter: None,
+                follow_seed_tags: false,
+                common_tips: Some(&tips),
+                wants: &BTreeSet::from([next]),
+                ancestry: None,
+            };
+            let result = validate_objects(
+                HashKind::Sha1,
+                &validation,
+                &pack,
+                &mut Vec::new(),
+                &Cancellation::default(),
+            );
+            match result {
+                Ok(()) => {
+                    assert!(complete, "seed {seed} accepted an incomplete closure");
+                    accepted += 1;
+                }
+                Err(error) => {
+                    assert!(!complete, "seed {seed} refused a complete closure: {error}");
+                    assert!(missing_dependency(&error), "seed {seed}: {error}");
+                    refused += 1;
+                }
+            }
+        }
+        // Both verdicts must occur, or the comparison shows nothing.
+        assert!(
+            runs < 32 || (accepted >= 6 && refused >= 6),
+            "{accepted} {refused}"
+        );
         Ok(())
     }
 

@@ -2656,80 +2656,99 @@ fn receive(
     let (quarantine, next, pack, followed) = if let Some((quarantine, hash)) = copied {
         (quarantine, complete, hash, Vec::new())
     } else {
-        let quarantine = Quarantine::new(root)?;
-        let mut file = quarantine.create_pack()?;
-        let delta = if plain_local
-            && !plan.haves.is_empty()
-            && let Peer::Local(source, _) = &*peer
-            && !promisor::configured(&source.inner)
-            && shallow::read(source, source.inner.shared())?.is_empty()
-        {
-            super::push::local_delta(source, repo, &wants, &plan.haves, cancel)?
-        } else {
-            None
-        };
-        let fetched = if let Some(delta) = delta {
-            plan.haves.extend(delta.common_commits());
-            super::local::FetchedPack {
-                boundaries: shallow::Boundaries::new(),
-                negotiated: None,
-                index: Some(delta.write(&mut file, cancel)?),
+        // A delta pruned by local membership omits the children of an
+        // object this repository holds without its closure. Retry once
+        // with the peer's own selection, which relies on the offered tips.
+        let mut prune = true;
+        loop {
+            let quarantine = Quarantine::new(root)?;
+            let mut file = quarantine.create_pack()?;
+            let delta = if prune
+                && plain_local
+                && !plan.haves.is_empty()
+                && let Peer::Local(source, _) = &*peer
+                && !promisor::configured(&source.inner)
+                && shallow::read(source, source.inner.shared())?.is_empty()
+            {
+                super::push::local_delta(source, repo, &wants, &plan.haves, cancel)?
+            } else {
+                None
+            };
+            let pruned = delta.is_some();
+            let fetched = if let Some(delta) = delta {
+                plan.haves.extend(delta.common_commits());
+                super::local::FetchedPack {
+                    boundaries: shallow::Boundaries::new(),
+                    negotiated: None,
+                    index: Some(delta.write(&mut file, cancel)?),
+                }
+            } else {
+                cancel.finish(peer.fetch(
+                    &FetchRequest {
+                        named: &plan.refs,
+                        hash,
+                        wants: &wants,
+                        previous: &available,
+                        depth: plan.depth,
+                        filter: plan.filter.map(|(filter, _)| filter),
+                        haves: &plan.haves,
+                    },
+                    &plan.optional_tags,
+                    &mut file,
+                ))?
+            };
+            let next = fetched.boundaries;
+            if let Some(negotiated) = fetched.negotiated {
+                plan.haves = negotiated;
             }
-        } else {
-            cancel.finish(peer.fetch(
-                &FetchRequest {
-                    named: &plan.refs,
-                    hash,
-                    wants: &wants,
-                    previous: &available,
-                    depth: plan.depth,
-                    filter: plan.filter.map(|(filter, _)| filter),
-                    haves: &plan.haves,
-                },
-                &plan.optional_tags,
-                &mut file,
-            ))?
-        };
-        let next = fetched.boundaries;
-        if let Some(negotiated) = fetched.negotiated {
-            plan.haves = negotiated;
+            if plan.depth == Depth::Keep
+                && !plan.update_shallow
+                && next.iter().any(|id| !previous.contains(id))
+            {
+                return Err(Error::Protocol(
+                    "fetch would introduce shallow boundaries; use --update-shallow",
+                ));
+            }
+            file.sync_all()?;
+            drop(file);
+            let validation = Validation {
+                required: &plan.refs,
+                optional: &plan.optional_tags,
+                boundaries: &next,
+                previous: &available,
+                destination: destination.as_ref(),
+                filter: plan.filter.map(|(filter, _)| filter),
+                follow_seed_tags: !plan.haves.is_empty(),
+                common_tips: (!plan.haves.is_empty()
+                    && plan.log.is_some()
+                    && plan.depth == Depth::Keep
+                    && available.is_empty()
+                    && next.is_empty()
+                    && plan.filter.is_none()
+                    && matches!(peer, Peer::Network(..) | Peer::Local(..)))
+                .then_some(&plan.haves),
+                wants: &wants,
+                ancestry: Some(&ancestry),
+            };
+            let validated = match fetched.index {
+                Some(index) => quarantine
+                    .validate_indexed(hash, index, validation, cancel, false)
+                    .and_then(|staged| {
+                        staged.ok_or(Error::Protocol("locally generated pack was not staged"))
+                    }),
+                None => quarantine.validate(hash, validation, cancel),
+            };
+            match cancel.finish(validated) {
+                Err(error) if pruned && super::quarantine::missing_dependency(&error) => {
+                    prune = false;
+                    *ancestry.borrow_mut() = super::quarantine::Ancestry::new();
+                }
+                validated => {
+                    let (pack, followed) = validated?;
+                    break (quarantine, next, pack, followed);
+                }
+            }
         }
-        if plan.depth == Depth::Keep
-            && !plan.update_shallow
-            && next.iter().any(|id| !previous.contains(id))
-        {
-            return Err(Error::Protocol(
-                "fetch would introduce shallow boundaries; use --update-shallow",
-            ));
-        }
-        file.sync_all()?;
-        drop(file);
-        let validation = Validation {
-            required: &plan.refs,
-            optional: &plan.optional_tags,
-            boundaries: &next,
-            previous: &available,
-            destination: destination.as_ref(),
-            filter: plan.filter.map(|(filter, _)| filter),
-            follow_seed_tags: !plan.haves.is_empty(),
-            common_tips: (!plan.haves.is_empty()
-                && plan.log.is_some()
-                && plan.depth == Depth::Keep
-                && available.is_empty()
-                && next.is_empty()
-                && plan.filter.is_none()
-                && matches!(peer, Peer::Network(..) | Peer::Local(..)))
-            .then_some(&plan.haves),
-            wants: &wants,
-            ancestry: Some(&ancestry),
-        };
-        let (pack, followed) = match fetched.index {
-            Some(index) => cancel
-                .finish(quarantine.validate_indexed(hash, index, validation, cancel, false))?
-                .ok_or(Error::Protocol("locally generated pack was not staged"))?,
-            None => cancel.finish(quarantine.validate(hash, validation, cancel))?,
-        };
-        (quarantine, next, pack, followed)
     };
     for reference in followed {
         if let Some(id) = reference.id {
