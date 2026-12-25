@@ -512,6 +512,7 @@ impl Repository {
     /// revision resolved before the first write, so a malformed or
     /// unsupported directive leaves the repository untouched.
     pub fn bisect_replay(&self, script: &[u8]) -> Result<Vec<BisectOutcome>, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         if script.len() > LIMIT {
             return Err(WorkflowError::Limit("bisect replay script").into());
         }

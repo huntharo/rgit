@@ -360,6 +360,7 @@ impl FsyncPolicy {
 pub struct ExternalFsyncConfig {
     pub pre_repo: Vec<Entry>,
     pub env_command: Vec<Entry>,
+    pub has_conditional_include: bool,
 }
 
 thread_local! {
@@ -444,18 +445,32 @@ pub fn with_external_fsync_config<T>(
     base_policy: FsyncPolicy,
     operation: impl FnOnce() -> T,
 ) -> T {
+    with_external_fsync_config_and_includes(pre_repo, env_command, false, base_policy, operation)
+}
+
+/// Variant of [`with_external_fsync_config`] that records whether external
+/// system, global, or environment configuration contained `[includeIf]`
+/// sections requiring repository-scoped re-evaluation.
+pub fn with_external_fsync_config_and_includes<T>(
+    pre_repo: Vec<Entry>,
+    env_command: Vec<Entry>,
+    has_conditional_include: bool,
+    base_policy: FsyncPolicy,
+    operation: impl FnOnce() -> T,
+) -> T {
     struct Restore(Option<Arc<ExternalFsyncConfig>>);
     impl Drop for Restore {
         fn drop(&mut self) {
             EXTERNAL_FSYNC_CONFIG.replace(self.0.take());
         }
     }
-    let next = if pre_repo.is_empty() && env_command.is_empty() {
+    let next = if pre_repo.is_empty() && env_command.is_empty() && !has_conditional_include {
         None
     } else {
         Some(Arc::new(ExternalFsyncConfig {
             pre_repo,
             env_command,
+            has_conditional_include,
         }))
     };
     let _restore = Restore(EXTERNAL_FSYNC_CONFIG.replace(next));
@@ -469,6 +484,11 @@ pub fn with_external_fsync_config<T>(
 pub struct FsyncCounts {
     pub file_syncs: usize,
     pub dir_syncs: usize,
+    /// Dedicated drive-barrier syscalls executed by `fsx::settle` in `batch` mode.
+    pub settle_barriers: usize,
+    /// Total full drive-cache flush barriers (`F_FULLFSYNC` on macOS from either
+    /// `FsyncMethod::Full` or `FsyncMethod::Batch` `settle`). Subset of
+    /// `file_syncs + dir_syncs + settle_barriers`; not added again in `total_syncs`.
     pub full_barriers: usize,
     pub file_syncs_by_component: [usize; 8],
     pub dir_syncs_by_component: [usize; 8],
@@ -476,7 +496,7 @@ pub struct FsyncCounts {
 
 impl FsyncCounts {
     pub const fn total_syncs(self) -> usize {
-        self.file_syncs + self.dir_syncs + self.full_barriers
+        self.file_syncs + self.dir_syncs + self.settle_barriers
     }
 
     pub const fn file_syncs_for(self, component: FsyncComponent) -> usize {
@@ -492,6 +512,7 @@ impl FsyncCounts {
 pub(crate) struct FsyncScope {
     file_syncs: AtomicUsize,
     dir_syncs: AtomicUsize,
+    settle_barriers: AtomicUsize,
     full_barriers: AtomicUsize,
     file_by_component: [AtomicUsize; 8],
     dir_by_component: [AtomicUsize; 8],
@@ -550,6 +571,7 @@ pub fn measure_fsync<T>(operation: impl FnOnce() -> T) -> (T, FsyncCounts) {
     let counts = FsyncCounts {
         file_syncs: scope.file_syncs.load(Ordering::Relaxed),
         dir_syncs: scope.dir_syncs.load(Ordering::Relaxed),
+        settle_barriers: scope.settle_barriers.load(Ordering::Relaxed),
         full_barriers: scope.full_barriers.load(Ordering::Relaxed),
         file_syncs_by_component,
         dir_syncs_by_component,
@@ -602,16 +624,21 @@ pub(crate) fn record_dir_sync(component: FsyncComponent, full_barrier: bool) {
 }
 
 #[inline]
-pub(crate) fn record_full_barrier() {
+pub(crate) fn record_settle_barrier(full_barrier: bool) {
     crate::store::count_work(|work| {
-        work.fsync_full_barriers = work.fsync_full_barriers.saturating_add(1);
+        if full_barrier {
+            work.fsync_full_barriers = work.fsync_full_barriers.saturating_add(1);
+        }
     });
     if ACTIVE_FSYNC_SCOPES.load(Ordering::Relaxed) == 0 {
         return;
     }
     CURRENT_FSYNC_SCOPE.with_borrow(|slot| {
         if let Some(scope) = slot.as_ref() {
-            scope.full_barriers.fetch_add(1, Ordering::Relaxed);
+            scope.settle_barriers.fetch_add(1, Ordering::Relaxed);
+            if full_barrier {
+                scope.full_barriers.fetch_add(1, Ordering::Relaxed);
+            }
         }
     });
 }

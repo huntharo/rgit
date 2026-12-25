@@ -175,6 +175,7 @@ impl LocalRepository {
     }
 
     pub fn lock_worktree(&self, path: &Path, reason: &[u8]) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.preflight()?;
         if reason.len() >= PATH_LIMIT || reason.contains(&0) {
             return Err(WorkflowError::Malformed("worktree lock reason").into());
@@ -202,6 +203,7 @@ impl LocalRepository {
     }
 
     pub fn unlock_worktree(&self, path: &Path) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.preflight()?;
         let (registry, entry) = self.registration(path)?;
         let marker = entry
@@ -241,6 +243,7 @@ impl LocalRepository {
         cutoff: Option<i64>,
         dry_run: bool,
     ) -> Result<Vec<PrunedWorktree>, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.preflight()?;
         let Some((registry, entries)) = self.registrations()? else {
             return Ok(Vec::new());
@@ -314,6 +317,7 @@ impl LocalRepository {
     }
 
     pub fn move_worktree(&self, path: &Path, target: &Path, force: u8) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.preflight()?;
         if self.store.format().relative_worktrees {
             return Err(Error::UnsupportedCapability(
@@ -441,6 +445,7 @@ impl LocalRepository {
     }
 
     pub fn repair_worktrees(&self, paths: &[PathBuf]) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.preflight()?;
         let Some((registry, entries)) = self.registrations()? else {
             if paths.is_empty() {

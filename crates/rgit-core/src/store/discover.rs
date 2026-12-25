@@ -525,18 +525,52 @@ impl Repository {
     }
 
     /// Resolve the effective [`crate::fsx::FsyncPolicy`] from system, global,
-    /// repository-local, worktree, environment, and CLI `-c` configuration.
+    /// repository-local, worktree, environment, and CLI `-c` configuration,
+    /// expanding `[include]` and `[includeIf]` sections when present.
     pub fn fsync_policy(&self) -> Result<crate::fsx::FsyncPolicy, Error> {
         let external = crate::fsx::external_fsync_config();
         let overrides = crate::config_overrides();
+        let cli = overrides.as_deref().map_or(&[][..], Config::entries);
+        let has_include = |entries: &[crate::store::config::Entry]| {
+            entries.iter().any(|entry| {
+                entry.section.eq_ignore_ascii_case(b"include")
+                    || entry.section.eq_ignore_ascii_case(b"includeif")
+            })
+        };
+
+        if external
+            .as_deref()
+            .is_some_and(|cfg| cfg.has_conditional_include)
+        {
+            let dir = self.work_dir().unwrap_or_else(|| self.git_dir());
+            let loaded = crate::store::config_stack::load(dir, Some(self), None, true, &[])?;
+            return crate::fsx::FsyncPolicy::resolve_entries(
+                loaded.iter().map(|s| &s.entry).chain(cli.iter()),
+            );
+        }
+
         let pre = external.as_deref().map_or(&[][..], |cfg| &cfg.pre_repo);
+        let env_cmd = external.as_deref().map_or(&[][..], |cfg| &cfg.env_command);
+        let repo_has_includes = has_include(self.config.entries())
+            || self
+                .worktree_config
+                .as_deref()
+                .is_some_and(|cfg| has_include(cfg.entries()));
+        if repo_has_includes {
+            let loaded = crate::store::config_stack::load_repo_only(self)?;
+            return crate::fsx::FsyncPolicy::resolve_entries(
+                pre.iter()
+                    .chain(loaded.iter().map(|s| &s.entry))
+                    .chain(env_cmd.iter())
+                    .chain(cli.iter()),
+            );
+        }
+
         let local = self.config.entries();
         let worktree = self
             .worktree_config
             .as_deref()
             .map_or(&[][..], Config::entries);
-        let env_cmd = external.as_deref().map_or(&[][..], |cfg| &cfg.env_command);
-        let cli = overrides.as_deref().map_or(&[][..], Config::entries);
         crate::fsx::FsyncPolicy::resolve_entries(
             pre.iter()
                 .chain(local.iter())

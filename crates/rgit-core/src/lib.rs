@@ -164,8 +164,8 @@ pub mod fsmonitor;
 pub use branch_query::{BranchListing, BranchSelection, TrackingStatus};
 pub use fsx::{
     ExternalFsyncConfig, FsyncComponent, FsyncComponents, FsyncCounts, FsyncMethod, FsyncPolicy,
-    current_fsync_policy, measure_fsync, with_external_fsync_config, with_fsync_policy,
-    with_permissive_fsync_config,
+    current_fsync_policy, measure_fsync, with_external_fsync_config,
+    with_external_fsync_config_and_includes, with_fsync_policy, with_permissive_fsync_config,
 };
 pub mod combined_diff;
 mod conversion;
@@ -582,7 +582,7 @@ impl Repository {
     /// Activate this repository's resolved [`FsyncPolicy`] on the current
     /// thread until the returned guard is dropped.
     pub(crate) fn enter_fsync_policy(&self) -> Result<fsx::FsyncPolicyGuard, Error> {
-        Ok(fsx::enter_fsync_policy(self.fsync_policy()?))
+        Ok(self.inner.enter_fsync_policy()?)
     }
 
     pub fn is_bare(&self) -> bool {

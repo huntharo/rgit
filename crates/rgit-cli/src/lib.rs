@@ -1958,11 +1958,22 @@ fn extract_external_fsync(
 ) -> (
     Vec<rgit_core::store::config::Entry>,
     Vec<rgit_core::store::config::Entry>,
+    bool,
 ) {
     use rgit_core::store::config_stack::Scope;
     let mut pre_repo = Vec::new();
     let mut env_command = Vec::new();
+    let mut has_conditional_include = false;
     for setting in settings {
+        if setting.entry.section.eq_ignore_ascii_case(b"includeif")
+            && matches!(
+                setting.scope,
+                Scope::System | Scope::Global | Scope::Command
+            )
+        {
+            has_conditional_include = true;
+            continue;
+        }
         if !rgit_core::FsyncPolicy::is_fsync_key(&setting.entry) {
             continue;
         }
@@ -1972,7 +1983,7 @@ fn extract_external_fsync(
             Scope::Local | Scope::Worktree => {}
         }
     }
-    (pre_repo, env_command)
+    (pre_repo, env_command, has_conditional_include)
 }
 
 fn run_with_pager(
@@ -1982,6 +1993,7 @@ fn run_with_pager(
     initial_fsync: Option<(
         Vec<rgit_core::store::config::Entry>,
         Vec<rgit_core::store::config::Entry>,
+        bool,
     )>,
 ) -> Result<u8> {
     use daily::DailyCommand;
@@ -2029,16 +2041,24 @@ fn run(
     initial_fsync: Option<(
         Vec<rgit_core::store::config::Entry>,
         Vec<rgit_core::store::config::Entry>,
+        bool,
     )>,
 ) -> Result<u8> {
     let is_config_cmd = matches!(cli.command, Command::Daily(daily::DailyCommand::Config(_)));
-    let (pre_repo, env_command) = match initial_fsync {
-        Some(pair) => pair,
+    let (pre_repo, env_command, has_conditional_include) = match initial_fsync {
+        Some(triple) => triple,
         None => {
-            let loaded =
-                rgit_core::store::config_stack::load(&cli.options.directory, None, None, true, &[])
-                    .unwrap_or_default();
-            extract_external_fsync(&loaded)
+            match rgit_core::store::config_stack::load(
+                &cli.options.directory,
+                None,
+                None,
+                true,
+                &[],
+            ) {
+                Ok(loaded) => extract_external_fsync(&loaded),
+                Err(_) if is_config_cmd => (Vec::new(), Vec::new(), false),
+                Err(error) => return Err(error.into()),
+            }
         }
     };
     let base_policy =
@@ -2048,9 +2068,13 @@ fn run(
             Err(error) => return Err(error.into()),
         };
     let execute = || {
-        rgit_core::with_external_fsync_config(pre_repo, env_command, base_policy, || {
-            run_inner(cli, out, err)
-        })
+        rgit_core::with_external_fsync_config_and_includes(
+            pre_repo,
+            env_command,
+            has_conditional_include,
+            base_policy,
+            || run_inner(cli, out, err),
+        )
     };
     if is_config_cmd {
         rgit_core::with_permissive_fsync_config(execute)

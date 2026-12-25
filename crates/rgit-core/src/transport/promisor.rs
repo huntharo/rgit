@@ -322,6 +322,7 @@ impl Repository {
         no_sparse: bool,
         options: &Options,
     ) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         if !no_sparse && self.config_bool("core.sparsecheckout")?.unwrap_or(false) {
             return Err(Error::Protocol("sparse backfill requires --no-sparse"));
         }
@@ -536,6 +537,7 @@ fn retrieve(
     missing: &BTreeSet<Oid>,
     options: &Options,
 ) -> Result<(), Error> {
+    let _fsync = repo.enter_fsync_policy()?;
     let super::Approved {
         url, executable, ..
     } = approve(Some(repo), name, super::SshService::Upload, options)?;

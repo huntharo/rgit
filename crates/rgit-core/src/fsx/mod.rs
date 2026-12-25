@@ -21,8 +21,8 @@ use crate::Error;
 pub(crate) mod fsync;
 pub use fsync::{
     ExternalFsyncConfig, FsyncComponent, FsyncComponents, FsyncCounts, FsyncMethod, FsyncPolicy,
-    current_fsync_policy, measure_fsync, with_external_fsync_config, with_fsync_policy,
-    with_permissive_fsync_config,
+    current_fsync_policy, measure_fsync, with_external_fsync_config,
+    with_external_fsync_config_and_includes, with_fsync_policy, with_permissive_fsync_config,
 };
 pub(crate) use fsync::{
     FsyncPolicyGuard, allow_invalid_fsync_config, current_fsync_scope, enter_fsync_policy,
@@ -674,7 +674,7 @@ pub(crate) fn write_through(file: &File, component: FsyncComponent) -> Result<()
             trace_write("handoff", component.name().as_bytes());
             file.sync_all()?;
             trace_write("flush", component.name().as_bytes());
-            fsync::record_file_sync(component, true);
+            fsync::record_file_sync(component, cfg!(target_os = "macos"));
         }
     }
     Ok(())
@@ -719,7 +719,7 @@ pub(crate) fn settle() -> Result<(), Error> {
             #[cfg(not(target_os = "macos"))]
             rustix::fs::fsync(entry.get()).map_err(std::io::Error::from)?;
             entry.remove();
-            fsync::record_full_barrier();
+            fsync::record_settle_barrier(cfg!(target_os = "macos"));
         }
         HAS_UNFLUSHED.store(false, std::sync::atomic::Ordering::Release);
     }

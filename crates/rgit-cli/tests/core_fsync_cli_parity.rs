@@ -196,6 +196,174 @@ fn cli_core_fsync_precedence_and_fail_closed_recovery() -> Result {
         assert!(status.status.success());
     }
 
+    // 3. Review regressions:
+    //    (a) `rgit config --worktree --unset` and `rgit config --add` recover
+    //        from malformed core.fsync* entries (Finding 1).
+    git(root, &["config", "extensions.worktreeConfig", "true"])?;
+    git(root, &["config", "--worktree", "core.fsync", "bogus"])?;
+    let add_recover = rgit_subprocess(root, &["config", "--add", "core.fsync", "none"])?;
+    assert!(
+        add_recover.status.success(),
+        "rgit config --add must tolerate malformed fsync config: {}",
+        String::from_utf8_lossy(&add_recover.stderr)
+    );
+    let wt_unset = rgit_subprocess(root, &["config", "--worktree", "--unset", "core.fsync"])?;
+    assert!(
+        wt_unset.status.success(),
+        "rgit config --worktree --unset must recover malformed worktree fsync config: {}",
+        String::from_utf8_lossy(&wt_unset.stderr)
+    );
+    git(root, &["config", "--unset-all", "core.fsync"])?;
+    assert!(rgit(root, &["status"])?.status.success());
+
+    //    (b) `rgit checkout <branch>` honors repository-local `core.fsync=all`
+    //        and overrides global `core.fsync=all` with local `core.fsync=none`
+    //        (Finding 2), and `worktree lock`/`unlock` honors local `core.fsync=all`
+    //        (Finding 3).
+    #[cfg(debug_assertions)]
+    {
+        git(root, &["branch", "side"])?;
+        git(root, &["config", "core.fsync", "all"])?;
+        let out = rgit_cmd(root)
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global"))
+            .env("RGIT_TEST_TRACE_WRITES", "1")
+            .args(["checkout", "side"])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("handoff reference") && stderr.contains("handoff index"),
+            "checkout <branch> must honor repo-local core.fsync=all: {stderr}"
+        );
+
+        git(root, &["config", "core.fsync", "none"])?;
+        let out = rgit_cmd(root)
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .env("RGIT_TEST_TRACE_WRITES", "1")
+            .args(["checkout", "main"])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("handoff ") && !stderr.contains("flush "),
+            "local core.fsync=none must override global core.fsync=all on checkout: {stderr}"
+        );
+
+        // Linked worktree lock/unlock honors repo-local core.fsync=all.
+        let wt_path = dir.path().join("linked-wt");
+        let wt_str = wt_path.to_str().ok_or("non-utf8 worktree path")?;
+        git(root, &["worktree", "add", "-q", wt_str, "side"])?;
+        git(root, &["config", "core.fsync", "all"])?;
+        let out = rgit_cmd(root)
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global"))
+            .env("RGIT_TEST_TRACE_WRITES", "1")
+            .args(["worktree", "lock", wt_str])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if cfg!(unix) {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("dir-sync reference"),
+                "worktree lock must honor repo-local core.fsync=all on Unix: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        } else {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("handoff reference"),
+                "worktree lock must honor repo-local core.fsync=all: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let out = rgit_cmd(root)
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global"))
+            .args(["worktree", "unlock", wt_str])
+            .output()?;
+        assert!(out.status.success());
+        git(root, &["worktree", "remove", wt_str])?;
+        git(root, &["config", "--unset", "core.fsync"])?;
+    }
+
+    //    (c) `[include]` in `.git/config`, `[includeIf "gitdir:..."]` in global
+    //        config, and malformed global config on `rgit init` (Finding 4).
+    #[cfg(debug_assertions)]
+    {
+        let extra_cfg = root.join(".git/extra-fsync.cfg");
+        fs::write(&extra_cfg, "[core]\n\tfsync = all\n")?;
+        git(root, &["config", "include.path", "extra-fsync.cfg"])?;
+        fs::write(root.join("a.txt"), "via-local-include\n")?;
+        let out = rgit_cmd(root)
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global"))
+            .env("RGIT_TEST_TRACE_WRITES", "1")
+            .args(["add", "a.txt"])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("handoff loose-object") && stderr.contains("handoff index"),
+            "local [include] setting core.fsync=all must take effect: {stderr}"
+        );
+        git(root, &["config", "--unset", "include.path"])?;
+
+        let inc_target = root.join("cond-fsync.gitconfig");
+        fs::write(&inc_target, "[core]\n\tfsync = all\n")?;
+        let cond_global = root.join("cond-global.gitconfig");
+        let canonical_root = fs::canonicalize(root)?.to_string_lossy().replace('\\', "/");
+        let inc_path = inc_target.to_string_lossy().replace('\\', "/");
+        fs::write(
+            &cond_global,
+            format!("[includeIf \"gitdir:{canonical_root}/\"]\n\tpath = {inc_path}\n"),
+        )?;
+        fs::write(root.join("a.txt"), "via-global-includeif\n")?;
+        let out = rgit_cmd(root)
+            .env("GIT_CONFIG_GLOBAL", &cond_global)
+            .env("RGIT_TEST_TRACE_WRITES", "1")
+            .args(["add", "a.txt"])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("handoff loose-object") && stderr.contains("handoff index"),
+            "global [includeIf gitdir:] setting core.fsync=all must take effect: {stderr}"
+        );
+    }
+
+    // Malformed GIT_CONFIG_GLOBAL must fail closed on `rgit init`.
+    let broken_global = dir.path().join("broken-global.gitconfig");
+    fs::write(&broken_global, "[core\n\tfsync = all\n")?;
+    let init_target = dir.path().join("init-fail-closed");
+    let init_str = init_target.to_str().ok_or("non-utf8 init path")?;
+    let out = rgit_cmd(dir.path())
+        .env("GIT_CONFIG_GLOBAL", &broken_global)
+        .args(["init", init_str])
+        .output()?;
+    assert!(
+        !out.status.success(),
+        "rgit init must fail closed on malformed global config"
+    );
+    assert!(
+        !init_target.join(".git").exists(),
+        "rgit init must not create repository when global config fails to parse"
+    );
+
     Ok(())
 }
 

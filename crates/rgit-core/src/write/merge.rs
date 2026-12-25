@@ -1058,6 +1058,7 @@ impl Repository {
 
     /// Forget a stopped merge without changing HEAD, the index or the checkout.
     pub fn quit_merge(&self) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         self.inspection_execution_policy()?;
         let local = History::open_local(self)?;
         let _guard = local.worktrees_lock()?;
@@ -1066,6 +1067,7 @@ impl Repository {
 
     /// Discard only our sequencer metadata, retaining files and index stages.
     pub fn quit_replay(&self, kind: HistoryKind) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         if !matches!(kind, HistoryKind::CherryPick | HistoryKind::Revert) {
             return Err(Error::UnsupportedCapability("expected a replay"));
         }

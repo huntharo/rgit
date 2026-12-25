@@ -240,6 +240,7 @@ impl Repository {
     }
 
     pub fn submodule_init(&self, paths: &[Vec<u8>]) -> Result<Vec<SubmoduleRegistered>, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let roots = self.module_roots()?;
         let mut modules = self.selected_modules(&roots, paths)?;
         self.filter_init(paths, &mut modules)?;
@@ -285,6 +286,7 @@ impl Repository {
         prefix: &[u8],
         synced: &mut Vec<Vec<u8>>,
     ) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         check_depth(depth)?;
         let roots = self.module_roots()?;
         let modules = self.selected_modules(&roots, paths)?;
@@ -316,6 +318,7 @@ impl Repository {
             let path = [prefix, &module.path].concat();
             synced.push(path.clone());
             if let Some(child) = child {
+                let _child_fsync = child.enter_fsync_policy()?;
                 edit_settings(
                     child.inner.shared(),
                     b"remote",
@@ -339,6 +342,7 @@ impl Repository {
     }
 
     pub fn submodule_set_url(&self, path: &[u8], url: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         resolve_url(self, url, true)?;
         let paths = [path.to_vec()];
         let roots = self.module_roots()?;
@@ -355,6 +359,7 @@ impl Repository {
     }
 
     pub fn submodule_set_branch(&self, path: &[u8], branch: Option<&[u8]>) -> Result<bool, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         if let Some(branch) = branch {
             crate::submodule::validate_branch(branch)?;
         }

@@ -254,6 +254,7 @@ impl LocalRepository {
         options: CheckoutOptions,
         allow_revision: bool,
     ) -> Result<Switched, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         let _operation = crate::write::Advisory::acquire(&self.git, journal::GUARD)?;
         if journal::recover(self)? {
             return Ok(Switched::Recovered);

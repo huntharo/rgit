@@ -227,6 +227,7 @@ impl Member {
 impl LocalRepository {
     /// Restrict replacements and recovery to the calling checkout.
     pub fn reflink_worktree(&self, dry_run: bool) -> Result<ReshareReport, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if cow::PLATFORM {
             return self.reshare_engine(dry_run, true);
@@ -240,6 +241,7 @@ impl LocalRepository {
     /// of this repository on one copy-on-write volume, and (unless
     /// `dry_run`) replace the duplicates with verified clones.
     pub fn reshare_worktrees(&self, dry_run: bool) -> Result<ReshareReport, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if cow::PLATFORM {
             return self.reshare_engine(dry_run, false);

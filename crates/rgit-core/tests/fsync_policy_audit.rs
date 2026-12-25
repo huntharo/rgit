@@ -240,8 +240,17 @@ fn fsync_policy_counters_match_component_and_method_matrix() -> Result {
                 );
             }
         }
+        assert_eq!(
+            counts.total_syncs(),
+            counts.file_syncs + counts.dir_syncs + counts.settle_barriers,
+            "total_syncs must not double-count inline full barriers: {counts:?}"
+        );
         match method {
             FsyncMethod::Fsync | FsyncMethod::WriteoutOnly => {
+                assert_eq!(
+                    counts.settle_barriers, 0,
+                    "method={method_name} must not run settle barriers: {counts:?}"
+                );
                 assert_eq!(
                     counts.full_barriers, 0,
                     "method={method_name} must not issue F_FULLFSYNC barriers: {counts:?}"
@@ -251,18 +260,31 @@ fn fsync_policy_counters_match_component_and_method_matrix() -> Result {
                 batch_barriers = counts.full_barriers;
                 if cfg!(unix) {
                     assert!(
-                        counts.full_barriers > 0,
+                        counts.settle_barriers > 0,
                         "method=batch must settle at least one barrier: {counts:?}"
+                    );
+                }
+                if cfg!(target_os = "macos") {
+                    assert_eq!(
+                        counts.full_barriers, counts.settle_barriers,
+                        "method=batch full_barriers must match settle_barriers on macOS: {counts:?}"
                     );
                 }
             }
             FsyncMethod::Full => {
                 full_barriers = counts.full_barriers;
+                assert_eq!(
+                    counts.settle_barriers, 0,
+                    "method=full must not queue batch settle barriers: {counts:?}"
+                );
                 if cfg!(target_os = "macos") {
-                    assert!(
-                        counts.full_barriers > 0,
-                        "method=full must record F_FULLFSYNC barriers on macOS: {counts:?}"
+                    assert_eq!(
+                        counts.full_barriers,
+                        counts.file_syncs + counts.dir_syncs,
+                        "method=full on macOS must count every file+dir sync as a full barrier without double-counting total_syncs: {counts:?}"
                     );
+                } else {
+                    assert_eq!(counts.full_barriers, 0, "{counts:?}");
                 }
             }
         }
@@ -772,8 +794,8 @@ fn fsync_count_scaling_across_n_2n_4n() -> Result {
     );
     if cfg!(unix) {
         assert!(
-            b64.full_barriers <= b16.full_barriers + 3,
-            "batch full_barriers must stay O(1)/batched across 4x growth: n16={b16:?} n64={b64:?}"
+            b64.settle_barriers <= b16.settle_barriers + 3,
+            "batch settle_barriers must stay O(1)/batched across 4x growth: n16={b16:?} n64={b64:?}"
         );
     }
 
