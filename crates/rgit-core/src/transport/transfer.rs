@@ -20,7 +20,7 @@ use super::{
     Error, Options, RemoteRef, RemoteRefs, approve, bundle_uri,
     local::{FetchRequest, Peer},
     promisor::{self, Filter},
-    quarantine::{PrivateDir, Quarantine, Validation, preflight},
+    quarantine::{IncomingFsck, PrivateDir, Quarantine, Validation, preflight},
     shallow::{self, Depth},
 };
 
@@ -269,36 +269,18 @@ fn prefetch_ref(name: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-/// rgit does not check incoming objects the way `fetch.fsckObjects` and
-/// `transfer.fsckObjects` ask, so an enabled setting is refused before any
-/// write instead of admitting objects it would have rejected.
-fn refuse_incoming_object_checks(
+/// Resolve incoming object fsck settings (`fetch.fsckObjects`,
+/// `transfer.fsckObjects`, and `fetch.fsck.<msg-id>`) from the active config
+/// stack before any write or pack publication.
+fn resolve_incoming_fsck(
     repo: Option<&Repository>,
     options: &Options,
-) -> Result<(), Error> {
-    let entries: Vec<crate::store::config::Entry> = match super::config_stack(repo, options)? {
-        Some(stack) => stack.into_iter().map(|setting| setting.entry).collect(),
-        None => repo
-            .map(|repo| super::configuration(repo).cloned().collect())
-            .unwrap_or_default(),
-    };
-    let setting = |section: &[u8]| {
-        entries
-            .iter()
-            .rfind(|entry| {
-                entry.section.as_ref() == section
-                    && entry.subsection.is_none()
-                    && entry.name == b"fsckobjects"
-            })
-            .map(crate::store::config::boolean)
-            .transpose()
-    };
-    if setting(b"fetch")?.or(setting(b"transfer")?) == Some(true) {
-        return Err(Error::Protocol(
-            "checking incoming objects (fetch.fsckObjects or transfer.fsckObjects) is unsupported",
-        ));
+) -> Result<Option<IncomingFsck>, Error> {
+    let stack = super::config_stack(repo, options)?;
+    match &stack {
+        Some(stack) => IncomingFsck::resolve(stack.iter().map(|setting| &setting.entry)),
+        None => IncomingFsck::resolve(repo.into_iter().flat_map(super::configuration)),
     }
-    Ok(())
 }
 
 fn fetch_with_heads(
@@ -313,7 +295,7 @@ fn fetch_with_heads(
         FetchDestination::Tracking | FetchDestination::Prefetch => (None, false),
     };
     let prefetch = matches!(destination, FetchDestination::Prefetch);
-    refuse_incoming_object_checks(Some(repo), options)?;
+    let fsck = resolve_incoming_fsck(Some(repo), options)?;
     let super::Approved {
         url,
         executable,
@@ -750,7 +732,7 @@ fn fetch_with_heads(
     let bundles = bundle_uri::plan(
         &mut peer,
         None,
-        !prefetch && !fetch.dry_run && bundle_enabled,
+        !prefetch && !fetch.dry_run && bundle_enabled && fsck.is_none(),
         filter.as_ref(),
     )?;
     if !bundles.is_empty()
@@ -871,6 +853,7 @@ fn fetch_with_heads(
             haves,
             copy_local_pack: None,
             log,
+            fsck: fsck.as_ref(),
         },
     )?;
     let updates = changes
@@ -1900,8 +1883,7 @@ fn clone_config(entries: &[crate::store::config::Entry]) -> Result<Vec<u8>, Erro
         match (entry.section.as_ref(), entry.name.as_slice()) {
             (b"core", b"bare" | b"worktree" | b"repositoryformatversion")
             | (b"extensions" | b"include" | b"includeif", _)
-            | (b"remote", b"url" | b"pushurl" | b"promisor" | b"partialclonefilter")
-            | (b"fetch" | b"transfer", b"fsckobjects") => {
+            | (b"remote", b"url" | b"pushurl" | b"promisor" | b"partialclonefilter") => {
                 return Err(Error::Protocol("unsupported clone configuration"));
             }
             _ => {}
@@ -1955,7 +1937,6 @@ pub fn clone_with_mode(
     mode: CloneMode<'_>,
     options: &Options,
 ) -> Result<Repository, Error> {
-    refuse_incoming_object_checks(None, options)?;
     if mode.revision.is_some() && (clone.branch.is_some() || mode.mirror) {
         return Err(Error::Protocol("revision conflicts with branch or mirror"));
     }
@@ -1967,6 +1948,7 @@ pub fn clone_with_mode(
         .collect::<Result<Vec<_>, _>>()?;
     let mut config_append = clone_config(&extra)?;
     let entries = settings.iter().map(|s| &s.entry).chain(&extra);
+    let fsck = IncomingFsck::resolve(entries.clone())?;
     let _fsync =
         crate::fsx::enter_fsync_policy(crate::fsx::FsyncPolicy::resolve_entries(entries.clone())?);
     let setting = |name: &[u8]| {
@@ -1988,6 +1970,11 @@ pub fn clone_with_mode(
     };
     let filter = clone.filter.map(Filter::parse).transpose()?;
     let explicit_bundle = clone.bundle_uri.map(bundle_uri::validate).transpose()?;
+    if fsck.is_some() && explicit_bundle.is_some() {
+        return Err(Error::Protocol(
+            "explicit bundle-uri with incoming fsckObjects is unsupported",
+        ));
+    }
     let super::Approved {
         url, executable, ..
     } = approve(None, remote, super::SshService::Upload, options)?;
@@ -2004,7 +1991,8 @@ pub fn clone_with_mode(
         && mode
             .single_branch
             .unwrap_or(clone.single_branch || depth != Depth::Keep);
-    let copy_local_pack = (mode.local != Some(false)
+    let copy_local_pack = (fsck.is_none()
+        && mode.local != Some(false)
         && mode.revision.is_none()
         && !mode.shared
         && depth == Depth::Keep
@@ -2057,19 +2045,20 @@ pub fn clone_with_mode(
     let bundles = bundle_uri::plan(
         &mut peer,
         explicit_bundle,
-        match options.bundle_uri {
-            Some(enabled) => enabled,
-            None => entries
-                .clone()
-                .rfind(|e| {
-                    e.section.as_ref() == b"transfer"
-                        && e.subsection.is_none()
-                        && e.name == b"bundleuri"
-                })
-                .map(crate::store::config::boolean)
-                .transpose()?
-                .unwrap_or(false),
-        },
+        fsck.is_none()
+            && match options.bundle_uri {
+                Some(enabled) => enabled,
+                None => entries
+                    .clone()
+                    .rfind(|e| {
+                        e.section.as_ref() == b"transfer"
+                            && e.subsection.is_none()
+                            && e.name == b"bundleuri"
+                    })
+                    .map(crate::store::config::boolean)
+                    .transpose()?
+                    .unwrap_or(false),
+            },
         filter.as_ref(),
     )?;
     if !bundles.is_empty() && depth != Depth::Keep {
@@ -2350,6 +2339,7 @@ pub fn clone_with_mode(
             haves,
             copy_local_pack,
             log: None,
+            fsck: fsck.as_ref(),
         },
     )?;
     if (revision.is_some() || matches!(peer, Peer::Bundle(..)))
@@ -2462,6 +2452,7 @@ struct Receive<'a> {
     haves: BTreeSet<rgit_kernel::oid::Oid>,
     copy_local_pack: Option<CopyPack>,
     log: Option<LogPlan<'a>>,
+    fsck: Option<&'a IncomingFsck>,
 }
 
 #[derive(Clone, Copy)]
@@ -2640,8 +2631,10 @@ fn receive(
         && previous.is_empty()
         && plan.filter.is_none()
         && plan.optional_tags.is_empty()
+        && plan.fsck.is_none()
         && matches!(peer, Peer::Local(..));
     let copied = if (plain_local || matches!(plan.copy_local_pack, Some(CopyPack::Wanted)))
+        && plan.fsck.is_none()
         && plan.haves.is_empty()
         && let Some(input) = peer.complete_pack()?
         && (!plain_local
@@ -2665,6 +2658,7 @@ fn receive(
                 wants: &wants,
                 ancestry: None,
             },
+            plan.fsck,
             cancel,
         )?
     } else {
@@ -2749,11 +2743,11 @@ fn receive(
             };
             let validated = match fetched.index {
                 Some(index) => quarantine
-                    .validate_indexed(hash, index, validation, cancel, false)
+                    .validate_indexed_with_fsck(hash, index, validation, cancel, false, plan.fsck)
                     .and_then(|staged| {
                         staged.ok_or(Error::Protocol("locally generated pack was not staged"))
                     }),
-                None => quarantine.validate(hash, validation, cancel),
+                None => quarantine.validate_with_fsck(hash, validation, cancel, plan.fsck),
             };
             match cancel.finish(validated) {
                 Err(error) if pruned && super::quarantine::missing_dependency(&error) => {
@@ -2832,6 +2826,7 @@ fn copy_pack<'a>(
     (input, index): (std::fs::File, Vec<u8>),
     hash: HashKind,
     validation: Validation<'_, '_>,
+    fsck: Option<&IncomingFsck>,
     cancel: &super::Cancellation,
 ) -> Result<Option<(Quarantine<'a>, rgit_kernel::oid::Oid)>, Error> {
     let quarantine = Quarantine::new(root)?;
@@ -2851,8 +2846,9 @@ fn copy_pack<'a>(
     }
     crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
     drop(file);
-    let copied =
-        cancel.finish(quarantine.validate_indexed(hash, index, validation, cancel, true))?;
+    let copied = cancel.finish(
+        quarantine.validate_indexed_with_fsck(hash, index, validation, cancel, true, fsck),
+    )?;
     Ok(copied.map(|(id, _)| (quarantine, id)))
 }
 
@@ -3030,6 +3026,7 @@ pub(crate) fn clone_submodule(
     if let Some(direct) = &direct {
         required.push(direct);
     }
+    let fsck = resolve_incoming_fsck(Some(parent), options)?;
     let root = preflight(&repo)?;
     receive(
         &repo,
@@ -3045,6 +3042,7 @@ pub(crate) fn clone_submodule(
             haves,
             copy_local_pack: None,
             log: None,
+            fsck: fsck.as_ref(),
         },
     )?;
     if let Some(default) = refs
@@ -3127,6 +3125,7 @@ pub(crate) fn fetch_submodule(
             },
         );
     }
+    let fsck = resolve_incoming_fsck(Some(repo), options)?;
     let root = preflight(repo)?;
     receive(
         repo,
@@ -3142,6 +3141,7 @@ pub(crate) fn fetch_submodule(
             haves: BTreeSet::new(),
             copy_local_pack: None,
             log: None,
+            fsck: fsck.as_ref(),
         },
     )?;
     Ok(tip)

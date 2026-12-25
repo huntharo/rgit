@@ -192,6 +192,7 @@ mod w42_plumbing_commands;
 mod w42_storage_maintenance;
 mod w43_plumbing_porcelain_parity;
 mod w50_read_hotspot_audit;
+mod w53_fsck_and_ref_in_want;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;

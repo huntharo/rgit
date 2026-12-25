@@ -37,4 +37,5 @@ mod w42_history_merge_depth;
 mod w42_inspection_formats;
 mod w42_plumbing_commands;
 mod w50_read_hotspot_scaling;
+mod w53_fsck_ref_in_want;
 mod wave26_28_mbt;

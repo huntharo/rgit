@@ -1630,8 +1630,8 @@ fn malformed_gitmodules_fail_fsck_and_incoming_object_checks() -> Result {
         assert_eq!(diagnostic_lines(&got), diagnostic_lines(&want), "{path}");
     }
 
-    // Incoming objects: C Git rejects the pack; rgit refuses to fetch with
-    // the check enabled at all, before any write.
+    // Incoming objects: both C Git and rgit reject the malicious .gitmodules
+    // in quarantine before any pack or ref is published.
     let bad = tempfile::tempdir()?;
     gitmodules_repo(bad.path(), "[submodule \"../../x\"]\n\tpath = a\n")?;
     for (config, cli) in [
@@ -1656,7 +1656,7 @@ fn malformed_gitmodules_fail_fsck_and_incoming_object_checks() -> Result {
         let (want, got) = same_outcome(expected.path(), actual.path(), &args)?;
         assert!(!want.status.success(), "{config:?} {cli:?}");
         assert!(stderr(&want).contains("gitmodulesName"), "{}", text(&want));
-        assert!(stderr(&got).contains("fsckObjects"), "{}", text(&got));
+        assert!(stderr(&got).contains("gitmodulesName"), "{}", text(&got));
     }
     // An explicitly disabled check fetches as before.
     let (expected, actual) = twins(|root| {
@@ -1673,8 +1673,8 @@ fn malformed_gitmodules_fail_fsck_and_incoming_object_checks() -> Result {
             rev(bad.path(), "main")?
         );
     }
-    // Cloning with the check enabled is refused before the destination
-    // exists.
+    // Cloning a repo with a malicious .gitmodules and fsckObjects enabled
+    // rejects before publishing the destination directory.
     let parent = tempfile::tempdir()?;
     let output = run(
         Tool::Rgit,
@@ -1688,6 +1688,11 @@ fn malformed_gitmodules_fail_fsck_and_incoming_object_checks() -> Result {
         ],
     )?;
     assert!(!output.status.success(), "{}", text(&output));
+    assert!(
+        stderr(&output).contains("gitmodulesName"),
+        "{}",
+        text(&output)
+    );
     assert!(!parent.path().join("copy").exists());
     Ok(())
 }

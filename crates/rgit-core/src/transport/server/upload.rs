@@ -53,6 +53,81 @@ pub enum ServiceMode {
     Advertise,
 }
 
+/// Effective repository configuration including active CLI `-c` overrides.
+fn effective_config<'a>(
+    repo: &'a Repository,
+    overrides: &'a Option<std::sync::Arc<crate::store::config::Config>>,
+) -> impl Iterator<Item = &'a crate::store::config::Entry> {
+    super::super::configuration(repo).chain(
+        overrides
+            .as_deref()
+            .into_iter()
+            .flat_map(crate::store::config::Config::entries),
+    )
+}
+
+/// Ordered `transfer.hideRefs` / `uploadpack.hideRefs` visibility rules.
+#[derive(Default)]
+struct HiddenRefs(Vec<Vec<u8>>);
+
+impl HiddenRefs {
+    fn load<'a>(entries: impl Iterator<Item = &'a crate::store::config::Entry>) -> Self {
+        let rules = entries
+            .filter(|entry| {
+                matches!(entry.section.as_ref(), b"uploadpack" | b"transfer")
+                    && entry.subsection.is_none()
+                    && entry.name == b"hiderefs"
+            })
+            .filter_map(|entry| entry.value.clone())
+            .collect();
+        Self(rules)
+    }
+
+    fn is_hidden(&self, name: &[u8]) -> bool {
+        for rule in self.0.iter().rev() {
+            let allow = rule.starts_with(b"!");
+            let rule = rule.strip_prefix(b"!").unwrap_or(rule);
+            let mut prefix = rule.strip_prefix(b"^").unwrap_or(rule);
+            while let Some(rest) = prefix.strip_suffix(b"/") {
+                prefix = rest;
+            }
+            if prefix.is_empty() {
+                continue;
+            }
+            if name
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+            {
+                return !allow;
+            }
+        }
+        false
+    }
+
+    fn filter(&self, mut refs: RemoteRefs) -> (RemoteRefs, BTreeSet<Oid>) {
+        let mut hidden_tips = BTreeSet::new();
+        if !self.0.is_empty() {
+            refs.refs.retain(|reference| {
+                if self.is_hidden(&reference.name) {
+                    if let Some(id) = reference.id {
+                        hidden_tips.insert(id.oid());
+                    }
+                    if let Some(peeled) = reference.peeled {
+                        hidden_tips.insert(peeled.oid());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        // Keep `HEAD` first and every `refs/*` name strictly sorted so
+        // binary search in `want-ref` is sound across every ref backend.
+        refs.refs.sort_by(|left, right| left.name.cmp(&right.name));
+        (refs, hidden_tips)
+    }
+}
+
 /// Serve an upload-pack exchange. The caller owns authentication and the stream.
 pub fn upload_pack(
     repo: &Repository,
@@ -62,15 +137,14 @@ pub fn upload_pack(
     output: &mut impl Write,
 ) -> Result<(), Error> {
     let cancel = Cancellation::default();
-    // Hidden refs and namespaces affect both visibility and object authorization.
-    if super::super::configuration(repo).any(|entry| {
+    let overrides = crate::config_overrides();
+    if effective_config(repo, &overrides).any(|entry| {
         matches!(entry.section.as_ref(), b"uploadpack" | b"transfer")
-            && matches!(entry.name.as_slice(), b"hiderefs" | b"packobjectshook")
+            && entry.name == b"packobjectshook"
     }) {
-        return Err(Error::Protocol(
-            "unsupported upload-pack ref visibility or pack hook",
-        ));
+        return Err(Error::Protocol("unsupported upload-pack pack hook"));
     }
+    let hidden = HiddenRefs::load(effective_config(repo, &overrides));
     let filter = repo.config_bool("uploadpack.allowfilter")?.unwrap_or(false);
     let result = if version == Protocol::V2 {
         let features = Features {
@@ -132,9 +206,9 @@ pub fn upload_pack(
         if mode == ServiceMode::Advertise {
             return Ok(());
         }
-        serve_v2(repo, mode, &features, input, output, &cancel)
+        serve_v2(repo, mode, &features, &hidden, input, output, &cancel)
     } else {
-        let refs = local::list(repo, &cancel)?;
+        let (refs, hidden_tips) = hidden.filter(local::list(repo, &cancel)?);
         if mode != ServiceMode::Stateless {
             if version == Protocol::V1 {
                 line(output, b"version 1\n")?;
@@ -144,7 +218,16 @@ pub fn upload_pack(
         if mode == ServiceMode::Advertise {
             return Ok(());
         }
-        serve_legacy(repo, mode, filter, &refs, input, output, &cancel)
+        serve_legacy(
+            repo,
+            mode,
+            filter,
+            &refs,
+            &hidden_tips,
+            input,
+            output,
+            &cancel,
+        )
     };
     if matches!(
         result,
@@ -171,7 +254,12 @@ fn advertise_legacy(
     if filter {
         capabilities.extend_from_slice(b" filter");
     }
-    if let Some(target) = refs.refs.first().and_then(|r| r.symref_target.as_deref()) {
+    if let Some(target) = refs
+        .refs
+        .first()
+        .filter(|r| r.name == b"HEAD")
+        .and_then(|r| r.symref_target.as_deref())
+    {
         capabilities.extend_from_slice(b" symref=HEAD:");
         capabilities.extend_from_slice(target);
     }
@@ -236,6 +324,7 @@ fn serve_v2(
     repo: &Repository,
     mode: ServiceMode,
     features: &Features,
+    hidden: &HiddenRefs,
     input: &mut impl Read,
     output: &mut impl Write,
     cancel: &Cancellation,
@@ -305,8 +394,9 @@ fn serve_v2(
             continue;
         }
         // A fetch can follow ls-refs on a long-lived connection. Resolve all
-        // names and authorize the pack from one fresh fetch snapshot.
-        let refs = &local::list(repo, cancel)?;
+        // visible names and authorize the pack from one fresh fetch snapshot.
+        let (refs, hidden_tips) = hidden.filter(local::list(repo, cancel)?);
+        let refs = &refs;
         if command == b"ls-refs" {
             ls_refs(refs, &args, output)?;
         } else {
@@ -317,14 +407,21 @@ fn serve_v2(
                     request.argument(arg, hash, features.filter)?;
                     continue;
                 };
-                let id = refs
-                    .refs
-                    .binary_search_by(|r| r.name.as_slice().cmp(name))
-                    .ok()
-                    .and_then(|i| refs.refs[i].id);
+                let valid_name = name.len() < 4096 && wire::ref_name(name).is_ok();
+                let id = valid_name
+                    .then(|| {
+                        refs.refs
+                            .binary_search_by(|r| r.name.as_slice().cmp(name))
+                            .ok()
+                            .and_then(|i| refs.refs[i].id)
+                    })
+                    .flatten();
                 let reason = if !features.ref_in_want {
                     "want-ref is disabled"
                 } else if let Some(id) = id {
+                    if wanted.len() >= wire::MAX_REFS || request.wants.len() >= wire::MAX_REFS {
+                        return Err(Error::Protocol("fetch negotiation exceeds object limit"));
+                    }
                     if wanted.insert(name, id).is_none() {
                         request.wants.insert(id.oid());
                         continue;
@@ -334,7 +431,7 @@ fn serve_v2(
                     "unknown ref"
                 };
                 let mut message = [b"ERR ".as_slice(), reason.as_bytes()].concat();
-                if features.ref_in_want && name.len() < 4096 && wire::ref_name(name).is_ok() {
+                if features.ref_in_want && valid_name {
                     message.push(b' ');
                     message.extend_from_slice(name);
                 }
@@ -342,7 +439,7 @@ fn serve_v2(
                 output.flush()?;
                 return Err(Error::Protocol(reason));
             }
-            authorize(repo, refs, &request, true, cancel)?;
+            authorize(repo, refs, &hidden_tips, &request, true, cancel)?;
             if request.done {
                 let pack = prepare(repo, refs, &request, cancel)?;
                 if pack.boundaries != request.shallow {
@@ -589,6 +686,7 @@ fn insert(ids: &mut BTreeSet<Oid>, hash: HashKind, hex: &[u8]) -> Result<(), Err
 fn authorize(
     repo: &Repository,
     refs: &RemoteRefs,
+    hidden_tips: &BTreeSet<Oid>,
     request: &Request,
     v2: bool,
     cancel: &Cancellation,
@@ -606,7 +704,15 @@ fn authorize(
     let allow_any = repo
         .config_bool("uploadpack.allowanysha1inwant")?
         .unwrap_or(false);
-    let mut unadvertised: BTreeSet<_> = request.wants.difference(&advertised).copied().collect();
+    let allow_tip = repo
+        .config_bool("uploadpack.allowtipsha1inwant")?
+        .unwrap_or(false);
+    let mut unadvertised: BTreeSet<_> = request
+        .wants
+        .difference(&advertised)
+        .copied()
+        .filter(|id| !(allow_tip && hidden_tips.contains(id)))
+        .collect();
     if !allow_any && !unadvertised.is_empty() {
         if !v2
             && !repo
@@ -812,11 +918,13 @@ fn write_shallows(out: &mut impl Write, old: &Boundaries, new: &Boundaries) -> R
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_legacy(
     repo: &Repository,
     mode: ServiceMode,
     filter: bool,
     refs: &RemoteRefs,
+    hidden_tips: &BTreeSet<Oid>,
     input: &mut impl Read,
     output: &mut impl Write,
     cancel: &Cancellation,
@@ -869,7 +977,7 @@ fn serve_legacy(
     if initial {
         return Ok(());
     }
-    authorize(repo, refs, &request, false, cancel)?;
+    authorize(repo, refs, hidden_tips, &request, false, cancel)?;
     if request.limit.is_some() || request.since.is_some() || !request.exclude.is_empty() {
         let next = boundaries(repo, &request, cancel)?;
         write_shallows(output, &request.shallow, &next)?;
