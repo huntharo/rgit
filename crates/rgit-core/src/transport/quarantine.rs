@@ -479,7 +479,8 @@ pub struct ValidationCounters {
     pub published: usize,
     /// Trees compared with the published tree at the same path.
     pub aligned_trees: usize,
-    /// Objects read from the destination and hash-checked.
+    /// Objects read from the destination and hash-checked, counting each
+    /// read of a published tree and each repeated read.
     pub existing_reads: usize,
     /// Destination blobs among them, read or streamed.
     pub existing_blob_checks: usize,
@@ -957,6 +958,43 @@ const PUBLISHED_BASES: usize = 8;
 // Decoded bytes of published trees kept while comparing snapshots.
 const PUBLISHED_TREE_CACHE: usize = 4 * 1024 * 1024;
 
+// Published trees kept between comparisons, bounded by decoded bytes.
+struct PublishedTrees {
+    trees: BTreeMap<Oid, std::rc::Rc<Object>>,
+    bytes: usize,
+    budget: usize,
+}
+
+impl PublishedTrees {
+    fn new(budget: usize) -> Self {
+        Self {
+            trees: BTreeMap::new(),
+            bytes: 0,
+            budget,
+        }
+    }
+
+    fn get(&self, id: &Oid) -> Option<std::rc::Rc<Object>> {
+        self.trees.get(id).cloned()
+    }
+
+    // A tree larger than the whole budget serves the comparison that read
+    // it and is not kept. Any other tree that does not fit starts over.
+    fn keep(&mut self, id: Oid, tree: &std::rc::Rc<Object>) {
+        let size = tree.data.len();
+        if size > self.budget {
+            return;
+        }
+        if self.bytes + size > self.budget {
+            self.trees.clear();
+            self.bytes = 0;
+        }
+        if self.trees.insert(id, tree.clone()).is_none() {
+            self.bytes += size;
+        }
+    }
+}
+
 /// Accept what a new snapshot shares with a published one.
 ///
 /// A protected common tip was complete when its ref was published, and the
@@ -1022,8 +1060,7 @@ fn accept_published(
     }
     drop(roots);
     let mut compared = BTreeSet::new();
-    let mut cache = BTreeMap::<Oid, std::rc::Rc<Object>>::new();
-    let mut cached = 0;
+    let mut cache = PublishedTrees::new(PUBLISHED_TREE_CACHE);
     while let Some((new, base)) = todo.pop() {
         cancel.check()?;
         if new == base {
@@ -1039,22 +1076,18 @@ fn accept_published(
             continue;
         }
         let published = match cache.get(&base) {
-            Some(tree) => tree.clone(),
+            Some(tree) => tree,
             None => {
                 existing.count();
                 let Ok(tree) = existing.reader.read(base) else {
                     continue;
                 };
+                bump(|counters| counters.existing_reads += 1);
                 if tree.kind != ObjectKind::Tree {
                     continue;
                 }
-                if cached + tree.data.len() > PUBLISHED_TREE_CACHE {
-                    cache.clear();
-                    cached = 0;
-                }
-                cached += tree.data.len();
                 let tree = std::rc::Rc::new(tree);
-                cache.insert(base, tree.clone());
+                cache.keep(base, &tree);
                 tree
             }
         };
@@ -1065,13 +1098,13 @@ fn accept_published(
             let Ok(object) = existing.reader.read(new) else {
                 continue;
             };
+            bump(|counters| counters.existing_reads += 1);
             object
         };
         if object.kind != ObjectKind::Tree {
             continue;
         }
         if !present {
-            bump(|counters| counters.existing_reads += 1);
             graph.insert(
                 new,
                 ObjectKind::Tree,
@@ -1687,6 +1720,46 @@ mod boundary_policy_matrix_audit {
     // of the new commit is in the pack or the destination. Edits keep,
     // change, move, copy, add and delete entries, so new and published
     // objects meet at the same and at different paths.
+    #[test]
+    fn published_tree_cache_never_holds_more_than_its_budget() {
+        let id = |byte| Oid::Sha1([byte; 20]);
+        let tree = |size| {
+            std::rc::Rc::new(Object {
+                kind: ObjectKind::Tree,
+                data: vec![0; size],
+            })
+        };
+        let mut cache = PublishedTrees::new(100);
+        cache.keep(id(1), &tree(60));
+        cache.keep(id(2), &tree(40));
+        assert_eq!((cache.trees.len(), cache.bytes), (2, 100));
+
+        // A tree over the whole budget is not kept and evicts nothing.
+        cache.keep(id(3), &tree(101));
+        assert!(cache.get(&id(3)).is_none());
+        assert_eq!((cache.trees.len(), cache.bytes), (2, 100));
+
+        // One that does not fit beside the others starts over.
+        cache.keep(id(4), &tree(1));
+        assert!(cache.get(&id(1)).is_none() && cache.get(&id(2)).is_none());
+        assert_eq!((cache.trees.len(), cache.bytes), (1, 1));
+        cache.keep(id(4), &tree(1));
+        assert_eq!((cache.trees.len(), cache.bytes), (1, 1));
+
+        let mut state = 0x919_u64;
+        for step in 0..4096_u32 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            // An ID always names the same bytes, so its size is fixed.
+            let byte = ((state >> 33) % 251) as u8;
+            cache.keep(id(byte), &tree(usize::from(byte) * 7 % 160));
+            let held: usize = cache.trees.values().map(|tree| tree.data.len()).sum();
+            assert_eq!(held, cache.bytes);
+            assert!(held <= cache.budget, "step {step}: {held}");
+        }
+    }
+
     #[test]
     fn published_snapshot_acceptance_matches_a_full_closure_check() -> Result<(), Error> {
         let runs = std::env::var("RGIT_MBT_RUNS")

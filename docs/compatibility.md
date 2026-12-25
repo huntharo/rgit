@@ -224,7 +224,7 @@ published that object and its closure with the tip. Like C Git's
 connectivity check, the transfer does not rehash an unchanged published
 snapshot, so earlier damage inside one is left for `fsck` to report. The
 comparison uses at most eight tips and keeps at most 4 MiB of their
-decoded trees.
+decoded trees. A larger tree is compared but not kept.
 
 Every other object the update names keeps its full check. New commits
 and trees are read and hashed. A blob the sender omitted is hashed again

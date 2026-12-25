@@ -458,7 +458,8 @@ fn incremental_transfer_validation_ignores_the_published_snapshot() -> Result {
                 // The commit, two trees and blob, their published parent
                 // and its root, and the unchanged sibling directory.
                 assert!((4..=8).contains(&counters.rows), "{counters:?}");
-                assert!(counters.existing_reads <= 2, "{counters:?}");
+                // The common commit, its root tree and the changed subtree.
+                assert_eq!(counters.existing_reads, 3, "{counters:?}");
                 assert!((1..=2).contains(&counters.aligned_trees), "{counters:?}");
                 assert!(counters.published >= 2, "{counters:?}");
             }
@@ -561,7 +562,7 @@ fn push_from_a_packed_tag_ends_at_the_pinned_ref() -> Result {
                 fs::remove_file(&lock)?;
             } else {
                 assert_eq!(counters.existing_blob_checks, 0, "{counters:?}");
-                assert!(counters.existing_reads <= 2, "{counters:?}");
+                assert!(counters.existing_reads <= 3, "{counters:?}");
                 assert!(!lock.exists());
             }
             git(&remote, &["fsck", "--strict", "--no-dangling"])?;
@@ -992,7 +993,7 @@ fn incremental_push_validation_scales_with_the_increment() -> Result {
         // A commit, its root, the changed directory and the blob.
         assert!(counters.rows <= 4 * commits + 4, "{counters:?}");
         assert!(counters.aligned_trees <= 2 * commits, "{counters:?}");
-        assert!(counters.existing_reads <= 2, "{counters:?}");
+        assert!(counters.existing_reads <= 3, "{counters:?}");
         assert_eq!(counters.existing_blob_checks, 0, "{counters:?}");
         git(&remote, &["fsck", "--strict", "--no-dangling"])?;
         pushed.push(counters);
@@ -1031,7 +1032,7 @@ fn incremental_push_validation_scales_with_the_increment() -> Result {
         "{pinned:?}"
     );
     assert_eq!(pinned[0].existing_blob_checks, 0, "{pinned:?}");
-    assert!(pinned[0].existing_reads <= 2, "{pinned:?}");
+    assert!(pinned[0].existing_reads <= 3, "{pinned:?}");
     assert!(contested[2].existing_reads > contested[0].existing_reads);
     Ok(())
 }
