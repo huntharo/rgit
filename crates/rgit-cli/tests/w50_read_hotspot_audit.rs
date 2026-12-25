@@ -1338,15 +1338,22 @@ fn diff_scenario(hash: &str, seed: u64) -> Result {
     let root = dir.path();
     let mut fresh = 0;
     let mut sides: Vec<(String, Option<Version>, Option<Version>)> = Vec::new();
+    // A Windows file name cannot hold a tab, a double quote or a backslash,
+    // and Git there refuses to import one. Other platforms cover those names.
+    let [tab, quote, backslash] = if cfg!(windows) {
+        ["tab-here.txt", "quo-te.txt", "back-slash.txt"]
+    } else {
+        ["tab\there.txt", "quo\"te.txt", "back\\slash.txt"]
+    };
     let names = [
         "plain.c",
         "dir/nested.c",
         "dir/deep/er/file.h",
         "sp ace.txt",
-        "tab\there.txt",
-        "quo\"te.txt",
+        tab,
+        quote,
         "uni-\u{e9}.txt",
-        "back\\slash.txt",
+        backslash,
         "z-last.c",
     ];
     for file in 0..14 {

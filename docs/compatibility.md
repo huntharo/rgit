@@ -3863,6 +3863,9 @@ replays. Past either cap, equal candidates keep path order. With `-C`,
 modified, unchanged and exactly renamed sources hold slots too, and a replay
 reads them within the same caps. Without a tie, a source that only a copy
 could use does not displace a rename candidate as it can in C Git.
+`-C --find-copies-harder` can still credit another of several identical
+sources, or label the pair a copy where Git labels it a rename: 42 of 300
+seeded tree pairs differ from Git 2.56.1 this way.
 `status`, `merge`, `diff --no-index` and the rename step of `log --follow`
 keep path order for ties.
 
