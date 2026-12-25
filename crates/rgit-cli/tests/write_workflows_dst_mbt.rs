@@ -748,6 +748,38 @@ fn external_reftable_pseudorefs_and_rebase_quit_parity() -> Result {
                 &["merge", "-m", "merge main", "main"],
                 &format!("{tag}: merge after rebase --quit"),
             )?;
+
+            // Part C: Rebase merge-flattening regression (`onto == base` with merge commit):
+            // - `--rebase-merges main` stays up-to-date (keeps merge commit intact).
+            // - Default `rebase main` flattens the merge commit and replays non-merge commits!
+            pair.seed_both(|root| {
+                cgit_ok(root, &["checkout", "-qb", "merge-base-case", "main"])?;
+                commit_file(root, "m_side.txt", b"side\n", "side-commit")?;
+                cgit_ok(root, &["checkout", "-q", "main"])?;
+                commit_file(root, "m_main.txt", b"main-2\n", "main-2")?;
+                cgit_ok(root, &["checkout", "-q", "merge-base-case"])?;
+                cgit_ok(root, &["merge", "-qm", "merge main into branch", "main"])?;
+                Ok(())
+            })?;
+            let before_merge_head = git_text(&pair.rgit, &["rev-parse", "HEAD"])?;
+            pair.run_both_ok(
+                &["rebase", "--rebase-merges", "main"],
+                &format!("{tag}: rebase --rebase-merges main keeps merge when onto == base"),
+            )?;
+            assert_eq!(
+                git_text(&pair.rgit, &["rev-parse", "HEAD"])?,
+                before_merge_head,
+                "{tag}: --rebase-merges should stay up-to-date when onto == base"
+            );
+            pair.run_both_ok(
+                &["rebase", "main"],
+                &format!("{tag}: default rebase main flattens merge when onto == base"),
+            )?;
+            assert_ne!(
+                git_text(&pair.rgit, &["rev-parse", "HEAD"])?,
+                before_merge_head,
+                "{tag}: default rebase must flatten merge commit instead of reporting up-to-date"
+            );
         }
     }
     Ok(())

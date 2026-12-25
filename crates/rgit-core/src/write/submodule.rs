@@ -1929,6 +1929,15 @@ fn require_clean(repo: &Repository, depth: usize) -> Result<(), Error> {
                     pending.push(child_path);
                 }
                 None if metadata.is_ignored(&child_path, kind == Kind::Dir)? => {}
+                None if kind == Kind::Dir => {
+                    // Untracked directories that are not themselves ignored are
+                    // clean if empty or containing only gitignored entries,
+                    // provided they do not contain an embedded repository.
+                    if roots.wt.lstat(&join(&child_path, b".git"))?.is_some() {
+                        return Err(changed(&child_path));
+                    }
+                    pending.push(child_path);
+                }
                 _ => return Err(changed(&child_path)),
             }
         }

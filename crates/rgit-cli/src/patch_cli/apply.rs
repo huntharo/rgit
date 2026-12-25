@@ -183,7 +183,7 @@ pub(super) fn run_apply(
     Ok(0)
 }
 
-fn diagnostic(file: &str, issue: &patch_exchange::WhitespaceIssue) -> Result<()> {
+pub(super) fn diagnostic(file: &str, issue: &patch_exchange::WhitespaceIssue) -> Result<()> {
     let mut err = crate::runner::Stderr;
     let descriptions = issue
         .errors

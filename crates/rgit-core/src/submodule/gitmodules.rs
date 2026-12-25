@@ -315,11 +315,17 @@ pub fn validate_url(value: &[u8]) -> Result<(), Error> {
                 return Err(refused());
             }
             if scheme.as_slice() != b"file" {
-                let authority = rest.split(|&byte| byte == b'/').next().unwrap_or(rest);
-                if authority.is_empty() || authority.starts_with(b"-") {
+                let authority = rest
+                    .split(|&byte| matches!(byte, b'/' | b'?' | b'#'))
+                    .next()
+                    .unwrap_or(rest);
+                if authority.is_empty()
+                    || authority.starts_with(b"-")
+                    || authority.iter().filter(|&&byte| byte == b'@').count() > 1
+                {
                     return Err(refused());
                 }
-                if let Some(at) = authority.iter().rposition(|&byte| byte == b'@') {
+                if let Some(at) = authority.iter().position(|&byte| byte == b'@') {
                     let host = &authority[at + 1..];
                     if host.is_empty() || host.starts_with(b"-") {
                         return Err(refused());
@@ -329,13 +335,14 @@ pub fn validate_url(value: &[u8]) -> Result<(), Error> {
         } else if (!left.contains(&b'/') && right.starts_with(b"::"))
             || left.is_empty()
             || right.len() == 1
-            // SSH shorthand: an empty host, or `user@-option`, would name an
-            // option rather than a host.
+            // SSH shorthand: an empty host, multiple `@` boundaries, or
+            // `user@-option`, would name an option or ambiguous host.
             || (!left.contains(&b'/')
-                && left
-                    .rsplit(|&byte| byte == b'@')
-                    .next()
-                    .is_some_and(|host| host.is_empty() || host.starts_with(b"-")))
+                && (left.iter().filter(|&&byte| byte == b'@').count() > 1
+                    || left
+                        .rsplit(|&byte| byte == b'@')
+                        .next()
+                        .is_some_and(|host| host.is_empty() || host.starts_with(b"-"))))
         {
             return Err(refused());
         }

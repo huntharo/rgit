@@ -414,15 +414,58 @@ fn patch_exchange_regression_and_security_oracle_matches_c_git() -> Result {
         }
         let fp_g = git_ok(&rg, &["format-patch", "--stdout", "main..topic"])?;
         let fp_r = rgit_ok(&rr, &["format-patch", "--stdout", "main..topic"], None)?;
+        let fp_g_text = String::from_utf8_lossy(&fp_g);
         let fp_r_text = String::from_utf8_lossy(&fp_r);
-        assert!(
-            fp_r_text.contains("create mode 100644") && fp_r_text.contains("caf"),
-            "{tag} format-patch summary dropped quoted non-ASCII filename:\n{fp_r_text}"
+        let git_create_line = fp_g_text
+            .lines()
+            .find(|line| line.starts_with(" create mode 100644 "))
+            .ok_or("missing git create mode summary line")?;
+        let rgit_create_line = fp_r_text
+            .lines()
+            .find(|line| line.starts_with(" create mode 100644 "))
+            .ok_or("missing rgit create mode summary line")?;
+        assert_eq!(
+            rgit_create_line, git_create_line,
+            "{tag} format-patch quoted non-ASCII summary line mismatch"
         );
         assert!(
-            String::from_utf8_lossy(&fp_g).contains("create mode 100644"),
-            "{tag} git format-patch"
+            rgit_create_line.contains("\"caf"),
+            "{tag} expected quoted non-ASCII filename on summary line: {rgit_create_line:?}"
         );
+
+        // 5b. `format-patch` summary for pure mode change matches C Git!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for r in [&rg, &rr] {
+                git_ok(r, &["checkout", "-qb", "chmod_only", "main"])?;
+                fs::set_permissions(r.join("b.txt"), fs::Permissions::from_mode(0o755))?;
+                git_ok(r, &["add", "b.txt"])?;
+                git_ok(r, &["commit", "-qm", "chmod b.txt"])?;
+            }
+            let summary_lines = |raw: &[u8]| -> Vec<String> {
+                String::from_utf8_lossy(raw)
+                    .lines()
+                    .filter(|l| l.starts_with(" mode change "))
+                    .map(str::to_owned)
+                    .collect()
+            };
+            let rc_g = git_ok(&rg, &["format-patch", "--stdout", "-1"])?;
+            let rc_r = rgit_ok(&rr, &["format-patch", "--stdout", "-1"], None)?;
+            assert_eq!(
+                summary_lines(&rc_r),
+                summary_lines(&rc_g),
+                "{tag} chmod summary lines must match C Git"
+            );
+            assert_eq!(
+                summary_lines(&rc_r),
+                vec![" mode change 100644 => 100755 b.txt".to_owned()],
+                "{tag} expected exact mode change summary line"
+            );
+            for r in [&rg, &rr] {
+                git_ok(r, &["checkout", "-q", "main"])?;
+            }
+        }
 
         // 6. `format-patch -v` path-traversal & multi-byte UTF-8 safety (fail-closed, no panic)!
         let out_dir = base.join(format!("fp_out_{hash}"));
@@ -444,7 +487,8 @@ fn patch_exchange_regression_and_security_oracle_matches_c_git() -> Result {
             !trav.status.success(),
             "{tag} format-patch -v path traversal must fail closed"
         );
-        // Long multi-byte UTF-8 `-v` must never panic on char boundary truncation!
+        // Long multi-byte UTF-8 `-v` must succeed cleanly and emit a valid UTF-8 patch file
+        // (never panic with exit code 101 on char-boundary truncation!).
         let utf8_v = "é".repeat(40);
         let utf8_out = run_rgit(
             &rr,
@@ -460,15 +504,29 @@ fn patch_exchange_regression_and_security_oracle_matches_c_git() -> Result {
             &[],
         )?;
         assert!(
-            utf8_out.status.code().is_some(),
-            "{tag} format-patch -v UTF-8 must not panic/abort: {utf8_out:?}"
+            utf8_out.status.success(),
+            "{tag} format-patch -v UTF-8 must succeed without panicking: {utf8_out:?}"
+        );
+        let emitted_name = String::from_utf8(utf8_out.stdout)?.trim().to_owned();
+        let emitted_path = Path::new(&emitted_name);
+        assert!(
+            emitted_path.is_file(),
+            "{tag} expected generated UTF-8 patch file at {emitted_name:?}"
+        );
+        let leaf = emitted_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("invalid UTF-8 patch filename")?;
+        assert!(
+            leaf.starts_with('v') && leaf.ends_with(".patch"),
+            "{tag} unexpected UTF-8 patch filename: {leaf:?}"
         );
 
         // 7. `format-patch` -> `am` round-trip with quoted/backslash author name + `am -m` + `--whitespace=warn`!
         let quoted_mbox = {
             let mut env_cmd = Command::new("git");
             isolate(&mut env_cmd, &rg);
-            fs::write(rg.join("quoted_author.txt"), "qa\n")?;
+            fs::write(rg.join("quoted_author.txt"), "qa   \n")?;
             git_ok(&rg, &["add", "quoted_author.txt"])?;
             let commit_out = env_cmd
                 .current_dir(&rg)
@@ -495,6 +553,11 @@ fn patch_exchange_regression_and_security_oracle_matches_c_git() -> Result {
             r_am.status.success(),
             "{tag} rgit am -m --whitespace=warn failed: {}",
             String::from_utf8_lossy(&r_am.stderr)
+        );
+        let r_am_stderr = String::from_utf8_lossy(&r_am.stderr);
+        assert!(
+            r_am_stderr.contains("trailing whitespace") && r_am_stderr.contains("whitespace error"),
+            "{tag} rgit am --whitespace=warn must emit whitespace warnings: {r_am_stderr:?}"
         );
         assert_eq!(
             String::from_utf8_lossy(&git_ok(&rr, &["log", "-1", "--format=%an"])?),

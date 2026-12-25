@@ -731,13 +731,14 @@ fn defaults_validate_exhaustive_16_states() {
 
 #[test]
 fn scaling_pathspec_matching_stays_linear() -> Result<(), Error> {
-    let measure = |count: usize| -> Result<usize, Error> {
+    let measure = |count: usize| -> Result<(usize, usize), Error> {
         let specs = vec![
             b":(glob)dir/**/*.c".to_vec(),
             b":(icase)DIR/SUB/*.TXT".to_vec(),
             b":(exclude)dir/sub/skip_*.c".to_vec(),
         ];
         let compiled = Pathspecs::new(&specs)?;
+        reset_match_work();
         let mut hits = 0usize;
         for i in 0..count {
             let path = format!("dir/sub/mod_{i:04}/file_{i:04}.c");
@@ -745,14 +746,24 @@ fn scaling_pathspec_matching_stays_linear() -> Result<(), Error> {
                 hits += 1;
             }
         }
-        Ok(hits)
+        Ok((hits, take_match_work()))
     };
-    let n1 = measure(50)?;
-    let n2 = measure(100)?;
-    let n4 = measure(200)?;
+    let (n1, w1) = measure(50)?;
+    let (n2, w2) = measure(100)?;
+    let (n4, w4) = measure(200)?;
     assert_eq!(n1, 50);
     assert_eq!(n2, 100);
     assert_eq!(n4, 200);
+    assert!(w1 > 0, "expected non-zero deterministic work count");
+    // Doubling input count must double (not quadruple) matching work.
+    assert!(
+        w2 * 2 <= w1 * 5,
+        "2x path count took super-linear work: {w1} -> {w2}"
+    );
+    assert!(
+        w4 * 2 <= w2 * 5,
+        "4x path count took super-linear work: {w2} -> {w4}"
+    );
     Ok(())
 }
 

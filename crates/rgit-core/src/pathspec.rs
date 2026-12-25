@@ -407,6 +407,8 @@ impl Pathspec {
 
     /// Match one file path, ignoring attribute requirements.
     fn match_path(&self, path: &[u8]) -> Option<MatchKind> {
+        #[cfg(test)]
+        record_match_work(1 + self.pattern.len().min(path.len()));
         if self.unmatchable {
             return None;
         }
@@ -420,6 +422,10 @@ impl Pathspec {
         if path.len() < prefix || path[..prefix] != self.pattern[..prefix] {
             return None;
         }
+        #[cfg(test)]
+        record_match_work(
+            (self.pattern.len() - prefix + 1).saturating_mul(path.len() - prefix + 1),
+        );
         store::glob::wild(
             &self.pattern[prefix..],
             &path[prefix..],
@@ -1065,6 +1071,26 @@ fn validate_item(item: &Pathspec) -> Result<bool, Error> {
         .collect();
     crate::inspection::validate_git_path(&portable)?;
     Ok(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    static MATCH_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_match_work(units: usize) {
+    MATCH_WORK.with(|work| work.set(work.get().saturating_add(units)));
+}
+
+#[cfg(test)]
+fn reset_match_work() {
+    MATCH_WORK.with(|work| work.set(0));
+}
+
+#[cfg(test)]
+fn take_match_work() -> usize {
+    MATCH_WORK.with(|work| work.replace(0))
 }
 
 #[cfg(test)]

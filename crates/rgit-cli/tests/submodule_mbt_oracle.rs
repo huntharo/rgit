@@ -350,9 +350,13 @@ fn submodule_lifecycle_edge_cases_match_c_git() -> Result {
         git_ok(&sup_git, &["commit", "-qm", "add sub"])?;
         git_ok(&sup_rgit, &["commit", "-qm", "add sub"])?;
 
-        // 2. `deinit` MUST succeed when submodule contains gitignored artifacts!
+        // 2. `deinit` MUST succeed when submodule contains gitignored artifacts
+        //    (including inside an untracked non-ignored directory and empty dirs)!
         for sup in [&sup_git, &sup_rgit] {
             fs::write(sup.join("vendor/sub/build.ign"), "ignored output\n")?;
+            fs::create_dir_all(sup.join("vendor/sub/build"))?;
+            fs::write(sup.join("vendor/sub/build/nested.ign"), "nested ignored\n")?;
+            fs::create_dir_all(sup.join("vendor/sub/empty_dir"))?;
         }
         git_ok(&sup_git, &["submodule", "deinit", "vendor/sub"])?;
         rgit_ok(&sup_rgit, &["submodule", "deinit", "vendor/sub"])?;

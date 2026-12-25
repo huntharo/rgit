@@ -213,7 +213,7 @@ pub struct MailInfo {
 pub struct Am {
     #[arg(short = 'q', long)]
     quiet: bool,
-    #[arg(long, value_name = "fix|strip|error|error-all|nowarn")]
+    #[arg(long, value_name = "fix|strip|error|error-all|warn|nowarn")]
     whitespace: Option<String>,
     #[arg(short = 'n', long)]
     no_verify: bool,
@@ -881,6 +881,7 @@ struct FileHeader {
     old_path: Option<Vec<u8>>,
     new_path: Option<Vec<u8>>,
     old_mode: Option<Vec<u8>>,
+    new_mode: Option<Vec<u8>>,
     rename_from: Option<Vec<u8>>,
     rename_to: Option<Vec<u8>>,
     similarity: Option<Vec<u8>>,
@@ -888,12 +889,26 @@ struct FileHeader {
 
 impl FileHeader {
     fn finish(self, out: &mut Vec<u8>) {
-        if let (Some(from), Some(to)) = (&self.rename_from, &self.rename_to) {
+        let renamed = if let (Some(from), Some(to)) = (&self.rename_from, &self.rename_to) {
             out.extend_from_slice(b" rename ");
             out.extend_from_slice(&rgit_core::rename_stat_path(from, to));
             out.extend_from_slice(b" (");
             out.extend_from_slice(self.similarity.as_deref().unwrap_or(b"100%"));
             out.extend_from_slice(b")\n");
+            true
+        } else {
+            false
+        };
+        if let (Some(old), Some(new)) = (&self.old_mode, &self.new_mode) {
+            out.extend_from_slice(b" mode change ");
+            out.extend_from_slice(old);
+            out.extend_from_slice(b" => ");
+            out.extend_from_slice(new);
+            if !renamed {
+                out.push(b' ');
+                out.extend_from_slice(self.new_path.as_deref().unwrap_or_default());
+            }
+            out.push(b'\n');
         }
     }
 }
@@ -936,16 +951,7 @@ fn summary(patch: &[u8]) -> Vec<u8> {
         } else if let Some(mode) = line.strip_prefix(b"old mode ") {
             header.old_mode = Some(mode.to_vec());
         } else if let Some(mode) = line.strip_prefix(b"new mode ") {
-            let old = header.old_mode.clone().unwrap_or_default();
-            let path = header
-                .rename_to
-                .clone()
-                .or_else(|| header.new_path.clone())
-                .unwrap_or_default();
-            line_with(
-                &mut out,
-                &[b"mode change ", &old, b" => ", mode, b" ", &path],
-            );
+            header.new_mode = Some(mode.to_vec());
         } else if let Some(path) = line.strip_prefix(b"rename from ") {
             header.rename_from = Some(path.to_vec());
         } else if let Some(path) = line.strip_prefix(b"rename to ") {
@@ -1187,7 +1193,8 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
     };
     let options = rgit_core::write::AmOptions {
         whitespace: match args.whitespace.as_deref() {
-            None | Some("nowarn" | "warn") => rgit_core::write::AmWhitespace::Preserve,
+            None | Some("nowarn") => rgit_core::write::AmWhitespace::Preserve,
+            Some("warn") => rgit_core::write::AmWhitespace::Warn,
             Some("fix" | "strip") => rgit_core::write::AmWhitespace::Fix,
             Some("error" | "error-all") => rgit_core::write::AmWhitespace::Reject,
             Some(other) => {
@@ -1235,7 +1242,8 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
         )?)
     };
     let mut progress = Vec::new();
-    let result = repo.am_with_notifications(
+    let mut ws_issues = 0usize;
+    let result = repo.am_with_callbacks(
         action,
         &committer,
         hooks.as_ref().map(|runner| runner as &dyn HookRunner),
@@ -1252,8 +1260,50 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
                 "warning: Patch sent with format=flowed; space at the end of lines might be lost."
             )
         },
+        |issue| {
+            ws_issues += 1;
+            if ws_issues <= 5 {
+                let _ = apply::diagnostic(".git/rebase-apply/patch", issue);
+            }
+        },
     );
+    if ws_issues > 0 {
+        let noun = if ws_issues == 1 { "line" } else { "lines" };
+        let verb = if ws_issues == 1 { "adds" } else { "add" };
+        diagnostic!("warning: {ws_issues} {noun} {verb} whitespace errors.");
+    }
     out.write_all(&progress)?;
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summary;
+
+    #[test]
+    fn summary_handles_rename_with_mode_change_pure_chmod_and_quoted_paths() {
+        let patch = concat!(
+            "diff --git a/b.txt b/b.txt\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "diff --git a/a.txt b/longer_renamed_name.txt\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "similarity index 100%\n",
+            "rename from a.txt\n",
+            "rename to longer_renamed_name.txt\n",
+            "diff --git \"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\"\n",
+            "new file mode 100644\n",
+        )
+        .as_bytes();
+        let expected = concat!(
+            " mode change 100644 => 100755 b.txt\n",
+            " rename a.txt => longer_renamed_name.txt (100%)\n",
+            " mode change 100644 => 100755\n",
+            " create mode 100644 \"caf\\303\\251.txt\"\n",
+        )
+        .as_bytes();
+        assert_eq!(summary(patch), expected);
+    }
 }
