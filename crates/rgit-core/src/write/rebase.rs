@@ -775,6 +775,31 @@ fn number(value: &[u8]) -> Result<usize, Error> {
 
 /// Parent-first traversal. Defer walking excluded ancestry until a fork
 /// actually requires it. The ordinary linear case stops at the base.
+pub(super) fn has_merge_in_range(
+    db: &ObjectDatabase,
+    tip: Oid,
+    base: Option<Oid>,
+) -> Result<bool, Error> {
+    let mut cursor = tip;
+    let mut steps = 0usize;
+    while Some(cursor) != base {
+        steps += 1;
+        if steps > MAX_COMMITS {
+            return Err(WorkflowError::Limit("replay commits").into());
+        }
+        let object = read_commit(db, cursor)?;
+        let mut parents = headers(&object.data, b"parent ");
+        let Some(first) = parents.next() else {
+            break;
+        };
+        if parents.next().is_some() {
+            return Ok(true);
+        }
+        cursor = parse_oid(cursor.kind(), first)?;
+    }
+    Ok(false)
+}
+
 pub(super) fn replay_graph(
     repo: &crate::Repository,
     db: &ObjectDatabase,

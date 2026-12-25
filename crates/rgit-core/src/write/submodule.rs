@@ -399,10 +399,16 @@ impl Repository {
                                     .iter()
                                     .rposition(|&c| c == b'\n')
                                     .map_or(0, |i| i + 1);
+                                let line_end = match config.raw().get(range.end..) {
+                                    Some([b'\r', b'\n', ..]) => Some(range.end + 2),
+                                    Some([b'\n', ..]) => Some(range.end + 1),
+                                    Some([]) => Some(range.end),
+                                    _ => None,
+                                };
                                 if config.raw()[start..range.start].trim_ascii().is_empty()
-                                    && config.raw().get(range.end) == Some(&b'\n')
+                                    && let Some(end) = line_end
                                 {
-                                    range = start..range.end + 1;
+                                    range = start..end;
                                 }
                             }
                             edits.push((range, replacement.clone()));
@@ -662,15 +668,15 @@ impl Repository {
         let config =
             Config::parse(read(roots.common, b"config", MODULE_LIMIT)?.unwrap_or_default())?;
         for module in &mut modules {
-            let Some(url) = config
+            let configured_url = config
                 .get(b"submodule", Some(&module.name), b"url")
-                .and_then(|e| e.value.as_deref())
-            else {
-                continue;
-            };
+                .and_then(|e| e.value.as_deref());
             let active = match config.get(b"submodule", Some(&module.name), b"active") {
                 Some(entry) => active_value(entry.value.as_deref())?,
-                None => self.submodule_active_pattern(&module.path)?.unwrap_or(true),
+                None => match self.submodule_active_pattern(&module.path)? {
+                    Some(selected) => selected,
+                    None => configured_url.is_some(),
+                },
             };
             if !active {
                 continue;
@@ -679,11 +685,17 @@ impl Repository {
                 .get(b"submodule", Some(&module.name), b"update")
                 .map(|entry| ModuleUpdate::parse(entry.value.as_deref().unwrap_or_default()))
                 .transpose()?;
-            let strategy = options.mode.or(configured).unwrap_or_default();
+            let strategy = options
+                .mode
+                .or(configured)
+                .or(module.update)
+                .unwrap_or_default();
             if strategy == ModuleUpdate::None {
                 continue;
             }
-            module.url = resolve_url(self, url, false)?;
+            if let Some(url) = configured_url {
+                module.url = resolve_url(self, url, false)?;
+            }
             if options.remote {
                 module.branch = update_branch(self, &config, module)?;
             }
@@ -1032,14 +1044,18 @@ fn integrate(
     let outcome = if strategy == ModuleUpdate::Merge {
         let mut request = request.clone();
         let mut message = format!("Merge commit '{hex}'").into_bytes();
-        // Like Git's default, name the destination unless it is main or master.
-        if let Some(branch) = child
+        // Like Git's default, name the destination branch (or `HEAD` when
+        // detached) unless it is main or master.
+        match child
             .symbolic_reference(HEAD, false)?
             .and_then(|name| name.strip_prefix(b"refs/heads/").map(<[u8]>::to_vec))
-            .filter(|branch| !matches!(branch.as_slice(), b"main" | b"master"))
         {
-            message.extend_from_slice(b" into ");
-            message.extend_from_slice(&branch);
+            Some(branch) if matches!(branch.as_slice(), b"main" | b"master") => {}
+            Some(branch) => {
+                message.extend_from_slice(b" into ");
+                message.extend_from_slice(&branch);
+            }
+            None => message.extend_from_slice(b" into HEAD"),
         }
         message.push(b'\n');
         request.message = message;
@@ -1876,8 +1892,12 @@ fn require_clean(repo: &Repository, depth: usize) -> Result<(), Error> {
         .collect::<Tree>();
     let mut check = Checkout::new(&local, None, &files, &files, &BTreeSet::new(), true, &db)?;
     check.require_clean_tree(&local, roots.wt, &files, &db)?;
+    let (exclude, attributes) = super::index::read_info_metadata(roots.common)?;
+    let mut metadata =
+        MetadataSnapshot::new(repo.inner.settings().ignore_case, exclude, attributes);
     let mut pending = vec![Vec::new()];
     while let Some(path) = pending.pop() {
+        metadata.read_directory(roots.wt, &path)?;
         for (name, kind) in roots.wt.read_dir(&path)? {
             if path.is_empty() && name == b".git" {
                 continue;
@@ -1908,6 +1928,7 @@ fn require_clean(repo: &Repository, depth: usize) -> Result<(), Error> {
                 {
                     pending.push(child_path);
                 }
+                None if metadata.is_ignored(&child_path, kind == Kind::Dir)? => {}
                 _ => return Err(changed(&child_path)),
             }
         }

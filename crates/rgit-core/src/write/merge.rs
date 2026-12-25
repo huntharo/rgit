@@ -900,6 +900,16 @@ impl Repository {
             ));
         }
         let mut up_to_date = base.is_some() && onto == base && !force;
+        if up_to_date
+            && !options.rebase_merges
+            && base != Some(old)
+            && super::rebase::has_merge_in_range(&history.db, old, base)?
+        {
+            // C Git only considers a rebase up-to-date when `base..HEAD` is
+            // linear; any merge commit in that range must be flattened unless
+            // `--rebase-merges` is requested.
+            up_to_date = false;
+        }
         let mut topology = None;
         let comparable_upstream = upstream.filter(|&id| Some(id) != base && Some(old) != base);
         if !up_to_date || options.autosquash || comparable_upstream.is_some() || sequence.is_some()
@@ -1220,6 +1230,10 @@ impl Repository {
                 return history.squash_outcome();
             }
             HistoryAction::Continue => {
+                if kind == HistoryKind::Rebase && state.phase == Phase::Ready && state.position == 0
+                {
+                    history.ensure_rebase_markers(&state)?;
+                }
                 if matches!(state.phase, Phase::Paused(_)) {
                     history.resume_pause(&mut state)?;
                 }
@@ -1975,7 +1989,6 @@ impl<'a> History<'a> {
             for name in [
                 b"CHERRY_PICK_HEAD".as_slice(),
                 b"REVERT_HEAD",
-                b"REBASE_HEAD",
                 b"MERGE_AUTOSTASH",
             ] {
                 if stack.reference(name).map_err(boxed)?.is_some() {
@@ -1985,7 +1998,10 @@ impl<'a> History<'a> {
                 }
             }
         }
-        for name in [MODE, MESSAGE, b"REBASE_HEAD", b"BISECT_LOG"] {
+        // `rebase --quit` intentionally leaves `REBASE_HEAD` and `MERGE_MSG` on
+        // disk (matching C Git) after removing `rebase-merge/`, so those two
+        // files alone do not indicate an active integration.
+        for name in [MODE, b"BISECT_LOG"] {
             if self.local.git.lstat(name)?.is_some() {
                 return Err(Error::UnsupportedCapability(
                     "in-progress repository operation",
@@ -3712,21 +3728,41 @@ impl<'a> History<'a> {
                 }),
             };
             let mut logs = vec![log(HEAD.to_vec(), old)];
+            let mut checks = Vec::new();
             if let Some(name) = branch {
                 let attached = matches!(next, Head::Branch(_));
-                changes.push(Change {
-                    name: name.clone(),
-                    expected: Some(RefValue::Direct(branch_old.as_bytes().to_vec())),
-                    value: RefValue::Direct(
-                        if attached { new } else { branch_old }.as_bytes().to_vec(),
-                    ),
-                });
-                if attached {
-                    logs.push(log(name.clone(), branch_old));
+                let already_published =
+                    attached && branch_base.is_some() && self.local.direct_ref(name)? == Some(new);
+                if already_published {
+                    // A linked-worktree reftable finish() can crash after
+                    // publishing the common branch and before reattaching local
+                    // HEAD. Verify the branch under the shared lock without
+                    // writing a duplicate reflog entry.
+                    checks.push((
+                        name.clone(),
+                        Some(RefValue::Direct(new.as_bytes().to_vec())),
+                    ));
+                } else {
+                    changes.push(Change {
+                        name: name.clone(),
+                        expected: Some(RefValue::Direct(branch_old.as_bytes().to_vec())),
+                        value: RefValue::Direct(
+                            if attached { new } else { branch_old }.as_bytes().to_vec(),
+                        ),
+                    });
+                    if attached {
+                        logs.push(log(name.clone(), branch_old));
+                    }
                 }
             }
             head_lock.confirm_ownership()?;
-            stack.update(&changes, &logs).map_err(boxed)?;
+            if checks.is_empty() {
+                stack.update(&changes, &logs).map_err(boxed)?;
+            } else {
+                stack
+                    .update_scripting(&changes, &logs, &checks, false, || Ok(()))
+                    .map_err(boxed)?;
+            }
             return Ok(());
         }
 
@@ -3864,22 +3900,53 @@ impl<'a> History<'a> {
         }
         git.sync_component(crate::fsx::FsyncComponent::Reference)?;
         let dir = git.sub(REBASE)?;
+        self.write_rebase_start_files(state, &dir, onto)
+    }
+
+    fn ensure_rebase_markers(&self, state: &State) -> Result<(), Error> {
+        let Some(onto) = state.onto else {
+            return Ok(());
+        };
+        let git = &self.local.git;
+        if git.lstat(REBASE)?.is_none() {
+            self.write_original(state.original)?;
+            return self.start_rebase_markers(state);
+        }
+        let dir = git.sub(REBASE)?;
+        if dir.lstat(b"done")?.is_some() {
+            return Ok(());
+        }
+        if let Some(existing) = read(&dir, b"orig-head", LIMIT)?
+            && existing != direct(state.original)?
+        {
+            return Err(WorkflowError::Conflict(b"rebase-merge/orig-head".to_vec()).into());
+        }
+        self.write_original(state.original)?;
+        self.write_rebase_start_files(state, &dir, onto)
+    }
+
+    fn write_rebase_start_files(
+        &self,
+        state: &State,
+        dir: &Anchor,
+        onto: Oid,
+    ) -> Result<(), Error> {
         let name = match &state.original_head {
             Head::Branch(name) => name.as_slice(),
             Head::Detached(_) => b"detached HEAD",
         };
-        write_file(&dir, b"head-name", &[name, b"\n"].concat())?;
-        write_file(&dir, b"orig-head", &direct(state.original)?)?;
+        write_file(dir, b"head-name", &[name, b"\n"].concat())?;
+        write_file(dir, b"orig-head", &direct(state.original)?)?;
         failpoint("integration.rebase-orig-head")?;
-        write_file(&dir, b"onto", &direct(onto)?)?;
-        write_file(&dir, b"msgnum", b"0\n")?;
+        write_file(dir, b"onto", &direct(onto)?)?;
+        write_file(dir, b"msgnum", b"0\n")?;
         write_file(
-            &dir,
+            dir,
             b"end",
             format!("{}\n", state.todo.len() - usize::from(!state.root_replay)).as_bytes(),
         )?;
-        write_file(&dir, b"interactive", b"")?;
-        self.rebase_todo(state, &dir)
+        write_file(dir, b"interactive", b"")?;
+        self.rebase_todo(state, dir)
     }
 
     fn write_original(&self, original: Oid) -> Result<(), Error> {
@@ -5421,7 +5488,13 @@ fn finish_stopped(
     let marker = if state.unmarked_pick() || state.between_reverts() {
         None
     } else {
-        Some(state.marker_contents()?)
+        match read(git, state.kind.marker(), LIMIT)? {
+            None => None,
+            Some(bytes) if bytes == state.marker_contents()? => Some(bytes),
+            Some(_) => {
+                return Err(WorkflowError::Conflict(state.kind.marker().to_vec()).into());
+            }
+        }
     };
     let files = [
         (MESSAGE, read(git, MESSAGE, LIMIT)?),
@@ -5440,7 +5513,9 @@ fn finish_stopped(
         .iter()
         .map(|(name, _)| lock_state(git, name))
         .collect::<Result<Vec<_>, _>>()?;
-    local.check_head(&state.head(), Some(state.current))?;
+    if expected.is_some() {
+        local.check_head(&state.head(), Some(state.current))?;
+    }
     for (name, contents) in &files {
         if read(git, name, LIMIT)? != *contents {
             return Err(WorkflowError::Conflict(name.to_vec()).into());
@@ -5515,6 +5590,19 @@ pub(super) fn can_stage_resolution(repo: &Repository, git: &Anchor) -> Result<bo
             return Err(Error::UnsupportedCapability(
                 "add during an external integration",
             ));
+        }
+    }
+    if let Some(stack) = repo.inner.transport_reftable()? {
+        for name in [
+            b"MERGE_HEAD".as_slice(),
+            b"CHERRY_PICK_HEAD",
+            b"REVERT_HEAD",
+        ] {
+            if stack.reference(name).map_err(boxed)?.is_some() {
+                return Err(Error::UnsupportedCapability(
+                    "add during an external integration",
+                ));
+            }
         }
     }
     Ok(false)

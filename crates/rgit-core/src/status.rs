@@ -1343,9 +1343,7 @@ fn classify_untracked_filtered(
             if group.is_some() || item.nested {
                 path.push(b'/');
             }
-            if group.is_none()
-                && let Some(filter) = filter
-            {
+            if let Some(filter) = filter {
                 let selected = if item.nested {
                     filter.matches_directory(&item.path)?
                 } else {

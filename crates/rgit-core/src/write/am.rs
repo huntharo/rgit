@@ -582,7 +582,12 @@ impl Session<'_> {
         if self.state.options.message_id
             && let Some(id) = &mail.message_id
         {
-            if !message.ends_with(b"\n") {
+            if !message.is_empty() && !message.ends_with(b"\n") {
+                message.push(b'\n');
+            }
+            // Subject-only commits have no body separator yet; insert a blank
+            // line so `Message-ID:` starts the body (matching `git am -m`).
+            if !message.is_empty() && !message.windows(2).any(|w| w == b"\n\n") {
                 message.push(b'\n');
             }
             message.extend_from_slice(b"Message-ID: ");

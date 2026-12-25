@@ -497,6 +497,16 @@ fn format_patch(
     }
     let version = args.reroll_count.clone();
     if let Some(version) = &version {
+        if version.is_empty()
+            || version.contains('/')
+            || version.contains('\\')
+            || version.contains("..")
+            || version
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte == 0x7f)
+        {
+            return Err(format!("invalid reroll count '{version}'").into());
+        }
         prefix = if prefix.is_empty() {
             format!("v{version}")
         } else {
@@ -741,8 +751,10 @@ impl Series {
             Some(version) => format!("v{version}-{number:04}-{slug}"),
             None => format!("{number:04}-{slug}"),
         };
-        if name.len() + ".patch".len() >= 64 {
-            name.truncate(64 - ".patch".len() - 1);
+        let max_stem = 64 - ".patch".len() - 1;
+        if name.len() > max_stem {
+            let cut = name.floor_char_boundary(max_stem);
+            name.truncate(cut);
         }
         name.push_str(".patch");
         name
@@ -900,11 +912,20 @@ fn summary(patch: &[u8]) -> Vec<u8> {
     for line in patch.split(|&byte| byte == b'\n') {
         if let Some(rest) = line.strip_prefix(b"diff --git ") {
             std::mem::take(&mut header).finish(&mut out);
-            // Unquoted `a/<path> b/<path>` with equal halves for non-renames.
+            let strip_side = |raw: &[u8], prefix: &[u8]| -> Option<Vec<u8>> {
+                if let Some(inner) = raw.strip_prefix(b"\"").and_then(|s| s.strip_suffix(b"\"")) {
+                    inner
+                        .strip_prefix(prefix)
+                        .map(|tail| [b"\"".as_slice(), tail, b"\""].concat())
+                } else {
+                    raw.strip_prefix(prefix).map(<[u8]>::to_vec)
+                }
+            };
+            // Quoted or unquoted `a/<path> b/<path>` with equal halves for non-renames.
             let half = rest.len().saturating_sub(1) / 2;
             if rest.len() % 2 == 1 && rest.get(half) == Some(&b' ') {
-                header.old_path = rest[..half].strip_prefix(b"a/").map(<[u8]>::to_vec);
-                header.new_path = rest[half + 1..].strip_prefix(b"b/").map(<[u8]>::to_vec);
+                header.old_path = strip_side(&rest[..half], b"a/");
+                header.new_path = strip_side(&rest[half + 1..], b"b/");
             }
         } else if let Some(mode) = line.strip_prefix(b"new file mode ") {
             let path = header.new_path.clone().unwrap_or_default();
@@ -916,7 +937,11 @@ fn summary(patch: &[u8]) -> Vec<u8> {
             header.old_mode = Some(mode.to_vec());
         } else if let Some(mode) = line.strip_prefix(b"new mode ") {
             let old = header.old_mode.clone().unwrap_or_default();
-            let path = header.new_path.clone().unwrap_or_default();
+            let path = header
+                .rename_to
+                .clone()
+                .or_else(|| header.new_path.clone())
+                .unwrap_or_default();
             line_with(
                 &mut out,
                 &[b"mode change ", &old, b" => ", mode, b" ", &path],
@@ -1162,7 +1187,7 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
     };
     let options = rgit_core::write::AmOptions {
         whitespace: match args.whitespace.as_deref() {
-            None | Some("nowarn") => rgit_core::write::AmWhitespace::Preserve,
+            None | Some("nowarn" | "warn") => rgit_core::write::AmWhitespace::Preserve,
             Some("fix" | "strip") => rgit_core::write::AmWhitespace::Fix,
             Some("error" | "error-all") => rgit_core::write::AmWhitespace::Reject,
             Some(other) => {

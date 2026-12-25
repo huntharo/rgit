@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 use rgit_kernel::{
     oid::{ObjectKind, Oid},
-    tree::{self, TreeMode},
+    tree::TreeMode,
 };
 
 use crate::{
@@ -160,7 +160,7 @@ impl LocalRepository {
             if object.kind != ObjectKind::Tree {
                 return Err(WorkflowError::Malformed("reset tree type").into());
             }
-            for row in tree::decode(&object.data, self.hash())? {
+            for row in crate::inspection::decode_tree(&object.data, self.hash())? {
                 count += 1;
                 if depth >= 128 || count > 1_000_000 {
                     return Err(WorkflowError::Limit("reset tree").into());

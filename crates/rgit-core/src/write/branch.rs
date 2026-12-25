@@ -252,6 +252,19 @@ impl LocalRepository {
                 ));
             }
         }
+        if let Some(stack) = self.store.transport_reftable().map_err(boxed)? {
+            for name in [
+                b"MERGE_HEAD".as_slice(),
+                b"CHERRY_PICK_HEAD",
+                b"REVERT_HEAD",
+            ] {
+                if stack.reference(name).map_err(boxed)?.is_some() {
+                    return Err(Error::UnsupportedCapability(
+                        "in-progress repository operation",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 

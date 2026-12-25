@@ -870,6 +870,7 @@ impl Repository {
                 }
             }
             if dir.read_dir(b"")?.is_empty() {
+                drop(dir);
                 cache.rmdir(&name_bytes)?;
                 cache.sync_component(crate::fsx::FsyncComponent::Reference)?;
             }

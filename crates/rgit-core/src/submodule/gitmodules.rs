@@ -287,7 +287,8 @@ fn validate_components(value: &[u8]) -> Result<(), Error> {
 }
 
 /// Admit local paths, SSH shorthand and HTTP(S), SSH and file URLs. Refuse
-/// helper syntax (`<transport>::`), option-like values and control bytes.
+/// helper syntax (`<transport>::`), option-like values, encoded CR/LF and
+/// control bytes.
 pub fn validate_url(value: &[u8]) -> Result<(), Error> {
     let refused = || Error::UnsupportedCapability("unsafe .gitmodules URL");
     if value.is_empty()
@@ -295,6 +296,9 @@ pub fn validate_url(value: &[u8]) -> Result<(), Error> {
         || value
             .iter()
             .any(|&byte| byte.is_ascii_control() || byte == 0x7f)
+        || value
+            .windows(3)
+            .any(|w| w[0] == b'%' && w[1] == b'0' && matches!(w[2], b'a' | b'A' | b'd' | b'D'))
     {
         return Err(refused());
     }
@@ -302,14 +306,27 @@ pub fn validate_url(value: &[u8]) -> Result<(), Error> {
     if let Some(colon) = colon {
         let (left, right) = value.split_at(colon);
         if right.starts_with(b"://") {
+            let scheme = left.to_ascii_lowercase();
             let rest = &right[3..];
-            if !matches!(left, b"https" | b"http" | b"ssh" | b"file")
+            if !matches!(scheme.as_slice(), b"https" | b"http" | b"ssh" | b"file")
                 || rest.is_empty()
                 || rest.starts_with(b"-")
             {
                 return Err(refused());
             }
-        } else if right.starts_with(b"::")
+            if scheme.as_slice() != b"file" {
+                let authority = rest.split(|&byte| byte == b'/').next().unwrap_or(rest);
+                if authority.is_empty() || authority.starts_with(b"-") {
+                    return Err(refused());
+                }
+                if let Some(at) = authority.iter().rposition(|&byte| byte == b'@') {
+                    let host = &authority[at + 1..];
+                    if host.is_empty() || host.starts_with(b"-") {
+                        return Err(refused());
+                    }
+                }
+            }
+        } else if (!left.contains(&b'/') && right.starts_with(b"::"))
             || left.is_empty()
             || right.len() == 1
             // SSH shorthand: an empty host, or `user@-option`, would name an

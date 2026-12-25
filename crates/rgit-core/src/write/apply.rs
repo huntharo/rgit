@@ -1325,14 +1325,42 @@ pub(super) fn three_way(
                 ));
             }
         };
-        base.insert(path.clone(), leaf);
+        base.entry(path.clone()).or_insert(leaf);
     }
     let mut theirs = base.clone();
+    // Mirror `PatchPlan::prepare_expected`: renames within one diff can form
+    // cycles (`a -> b`, `b -> a`). Displace an occupied destination when a
+    // later rename will consume its original preimage rather than overwriting it.
+    let rename = |p: &FilePatch| p.old.is_some() && p.new.is_some() && p.old != p.new;
+    let mut pending: BTreeSet<_> = files
+        .iter()
+        .filter(|p| rename(p))
+        .filter_map(|p| p.old.as_ref())
+        .collect();
+    let mut displaced = Tree::new();
     for patch in files {
         let old = match &patch.old {
-            Some(path) => Some(theirs.remove(path).ok_or_else(|| changed(path))?),
+            Some(path) => {
+                let leaf = if rename(patch) {
+                    pending.remove(path);
+                    displaced
+                        .remove(path)
+                        .or_else(|| theirs.remove(path))
+                        .ok_or_else(|| changed(path))?
+                } else {
+                    theirs.remove(path).ok_or_else(|| changed(path))?
+                };
+                Some(leaf)
+            }
             None => None,
         };
+        if rename(patch)
+            && let Some(to) = &patch.new
+            && let Some(leaf) = theirs.remove(to)
+            && (!pending.contains(to) || displaced.insert(to.clone(), leaf).is_some())
+        {
+            return Err(crate::patch_exchange::mismatch(to));
+        }
         let name = patch
             .new
             .as_deref()

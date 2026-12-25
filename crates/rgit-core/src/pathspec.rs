@@ -303,6 +303,7 @@ impl Pathspec {
             exclude,
         } = self.magic;
         !(literal || glob || icase || exclude || self.attr_source.is_some())
+            && !self.pattern.starts_with(b":")
             && (self.prefix_len == 0 || !has_wildcard(&self.pattern[self.prefix_len..]))
             && !has_wildcard(&self.pattern[..self.prefix_len])
     }
@@ -440,9 +441,20 @@ impl Pathspec {
             return None;
         }
         let pattern = &self.pattern;
+        if path.len() < self.prefix_len || path[..self.prefix_len] != pattern[..self.prefix_len] {
+            return None;
+        }
         for (at, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
             let end = at + 1;
-            if end <= self.prefix_len || end >= pattern.len() || path[..end] != pattern[..end] {
+            if end <= self.prefix_len || end >= pattern.len() {
+                continue;
+            }
+            let dir_matches = if self.magic.icase {
+                path[self.prefix_len..end].eq_ignore_ascii_case(&pattern[self.prefix_len..end])
+            } else {
+                path[self.prefix_len..end] == pattern[self.prefix_len..end]
+            };
+            if !dir_matches {
                 continue;
             }
             if store::glob::wild(
@@ -931,6 +943,9 @@ impl<'r> Pathspecs<'r> {
         let mut includes = false;
         for item in self.items.iter().filter(|item| !item.magic.exclude) {
             includes = true;
+            if !(item.may_match_below(dir) || item.match_directory(dir)) {
+                continue;
+            }
             if item.attrs.is_empty() || self.attrs_hold(item, dir)? {
                 return Ok(true);
             }

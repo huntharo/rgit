@@ -327,14 +327,20 @@ impl Repository {
     /// The checked-out repository at a gitlink path, or else its absorbed
     /// Git directory under `modules/`, which still holds its history.
     pub(crate) fn gitlink_repository(&self, path: &[u8]) -> Result<Option<Repository>, Error> {
-        let Some(wt) = self.inner.worktree_anchor() else {
-            return Ok(None);
-        };
         let common: &Anchor = self.inner.shared();
-        if let Some(child) = open_child(wt, common, path)? {
+        if let Some(wt) = self.inner.worktree_anchor()
+            && let Some(child) = open_child(wt, common, path)?
+        {
             return Ok(Some(child));
         }
-        let modules = self.gitmodules(super::GitModulesSource::Worktree)?;
+        let mut modules = if self.inner.worktree_anchor().is_some() {
+            self.gitmodules(super::GitModulesSource::Worktree)?
+        } else {
+            self.gitmodules(super::GitModulesSource::Index)?
+        };
+        if modules.by_path(path).is_none() && self.inner.head_id()?.is_some() {
+            modules = self.gitmodules(super::GitModulesSource::Revision(BStr::new(b"HEAD")))?;
+        }
         let name = modules
             .by_path(path)
             .map_or(path, |module| module.name.as_slice());
