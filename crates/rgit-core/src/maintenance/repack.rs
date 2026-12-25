@@ -181,13 +181,25 @@ impl Repository {
             Inputs::read(&storage)?
         };
         // Match Git's kept-pack rules:
+        // - Disable single-pack bitmaps first for unconditional disqualifiers
+        //   (split packs, `--keep-pack`, or local-only alternates) so implicit
+        //   `pack_dot_keep` is only enabled when a single-pack bitmap will
+        //   actually be written.
         // - `.keep` packs are excluded unless `--pack-kept-objects` is enabled
         //   (or implicitly when writing a single-pack bitmap without MIDX and
         //   `--no-pack-kept-objects` was not passed).
         // - `--keep-pack=<name>` packs are excluded from repacking and preserved
-        //   intact unless `--pack-kept-objects` is explicitly requested? Wait:
-        //   in C Git `--keep-pack` always excludes the named pack's objects
-        //   from the new pack and disables single-pack bitmaps without MIDX.
+        //   intact.
+        let has_excluded_cli_keep = input.packs.keys().any(|name| kept_cli.contains(name));
+        if storage.db.alternate_count() > 0 && (!options.all || options.local) {
+            options.write_bitmap = false;
+        }
+        if options.write_bitmap
+            && !options.write_midx
+            && (max_pack_size.is_some() || has_excluded_cli_keep)
+        {
+            options.write_bitmap = false;
+        }
         let pack_dot_keep = options
             .pack_kept_objects
             .unwrap_or(options.write_bitmap && !options.write_midx);
@@ -196,11 +208,7 @@ impl Repository {
                 .packs
                 .keys()
                 .any(|name| input.pack_files.contains_key(&sibling(name, b".keep")));
-        let has_excluded_cli_keep = input.packs.keys().any(|name| kept_cli.contains(name));
-        if options.write_bitmap
-            && !options.write_midx
-            && (max_pack_size.is_some() || has_excluded_dot_keep || has_excluded_cli_keep)
-        {
+        if options.write_bitmap && !options.write_midx && has_excluded_dot_keep {
             options.write_bitmap = false;
         }
         let mut kept_excluded_ids = BTreeSet::new();
@@ -343,6 +351,13 @@ impl Repository {
         if storage.db.alternate_count() > 0 && options.local {
             options.write_bitmap = false;
         }
+        let has_excluded_cli_keep = input.packs.keys().any(|name| kept_cli.contains(name));
+        if options.write_bitmap
+            && !options.write_midx
+            && (max_pack_size.is_some() || has_excluded_cli_keep)
+        {
+            options.write_bitmap = false;
+        }
         let pack_dot_keep = options
             .pack_kept_objects
             .unwrap_or(options.write_bitmap && !options.write_midx);
@@ -351,11 +366,7 @@ impl Repository {
                 .packs
                 .keys()
                 .any(|name| input.pack_files.contains_key(&sibling(name, b".keep")));
-        let has_excluded_cli_keep = input.packs.keys().any(|name| kept_cli.contains(name));
-        if options.write_bitmap
-            && !options.write_midx
-            && (max_pack_size.is_some() || has_excluded_dot_keep || has_excluded_cli_keep)
-        {
+        if options.write_bitmap && !options.write_midx && has_excluded_dot_keep {
             options.write_bitmap = false;
         }
         // Keep objects already covered by excluded `.keep` or `--keep-pack` packs out of the new main pack.
@@ -611,6 +622,38 @@ impl<'a> Inputs<'a> {
         let replace = options.delete
             && (options.all || strategy.retire_only.is_some())
             && (!staged.is_empty() || (selected.is_empty() && has_kept));
+        // Compute the post-repack pack set and enforce MAX_PACKS before
+        // publishing any staged split pack on disk (ADR-0003 fail-closed).
+        let mut final_packs = PackInventory::new();
+        for item in &staged {
+            final_packs.insert(
+                item.idx_name(),
+                item.entries
+                    .iter()
+                    .map(|(&id, &(offset, _))| (id, offset))
+                    .collect(),
+            );
+        }
+        let mut retire = Vec::new();
+        for (name, rows) in &self.packs {
+            if final_packs.contains_key(name) {
+                continue;
+            }
+            if replace
+                && Some(name.as_slice()) != strategy.keep
+                && !strategy.keep_packs.contains(name)
+                && strategy.retire_only.is_none_or(|only| only.contains(name))
+                && !self.pack_files.contains_key(&sibling(name, b".keep"))
+                && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
+            {
+                retire.push(name);
+            } else {
+                final_packs.insert(name.clone(), rows.clone());
+            }
+        }
+        if final_packs.len() > MAX_PACKS {
+            return Err(crate::store::Error::Limit("pack count").into());
+        }
         if !created_pack_dir
             && (!staged.is_empty()
                 || write_midx
@@ -654,39 +697,6 @@ impl<'a> Inputs<'a> {
                 let rev = crate::store::pack::encode_reverse_from_index(storage.hash, index)?;
                 publish_sidecar_at(&pack, &sibling(name, b".rev"), &rev)?;
             }
-        }
-
-        // Only the installed output and retained snapshot entries belong
-        // in this MIDX. Never retire a pack discovered during a later scan.
-        let mut final_packs = PackInventory::new();
-        for item in &staged {
-            final_packs.insert(
-                item.idx_name(),
-                item.entries
-                    .iter()
-                    .map(|(&id, &(offset, _))| (id, offset))
-                    .collect(),
-            );
-        }
-        let mut retire = Vec::new();
-        for (name, rows) in &self.packs {
-            if final_packs.contains_key(name) {
-                continue;
-            }
-            if replace
-                && Some(name.as_slice()) != strategy.keep
-                && !strategy.keep_packs.contains(name)
-                && strategy.retire_only.is_none_or(|only| only.contains(name))
-                && !self.pack_files.contains_key(&sibling(name, b".keep"))
-                && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
-            {
-                retire.push(name);
-            } else {
-                final_packs.insert(name.clone(), rows.clone());
-            }
-        }
-        if final_packs.len() > MAX_PACKS {
-            return Err(crate::store::Error::Limit("pack count").into());
         }
         let mut bitmap = None;
         let midx = if write_midx {
@@ -1629,6 +1639,7 @@ impl<'a> StagedPack<'a> {
 
         for &oid in selected {
             let object = read.read(oid)?;
+            crate::store::count_work(|work| work.packed_objects += 1);
             record.clear();
             full_object_header(&mut record, object.kind, object.data.len());
             compressor.reset();

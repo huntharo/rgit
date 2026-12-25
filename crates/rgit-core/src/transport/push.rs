@@ -1844,10 +1844,9 @@ fn publish_local_atomic_files_refs(
     let hash = repo.object_hash();
     let log_mode = AtomicLogMode::from_repo(repo)?;
 
-    // Preflight every edit and reflog path before taking any lock or writing.
+    // Preflight every edit and reflog path shape before taking any lock or writing.
+    // Exact reflog file existence is decided below under the held per-ref locks.
     let mut names = BTreeSet::new();
-    let mut log_plan: Vec<(Vec<u8>, ObjectId, ObjectId, Vec<u8>)> = Vec::new();
-    let mut delete_log_paths: Vec<Vec<u8>> = Vec::new();
     for edit in edits {
         let name = edit.name.as_slice();
         if !name.starts_with(b"refs/")
@@ -1866,24 +1865,13 @@ fn publish_local_atomic_files_refs(
                 if new.oid().kind() != hash || new.is_null() {
                     return Err(Error::Protocol("invalid target object id"));
                 }
-                if let Some(message) = log.messages.get(name) {
+                if log.messages.contains_key(name) {
                     preflight_anchored_path(anchor, &log_path)?;
-                    let exists = anchor.lstat(&log_path)?.is_some();
-                    if exists || log_mode.creates(name) {
-                        let old = match edit.expected {
-                            RefExpectation::MustEqual(old) => old,
-                            RefExpectation::MustNotExist | RefExpectation::Any => {
-                                ObjectId::null(hash)
-                            }
-                        };
-                        log_plan.push((log_path, old, new, message.clone()));
-                    }
                 }
             }
             RefAction::Delete => {
                 if anchor.lstat(&log_path)?.is_some() {
                     preflight_anchored_path(anchor, &log_path)?;
-                    delete_log_paths.push(log_path);
                 }
             }
             RefAction::Verify => {
@@ -1990,31 +1978,62 @@ fn publish_local_atomic_files_refs(
             }
         }
 
-        // Stage all receiver reflog updates in their own lockfiles before
-        // publishing objects or packed-refs so any failure rolls back cleanly.
-        let mut staged_logs = Vec::with_capacity(log_plan.len());
-        for (log_path, old, new, message) in log_plan {
-            ensure_parent_dirs(&log_path, &mut created_dirs)?;
-            let mut log_lock =
-                LockFile::acquire_at(anchor, &log_path, crate::fsx::FsyncComponent::Reference)?;
-            let observed = anchor.lstat(&log_path)?;
-            let existing = crate::store::read_optional(anchor, &log_path, MAX_REFLOG_BYTES)?
-                .unwrap_or_default();
-            let line = format_push_reflog_line(old, new, &log.committer, &message);
-            if !existing.is_empty() {
-                log_lock.write_all(&existing)?;
+        // Determine reflog targets and stage all receiver reflog updates under
+        // the held per-ref locks before publishing objects or packed-refs so
+        // concurrent log creation cannot be missed and any failure rolls back.
+        let mut staged_logs = Vec::new();
+        let mut delete_logs = Vec::new();
+        for edit in edits {
+            let name = edit.name.as_slice();
+            let log_path = [b"logs/", name].concat();
+            match edit.action {
+                RefAction::Set(new) => {
+                    if let Some(message) = log.messages.get(name) {
+                        preflight_anchored_path(anchor, &log_path)?;
+                        let exists = anchor.lstat(&log_path)?.is_some();
+                        if exists || log_mode.creates(name) {
+                            let old = match edit.expected {
+                                RefExpectation::MustEqual(old) => old,
+                                RefExpectation::MustNotExist | RefExpectation::Any => {
+                                    ObjectId::null(hash)
+                                }
+                            };
+                            ensure_parent_dirs(&log_path, &mut created_dirs)?;
+                            let mut log_lock = LockFile::acquire_at(
+                                anchor,
+                                &log_path,
+                                crate::fsx::FsyncComponent::Reference,
+                            )?;
+                            let observed = anchor.lstat(&log_path)?;
+                            let existing =
+                                crate::store::read_optional(anchor, &log_path, MAX_REFLOG_BYTES)?
+                                    .unwrap_or_default();
+                            let line = format_push_reflog_line(old, new, &log.committer, message);
+                            if !existing.is_empty() {
+                                log_lock.write_all(&existing)?;
+                            }
+                            log_lock.write_all(&line)?;
+                            log_lock.sync_content()?;
+                            staged_logs.push((log_path, log_lock, observed));
+                        }
+                    }
+                }
+                RefAction::Delete => {
+                    if anchor.lstat(&log_path)?.is_some() {
+                        preflight_anchored_path(anchor, &log_path)?;
+                        let log_lock = LockFile::acquire_at(
+                            anchor,
+                            &log_path,
+                            crate::fsx::FsyncComponent::Reference,
+                        )?;
+                        let observed = anchor.lstat(&log_path)?;
+                        delete_logs.push((log_path, log_lock, observed));
+                    }
+                }
+                RefAction::Verify => {
+                    return Err(Error::Protocol("invalid atomic ref action"));
+                }
             }
-            log_lock.write_all(&line)?;
-            log_lock.sync_content()?;
-            staged_logs.push((log_path, log_lock, observed));
-        }
-
-        let mut delete_logs = Vec::with_capacity(delete_log_paths.len());
-        for log_path in delete_log_paths {
-            let log_lock =
-                LockFile::acquire_at(anchor, &log_path, crate::fsx::FsyncComponent::Reference)?;
-            let observed = anchor.lstat(&log_path)?;
-            delete_logs.push((log_path, log_lock, observed));
         }
 
         let before = if loose.is_empty() {

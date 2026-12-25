@@ -159,8 +159,10 @@ pub(super) fn gc(
     // Match C Git's gc repack behavior when an existing commit-graph (single or
     // split chain) still names a pruned unreachable parent reachable from an
     // unexpired unreachable commit.
+    // Cruft expiration expires `mtime_u32(sec) <= cruft_cutoff` (keeping only
+    // strictly later seconds), so compare against `(cruft_cutoff + 1, 0)`.
     let stale_cutoff = if use_cruft {
-        cruft_cutoff.map(|seconds| (i64::from(seconds), 0))
+        cruft_cutoff.map(|seconds| (i64::from(seconds) + 1, 0))
     } else {
         cutoff
     };

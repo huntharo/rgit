@@ -457,7 +457,11 @@ fn write_with_source(
         }
     } else {
         if chain.is_some() {
-            old_ids = chain_ids.unwrap_or_default();
+            if options.append && single.is_none() {
+                old_ids = chain_ids?;
+            } else {
+                old_ids = chain_ids.unwrap_or_default();
+            }
         }
         if options.append {
             if let Some(raw) = &single {

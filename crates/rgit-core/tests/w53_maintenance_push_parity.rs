@@ -189,8 +189,15 @@ fn stale_commit_graph_gc_recovery_parity_single_and_split() -> Result {
         }
     }
 
-    // Verify exemptions matching C Git: `--no-prune`, `--prune=now`, `core.commitGraph=false`.
-    for mode in ["no-prune", "prune-now", "commit-graph-disabled"] {
+    // Verify exemptions matching C Git: `--no-prune`, `--prune=now`, `core.commitGraph=false`,
+    // and cruft same-second expiration (`--cruft --prune=now`, `--cruft --cruft-expiration=now`).
+    for mode in [
+        "no-prune",
+        "prune-now",
+        "commit-graph-disabled",
+        "cruft-prune-now",
+        "cruft-expire-now",
+    ] {
         let dir = init_repo("sha1")?;
         let root = dir.path();
         git(root, &["checkout", "-qb", "tmp"])?;
@@ -216,6 +223,16 @@ fn stale_commit_graph_gc_recovery_parity_single_and_split() -> Result {
             },
             "prune-now" => GcOptions {
                 prune: Prune::Date(b"now"),
+                ..Default::default()
+            },
+            "cruft-prune-now" => GcOptions {
+                cruft: Some(true),
+                prune: Prune::Date(b"now"),
+                ..Default::default()
+            },
+            "cruft-expire-now" => GcOptions {
+                cruft: Some(true),
+                cruft_expiration: Some("now"),
                 ..Default::default()
             },
             _ => GcOptions::default(),
@@ -370,7 +387,25 @@ fn commit_graph_write_stdin_packs_commits_and_append_parity() -> Result {
             .is_err()
         );
 
-        // 7. Default all-packs write succeeds and matches pack commits.
+        // 7. Malformed commit-graph-chain fails closed under `--split=replace --append`.
+        let chain_path = root.join(".git/objects/info/commit-graphs/commit-graph-chain");
+        let saved_chain = fs::read(&chain_path)?;
+        fs::write(&chain_path, b"not-a-valid-hash\n")?;
+        assert!(
+            repo.write_commit_graph_from_commits(
+                &[commits[4].as_bytes().to_vec()],
+                &CommitGraphOptions {
+                    append: true,
+                    split: Some(SplitStrategy::Replace),
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+            "{hash}: --split=replace --append must fail closed on malformed chain"
+        );
+        fs::write(&chain_path, saved_chain)?;
+
+        // 8. Default all-packs write succeeds and matches pack commits.
         let out5 = repo.write_commit_graph_all_packs(&CommitGraphOptions::default())?;
         assert_eq!(out5.commits, commits.len(), "{hash}: {out5:?}");
         repo.verify_commit_graph()?;
@@ -427,8 +462,9 @@ fn commit_graph_and_repack_scaling_probes() -> Result {
         );
     }
 
-    // Controlled scaling probe for `repack --max-pack-size=1m` over 2, 4, 8 × 700 KiB blobs.
-    let mut pack_counts = Vec::new();
+    // Controlled scaling probe for `repack --max-pack-size=1m` over n=2, 4, 8 × 700 KiB
+    // packed blobs measuring deterministic `packed_objects` and `pack_record_reads` counters.
+    let mut repack_work = Vec::new();
     for n in [2usize, 4, 8] {
         let dir = init_repo("sha1")?;
         let root = dir.path();
@@ -440,7 +476,10 @@ fn commit_graph_and_repack_scaling_probes() -> Result {
             git(root, &["add", "."])?;
             git(root, &["commit", "-qm", &format!("big{i}")])?;
         }
+        git(root, &["repack", "-adq"])?;
+        let total_objects = all_object_ids(root)?.len();
         let repo = rgit_core::maintenance::discover(root)?;
+        reset_hotpath_counters();
         repo.repack_with_kept(
             RepackOptions {
                 all: true,
@@ -450,6 +489,7 @@ fn commit_graph_and_repack_scaling_probes() -> Result {
             },
             &[],
         )?;
+        let work = hotpath_counters();
         let packs = pack_files_with_ext(root, "pack")?;
         assert!(
             packs.len() >= n,
@@ -464,13 +504,28 @@ fn commit_graph_and_repack_scaling_probes() -> Result {
                 pack.display()
             );
         }
+        // Every object is packed exactly once and read from the source pack once.
+        assert_eq!(
+            work.packed_objects, total_objects,
+            "n={n}: expected exact 1x object encoding, got {work:?}"
+        );
+        assert!(
+            work.pack_record_reads <= 3 * total_objects,
+            "n={n}: excessive pack_record_reads {work:?} for {total_objects} objects"
+        );
         git(root, &["fsck", "--strict"])?;
-        pack_counts.push(packs.len());
+        repack_work.push((total_objects, work.packed_objects, work.pack_record_reads));
     }
-    assert!(
-        pack_counts[2] <= pack_counts[0] * 5,
-        "unexpected split growth: {pack_counts:?}"
-    );
+    for pair in repack_work.windows(2) {
+        assert!(
+            pair[1].1 * 2 <= pair[0].1 * 5,
+            "non-linear packed_objects scaling: {repack_work:?}"
+        );
+        assert!(
+            pair[1].2 * 2 <= pair[0].2 * 5,
+            "non-linear pack_record_reads scaling: {repack_work:?}"
+        );
+    }
     Ok(())
 }
 

@@ -806,8 +806,33 @@ fn cli_repack_max_pack_size_and_keep_pack_parity() -> Result {
         );
         git(root, &["fsck", "--strict"])?;
 
-        // 5. `.keep` file + `--pack-kept-objects` packs `.keep` objects while preserving the `.keep` pack!
+        // 5. `.keep` file (without MIDX): `-adb --max-pack-size=1m` disables single-pack bitmaps
+        // AND must NOT implicitly duplicate `.keep` objects, whereas explicit `--pack-kept-objects`
+        // DOES pack them!
+        for entry in fs::read_dir(root.join(".git/objects/pack"))? {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("multi-pack-index"))
+            {
+                fs::remove_file(path)?;
+            }
+        }
         fs::write(kept_pack.with_extension("keep"), b"keep me\n")?;
+        ok(root, &["repack", "-adb", "--max-pack-size=1m"])?;
+        assert!(kept_pack.exists(), "{hash}: .keep pack deleted");
+        assert!(
+            pack_ext(root, "bitmap")?.is_empty(),
+            "{hash}: unexpected single-pack bitmap on split repack"
+        );
+        for pack in pack_ext(root, "pack")? {
+            if pack != kept_pack {
+                assert!(
+                    kept_oids.is_disjoint(&pack_oids(root, &pack)?),
+                    "{hash}: disabled single-pack bitmap still duplicated .keep pack objects"
+                );
+            }
+        }
         ok(root, &["repack", "-ad", "--pack-kept-objects"])?;
         assert!(kept_pack.exists(), "{hash}: .keep pack deleted");
         let after_pack_kept = pack_ext(root, "pack")?;
