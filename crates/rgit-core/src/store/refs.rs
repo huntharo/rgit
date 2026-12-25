@@ -270,7 +270,8 @@ impl Repository {
             let mut symbolic = None;
             let target = match refs.follow_recording(&name, &mut symbolic) {
                 Ok(Some(target)) => target,
-                Ok(None) | Err(Error::MissingRef(_)) if skip(&name) => continue,
+                // Git lists neither a dangling nor a cyclic symbolic ref.
+                Ok(None) | Err(Error::MissingRef(_) | Error::RefCycle) if skip(&name) => continue,
                 Ok(None) => return Err(Error::MissingRef(name)),
                 Err(error) => return Err(error),
             };
@@ -925,18 +926,18 @@ impl<'a> RefView<'a> {
         let local = is_per_worktree(name);
         // Descending through a leaf or looking up a directory does not name a ref.
         let packed = || -> Result<Option<Value>, Error> {
-            if let Some(reference) = self.packed.get(name) {
-                return Ok(Some(Value::Direct(*reference)));
-            }
+            let captured = self.packed.get(name).copied();
             if local || !name.starts_with(b"refs/") {
-                return Ok(None);
+                return Ok(captured.map(Value::Direct));
             }
             // A pack-refs writer can remove the loose file after this view
-            // captured packed-refs. Check for its whole-file replacement.
+            // captured packed-refs. The captured value can be older than
+            // the removed file, so the whole-file replacement comes first.
             Ok(self
                 .replaced_packed()?
                 .and_then(|latest| latest.get(name))
                 .copied()
+                .or(captured)
                 .map(Value::Direct))
         };
         match root.lstat(name) {

@@ -1430,10 +1430,11 @@ fn colored_whitespace_marks_match_git() -> Result {
             }
             text.extend_from_slice(b"  \tlast\t\n");
         }
-        fs::write(root.join("f.txt"), &sides[0])?;
-        git(root, &["add", "f.txt"])?;
-        git(root, &["commit", "-qm", "base"])?;
-        fs::write(root.join("f.txt"), &sides[1])?;
+        for (side, message) in sides.iter().zip(["old", "new"]) {
+            fs::write(root.join("f.txt"), side)?;
+            git(root, &["add", "f.txt"])?;
+            git(root, &["commit", "-qm", message])?;
+        }
         for rules in [
             "blank-at-eol",
             "-space-before-tab",
@@ -1454,7 +1455,12 @@ fn colored_whitespace_marks_match_git() -> Result {
                 &["--ws-error-highlight=none"],
                 &["-R", "--ws-error-highlight=new,old"],
             ] {
-                let args = [&["-c", rules.as_str(), "diff", "--color=always"][..], extra].concat();
+                let args = [
+                    &["-c", rules.as_str(), "diff", "--color=always"][..],
+                    extra,
+                    &["HEAD~1", "HEAD"],
+                ]
+                .concat();
                 let expected = git_command(root).args(&args).output()?;
                 let out = rgit(root, &args)?;
                 assert!(
