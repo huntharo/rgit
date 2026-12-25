@@ -2497,7 +2497,8 @@ another worktree's private refs; rgit retains them.
   first. `--verbose` uses one thread.
   Commits and tags may end after their last header line, as in C Git. An
   unterminated header or a NUL in one is an error with or without
-  `--strict`; `--connectivity-only` does not check headers.
+  `--strict`; `--connectivity-only` does not check headers. A NUL in a
+  commit message, Git's `nulInCommit`, is not reported.
   A link to an object of another kind exits 2 with the expected and actual
   kinds. C Git's message and exit bits depend on which reference it reads
   first.
