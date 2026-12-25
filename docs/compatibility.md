@@ -122,6 +122,17 @@ refname order and conflicts with patterns, stdin and custom sorting.
 `--shell`, `--perl`, `--python` and `--tcl` quote top-level substitutions.
 `--omit-empty` skips empty rows, including in `branch --format`.
 
+As in C Git, `%(symref)` names the end of a symbolic chain, not its first
+hop, and `%(HEAD)` marks the branch that the chain from `HEAD` ends at. The
+plain `branch` listing does the same for its `*` marker and its `->` target.
+A symbolic reference whose chain ends at a missing name is left out of
+`for-each-ref` and `branch` listings and of `branch --format` and
+`tag --format` (PWR-917). A plain `tag -l` still refuses a repository that
+holds one, where C Git lists the other tags. When `HEAD` names a branch
+that is itself symbolic, `status`, `branch --show-current` and `log`
+decorations still report the first hop, where C Git reports the end of the
+chain.
+
 ## Checkout, branch and revision aliases
 
 | Invocation | Contract |
@@ -2618,7 +2629,11 @@ bytes and one record per permitted commit. A split file may identify up to
 The walk reader checks the entire encoded graph, including checksums, and
 keeps one private snapshot per layer. On Linux and macOS the reader fills an
 anonymous mapping from the anchored file. Other platforms use byte vectors.
-Both keep validated bytes stable across truncation or replacement. Memory
+Both keep validated bytes stable across truncation or replacement. When a
+graph file fails these checks, `rev-list` and `merge-base` ignore it and
+walk the object store, and `log` and the other history commands report the
+damage and stop. An empty graph file is such a failure (PWR-917). C Git
+warns and continues in every case. Memory
 includes the encoded files, octopus edges and query state. Full object
 fallbacks, graph maintenance and mixed chains requiring generation
 recomputation can use additional O(V + E) storage.
@@ -2627,6 +2642,16 @@ For a single positive revision outside the graph, `rev-list --count`
 walks commit objects until reaching covered history. It checks the tree,
 parents and timestamp at each crossing, counts shared ancestors once and
 checks that visited graph commits are present in the object store.
+
+A graph of 4,096 or more commits is counted while another thread verifies
+it. The count path first decodes the header, chunk table, base links, fanout
+and edge bounds, which make positions, parents and IDs safe to read. The
+layer checksums, duplicate commits across layers, Bloom layout and
+generation data are then checked beside the walk. No count is returned until
+every check passes. A failed check discards the walk, including any error it
+reported, and the commits are counted from the object store instead. The
+checks accept exactly the graphs the ordinary reader accepts. Smaller graphs
+are verified before the walk.
 
 Shallow boundaries and grafts disable commit-graph acceleration for
 ancestry queries, including `merge-base --is-ancestor` and `--independent`.

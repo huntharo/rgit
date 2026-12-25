@@ -56,6 +56,26 @@ impl Repository {
             },
             true,
         )?;
+        // Git reports the end of a symbolic chain as the current branch and
+        // as a symbolic branch's target. Open a view only for such a chain.
+        let mut view = None;
+        let mut referent = |name: &[u8]| -> Result<Vec<u8>, Error> {
+            let view = match &mut view {
+                Some(view) => view,
+                None => view.insert(crate::store::refs::RefView::open(&self.inner)?),
+            };
+            Ok(view.referent(name))
+        };
+        let head = match head {
+            Some(branch)
+                if refs.iter().any(|(reference, symbolic)| {
+                    reference.name == branch && symbolic.is_some()
+                }) =>
+            {
+                Some(referent(&branch)?)
+            }
+            head => head,
+        };
         let mut candidates = Vec::new();
         let matches = |name: &[u8]| {
             options.patterns.is_empty()
@@ -100,7 +120,8 @@ impl Repository {
                     head.as_deref() == Some(full.as_slice()),
                     symbolic
                         .filter(|_| !options.verbose || full.starts_with(b"refs/remotes/"))
-                        .map(|target| short_ref(&target).to_vec()),
+                        .map(|target| referent(&target).map(|end| short_ref(&end).to_vec()))
+                        .transpose()?,
                 ));
             }
         }

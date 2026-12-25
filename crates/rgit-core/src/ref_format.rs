@@ -1229,7 +1229,7 @@ impl Repository {
             }
             refs
         } else {
-            self.inner.references()?
+            self.inner.listed_references()?
         };
         // Only shortening needs all names, and only tracking needs the
         // original ref snapshot while rendering. Avoid retaining two copies
@@ -1400,6 +1400,16 @@ impl Repository {
         if !matches!(query.source, RefSource::All) {
             symrefs = refs.symbolic_targets(candidates.iter().map(|c| c.name.as_slice()))?;
         }
+        // Git names the end of a symbolic chain, for a listed reference
+        // and for the current branch alike.
+        for target in symrefs.values_mut() {
+            *target = refs.referent(target);
+        }
+        let head = self
+            .inner
+            .head_in(&refs)?
+            .0
+            .map(|branch| refs.referent(&branch));
         let mut context = Context {
             headers,
             peels: HashMap::new(),
@@ -1407,7 +1417,7 @@ impl Repository {
             objects,
             names,
             strict,
-            head: self.inner.head_in(&refs)?.0,
+            head,
             symrefs,
             refs: tracking.then_some(refs),
             abbreviations: None,

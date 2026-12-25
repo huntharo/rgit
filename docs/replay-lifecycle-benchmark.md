@@ -70,6 +70,15 @@ alternate-backed or failed local copies use the default transport. Command
 deadlines still stop the run. The JSON field `seed.mirror` records `local`
 or `transport`.
 
+The seed checkout and its ref count run once, before either tool has a
+repository. An APFS clone shares extents with its source but not cached
+pages. A fast local window on macOS therefore clones the seed for both
+tools and removes it, so both start equally cold (`seed.copies` is `clone`).
+Earlier reports ran the checkout and `for-each-ref` in Git's copy and cloned
+only the other one. Their first read checkpoint compared a warm Git with a
+cold candidate. Elsewhere the second copy is a byte copy, which caches both
+(`seed.copies` is `bytes`).
+
 * Full replay starts with two empty repositories. Windows start with a mirror
   checkout copied at the base, including advertised refs and identical packs.
   This keeps repository scale but can include later objects, so window measurements

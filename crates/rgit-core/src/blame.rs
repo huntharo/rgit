@@ -88,6 +88,9 @@ const IGNORED: u8 = 1;
 const UNBLAMABLE: u8 = 2;
 const MAX_COPY_SOURCES: usize = 4096;
 const BLOCK_WORK_LIMIT: usize = 64_000_000;
+/// Readers resolving one look-ahead batch of tree paths.
+#[cfg(unix)]
+const BATCH_WORKERS: usize = 4;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Source {
@@ -850,18 +853,16 @@ impl Repository {
                         }
                         if next_tree != current_tree {
                             #[cfg(unix)]
-                            if seen_commits >= next_batch
-                                && excluded.is_empty()
-                                && source.path == path
-                                && !path.contains(&b'/')
-                            {
+                            if seen_commits >= next_batch && excluded.is_empty() {
                                 next_batch = seen_commits + 4096;
                                 batch_tree_entries(
                                     &mut objects,
                                     &mut tree_components,
                                     graph,
                                     cur_pos,
-                                    path,
+                                    &source.path,
+                                    // Filters describe the requested path only.
+                                    use_bloom && source.path == path,
                                     hash,
                                 )?;
                             }
@@ -1113,6 +1114,8 @@ type TreeEntryCache = HashMap<Vec<u8>, HashMap<ObjectId, Option<(TreeMode, Objec
 // root or a negative Bloom filter ends the run. Workers only populate the
 // ordinary tree component cache. The serial walk still owns attribution,
 // limits and error ordering, retrying any uncached lookup in history order.
+// A nested path resolves one component per level. Each worker memoizes the
+// subtrees its own run shares, so only chunk boundaries repeat a read.
 #[cfg(unix)]
 fn batch_tree_entries(
     objects: &mut InspectionObjects,
@@ -1120,15 +1123,18 @@ fn batch_tree_entries(
     graph: &WalkGraph,
     mut pos: u32,
     path: &[u8],
+    filtered: bool,
     hash: crate::store::HashKind,
 ) -> Result<(), Error> {
+    let root = path.split(|&b| b == b'/').next().unwrap_or(path);
     let mut trees = Vec::new();
-    while trees.len() < 4096 && !graph.unchanged(pos) {
+    while trees.len() < 4096 && !(filtered && graph.unchanged(pos)) {
         let &[parent] = &graph.parents(pos)[..] else {
             break;
         };
         let tree = graph.tree(parent)?.into();
-        if cache.get(path).is_some_and(|rows| rows.contains_key(&tree)) {
+        // A root tree whose first component is known was already walked.
+        if cache.get(root).is_some_and(|rows| rows.contains_key(&tree)) {
             break;
         }
         trees.push(tree);
@@ -1137,7 +1143,7 @@ fn batch_tree_entries(
     if trees.len() < 1024 {
         return Ok(());
     }
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(BATCH_WORKERS));
     let io = crate::fsx::current_io_scope();
     std::thread::scope(|scope| {
         let mut jobs = Vec::new();

@@ -55,6 +55,11 @@ impl Repository {
     pub fn references(&self) -> Result<Vec<Reference>, Error> {
         self.validate_reference_objects(self.reference_names_and_ids()?)
     }
+    /// `references` without symbolic references whose target is missing.
+    /// Git leaves those out of branch and tag listings.
+    pub(crate) fn listed_references(&self) -> Result<Vec<Reference>, Error> {
+        self.validate_reference_objects(self.query_refs(|_| true, true)?)
+    }
     pub(crate) fn transport_references(&self) -> Result<Vec<Reference>, Error> {
         let refs = self.enumerate_targets(
             |_| true,
@@ -969,6 +974,22 @@ impl<'a> RefView<'a> {
             }
         }
         Ok(targets)
+    }
+
+    /// The name a symbolic chain from `name` ends at: the reference that
+    /// holds the value. Git reports this name, not the first hop, as a
+    /// listed reference's symbolic target and as the current branch. A
+    /// chain that is broken, cyclic or too deep stops wherever the walk
+    /// does. Listings leave such references out, so that name is not shown.
+    pub(crate) fn referent(&self, name: &[u8]) -> Vec<u8> {
+        let mut name = name.to_vec();
+        for _ in 0..=SYMREF_LIMIT {
+            match self.value(&name) {
+                Ok(Some(Value::Symbolic(target))) => name = target,
+                _ => break,
+            }
+        }
+        name
     }
 
     pub(crate) fn exact_ref_id(&self, name: &[u8]) -> Result<Option<Oid>, Error> {

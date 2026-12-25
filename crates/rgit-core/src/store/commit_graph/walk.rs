@@ -5,6 +5,17 @@ use rgit_kernel::commit_graph::{
     checked_layer_end, clamp_level, direct_parent, index_high, select_offset,
 };
 
+/// An empty graph file is a truncated graph. Like any other damage it
+/// selects the object walk; it is not an I/O failure.
+fn snapshot(objects: &Anchor, path: &[u8]) -> Result<Option<crate::fsx::Snapshot>, Error> {
+    match objects.snapshot(path) {
+        Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
+            Err(Error::Malformed("empty commit-graph file"))
+        }
+        other => Ok(other?),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct WalkGraph {
     layers: Vec<WalkLayer>,
@@ -24,6 +35,8 @@ struct WalkLayer {
     wide: Range<usize>,
     octopus: std::collections::HashMap<usize, Vec<u32>>,
     unchanged: BitSet,
+    /// `BIDX` and `BDAT`, kept so a deferred check can replay them.
+    bloom: (Option<Range<usize>>, Option<Range<usize>>),
 }
 
 /// Ordinary commits need at most two words on the stack.
@@ -74,6 +87,24 @@ impl WalkLayer {
         }
         .ok()?;
         Some((self.start + lo + row) as u32)
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        match self.hash {
+            HashKind::Sha1 => overlaps(
+                self.names().as_chunks::<20>().0,
+                other.names().as_chunks::<20>().0,
+            ),
+            HashKind::Sha256 => overlaps(
+                self.names().as_chunks::<32>().0,
+                other.names().as_chunks::<32>().0,
+            ),
+        }
+    }
+
+    fn verify_checksum(&self) -> Result<(), Error> {
+        let body = &self.raw[..self.raw.len() - self.hash.byte_len()];
+        Graph::verify_checksum(self.hash, body, self.checksum)
     }
 
     fn record(&self, row: usize) -> usize {
@@ -210,26 +241,96 @@ impl WalkGraph {
         hash: HashKind,
         paths: &[&[u8]],
     ) -> Result<Option<Self>, Error> {
+        Self::load_layers(objects, hash, paths, false)
+    }
+
+    fn load_layers(
+        objects: &Anchor,
+        hash: HashKind,
+        paths: &[&[u8]],
+        deferred: bool,
+    ) -> Result<Option<Self>, Error> {
         let mut graph = Self::default();
-        if let Some(raw) = objects.snapshot(GRAPH)? {
-            graph.append(raw, hash, None, paths)?;
+        if let Some(raw) = snapshot(objects, GRAPH)? {
+            graph.append(raw, hash, None, paths, deferred)?;
         } else if let Some(chain) = read_optional(objects, CHAIN, 128 * MAX_LAYERS)? {
             for id in parse_chain(hash, &chain)? {
-                let raw = objects
-                    .snapshot(&layer_path(id))?
+                let raw = snapshot(objects, &layer_path(id))?
                     .ok_or(Error::Malformed("missing commit-graph chain layer"))?;
-                graph.append(raw, hash, Some(id), paths)?;
+                graph.append(raw, hash, Some(id), paths, deferred)?;
             }
         } else {
             return Ok(None);
         }
         graph.uses_v2 = graph.layers.iter().all(|l| l.offsets.is_some());
-        graph.validate_generations()?;
+        if !deferred {
+            graph.validate_generations()?;
+        }
         Ok(Some(graph))
     }
 
-    pub(crate) fn load_for_count(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
-        Self::load(objects, hash)
+    /// Decode only what makes positions, parents and IDs safe to read:
+    /// header, chunk table, base links, sorted fanout and edge bounds.
+    /// The answer of a query over this graph may be used only after
+    /// [`Self::verify_deferred`] accepts the same snapshot.
+    pub(crate) fn load_deferred(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
+        match Self::load_layers(objects, hash, &[], true) {
+            // The eager order checks each trailer before it decodes. Load
+            // again in that order so damage under a stale trailer stays a
+            // checksum failure, which selects the object walk.
+            Err(_) => Self::load_layers(objects, hash, &[], false),
+            loaded => loaded,
+        }
+    }
+
+    /// The checks `load_deferred` postponed: trailer checksums, duplicate
+    /// commits across layers, Bloom layout and generation data. Together
+    /// with `load_deferred` they accept exactly the graphs `load` accepts.
+    /// Large layers are hashed on helper threads while this thread checks
+    /// structure. A checksum failure is reported before a structural one.
+    pub(crate) fn verify_deferred(&self) -> Result<(), Error> {
+        const PARALLEL: usize = 1024 * 1024;
+        std::thread::scope(|scope| {
+            let mut inline = Vec::new();
+            let mut tasks = Vec::new();
+            for layer in &self.layers {
+                let task = (layer.raw.len() >= PARALLEL)
+                    .then(|| {
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, || layer.verify_checksum())
+                            .ok()
+                    })
+                    .flatten();
+                match task {
+                    Some(task) => tasks.push(task),
+                    None => inline.push(layer),
+                }
+            }
+            let mut sums = inline.into_iter().try_for_each(WalkLayer::verify_checksum);
+            let structure = (0..self.layers.len())
+                .try_for_each(|i| self.verify_layer(i))
+                .and_then(|()| self.validate_generations());
+            for task in tasks {
+                let sum = task
+                    .join()
+                    .map_err(|_| Error::Malformed("graph checksum worker failed"))?;
+                sums = sums.and(sum);
+            }
+            sums.and(structure)
+        })
+    }
+
+    fn verify_layer(&self, i: usize) -> Result<(), Error> {
+        let layer = &self.layers[i];
+        if self.layers[..i].iter().any(|l| l.overlaps(layer)) {
+            return Err(Error::Malformed("duplicate commit-graph commit"));
+        }
+        let (idx, bloom) = &layer.bloom;
+        verify_bloom(
+            idx.clone().map(|r| &layer.raw[r]),
+            bloom.clone().map(|r| &layer.raw[r]),
+            layer.end - layer.start,
+        )
     }
 
     fn append(
@@ -238,10 +339,11 @@ impl WalkGraph {
         hash: HashKind,
         expected: Option<Oid>,
         paths: &[&[u8]],
+        deferred: bool,
     ) -> Result<(), Error> {
         let width = hash.byte_len();
         let start = self.len();
-        let (chunks, checksum) = Graph::with_checksum(hash, &raw, expected, |body, checksum| {
+        let decode = |body: &[u8], checksum: Oid| {
             let Some(&[b'C', b'G', b'P', b'H', 1, version, count, bases]) = body.get(..8) else {
                 return Err(Error::Malformed("commit-graph header"));
             };
@@ -268,16 +370,26 @@ impl WalkGraph {
             if get(b"OIDF") != Some(fanout(ids, width)?.as_slice()) {
                 return Err(Error::Malformed("commit-graph fanout"));
             }
-            if self.layers.iter().any(|l| match hash {
-                HashKind::Sha1 => overlaps(l.names().as_chunks::<20>().0, ids.as_chunks::<20>().0),
-                HashKind::Sha256 => {
-                    overlaps(l.names().as_chunks::<32>().0, ids.as_chunks::<32>().0)
-                }
-            }) {
+            if !deferred
+                && self.layers.iter().any(|l| match hash {
+                    HashKind::Sha1 => {
+                        overlaps(l.names().as_chunks::<20>().0, ids.as_chunks::<20>().0)
+                    }
+                    HashKind::Sha256 => {
+                        overlaps(l.names().as_chunks::<32>().0, ids.as_chunks::<32>().0)
+                    }
+                })
+            {
                 return Err(Error::Malformed("duplicate commit-graph commit"));
             }
             Ok((chunks, checksum))
-        })?;
+        };
+        let (chunks, checksum) = if deferred {
+            let (body, checksum) = Graph::split_checksum(hash, &raw, expected)?;
+            decode(body, checksum)?
+        } else {
+            Graph::with_checksum(hash, &raw, expected, decode)?
+        };
         let get = |id: &[u8; 4]| {
             chunks
                 .iter()
@@ -306,9 +418,12 @@ impl WalkGraph {
         {
             return Err(Error::Malformed("commit-graph generation data size"));
         }
-        let idx = get(b"BIDX").map(|r| &raw[r]);
-        let bloom = get(b"BDAT").map(|r| &raw[r]);
-        verify_bloom(idx, bloom, count)?;
+        let bloom_ranges = (get(b"BIDX"), get(b"BDAT"));
+        let idx = bloom_ranges.0.clone().map(|r| &raw[r]);
+        let bloom = bloom_ranges.1.clone().map(|r| &raw[r]);
+        if !deferred {
+            verify_bloom(idx, bloom, count)?;
+        }
         let unchanged = match (paths.is_empty(), idx, bloom) {
             (false, Some(i), Some(b)) => bloom_misses_all(paths, i, b)?,
             _ => BitSet::default(),
@@ -326,6 +441,7 @@ impl WalkGraph {
             wide: wide.unwrap_or_default(),
             octopus: Default::default(),
             unchanged,
+            bloom: bloom_ranges,
         };
         layer.check_edges(get(b"EDGE").unwrap_or_default())?;
         self.layers.push(layer);
