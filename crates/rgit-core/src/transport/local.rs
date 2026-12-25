@@ -112,7 +112,11 @@ impl<'a> Peer<'a> {
     }
 
     pub(super) fn list(&mut self) -> Result<RemoteRefs, Error> {
-        self.list_for_fetch(false)
+        let refs = self.list_for_fetch(false)?;
+        if let Self::Network(connection, ..) = self {
+            connection.close()?;
+        }
+        Ok(refs)
     }
 
     pub(super) fn list_for_fetch(&mut self, filter: bool) -> Result<RemoteRefs, Error> {

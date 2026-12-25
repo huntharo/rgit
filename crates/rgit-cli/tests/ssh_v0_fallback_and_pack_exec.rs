@@ -177,8 +177,10 @@ fn empty_and_v2_only_requests_are_distinct() -> Result {
     Ok(())
 }
 
+// A later session can lose ref-in-want, and the fetch must then stop. The
+// session tests in rgit-core cover that. A v2 clone does not open one.
 #[test]
-fn losing_ref_in_want_between_ssh_sessions_aborts_fetch() -> Result {
+fn v2_clone_fetches_on_the_session_that_offered_ref_in_want() -> Result {
     let ssh = Loopback::new("sha1", 0)?;
     let root = ssh.root.path();
     git(
@@ -186,11 +188,11 @@ fn losing_ref_in_want_between_ssh_sessions_aborts_fetch() -> Result {
         &["config", "uploadpack.allowRefInWant", "true"],
     )?;
     fs::write(root.join("v2-once"), b"")?;
-    let result = ssh.run(root, &["clone", &ssh.url, "downgraded"])?;
-    assert!(!result.status.success());
-    let error = String::from_utf8_lossy(&result.stderr);
-    assert!(error.contains("ref-in-want"), "{error}");
-    assert!(!root.join("downgraded").exists());
+    ssh.ok(root, &["clone", &ssh.url, "client"])?;
+    let commands = fs::read_to_string(root.join("commands"))?;
+    assert_eq!(commands.lines().count(), 1, "{commands}");
+    assert!(fs::read_to_string(root.join("trace"))?.contains("want-ref refs/heads/main"));
+    git(&root.join("client"), &["fsck", "--strict"])?;
     Ok(())
 }
 

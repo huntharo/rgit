@@ -7,7 +7,7 @@ use std::{
 };
 
 use puressh::{
-    client::{Client, Config, Transport},
+    client::{Client, ClientChannelStream, Config, Transport},
     key::PrivateKey,
     known_hosts::KnownHosts,
 };
@@ -21,6 +21,7 @@ use super::{Cancellation, Error, Options, Repository};
 use crate::store::discover::{owned_by_current_user, protected_directory};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+const SESSION: Duration = Duration::from_secs(600);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -341,6 +342,10 @@ pub(super) struct Ssh<'a> {
     target: SshTarget,
     settings: SshSettings,
     pub(super) options: &'a Options,
+    /// A v2 upload service that can accept another command.
+    pub(super) idle: Option<super::wire::Idle>,
+    /// An authenticated connection that can open another channel.
+    client: Option<(Box<Client>, Instant)>,
 }
 
 impl<'a> Ssh<'a> {
@@ -369,31 +374,45 @@ impl<'a> Ssh<'a> {
             target,
             settings,
             options,
+            idle: None,
+            client: None,
         })
     }
 
-    pub(super) fn session<T>(
-        &self,
-        service: SshService,
-        use_stream: impl FnOnce(&mut dyn SshSession) -> Result<T, Error>,
-    ) -> Result<T, Error> {
+    /// Start the operator's SSH client, or return `None` for in-process SSH.
+    pub(super) fn open(&self, service: SshService) -> Result<Option<Box<dyn SshSession>>, Error> {
         self.options.cancellation.check()?;
         if self.target.executable.is_some() {
             // Refuse invalid overrides before either SSH adapter can dial.
             self.target.command(service)?;
         }
-        if let Some(runner) = &self.options.ssh_runner {
-            let mut stream = runner.open(
-                &self.target,
-                service,
-                &self.settings,
-                &self.options.cancellation,
-            )?;
-            let value = use_stream(stream.as_mut())?;
-            stream.finish()?;
-            return Ok(value);
-        }
-        self.in_process(service, use_stream)
+        let Some(runner) = &self.options.ssh_runner else {
+            return Ok(None);
+        };
+        Ok(Some(runner.open(
+            &self.target,
+            service,
+            &self.settings,
+            &self.options.cancellation,
+        )?))
+    }
+
+    pub(super) fn session<T>(
+        &mut self,
+        service: SshService,
+        use_stream: impl FnOnce(&mut dyn SshSession) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let Some(mut stream) = self.open(service)? else {
+            return self.in_process(service, use_stream);
+        };
+        let value = use_stream(stream.as_mut())?;
+        stream.finish()?;
+        Ok(value)
+    }
+
+    /// Release the in-process connection after its last command.
+    pub(super) fn disconnect(&mut self) {
+        self.client = None;
     }
 
     pub(super) fn archive_session<T>(
@@ -417,10 +436,57 @@ impl<'a> Ssh<'a> {
     }
 
     fn in_process<T>(
-        &self,
+        &mut self,
         service: SshService,
         use_stream: impl FnOnce(&mut dyn SshSession) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        let bytes = self.target.command(service)?;
+        let command = std::str::from_utf8(&bytes)
+            .map_err(|_| Error::Protocol("in-process SSH command is not UTF-8"))?;
+        let env: Vec<_> = self
+            .target
+            .protocol_parameter(service)
+            .map(|version| ("GIT_PROTOCOL".into(), version.into()))
+            .into_iter()
+            .collect();
+        let cancel = &self.options.cancellation;
+        let mut use_stream = Some(use_stream);
+        // The peer, host key and user are fixed for this target. Another
+        // channel avoids repeating the key exchange and authentication.
+        if let Some((mut client, since)) = self
+            .client
+            .take()
+            .filter(|(_, since)| since.elapsed() < TIMEOUT)
+        {
+            client.set_session_env(env.clone());
+            // A server may allow one session per connection. Nothing was
+            // sent to the service, so a new connection can replace this one.
+            let resumed = match client.exec_stream(command) {
+                Ok(channel) => use_stream
+                    .take()
+                    .map(|act| use_channel(channel, cancel, since + SESSION, act)),
+                Err(_) => None,
+            };
+            if let Some(result) = resumed {
+                let value = result?;
+                self.client = Some((client, since));
+                return Ok(value);
+            }
+            cancel.check()?;
+        }
+        let since = Instant::now();
+        let mut client = Box::new(self.connect(since + SESSION)?);
+        client.set_session_env(env);
+        let channel = client.exec_stream(command)?;
+        let act = use_stream
+            .take()
+            .ok_or(Error::Protocol("SSH command already ran"))?;
+        let value = use_channel(channel, cancel, since + SESSION, act)?;
+        self.client = Some((client, since));
+        Ok(value)
+    }
+
+    fn connect(&self, until: Instant) -> Result<Client, Error> {
         let credential = self.options.ssh_credential.as_ref().ok_or(Error::Protocol(
             "SSH requires an explicit identity and known_hosts file",
         ))?;
@@ -437,6 +503,7 @@ impl<'a> Ssh<'a> {
         let config = Config::with_known_hosts(Arc::new(Mutex::new(known)));
         let mut socket = None;
         let mut failure = None;
+        let session = until;
         let until = Instant::now() + TIMEOUT;
         let port = self.target.port.unwrap_or(22);
         let user = self
@@ -470,33 +537,37 @@ impl<'a> Ssh<'a> {
                 io::Error::new(io::ErrorKind::NotFound, "SSH address unavailable")
             })
         })?;
-        let until = Instant::now() + Duration::from_secs(600);
         let setup = Instant::now() + TIMEOUT;
+        // Requests and window adjustments are small writes. Do not hold them
+        // while earlier bytes are unacknowledged.
+        Retry::InterruptedOnly.run(cancel, setup, |_| socket.set_nodelay(true))?;
         let poll_interval = Some(POLL_INTERVAL);
         Retry::InterruptedOnly.run(cancel, setup, |_| socket.set_read_timeout(poll_interval))?;
         Retry::InterruptedOnly.run(cancel, setup, |_| socket.set_write_timeout(poll_interval))?;
         let transport = CheckedIo {
             inner: socket,
             cancel: cancel.clone(),
-            until,
+            until: session,
             retry: Retry::Socket,
         };
         let mut client = Client::connect_via(Box::new(transport), &self.target.host, port, config)?;
         client.authenticate_publickey(user, key.into_host_key()?)?;
-        if let Some(version) = self.target.protocol_parameter(service) {
-            client.set_session_env(vec![("GIT_PROTOCOL".into(), version.into())]);
-        }
-        let bytes = self.target.command(service)?;
-        let command = std::str::from_utf8(&bytes)
-            .map_err(|_| Error::Protocol("in-process SSH command is not UTF-8"))?;
-        let channel = client.exec_stream(command)?;
-        use_stream(&mut CheckedIo {
-            inner: channel,
-            cancel: cancel.clone(),
-            until,
-            retry: Retry::InterruptedOnly,
-        })
+        Ok(client)
     }
+}
+
+fn use_channel<T>(
+    channel: ClientChannelStream<'_>,
+    cancel: &Cancellation,
+    until: Instant,
+    use_stream: impl FnOnce(&mut dyn SshSession) -> Result<T, Error>,
+) -> Result<T, Error> {
+    use_stream(&mut CheckedIo {
+        inner: channel,
+        cancel: cancel.clone(),
+        until,
+        retry: Retry::InterruptedOnly,
+    })
 }
 
 impl<T: Read + Write> SshSession for CheckedIo<T> {

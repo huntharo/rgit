@@ -174,8 +174,9 @@ fn external_ssh_parity_and_exact_arguments() -> Result {
                 for repo in [&client, &clone, &remote] {
                     git(repo, &["fsck", "--strict"])?;
                 }
+                // Discovery and transfer share one authenticated session.
                 let argv = shim.argv()?;
-                assert_eq!(argv.len(), 6);
+                assert_eq!(argv.len(), 4);
                 for (i, args) in argv.iter().enumerate() {
                     let upload = i != argv.len() - 1;
                     let mut expected = vec![name, if upload { "version=2" } else { "unset" }];
