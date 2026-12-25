@@ -114,6 +114,17 @@ pub(super) fn bump_pack_window_fill(bytes: usize) {
     });
 }
 
+/// Add a scan worker's thread-local counts to the calling thread's.
+fn add_scan_perf(counters: &OdbPerfCounters) {
+    let mut total = odb_perf_counters();
+    total.pack_file_reads += counters.pack_file_reads;
+    total.pack_window_hits += counters.pack_window_hits;
+    total.pack_window_fills += counters.pack_window_fills;
+    total.delta_applies += counters.delta_applies;
+    total.pack_index_rows += counters.pack_index_rows;
+    ODB_PERF_COUNTERS.set(total);
+}
+
 pub(super) fn bump_pack_index_row() {
     ODB_PERF_COUNTERS.with(|c| {
         let mut v = c.get();
@@ -1014,6 +1025,8 @@ struct ResolvedBases {
     bytes: usize,
     remaining: Option<HashMap<(usize, u64), u32>>,
     current_offset: u64,
+    /// A batch names a delta base outside its own pack.
+    external: bool,
 }
 
 impl ResolvedBases {
@@ -2056,44 +2069,253 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
 
     /// Fsck only needs blob identities. The visitor gets an empty payload
     /// for large direct blobs after streaming size, CRC and hash validation.
-    pub(crate) fn fsck_inventory<E: Send>(
+    ///
+    /// `prepare` sees every validated index before the first object. If a
+    /// repack retires the catalog, both start over on the new one. Workers
+    /// share the visitor, which can see an object more than once.
+    pub(crate) fn fsck_inventory<V: Sync, E: Send>(
         &mut self,
         verify: bool,
         parallel: bool,
-        mut visit: impl FnMut(Oid, &Object) -> Result<(), E> + Send,
-    ) -> Result<BTreeMap<Vec<u8>, FsckIndex>, Result<Error, E>> {
-        let mut callback_err: Option<E> = None;
+        mut prepare: impl FnMut(&FsckIndexes) -> Result<V, E>,
+        visit: impl Fn(&V, Oid, &Object) -> Result<(), E> + Sync,
+    ) -> Result<(FsckIndexes, V), Result<Error, E>> {
+        let callback_err = std::sync::Mutex::new(None);
+        const ABORTED: &str = "inventory visit aborted";
+        let abort = |err| {
+            if let Ok(mut slot) = callback_err.lock() {
+                slot.get_or_insert(err);
+            }
+            Error::Limit(ABORTED)
+        };
         let result = self.with_catalog(|db, mut catalog| {
             Self::inventory(
                 db,
                 catalog.as_deref_mut(),
-                verify,
-                parallel,
+                false,
+                false,
                 ScanMode::Fsck,
-                |id, object| {
-                    if let Err(err) = visit(id, object) {
-                        callback_err = Some(err);
-                        return Err(Error::Limit("inventory visit aborted"));
-                    }
-                    Ok(())
-                },
+                |_, _| Ok(()),
             )?;
             let mut indexes = BTreeMap::new();
-            if let Some(catalog) = catalog {
-                for slot in &catalog.slots {
-                    let index = slot
-                        .index
-                        .clone()
-                        .ok_or(Error::Malformed("missing scan index"))?;
-                    indexes.insert(slot.idx_name.clone(), FsckIndex(index));
+            for slot in catalog.iter().flat_map(|catalog| &catalog.slots) {
+                let index = slot
+                    .index
+                    .clone()
+                    .ok_or(Error::Malformed("missing scan index"))?;
+                indexes.insert(slot.idx_name.clone(), FsckIndex(index));
+            }
+            let visitor = prepare(&indexes).map_err(&abort)?;
+            if verify && let Some(catalog) = catalog {
+                let visit = |id, object: &Object| visit(&visitor, id, object).map_err(&abort);
+                let rest = if parallel {
+                    Self::scan_packs(catalog, &visit)?
+                } else {
+                    (0..catalog.slots.len()).collect()
+                };
+                for slot in rest {
+                    Self::verify_slot(db, catalog, slot, ScanMode::Fsck, visit)?;
+                }
+                catalog.verified = true;
+            }
+            Ok((indexes, visitor))
+        });
+        match (result, callback_err.into_inner()) {
+            (Err(Error::Limit(ABORTED)), Ok(Some(err))) => Err(Err(err)),
+            (result, _) => result.map_err(Ok),
+        }
+    }
+
+    /// Verify every pack with one set of workers, so many small packs share
+    /// them as well as one large pack does. Each pack checksum is a job of
+    /// its own beside the records it covers. Return the packs with external
+    /// delta bases, which need the whole catalog and a serial pass.
+    ///
+    /// The reported error is the one a serial pass would reach first.
+    fn scan_packs(
+        catalog: &mut Catalog,
+        visit: &(impl Fn(Oid, &Object) -> Result<(), Error> + Sync),
+    ) -> Result<Vec<usize>, CatalogError> {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+        const MANY_OBJECTS: usize = 1024;
+        const MANY_BYTES: u64 = 16 * 1024 * 1024;
+        struct Job {
+            slot: usize,
+            // An empty range is the checksum of the pack itself.
+            rows: std::ops::Range<usize>,
+        }
+        let slots = catalog.slots.len();
+        let mut bytes = 0;
+        let mut count = 0;
+        for slot in 0..slots {
+            bytes += catalog.open_pack(slot)?.len();
+            count += catalog.scan_index(slot)?.object_count();
+        }
+        // Concurrent positional reads need a Unix file description.
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(12));
+        if !cfg!(unix) || workers < 2 || (count < MANY_OBJECTS && bytes < MANY_BYTES) {
+            return Ok((0..slots).collect());
+        }
+        let mut jobs: Vec<_> = (0..slots).map(|slot| Job { slot, rows: 0..0 }).collect();
+        for slot in 0..slots {
+            let count = catalog.scan_index(slot)?.object_count();
+            let bytes = catalog.open_pack(slot)?.len();
+            // Neighbouring records share delta bases. Split them finely only
+            // when the objects are large enough to outweigh a repeated base.
+            let least = if bytes / 65_536 > count as u64 {
+                16
+            } else {
+                256
+            };
+            let chunk = count.div_ceil(workers * 8).clamp(least, 8192);
+            jobs.extend((0..count).step_by(chunk).map(|first| Job {
+                slot,
+                rows: first..count.min(first + chunk),
+            }));
+        }
+        let external: Vec<_> = (0..slots).map(|_| AtomicBool::new(false)).collect();
+        let next = AtomicUsize::new(0);
+        let key = |i: usize, job: &Job| ((job.slot as u64) << 32) | i as u64;
+        let failed = AtomicU64::new(u64::MAX);
+        let (dir, hash) = (catalog.pack_dir.clone(), catalog.hash);
+        let packs = catalog
+            .slots
+            .iter()
+            .map(|slot| Some((slot.pack.as_ref()?, slot.index.as_ref()?)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Error::Malformed("missing scan index"))?;
+        let run = |job: &Job, local: &mut Option<(usize, Catalog)>| -> Result<(), Error> {
+            let (pack, index) = packs[job.slot];
+            if job.rows.is_empty() {
+                return pack.check_trailer();
+            }
+            if external[job.slot].load(Relaxed) {
+                return Ok(());
+            }
+            if local.as_ref().is_none_or(|(slot, _)| *slot != job.slot) {
+                let reader = pack.concurrent_reader()?;
+                let pack = Catalog::single_pack(&dir, hash, index.clone(), reader);
+                *local = Some((job.slot, pack));
+            }
+            let Some((_, local)) = local else {
+                return Err(Error::Malformed("pack slot"));
+            };
+            let batch = index
+                .entries_in(job.rows.clone())
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut bases = local.delta_cache(0, &batch)?;
+            if bases.external {
+                external[job.slot].store(true, Relaxed);
+                return Ok(());
+            }
+            for entry in batch {
+                match Self::verify_entry(None, local, 0, entry, ScanMode::Fsck, &mut bases, visit) {
+                    // A chain can leave the pack through another batch.
+                    Err(CatalogError::Store(Error::MissingObject(_))) => {
+                        external[job.slot].store(true, Relaxed);
+                        return Ok(());
+                    }
+                    result => result?,
                 }
             }
-            Ok(indexes)
-        });
-        if let Some(err) = callback_err {
-            return Err(Err(err));
+            Ok(())
+        };
+        let work = || {
+            let mut local = None;
+            let mut errors = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Relaxed);
+                let Some(job) = jobs.get(i) else { break };
+                let key = key(i, job);
+                // Anything earlier than a failure can still precede it.
+                if key > failed.load(Relaxed) {
+                    continue;
+                }
+                if let Err(error) = run(job, &mut local) {
+                    failed.fetch_min(key, Relaxed);
+                    errors.push((key, error));
+                }
+            }
+            (errors, super::hotpath_counters(), odb_perf_counters())
+        };
+        let mut errors = Vec::new();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..workers.min(jobs.len()) {
+                match std::thread::Builder::new().spawn_scoped(scope, work) {
+                    Ok(handle) => handles.push(handle),
+                    // Fewer workers drain the same queue.
+                    Err(_) if !handles.is_empty() => break,
+                    Err(error) => return Err(Error::from(error)),
+                }
+            }
+            for handle in handles {
+                let (found, work, perf) = handle
+                    .join()
+                    .map_err(|_| Error::Malformed("pack scan worker failed"))?;
+                errors.extend(found);
+                super::add_scan_work(&work);
+                add_scan_perf(&perf);
+            }
+            Ok(())
+        })?;
+        let deferred = external.iter().position(|flag| flag.load(Relaxed));
+        if let Some((key, error)) = errors.into_iter().min_by_key(|&(key, _)| key) {
+            // An earlier error may hide in a batch that waits for the serial
+            // pass. Every job before the failure ran, so its flag is set.
+            return match deferred {
+                Some(slot) if slot as u64 <= key >> 32 => Ok((slot..slots).collect()),
+                _ => Err(error.into()),
+            };
         }
-        result.map_err(Ok)
+        for slot in &mut catalog.slots {
+            if let Some(pack) = &mut slot.pack {
+                pack.mark_verified();
+            }
+        }
+        Ok((0..slots)
+            .filter(|&slot| external[slot].load(Relaxed))
+            .collect())
+    }
+
+    /// Authenticate one physical record and hand its object to `visit`.
+    fn verify_entry(
+        db: Option<&ObjectDatabase>,
+        catalog: &mut Catalog,
+        slot: usize,
+        entry: Entry,
+        mode: ScanMode,
+        bases: &mut ResolvedBases,
+        visit: impl Fn(Oid, &Object) -> Result<(), Error>,
+    ) -> Result<(), CatalogError> {
+        bases.current_offset = entry.offset;
+        let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
+        if mode == ScanMode::Fsck && catalog.stream_large_blob(slot, entry, id)? {
+            let blob = Object {
+                kind: ObjectKind::Blob,
+                data: Vec::new(),
+            };
+            return Ok(visit(id, &blob)?);
+        }
+        let cache = BaseCache::Batch(bases);
+        let verified = Self::resolve_entry(db, catalog, slot, entry, cache, None, OBJECT_LIMIT)?;
+        Ok(visit(id, &verified.object)?)
+    }
+
+    fn verify_slot(
+        db: &ObjectDatabase,
+        catalog: &mut Catalog,
+        slot: usize,
+        mode: ScanMode,
+        visit: impl Fn(Oid, &Object) -> Result<(), Error>,
+    ) -> Result<(), CatalogError> {
+        let entries = catalog.pack_order(slot)?;
+        let mut bases = catalog.delta_cache(slot, &entries)?;
+        for entry in entries {
+            Self::verify_entry(Some(db), catalog, slot, entry, mode, &mut bases, &visit)?;
+        }
+        Ok(())
     }
 
     /// Keep transfer bitmap validation linear after a full repack.
@@ -2296,32 +2518,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if parallel && Self::scan_parallel(catalog, slot, mode, &visit)? {
                 continue;
             }
-            let entries = catalog.pack_order(slot)?;
-            let mut cache = catalog.delta_cache(slot, &entries)?;
-            for entry in entries {
-                cache.current_offset = entry.offset;
-                let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
-                if mode == ScanMode::Fsck && catalog.stream_large_blob(slot, entry, id)? {
-                    visit(
-                        id,
-                        &Object {
-                            kind: ObjectKind::Blob,
-                            data: Vec::new(),
-                        },
-                    )?;
-                    continue;
-                }
-                let verified = Self::resolve_entry(
-                    Some(db),
-                    catalog,
-                    slot,
-                    entry,
-                    BaseCache::Batch(&mut cache),
-                    None,
-                    OBJECT_LIMIT,
-                )?;
-                visit(id, &verified.object)?;
-            }
+            Self::verify_slot(db, catalog, slot, mode, &visit)?;
         }
         catalog.verified = true;
         Ok(())
@@ -2904,13 +3101,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     .join()
                     .map_err(|_| Error::Malformed("pack scan worker failed"))??;
                 super::count_work(|w| w.pack_record_reads += reads);
-                let mut total = odb_perf_counters();
-                total.pack_file_reads += counters.pack_file_reads;
-                total.pack_window_hits += counters.pack_window_hits;
-                total.pack_window_fills += counters.pack_window_fills;
-                total.delta_applies += counters.delta_applies;
-                total.pack_index_rows += counters.pack_index_rows;
-                ODB_PERF_COUNTERS.set(total);
+                add_scan_perf(&counters);
             }
             Ok(true)
         })
@@ -3178,9 +3369,18 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
 
 /// Share the verified index bytes instead of copying every ID and offset
 /// into a second inventory while the fsck registry is resident.
+#[derive(Clone)]
 pub(crate) struct FsckIndex(Arc<Index>);
 
+/// Validated indexes by file name.
+pub(crate) type FsckIndexes = BTreeMap<Vec<u8>, FsckIndex>;
+
 impl FsckIndex {
+    /// The sorted object names, back to back.
+    pub(crate) fn names(&self) -> &[u8] {
+        self.0.raw_oids()
+    }
+
     pub(crate) fn rows(&self) -> impl Iterator<Item = Result<(Oid, u64), Error>> + '_ {
         self.0.rows()
     }
@@ -3320,6 +3520,13 @@ impl Catalog {
         )?;
         self.decode = Some(decode);
         Ok(streamed)
+    }
+
+    fn scan_index(&self, slot: usize) -> Result<Arc<Index>, Error> {
+        self.slots[slot]
+            .index
+            .clone()
+            .ok_or(Error::Malformed("missing scan index"))
     }
 
     fn indexed_transfer(
@@ -3606,16 +3813,20 @@ impl Catalog {
     ) -> Result<ResolvedBases, CatalogError> {
         self.open_pack(slot)?.verify()?;
         let mut remaining: HashMap<(usize, u64), u32> = HashMap::new();
+        let mut external = false;
         for &entry in entries {
             let base = match self.open_pack(slot)?.record_kind(entry)? {
                 pack::Kind::Object(_) => None,
                 pack::Kind::Offset(offset) => Some(offset),
-                pack::Kind::Reference(id) => self
-                    .index(slot)?
-                    .map(|index| index.find(id))
-                    .transpose()?
-                    .flatten()
-                    .map(|base| base.offset),
+                pack::Kind::Reference(id) => {
+                    let base = self
+                        .index(slot)?
+                        .map(|index| index.find(id))
+                        .transpose()?
+                        .flatten();
+                    external |= base.is_none();
+                    base.map(|base| base.offset)
+                }
             };
             if let Some(offset) = base {
                 let count = remaining.entry((slot, offset)).or_default();
@@ -3624,6 +3835,7 @@ impl Catalog {
         }
         Ok(ResolvedBases {
             remaining: Some(remaining),
+            external,
             ..ResolvedBases::default()
         })
     }
@@ -4285,6 +4497,170 @@ mod tests {
                 (rows.len()..=3 * rows.len()).contains(&decoded),
                 "{decoded} rows for {n} objects"
             );
+        }
+        Ok(())
+    }
+
+    type FsckRows = Vec<(Oid, Vec<u8>)>;
+
+    /// Small distinct blobs. The second value of each row is its record.
+    fn blob_rows(range: std::ops::Range<u32>) -> Result<FsckRows, Box<dyn std::error::Error>> {
+        range
+            .map(|i| {
+                let body = i.to_be_bytes();
+                let id = loose::object_id(HashKind::Sha1, ObjectKind::Blob, &body)?;
+                Ok((id, record(vec![0x34], &body)?))
+            })
+            .collect()
+    }
+
+    /// Scan for fsck and return each visited ID with its number of visits.
+    fn fsck_visits(
+        db: &ObjectDatabase,
+        parallel: bool,
+    ) -> Result<BTreeMap<Oid, usize>, Result<Error, Error>> {
+        let visits = std::sync::Mutex::new(BTreeMap::new());
+        ReadSession::new(db).fsck_inventory(
+            true,
+            parallel,
+            |_| Ok::<_, Error>(()),
+            |(), id, _| {
+                let mut visits = visits.lock().map_err(|_| Error::Malformed("poisoned"))?;
+                *visits.entry(id).or_default() += 1;
+                Ok(())
+            },
+        )?;
+        Ok(visits.into_inner().unwrap_or_default())
+    }
+
+    /// Work grows with the objects, however they are split into packs, and
+    /// each checksum covers its pack once.
+    #[cfg(unix)]
+    #[test]
+    fn fsck_scan_work_is_linear_across_pack_layouts() -> Result<(), Box<dyn std::error::Error>> {
+        for packs in [1u32, 4, 16] {
+            for n in [1_024u32, 2_048, 4_096] {
+                let root = tempfile::tempdir()?;
+                let mut db = None;
+                for pack in 0..packs {
+                    let rows = blob_rows(n / packs * pack..n / packs * (pack + 1))?;
+                    db = Some(header_fixture(root.path(), HashKind::Sha1, &rows)?);
+                }
+                super::super::reset_hotpath_counters();
+                reset_odb_perf_counters();
+                let visits =
+                    fsck_visits(&db.ok_or("no packs")?, true).map_err(|(Ok(e) | Err(e))| e)?;
+                assert_eq!(visits.len(), n as usize);
+                assert!(visits.values().all(|&count| count == 1));
+                let work = super::super::hotpath_counters();
+                assert_eq!(work.pack_record_reads, n as usize);
+                assert_eq!(work.pack_verifies, packs as usize);
+                assert_eq!(odb_perf_counters().pack_index_rows, n as usize);
+            }
+        }
+        Ok(())
+    }
+
+    /// A reference delta can name a base in another pack, and a chain can
+    /// reach it from any batch. Both scans must visit every object.
+    #[test]
+    fn fsck_scan_resolves_delta_bases_in_other_packs() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let hash = HashKind::Sha1;
+        let base = blob_rows(0..5_000)?;
+        header_fixture(root.path(), hash, &base)?;
+        let mut rows = blob_rows(10_000..15_000)?;
+        // Replace two records in different batches: the first leaves the
+        // pack and the second reaches it through the first.
+        let mut parent = base[7].0;
+        for (at, body) in [(4_000, *b"left"), (100, *b"next")] {
+            let id = loose::object_id(hash, ObjectKind::Blob, &body)?;
+            let mut header = vec![0x77];
+            header.extend_from_slice(parent.as_bytes());
+            rows[at] = (id, record(header, &[&[4, 4, 4], &body[..]].concat())?);
+            parent = id;
+        }
+        let db = header_fixture(root.path(), hash, &rows)?;
+        for parallel in [true, false] {
+            let visits = fsck_visits(&db, parallel).map_err(|(Ok(e) | Err(e))| e)?;
+            assert_eq!(visits.len(), 10_000, "parallel {parallel}");
+            assert!(visits.contains_key(&parent));
+        }
+        Ok(())
+    }
+
+    /// Corruption beside an external delta base leaves the choice of error to
+    /// the serial pass, whichever batch a worker reaches first.
+    #[test]
+    fn fsck_scan_defers_errors_beside_external_bases() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let hash = HashKind::Sha1;
+        let base = blob_rows(0..3_000)?;
+        header_fixture(root.path(), hash, &base)?;
+        let mut rows = blob_rows(10_000..13_000)?;
+        let body = *b"left";
+        let mut header = vec![0x77];
+        header.extend_from_slice(base[7].0.as_bytes());
+        rows[100] = (
+            loose::object_id(hash, ObjectKind::Blob, &body)?,
+            record(header, &[&[4, 4, 4], &body[..]].concat())?,
+        );
+        // The first shares a batch with the external base.
+        for at in [101, 1_500, 2_900] {
+            rows[at].0 = loose::object_id(hash, ObjectKind::Blob, &[1, at as u8])?;
+        }
+        let db = header_fixture(root.path(), hash, &rows)?;
+        let failure = |parallel| match fsck_visits(&db, parallel) {
+            Err(Ok(error) | Err(error)) => Ok(format!("{error:?}")),
+            Ok(_) => Err("corruption was accepted"),
+        };
+        let expected = failure(false)?;
+        assert!(expected.contains("HashMismatch"), "{expected}");
+        for _ in 0..20 {
+            assert_eq!(failure(true)?, expected);
+        }
+        Ok(())
+    }
+
+    /// Several records and one pack checksum are wrong. Whichever worker
+    /// finishes first, report what a serial scan reaches first.
+    #[test]
+    fn fsck_scan_reports_the_first_error_in_pack_order() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let hash = HashKind::Sha1;
+        let mut db = None;
+        for pack in 0..4 {
+            let mut rows = blob_rows(pack * 3_000..(pack + 1) * 3_000)?;
+            for at in [2_900, 1_500 + pack as usize, 1_200] {
+                rows[at].0 = loose::object_id(hash, ObjectKind::Blob, &[pack as u8, at as u8])?;
+            }
+            db = Some(header_fixture(root.path(), hash, &rows)?);
+        }
+        let db = db.ok_or("no packs")?;
+        let failure = |parallel| match fsck_visits(&db, parallel) {
+            Err(Ok(error) | Err(error)) => Ok(format!("{error:?}")),
+            Ok(_) => Err("corruption was accepted"),
+        };
+        let expected = failure(false)?;
+        assert!(expected.contains("HashMismatch"), "{expected}");
+        for _ in 0..20 {
+            assert_eq!(failure(true)?, expected);
+        }
+        // Break the last pack's checksum: an earlier record still wins.
+        let mut packs: Vec<_> = std::fs::read_dir(root.path().join("objects/pack"))?
+            .map(|entry| Ok(entry?.path()))
+            .collect::<std::io::Result<_>>()?;
+        packs.retain(|path| path.extension().is_some_and(|e| e == "pack"));
+        packs.sort();
+        for (path, wins) in [(&packs[3], false), (&packs[0], true)] {
+            let mut bytes = std::fs::read(path)?;
+            bytes[4_000] ^= 1;
+            std::fs::write(path, bytes)?;
+            let serial = failure(false)?;
+            assert_eq!(serial.contains("Checksum"), wins, "{serial}");
+            for _ in 0..20 {
+                assert_eq!(failure(true)?, serial);
+            }
         }
         Ok(())
     }

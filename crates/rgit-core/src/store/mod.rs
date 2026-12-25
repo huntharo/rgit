@@ -113,6 +113,20 @@ pub(crate) fn count_work(update: impl FnOnce(&mut HotpathCounters)) {
     HOTPATH_COUNTERS.set(value);
 }
 
+/// Add an fsck worker's thread-local counts to the calling thread's.
+pub(crate) fn add_scan_work(work: &HotpathCounters) {
+    count_work(|total| {
+        total.pack_verifies += work.pack_verifies;
+        total.pack_verify_bytes += work.pack_verify_bytes;
+        total.object_reads += work.object_reads;
+        total.pack_record_reads += work.pack_record_reads;
+        total.odb_commit_reads += work.odb_commit_reads;
+        total.odb_tree_reads += work.odb_tree_reads;
+        total.odb_blob_reads += work.odb_blob_reads;
+        total.streamed_blob_bytes += work.streamed_blob_bytes;
+    });
+}
+
 pub(crate) fn bump_pack_record_reads() {
     HOTPATH_COUNTERS.with(|c| {
         let mut v = c.get();

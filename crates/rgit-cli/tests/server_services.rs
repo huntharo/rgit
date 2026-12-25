@@ -723,6 +723,94 @@ fn credential_store_and_cache_exchange_records_with_git() -> Result {
     Ok(())
 }
 
+/// Start a client and send its whole request without waiting for it.
+/// Racing clients must be spawned from one thread: macOS cannot create a
+/// close-on-exec pipe atomically, so a parallel spawn could leak a client's
+/// pipe into the daemon and leave its reader waiting for the daemon.
+fn start_client(command: &mut Command, input: &str) -> Result<std::process::Child> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // A client may legitimately exit before reading its input.
+    let _ = child
+        .stdin
+        .take()
+        .ok_or("stdin")?
+        .write_all(input.as_bytes());
+    Ok(child)
+}
+
+/// Repeat whole daemon lifetimes. C Git's daemon closes as soon as it has
+/// answered, which macOS reports to a late `shutdown` as `ENOTCONN`. Racing
+/// first stores must also agree on one daemon.
+#[test]
+fn credential_cache_survives_racing_clients_and_daemon_exits() -> Result {
+    let rounds = std::env::var("RGIT_CREDENTIAL_CACHE_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(4);
+    let root = tempfile::tempdir()?;
+    let root = root.path();
+    let host = |i: usize| format!("protocol=https\nhost=h{i}.test\n");
+    for round in 0..rounds {
+        for ours in [true, false] {
+            let socket = root.join(format!("{ours}-{round}")).join("socket");
+            let option = format!("--socket={}", socket.display());
+            let start = |rgit_client: bool, action: &str, input: &str| {
+                let mut command = if rgit_client {
+                    rgit(root)
+                } else {
+                    git_command(root)
+                };
+                command.args(["credential-cache", &option, action]);
+                start_client(&mut command, input)
+            };
+            let finish = |child: std::process::Child| -> Result<Vec<u8>> {
+                let output = child.wait_with_output()?;
+                assert!(
+                    output.status.success(),
+                    "round {round} ours {ours}: {output:?}"
+                );
+                Ok(output.stdout)
+            };
+            let mut stores = Vec::new();
+            for i in 0..4 {
+                let record = format!("{}username=u{i}\npassword=p{i}\n\n", host(i));
+                let store = start(ours, "store", &record)?;
+                if ours {
+                    stores.push(store);
+                } else {
+                    finish(store)?;
+                }
+            }
+            for store in stores {
+                finish(store)?;
+            }
+            for i in 0..4 {
+                let found = finish(start(true, "get", &format!("{}\n", host(i)))?)?;
+                let reply = format!("username=u{i}\npassword=p{i}\n");
+                assert!(
+                    found.ends_with(reply.as_bytes()),
+                    "round {round} ours {ours} client {i}: {found:?}"
+                );
+            }
+            finish(start(true, "erase", &format!("{}\n", host(0)))?)?;
+            // Readers racing an exit see a reply or a miss, never an error.
+            let mut readers = Vec::new();
+            for i in 1..4 {
+                readers.push(start(true, "get", &format!("{}\n", host(i)))?);
+            }
+            finish(start(true, "exit", "")?)?;
+            for reader in readers {
+                finish(reader)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn credential_store_duplicates_and_invalid_lines_match_c_git() -> Result {
     let fixture = tempfile::tempdir()?;
