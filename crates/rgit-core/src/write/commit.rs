@@ -40,7 +40,7 @@ pub struct Signature {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitRequest {
-    /// Final message bytes, written verbatim (the CLI owns cleanup/joining).
+    /// Message after CLI cleanup, before Git's UTF-8 encoding step.
     pub message: Vec<u8>,
     pub author: Signature,
     pub committer: Signature,
@@ -49,7 +49,7 @@ pub struct CommitRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmendRequest {
-    /// None reuses the original message byte for byte.
+    /// None reuses the original message before UTF-8 encoding.
     pub message: Option<Vec<u8>>,
     /// None preserves the original author and author date.
     pub author: Option<Signature>,
@@ -967,6 +967,7 @@ impl Repository {
         data.extend_from_slice(&format_signature(committer));
         data.extend_from_slice(b"\n\n");
         data.extend_from_slice(&message);
+        let mut data = encode_commit_utf8(data);
         if let Some(signer) = signer {
             signer.sign_commit(hash, &mut data)?;
         }
@@ -1540,6 +1541,31 @@ pub(super) fn validate_signature(signature: &Signature) -> Result<(), Error> {
         return Err(invalid_input("identity timezone offset out of range"));
     }
     Ok(())
+}
+
+/// Git preserves valid UTF-8 but interprets malformed bytes and the encoded
+/// bytes of Unicode noncharacters as Latin-1. This applies to identities and
+/// the message in the signed payload. The reflog retains the input bytes.
+fn encode_commit_utf8(data: Vec<u8>) -> Vec<u8> {
+    fn noncharacter(c: char) -> bool {
+        matches!(c, '\u{fdd0}'..='\u{fdef}') || (c as u32 & 0xffff) >= 0xfffe
+    }
+
+    if std::str::from_utf8(&data).is_ok_and(|s| !s.contains(noncharacter)) {
+        return data;
+    }
+    let mut encoded = String::with_capacity(data.len());
+    for chunk in data.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if noncharacter(c) {
+                encoded.extend(c.encode_utf8(&mut [0; 4]).bytes().map(char::from));
+            } else {
+                encoded.push(c);
+            }
+        }
+        encoded.extend(chunk.invalid().iter().copied().map(char::from));
+    }
+    encoded.into_bytes()
 }
 
 fn invalid_input(message: &'static str) -> Error {

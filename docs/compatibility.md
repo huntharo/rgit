@@ -1279,8 +1279,12 @@ macOS; also `writeout-only`, `batch`, and explicit `full` for `File::sync_all()`
 sync every component and parent directory on Unix (`core.fsync=none` issues zero
 syncs). Windows has no directory sync, so its guarantees are atomic visibility
 only. Hooks never run.
-The commit encoder accepts UTF-8. The SSH signature support below applies
-to `commit`, `commit --amend` and annotated tag creation.
+The commit encoder accepts UTF-8. After message cleanup, even with
+`--cleanup=verbatim`, it converts malformed bytes and the bytes of Unicode
+noncharacters from Latin-1 to UTF-8 in the commit payload. The reflog
+subject keeps its input bytes. Git's encoding warning is not emitted.
+The SSH signature support below applies to `commit`, `commit --amend`
+and annotated tag creation.
 
 With `core.symlinks=false`, checkout projects tracked links as regular files
 containing the target bytes. Staging an edited target preserves mode `120000`.

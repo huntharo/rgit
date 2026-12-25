@@ -63,11 +63,45 @@ fn legacy_mode_survives_sibling_edit_and_commit() -> Result {
             git(actual.path(), &["rev-parse", "HEAD"])?.stdout,
             git(oracle.path(), &["rev-parse", "HEAD"])?.stdout
         );
-        // The only strict diagnostic allowed in this intentionally noncanonical history.
-        git(
-            actual.path(),
-            &["-c", "fsck.badFilemode=ignore", "fsck", "--strict"],
-        )?;
+        git(actual.path(), &["fsck", "--strict"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_commit_repairs_malformed_bytes_after_verbatim_cleanup() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let oracle = tempfile::tempdir()?;
+        let actual = tempfile::tempdir()?;
+        for root in [oracle.path(), actual.path()] {
+            fixture(root, hash)?;
+        }
+        let args = [
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--cleanup=verbatim",
+            "-F",
+            "-",
+        ];
+        for message in [
+            &b"patch\n\nSigned-off-by: \xa0Test <test@example.invalid>\n"[..],
+            b"mixed \xc3\xa9\xa0\xff\n\n\xe2\x82\xac\xef\xbf\xbf\xe2\x82",
+        ] {
+            let expected = pipe(git_command(oracle.path()).args(args), message)?;
+            assert!(expected.status.success(), "{expected:?}");
+            let result = in_process(command(Driver::Rgit, actual.path()).args(args), message)?;
+            assert!(result.status.success(), "{result:?}");
+            for probe in [
+                &["cat-file", "commit", "HEAD"][..],
+                &["reflog", "-1", "--format=%gs"],
+            ] {
+                assert_eq!(
+                    git(actual.path(), probe)?.stdout,
+                    git(oracle.path(), probe)?.stdout
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -203,10 +237,7 @@ fn mixed_edits_preserve_only_untouched_directories() -> Result {
             check(&["reset", "--hard", "HEAD^"])?;
             check(&["checkout", "base"])?;
             check(&["read-tree", "main"])?;
-            git(
-                actual,
-                &["-c", "fsck.badFilemode=ignore", "fsck", "--strict"],
-            )?;
+            git(actual, &["fsck", "--strict"])?;
         }
     }
     Ok(())

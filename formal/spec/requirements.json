@@ -9514,6 +9514,12 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cache_tree.rs::partial_commit_keeps_unselected_parent_and_real_index_distinct"
     },
+    "REQ-IDX-930": {
+      "statement": "Replay with verbatim cleanup repairs malformed message bytes in the commit payload while preserving the original reflog subject.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cache_tree.rs::replay_commit_repairs_malformed_bytes_after_verbatim_cleanup"
+    },
     "REQ-PARITY-840": {
       "statement": "Archive emits a gitlink as an empty directory beneath a directory prefix.",
       "tier": "os_oracle",
