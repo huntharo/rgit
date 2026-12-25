@@ -10104,7 +10104,7 @@
       "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::parallel_fsck_agrees_with_c_git_and_the_serial_scan"
     },
     "REQ-AUDIT-981": {
-      "statement": "Fsck accepts commits and tags that end after their last header line and rejects unterminated or NUL-bearing headers, matching C Git on SHA-1 and SHA-256 repositories.",
+      "statement": "Fsck accepts commits and tags that end after their last header line and rejects unterminated or NUL-bearing headers with or without strict mode, matching C Git on SHA-1 and SHA-256 repositories.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::strict_fsck_agrees_with_c_git_on_where_headers_end"

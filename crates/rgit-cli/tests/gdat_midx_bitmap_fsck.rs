@@ -1134,6 +1134,7 @@ fn check_seeded_store(seed: u64) -> Result {
         import(root, COMMITS..COMMITS + 20, true)?;
     }
     let mut label = format!("seed {seed} {hash} packs {packs}");
+    let mut wrong_kind = false;
     match rng.below(4) {
         // Every object twice, so visitors compete for each one.
         0 => {
@@ -1161,6 +1162,8 @@ fn check_seeded_store(seed: u64) -> Result {
     for _ in 0..rng.below(4) {
         let fault = LOGICAL_FAULTS[rng.below(LOGICAL_FAULTS.len() as u64) as usize];
         plant(root, fault, seed)?;
+        // C Git's report then depends on which reference it meets first.
+        wrong_kind |= fault == "wrong kind";
         label += &format!(", {fault}");
     }
     let damaged = rng.below(3) == 0;
@@ -1184,7 +1187,7 @@ fn check_seeded_store(seed: u64) -> Result {
             expected.status.success(),
             "{context}"
         );
-        if !damaged {
+        if !damaged && !wrong_kind {
             assert_eq!(actual.status.code(), expected.status.code(), "{context}");
             // C Git repeats `root` for each physical copy of a commit.
             let mut lines = sorted_lines(&expected)?;
@@ -1241,11 +1244,16 @@ fn strict_fsck_agrees_with_c_git_on_where_headers_end() -> Result {
                 ("\n\nm\0m\n", true),
             ] {
                 let id = literal(root, kind, format!("{header}{end}").as_bytes())?;
-                for flags in [&["fsck"][..], &["fsck", "--strict"]] {
+                for flags in [
+                    &["fsck"][..],
+                    &["fsck", "--strict"],
+                    &["fsck", "--strict", "--connectivity-only"],
+                ] {
                     let expected = git_command(root).args(flags).output()?;
                     let actual = rgit(root, flags)?;
                     let context =
                         format!("{hash} {kind} {end:?} {flags:?}\n{expected:?}\n{actual:?}");
+                    let valid = valid || flags.len() == 3;
                     assert_eq!(expected.status.success(), valid, "{context}");
                     assert_eq!(actual.status.code(), expected.status.code(), "{context}");
                 }

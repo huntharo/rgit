@@ -2495,7 +2495,12 @@ another worktree's private refs; rgit retains them.
   keeps its own delta bases. Findings appear in pack order and loose-object
   name order, and a fatal error is the one that a single thread would meet
   first. `--verbose` uses one thread.
-  Commits and tags may end after their last header line, as in C Git.
+  Commits and tags may end after their last header line, as in C Git. An
+  unterminated header or a NUL in one is an error with or without
+  `--strict`; `--connectivity-only` does not check headers.
+  A link to an object of another kind exits 2 with the expected and actual
+  kinds. C Git's message and exit bits depend on which reference it reads
+  first.
   `--unreachable`, `--root` and `--name-objects` follow trees whose modes
   the scan only warns about.
   Loose blobs and large direct pack blobs are hashed in chunks. Delta

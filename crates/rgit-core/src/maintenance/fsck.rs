@@ -344,7 +344,7 @@ impl<'a> Inspector<'a> {
         }
         let mut link =
             |target, kind| reference(scan, target, Some(kind), Some(key), queue.as_deref_mut());
-        if options.strict
+        if !options.connectivity_only
             && matches!(object.kind, ObjectKind::Commit | ObjectKind::Tag)
             && let Err(error) = check_header(&object.data)
         {
