@@ -116,12 +116,38 @@ pub(super) fn bump_pack_window_fill(bytes: usize) {
 
 /// Add a scan worker's thread-local counts to the calling thread's.
 fn add_scan_perf(counters: &OdbPerfCounters) {
+    // Name every field, so that a new counter cannot be left out.
+    let &OdbPerfCounters {
+        pack_file_reads,
+        pack_window_bytes,
+        pack_window_fills,
+        pack_window_hits,
+        delta_cache_hits,
+        delta_cache_misses,
+        delta_cache_evictions,
+        delta_applies,
+        pack_bloom_skips,
+        pack_idx_searches,
+        loose_bloom_skips,
+        loose_probes,
+        loose_shard_scans,
+        pack_index_rows,
+    } = counters;
     let mut total = odb_perf_counters();
-    total.pack_file_reads += counters.pack_file_reads;
-    total.pack_window_hits += counters.pack_window_hits;
-    total.pack_window_fills += counters.pack_window_fills;
-    total.delta_applies += counters.delta_applies;
-    total.pack_index_rows += counters.pack_index_rows;
+    total.pack_file_reads += pack_file_reads;
+    total.pack_window_bytes += pack_window_bytes;
+    total.pack_window_fills += pack_window_fills;
+    total.pack_window_hits += pack_window_hits;
+    total.delta_cache_hits += delta_cache_hits;
+    total.delta_cache_misses += delta_cache_misses;
+    total.delta_cache_evictions += delta_cache_evictions;
+    total.delta_applies += delta_applies;
+    total.pack_bloom_skips += pack_bloom_skips;
+    total.pack_idx_searches += pack_idx_searches;
+    total.loose_bloom_skips += loose_bloom_skips;
+    total.loose_probes += loose_probes;
+    total.loose_shard_scans += loose_shard_scans;
+    total.pack_index_rows += pack_index_rows;
     ODB_PERF_COUNTERS.set(total);
 }
 
@@ -2105,6 +2131,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     .ok_or(Error::Malformed("missing scan index"))?;
                 indexes.insert(slot.idx_name.clone(), FsckIndex(index));
             }
+            // An earlier catalog's failure went with its visitor.
+            if let Ok(mut slot) = callback_err.lock() {
+                *slot = None;
+            }
             let visitor = prepare(&indexes).map_err(&abort)?;
             if verify && let Some(catalog) = catalog {
                 let visit = |id, object: &Object| visit(&visitor, id, object).map_err(&abort);
@@ -2121,7 +2151,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             Ok((indexes, visitor))
         });
         match (result, callback_err.into_inner()) {
-            (Err(Error::Limit(ABORTED)), Ok(Some(err))) => Err(Err(err)),
+            // A visitor may have recorded part of an object before it failed,
+            // so its error stands even if a serial pass then succeeds.
+            (Ok(_) | Err(Error::Limit(ABORTED)), Ok(Some(err))) => Err(Err(err)),
             (result, _) => result.map_err(Ok),
         }
     }
@@ -4555,7 +4587,10 @@ mod tests {
                 let work = super::super::hotpath_counters();
                 assert_eq!(work.pack_record_reads, n as usize);
                 assert_eq!(work.pack_verifies, packs as usize);
-                assert_eq!(odb_perf_counters().pack_index_rows, n as usize);
+                let perf = odb_perf_counters();
+                assert_eq!(perf.pack_index_rows, n as usize);
+                // Workers count the bytes behind the windows they fill.
+                assert!(perf.pack_window_fills > 0 && perf.pack_window_bytes > 0);
             }
         }
         Ok(())
@@ -4587,6 +4622,52 @@ mod tests {
             assert!(visits.contains_key(&parent));
         }
         Ok(())
+    }
+
+    /// The visitor rejects an object once, and an earlier pack still waits for
+    /// its serial pass. That pass skips the object, so the error must stand.
+    #[cfg(unix)]
+    #[test]
+    fn fsck_scan_keeps_a_visitor_error_through_the_serial_pass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let hash = HashKind::Sha1;
+        for salt in 0..64 {
+            let root = tempfile::tempdir()?;
+            let packs = || -> std::io::Result<Vec<std::path::PathBuf>> {
+                let files = std::fs::read_dir(root.path().join("objects/pack"))?;
+                files.map(|entry| Ok(entry?.path())).collect()
+            };
+            let base = blob_rows(0..1_000)?;
+            header_fixture(root.path(), hash, &base)?;
+            let base_files = packs()?;
+            let mut rows = blob_rows(10_000 * (salt + 1)..10_000 * (salt + 1) + 1_000)?;
+            let body = *b"left";
+            let mut header = vec![0x77];
+            header.extend_from_slice(base[7].0.as_bytes());
+            rows[100] = (
+                loose::object_id(hash, ObjectKind::Blob, &body)?,
+                record(header, &[&[4, 4, 4], &body[..]].concat())?,
+            );
+            let db = header_fixture(root.path(), hash, &rows)?;
+            // The pack with the external base must come first.
+            if packs()?.iter().min() == base_files.iter().min() {
+                continue;
+            }
+            let rejected = std::sync::atomic::AtomicBool::new(false);
+            let scanned = ReadSession::new(&db).fsck_inventory(
+                true,
+                true,
+                |_| Ok::<_, &str>(()),
+                |(), id, _| {
+                    let first = id == base[500].0
+                        && !rejected.swap(true, std::sync::atomic::Ordering::Relaxed);
+                    if first { Err("rejected") } else { Ok(()) }
+                },
+            );
+            assert!(matches!(scanned, Err(Err("rejected"))), "salt {salt}");
+            return Ok(());
+        }
+        Err("no fixture put the external base first".into())
     }
 
     /// Corruption beside an external delta base leaves the choice of error to

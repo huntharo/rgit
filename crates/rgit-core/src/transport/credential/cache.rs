@@ -45,7 +45,7 @@ pub fn request(
     operation: Option<CredentialOperation>,
     timeout: u32,
     input: &[u8],
-    mut start: impl FnMut() -> io::Result<()>,
+    start: impl FnMut() -> io::Result<()>,
 ) -> Result<Vec<u8>, Error> {
     let record = Credential::parse(input)?;
     if let Some(operation) = operation {
@@ -63,6 +63,18 @@ pub fn request(
     let mut request = format!("action={action}\ntimeout={timeout}\n").into_bytes();
     request.extend_from_slice(input);
     let store = matches!(operation, Some(CredentialOperation::Store));
+    deliver(socket, store, &request, start, exchange)
+}
+
+/// Send `request` with `exchange`. Only a store starts an absent daemon or
+/// tries again after one that retired without answering.
+fn deliver(
+    socket: &Path,
+    store: bool,
+    request: &[u8],
+    mut start: impl FnMut() -> io::Result<()>,
+    mut exchange: impl FnMut(UnixStream, &[u8]) -> io::Result<Vec<u8>>,
+) -> Result<Vec<u8>, Error> {
     let mut attempts = 0;
     loop {
         let stream = match connect(socket)? {
@@ -71,7 +83,7 @@ pub fn request(
             None => return Ok(Vec::new()),
         };
         attempts += 1;
-        match exchange(stream, &request) {
+        match exchange(stream, request) {
             Ok(result) => {
                 Credential::parse(&result)?;
                 return Ok(result);
@@ -527,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retiring_daemon_is_a_miss_for_reads_and_a_restart_for_stores() -> Result<(), Error> {
+    fn a_retiring_daemon_is_a_miss_for_reads() -> Result<(), Error> {
         for operation in [
             Some(CredentialOperation::Get),
             Some(CredentialOperation::Erase),
@@ -605,26 +617,54 @@ mod tests {
         Ok(())
     }
 
+    /// Whether an unread request ends in a reset or a clean EOF depends on the
+    /// system, so the first exchange reports the disconnect itself.
     #[test]
     fn a_store_restarts_a_daemon_that_retired_under_it() -> Result<(), Error> {
         let (_dir, socket) = socket_dir()?;
-        let old = retiring(&socket)?;
-        let mut starts = 0;
-        let store = Some(CredentialOperation::Store);
-        request(&socket, store, 60, RECORD, || {
-            starts += 1;
-            daemon(&socket).map(drop)
-        })?;
-        joined(old)?;
-        assert!(starts <= 1);
+        let mut old = Some(retiring(&socket)?);
+        let (mut starts, mut exchanges) = (0, 0);
+        let store = [b"action=store\ntimeout=60\n", RECORD].concat();
+        deliver(
+            &socket,
+            true,
+            &store,
+            || {
+                starts += 1;
+                daemon(&socket).map(drop)
+            },
+            |stream, request| {
+                exchanges += 1;
+                match old.take() {
+                    Some(old) => {
+                        joined(old)?;
+                        Err(io::ErrorKind::BrokenPipe.into())
+                    }
+                    None => exchange(stream, request),
+                }
+            },
+        )?;
+        assert_eq!((starts, exchanges), (1, 2));
         let absent = || Err(io::Error::other("the daemon disappeared"));
-        // An unread request can also end in a clean EOF, which a client
-        // cannot tell from an accepted store.
-        if starts == 1 {
-            let get = Some(CredentialOperation::Get);
-            assert_eq!(request(&socket, get, 60, QUERY, absent)?, REPLY);
-            request(&socket, None, 60, b"", absent)?;
-        }
+        let get = Some(CredentialOperation::Get);
+        assert_eq!(request(&socket, get, 60, QUERY, absent)?, REPLY);
+        request(&socket, None, 60, b"", absent)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_store_gives_up_after_repeated_disconnects() -> Result<(), Error> {
+        let (_dir, socket) = socket_dir()?;
+        daemon(&socket)?;
+        let present = || Err(io::Error::other("the daemon is running"));
+        let mut exchanges = 0;
+        let result = deliver(&socket, true, b"", present, |_, _| {
+            exchanges += 1;
+            Err(io::ErrorKind::ConnectionReset.into())
+        });
+        assert!(result.is_err());
+        assert_eq!(exchanges, STORE_ATTEMPTS);
+        request(&socket, None, 60, b"", present)?;
         Ok(())
     }
 }

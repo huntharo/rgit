@@ -122,11 +122,10 @@ impl FsckReport {
         self.errors.push(error);
     }
 
-    /// Whether inspecting one object found nothing to report.
+    /// Whether inspecting objects found nothing wrong.
     fn is_empty(&self) -> bool {
         self.status == 0
             && self.errors.is_empty()
-            && self.checked.is_empty()
             && self.missing_taggers.is_empty()
             && self.tree_modes.is_empty()
             && self.gitmodules.is_empty()
@@ -269,6 +268,8 @@ struct Inspector<'a> {
     gitmodules: Mutex<BTreeSet<Oid>>,
     commits: Mutex<DecodedCommits>,
     findings: Mutex<Vec<(Oid, FsckReport)>>,
+    /// Packed objects in scan order, with `verbose`.
+    checked: Mutex<Vec<(crate::ObjectKind, ObjectId)>>,
 }
 
 impl<'a> Inspector<'a> {
@@ -288,6 +289,7 @@ impl<'a> Inspector<'a> {
             gitmodules: Mutex::default(),
             commits: Mutex::default(),
             findings: Mutex::default(),
+            checked: Mutex::default(),
         }
     }
 
@@ -299,6 +301,10 @@ impl<'a> Inspector<'a> {
         }
         let mut report = FsckReport::default();
         self.inspect(id, object, None, &mut report)?;
+        if self.options.verbose {
+            // One thread scans, so these arrive in pack order.
+            hold(&self.checked).append(&mut report.checked);
+        }
         if !report.is_empty() {
             hold(&self.findings).push((id, report));
         }
@@ -311,6 +317,7 @@ impl<'a> Inspector<'a> {
         packs: &store::odb::FsckIndexes,
         report: &mut FsckReport,
     ) -> Result<(), Error> {
+        report.checked.append(&mut hold(&self.checked));
         let mut findings = Vec::new();
         for (id, found) in std::mem::take(&mut *hold(&self.findings)) {
             let mut position = None;
@@ -505,7 +512,11 @@ impl<'a> Inspector<'a> {
             }
             Ok::<_, Error>((results, store::hotpath_counters()))
         };
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(12));
+        let workers = if self.options.verbose {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(12))
+        };
         // The calling thread drains the same queue as its helpers.
         let mut results = std::thread::scope(|scope| {
             let helpers: Vec<_> = (1..workers.min(batches))
@@ -1365,6 +1376,36 @@ mod tests {
         assert_eq!(parent_name(b"refs/heads/main", 1), b"refs/heads/main^2");
         assert_eq!(parent_name(b"refs/heads/main^2", 0), b"refs/heads/main^2^");
         assert_eq!(parent_name(b"HEAD@{1700000000}", 0), b"HEAD@{1700000000}^");
+    }
+
+    /// `verbose` lists every object, but only defects need a report each.
+    #[test]
+    fn verbose_scans_keep_no_report_for_healthy_objects() -> Result<(), Error> {
+        let options = FsckOptions {
+            verbose: true,
+            ..Default::default()
+        };
+        let shallow = BTreeSet::new();
+        let scan = registry(&[])?;
+        let hash = rgit_kernel::oid::HashKind::Sha1;
+        let inspector = Inspector::new(hash, options, &shallow, false, scan);
+        let mut expected = Vec::new();
+        for (byte, kind) in [
+            (3, ObjectKind::Blob),
+            (1, ObjectKind::Blob),
+            (2, ObjectKind::Tree),
+        ] {
+            let id = Oid::from_bytes(hash, &[byte; 20])?;
+            let data = Vec::new();
+            inspector.visit_packed(id, &Object { kind, data })?;
+            expected.push((kind.into(), id.into()));
+        }
+        assert!(hold(&inspector.findings).is_empty());
+        let mut report = FsckReport::default();
+        inspector.packed_findings(&store::odb::FsckIndexes::new(), &mut report)?;
+        assert!(report.is_empty());
+        assert_eq!(report.checked, expected);
+        Ok(())
     }
 
     fn registry(ids: &[Oid]) -> Result<Registry, Error> {
