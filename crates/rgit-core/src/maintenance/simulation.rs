@@ -1,0 +1,656 @@
+//! Deterministic model and crash simulation of object retirement.
+//!
+//! Loose unlinks, pack unlinks and their directory syncs report to a journal.
+//! A power cut may keep or lose any unlink that has not been synced, so the
+//! journal is enough to rebuild every state a crash can leave behind. C Git
+//! judges each state. `RGIT_MBT_RUNS` widens the search and `RGIT_MBT_SEED`
+//! replays from one seed.
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+use super::{PruneOptions, RepackOptions, test_git as git};
+use crate::{Error, Repository, store::bitmap::LINK_BUDGET};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Ids = BTreeSet<String>;
+
+/// A directory change, with paths relative to the objects directory.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum DirOp {
+    /// Already visible, but not yet durable.
+    Unlink(Vec<u8>),
+    /// About to make every earlier unlink in the directory durable.
+    Sync(Vec<u8>),
+}
+
+std::thread_local! {
+    static JOURNAL: RefCell<Vec<DirOp>> = const { RefCell::new(Vec::new()) };
+    /// Fail the operation with this position in the journal.
+    static FAIL_AT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+pub(super) fn observe(op: DirOp) -> std::result::Result<(), Error> {
+    let position = JOURNAL.with_borrow_mut(|journal| {
+        journal.push(op);
+        journal.len() - 1
+    });
+    if FAIL_AT.get() == Some(position) {
+        return Err(Error::Injected("simulated directory failure"));
+    }
+    Ok(())
+}
+
+pub(super) mod journal {
+    use super::*;
+
+    pub(in crate::maintenance) fn take() -> Vec<DirOp> {
+        JOURNAL.take()
+    }
+
+    pub(in crate::maintenance) fn fanout_syncs() -> usize {
+        JOURNAL.with_borrow(|journal| {
+            let sync = |op: &&DirOp| matches!(op, DirOp::Sync(dir) if dir != b"pack");
+            journal.iter().filter(sync).count()
+        })
+    }
+}
+
+/// Unlinks a crash right after `journal` could still undo.
+fn pending(journal: &[DirOp]) -> BTreeMap<&[u8], Vec<&[u8]>> {
+    let mut pending = BTreeMap::<&[u8], Vec<&[u8]>>::new();
+    for op in journal {
+        match op {
+            DirOp::Unlink(path) => {
+                let dir = path.split(|&b| b == b'/').next().unwrap_or_default();
+                pending.entry(dir).or_default().push(path);
+            }
+            DirOp::Sync(dir) => {
+                pending.remove(&dir[..]);
+            }
+        }
+    }
+    pending
+}
+
+/// ADR-0003 ordering: loose removals in one shard at a time, each durable
+/// before the next shard or any pack is touched, and no sync without work.
+fn check_order(journal: &[DirOp]) {
+    for (at, op) in journal.iter().enumerate() {
+        let before = pending(&journal[..at]);
+        let shards = || before.keys().filter(|dir| **dir != b"pack");
+        match op {
+            DirOp::Unlink(path) => assert!(
+                shards().all(|dir| path.starts_with(dir)),
+                "{op:?} at {at} with unsynced {before:?}"
+            ),
+            DirOp::Sync(dir) if dir != b"pack" => {
+                assert!(before.contains_key(&dir[..]), "idle {op:?} at {at}");
+            }
+            DirOp::Sync(_) => {}
+        }
+    }
+}
+
+/// SplitMix64, so a seed is a complete reproduction.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % limit as u64) as usize
+    }
+
+    fn flip(&mut self) -> bool {
+        self.below(2) == 0
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.below(items.len())]
+    }
+}
+
+fn seeds(default: u64) -> Result<std::ops::Range<u64>> {
+    let read = |name, default| std::env::var(name).map_or(Ok(default), |value| value.parse());
+    let first = read("RGIT_MBT_SEED", 0)?;
+    Ok(first..first + read("RGIT_MBT_RUNS", default)?)
+}
+
+fn lines(out: String) -> Ids {
+    out.lines().map(str::to_owned).collect()
+}
+
+/// A bare repository and what C Git should still find in it.
+struct Model {
+    root: PathBuf,
+    sha256: bool,
+    clock: usize,
+    branches: Ids,
+    /// An unreachable packed object may have lost a loose child to prune.
+    holes: bool,
+}
+
+impl Model {
+    fn new(root: &Path, sha256: bool) -> Result<Self> {
+        let format = if sha256 { "sha256" } else { "sha1" };
+        let object_format = format!("--object-format={format}");
+        git(root, &["init", "-q", "--bare", &object_format], "")?;
+        for (key, value) in [("gc.writeCommitGraph", "false"), ("core.fsync", "none")] {
+            git(root, &["config", key, value], "")?;
+        }
+        Ok(Self {
+            root: root.into(),
+            sha256,
+            clock: 0,
+            branches: Ids::new(),
+            holes: false,
+        })
+    }
+
+    fn git(&self, args: &[&str]) -> Result<String> {
+        git(&self.root, args, "")
+    }
+
+    fn ids(&self) -> Result<Ids> {
+        let format = "--batch-check=%(objectname)";
+        Ok(lines(self.git(&[
+            "cat-file",
+            "--batch-all-objects",
+            format,
+        ])?))
+    }
+
+    fn reachable(&self) -> Result<Ids> {
+        let args = ["rev-list", "--objects", "--no-object-names", "--all"];
+        Ok(lines(self.git(&args)?))
+    }
+
+    fn loose(&self) -> Result<Ids> {
+        let mut ids = Ids::new();
+        for shard in fs::read_dir(self.root.join("objects"))? {
+            let shard = shard?;
+            let name = shard.file_name().to_string_lossy().into_owned();
+            if name.len() == 2 {
+                for file in fs::read_dir(shard.path())? {
+                    ids.insert(format!("{name}{}", file?.file_name().to_string_lossy()));
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Files in `objects/pack` with this suffix.
+    fn packs(&self, suffix: &str) -> Result<Ids> {
+        let mut names = Ids::new();
+        for file in fs::read_dir(self.root.join("objects/pack"))? {
+            let name = file?.file_name().to_string_lossy().into_owned();
+            if name.ends_with(suffix) {
+                names.insert(name);
+            }
+        }
+        Ok(names)
+    }
+
+    /// Histories with merges, tags, submodules, repeated children and tree
+    /// widths on both sides of the old sixteen-child cache cutoff.
+    fn commits(&mut self, rng: &mut Rng, count: usize, loose: bool) -> Result {
+        let mut stream = String::new();
+        // fast-import reads `^0` from disk and a bare name from the stream.
+        let mut fresh = Ids::new();
+        let tip = |branch: &str, fresh: &Ids| match fresh.contains(branch) {
+            true => branch.to_owned(),
+            false => format!("{branch}^0"),
+        };
+        for _ in 0..count {
+            self.clock += 1;
+            let now = self.clock;
+            let time = 1_700_000_000 + now;
+            let branch = format!("refs/heads/b{}", rng.below(4));
+            let others: Vec<_> = self.branches.iter().filter(|b| **b != branch).collect();
+            stream +=
+                &format!("commit {branch}\ncommitter T <t@example.org> {time} +0000\ndata 1\nx\n");
+            if self.branches.contains(&branch) {
+                if !fresh.contains(&branch) {
+                    stream += &format!("from {branch}^0\n");
+                }
+                if !others.is_empty() && rng.below(3) == 0 {
+                    let other = others[rng.below(others.len())];
+                    stream += &format!("merge {}\n", tip(other, &fresh));
+                }
+            }
+            if rng.below(6) == 0 {
+                stream += "deleteall\n";
+            } else {
+                let dir = rng.pick(&["", "d/", "d/e/", "f/"]);
+                let width = rng.pick(&[1, 2, 15, 16, 17, 40]);
+                for file in 0..width {
+                    // Few distinct bodies, so siblings often share a blob.
+                    let body = format!("{}{}\n", "line\n".repeat(20), rng.below(3 * now));
+                    let len = body.len();
+                    stream += &format!("M 100644 inline {dir}{file:02}\ndata {len}\n{body}\n");
+                }
+                if rng.below(4) == 0 {
+                    let id = "1".repeat(if self.sha256 { 64 } else { 40 });
+                    stream += &format!("M 160000 {id} {dir}module\n");
+                }
+            }
+            stream.push('\n');
+            if rng.below(4) == 0 {
+                stream += &format!(
+                    "tag t{now}\nfrom {branch}\ntagger T <t@example.org> {time} +0000\ndata 1\nx\n"
+                );
+            }
+            fresh.insert(branch.clone());
+            self.branches.insert(branch);
+        }
+        let limit = if loose { 100_000 } else { 1 };
+        let limit = format!("fastimport.unpackLimit={limit}");
+        git(
+            &self.root,
+            &["-c", &limit, "fast-import", "--quiet"],
+            &stream,
+        )?;
+        Ok(())
+    }
+
+    fn orphans(&mut self, rng: &mut Rng) -> Result {
+        for _ in 0..=rng.below(3) {
+            self.clock += 1;
+            let body = format!("orphan {}\n", self.clock);
+            git(&self.root, &["hash-object", "-w", "--stdin"], &body)?;
+        }
+        Ok(())
+    }
+
+    /// Another pack holding some of the objects a second time.
+    fn duplicate(&self, rng: &mut Rng) -> Result {
+        let some: String = self
+            .ids()?
+            .iter()
+            .filter(|_| rng.below(3) == 0)
+            .map(|id| format!("{id}\n"))
+            .collect();
+        if !some.is_empty() {
+            let args = ["pack-objects", "-q", "objects/pack/pack"];
+            git(&self.root, &args, &some)?;
+        }
+        Ok(())
+    }
+
+    /// Everything true of any healthy repository.
+    fn check(&self, expected: &Ids, reachable: &Ids) -> Result {
+        let ids = self.ids()?;
+        if ids != *expected {
+            let lost: Vec<_> = expected.difference(&ids).collect();
+            let gained: Vec<_> = ids.difference(expected).collect();
+            return Err(format!("lost {lost:?}, gained {gained:?}").into());
+        }
+        // This walk fails if any reachable object is missing or damaged.
+        if self.reachable()? != *reachable {
+            return Err("reachable objects changed".into());
+        }
+        if !self.holes {
+            self.git(&["fsck", "--strict", "--full"])?;
+        }
+        if self.root.join("objects/pack/multi-pack-index").exists() {
+            self.git(&["multi-pack-index", "verify"])?;
+        }
+        if !reachable.is_empty() {
+            let args = ["rev-list", "--objects", "--count", "--all"];
+            let plain = self.git(&args)?;
+            let mapped = self.git(&[&args[..], &["--use-bitmap-index"]].concat())?;
+            if plain != mapped {
+                return Err(format!("bitmap count {mapped} is not {plain}").into());
+            }
+        }
+        Ok(())
+    }
+
+    /// A finished command leaves neither locks nor temporary files.
+    fn check_clean(&self) -> Result {
+        let mut dirs = vec![self.root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".lock") || name.starts_with(".rgit") || name.starts_with("tmp_")
+                {
+                    return Err(format!("left {}", entry.path().display()).into());
+                }
+                if entry.file_type()?.is_dir() {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_packable(&self) -> Result<usize> {
+        let out = self.git(&["count-objects", "-v"])?;
+        let line = out.lines().find_map(|l| l.strip_prefix("prune-packable: "));
+        Ok(line.ok_or("count-objects")?.parse()?)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Command {
+    Repack(RepackOptions),
+    Geometric(RepackOptions),
+    Cruft(RepackOptions, Option<&'static str>),
+    Gc,
+    PrunePacked,
+    Prune,
+}
+
+impl Command {
+    fn random(rng: &mut Rng) -> Self {
+        let options = RepackOptions {
+            all: rng.below(4) != 0,
+            delete: rng.below(4) != 0,
+            write_midx: rng.flip(),
+            write_bitmap: rng.flip(),
+            ..Default::default()
+        };
+        let geometric = RepackOptions {
+            all: false,
+            write_midx: true,
+            ..options
+        };
+        match rng.below(10) {
+            0..=3 => Self::Repack(options),
+            4 | 5 => Self::Geometric(geometric),
+            6 => Self::Cruft(options, None),
+            7 => Self::Cruft(options, Some("now")),
+            8 => rng.pick(&[Self::Gc, Self::PrunePacked]),
+            _ => Self::Prune,
+        }
+    }
+
+    fn run(self, root: &Path) -> std::result::Result<(), Error> {
+        let repo = Repository::discover(root)?;
+        match self {
+            Self::Repack(options) => repo.repack(options),
+            Self::Geometric(options) => repo.repack_geometric(options, 2),
+            Self::Cruft(options, expire) => repo.repack_cruft(options, expire),
+            Self::Gc => repo.gc(),
+            Self::PrunePacked => repo.prune_packed(false).map(drop),
+            Self::Prune => repo.prune(PruneOptions::default()).map(drop),
+        }
+    }
+
+    /// The command removes every loose object that a pack also holds.
+    fn drops_redundant(self) -> bool {
+        match self {
+            Self::Repack(options) => options.delete && (options.all || options.write_bitmap),
+            Self::Cruft(options, None) => options.delete,
+            Self::PrunePacked => true,
+            _ => false,
+        }
+    }
+}
+
+/// Run one command, then compare the store with the model and C Git.
+fn step(model: &mut Model, command: Command) -> Result<bool> {
+    let (before, reachable, loose) = (model.ids()?, model.reachable()?, model.loose()?);
+    let kept = model.packs(".keep")?;
+    let packed = before.len() - loose.len() + model.prune_packable()?;
+    journal::take();
+    let result = command.run(&model.root);
+    let journal = journal::take();
+    check_order(&journal);
+    if !pending(&journal).is_empty() {
+        return Err(format!("unsynced at exit: {:?}", pending(&journal)).into());
+    }
+    let refused = match result {
+        Ok(()) => false,
+        Err(Error::UnsupportedCapability(_)) if journal.is_empty() => true,
+        Err(error) => return Err(error.into()),
+    };
+    let after = model.ids()?;
+    let expected = match command {
+        // Only unreachable objects may go, and prune takes only loose ones.
+        Command::Prune if !refused => {
+            model.holes |= packed > 0;
+            let doomed: Ids = loose.difference(&reachable).cloned().collect();
+            if !model.loose()?.is_disjoint(&doomed) {
+                return Err("prune left an unreachable loose object".into());
+            }
+            before
+                .iter()
+                .filter(|id| after.contains(*id) || !doomed.contains(*id))
+                .cloned()
+                .collect()
+        }
+        Command::Cruft(_, Some(_)) if !refused => {
+            model.holes = true;
+            before
+                .iter()
+                .filter(|id| after.contains(*id) || reachable.contains(*id))
+                .cloned()
+                .collect()
+        }
+        _ => before,
+    };
+    model.check(&expected, &reachable)?;
+    model.check_clean()?;
+    if !refused && command.drops_redundant() && model.prune_packable()? != 0 {
+        return Err("redundant loose objects remain".into());
+    }
+    for keep in kept {
+        let stem = keep.trim_end_matches("keep");
+        for ext in ["pack", "idx"] {
+            if !model
+                .root
+                .join(format!("objects/pack/{stem}{ext}"))
+                .exists()
+            {
+                return Err(format!("retired kept {stem}{ext}").into());
+            }
+        }
+    }
+    Ok(!refused)
+}
+
+#[test]
+fn maintenance_sequences_match_the_model_and_c_git() -> Result {
+    let mut completed = 0;
+    for seed in seeds(4)? {
+        let mut rng = Rng(seed);
+        let temp = tempfile::tempdir()?;
+        let mut model = Model::new(temp.path(), rng.below(3) == 0)?;
+        let mut trace = Vec::new();
+        model.commits(&mut rng, 6, true)?;
+        for _ in 0..8 {
+            let result = match rng.below(12) {
+                0..=2 => {
+                    let (count, loose) = (1 + rng.below(8), rng.flip());
+                    trace.push(format!("commits {count} loose={loose}"));
+                    model.commits(&mut rng, count, loose)
+                }
+                3 => {
+                    trace.push("orphans".into());
+                    model.orphans(&mut rng)
+                }
+                4 => {
+                    trace.push("duplicate pack".into());
+                    model.duplicate(&mut rng)
+                }
+                5 => {
+                    let packs: Vec<_> = model.packs(".pack")?.into_iter().collect();
+                    trace.push("keep".into());
+                    if !packs.is_empty() {
+                        let name = &packs[rng.below(packs.len())];
+                        let keep = name.replace(".pack", ".keep");
+                        fs::write(temp.path().join("objects/pack").join(keep), "")?;
+                    }
+                    Ok(())
+                }
+                6 => {
+                    if let Some(branch) = model.branches.pop_last() {
+                        trace.push(format!("delete {branch}"));
+                        model.git(&["update-ref", "-d", &branch])?;
+                    }
+                    Ok(())
+                }
+                7 if !model.holes => {
+                    let args = rng.pick(&[
+                        &["repack", "-dq"][..],
+                        &["repack", "-aq"],
+                        &["repack", "-adkq", "--write-midx", "--write-bitmap-index"],
+                    ]);
+                    trace.push(format!("git {args:?}"));
+                    model.git(args).map(drop)
+                }
+                _ => {
+                    let command = Command::random(&mut rng);
+                    let budget = rng.pick(&[0, 1, 40, 400, usize::MAX]);
+                    trace.push(format!("{command:?} link budget {budget}"));
+                    let usual = LINK_BUDGET.replace(budget);
+                    let result = step(&mut model, command);
+                    LINK_BUDGET.set(usual);
+                    result.map(|done| completed += usize::from(done))
+                }
+            };
+            result.map_err(|error| format!("seed {seed}: {error}\n{}", trace.join("\n")))?;
+        }
+    }
+    assert!(completed > 0, "every command was refused");
+    Ok(())
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            if target.exists() {
+                fs::remove_file(&target)?;
+            }
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Packs, loose copies of packed objects, loose-only and unreachable objects.
+fn crash_fixture(rng: &mut Rng, root: &Path) -> Result<Model> {
+    let mut model = Model::new(root, rng.below(3) == 0)?;
+    model.commits(rng, 3, false)?;
+    model.commits(rng, 2, true)?;
+    model.git(&["repack", "-q"])?;
+    model.commits(rng, 1, true)?;
+    model.orphans(rng)?;
+    Ok(model)
+}
+
+#[test]
+fn every_power_cut_and_directory_failure_during_retirement_recovers() -> Result {
+    let full = RepackOptions {
+        all: true,
+        delete: true,
+        write_midx: true,
+        write_bitmap: true,
+        ..Default::default()
+    };
+    let commands = [
+        Command::Repack(full),
+        Command::Geometric(RepackOptions { all: false, ..full }),
+        Command::Cruft(full, None),
+        Command::Gc,
+        Command::PrunePacked,
+        Command::Prune,
+    ];
+    let runs = seeds(1)?;
+    let cuts = if runs.end - runs.start > 1 { 12 } else { 1 };
+    for seed in runs {
+        for command in commands {
+            let mut rng = Rng(seed);
+            let temp = tempfile::tempdir()?;
+            let start = temp.path().join("start");
+            let done = temp.path().join("done");
+            fs::create_dir(&start)?;
+            let mut model = crash_fixture(&mut rng, &start)?;
+            let reachable = model.reachable()?;
+            let before = model.ids()?;
+            copy_dir(&start, &done)?;
+            journal::take();
+            command.run(&done)?;
+            let journal = journal::take();
+            check_order(&journal);
+            assert!(pending(&journal).is_empty(), "{command:?}");
+            assert!(!journal.is_empty(), "{command:?} retired nothing");
+            model.root = done.clone();
+            let finished = model.ids()?;
+            model.holes = matches!(command, Command::Prune);
+
+            for round in 0..2 * cuts {
+                let at = rng.below(journal.len());
+                let root = temp.path().join(format!("cut-{round}"));
+                copy_dir(&start, &root)?;
+                let context = if round % 2 == 0 {
+                    // Publication is synced before the first unlink, so both
+                    // generations exist, less what this crash made permanent.
+                    copy_dir(&done.join("objects"), &root.join("objects"))?;
+                    let undecided = pending(&journal[..=at]);
+                    let mut survived = Vec::new();
+                    for op in &journal[..=at] {
+                        let DirOp::Unlink(path) = op else { continue };
+                        let open = undecided.values().flatten().any(|other| other == path);
+                        let path = std::str::from_utf8(path)?;
+                        if open && rng.flip() {
+                            survived.push(path);
+                        } else {
+                            fs::remove_file(root.join("objects").join(path))?;
+                        }
+                    }
+                    format!("power cut after {at}, still present {survived:?}")
+                } else {
+                    FAIL_AT.set(Some(at));
+                    let result = command.run(&root);
+                    FAIL_AT.set(None);
+                    let seen = journal::take();
+                    check_order(&seen);
+                    assert!(
+                        matches!(result, Err(Error::Injected(_))),
+                        "{command:?} ignored {:?}",
+                        journal[at]
+                    );
+                    if matches!(&journal[at], DirOp::Unlink(path) if !path.starts_with(b"pack/")) {
+                        assert!(pending(&seen).is_empty(), "{command:?} left {seen:?}");
+                    }
+                    format!("failure at {at}")
+                };
+                let context = format!("seed {seed}, {command:?}, {context}: {:?}", journal[at]);
+                model.root = root.clone();
+                let surviving = model.ids()?;
+                assert!(surviving.is_superset(&finished), "{context}");
+                assert!(surviving.is_subset(&before), "{context}");
+                model
+                    .check(&surviving, &reachable)
+                    .map_err(|error| format!("{context}: {error}"))?;
+                command
+                    .run(&root)
+                    .map_err(|error| format!("{context}, rerun: {error}"))?;
+                journal::take();
+                model
+                    .check(&finished, &reachable)
+                    .and_then(|()| model.check_clean())
+                    .map_err(|error| format!("{context}, rerun: {error}"))?;
+                if command.drops_redundant() {
+                    assert_eq!(model.prune_packable()?, 0, "{context}");
+                }
+                fs::remove_dir_all(&root)?;
+            }
+        }
+    }
+    Ok(())
+}

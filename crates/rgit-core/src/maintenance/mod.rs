@@ -9,6 +9,8 @@ mod pack_refs;
 mod prune;
 mod repack;
 mod run;
+#[cfg(test)]
+mod simulation;
 
 pub use clean::{CleanMode, CleanOptions};
 pub use commit_graph::{CommitGraphOptions, CommitGraphOutcome, SplitStrategy};
@@ -521,6 +523,43 @@ fn publish(
     // C Git writes commit-graph files read-only; Windows needs the explicit
     // replacement flag to rename over them.
     lock.publish_replacing_readonly()
+}
+
+#[cfg(test)]
+pub(crate) use test_support::git as test_git;
+
+/// Independent fixtures and oracles for unit tests.
+#[cfg(test)]
+mod test_support {
+    pub(crate) fn git(
+        root: &std::path::Path,
+        args: &[&str],
+        input: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        use std::{io::Write, process::Stdio};
+        let mut child = std::process::Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().ok_or("git stdin")?;
+        let input = input.to_owned();
+        // Write from another thread so a full output pipe cannot block both sides.
+        let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+        let output = child.wait_with_output()?;
+        let written = writer.join().map_err(|_| "git input writer")?;
+        if !output.status.success() {
+            return Err(
+                format!("git {args:?}: {}", String::from_utf8_lossy(&output.stderr)).into(),
+            );
+        }
+        written?;
+        Ok(String::from_utf8(output.stdout)?)
+    }
 }
 
 #[cfg(test)]

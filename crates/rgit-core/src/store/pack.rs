@@ -874,7 +874,17 @@ impl Index {
         (0..self.by_offset.len()).map(|order| self.entry_at(order))
     }
 
+    /// Rows `range` of the physical order. Skipping an iterator over the
+    /// whole index would decode every earlier row once per batch.
+    pub(super) fn entries_in(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> impl ExactSizeIterator<Item = Result<Entry, Error>> + '_ {
+        range.map(|order| self.entry_at(order))
+    }
+
     pub(super) fn entry_at(&self, order: usize) -> Result<Entry, Error> {
+        super::odb::bump_pack_index_row();
         let row = self.by_offset[order] as usize;
         let offset = self.offsets[row];
         let width = self.kind.byte_len();
