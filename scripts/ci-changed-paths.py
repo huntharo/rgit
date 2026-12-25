@@ -547,9 +547,11 @@ def self_test():
         ("pull_request", False, [".github/workflows/ci.yml"], ("full", "full", "full", [])),
         ("pull_request", False, ["scripts/run-ci-shard.py"], ("full", "full", "full", [])),
         ("pull_request", False, ["crates/rgit-core/src/fsx/mod.rs"], ("full", "full", "full", [])),
-        # macOS-only FFI crate PR runs full macOS, targeted Linux, skips Windows.
+        # macOS-only FFI crate or APFS test PR runs full macOS, targeted Linux, skips Windows.
         ("pull_request", False, ["crates/rgit-fs-macos/src/clone.rs", "docs/ci.md"],
          ("targeted", "full", "skip", [])),
+        ("pull_request", False, ["crates/rgit-cli/tests/apfs_generation_cache.rs"],
+         ("targeted", "full", "skip", ["apfs_generation_cache"])),
         # Mixed macOS + core change escalates macOS to full, keeps Linux full & Windows native.
         ("pull_request", False, ["crates/rgit-fs-macos/src/clone.rs", "crates/rgit-core/src/diff.rs"],
          ("full", "full", "native", [])),

@@ -76,17 +76,25 @@ pub fn can_run_in_process(command: &Command) -> bool {
         let Some(key_str) = key.to_str() else {
             continue;
         };
-        if value.is_some()
-            && matches!(
-                key_str,
-                "RGIT_FAILPOINT"
-                    | "RGIT_FAILPOINT_READY"
-                    | "RGIT_FAILPOINT_RELEASE"
-                    | "GIT_EXTERNAL_DIFF"
-                    | "GIT_PAGER"
-                    | "GIT_SSH"
-                    | "GIT_SSH_COMMAND"
-            )
+        let Some(val) = value else {
+            continue;
+        };
+        if matches!(
+            key_str,
+            "RGIT_FAILPOINT"
+                | "RGIT_FAILPOINT_READY"
+                | "RGIT_FAILPOINT_RELEASE"
+                | "GIT_EXTERNAL_DIFF"
+                | "GIT_PAGER"
+                | "GIT_SSH"
+                | "GIT_SSH_COMMAND"
+        ) {
+            return false;
+        }
+        if matches!(
+            key_str,
+            "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR" | "EDITOR" | "VISUAL"
+        ) && !matches!(val.to_str(), Some("" | ":" | "true"))
         {
             return false;
         }
@@ -154,6 +162,7 @@ pub fn can_run_in_process(command: &Command) -> bool {
                 | "-x"
                 | "--edit"
                 | "-e"
+                | "--edit-todo"
                 | "--interactive"
                 | "-i"
                 | "--gpg-sign"
@@ -226,20 +235,20 @@ pub fn can_run_in_process(command: &Command) -> bool {
     }
     if let Some(pos) = args.iter().position(|arg| *arg == Some("tag")) {
         let sub_args = &args[pos + 1..];
-        let needs_tag_msg = sub_args.iter().any(|arg| {
+        if sub_args.iter().any(|arg| {
             arg.is_some_and(|s| {
                 matches!(
                     s,
-                    "-a" | "--annotate"
-                        | "-s"
-                        | "--sign"
-                        | "-u"
-                        | "--local-user"
-                        | "-v"
-                        | "--verify"
-                )
+                    "-s" | "--sign" | "-u" | "--local-user" | "-v" | "--verify"
+                ) || s.starts_with("-u")
+                    || s.starts_with("--local-user=")
             })
-        });
+        }) {
+            return false;
+        }
+        let needs_tag_msg = sub_args
+            .iter()
+            .any(|arg| arg.is_some_and(|s| matches!(s, "-a" | "--annotate")));
         let has_tag_msg = sub_args.iter().any(|arg| {
             arg.is_some_and(|s| {
                 matches!(s, "-m" | "--message" | "-F" | "--file")
@@ -253,7 +262,60 @@ pub fn can_run_in_process(command: &Command) -> bool {
             return false;
         }
     }
+    if repo_config_may_launch_external(command) {
+        return false;
+    }
     true
+}
+
+fn repo_config_may_launch_external(command: &Command) -> bool {
+    let mut dir = command
+        .get_current_dir()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| Path::new(".").to_path_buf());
+    let mut iter = command.get_args();
+    while let Some(arg) = iter.next() {
+        if arg == "-C" {
+            if let Some(next) = iter.next() {
+                let next_path = Path::new(next);
+                dir = if next_path.is_absolute() {
+                    next_path.to_path_buf()
+                } else {
+                    dir.join(next_path)
+                };
+            }
+        } else if !arg.to_str().is_some_and(|s| s.starts_with('-')) {
+            break;
+        }
+    }
+    let mut probe = dir.as_path();
+    for _ in 0..8 {
+        let candidates = [probe.join(".git/config"), probe.join("config")];
+        for candidate in candidates {
+            if let Ok(bytes) = fs::read(&candidate) {
+                let lower = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                if lower.contains("gpgsign")
+                    || lower.contains("[gpg")
+                    || lower.contains("[filter ")
+                    || lower.contains("[credential")
+                    || lower.contains("[difftool")
+                    || lower.contains("[mergetool")
+                    || lower.contains("external =")
+                    || lower.contains("sshcommand")
+                    || lower.contains("editor =")
+                    || lower.contains("pager =")
+                {
+                    return true;
+                }
+                return false;
+            }
+        }
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        probe = parent;
+    }
+    false
 }
 
 /// Run `command` in process when [`can_run_in_process`] holds, otherwise spawn

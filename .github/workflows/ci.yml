@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   # Daily scheduled run exercises the full cross-platform matrices on `main`.
   schedule:
     - cron: '23 9 * * *'

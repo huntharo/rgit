@@ -149,9 +149,6 @@ pub fn run(command: &mut Command) -> Result<Output> {
 }
 
 pub fn run_within(command: &mut Command, deadline: Duration) -> Result<Output> {
-    if crate::support::can_run_in_process(command) {
-        return crate::support::in_process(command, &[]);
-    }
     finish(spawn_piped(command)?, deadline)
 }
 

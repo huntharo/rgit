@@ -17,7 +17,10 @@ ROOT = Path(__file__).resolve().parents[1]
 CARGO = ["cargo", "+1.100.1"]
 CLI_SUITE = [*CARGO, "test", "-p", "rgit-cli", "--test", "cli_suite", "--locked", "--"]
 CLI_EXACT = [*CLI_SUITE, "--exact", "--nocapture"]
-CORE_SUITE = [*CARGO, "test", "-p", "rgit-core", "--test", "core_suite", "--locked", "--"]
+# Use `--workspace` for `core_suite` so `rgit-cli`'s dev-dependency on
+# `rgit-core/failpoints` stays unified across all commands and avoids rebuilding
+# `rgit-core` without `failpoints`.
+CORE_SUITE = [*CARGO, "test", "--workspace", "--test", "core_suite", "--locked", "--"]
 CORE_EXACT = [*CORE_SUITE, "--exact", "--nocapture"]
 # Leave headroom for Cargo replacing its prefix with the path to the test binary
 # (safe within the 8192 UTF-16 code unit Windows command-line limit).
@@ -305,6 +308,37 @@ def select_native_cli_tests(runnable, platform, extra_modules=()):
     return selected
 
 
+def is_platform_gated_cli_module(module, platform, root=ROOT):
+    """Return True when `module` is conditionally compiled out on `platform`."""
+    tests_dir = root / "crates" / "rgit-cli" / "tests"
+    suite_rs = tests_dir / "cli_suite.rs"
+    if suite_rs.is_file():
+        lines = suite_rs.read_text(encoding="utf-8").splitlines()
+        for idx, line in enumerate(lines):
+            if line.strip() == f"mod {module};" and idx > 0:
+                prev = lines[idx - 1].strip()
+                if prev == "#[cfg(unix)]" and platform == "windows":
+                    return True
+                if prev == '#[cfg(target_os = "macos")]' and platform != "macos":
+                    return True
+                if prev == "#[cfg(windows)]" and platform != "windows":
+                    return True
+    for candidate in (
+        tests_dir / f"{module}.rs",
+        tests_dir / "cli_suite" / f"{module}.rs",
+        tests_dir / module / "mod.rs",
+    ):
+        if candidate.is_file():
+            head = candidate.read_text(encoding="utf-8")[:512]
+            if '#![cfg(target_os = "macos")]' in head and platform != "macos":
+                return True
+            if "#![cfg(windows)]" in head and platform != "windows":
+                return True
+            if "#![cfg(unix)]" in head and platform == "windows":
+                return True
+    return False
+
+
 def select_targeted_cli_tests(runnable, extra_modules):
     extras = set(extra_modules)
     if not extras:
@@ -403,8 +437,10 @@ def run(k, n, dry_run, scope="full", platform=None, extra_modules=()):
             f"({len(ignored_cli)} ignored, extra={list(extra)})",
             flush=True,
         )
+        # Cargo forbids combining `--doc` with `--lib`/`--bins`.
         commands = [
-            [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--lib", "--bins", "--doc", "--", "--nocapture"],
+            [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--lib", "--bins", "--", "--nocapture"],
+            [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--doc", "--", "--nocapture"],
         ]
         if platform == "windows":
             runnable_core, ignored_core = list_runnable(CORE_SUITE, env=env)
@@ -426,20 +462,32 @@ def run(k, n, dry_run, scope="full", platform=None, extra_modules=()):
 
     if scope == "targeted":
         commands = [
-            [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--lib", "--bins", "--doc", "--", "--nocapture"],
+            [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--lib", "--bins", "--", "--nocapture"],
+            [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--doc", "--", "--nocapture"],
             [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--test", "core_suite", "--", "--nocapture"],
         ]
         if extra:
             runnable_cli, ignored_cli = list_runnable(CLI_SUITE, env=env)
             selected_cli = select_targeted_cli_tests(runnable_cli, extra)
             if not selected_cli:
-                raise ValueError(f"targeted CLI selection for {extra!r} matched 0 tests")
-            print(
-                f"Targeted {platform} scope: {len(selected_cli)} of {len(runnable_cli)} CLI tests "
-                f"({len(ignored_cli)} ignored, modules={list(extra)})",
-                flush=True,
-            )
-            commands.extend([*CLI_EXACT, *chunk] for chunk in chunks(selected_cli, prefix=CLI_EXACT))
+                unmatched_non_gated = [
+                    mod for mod in extra if not is_platform_gated_cli_module(mod, platform)
+                ]
+                if unmatched_non_gated:
+                    raise ValueError(
+                        f"targeted CLI selection for {unmatched_non_gated!r} matched 0 tests on {platform}"
+                    )
+                print(
+                    f"Targeted {platform} scope: skipping platform-gated CLI module(s) {list(extra)}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"Targeted {platform} scope: {len(selected_cli)} of {len(runnable_cli)} CLI tests "
+                    f"({len(ignored_cli)} ignored, modules={list(extra)})",
+                    flush=True,
+                )
+                commands.extend([*CLI_EXACT, *chunk] for chunk in chunks(selected_cli, prefix=CLI_EXACT))
         else:
             print(f"Targeted {platform} scope: lib/bins/doc + core_suite (0 CLI modules requested)", flush=True)
         return execute_commands(commands, dry_run, env)
@@ -562,31 +610,54 @@ class ShardTests(unittest.TestCase):
         core_list = "fsx_windows_lock::one: test\nadd_write_perf::two: test\n"
         execute.return_value.returncode = 0
 
-        # macOS native runs lib/bins/doc, full core_suite, and macOS native CLI subset.
+        # macOS native runs lib/bins, doc, full core_suite, and macOS native CLI subset.
         discover.side_effect = [cli_list, ""]
         self.assertEqual(run(1, 1, False, scope="native", platform="macos"), 0)
         mac_cmds = [call.args[0] for call in execute.call_args_list]
-        self.assertEqual(len(mac_cmds), 3)
+        self.assertEqual(len(mac_cmds), 4)
         self.assertIn("--lib", mac_cmds[0])
-        self.assertIn("core_suite", mac_cmds[1])
-        self.assertEqual(mac_cmds[2][len(CLI_EXACT):], ["apfs_generation_cache::one", "fs_hardening::two"])
+        self.assertNotIn("--doc", mac_cmds[0])
+        self.assertIn("--doc", mac_cmds[1])
+        self.assertNotIn("--lib", mac_cmds[1])
+        self.assertIn("core_suite", mac_cmds[2])
+        self.assertEqual(mac_cmds[3][len(CLI_EXACT):], ["apfs_generation_cache::one", "fs_hardening::two"])
 
-        # Windows native skips *_perf core_suite modules and runs Windows native CLI subset.
+        # Windows native keeps --workspace feature unification on core_suite,
+        # skips *_perf core_suite modules, and never mixes --doc with --lib/--bins.
         execute.reset_mock()
         discover.side_effect = [cli_list, "", core_list, ""]
         self.assertEqual(run(1, 1, False, scope="native", platform="windows", extra_modules=["diff"]), 0)
         win_cmds = [call.args[0] for call in execute.call_args_list]
-        self.assertEqual(len(win_cmds), 3)
-        self.assertEqual(win_cmds[1][len(CORE_EXACT):], ["fsx_windows_lock::one"])
-        self.assertEqual(win_cmds[2][len(CLI_EXACT):], ["diff::three", "fs_hardening::two"])
+        self.assertEqual(len(win_cmds), 4)
+        for cmd in win_cmds:
+            self.assertFalse("--doc" in cmd and ("--lib" in cmd or "--bins" in cmd))
+        self.assertIn("--workspace", win_cmds[2])
+        self.assertEqual(win_cmds[2][len(CORE_EXACT):], ["fsx_windows_lock::one"])
+        self.assertEqual(win_cmds[3][len(CLI_EXACT):], ["diff::three", "fs_hardening::two"])
 
-        # Targeted Linux runs lib/bins/doc, core_suite, and only the requested CLI module.
+        # Targeted Linux runs lib/bins, doc, core_suite, and only the requested CLI module.
         execute.reset_mock()
         discover.side_effect = [cli_list, ""]
         self.assertEqual(run(1, 1, False, scope="targeted", platform="linux", extra_modules=["diff"]), 0)
         lin_cmds = [call.args[0] for call in execute.call_args_list]
-        self.assertEqual(len(lin_cmds), 3)
-        self.assertEqual(lin_cmds[2][len(CLI_EXACT):], ["diff::three"])
+        self.assertEqual(len(lin_cmds), 4)
+        for cmd in lin_cmds:
+            self.assertFalse("--doc" in cmd and ("--lib" in cmd or "--bins" in cmd))
+        self.assertEqual(lin_cmds[3][len(CLI_EXACT):], ["diff::three"])
+
+        # Targeted Linux tolerates a macOS-only cfg-gated module (apfs_generation_cache)
+        # while still raising ValueError for an unknown/non-gated module.
+        execute.reset_mock()
+        discover.side_effect = ["diff::three: test\n", ""]
+        self.assertEqual(
+            run(1, 1, False, scope="targeted", platform="linux", extra_modules=["apfs_generation_cache"]),
+            0,
+        )
+        self.assertEqual(len(execute.call_args_list), 3)
+
+        discover.side_effect = ["diff::three: test\n", ""]
+        with self.assertRaises(ValueError):
+            run(1, 1, False, scope="targeted", platform="linux", extra_modules=["nonexistent_module"])
 
     def test_local_cpu_budget_resolution(self):
         now_ms = 1_700_000_000_000

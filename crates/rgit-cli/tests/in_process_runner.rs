@@ -173,3 +173,40 @@ fn shell_alias_cannot_launch_from_a_captured_request() -> Result {
     assert!(!root.path().join("marker").exists());
     Ok(())
 }
+
+#[test]
+fn can_run_in_process_rejects_signing_editors_and_repo_launchers() -> Result {
+    use crate::support::can_run_in_process;
+
+    let root = fixture("sha1")?;
+    // Plain local commands are eligible.
+    assert!(can_run_in_process(&command(root.path(), &["status"])));
+    assert!(can_run_in_process(&command(
+        root.path(),
+        &["tag", "-a", "-m", "unsigned", "v2"]
+    )));
+    // Signed/verified tags and rebase --edit-todo always require a subprocess.
+    for args in [
+        &["tag", "-s", "-m", "signed", "v-s"][..],
+        &["tag", "-u", "test-id", "-m", "signed", "v-u"],
+        &["tag", "-v", "v1"],
+        &["rebase", "--edit-todo"],
+        &["-C", ".", "commit", "-q"],
+    ] {
+        assert!(
+            !can_run_in_process(&command(root.path(), args)),
+            "expected subprocess for {args:?}"
+        );
+    }
+    // Custom editor scripts require a subprocess.
+    let mut seq = command(root.path(), &["rebase", "main"]);
+    seq.env("GIT_SEQUENCE_EDITOR", "/tmp/custom-editor.sh");
+    assert!(!can_run_in_process(&seq));
+    // Repo-configured signing disables in-process dispatch for local commands.
+    git(root.path(), &["config", "commit.gpgSign", "true"])?;
+    assert!(!can_run_in_process(&command(
+        root.path(),
+        &["commit", "--allow-empty", "-m", "signed"]
+    )));
+    Ok(())
+}

@@ -72,9 +72,10 @@ and are never cancelled or replaced.
       (`Cargo.toml`, `Cargo.lock`, `rust-toolchain*`, `.cargo/**`,
       `.github/workflows/ci.yml`, `scripts/ci-changed-paths.py`,
       `scripts/run-ci-shard.py`, `crates/rgit-core/src/fsx/mod.rs`,
-      `crates/rgit-core/src/fsx/portable.rs`), the `ci:full` PR label,
-      `workflow_dispatch`, and the daily scheduled run (09:23 UTC) run full
-      Linux, 2-shard full macOS, and 4-shard balanced full Windows.
+      `crates/rgit-core/src/fsx/portable.rs`), applying the `ci:full` PR label
+      (which triggers a `labeled` pull-request run), `workflow_dispatch`, and
+      the daily scheduled run (09:23 UTC) run full Linux, 2-shard full macOS,
+      and 4-shard balanced full Windows.
   - `anneal`: `Verify kernel MIR (Profile v2)` classifies pull requests only.
     - full (every root, all mutants): `formal/anneal/`, `.cargo/`,
       `.github/workflows/anneal.yml`, the workspace `Cargo.toml` or
