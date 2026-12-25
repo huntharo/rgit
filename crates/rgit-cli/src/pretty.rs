@@ -1412,7 +1412,19 @@ pub(crate) fn diff_stat(
         if stat.unchanged_binary {
             writeln!(out, " {:>num_width$}", "Bin")?;
         } else if let Some((old, new)) = stat.binary_sizes {
-            writeln!(out, " {:>num_width$} {old} -> {new} bytes", "Bin")?;
+            write!(out, " {:>num_width$} ", "Bin")?;
+            terminal::paint(
+                out,
+                color.then_some(b"\x1b[31m"),
+                old.to_string().as_bytes(),
+            )?;
+            out.write_all(b" -> ")?;
+            terminal::paint(
+                out,
+                color.then_some(b"\x1b[32m"),
+                new.to_string().as_bytes(),
+            )?;
+            out.write_all(b" bytes\n")?;
         } else {
             let count = stat.insertions + stat.deletions;
             write!(out, " {count:>num_width$}")?;
@@ -1426,7 +1438,14 @@ pub(crate) fn diff_stat(
                 } else {
                     (smaller, larger)
                 };
-                write!(out, " {}{}", "+".repeat(plus), "-".repeat(minus))?;
+                out.write_all(b" ")?;
+                let runs: [(&str, usize, &[u8]); 2] =
+                    [("+", plus, b"\x1b[32m"), ("-", minus, b"\x1b[31m")];
+                for (sign, run, style) in runs {
+                    if run != 0 {
+                        terminal::paint(out, color.then_some(style), sign.repeat(run).as_bytes())?;
+                    }
+                }
             }
             out.write_all(b"\n")?;
         }

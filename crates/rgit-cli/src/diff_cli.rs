@@ -324,9 +324,11 @@ impl DiffArgs {
             || self.summaries.shortstat
             || self.summaries.summary
             || dirstat.is_some();
-        // Statistics replace the patch unless -p asks for both.
-        let also_patch =
-            summaries && self.summaries.patch && !self.output.quiet && !self.output.check;
+        // Statistics and raw rows replace the patch unless -p asks for both.
+        let also_patch = (summaries || self.output.raw)
+            && self.summaries.patch
+            && !self.output.quiet
+            && !self.output.check;
         let style = if self.output.quiet || self.output.check {
             HistoryDiff::None
         } else if summaries {
@@ -441,7 +443,7 @@ impl DiffArgs {
                         .transpose()?
                 },
                 auto_abbrev: self.output.abbrev.is_none() && !self.selection.no_index,
-                abbreviation: if self.output.full_index || self.content.binary {
+                abbreviation: if self.output.full_index {
                     None
                 } else {
                     Some(self.output.abbrev.unwrap_or(7))
@@ -850,17 +852,19 @@ impl DiffArgs {
             crate::line_ending_warning(path, reason);
         }
         if !self.output.quiet {
-            let color = (!report.diff.patch.is_empty()
-                || patch_report
-                    .as_ref()
-                    .is_some_and(|p| !p.diff.patch.is_empty()))
-                && !self.output.nul
+            // Statistics are colored whether or not a patch follows.
+            let enabled = !self.output.nul
+                && word_diff.is_none()
                 && self
                     .output
                     .color
                     .mode_from_settings(b"diff", &settings)?
                     .enabled();
-            let color = color && word_diff.is_none();
+            let color = enabled
+                && (!report.diff.patch.is_empty()
+                    || patch_report
+                        .as_ref()
+                        .is_some_and(|p| !p.diff.patch.is_empty()));
             let moved = PatchColor {
                 mode: if color { moved } else { ColorMoved::No },
                 ws: moved_ws,
@@ -868,7 +872,7 @@ impl DiffArgs {
                 rules,
                 palette,
             };
-            self.print(&report, hash, repo.as_ref(), out, color, &moved)?;
+            self.print(&report, hash, repo.as_ref(), out, enabled, &moved)?;
             let patch = match &patch_report {
                 Some(patch) => Some(patch.diff.patch.as_slice()),
                 None if !summaries && report.diff.stats.is_empty() => {
@@ -883,7 +887,7 @@ impl DiffArgs {
                 write_summary(out, &report.raw)?;
             }
             if let Some(patch) = patch.filter(|patch| !patch.is_empty()) {
-                if summaries {
+                if summaries || self.output.raw {
                     out.write_all(b"\n")?;
                 }
                 match word_diff {
@@ -1517,7 +1521,7 @@ fn colored_patch(out: &mut impl Write, patch: &[u8], moved: &PatchColor) -> Resu
                 out.write_all(&content[text.len()..])?;
             } else {
                 paint(out, &[prefix])?;
-                checked_line(out, body, &moved.rules, &paint)?;
+                checked_line(out, body, &moved.rules, color)?;
             }
         }
         out.write_all(&line[content.len()..])?;
@@ -1532,8 +1536,13 @@ fn checked_line(
     out: &mut dyn Write,
     body: &[u8],
     rules: &WhitespaceRules,
-    paint: &dyn Fn(&mut dyn Write, &[u8]) -> io::Result<()>,
+    color: &[u8],
 ) -> io::Result<()> {
+    let paint = |out: &mut dyn Write, text: &[u8]| -> io::Result<()> {
+        out.write_all(color)?;
+        out.write_all(text)?;
+        out.write_all(b"\x1b[m")
+    };
     let error = |out: &mut dyn Write, text: &[u8]| -> io::Result<()> {
         out.write_all(b"\x1b[41m")?;
         out.write_all(text)?;

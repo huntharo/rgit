@@ -1218,6 +1218,37 @@ fn bytes(lines: &[String], ending: &str, final_newline: bool) -> Vec<u8> {
     out
 }
 
+/// Commit the old and then the new version of every file to `main`.
+fn two_commits(root: &Path, sides: &[(String, Option<Version>, Option<Version>)]) -> Result {
+    let mut stream = Vec::new();
+    for (side, message) in ["old", "new"].into_iter().enumerate() {
+        write!(
+            stream,
+            "commit refs/heads/main\ncommitter Test <test@example.invalid> {} +0000\ndata 3\n{message}\ndeleteall\n",
+            1_767_300_000 + side
+        )?;
+        for (name, before, after) in sides {
+            if let Some((mode, data)) = if side == 0 { before } else { after } {
+                // C-style quoting covers every generated name.
+                let quoted = name
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\t', "\\t");
+                write!(
+                    stream,
+                    "M {mode} inline \"{quoted}\"\ndata {}\n",
+                    data.len()
+                )?;
+                stream.extend_from_slice(data);
+                stream.push(b'\n');
+            }
+        }
+        stream.push(b'\n');
+    }
+    import(root, &stream)?;
+    Ok(())
+}
+
 /// Two trees that differ by every kind of change a tree diff reports.
 fn diff_scenario(hash: &str, seed: u64) -> Result {
     let mut rng = SplitMix64(seed ^ 0x5050_0004_d1ff_0005);
@@ -1296,32 +1327,7 @@ fn diff_scenario(hash: &str, seed: u64) -> Result {
     ));
     sides.push(("copied.c".into(), None, Some(("100644", exact))));
 
-    let mut stream = Vec::new();
-    for (side, message) in ["old", "new"].into_iter().enumerate() {
-        write!(
-            stream,
-            "commit refs/heads/main\ncommitter Test <test@example.invalid> {} +0000\ndata 3\n{message}\ndeleteall\n",
-            1_767_300_000 + side
-        )?;
-        for (name, before, after) in &sides {
-            if let Some((mode, data)) = if side == 0 { before } else { after } {
-                // C-style quoting covers every generated name.
-                let quoted = name
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-                    .replace('\t', "\\t");
-                write!(
-                    stream,
-                    "M {mode} inline \"{quoted}\"\ndata {}\n",
-                    data.len()
-                )?;
-                stream.extend_from_slice(data);
-                stream.push(b'\n');
-            }
-        }
-        stream.push(b'\n');
-    }
-    import(root, &stream)?;
+    two_commits(root, &sides)?;
     for options in [
         &[][..],
         &["--stat"],
@@ -1470,6 +1476,85 @@ fn colored_whitespace_marks_match_git() -> Result {
                     out.stdout.escape_ascii()
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+/// Colored headers and statistics, the IDs of a binary patch, and a patch
+/// printed after raw rows, over one change of every kind.
+#[test]
+fn headers_statistics_and_combined_formats_match_git() -> Result {
+    let numbered = |range: std::ops::Range<usize>, tail: &str| -> Vec<u8> {
+        let mut text: String = range.map(|line| format!("line {line}\n")).collect();
+        text.push_str(tail);
+        text.into_bytes()
+    };
+    let file = |data: Vec<u8>| Some(("100644", data));
+    let sides: Vec<(String, Option<Version>, Option<Version>)> = vec![
+        ("added.txt".into(), None, file(b"new\n".to_vec())),
+        ("gone.txt".into(), file(b"old\n".to_vec()), None),
+        (
+            "data.bin".into(),
+            file(b"\0one".to_vec()),
+            file(b"\0three".to_vec()),
+        ),
+        (
+            "tool.sh".into(),
+            file(numbered(200..230, "")),
+            Some(("100755", numbered(200..230, ""))),
+        ),
+        ("from.txt".into(), file(numbered(1..40, "")), None),
+        ("to.txt".into(), None, file(numbered(1..40, "extra\n"))),
+        (
+            "keep.txt".into(),
+            file(numbered(100..140, "")),
+            file(numbered(100..140, "")),
+        ),
+        ("copy.txt".into(), None, file(numbered(100..140, "more\n"))),
+        (
+            "rewritten.txt".into(),
+            file(numbered(300..340, "")),
+            file(numbered(900..960, "")),
+        ),
+        (
+            "edited.txt".into(),
+            file(numbered(500..520, "")),
+            file(numbered(503..525, "")),
+        ),
+        ("link".into(), None, Some(("120000", b"keep.txt".to_vec()))),
+    ];
+    for hash in ["sha1", "sha256"] {
+        let dir = init(hash)?;
+        let root = dir.path();
+        two_commits(root, &sides)?;
+        for options in [
+            &["--color=always"][..],
+            &["--color=always", "-M", "-C", "--find-copies-harder"],
+            &["--color=always", "-B", "-M"],
+            &["--color=always", "--stat"],
+            &["--color=always", "--stat", "-p"],
+            &["--color=always", "--stat", "--summary"],
+            &["--color=always", "--stat=40", "-M"],
+            &["--color=always", "--binary"],
+            &["--binary"],
+            &["--binary", "-M"],
+            &["--binary", "--abbrev=12"],
+            &["--binary", "--full-index"],
+            &["-p", "--raw"],
+            &["-u", "--raw", "-M"],
+            &["--raw", "--stat", "-p"],
+            &["--raw", "-p", "--abbrev=9"],
+        ] {
+            let args = [&["diff"][..], options, &["main~1", "main"]].concat();
+            let expected = git_command(root).args(&args).output()?;
+            let out = rgit(root, &args)?;
+            assert!(
+                out.status.code() == expected.status.code() && out.stdout == expected.stdout,
+                "{hash} {args:?}\n--- git\n{}\n--- rgit\n{}",
+                expected.stdout.escape_ascii(),
+                out.stdout.escape_ascii()
+            );
         }
     }
     Ok(())

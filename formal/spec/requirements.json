@@ -10072,6 +10072,12 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/diff_alignment_parity.rs::costly_searches_align_like_git"
+    },
+    "REQ-PARITY-966": {
+      "statement": "Colored extended headers, colored statistics, the object IDs of text and binary patches under --binary, and a patch printed after raw rows match C Git byte for byte over additions, deletions, mode changes, renames, copies, rewrites, binary files and symbolic links.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::headers_statistics_and_combined_formats_match_git"
     }
   }
 }

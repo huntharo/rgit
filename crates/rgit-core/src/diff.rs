@@ -3468,26 +3468,38 @@ fn render_pair(
     if old_id == new_id && !dirty_gitlink {
         return Ok(());
     }
+    let old_data = old.map_or(&[][..], |version| version.data.as_slice());
+    let new_data = new.map_or(&[][..], |version| version.data.as_slice());
+    let binary = match text {
+        PatchText::Default(Some(binary)) => binary,
+        PatchText::Aligned(..) => false,
+        PatchText::Default(None) | PatchText::Traced(_) => options.is_binary(old_data, new_data),
+    };
     if old_id != new_id {
-        if let Some(ids) = abbreviations {
-            writeln_index(
+        // A binary patch names its blobs in full so that it can be applied.
+        let full = binary && options.binary;
+        match abbreviations {
+            Some(ids) if !full => writeln_index(
                 output,
                 &ids.diff_id(old_id)?,
                 &ids.diff_id(new_id)?,
                 old,
                 new,
-            )?;
-        } else {
-            let (old_id, new_id) = (old_id.to_string(), new_id.to_string());
-            let len = options
-                .abbreviation
-                .unwrap_or(old_id.len())
-                .clamp(4, old_id.len());
-            writeln_index(output, &old_id[..len], &new_id[..len], old, new)?;
+            )?,
+            _ => {
+                let (old_id, new_id) = (old_id.to_string(), new_id.to_string());
+                let len = if full {
+                    old_id.len()
+                } else {
+                    options
+                        .abbreviation
+                        .unwrap_or(old_id.len())
+                        .clamp(4, old_id.len())
+                };
+                writeln_index(output, &old_id[..len], &new_id[..len], old, new)?;
+            }
         }
     }
-    let old_data = old.map_or(&[][..], |version| version.data.as_slice());
-    let new_data = new.map_or(&[][..], |version| version.data.as_slice());
     if old_data == new_data || matches!(text, PatchText::Aligned(changes, _) if changes.is_empty())
     {
         return Ok(());
@@ -3501,11 +3513,6 @@ fn render_pair(
         b.as_slice()
     } else {
         b"/dev/null"
-    };
-    let binary = match text {
-        PatchText::Default(Some(binary)) => binary,
-        PatchText::Aligned(..) => false,
-        PatchText::Default(None) | PatchText::Traced(_) => options.is_binary(old_data, new_data),
     };
     if binary {
         if options.binary {

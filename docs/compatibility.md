@@ -4001,7 +4001,18 @@ On the selected lines, colored `diff` output marks the errors that
 `core.whitespace` enables and leaves the tabs of an indent uncolored, byte
 for byte as Git 2.56 (PWR-917). The `whitespace` attribute does not change
 the coloring yet, and new blank lines at the end of a file are not marked.
-`log -p` and `show` color whole lines.
+`log -p` and `show` color whole lines. Colored output prints every extended
+header line in bold, and colors the `--stat` graph and the sizes of a
+binary change, also in `log` and `show`.
+
+`--binary` prints full object IDs only on the index line of a binary patch;
+text patches keep the abbreviated IDs unless `--full-index` is given.
+`-p --raw` prints the raw rows, a blank line and then the patch.
+`--name-only` and `--name-status` refuse `-p` and `--stat`, and
+`--patch-with-raw`, `--patch-with-stat` and `--compact-summary` are refused,
+where C Git accepts them. `--word-diff` splits on whitespace for every path;
+C Git uses a built-in driver's word pattern where a `diff` attribute selects
+one, so word diffs of such files differ.
 
 `diff-tree`, `diff-index` and `diff-files` support patch output and raw
 ID abbreviation. Read-only tree listings preserve duplicate file entries
