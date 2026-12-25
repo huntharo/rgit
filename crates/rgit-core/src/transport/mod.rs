@@ -13,7 +13,8 @@ pub use credential::cache as credential_cache;
 pub use credential::plumbing::{Credential, credential, credential_store};
 pub use credential::{CREDENTIAL_LIMIT, CredentialOperation, CredentialRunner};
 pub use fetch_pack::{
-    FetchPackOptions, FetchPackOutcome, KeepMode, fetch_pack, parse_pktline_refs,
+    FetchPackOptions, FetchPackOutcome, KeepMode, ServerTransferWorkCounters, fetch_pack,
+    parse_pktline_refs, reset_server_transfer_work_counters, server_transfer_work_counters,
 };
 mod local;
 pub(crate) mod local_clone;

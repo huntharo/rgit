@@ -459,11 +459,16 @@ fn http_backend_and_fetch_pack_scaling_audit() -> Result {
             &Options::default(),
         )?;
         let repo = server::open(&bare)?;
+        let mut explicit_refs = Vec::with_capacity(n);
         let edits: Vec<_> = (0..n)
-            .map(|i| RefEdit {
-                name: format!("refs/heads/r{i:04}").into_bytes(),
-                action: RefAction::Set(tip),
-                expected: RefExpectation::MustNotExist,
+            .map(|i| {
+                let name = format!("refs/heads/r{i:04}").into_bytes();
+                explicit_refs.push(name.clone());
+                RefEdit {
+                    name,
+                    action: RefAction::Set(tip),
+                    expected: RefExpectation::MustNotExist,
+                }
             })
             .collect();
         let log = RefLog {
@@ -472,6 +477,7 @@ fn http_backend_and_fetch_pack_scaling_audit() -> Result {
         };
         repo.edit_refs(&edits, &log, || Ok(true))?;
 
+        transport::reset_server_transfer_work_counters();
         let mut cgi_out = Vec::new();
         let resp = http_backend(
             &HttpBackendEnv {
@@ -491,28 +497,36 @@ fn http_backend_and_fetch_pack_scaling_audit() -> Result {
         let dst = dir.path().join("dst");
         write::init(&dst, &InitOptions::default())?;
         let dst_repo = TransportRepository::discover(&dst)?;
+        // Pass n explicit refs (all: false) so quadratic O(k * n) ref lookup
+        // would explode by ~16x across n -> 4n and immediately fail this oracle.
         let fp = fetch_pack(
             &dst_repo,
             bare.as_os_str().as_encoded_bytes(),
             &FetchPackOptions {
-                all: true,
+                all: false,
+                refs: &explicit_refs,
                 ..FetchPackOptions::default()
             },
             &Options::default(),
         )?;
-        Ok((cgi_out.len(), fp.refs.len()))
+        assert_eq!(fp.refs.len(), n);
+        let counters = transport::server_transfer_work_counters();
+        Ok((
+            counters.upload_advertised_refs,
+            counters.fetch_pack_ref_scans,
+        ))
     };
 
-    let (b1, r1) = measure(20)?;
-    let (b2, r2) = measure(40)?;
-    let (b4, r4) = measure(80)?;
+    let (a1, s1) = measure(25)?;
+    let (a2, s2) = measure(50)?;
+    let (a4, s4) = measure(100)?;
     assert!(
-        b2 > b1 && b4 > b2 && b4 < b1 * 5,
-        "non-linear CGI scaling: {b1}, {b2}, {b4}"
+        a2 > a1 && a4 > a2 && a4 < a1 * 5,
+        "non-linear CGI advertisement work: {a1}, {a2}, {a4}"
     );
     assert!(
-        r2 > r1 && r4 > r2 && r4 < r1 * 5,
-        "non-linear fetch-pack ref scaling: {r1}, {r2}, {r4}"
+        s2 > s1 && s4 > s2 && s4 < s1 * 5,
+        "non-linear fetch-pack explicit ref selection work: {s1}, {s2}, {s4}"
     );
     Ok(())
 }

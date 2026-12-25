@@ -277,6 +277,7 @@ fn advertise_legacy(
     );
     let mut first = true;
     for reference in &refs.refs {
+        super::super::fetch_pack::bump_upload_advertised_refs(1);
         if let Some(id) = reference.id {
             let mut record = [id.to_string().as_bytes(), b" ", &reference.name].concat();
             if first {
@@ -562,6 +563,7 @@ fn ls_refs(refs: &RemoteRefs, args: &[Vec<u8>], output: &mut impl Write) -> Resu
         }
     }
     for r in &refs.refs {
+        super::super::fetch_pack::bump_upload_ls_refs_steps(prefixes.len().max(1));
         if !prefixes.is_empty() && !prefixes.iter().any(|prefix| r.name.starts_with(prefix)) {
             continue;
         }

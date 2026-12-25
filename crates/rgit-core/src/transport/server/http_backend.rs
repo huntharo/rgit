@@ -226,9 +226,10 @@ where
     }
 
     let protocol = negotiate_protocol(env);
+    let include_body = method != Method::Head;
     match route {
-        Route::InfoRefs => handle_info_refs(&repo, env, protocol, output),
-        Route::Head => handle_head(&repo, output),
+        Route::InfoRefs => handle_info_refs(&repo, env, protocol, include_body, output, make_hooks),
+        Route::Head => handle_head(&repo, include_body, output),
         Route::UploadPack => handle_post_service(
             &repo,
             env,
@@ -284,12 +285,18 @@ enum PostService {
     ReceivePack,
 }
 
-fn handle_info_refs(
+fn handle_info_refs<H, F>(
     repo: &Repository,
     env: &HttpBackendEnv,
     protocol: Protocol,
+    include_body: bool,
     output: &mut impl Write,
-) -> Result<HttpBackendResponse, Error> {
+    make_hooks: F,
+) -> Result<HttpBackendResponse, Error>
+where
+    H: ReceiveHooks,
+    F: FnOnce(&Repository) -> Result<Option<H>, Error>,
+{
     let service = parse_service_param(env.query_string.as_deref().unwrap_or_default());
     match service.as_deref() {
         Some(b"git-upload-pack") => {
@@ -319,7 +326,9 @@ fn handle_info_refs(
             output.write_all(NO_CACHE_HEADERS)?;
             output
                 .write_all(b"Content-Type: application/x-git-upload-pack-advertisement\r\n\r\n")?;
-            output.write_all(&body)?;
+            if include_body {
+                output.write_all(&body)?;
+            }
             output.flush()?;
             Ok(HttpBackendResponse {
                 status: 200,
@@ -337,6 +346,9 @@ fn handle_info_refs(
                 );
             }
             failpoint("transport.http-backend-before-service")?;
+            let hooks = make_hooks(repo)?;
+            let hooks_ref: Option<&dyn ReceiveHooks> =
+                hooks.as_ref().map(|h| h as &dyn ReceiveHooks);
             let mut body = Vec::new();
             line(&mut body, b"# service=git-receive-pack\n")?;
             finish(&mut body)?;
@@ -345,14 +357,16 @@ fn handle_info_refs(
                 repo,
                 protocol,
                 ServiceMode::Advertise,
-                None,
+                hooks_ref,
                 &mut empty,
                 &mut body,
             )?;
             output.write_all(NO_CACHE_HEADERS)?;
             output
                 .write_all(b"Content-Type: application/x-git-receive-pack-advertisement\r\n\r\n")?;
-            output.write_all(&body)?;
+            if include_body {
+                output.write_all(&body)?;
+            }
             output.flush()?;
             Ok(HttpBackendResponse {
                 status: 200,
@@ -386,7 +400,9 @@ fn handle_info_refs(
                 "Content-Length: {}\r\nContent-Type: text/plain\r\n\r\n",
                 body.len()
             )?;
-            output.write_all(&body)?;
+            if include_body {
+                output.write_all(&body)?;
+            }
             output.flush()?;
             Ok(HttpBackendResponse {
                 status: 200,
@@ -396,7 +412,11 @@ fn handle_info_refs(
     }
 }
 
-fn handle_head(repo: &Repository, output: &mut impl Write) -> Result<HttpBackendResponse, Error> {
+fn handle_head(
+    repo: &Repository,
+    include_body: bool,
+    output: &mut impl Write,
+) -> Result<HttpBackendResponse, Error> {
     if !getanyfile_enabled(repo)? {
         return write_status(
             output,
@@ -423,7 +443,9 @@ fn handle_head(repo: &Repository, output: &mut impl Write) -> Result<HttpBackend
         "Content-Length: {}\r\nContent-Type: text/plain\r\n\r\n",
         body.len()
     )?;
-    output.write_all(&body)?;
+    if include_body {
+        output.write_all(&body)?;
+    }
     output.flush()?;
     Ok(HttpBackendResponse {
         status: 200,
@@ -956,16 +978,12 @@ fn inflate_gzip_bounded(input: &[u8], limit: u64) -> Result<Vec<u8>, GzipError> 
     let mut inflate = Inflate::new(false, 15);
     let mut out = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
-    let mut stream_end = false;
-    while pos < input.len() - 8 {
+    let deflate_end = input.len() - 8;
+    loop {
         let before_in = inflate.total_in();
         let before_out = inflate.total_out();
         let status = inflate
-            .decompress(
-                &input[pos..input.len() - 8],
-                &mut chunk,
-                InflateFlush::NoFlush,
-            )
+            .decompress(&input[pos..deflate_end], &mut chunk, InflateFlush::NoFlush)
             .map_err(|_| GzipError::Invalid)?;
         let consumed = (inflate.total_in() - before_in) as usize;
         let produced = (inflate.total_out() - before_out) as usize;
@@ -975,10 +993,7 @@ fn inflate_gzip_bounded(input: &[u8], limit: u64) -> Result<Vec<u8>, GzipError> 
         }
         out.extend_from_slice(&chunk[..produced]);
         match status {
-            Status::StreamEnd => {
-                stream_end = true;
-                break;
-            }
+            Status::StreamEnd => break,
             Status::Ok | Status::BufError => {
                 if consumed == 0 && produced == 0 {
                     return Err(GzipError::Invalid);
@@ -986,7 +1001,7 @@ fn inflate_gzip_bounded(input: &[u8], limit: u64) -> Result<Vec<u8>, GzipError> 
             }
         }
     }
-    if !stream_end || pos + 8 != input.len() {
+    if pos != deflate_end {
         return Err(GzipError::Invalid);
     }
     let expected_crc = u32::from_le_bytes(
@@ -1365,6 +1380,91 @@ mod tests {
         )?;
         assert_eq!(resp.status, 200);
         assert!(String::from_utf8_lossy(&dumb_refs).contains(&format!("{tip}\trefs/heads/")));
+        Ok(())
+    }
+
+    #[test]
+    fn http_backend_receive_pack_discovery_with_hooks_and_head_omits_body_and_large_gzip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let (project, _tip) = setup_project(dir.path())?;
+        // Install a pre-receive hook file inside the bare repo.
+        let hooks_dir = project.join("repo.git/hooks");
+        fs::create_dir_all(&hooks_dir)?;
+        fs::write(hooks_dir.join("pre-receive"), b"#!/bin/sh\nexit 0\n")?;
+
+        // 1. GET /info/refs?service=git-receive-pack succeeds when make_hooks supplies a ReceiveHooks impl.
+        let mut out = Vec::new();
+        let resp = http_backend(
+            &HttpBackendEnv {
+                request_method: Some(b"GET".to_vec()),
+                project_root: Some(project.clone()),
+                export_all: true,
+                path_info: Some(b"/repo.git/info/refs".to_vec()),
+                query_string: Some(b"service=git-receive-pack".to_vec()),
+                remote_user: Some(b"alice".to_vec()),
+                ..HttpBackendEnv::default()
+            },
+            &mut io::empty(),
+            &mut out,
+            |_| Ok(Some(NoHooks)),
+        )?;
+        assert_eq!(resp.status, 200);
+        assert!(String::from_utf8_lossy(&out).contains("# service=git-receive-pack\n"));
+
+        // 2. HEAD requests return headers (with Content-Length where applicable) and an empty body.
+        for (path, query) in [
+            (b"/repo.git/HEAD".as_slice(), b"".as_slice()),
+            (b"/repo.git/info/refs".as_slice(), b"".as_slice()),
+            (
+                b"/repo.git/info/refs".as_slice(),
+                b"service=git-upload-pack".as_slice(),
+            ),
+        ] {
+            let mut head_out = Vec::new();
+            let resp = http_backend(
+                &HttpBackendEnv {
+                    request_method: Some(b"HEAD".to_vec()),
+                    project_root: Some(project.clone()),
+                    export_all: true,
+                    path_info: Some(path.to_vec()),
+                    query_string: Some(query.to_vec()),
+                    ..HttpBackendEnv::default()
+                },
+                &mut io::empty(),
+                &mut head_out,
+                |_| Ok(Some(NoHooks)),
+            )?;
+            assert_eq!(resp.status, 200);
+            let sep = head_out
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .ok_or("missing header terminator")?;
+            assert!(
+                head_out[sep + 4..].is_empty(),
+                "HEAD response for {:?} must not include body",
+                path.escape_ascii()
+            );
+            if query.is_empty() {
+                assert!(
+                    String::from_utf8_lossy(&head_out[..sep]).contains("Content-Length: "),
+                    "HEAD response must still advertise Content-Length"
+                );
+            }
+        }
+
+        // 3. Highly compressible gzip payload whose trailing deflate bytes expand well past 16 KiB.
+        let large_payload = vec![b'A'; 64 * 1024];
+        let large_gz = gzip_compress(&large_payload);
+        assert!(large_gz.len() < 1024, "expected high compression ratio");
+        let decoded = inflate_gzip_bounded(&large_gz, 128 * 1024)
+            .map_err(|_| "large compressible gzip must decode cleanly")?;
+        assert_eq!(decoded, large_payload);
+        // Zip-bomb exceeding limit is still rejected cleanly.
+        assert!(matches!(
+            inflate_gzip_bounded(&large_gz, 32 * 1024),
+            Err(GzipError::LimitExceeded)
+        ));
         Ok(())
     }
 }

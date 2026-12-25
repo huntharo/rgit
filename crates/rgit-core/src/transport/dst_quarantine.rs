@@ -592,7 +592,8 @@ fn server_scaling_n_2n_4n_linear_probe() -> Result {
             .collect();
         repo.publish_transport_refs(&edits, false, || Ok(()))?;
 
-        // Measure deterministic output bytes across GET /info/refs (v0) + v2 ls-refs.
+        // Measure deterministic algorithmic work counters across GET /info/refs (v0) + v2 ls-refs.
+        super::reset_server_transfer_work_counters();
         let mut out = Vec::new();
         let resp = http_backend(
             &HttpBackendEnv {
@@ -621,13 +622,14 @@ fn server_scaling_n_2n_4n_linear_probe() -> Result {
             &mut v2_req.as_slice(),
             &mut v2_out,
         )?;
-        Ok(out.len() + v2_out.len())
+        let c = super::server_transfer_work_counters();
+        Ok(c.upload_advertised_refs + c.upload_ls_refs_steps)
     };
 
     let w1 = measure(25)?;
     let w2 = measure(50)?;
     let w4 = measure(100)?;
-    // Verify linear growth across n / 2n / 4n (strictly subquadratic: ratio w4/w1 < 5.0).
+    // Verify linear algorithmic work growth across n / 2n / 4n (strictly subquadratic: w4/w1 < 5).
     assert!(
         w2 > w1 && w4 > w2 && w4 < w1 * 5,
         "unexpected non-linear scaling: n={w1}, 2n={w2}, 4n={w4}"

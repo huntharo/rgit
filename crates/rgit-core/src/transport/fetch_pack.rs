@@ -6,7 +6,8 @@
 //! `FETCH_HEAD`.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    cell::Cell,
+    collections::{BTreeSet, HashMap, VecDeque},
     num::NonZeroU32,
     path::PathBuf,
 };
@@ -71,9 +72,52 @@ pub struct FetchPackOutcome {
     pub connectivity_ok: bool,
 }
 
+/// Deterministic algorithmic work counters for scaling audits (PWR-995).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ServerTransferWorkCounters {
+    pub fetch_pack_ref_scans: usize,
+    pub upload_advertised_refs: usize,
+    pub upload_ls_refs_steps: usize,
+}
+
+thread_local! {
+    static FETCH_PACK_REF_SCANS: Cell<usize> = const { Cell::new(0) };
+    static UPLOAD_ADVERTISED_REFS: Cell<usize> = const { Cell::new(0) };
+    static UPLOAD_LS_REFS_STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[doc(hidden)]
+pub fn reset_server_transfer_work_counters() {
+    FETCH_PACK_REF_SCANS.set(0);
+    UPLOAD_ADVERTISED_REFS.set(0);
+    UPLOAD_LS_REFS_STEPS.set(0);
+}
+
+#[doc(hidden)]
+pub fn server_transfer_work_counters() -> ServerTransferWorkCounters {
+    ServerTransferWorkCounters {
+        fetch_pack_ref_scans: FETCH_PACK_REF_SCANS.get(),
+        upload_advertised_refs: UPLOAD_ADVERTISED_REFS.get(),
+        upload_ls_refs_steps: UPLOAD_LS_REFS_STEPS.get(),
+    }
+}
+
+pub(super) fn bump_upload_advertised_refs(n: usize) {
+    UPLOAD_ADVERTISED_REFS.set(UPLOAD_ADVERTISED_REFS.get() + n);
+}
+
+pub(super) fn bump_upload_ls_refs_steps(n: usize) {
+    UPLOAD_LS_REFS_STEPS.set(UPLOAD_LS_REFS_STEPS.get() + n);
+}
+
 /// Parse pkt-line framed ref specs (used by `fetch-pack --stateless-rpc --stdin`).
-/// Returns `Ok(Some(refs))` when `raw` is a valid flush-terminated pkt-line sequence,
-/// or `Ok(None)` if `raw` does not begin with a valid pkt-line header.
+///
+/// Returns `Ok(Some(refs))` only when the entire input parses cleanly as a
+/// complete, flush-terminated (`0000`) pkt-line stream with no unconsumed
+/// trailing bytes. Plain-text inputs (including 40/64-hex commit OIDs starting
+/// with `0000`, `0001`, or arbitrary hex digits) return `Ok(None)` so the
+/// caller falls back to newline-delimited parsing.
 pub fn parse_pktline_refs(raw: &[u8]) -> Result<Option<Vec<Vec<u8>>>, Error> {
     let mut cursor = raw;
     let mut parsed = Vec::new();
@@ -81,19 +125,21 @@ pub fn parse_pktline_refs(raw: &[u8]) -> Result<Option<Vec<Vec<u8>>>, Error> {
         let Some(prefix) = cursor.first_chunk::<4>() else {
             return Ok(None);
         };
-        let header = match rgit_kernel::pktline::header(*prefix) {
-            Ok(header) => header,
-            Err(_) if parsed.is_empty() => return Ok(None),
-            Err(err) => return Err(err.into()),
+        let Ok(header) = rgit_kernel::pktline::header(*prefix) else {
+            return Ok(None);
         };
         cursor = &cursor[4..];
         match header {
-            rgit_kernel::pktline::Header::Flush => return Ok(Some(parsed)),
+            rgit_kernel::pktline::Header::Flush => {
+                // Only accept as pkt-line when flush terminates the entire input.
+                if cursor.is_empty() {
+                    return Ok(Some(parsed));
+                }
+                return Ok(None);
+            }
             rgit_kernel::pktline::Header::Data(len) => {
                 if cursor.len() < len {
-                    return Err(Error::Protocol(
-                        "truncated pkt-line ref on fetch-pack stdin",
-                    ));
+                    return Ok(None);
                 }
                 let mut entry = &cursor[..len];
                 cursor = &cursor[len..];
@@ -108,9 +154,7 @@ pub fn parse_pktline_refs(raw: &[u8]) -> Result<Option<Vec<Vec<u8>>>, Error> {
                 }
             }
             rgit_kernel::pktline::Header::Delimiter | rgit_kernel::pktline::Header::ResponseEnd => {
-                return Err(Error::Protocol(
-                    "unexpected pkt-line delimiter on fetch-pack stdin",
-                ));
+                return Ok(None);
             }
         }
     }
@@ -173,11 +217,12 @@ pub fn fetch_pack(
         return Err(Error::Protocol("shallow fetch requires Git protocol v2"));
     }
 
-    // Select wanted refs from the advertised list (or explicit full OIDs).
+    // Select wanted refs from the advertised list (or explicit full OIDs) in O(n + k).
     let mut selected: Vec<RemoteRef> = Vec::new();
     let mut seen_names = BTreeSet::new();
     if request.all {
         for reference in &announced.refs {
+            FETCH_PACK_REF_SCANS.set(FETCH_PACK_REF_SCANS.get() + 1);
             if reference.id.is_some() && seen_names.insert(reference.name.clone()) {
                 selected.push(RemoteRef {
                     name: reference.name.clone(),
@@ -188,34 +233,42 @@ pub fn fetch_pack(
             }
         }
     }
-    for spec in request.refs {
-        if let Some(found) = announced
-            .refs
-            .iter()
-            .find(|r| r.name == *spec && r.id.is_some())
-        {
-            if seen_names.insert(found.name.clone()) {
-                selected.push(RemoteRef {
-                    name: found.name.clone(),
-                    id: found.id,
-                    symref_target: found.symref_target.clone(),
-                    peeled: found.peeled,
-                });
+    if !request.refs.is_empty() {
+        let mut by_name: HashMap<&[u8], &RemoteRef> = HashMap::with_capacity(announced.refs.len());
+        for reference in &announced.refs {
+            FETCH_PACK_REF_SCANS.set(FETCH_PACK_REF_SCANS.get() + 1);
+            if reference.id.is_some() {
+                by_name
+                    .entry(reference.name.as_slice())
+                    .or_insert(reference);
             }
-        } else if let Ok(oid) = ObjectId::from_hex(spec)
-            && oid.kind() == announced.object_format
-        {
-            let label = spec.clone();
-            if seen_names.insert(label) {
-                selected.push(RemoteRef {
-                    name: Vec::new(),
-                    id: Some(oid),
-                    symref_target: None,
-                    peeled: None,
-                });
+        }
+        for spec in request.refs {
+            FETCH_PACK_REF_SCANS.set(FETCH_PACK_REF_SCANS.get() + 1);
+            if let Some(&found) = by_name.get(spec.as_slice()) {
+                if seen_names.insert(found.name.clone()) {
+                    selected.push(RemoteRef {
+                        name: found.name.clone(),
+                        id: found.id,
+                        symref_target: found.symref_target.clone(),
+                        peeled: found.peeled,
+                    });
+                }
+            } else if let Ok(oid) = ObjectId::from_hex(spec)
+                && oid.kind() == announced.object_format
+            {
+                let label = spec.clone();
+                if seen_names.insert(label) {
+                    selected.push(RemoteRef {
+                        name: Vec::new(),
+                        id: Some(oid),
+                        symref_target: None,
+                        peeled: None,
+                    });
+                }
+            } else {
+                return Err(Error::Protocol("no such remote ref"));
             }
-        } else {
-            return Err(Error::Protocol("no such remote ref"));
         }
     }
 
@@ -355,11 +408,15 @@ pub fn fetch_pack(
     let expanded: shallow::Boundaries = previous.union(&next).copied().collect();
     let introduction = expanded != previous;
     let first = if introduction { &expanded } else { &next };
-    let staged_shallow = shallow::Change::stage(repo, common, &previous, first)?;
+    let mut staged_shallow = Some(shallow::Change::stage(repo, common, &previous, first)?);
 
     failpoint("transport.fetch-pack-before-install")?;
 
-    let write_keep = |pack_oid: rgit_kernel::oid::Oid| -> Result<Option<PathBuf>, Error> {
+    let mut keep_path = None;
+    let mut created_keep: Option<Vec<u8>> = None;
+    let index_name = format!("pack/pack-{}.idx", ObjectId::from(pack_oid)).into_bytes();
+
+    let mut write_keep = |pack_oid: rgit_kernel::oid::Oid| -> Result<Option<PathBuf>, Error> {
         if request.keep == KeepMode::None {
             return Ok(None);
         }
@@ -371,6 +428,7 @@ pub fn fetch_pack(
             let note = format!("fetch-pack {}\n", std::process::id());
             lock.write_all(note.as_bytes())?;
             lock.commit_new()?;
+            created_keep = Some(keep_bytes.to_vec());
         }
         failpoint("transport.fetch-pack-after-keep")?;
         Ok(Some(
@@ -378,25 +436,39 @@ pub fn fetch_pack(
         ))
     };
 
-    let mut keep_path = None;
-    if introduction {
+    let install_result = if introduction {
         quarantine.install_with(pack_oid, filter.is_some(), || {
             keep_path = write_keep(pack_oid)?;
-            staged_shallow.publish()?;
+            if let Some(change) = staged_shallow.take() {
+                change.publish()?;
+            }
             write::failpoint("transport.shallow-after-additions")?;
             Ok(())
-        })?;
-        write::failpoint("transport.shallow-after-index")?;
-        if expanded != next {
-            shallow::Change::stage(repo, common, &expanded, &next)?.publish()?;
-        }
+        })
     } else {
         quarantine.install_with(pack_oid, filter.is_some(), || {
             keep_path = write_keep(pack_oid)?;
             Ok(())
-        })?;
-        write::failpoint("transport.shallow-after-index")?;
-        staged_shallow.publish()?;
+        })
+    };
+    if let Err(err) = install_result {
+        if let Some(keep_bytes) = created_keep
+            && root.lstat(&index_name).is_ok_and(|meta| meta.is_none())
+        {
+            let _ = root.unlink(&keep_bytes);
+            let _ = root
+                .sub(b"pack")
+                .and_then(|dir| dir.sync_component(crate::fsx::FsyncComponent::Pack));
+        }
+        return Err(err);
+    }
+    write::failpoint("transport.shallow-after-index")?;
+    if introduction {
+        if expanded != next {
+            shallow::Change::stage(repo, common, &expanded, &next)?.publish()?;
+        }
+    } else if let Some(change) = staged_shallow.take() {
+        change.publish()?;
     }
 
     Ok(FetchPackOutcome {
@@ -667,6 +739,41 @@ mod tests {
         )?;
         assert_eq!(shallow_out.refs, vec![(s2, b"refs/heads/main".to_vec())]);
         assert!(repo256.0.is_shallow()?);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_pktline_refs_distinguishes_pktline_from_plain_hex_oids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Valid flush-terminated pkt-line stream.
+        let pkt_stream = b"0014refs/heads/main\n0015refs/heads/topic\n0000";
+        assert_eq!(
+            parse_pktline_refs(pkt_stream)?,
+            Some(vec![
+                b"refs/heads/main".to_vec(),
+                b"refs/heads/topic".to_vec()
+            ])
+        );
+        // Empty flush packet alone.
+        assert_eq!(parse_pktline_refs(b"0000")?, Some(vec![]));
+
+        // Plain-text 40-hex commit OIDs (including 0000..., 0001..., 0004..., dead...)
+        // and hex-prefixed refs MUST return Ok(None) so callers fall back to line parsing.
+        for plain in [
+            b"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n".as_slice(),
+            b"0000abcdef1234567890abcdef1234567890abcd\n",
+            b"0001abcdef1234567890abcdef1234567890abcd\n",
+            b"0004abcdef1234567890abcdef1234567890abcd\n",
+            b"cafe/branch\n",
+            b"refs/heads/main\n",
+        ] {
+            assert_eq!(
+                parse_pktline_refs(plain)?,
+                None,
+                "plain input {:?} misclassified as pkt-line",
+                plain.escape_ascii()
+            );
+        }
         Ok(())
     }
 }

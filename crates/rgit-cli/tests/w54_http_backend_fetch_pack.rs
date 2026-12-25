@@ -1044,8 +1044,8 @@ fn server_and_fetch_pack_failpoints_crash_recovery() -> Result {
         git(&bare, &["fsck", "--strict"])?;
     }
 
-    // 3. Client-side fetch & fetch-pack failpoints (fetch-before-validate, fetch-pack-before-install):
-    //    zero installed packs/keep files and zero leaked quarantine directories!
+    // 3. Client-side fetch & fetch-pack failpoints (fetch-before-validate, fetch-pack-before-install,
+    //    fetch-pack-after-keep): zero installed packs/keep files and zero leaked quarantine directories!
     for (fp, args) in [
         (
             "transport.fetch-before-validate:error",
@@ -1057,6 +1057,10 @@ fn server_and_fetch_pack_failpoints_crash_recovery() -> Result {
         ),
         (
             "transport.fetch-pack-before-install:error",
+            vec!["fetch-pack", "--keep", path_str(&bare)?, "refs/heads/main"],
+        ),
+        (
+            "transport.fetch-pack-after-keep:error",
             vec!["fetch-pack", "--keep", path_str(&bare)?, "refs/heads/main"],
         ),
     ] {
