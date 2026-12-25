@@ -19,7 +19,7 @@ use crate::{
     ObjectId, Repository,
     fsx::{Anchor, FileId},
     graph::commit_parents,
-    inspection::{decode_tree, decode_tree_entries},
+    inspection::{decode_tree, decode_tree_entries, native_component_ok},
     store::{
         config::Config,
         odb::{Object, ObjectDatabase, ReadSession},
@@ -183,7 +183,7 @@ impl<'a> Quarantine<'a> {
         let anchor = self.directory.anchor()?;
         let mut followed = Vec::new();
         let boundaries = validation.boundaries;
-        let lenient_trees = fsck.is_some_and(IncomingFsck::allows_zero_padded_filemode);
+        let lenient_trees = fsck.is_some_and(IncomingFsck::allows_lenient_tree_modes);
         let gitmodules = Mutex::new(BTreeSet::new());
         let fsck_count = AtomicUsize::new(0);
         let (mut pack, graph) = validate_with_links_inner(
@@ -1380,7 +1380,11 @@ fn validate_graph<'r>(
                     counters.existing_reads += 1;
                     counters.existing_blob_checks += usize::from(object.kind == ObjectKind::Blob);
                 });
-                let mut edges = scoped_links(hash, oid, &object, validation.boundaries)?;
+                let mut edges = if lenient_trees && object.kind == ObjectKind::Tree {
+                    lenient_tree_edges(hash, &object.data)?
+                } else {
+                    scoped_links(hash, oid, &object, validation.boundaries)?
+                };
                 if object.kind == ObjectKind::Commit
                     && validation
                         .common_tips
@@ -1487,20 +1491,7 @@ fn validate_graph<'r>(
                 .read(node.id)?
         };
         if lenient_trees && object.kind == ObjectKind::Tree {
-            let mut audit = ModeAudit::default();
-            Ok(decode_tree_entries(&object.data, hash, Some(&mut audit))?
-                .into_iter()
-                .filter_map(|entry| {
-                    let kind = match entry.mode {
-                        TreeMode::Tree => ObjectKind::Tree,
-                        TreeMode::Gitlink => return None,
-                        TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
-                            ObjectKind::Blob
-                        }
-                    };
-                    Some((entry.oid, kind))
-                })
-                .collect())
+            lenient_tree_edges(hash, &object.data)
         } else {
             scoped_links(hash, node.id, &object, validation.boundaries)
         }
@@ -1582,6 +1573,11 @@ impl IncomingFsck {
 
     fn allows_zero_padded_filemode(&self) -> bool {
         self.severity("zeroPaddedFilemode", FsckSeverity::Error) != FsckSeverity::Error
+    }
+
+    fn allows_lenient_tree_modes(&self) -> bool {
+        self.allows_zero_padded_filemode()
+            || self.severity("badFilemode", FsckSeverity::Warn) != FsckSeverity::Error
     }
 
     fn report(
@@ -1779,6 +1775,51 @@ fn classify_tree_order_defect(mut rest: &[u8], hash: HashKind) -> (&'static str,
     ("treeNotSorted", "not properly sorted")
 }
 
+fn lenient_tree_edges(hash: HashKind, data: &[u8]) -> Result<Edges, Error> {
+    let mut audit = ModeAudit::default();
+    Ok(decode_tree_entries(data, hash, Some(&mut audit))?
+        .into_iter()
+        .filter_map(|entry| {
+            let kind = match entry.mode {
+                TreeMode::Tree => ObjectKind::Tree,
+                TreeMode::Gitlink => return None,
+                TreeMode::File | TreeMode::Executable | TreeMode::Symlink => ObjectKind::Blob,
+            };
+            Some((entry.oid, kind))
+        })
+        .collect())
+}
+
+fn is_dotgit_alias(name: &[u8]) -> bool {
+    let end = name.iter().rposition(|&byte| !matches!(byte, b'.' | b' '));
+    let stem = &name[..end.map_or(0, |pos| pos + 1)];
+    let mut folded = [0u8; 5];
+    let mut length = 0usize;
+    let mut offset = 0usize;
+    while offset < stem.len() {
+        let hfs_ignorable = matches!(
+            stem[offset..].get(..3),
+            Some(
+                [0xe2, 0x80, 0x8c..=0x8f | 0xaa..=0xae]
+                | [0xe2, 0x81, 0xaa..=0xaf]
+                | [0xef, 0xbb, 0xbf],
+            )
+        );
+        if hfs_ignorable {
+            offset += 3;
+            continue;
+        }
+        if length < folded.len() {
+            folded[length] = stem[offset].to_ascii_lowercase();
+            length += 1;
+        } else {
+            return false;
+        }
+        offset += 1;
+    }
+    (length == 4 && folded[..4] == *b".git") || (length == 5 && folded == *b"git~1")
+}
+
 fn classify_tree_path_defect(mut rest: &[u8], hash: HashKind) -> (&'static str, &'static str) {
     let id_len = hash.byte_len();
     while !rest.is_empty() {
@@ -1790,28 +1831,20 @@ fn classify_tree_path_defect(mut rest: &[u8], hash: HashKind) -> (&'static str, 
             break;
         };
         let name = &after_mode[..nul];
-        if name.is_empty() {
-            return ("emptyName", "empty filename in tree entry");
-        }
-        if name == b"." {
-            return ("hasDot", "contains '.'");
-        }
-        if name == b".." {
-            return ("hasDotdot", "contains '..'");
-        }
-        if name.contains(&b'/') {
-            return ("fullPathname", "contains full pathnames");
-        }
-        if rgit_kernel::path::validate_component(name).is_err() {
-            if name.eq_ignore_ascii_case(b".git")
-                || name.eq_ignore_ascii_case(b"git~1")
-                || name
-                    .iter()
-                    .filter(|&&b| b != b'.' && b != b' ')
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .eq_ignore_ascii_case(b".git")
-            {
+        if !native_component_ok(name) {
+            if name.is_empty() {
+                return ("emptyName", "empty filename in tree entry");
+            }
+            if name == b"." {
+                return ("hasDot", "contains '.'");
+            }
+            if name == b".." {
+                return ("hasDotdot", "contains '..'");
+            }
+            if name.contains(&b'/') {
+                return ("fullPathname", "contains full pathnames");
+            }
+            if is_dotgit_alias(name) {
                 return ("hasDotgit", "contains '.git'");
             }
             return ("badName", "contains invalid filename in tree entry");
@@ -1830,15 +1863,16 @@ fn split_fsck_headers<'a>(
     check_body_nul: bool,
     fsck: &IncomingFsck,
 ) -> Result<&'a [u8], Error> {
+    let mut reported_header_nul = false;
     for (offset, &byte) in data.iter().enumerate() {
-        if byte == 0 {
+        if byte == 0 && !reported_header_nul {
+            reported_header_nul = true;
             fsck.report(
                 oid,
                 "nulInHeader",
                 FsckSeverity::Error,
                 format!("unterminated header: NUL at offset {offset}"),
             )?;
-            return Ok(&data[..offset]);
         }
         if byte == b'\n' && data.get(offset + 1) == Some(&b'\n') {
             if check_body_nul && data[offset + 2..].contains(&0) {
@@ -3433,6 +3467,147 @@ mod incoming_fsck_audit {
             c100.fsck_objects,
             12,
         );
+        Ok(())
+    }
+
+    #[test]
+    fn incoming_fsck_review_regressions() -> Result<(), Error> {
+        let hash = HashKind::Sha1;
+        let blob_oid = oid_for(hash, "blob", b"x\n")?;
+        let mut empty_tree = Vec::new();
+        let empty_tree_oid = oid_for(hash, "tree", &empty_tree)?;
+        empty_tree.clear();
+
+        // 1. classify_tree_path_defect detects .git aliases with trailing dots/spaces,
+        // HFS-ignorable sequences, and Unix native names preceding .git.
+        for alias in [
+            b".git.".as_slice(),
+            b".git ".as_slice(),
+            b".GIT.. ".as_slice(),
+            b".\xe2\x80\x8cgit".as_slice(),
+            b"git~1.".as_slice(),
+        ] {
+            let mut tree = Vec::new();
+            tree.extend_from_slice(b"100644 ");
+            tree.extend_from_slice(alias);
+            tree.push(0);
+            tree.extend_from_slice(blob_oid.as_bytes());
+            assert_eq!(
+                classify_tree_path_defect(&tree, hash).0,
+                "hasDotgit",
+                "alias={alias:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let mut tree = Vec::new();
+            tree.extend_from_slice(b"100644 .git\0");
+            tree.extend_from_slice(blob_oid.as_bytes());
+            // Put valid Unix name `a:b` BEFORE `.git` to ensure it does not short-circuit.
+            let mut tree_prefix = Vec::new();
+            tree_prefix.extend_from_slice(b"100644 a:b\0");
+            tree_prefix.extend_from_slice(blob_oid.as_bytes());
+            tree_prefix.extend_from_slice(&tree);
+            assert_eq!(classify_tree_path_defect(&tree_prefix, hash).0, "hasDotgit");
+        }
+
+        // 2. Ignoring nulInHeader does not truncate commit headers, does not drop parent
+        // links, and still enforces nulInCommit on the body.
+        let parent_commit = format!(
+            "tree {}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nparent\n",
+            ObjectId::from(empty_tree_oid)
+        );
+        let parent_oid = oid_for(hash, "commit", parent_commit.as_bytes())?;
+        let mut child_with_body_nul = format!(
+            "tree {}\nparent {}\nauthor A\0B <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nmsg",
+            ObjectId::from(empty_tree_oid),
+            ObjectId::from(parent_oid)
+        )
+        .into_bytes();
+        child_with_body_nul.push(0);
+        child_with_body_nul.extend_from_slice(b"tail\n");
+        let child_body_nul_oid = oid_for(hash, "commit", &child_with_body_nul)?;
+
+        let ignore_nul_header =
+            parse_cfg("[fetch]\n\tfsckObjects = true\n[fetch \"fsck\"]\n\tnulInHeader = ignore\n")?
+                .ok_or(Error::Protocol("expected fsck enabled"))?;
+        let Err(body_err) = validate_pack_fsck(
+            hash,
+            &[
+                (ObjectKind::Commit, &child_with_body_nul),
+                (ObjectKind::Commit, parent_commit.as_bytes()),
+                (ObjectKind::Tree, b""),
+            ],
+            child_body_nul_oid,
+            &ignore_nul_header,
+        ) else {
+            return Err(Error::Protocol("expected nulInCommit rejection"));
+        };
+        assert!(
+            body_err.to_string().contains("nulInCommit"),
+            "expected nulInCommit after ignored nulInHeader, got {body_err}"
+        );
+
+        let mut child_clean_body = format!(
+            "tree {}\nparent {}\nauthor A\0B <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nok\n",
+            ObjectId::from(empty_tree_oid),
+            ObjectId::from(parent_oid)
+        )
+        .into_bytes();
+        let child_clean_oid = oid_for(hash, "commit", &child_clean_body)?;
+        // Missing parent MUST still be rejected even with nulInHeader=ignore!
+        assert!(
+            validate_pack_fsck(
+                hash,
+                &[
+                    (ObjectKind::Commit, &child_clean_body),
+                    (ObjectKind::Tree, b""),
+                ],
+                child_clean_oid,
+                &ignore_nul_header,
+            )
+            .is_err(),
+            "missing parent link must not be dropped when nulInHeader is ignored"
+        );
+        // With parent present, commit validates cleanly (no false missingAuthor/missingCommitter).
+        validate_pack_fsck(
+            hash,
+            &[
+                (ObjectKind::Commit, &child_clean_body),
+                (ObjectKind::Commit, parent_commit.as_bytes()),
+                (ObjectKind::Tree, b""),
+            ],
+            child_clean_oid,
+            &ignore_nul_header,
+        )?;
+        child_clean_body.clear();
+
+        // 3. Warn-only badFilemode (e.g., 40755) on a wide tree (>256 subtree entries,
+        // triggering graph.check_cycles reload) succeeds under default fetch.fsckObjects=true.
+        let strict = IncomingFsck::default();
+        let mut wide_tree = Vec::new();
+        for i in 0..270u32 {
+            let mode = if i == 0 { "40755" } else { "40000" };
+            wide_tree.extend_from_slice(format!("{mode} d{i:04}\0").as_bytes());
+            wide_tree.extend_from_slice(empty_tree_oid.as_bytes());
+        }
+        let wide_tree_oid = oid_for(hash, "tree", &wide_tree)?;
+        let wide_commit = format!(
+            "tree {}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nwide badFilemode\n",
+            ObjectId::from(wide_tree_oid)
+        );
+        let wide_cid = oid_for(hash, "commit", wide_commit.as_bytes())?;
+        validate_pack_fsck(
+            hash,
+            &[
+                (ObjectKind::Commit, wide_commit.as_bytes()),
+                (ObjectKind::Tree, &wide_tree),
+                (ObjectKind::Tree, b""),
+            ],
+            wide_cid,
+            &strict,
+        )?;
+
         Ok(())
     }
 }

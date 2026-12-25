@@ -572,6 +572,32 @@ fn incoming_fsck_adversarial_corpus_matches_c_git_across_transports_hashes_and_b
             );
             assert_eq!(pack_files(&cloned.join(".git"))?, before_pull_packs);
             assert_eq!(show_refs(&cloned)?, before_pull_refs);
+
+            // Packed single-pack local source containing BOTH clean `main` and unrelated
+            // malformed `bad_email`: fetching clean `main` with `fetch.fsckObjects=true`
+            // must pack only the requested closure instead of failing via single-pack copy!
+            git(&src, &["repack", "-a", "-d", "-q"])?;
+            let packed_dst = root.path().join("packed_clean_dst");
+            init_repo(&packed_dst, hash, backend, false)?;
+            let packed_fetch = rgit(
+                &packed_dst,
+                &[
+                    "-c",
+                    "fetch.fsckObjects=true",
+                    "fetch",
+                    "--no-tags",
+                    path_str(&src)?,
+                    "refs/heads/main:refs/remotes/origin/main",
+                ],
+            )?;
+            assert!(
+                packed_fetch.status.success(),
+                "{hash}/{backend} packed clean fetch failed: {packed_fetch:?}"
+            );
+            assert_eq!(
+                git(&packed_dst, &["rev-parse", "refs/remotes/origin/main"])?.stdout,
+                git(&src, &["rev-parse", "refs/heads/main"])?.stdout
+            );
         }
     }
 
@@ -905,6 +931,26 @@ fn protocol_v2_ref_in_want_and_hide_refs_differential_oracle() -> Result {
                 ls_text.contains("refs/heads/priv/public")
                     && !ls_text.contains("refs/heads/priv/secret"),
                 "expected priv/public visible and priv/secret hidden: {ls_text}"
+            );
+            // Trailing-slash hideRefs rule matches C Git byte-for-byte.
+            let ls_slash_g = run_upload_pack(
+                &srv,
+                false,
+                &["transfer.hideRefs=refs/heads/priv/public/"],
+                &["--stateless-rpc"],
+                &ls_req,
+            )?;
+            let ls_slash_r = run_upload_pack(
+                &srv,
+                true,
+                &["transfer.hideRefs=refs/heads/priv/public/"],
+                &["--stateless-rpc"],
+                &ls_req,
+            )?;
+            assert!(ls_slash_g.status.success() && ls_slash_r.status.success());
+            assert_eq!(
+                ls_slash_r.stdout, ls_slash_g.stdout,
+                "{hash}/{backend} trailing-slash hideRefs mismatch"
             );
 
             // 3. Valid want-ref (including unhidden priv/public and tag) matches C Git wanted-refs!

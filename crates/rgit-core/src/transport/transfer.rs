@@ -2631,8 +2631,10 @@ fn receive(
         && previous.is_empty()
         && plan.filter.is_none()
         && plan.optional_tags.is_empty()
+        && plan.fsck.is_none()
         && matches!(peer, Peer::Local(..));
     let copied = if (plain_local || matches!(plan.copy_local_pack, Some(CopyPack::Wanted)))
+        && plan.fsck.is_none()
         && plan.haves.is_empty()
         && let Some(input) = peer.complete_pack()?
         && (!plain_local
