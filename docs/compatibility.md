@@ -3836,9 +3836,10 @@ apart, and a source whose size alone rules out the threshold scores zero.
 rgit replays the slots only for a destination offered more than four sources
 whose candidates rank alike or share a blob. It never replays over more than
 1024 sources, and stops once one detection has spent 2^20 chunk lookups on
-replays. Past either cap, equal candidates keep path order. The rename pass
-offers deleted sources only, so with `-C` a modified or unchanged source that
-holds a slot in C Git can still change which of two tied sources pairs.
+replays. Past either cap, equal candidates keep path order. With `-C`,
+modified, unchanged and exactly renamed sources hold slots too, and a replay
+reads them within the same caps. Without a tie, a source that only a copy
+could use does not displace a rename candidate as it can in C Git.
 `status`, `merge`, `diff --no-index` and the rename step of `log --follow`
 keep path order for ties.
 

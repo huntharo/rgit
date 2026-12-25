@@ -1682,7 +1682,18 @@ pub(crate) fn classify_similarity(
     if additions.is_empty() {
         return Ok(());
     }
-    let pairs = rename::detect_diff(&sources, &additions, threshold, |entry| {
+    let eligible: Vec<_> = if copies.is_none() {
+        Vec::new()
+    } else if options.copies_harder {
+        before.values().copied().collect()
+    } else {
+        changes
+            .iter()
+            .filter_map(|row| before.get(row.path.as_slice()).copied())
+            .collect()
+    };
+    let copy_sources = copies.map(|_| eligible.as_slice());
+    let pairs = rename::detect_diff(&sources, &additions, threshold, copy_sources, |entry| {
         read(
             entry,
             before
@@ -1692,14 +1703,6 @@ pub(crate) fn classify_similarity(
     })?;
     let used: BTreeSet<_> = pairs.values().map(|pair| pair.from.as_slice()).collect();
     let copied = if let Some(threshold) = copies {
-        let eligible: Vec<_> = if options.copies_harder {
-            before.values().copied().collect()
-        } else {
-            changes
-                .iter()
-                .filter_map(|row| before.get(row.path.as_slice()).copied())
-                .collect()
-        };
         let unpaired: Vec<_> = additions
             .into_iter()
             .filter(|entry| !pairs.contains_key(&entry.path))

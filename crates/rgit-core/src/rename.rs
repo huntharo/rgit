@@ -1,4 +1,5 @@
 //! Pair additions and deletions with deterministic, bounded content matching.
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{Error, IndexEntry, ObjectId};
@@ -121,16 +122,21 @@ pub(crate) fn detect(
     threshold: u8,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(removed, added, threshold, Mode::Plain, read_blob)?.0)
+    Ok(detect_with_work(removed, added, threshold, Mode::Plain, None, read_blob)?.0)
 }
 
+/// Pairs renames for `diff`. When copies are also wanted, `copy_sources`
+/// names every source Git offers a destination, so those that cannot be
+/// renamed still hold candidate slots.
 pub(crate) fn detect_diff(
     removed: &[&IndexEntry],
     added: &[&IndexEntry],
     threshold: u8,
+    copy_sources: Option<&[&IndexEntry]>,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(removed, added, threshold, Mode::Renames, read_blob)?.0)
+    let mode = Mode::Renames;
+    Ok(detect_with_work(removed, added, threshold, mode, copy_sources, read_blob)?.0)
 }
 
 pub(crate) fn copies(
@@ -139,7 +145,7 @@ pub(crate) fn copies(
     threshold: u8,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(sources, added, threshold, Mode::Copies, read_blob)?.0)
+    Ok(detect_with_work(sources, added, threshold, Mode::Copies, None, read_blob)?.0)
 }
 
 pub(crate) fn rewrite_scores(old: &[u8], new: &[u8]) -> Option<(u8, u8)> {
@@ -173,6 +179,7 @@ fn detect_with_work(
     added: &[&IndexEntry],
     threshold: u8,
     mode: Mode,
+    copy_sources: Option<&[&IndexEntry]>,
     mut read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<(BTreeMap<Vec<u8>, Rename>, usize), Error> {
     let reusable = mode == Mode::Copies;
@@ -289,17 +296,30 @@ fn detect_with_work(
         sources.insert(index, signature);
     }
     // Git offers a destination every source still in play, whatever its
-    // type or size. Exact renames take their sources out of play only when
-    // sources pair once.
-    let offered: Vec<usize> = (0..removed.len())
-        .filter(|index| !used.contains(index))
-        .collect();
+    // type or size. An exact rename takes its source out of play only when
+    // no copies are wanted. Each offer names its pairable source, if any.
+    let offered: Vec<(Option<usize>, &IndexEntry)> = match copy_sources {
+        Some(all) => {
+            let pairable: BTreeMap<_, _> = (0..removed.len())
+                .filter(|index| !used.contains(index))
+                .map(|index| (removed[index].path.as_slice(), index))
+                .collect();
+            all.iter()
+                .map(|entry| (pairable.get(entry.path.as_slice()).copied(), *entry))
+                .collect()
+        }
+        None => (0..removed.len())
+            .filter(|index| !used.contains(index))
+            .map(|index| (Some(index), removed[index]))
+            .collect(),
+    };
     let mut twins: BTreeMap<ObjectId, usize> = BTreeMap::new();
-    for &index in &offered {
-        if sources.contains_key(&index) {
-            *twins.entry(removed[index].id).or_default() += 1;
+    for (_, source) in &offered {
+        if file_type(source) == 0o100000 {
+            *twins.entry(source.id).or_default() += 1;
         }
     }
+    let mut unpairable: BTreeMap<usize, Signature> = BTreeMap::new();
     let replay = slotted && offered.len() > SLOTS && offered.len() <= SLOT_SOURCES;
     let minimum = u32::from(threshold) * (MAX_SCORE / 100);
     let mut slot_work = SLOT_WORK;
@@ -364,30 +384,44 @@ fn detect_with_work(
                 .iter()
                 .any(|&(_, _, source)| twins.get(&removed[source].id).is_some_and(|&n| n > 1));
         if replay && tied && slot_work > 0 {
-            let cost: usize = offered
-                .iter()
-                .filter_map(|source| sources.get(source))
-                .map(|old| old.chunks.len().min(signature.chunks.len()) + 1)
-                .sum();
             // Once one replay does not fit, later destinations skip theirs
             // too, so the outcome never depends on what remains.
-            slot_work = slot_work.saturating_sub(cost);
+            let budget = slot_work;
+            let mut offers = Vec::with_capacity(offered.len());
+            for (offer, (pairable, source)) in offered.iter().enumerate() {
+                let old = match pairable {
+                    Some(index) => sources.get(index),
+                    None if file_type(source) == 0o100000 => {
+                        let read = match unpairable.entry(offer) {
+                            Entry::Occupied(read) => read.into_mut(),
+                            Entry::Vacant(unread) => {
+                                let signature = Signature::new(&read_blob(source)?);
+                                slot_work = slot_work.saturating_sub(signature.chunks.len() + 1);
+                                unread.insert(signature)
+                            }
+                        };
+                        Some(&*read)
+                    }
+                    None => None,
+                };
+                let score = old.map_or(0, |old| {
+                    let lookups = old.chunks.len().min(signature.chunks.len()) + 1;
+                    slot_work = slot_work.saturating_sub(lookups);
+                    old.score(&signature, minimum)
+                });
+                if slot_work == 0 {
+                    break;
+                }
+                offers.push((score, basename(&source.path) == basename(&entry.path)));
+            }
+            work += budget - slot_work;
             if slot_work > 0 {
-                work += cost;
-                let slots = candidate_slots(offered.iter().map(|&source| {
-                    let score = sources
-                        .get(&source)
-                        .map_or(0, |old| old.score(&signature, minimum));
-                    (score, !other_name(source))
-                }));
-                ranked = slots
+                ranked = candidate_slots(offers)
                     .iter()
                     .flatten()
-                    .filter(|&&(score, _, offer)| {
-                        score >= minimum && sources.contains_key(&offered[offer])
-                    })
-                    .map(|&(score, same_name, offer)| {
-                        (std::cmp::Reverse(score), !same_name, offered[offer])
+                    .filter(|&&(score, _, _)| score >= minimum)
+                    .filter_map(|&(score, same_name, offer)| {
+                        Some((std::cmp::Reverse(score), !same_name, offered[offer].0?))
                     })
                     .collect();
             }
@@ -456,6 +490,7 @@ mod tests {
                 &old.iter().collect::<Vec<_>>(),
                 &new.iter().collect::<Vec<_>>(),
                 50,
+                None,
                 |entry| {
                     reads += 1;
                     Ok([
@@ -494,6 +529,7 @@ mod tests {
                 &added.iter().collect::<Vec<_>>(),
                 50,
                 Mode::Plain,
+                None,
                 |entry| {
                     Ok([
                         b"content shared by every candidate\n".as_slice(),
@@ -646,6 +682,7 @@ mod tests {
             &added.iter().collect::<Vec<_>>(),
             50,
             mode,
+            None,
             |entry| Ok(tie_blob(entry)),
         )?;
         Ok(pairs
@@ -663,6 +700,31 @@ mod tests {
             assert_eq!(tie_source(mode, &[10, 20, 85, 85], 0)?, first);
         }
         assert_eq!(tie_source(Mode::Plain, &[10, 20, 85, 30, 85], 0)?, first);
+        Ok(())
+    }
+
+    #[test]
+    fn unpairable_copy_sources_hold_slots_in_the_rename_pass() -> Result<(), Error> {
+        let all = tie_entries(&[10, 20, 85, 30, 85], 0)?;
+        let all: Vec<_> = all.iter().collect();
+        let removed = [all[2], all[4]];
+        let mut added = tie_entries(&[100], 0)?;
+        added[0].path = b"z/to.c".to_vec();
+        let added = [&added[0]];
+        let mut reads = 0;
+        let mut source = |copy_sources| -> Result<_, Error> {
+            let pairs = detect_diff(&removed, &added, 50, copy_sources, |entry| {
+                reads += 1;
+                Ok(tie_blob(entry))
+            })?;
+            Ok(pairs
+                .get(b"z/to.c".as_slice())
+                .map(|pair| pair.from.clone()))
+        };
+        assert_eq!(source(None)?, Some(b"p0002/f.c".to_vec()));
+        assert_eq!(source(Some(&all))?, Some(b"p0004/f.c".to_vec()));
+        // Three blobs without copy sources, then those and the other three.
+        assert_eq!(reads, 9);
         Ok(())
     }
 

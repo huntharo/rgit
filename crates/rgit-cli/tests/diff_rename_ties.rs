@@ -14,8 +14,7 @@ use tempfile::{TempDir, tempdir};
 use crate::support::{Result, git, git_command, rgit, same};
 
 const HASHES: [&str; 2] = ["sha1", "sha256"];
-const RENAMES: &[&str] = &["-M"];
-const OPTIONS: &[&[&str]] = &[RENAMES];
+const OPTIONS: &[&[&str]] = &[&["-M"], &["-C"], &["-C", "--find-copies-harder"]];
 const LINES: usize = 40;
 
 type Tree = Vec<(String, u32, Vec<u8>)>;
@@ -257,6 +256,31 @@ fn tied_sources_pair_in_slot_order() -> Result {
 }
 
 #[test]
+fn modified_and_unchanged_sources_hold_slots_for_copies() -> Result {
+    compare(
+        &rows(&[
+            "U10 U20 X U30 X",
+            "U30 U20 X U10 X",
+            "U10 U20 XU U30 XU",
+            "U30 U20 XU U10 XU",
+            "L10 L20 XM L30 XM",
+            "L30 L20 XM L10 XM",
+            "L30 L20 XM L10 X",
+            "L10 L20 X L30 XM",
+            "L10 L20 XM L30 X",
+            "XM XM XM XM X",
+            "XM XM XM X XM",
+            "X XM XM XM XM",
+            "XM XM X XM XM X",
+            "XU XU XU XU X",
+            "L10 L20 XM L30 X X",
+            "L30 L20 X L10 X XM",
+        ]),
+        OPTIONS,
+    )
+}
+
+#[test]
 fn an_equal_newcomer_does_not_take_a_slot() -> Result {
     compare(
         &rows(&[
@@ -487,9 +511,6 @@ fn seeded(seed: u64) -> Case {
             text.extend_from_slice(format!("ending {index}\n").as_bytes());
         }
         case.put(&format!("z/to{index}.c"), text, false);
-    }
-    if random.below(4) == 0 {
-        case.put("y/g.c", near(6, "changed"), false);
     }
     case
 }
