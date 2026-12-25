@@ -10306,6 +10306,36 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-kernel/tests/model_bridge.rs::write_plan_matches_lean_model"
+    },
+    "REQ-OBJ-995": {
+      "statement": "gc fails cleanly with unable to read <oid> (exit 128) when an existing single or split commit-graph names a pruned unreachable parent reachable from an unexpired unreachable commit, matching C Git so commit-graph verify and commit-graph write --reachable recovery workflows trigger, while --no-prune, --prune=now, and core.commitGraph=false succeed.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w53_maintenance_push_parity.rs::stale_commit_graph_gc_recovery_parity_single_and_split"
+    },
+    "REQ-OBJ-996": {
+      "statement": "commit-graph write supports --stdin-packs, --stdin-commits, --append, and default all-packs mode across SHA-1 and SHA-256, --split strategies, and --changed-paths, matching git commit-graph verify and rejecting conflicting selectors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w53_maintenance_push_parity.rs::commit_graph_write_stdin_packs_commits_and_append_parity"
+    },
+    "REQ-OBJ-997": {
+      "statement": "commit-graph write --stdin-packs inspects non-commit pack entries via headers without inflating blobs or trees, and repack --max-pack-size scales linearly in object count without quadratic work.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w53_maintenance_push_parity.rs::commit_graph_and_repack_scaling_probes"
+    },
+    "REQ-OBJ-998": {
+      "statement": "Atomic multi-ref local pushes emit exact Git-compatible receiver push reflogs under held ref locks via lock-then-rename with fail-closed rollback before packed-refs publication across SHA-1/SHA-256, files/reftable, bare/non-bare, and all core.logAllRefUpdates settings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w53_maintenance_push_parity.rs::cli_atomic_multi_ref_local_push_reflogs_parity"
+    },
+    "REQ-OBJ-999": {
+      "statement": "repack supports --max-pack-size=<n>, repeatable --keep-pack=<pack-name>, and --[no-]pack-kept-objects, preserving kept packs intact without repacking their objects unless --pack-kept-objects is enabled for .keep packs and splitting oversized output packs cleanly with git verify-pack and git fsck --strict parity.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w53_maintenance_push_parity.rs::cli_repack_max_pack_size_and_keep_pack_parity"
     }
   }
 }

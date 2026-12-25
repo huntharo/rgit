@@ -1652,27 +1652,492 @@ fn receive_local(
         failpoint("transport.push-before-refs")?;
         Ok(())
     };
-    if atomic {
-        // One reftable list rename, or one packed-refs replacement after
-        // preserving shadowed loose values, publishes the whole batch.
-        repo.publish_server_atomic_refs(&edits, publish_objects)?;
+    let log = TransportLog {
+        committer: super::transfer::log_identity(repo)?,
+        messages: edits
+            .iter()
+            .filter(|edit| matches!(edit.action, RefAction::Set(_)))
+            .map(|edit| (edit.name.clone(), b"push".to_vec()))
+            .collect(),
+    };
+    if atomic && edits.len() > 1 && repo.inner.transport_reftable()?.is_none() {
+        // One packed-refs replacement after preserving shadowed loose values
+        // publishes the whole files-backend batch, with receiver reflogs
+        // staged via lock-then-rename under the held ref locks.
+        publish_local_atomic_files_refs(repo, &edits, &log, publish_objects)?;
     } else {
         // Like Git's receive-pack, record a `push` reflog line for each
         // updated reference, subject to the receiver's core.logAllRefUpdates.
-        let log = TransportLog {
-            committer: super::transfer::log_identity(repo)?,
-            messages: edits
-                .iter()
-                .filter(|edit| matches!(edit.action, RefAction::Set(_)))
-                .map(|edit| (edit.name.clone(), b"push".to_vec()))
-                .collect(),
-        };
+        // Single-ref pushes and all reftable pushes are already atomic here.
         repo.publish_transport_refs_logged(&edits, true, Some(&log), publish_objects)?;
     }
     acks.unpacked = true;
     acks.refs
         .extend(updates.iter().map(|update| (update.name.clone(), None)));
     Ok(acks)
+}
+
+#[derive(Clone, Copy)]
+enum AtomicLogMode {
+    Never,
+    Normal,
+    Always,
+}
+
+impl AtomicLogMode {
+    fn from_repo(repo: &Repository) -> Result<Self, Error> {
+        match repo.config_bool("core.logAllRefUpdates") {
+            Ok(Some(true)) => Ok(Self::Normal),
+            Ok(Some(false)) => Ok(Self::Never),
+            Ok(None) if repo.is_bare() => Ok(Self::Never),
+            Ok(None) => Ok(Self::Normal),
+            Err(error) => match repo.config_value("core.logAllRefUpdates") {
+                Some(value) if value.eq_ignore_ascii_case(b"always") => Ok(Self::Always),
+                _ => Err(error.into()),
+            },
+        }
+    }
+
+    fn creates(self, name: &[u8]) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Normal => {
+                name == b"HEAD"
+                    || name.starts_with(b"refs/heads/")
+                    || name.starts_with(b"refs/remotes/")
+                    || name.starts_with(b"refs/notes/")
+            }
+            Self::Never => false,
+        }
+    }
+}
+
+enum AtomicLooseRef {
+    Direct(ObjectId),
+    Symbolic(Vec<u8>),
+}
+
+fn read_atomic_loose(
+    anchor: &crate::fsx::Anchor,
+    rel: &[u8],
+    hash: rgit_kernel::oid::HashKind,
+) -> Result<Option<AtomicLooseRef>, Error> {
+    let Some(meta) = anchor.lstat(rel)? else {
+        return Ok(None);
+    };
+    if !matches!(meta.kind, crate::fsx::Kind::File { .. }) {
+        return Err(Error::Protocol("ref path is not a regular file"));
+    }
+    let Some(bytes) = crate::store::read_optional(anchor, rel, 64 * 1024)? else {
+        return Ok(None);
+    };
+    let trimmed = bytes.trim_ascii_end();
+    if let Some(target) = trimmed.strip_prefix(b"ref:") {
+        let target = target.trim_ascii_start();
+        if target.is_empty() {
+            return Err(Error::Protocol("malformed symbolic ref"));
+        }
+        return Ok(Some(AtomicLooseRef::Symbolic(target.to_vec())));
+    }
+    let id = ObjectId::from_hex(trimmed)?;
+    if id.oid().kind() != hash {
+        return Err(Error::Protocol("ref object format mismatch"));
+    }
+    Ok(Some(AtomicLooseRef::Direct(id)))
+}
+
+fn preflight_anchored_path(anchor: &crate::fsx::Anchor, rel: &[u8]) -> Result<(), Error> {
+    for (index, &byte) in rel.iter().enumerate() {
+        if byte == b'/'
+            && let Some(meta) = anchor.lstat(&rel[..index])?
+            && meta.kind != crate::fsx::Kind::Dir
+        {
+            return Err(Error::Protocol("path component conflict"));
+        }
+    }
+    if let Some(meta) = anchor.lstat(rel)?
+        && !matches!(meta.kind, crate::fsx::Kind::File { .. })
+    {
+        return Err(Error::Protocol("target path is not a regular file"));
+    }
+    Ok(())
+}
+
+fn sync_ref_parent(anchor: &crate::fsx::Anchor, rel: &[u8]) -> Result<(), Error> {
+    let component = crate::fsx::FsyncComponent::Reference;
+    if let Some(end) = rel.iter().rposition(|&b| b == b'/') {
+        anchor.sub(&rel[..end])?.sync_component(component)?;
+    } else {
+        anchor.sync_component(component)?;
+    }
+    Ok(())
+}
+
+fn format_push_reflog_line(
+    old: ObjectId,
+    new: ObjectId,
+    committer: &crate::write::Signature,
+    message: &[u8],
+) -> Vec<u8> {
+    let mut line = format!("{} {} ", old.to_hex(), new.to_hex()).into_bytes();
+    line.extend_from_slice(&committer.name);
+    line.extend_from_slice(b" <");
+    line.extend_from_slice(&committer.email);
+    line.extend_from_slice(b"> ");
+    let sign = if committer.offset_minutes < 0 {
+        '-'
+    } else {
+        '+'
+    };
+    let abs = committer.offset_minutes.unsigned_abs();
+    let (hh, mm) = (abs / 60, abs % 60);
+    line.extend_from_slice(format!("{} {sign}{hh:02}{mm:02}", committer.seconds).as_bytes());
+    if !message.is_empty() {
+        line.push(b'\t');
+        for &byte in message {
+            line.push(if byte == b'\n' || byte == b'\r' {
+                b' '
+            } else {
+                byte
+            });
+        }
+    }
+    line.push(b'\n');
+    line
+}
+
+fn encode_local_atomic_packed(refs: &BTreeMap<Vec<u8>, Oid>) -> Result<Vec<u8>, Error> {
+    const REF_COUNT_LIMIT: usize = 1_000_000;
+    const PACKED_REFS_LIMIT: usize = 64 * 1024 * 1024;
+    if refs.len() > REF_COUNT_LIMIT {
+        return Err(Error::Protocol("atomic packed refs exceed count limit"));
+    }
+    let mut bytes = b"# pack-refs with: sorted\n".to_vec();
+    for (name, id) in refs {
+        if bytes.len() + name.len() + id.as_bytes().len() * 2 + 2 > PACKED_REFS_LIMIT {
+            return Err(Error::Protocol("atomic packed refs exceed size limit"));
+        }
+        bytes.extend_from_slice(ObjectId::from(*id).to_string().as_bytes());
+        bytes.push(b' ');
+        bytes.extend_from_slice(name);
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
+/// Atomically publish a multi-ref local push on a files receiver while
+/// staging and publishing receiver reflogs under the held ref locks via
+/// lock-then-rename with fail-closed rollback on pre-publication failure.
+fn publish_local_atomic_files_refs(
+    repo: &Repository,
+    edits: &[RefEdit],
+    log: &TransportLog,
+    publish_objects: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    use crate::write::{LockFile, RefExpectation};
+
+    const PACKED_REFS_LIMIT: usize = 64 * 1024 * 1024;
+    const MAX_REFLOG_BYTES: usize = 64 * 1024 * 1024;
+
+    let anchor = repo.inner.shared();
+    let git = repo.inner.git_anchor();
+    let hash = repo.object_hash();
+    let log_mode = AtomicLogMode::from_repo(repo)?;
+
+    // Preflight every edit and reflog path before taking any lock or writing.
+    let mut names = BTreeSet::new();
+    let mut log_plan: Vec<(Vec<u8>, ObjectId, ObjectId, Vec<u8>)> = Vec::new();
+    let mut delete_log_paths: Vec<Vec<u8>> = Vec::new();
+    for edit in edits {
+        let name = edit.name.as_slice();
+        if !name.starts_with(b"refs/")
+            || crate::store::refs::is_per_worktree(name)
+            || validate_refname(name).is_err()
+            || !names.insert(name)
+            || matches!(edit.expected, RefExpectation::Any)
+            || matches!(edit.action, RefAction::Verify)
+        {
+            return Err(Error::Protocol("invalid atomic transport ref transaction"));
+        }
+        preflight_anchored_path(anchor, name)?;
+        let log_path = [b"logs/", name].concat();
+        match edit.action {
+            RefAction::Set(new) => {
+                if new.oid().kind() != hash || new.is_null() {
+                    return Err(Error::Protocol("invalid target object id"));
+                }
+                if let Some(message) = log.messages.get(name) {
+                    preflight_anchored_path(anchor, &log_path)?;
+                    let exists = anchor.lstat(&log_path)?.is_some();
+                    if exists || log_mode.creates(name) {
+                        let old = match edit.expected {
+                            RefExpectation::MustEqual(old) => old,
+                            RefExpectation::MustNotExist | RefExpectation::Any => {
+                                ObjectId::null(hash)
+                            }
+                        };
+                        log_plan.push((log_path, old, new, message.clone()));
+                    }
+                }
+            }
+            RefAction::Delete => {
+                if anchor.lstat(&log_path)?.is_some() {
+                    preflight_anchored_path(anchor, &log_path)?;
+                    delete_log_paths.push(log_path);
+                }
+            }
+            RefAction::Verify => {
+                return Err(Error::Protocol("invalid atomic ref action"));
+            }
+        }
+    }
+
+    let mut created_dirs: Vec<(Vec<u8>, crate::fsx::FileId)> = Vec::new();
+    let ensure_parent_dirs =
+        |path: &[u8], created: &mut Vec<(Vec<u8>, crate::fsx::FileId)>| -> Result<(), Error> {
+            for (index, &byte) in path.iter().enumerate() {
+                if byte == b'/' && anchor.mkdir(&path[..index])? {
+                    let dir = path[..index].to_vec();
+                    let identity = anchor.sub(&dir)?.id()?;
+                    sync_ref_parent(anchor, &dir)?;
+                    created.push((dir, identity));
+                }
+            }
+            Ok(())
+        };
+
+    let operation = (|| -> Result<(), Error> {
+        let head_lock = repo.inner.lock_ref(git, b"HEAD")?;
+        if let Some(AtomicLooseRef::Symbolic(target)) = read_atomic_loose(git, b"HEAD", hash)?
+            && edits.iter().any(|edit| {
+                edit.name == target && (!repo.is_bare() || matches!(edit.action, RefAction::Delete))
+            })
+        {
+            return Err(Error::Protocol("push would change the checked-out branch"));
+        }
+
+        let mut packed_lock = repo.inner.lock_ref(anchor, b"packed-refs")?;
+        let packed_bytes = crate::store::read_optional(anchor, b"packed-refs", PACKED_REFS_LIMIT)?
+            .unwrap_or_default();
+        let mut packed: BTreeMap<Vec<u8>, Oid> =
+            crate::store::refs::parse_packed(&packed_bytes, hash)?
+                .into_iter()
+                .map(|(name, entry)| (name, entry.oid))
+                .collect();
+        let mut final_names: BTreeSet<Vec<u8>> = repo
+            .inner
+            .reference_names_and_ids()?
+            .into_iter()
+            .map(|reference| reference.name)
+            .collect();
+
+        let mut locks = Vec::with_capacity(edits.len());
+        let mut loose = Vec::new();
+        for edit in edits {
+            let name = edit.name.as_slice();
+            ensure_parent_dirs(name, &mut created_dirs)?;
+            let lock = repo.inner.lock_ref(anchor, name)?;
+            let original = anchor.lstat(name)?;
+            let actual = match read_atomic_loose(anchor, name, hash)? {
+                Some(AtomicLooseRef::Direct(id)) => {
+                    let meta = original.ok_or(Error::Protocol("atomic loose ref changed"))?;
+                    packed.insert(name.to_vec(), id.oid());
+                    loose.push((locks.len(), name, meta));
+                    Some(id.oid())
+                }
+                Some(AtomicLooseRef::Symbolic(_)) => {
+                    return Err(Error::Protocol("symbolic transport destination"));
+                }
+                None => packed.get(name).copied(),
+            };
+            let expected = match edit.expected {
+                RefExpectation::MustEqual(id) => Some(id.oid()),
+                RefExpectation::MustNotExist | RefExpectation::Any => None,
+            };
+            if actual != expected {
+                return Err(Error::Protocol("atomic destination changed"));
+            }
+            match edit.action {
+                RefAction::Set(_) => {
+                    final_names.insert(name.to_vec());
+                }
+                RefAction::Delete => {
+                    final_names.remove(name);
+                }
+                RefAction::Verify => {
+                    return Err(Error::Protocol("invalid atomic ref action"));
+                }
+            }
+            locks.push(lock);
+        }
+
+        for edit in edits
+            .iter()
+            .filter(|edit| matches!(edit.action, RefAction::Set(_)))
+        {
+            let name = edit.name.as_slice();
+            let descendant = [name, b"/"].concat();
+            if name
+                .iter()
+                .enumerate()
+                .any(|(index, &byte)| byte == b'/' && final_names.contains(&name[..index]))
+                || final_names
+                    .range(descendant.clone()..)
+                    .next()
+                    .is_some_and(|next| next.starts_with(&descendant))
+            {
+                return Err(Error::Protocol("atomic ref namespace collision"));
+            }
+        }
+
+        // Stage all receiver reflog updates in their own lockfiles before
+        // publishing objects or packed-refs so any failure rolls back cleanly.
+        let mut staged_logs = Vec::with_capacity(log_plan.len());
+        for (log_path, old, new, message) in log_plan {
+            ensure_parent_dirs(&log_path, &mut created_dirs)?;
+            let mut log_lock =
+                LockFile::acquire_at(anchor, &log_path, crate::fsx::FsyncComponent::Reference)?;
+            let observed = anchor.lstat(&log_path)?;
+            let existing = crate::store::read_optional(anchor, &log_path, MAX_REFLOG_BYTES)?
+                .unwrap_or_default();
+            let line = format_push_reflog_line(old, new, &log.committer, &message);
+            if !existing.is_empty() {
+                log_lock.write_all(&existing)?;
+            }
+            log_lock.write_all(&line)?;
+            log_lock.sync_content()?;
+            staged_logs.push((log_path, log_lock, observed));
+        }
+
+        let mut delete_logs = Vec::with_capacity(delete_log_paths.len());
+        for log_path in delete_log_paths {
+            let log_lock =
+                LockFile::acquire_at(anchor, &log_path, crate::fsx::FsyncComponent::Reference)?;
+            let observed = anchor.lstat(&log_path)?;
+            delete_logs.push((log_path, log_lock, observed));
+        }
+
+        let before = if loose.is_empty() {
+            None
+        } else {
+            Some(encode_local_atomic_packed(&packed)?)
+        };
+        for edit in edits {
+            match edit.action {
+                RefAction::Set(id) => {
+                    packed.insert(edit.name.clone(), id.oid());
+                }
+                RefAction::Delete => {
+                    packed.remove(&edit.name);
+                }
+                RefAction::Verify => {
+                    return Err(Error::Protocol("invalid atomic ref action"));
+                }
+            }
+        }
+        let after = encode_local_atomic_packed(&packed)?;
+
+        head_lock.confirm_ownership()?;
+        for lock in &locks {
+            lock.confirm_ownership()?;
+        }
+        for (_, lock, _) in &staged_logs {
+            lock.confirm_ownership()?;
+        }
+        for (_, lock, _) in &delete_logs {
+            lock.confirm_ownership()?;
+        }
+        packed_lock.confirm_ownership()?;
+
+        failpoint("transport.refs-locked")?;
+        publish_objects()?;
+
+        if let Some(before) = before {
+            packed_lock.write_all(&before)?;
+            packed_lock.sync_content()?;
+            packed_lock.publish_synced()?;
+            packed_lock = repo.inner.lock_ref(anchor, b"packed-refs")?;
+            if crate::store::read_optional(anchor, b"packed-refs", PACKED_REFS_LIMIT)?.as_deref()
+                != Some(&before)
+            {
+                return Err(Error::Protocol(
+                    "packed refs changed during atomic preparation",
+                ));
+            }
+            let mut removed_from = BTreeSet::new();
+            for (index, name, observed) in loose {
+                locks[index].confirm_ownership()?;
+                if anchor.lstat(name)? != Some(observed) {
+                    return Err(Error::Protocol(
+                        "loose ref changed during atomic preparation",
+                    ));
+                }
+                anchor.unlink(name)?;
+                if let Some(end) = name.iter().rposition(|&b| b == b'/') {
+                    removed_from.insert(&name[..end]);
+                }
+            }
+            if crate::fsx::current_fsync_policy().should_sync(crate::fsx::FsyncComponent::Reference)
+            {
+                for dir in removed_from {
+                    anchor
+                        .sub(dir)?
+                        .sync_component(crate::fsx::FsyncComponent::Reference)?;
+                }
+            }
+            failpoint("transport.atomic-packed-prepared")?;
+        }
+
+        for lock in &locks {
+            lock.confirm_ownership()?;
+        }
+        for (_, lock, _) in &staged_logs {
+            lock.confirm_ownership()?;
+        }
+        for (_, lock, _) in &delete_logs {
+            lock.confirm_ownership()?;
+        }
+        packed_lock.confirm_ownership()?;
+
+        packed_lock.write_all(&after)?;
+        packed_lock.sync_content()?;
+
+        for (log_path, log_lock, observed) in staged_logs {
+            log_lock.confirm_ownership()?;
+            if anchor.lstat(&log_path)? != observed {
+                return Err(Error::Protocol("reflog changed during atomic push"));
+            }
+            log_lock.publish_synced()?;
+        }
+        failpoint("transport.ref-logged")?;
+
+        for lock in &locks {
+            lock.confirm_ownership()?;
+        }
+        packed_lock.confirm_ownership()?;
+        packed_lock.publish_synced()?;
+
+        for (log_path, log_lock, observed) in delete_logs {
+            log_lock.confirm_ownership()?;
+            if observed.is_some() && anchor.lstat(&log_path)? == observed {
+                anchor.unlink(&log_path)?;
+                sync_ref_parent(anchor, &log_path)?;
+            }
+        }
+        Ok(())
+    })();
+
+    if operation.is_err() {
+        for (dir, identity) in created_dirs.into_iter().rev() {
+            if anchor
+                .lstat(&dir)
+                .is_ok_and(|meta| meta.is_some_and(|meta| meta.id == identity))
+            {
+                let _ = anchor.rmdir(&dir);
+            }
+        }
+    }
+    operation
 }
 
 fn push_pack(

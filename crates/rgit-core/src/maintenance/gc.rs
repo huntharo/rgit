@@ -4,8 +4,11 @@ use std::{
 };
 
 use crate::{
-    Error, Repository,
-    store::{config, odb::Object},
+    Error, ObjectId, Repository,
+    store::{
+        config,
+        odb::{Object, ReadSession},
+    },
     write::{
         failpoint,
         reflog_expire::{ExpireOptions, Expiry, Retention},
@@ -153,6 +156,18 @@ pub(super) fn gc(
         packed,
     )?;
 
+    // Match C Git's gc repack behavior when an existing commit-graph (single or
+    // split chain) still names a pruned unreachable parent reachable from an
+    // unexpired unreachable commit.
+    let stale_cutoff = if use_cruft {
+        cruft_cutoff.map(|seconds| (i64::from(seconds), 0))
+    } else {
+        cutoff
+    };
+    if let Some(active_cutoff) = stale_cutoff {
+        check_stale_commit_graph(storage, &input, &reachable, &shallow, active_cutoff)?;
+    }
+
     failpoint("maintenance.gc-before-repack")?;
     guard.confirm_ownership()?;
     if use_cruft {
@@ -178,7 +193,7 @@ pub(super) fn gc(
                 write_midx: true,
                 write_bitmap: bitmap && storage.db.alternate_count() == 0,
                 local: true,
-                write_rev_index: None,
+                ..RepackOptions::default()
             },
             &reachable_selected,
             cruft_cutoff,
@@ -225,7 +240,7 @@ pub(super) fn gc(
                 write_midx: true,
                 write_bitmap: bitmap && storage.db.alternate_count() == 0,
                 local: true,
-                write_rev_index: None,
+                ..RepackOptions::default()
             },
             &selected,
             PackStrategy {
@@ -248,6 +263,104 @@ pub(super) fn gc(
     if graph {
         guard.confirm_ownership()?;
         super::commit_graph::write(storage, reachable.commits, &Default::default())?;
+    }
+    Ok(())
+}
+
+/// Detect stale commit-graph entries referenced by unexpired unreachable
+/// commits, matching C Git's `fatal: unable to read <oid>` failure so callers
+/// (such as stale commit-graph recovery paths) can detect and rebuild the graph.
+fn check_stale_commit_graph(
+    storage: &Storage<'_>,
+    input: &Inputs<'_>,
+    reachable: &Reachable,
+    shallow: &BTreeSet<rgit_kernel::oid::Oid>,
+    cutoff: (i64, u32),
+) -> Result<(), Error> {
+    if !shallow.is_empty()
+        || storage.repo.config_bool("core.commitGraph")? == Some(false)
+        || !crate::replace::for_reads(&storage.repo.inner)?.is_empty()
+    {
+        return Ok(());
+    }
+    let Ok(Some((graph, _))) = crate::store::commit_graph::load(&storage.objects, storage.hash)
+    else {
+        return Ok(());
+    };
+    if graph.commits.is_empty() {
+        return Ok(());
+    }
+
+    let mut visited = vec![false; graph.commits.len()];
+    let mut stack = Vec::new();
+
+    for (&id, meta) in &input.loose {
+        if reachable.links.contains_key(&id) || meta.mtime < cutoff {
+            continue;
+        }
+        if let Some(row) = graph.position(id) {
+            if !visited[row] {
+                visited[row] = true;
+                stack.push(row);
+            }
+        } else if let Some((rgit_kernel::oid::ObjectKind::Commit, _)) =
+            storage.db.loose_header(id)?
+            && let Some(object) = crate::store::loose::read(&storage.objects, id)?
+            && let Ok(parents) = crate::graph::commit_parents(&object.data, storage.hash)
+        {
+            for parent in parents {
+                if let Some(row) = graph.position(parent.oid())
+                    && !visited[row]
+                {
+                    visited[row] = true;
+                    stack.push(row);
+                }
+            }
+        }
+    }
+
+    for id in input.unexpired_packed_ids(cutoff) {
+        if reachable.links.contains_key(&id) {
+            continue;
+        }
+        if let Some(row) = graph.position(id)
+            && !visited[row]
+        {
+            visited[row] = true;
+            stack.push(row);
+        }
+    }
+
+    let mut reader = None;
+    while let Some(row) = stack.pop() {
+        let id = graph.commits[row].id;
+        if reachable.links.contains_key(&id) {
+            continue;
+        }
+        let present = if input.packed_ids.contains(&id) || input.loose.contains_key(&id) {
+            true
+        } else {
+            match reader
+                .get_or_insert_with(|| ReadSession::new(&storage.db))
+                .read_header(id)
+            {
+                Ok(_) => true,
+                Err(crate::store::Error::MissingObject(_)) => false,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        if !present {
+            return Err(
+                std::io::Error::other(format!("unable to read {}", ObjectId::from(id))).into(),
+            );
+        }
+        for &parent in &graph.parents[row] {
+            let parent = parent as usize;
+            if !visited[parent] {
+                visited[parent] = true;
+                stack.push(parent);
+            }
+        }
     }
     Ok(())
 }

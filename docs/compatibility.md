@@ -4560,8 +4560,10 @@ These behaviors were found or confirmed by the clean-room audit in
   restores every path.
 - **Local push reflogs.** A local push records Git's `push` reflog line on
   the receiver for each updated reference, subject to the receiver's
-  `core.logAllRefUpdates`. An atomic multi-reference push on a files
-  receiver does not write them yet.
+  `core.logAllRefUpdates`, across both single-ref and atomic multi-reference
+  pushes on files and reftable receivers (SHA-1 and SHA-256). Atomic multi-ref
+  files pushes stage receiver reflogs via lock-then-rename under the held ref
+  locks with fail-closed rollback before `packed-refs` publication.
 - **fast-import.** `from 0000…` starts a commit without a parent, and resets a
   branch so that it is deleted unless a later commit recreates it.
   `--signed-commits=verbatim` (the default), `warn-verbatim`, `strip`,
@@ -4672,11 +4674,29 @@ These behaviors were found or confirmed by the clean-room audit in
 - SSH signing refuses a bare literal public key or an external SSH signing
   program. Use a private key path or the supported `key::` agent form.
 
-In PwrGit's stale commit-graph recovery fixtures, both the single file and
-split chain still name an unreachable parent after its loose object is deleted.
-`rgit commit-graph verify` reports the missing object and exits 1.
-`rgit gc` completes with exit 0, so the two tests expecting a failed repack
-and an `unable to read` diagnostic do not enter their repair path.
+In PwrGit's stale commit-graph recovery fixtures, both single commit-graph
+files and split commit-graph chains that still name a pruned unreachable parent
+reachable from an unexpired unreachable commit cause `rgit gc` (when pruning is
+active and `core.commitGraph` is not disabled) to fail with exit 128 and
+`fatal: unable to read <oid>`, matching C Git so callers enter their
+`commit-graph verify` + `commit-graph write --reachable` repair path cleanly.
+
+### Maintenance parity (`commit-graph write` & `repack`, PWR-993)
+
+- **`rgit commit-graph write`** supports `--reachable`, `--stdin-packs`,
+  `--stdin-commits`, default all-packs mode (when none of the three input
+  selectors is given), and `--append`, in combination with `--split[=merge|no-merge|replace]`,
+  `--changed-paths`, `--size-multiple`, and `--max-commits` across SHA-1 and
+  SHA-256. Mutually exclusive selectors fail with Git's `use at most one of
+  --reachable, --stdin-commits, or --stdin-packs` diagnostic.
+- **`rgit repack`** supports `--max-pack-size=<n>` (with optional `k`/`m`/`g`
+  suffix, `pack.packSizeLimit` fallback, 1 MiB minimum clamp with warning, and
+  oversized single-object packs), repeatable `--keep-pack=<pack-name>` (`.pack`
+  or `.idx`), and `--[no-]pack-kept-objects`. Kept packs are preserved intact
+  without repacking their objects (`.keep` packs include their objects when
+  `--pack-kept-objects` is given or implicitly for single-pack `-b` bitmaps
+  without `--write-midx`). Split repacks disable single-pack `-b` bitmaps
+  without `--write-midx` and support multi-pack bitmaps with `-m -b`.
 
 ### Local fork synchronization (PWR-884)
 

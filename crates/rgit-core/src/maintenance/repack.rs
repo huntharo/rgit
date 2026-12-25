@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufWriter, Read},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
 };
 
 use rgit_kernel::oid::Oid;
@@ -12,9 +12,16 @@ use crate::{
     store::{
         bitmap, loose, midx,
         odb::{Object, ObjectDatabase, PACK_INDEX_LIMIT, PackInventory, ReadSession},
-        pack::{PackStream, transfer::encode_index, write::PackWriter},
+        pack::{
+            PackStream,
+            transfer::{encode_index, full_object_header},
+            write::{HEADER, PackWriter},
+        },
     },
-    write::{LockFile, failpoint, object::unique_suffix},
+    write::{
+        LockFile, failpoint,
+        object::{compress_with, unique_suffix},
+    },
 };
 
 use super::{
@@ -28,6 +35,7 @@ use super::{
 
 const MIDX: &[u8] = b"multi-pack-index";
 const MAX_PACKS: usize = 96;
+const MIN_PACK_SIZE: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RepackOptions {
@@ -41,6 +49,12 @@ pub struct RepackOptions {
     pub local: bool,
     /// Override `pack.writeReverseIndex` (defaults to repository config, else `true`).
     pub write_rev_index: Option<bool>,
+    /// Split output packs at this byte size (`--max-pack-size` / `pack.packSizeLimit`).
+    /// `Some(0)` disables any configured limit; positive values below 1 MiB clamp to 1 MiB.
+    pub max_pack_size: Option<u64>,
+    /// Override whether `.keep` pack objects are packed into the new pack
+    /// (`Some(true)` for `--pack-kept-objects`, `Some(false)` for `--no-pack-kept-objects`).
+    pub pack_kept_objects: Option<bool>,
 }
 
 impl Repository {
@@ -82,12 +96,24 @@ impl Repository {
         Ok(result)
     }
 
-    pub fn repack_geometric(&self, mut options: RepackOptions, factor: u64) -> Result<(), Error> {
+    pub fn repack_geometric(&self, options: RepackOptions, factor: u64) -> Result<(), Error> {
+        self.repack_geometric_with_kept(options, factor, &[])
+    }
+
+    pub fn repack_geometric_with_kept(
+        &self,
+        mut options: RepackOptions,
+        factor: u64,
+        keep_packs: &[Vec<u8>],
+    ) -> Result<(), Error> {
         if factor < 2 || options.all {
             return Err(Error::UnsupportedCapability(
                 "geometric repack requires a factor of at least 2 and excludes -a/-A",
             ));
         }
+        let kept_cli = normalize_keep_packs(keep_packs)?;
+        let max_pack_size = resolve_max_pack_size(self, options.max_pack_size)?;
+        options.max_pack_size = max_pack_size;
         options.write_bitmap |= self.config_bool("repack.writebitmaps")? == Some(true);
         if options.write_bitmap && !options.write_midx {
             return Err(Error::UnsupportedCapability(
@@ -98,7 +124,7 @@ impl Repository {
         storage.mutation_policy()?;
         storage.deletion_policy(options.delete)?;
         let input = Inputs::read(&storage)?;
-        let (retire, mut selected) = input.geometric_batch(factor);
+        let (retire, mut selected) = input.geometric_batch_excluding(factor, &kept_cli);
         selected.extend(
             input
                 .loose
@@ -119,13 +145,25 @@ impl Repository {
             PackStrategy {
                 retire_only: Some(&retire),
                 prefer_largest: true,
+                keep_packs: &kept_cli,
                 ..Default::default()
             },
             |_| options.delete,
         )
     }
 
-    pub fn repack(&self, mut options: RepackOptions) -> Result<(), Error> {
+    pub fn repack(&self, options: RepackOptions) -> Result<(), Error> {
+        self.repack_with_kept(options, &[])
+    }
+
+    pub fn repack_with_kept(
+        &self,
+        mut options: RepackOptions,
+        keep_packs: &[Vec<u8>],
+    ) -> Result<(), Error> {
+        let kept_cli = normalize_keep_packs(keep_packs)?;
+        let max_pack_size = resolve_max_pack_size(self, options.max_pack_size)?;
+        options.max_pack_size = max_pack_size;
         let storage = Storage::open(self)?;
         options.write_bitmap |= self.config_bool("repack.writebitmaps")? == Some(true);
         if options.write_bitmap {
@@ -142,14 +180,61 @@ impl Repository {
         } else {
             Inputs::read(&storage)?
         };
+        // Match Git's kept-pack rules:
+        // - `.keep` packs are excluded unless `--pack-kept-objects` is enabled
+        //   (or implicitly when writing a single-pack bitmap without MIDX and
+        //   `--no-pack-kept-objects` was not passed).
+        // - `--keep-pack=<name>` packs are excluded from repacking and preserved
+        //   intact unless `--pack-kept-objects` is explicitly requested? Wait:
+        //   in C Git `--keep-pack` always excludes the named pack's objects
+        //   from the new pack and disables single-pack bitmaps without MIDX.
+        let pack_dot_keep = options
+            .pack_kept_objects
+            .unwrap_or(options.write_bitmap && !options.write_midx);
+        let has_excluded_dot_keep = !pack_dot_keep
+            && input
+                .packs
+                .keys()
+                .any(|name| input.pack_files.contains_key(&sibling(name, b".keep")));
+        let has_excluded_cli_keep = input.packs.keys().any(|name| kept_cli.contains(name));
+        if options.write_bitmap
+            && !options.write_midx
+            && (max_pack_size.is_some() || has_excluded_dot_keep || has_excluded_cli_keep)
+        {
+            options.write_bitmap = false;
+        }
+        let mut kept_excluded_ids = BTreeSet::new();
+        for (name, rows) in &input.packs {
+            let dot_keep = input.pack_files.contains_key(&sibling(name, b".keep"));
+            let cli_keep = kept_cli.contains(name);
+            if cli_keep || (dot_keep && !pack_dot_keep) {
+                kept_excluded_ids.extend(rows.keys().copied());
+            }
+        }
         let mut selected: BTreeSet<_> = input
             .loose
             .keys()
-            .filter(|oid| options.all || !input.packed_ids.contains(oid))
+            .filter(|oid| {
+                (options.all || !input.packed_ids.contains(oid)) && !kept_excluded_ids.contains(oid)
+            })
             .copied()
             .collect();
         if options.all {
-            selected.extend(input.non_cruft_packed_ids());
+            for (name, rows) in &input.packs {
+                if input.pack_files.contains_key(&sibling(name, b".mtimes")) {
+                    continue;
+                }
+                let dot_keep = input.pack_files.contains_key(&sibling(name, b".keep"));
+                let cli_keep = kept_cli.contains(name);
+                if cli_keep || (dot_keep && !pack_dot_keep) {
+                    continue;
+                }
+                for &oid in rows.keys() {
+                    if !kept_excluded_ids.contains(&oid) {
+                        selected.insert(oid);
+                    }
+                }
+            }
         }
         if storage.db.alternate_count() > 0 {
             if options.all && !options.local {
@@ -180,10 +265,20 @@ impl Repository {
                             .ok_or(crate::store::Error::MissingObject(id))?;
                         super::expect_kind(expected, *actual)?;
                     }
-                    selected.extend(types.into_keys());
+                    selected.extend(
+                        types
+                            .into_keys()
+                            .filter(|id| !kept_excluded_ids.contains(id)),
+                    );
                 } else {
                     let reachable = storage.closure(roots, &shallow, false, Default::default())?;
-                    selected.extend(reachable.links.keys().copied());
+                    selected.extend(
+                        reachable
+                            .links
+                            .keys()
+                            .copied()
+                            .filter(|id| !kept_excluded_ids.contains(id)),
+                    );
                 }
             } else {
                 // A bitmap needs a closed object set, which a pack that
@@ -197,6 +292,7 @@ impl Repository {
             &selected,
             PackStrategy {
                 known_links: Some(bitmap::Known::Packed(known)),
+                keep_packs: &kept_cli,
                 ..Default::default()
             },
             |_| options.delete,
@@ -209,9 +305,21 @@ impl Repository {
     /// from a newer kept cruft object) are expired.
     pub fn repack_cruft(
         &self,
-        mut options: RepackOptions,
+        options: RepackOptions,
         expiration: Option<&str>,
     ) -> Result<(), Error> {
+        self.repack_cruft_with_kept(options, expiration, &[])
+    }
+
+    pub fn repack_cruft_with_kept(
+        &self,
+        mut options: RepackOptions,
+        expiration: Option<&str>,
+        keep_packs: &[Vec<u8>],
+    ) -> Result<(), Error> {
+        let kept_cli = normalize_keep_packs(keep_packs)?;
+        let max_pack_size = resolve_max_pack_size(self, options.max_pack_size)?;
+        options.max_pack_size = max_pack_size;
         let cutoff = expiration
             .map(parse_cruft_expiration)
             .transpose()?
@@ -235,9 +343,26 @@ impl Repository {
         if storage.db.alternate_count() > 0 && options.local {
             options.write_bitmap = false;
         }
-        // Keep objects already covered by `.keep` packs out of the new main pack.
+        let pack_dot_keep = options
+            .pack_kept_objects
+            .unwrap_or(options.write_bitmap && !options.write_midx);
+        let has_excluded_dot_keep = !pack_dot_keep
+            && input
+                .packs
+                .keys()
+                .any(|name| input.pack_files.contains_key(&sibling(name, b".keep")));
+        let has_excluded_cli_keep = input.packs.keys().any(|name| kept_cli.contains(name));
+        if options.write_bitmap
+            && !options.write_midx
+            && (max_pack_size.is_some() || has_excluded_dot_keep || has_excluded_cli_keep)
+        {
+            options.write_bitmap = false;
+        }
+        // Keep objects already covered by excluded `.keep` or `--keep-pack` packs out of the new main pack.
         for (name, rows) in &input.packs {
-            if input.pack_files.contains_key(&sibling(name, b".keep")) {
+            let dot_keep = input.pack_files.contains_key(&sibling(name, b".keep"));
+            let cli_keep = kept_cli.contains(name);
+            if cli_keep || (dot_keep && !pack_dot_keep) {
                 for id in rows.keys() {
                     reachable_ids.remove(id);
                 }
@@ -250,6 +375,7 @@ impl Repository {
             cutoff,
             PackStrategy {
                 known_links: Some(crate::store::bitmap::Known::Reachable(&reachable.links)),
+                keep_packs: &kept_cli,
                 ..Default::default()
             },
             false,
@@ -257,14 +383,30 @@ impl Repository {
     }
 }
 
-#[derive(Default)]
+static EMPTY_KEEP_PACKS: BTreeSet<Vec<u8>> = BTreeSet::new();
+
 pub(super) struct PackStrategy<'a> {
     pub gc: Option<super::gc::GcGuards<'a>>,
     pub aggressive: bool,
     pub keep: Option<&'a [u8]>,
+    pub keep_packs: &'a BTreeSet<Vec<u8>>,
     pub retire_only: Option<&'a BTreeSet<Vec<u8>>>,
     pub prefer_largest: bool,
     pub known_links: Option<bitmap::Known<'a>>,
+}
+
+impl Default for PackStrategy<'_> {
+    fn default() -> Self {
+        Self {
+            gc: None,
+            aggressive: false,
+            keep: None,
+            keep_packs: &EMPTY_KEEP_PACKS,
+            retire_only: None,
+            prefer_largest: false,
+            known_links: None,
+        }
+    }
 }
 
 pub(super) struct Inputs<'a> {
@@ -415,6 +557,8 @@ impl<'a> Inputs<'a> {
 
         let retained = if strategy.aggressive
             || strategy.keep.is_some()
+            || !strategy.keep_packs.is_empty()
+            || options.max_pack_size.is_some()
             || selected.is_empty()
             || !self.loose.is_empty()
         {
@@ -432,10 +576,12 @@ impl<'a> Inputs<'a> {
             Some(flag) => flag,
             None => write_rev_index_configured(Some(storage.repo))?,
         };
-        let staged = if selected.is_empty() || retained.is_some() {
-            None
+        let staged: Vec<StagedPack<'_>> = if selected.is_empty() || retained.is_some() {
+            Vec::new()
+        } else if let Some(limit) = options.max_pack_size {
+            StagedPack::encode_split(storage, &pack, selected, write_rev, limit, &mut self.reader)?
         } else {
-            Some(StagedPack::encode(
+            vec![StagedPack::encode(
                 storage,
                 &pack,
                 selected,
@@ -443,14 +589,30 @@ impl<'a> Inputs<'a> {
                 write_rev,
                 None,
                 &mut self.reader,
-            )?)
+            )?]
         };
-        let output = staged.as_ref().map(|s| (s.idx_name(), s.hash)).or(retained);
+        let output = if staged.len() == 1 {
+            Some((staged[0].idx_name(), staged[0].hash))
+        } else if staged.is_empty() {
+            retained
+        } else {
+            staged
+                .iter()
+                .max_by_key(|s| s.entries.len())
+                .map(|s| (s.idx_name(), s.hash))
+        };
         let write_midx = options.write_midx || self.midx.is_some();
-        let replace =
-            staged.is_some() && options.delete && (options.all || strategy.retire_only.is_some());
+        let has_kept = strategy.keep.is_some()
+            || !strategy.keep_packs.is_empty()
+            || self
+                .packs
+                .keys()
+                .any(|name| self.pack_files.contains_key(&sibling(name, b".keep")));
+        let replace = options.delete
+            && (options.all || strategy.retire_only.is_some())
+            && (!staged.is_empty() || (selected.is_empty() && has_kept));
         if !created_pack_dir
-            && (staged.is_some()
+            && (!staged.is_empty()
                 || write_midx
                 || options.write_bitmap
                 || options.delete && !self.loose.is_empty())
@@ -472,8 +634,10 @@ impl<'a> Inputs<'a> {
             return Err(changed("multi-pack-index"));
         }
         self.confirm_packs(&pack)?;
-        if let Some(staged) = &staged {
-            staged.publish()?;
+        if !staged.is_empty() {
+            for item in &staged {
+                item.publish()?;
+            }
         } else if let Some((name, hash)) = &output {
             let (_, index) = self
                 .reader
@@ -495,11 +659,10 @@ impl<'a> Inputs<'a> {
         // Only the installed output and retained snapshot entries belong
         // in this MIDX. Never retire a pack discovered during a later scan.
         let mut final_packs = PackInventory::new();
-        if let Some(staged) = &staged {
+        for item in &staged {
             final_packs.insert(
-                staged.idx_name(),
-                staged
-                    .entries
+                item.idx_name(),
+                item.entries
                     .iter()
                     .map(|(&id, &(offset, _))| (id, offset))
                     .collect(),
@@ -512,6 +675,7 @@ impl<'a> Inputs<'a> {
             }
             if replace
                 && Some(name.as_slice()) != strategy.keep
+                && !strategy.keep_packs.contains(name)
                 && strategy.retire_only.is_none_or(|only| only.contains(name))
                 && !self.pack_files.contains_key(&sibling(name, b".keep"))
                 && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
@@ -527,7 +691,7 @@ impl<'a> Inputs<'a> {
         let mut bitmap = None;
         let midx = if write_midx {
             let bytes;
-            let preferred = if strategy.prefer_largest {
+            let preferred = if strategy.prefer_largest || staged.len() > 1 {
                 final_packs
                     .iter()
                     .max_by_key(|(_, rows)| rows.len())
@@ -560,7 +724,10 @@ impl<'a> Inputs<'a> {
             }
             Some(bytes)
         } else {
-            if let Some((name, hash)) = output.as_ref().filter(|_| !roots.is_empty()) {
+            if staged.len() <= 1
+                && options.max_pack_size.is_none()
+                && let Some((name, hash)) = output.as_ref().filter(|_| !roots.is_empty())
+            {
                 let pack_rows = final_packs
                     .get(name)
                     .ok_or_else(|| changed("output pack"))?;
@@ -704,6 +871,7 @@ impl<'a> Inputs<'a> {
         for (name, rows) in &self.packs {
             if self.pack_files.contains_key(&sibling(name, b".keep"))
                 || Some(name.as_slice()) == strategy.keep
+                || strategy.keep_packs.contains(name)
             {
                 kept_pack_ids.extend(rows.keys().copied());
             }
@@ -729,6 +897,7 @@ impl<'a> Inputs<'a> {
         for (name, rows) in &self.packs {
             if self.pack_files.contains_key(&sibling(name, b".keep"))
                 || Some(name.as_slice()) == strategy.keep
+                || strategy.keep_packs.contains(name)
             {
                 continue;
             }
@@ -810,10 +979,19 @@ impl<'a> Inputs<'a> {
         let pack = storage.objects.sub(b"pack")?;
         self.confirm_packs(&pack)?;
 
-        let staged_main = if reachable_selected.is_empty() {
-            None
+        let staged_main: Vec<StagedPack<'_>> = if reachable_selected.is_empty() {
+            Vec::new()
+        } else if let Some(limit) = options.max_pack_size {
+            StagedPack::encode_split(
+                storage,
+                &pack,
+                reachable_selected,
+                write_rev,
+                limit,
+                &mut self.reader,
+            )?
         } else {
-            Some(StagedPack::encode(
+            vec![StagedPack::encode(
                 storage,
                 &pack,
                 reachable_selected,
@@ -821,7 +999,7 @@ impl<'a> Inputs<'a> {
                 write_rev,
                 None,
                 &mut self.reader,
-            )?)
+            )?]
         };
         let staged_cruft = if cruft_selected.is_empty() {
             None
@@ -838,9 +1016,9 @@ impl<'a> Inputs<'a> {
         };
 
         let mut final_packs = self.packs.clone();
-        let main_idx = staged_main.as_ref().map(StagedPack::idx_name);
+        let main_idxs: BTreeSet<Vec<u8>> = staged_main.iter().map(StagedPack::idx_name).collect();
         let cruft_idx = staged_cruft.as_ref().map(StagedPack::idx_name);
-        if let Some(staged) = &staged_main {
+        for staged in &staged_main {
             final_packs.insert(
                 staged.idx_name(),
                 staged
@@ -863,9 +1041,10 @@ impl<'a> Inputs<'a> {
         let mut retire = Vec::new();
         if options.delete {
             for name in self.packs.keys() {
-                if main_idx.as_ref() != Some(name)
+                if !main_idxs.contains(name)
                     && cruft_idx.as_ref() != Some(name)
                     && Some(name.as_slice()) != strategy.keep
+                    && !strategy.keep_packs.contains(name)
                     && !self.pack_files.contains_key(&sibling(name, b".keep"))
                 {
                     final_packs.remove(name);
@@ -877,7 +1056,10 @@ impl<'a> Inputs<'a> {
             return Err(crate::store::Error::Limit("pack count").into());
         }
 
-        let main_output = staged_main.as_ref().map(|s| (s.idx_name(), s.hash));
+        let main_output = staged_main
+            .iter()
+            .max_by_key(|s| s.entries.len())
+            .map(|s| (s.idx_name(), s.hash));
         let mut bitmap = None;
         let midx = if (options.write_midx || self.midx.is_some()) && !final_packs.is_empty() {
             let mut bytes = midx::encode(storage.hash, &final_packs)?;
@@ -905,7 +1087,10 @@ impl<'a> Inputs<'a> {
             }
             Some(bytes)
         } else {
-            if let Some((name, hash)) = main_output.as_ref().filter(|_| !roots.is_empty()) {
+            if staged_main.len() <= 1
+                && options.max_pack_size.is_none()
+                && let Some((name, hash)) = main_output.as_ref().filter(|_| !roots.is_empty())
+            {
                 let pack_rows = final_packs
                     .get(name)
                     .ok_or_else(|| changed("output pack"))?;
@@ -936,7 +1121,7 @@ impl<'a> Inputs<'a> {
             None
         };
         if !created_pack_dir
-            && (staged_main.is_some()
+            && (!staged_main.is_empty()
                 || staged_cruft.is_some()
                 || midx.is_some()
                 || bitmap.is_some()
@@ -964,7 +1149,7 @@ impl<'a> Inputs<'a> {
             lock.sync_content()?;
         }
 
-        if let Some(staged) = &staged_main {
+        for staged in &staged_main {
             staged.publish()?;
         }
         if let Some(staged) = &staged_cruft {
@@ -1064,6 +1249,20 @@ impl<'a> Inputs<'a> {
             .collect()
     }
 
+    pub(super) fn unexpired_packed_ids(&self, cutoff: (i64, u32)) -> BTreeSet<Oid> {
+        self.packs
+            .iter()
+            .filter(|(name, _)| {
+                !self.pack_files.contains_key(&sibling(name, b".mtimes"))
+                    && self
+                        .pack_files
+                        .get(&sibling(name, b".pack"))
+                        .is_some_and(|meta| meta.mtime >= cutoff)
+            })
+            .flat_map(|(_, rows)| rows.keys().copied())
+            .collect()
+    }
+
     pub(super) fn pack_count(&self) -> usize {
         self.packs
             .keys()
@@ -1083,12 +1282,17 @@ impl<'a> Inputs<'a> {
             .map(|(name, rows)| (name.clone(), rows))
     }
 
-    fn geometric_batch(&self, factor: u64) -> (BTreeSet<Vec<u8>>, BTreeSet<Oid>) {
+    fn geometric_batch_excluding(
+        &self,
+        factor: u64,
+        keep_packs: &BTreeSet<Vec<u8>>,
+    ) -> (BTreeSet<Vec<u8>>, BTreeSet<Oid>) {
         let mut candidates: Vec<_> = self
             .packs
             .iter()
             .filter(|(name, _)| {
-                !self.pack_files.contains_key(&sibling(name, b".keep"))
+                !keep_packs.contains(*name)
+                    && !self.pack_files.contains_key(&sibling(name, b".keep"))
                     && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
             })
             .collect();
@@ -1332,6 +1536,141 @@ impl<'a> StagedPack<'a> {
         })
     }
 
+    fn encode_split(
+        storage: &Storage<'_>,
+        pack: &'a Anchor,
+        selected: &BTreeSet<Oid>,
+        write_rev: bool,
+        max_pack_size: u64,
+        read: &mut ReadSession<&ObjectDatabase>,
+    ) -> Result<Vec<Self>, Error> {
+        struct OpenSplit<'a> {
+            temp: TempPack<'a>,
+            file: BufWriter<std::fs::File>,
+            offset: u64,
+            entries: BTreeMap<Oid, (u64, u32)>,
+        }
+
+        impl<'a> OpenSplit<'a> {
+            fn start(pack: &'a Anchor) -> Result<Self, Error> {
+                let name = format!(".rgit-pack-{}", unique_suffix()).into_bytes();
+                if !pack.mkdir(&name)? {
+                    return Err(changed("staged pack directory"));
+                }
+                let staging = pack.sub(&name)?;
+                let file = staging.create_new(b"pack", 0o600)?;
+                let id = crate::fsx::file_id(&file)?;
+                let mut writer = BufWriter::with_capacity(128 * 1024, file);
+                writer.write_all(HEADER)?;
+                writer.write_all(&[0u8; 4])?;
+                Ok(Self {
+                    temp: TempPack {
+                        dir: pack,
+                        staging,
+                        name,
+                        id,
+                    },
+                    file: writer,
+                    offset: 12,
+                    entries: BTreeMap::new(),
+                })
+            }
+
+            fn finish(
+                self,
+                storage: &Storage<'_>,
+                write_rev: bool,
+            ) -> Result<StagedPack<'a>, Error> {
+                let count = u32::try_from(self.entries.len())
+                    .map_err(|_| crate::store::Error::Limit("repack object count"))?;
+                let mut file = self.file.into_inner().map_err(|err| err.into_error())?;
+                file.seek(SeekFrom::Start(8))?;
+                file.write_all(&count.to_be_bytes())?;
+                file.flush()?;
+                let (mut reader, pre_meta) = self.temp.staging.open_read(b"pack")?;
+                if pre_meta.id != self.temp.id || pre_meta.len != self.offset {
+                    return Err(changed("staged pack"));
+                }
+                let hash = loose::checksum(storage.hash, (&mut reader).take(self.offset))?;
+                drop(reader);
+                file.seek(SeekFrom::Start(self.offset))?;
+                file.write_all(hash.as_bytes())?;
+                crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
+                drop(file);
+                let (_, observed) = self.temp.staging.open_read(b"pack")?;
+                if observed.id != self.temp.id
+                    || observed.len != self.offset + storage.hash.byte_len() as u64
+                {
+                    return Err(changed("staged pack"));
+                }
+                failpoint("maintenance.temp-pack-synced")?;
+                let index = encode_index(hash, &self.entries)?;
+                let reverse = write_rev
+                    .then(|| crate::store::pack::encode_reverse(hash, &self.entries))
+                    .transpose()?;
+                Ok(StagedPack {
+                    temp: self.temp,
+                    synced: observed,
+                    hash,
+                    entries: self.entries,
+                    index,
+                    reverse,
+                    mtimes: None,
+                })
+            }
+        }
+
+        let hash_len = storage.hash.byte_len() as u64;
+        let mut staged = Vec::new();
+        let mut current = OpenSplit::start(pack)?;
+        let mut compressor = zlib_rs::Deflate::new(1, true, 15);
+        let mut scratch = vec![0u8; 64 * 1024];
+        let mut record = Vec::new();
+
+        for &oid in selected {
+            let object = read.read(oid)?;
+            record.clear();
+            full_object_header(&mut record, object.kind, object.data.len());
+            compressor.reset();
+            compress_with(
+                &mut record,
+                b"",
+                &object.data,
+                &mut compressor,
+                &mut scratch,
+            )?;
+            let record_len = record.len() as u64;
+            let would_end = current
+                .offset
+                .saturating_add(record_len)
+                .saturating_add(hash_len);
+            if !current.entries.is_empty() && would_end > max_pack_size {
+                if staged.len() + 1 >= MAX_PACKS {
+                    return Err(crate::store::Error::Limit("pack count").into());
+                }
+                staged.push(current.finish(storage, write_rev)?);
+                current = OpenSplit::start(pack)?;
+            }
+            let start = current.offset;
+            let mut crc = crc32fast::Hasher::new();
+            crc.update(&record);
+            current.file.write_all(&record)?;
+            current.offset = current
+                .offset
+                .checked_add(record_len)
+                .ok_or(crate::store::Error::Limit("pack size"))?;
+            current.entries.insert(oid, (start, crc.finalize()));
+        }
+
+        if !current.entries.is_empty() {
+            if staged.len() >= MAX_PACKS {
+                return Err(crate::store::Error::Limit("pack count").into());
+            }
+            staged.push(current.finish(storage, write_rev)?);
+        }
+        Ok(staged)
+    }
+
     fn idx_name(&self) -> Vec<u8> {
         format!("pack-{}.idx", ObjectId::from(self.hash)).into_bytes()
     }
@@ -1432,6 +1771,64 @@ impl<'a> StagedPack<'a> {
         check_file(dir, &idx, None)?;
         index_lock.publish_synced()
     }
+}
+
+fn normalize_keep_packs(keep_packs: &[Vec<u8>]) -> Result<BTreeSet<Vec<u8>>, Error> {
+    let mut normalized = BTreeSet::new();
+    for raw in keep_packs {
+        if raw.is_empty() || raw.contains(&b'/') || raw.contains(&b'\\') {
+            return Err(std::io::Error::other(format!(
+                "invalid --keep-pack name '{}'",
+                crate::BStr::new(raw)
+            ))
+            .into());
+        }
+        let idx = if let Some(stem) = raw.strip_suffix(b".pack") {
+            [stem, b".idx"].concat()
+        } else if raw.ends_with(b".idx") {
+            raw.clone()
+        } else {
+            [raw.as_slice(), b".idx"].concat()
+        };
+        normalized.insert(idx);
+    }
+    Ok(normalized)
+}
+
+fn resolve_max_pack_size(repo: &Repository, explicit: Option<u64>) -> Result<Option<u64>, Error> {
+    let raw = match explicit {
+        Some(0) => None,
+        Some(limit) => Some(limit),
+        None => match repo.config_value("pack.packSizeLimit") {
+            Some(bytes) => {
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|_| Error::UnsupportedCapability("non-UTF-8 pack.packSizeLimit"))?;
+                parse_pack_size_value(text)?
+            }
+            None => None,
+        },
+    };
+    Ok(raw.map(|limit| limit.max(MIN_PACK_SIZE)))
+}
+
+fn parse_pack_size_value(raw: &str) -> Result<Option<u64>, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(std::io::Error::other("invalid pack size limit: empty value").into());
+    }
+    let (digits, shift) = match trimmed.as_bytes().last() {
+        Some(b'k' | b'K') => (&trimmed[..trimmed.len() - 1], 10u32),
+        Some(b'm' | b'M') => (&trimmed[..trimmed.len() - 1], 20u32),
+        Some(b'g' | b'G') => (&trimmed[..trimmed.len() - 1], 30u32),
+        _ => (trimmed, 0u32),
+    };
+    let base: u64 = digits
+        .parse()
+        .map_err(|_| std::io::Error::other(format!("invalid pack size limit '{raw}'")))?;
+    let bytes = base
+        .checked_mul(1u64 << shift)
+        .ok_or_else(|| std::io::Error::other(format!("pack size limit '{raw}' overflows")))?;
+    Ok((bytes > 0).then_some(bytes))
 }
 
 fn verify_pack_checksum(dir: &Anchor, path: &[u8], hash: Oid) -> Result<(), Error> {

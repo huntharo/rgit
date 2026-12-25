@@ -113,6 +113,17 @@ pub(crate) struct Repack {
     /// Pack only objects stored in this repository, not its alternates.
     #[arg(short = 'l', long)]
     local: bool,
+    /// Split output packs at the given byte size (optional k/m/g suffix).
+    #[arg(long, value_name = "n")]
+    max_pack_size: Option<String>,
+    /// Exclude the named pack from repacking (may be repeated).
+    #[arg(long = "keep-pack", value_name = "pack-name")]
+    keep_packs: Vec<OsString>,
+    /// Include objects in `.keep` packs when repacking without deleting those packs.
+    #[arg(long, overrides_with = "no_pack_kept_objects")]
+    pack_kept_objects: bool,
+    #[arg(long, overrides_with = "pack_kept_objects")]
+    no_pack_kept_objects: bool,
 }
 
 #[derive(Args)]
@@ -193,10 +204,18 @@ pub(crate) enum CommitGraph {
 
 #[derive(Args)]
 pub(crate) struct CommitGraphWrite {
-    #[arg(long, required = true)]
+    #[arg(long)]
     reachable: bool,
     #[arg(long)]
+    stdin_packs: bool,
+    #[arg(long)]
+    stdin_commits: bool,
+    #[arg(long)]
+    append: bool,
+    #[arg(long, overrides_with = "no_changed_paths")]
     changed_paths: bool,
+    #[arg(long, overrides_with = "changed_paths")]
+    no_changed_paths: bool,
     /// Write a split chain: merge layers by default, or `no-merge` / `replace`.
     #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "merge")]
     split: Option<SplitArg>,
@@ -434,6 +453,21 @@ pub(crate) fn run(
                 }
                 return Ok(Some(0));
             }
+            let max_pack_size = match args.max_pack_size.as_deref() {
+                Some(raw) => Some(parse_pack_size_flag(raw)?),
+                None => None,
+            };
+            let pack_kept_objects = if args.pack_kept_objects {
+                Some(true)
+            } else if args.no_pack_kept_objects {
+                Some(false)
+            } else {
+                None
+            };
+            let keep_packs: Vec<Vec<u8>> = crate::metadata_cli::bytes(&args.keep_packs)?
+                .into_iter()
+                .map(|b| AsRef::<[u8]>::as_ref(&b).to_vec())
+                .collect();
             let options = RepackOptions {
                 all: args.all,
                 delete: args.delete,
@@ -441,13 +475,19 @@ pub(crate) fn run(
                 write_bitmap: args.write_bitmap,
                 local: args.local,
                 write_rev_index: None,
+                max_pack_size,
+                pack_kept_objects,
             };
             if args.cruft {
-                repo.repack_cruft(options, args.cruft_expiration.as_deref())?;
+                repo.repack_cruft_with_kept(
+                    options,
+                    args.cruft_expiration.as_deref(),
+                    &keep_packs,
+                )?;
             } else if let Some(factor) = args.geometric {
-                repo.repack_geometric(options, factor)?;
+                repo.repack_geometric_with_kept(options, factor, &keep_packs)?;
             } else {
-                repo.repack(options)?;
+                repo.repack_with_kept(options, &keep_packs)?;
             }
             0
         }
@@ -494,8 +534,16 @@ pub(crate) fn run(
         MaintenanceCommand::CommitGraph {
             action: CommitGraph::Write(args),
         } => {
-            repo.write_commit_graph_with(&CommitGraphOptions {
-                changed_paths: args.changed_paths,
+            let mode_count = usize::from(args.reachable)
+                + usize::from(args.stdin_packs)
+                + usize::from(args.stdin_commits);
+            if mode_count > 1 {
+                return Err(
+                    "use at most one of --reachable, --stdin-commits, or --stdin-packs".into(),
+                );
+            }
+            let options = CommitGraphOptions {
+                changed_paths: args.changed_paths && !args.no_changed_paths,
                 split: args.split.map(|split| match split {
                     SplitArg::Merge => SplitStrategy::Merge,
                     SplitArg::NoMerge => SplitStrategy::NoMerge,
@@ -503,7 +551,19 @@ pub(crate) fn run(
                 }),
                 size_multiple: args.size_multiple,
                 max_commits: args.max_commits,
-            })?;
+                append: args.append,
+            };
+            if args.reachable {
+                repo.write_commit_graph_with(&options)?;
+            } else if args.stdin_packs {
+                let lines = read_stdin_lines()?;
+                repo.write_commit_graph_from_packs(&lines, &options)?;
+            } else if args.stdin_commits {
+                let lines = read_stdin_lines()?;
+                repo.write_commit_graph_from_commits(&lines, &options)?;
+            } else {
+                repo.write_commit_graph_all_packs(&options)?;
+            }
             0
         }
         MaintenanceCommand::CommitGraph {
@@ -566,4 +626,47 @@ pub(crate) fn run(
     };
     out.flush()?;
     Ok(Some(code))
+}
+
+fn parse_pack_size_flag(raw: &str) -> Result<u64> {
+    const MIN_PACK_SIZE: u64 = 1024 * 1024;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid --max-pack-size: empty value".into());
+    }
+    let (digits, shift) = match trimmed.as_bytes().last() {
+        Some(b'k' | b'K') => (&trimmed[..trimmed.len() - 1], 10u32),
+        Some(b'm' | b'M') => (&trimmed[..trimmed.len() - 1], 20u32),
+        Some(b'g' | b'G') => (&trimmed[..trimmed.len() - 1], 30u32),
+        _ => (trimmed, 0u32),
+    };
+    let base: u64 = digits
+        .parse()
+        .map_err(|_| format!("invalid --max-pack-size value '{raw}'"))?;
+    let bytes = base
+        .checked_mul(1u64 << shift)
+        .ok_or_else(|| format!("--max-pack-size value '{raw}' overflows"))?;
+    if bytes > 0 && bytes < MIN_PACK_SIZE {
+        diagnostic!("warning: minimum pack size limit is 1 MiB");
+        return Ok(MIN_PACK_SIZE);
+    }
+    Ok(bytes)
+}
+
+fn read_stdin_lines() -> Result<Vec<Vec<u8>>> {
+    use std::io::BufRead;
+
+    const MAX_LINES: usize = 1_000_000;
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+    let mut lines = Vec::new();
+    let mut total = 0usize;
+    for entry in crate::runner::stdin().split(b'\n') {
+        let line = entry?;
+        total = total.saturating_add(line.len() + 1);
+        if lines.len() >= MAX_LINES || total > MAX_BYTES {
+            return Err("commit-graph stdin input exceeds limit".into());
+        }
+        lines.push(line);
+    }
+    Ok(lines)
 }
