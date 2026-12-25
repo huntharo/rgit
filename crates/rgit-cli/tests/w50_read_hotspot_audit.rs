@@ -840,6 +840,104 @@ fn symbolic_chains_and_dangling_targets_list_as_git() -> Result {
     Ok(())
 }
 
+/// A listing that took its `packed-refs` snapshot before another writer
+/// packed, created, moved and deleted references still lists every
+/// reference the writer left alone exactly once, with its value. A
+/// reference the writer touched appears in its old or its new state.
+#[cfg(debug_assertions)]
+#[test]
+fn ref_listings_cross_concurrent_packing_and_updates() -> Result {
+    use crate::lifecycle_support::crash::Paused;
+    use std::process::Command;
+
+    const FORMAT: &str = "--format=%(refname) %(objectname) %(*objectname) %(symref)";
+    fn rows(out: &[u8]) -> Result<Vec<String>> {
+        Ok(std::str::from_utf8(out)?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+    fn name(row: &str) -> &str {
+        row.split(' ').next().unwrap_or(row)
+    }
+    for hash in ["sha1", "sha256"] {
+        let dir = init(hash)?;
+        let root = dir.path();
+        for commit in 0..3 {
+            git(
+                root,
+                &["commit", "-q", "--allow-empty", "-m", &format!("c{commit}")],
+            )?;
+        }
+        git(root, &["tag", "-a", "-m", "note", "packed-tag", "HEAD~1"])?;
+        for branch in 0..4 {
+            let at = format!("HEAD~{}", branch % 3);
+            git(root, &["branch", &format!("packed/b{branch}"), &at])?;
+        }
+        git(root, &["pack-refs", "--all", "--prune"])?;
+        for branch in 0..4 {
+            let at = format!("HEAD~{}", branch % 3);
+            git(root, &["branch", &format!("loose/b{branch}"), &at])?;
+        }
+        git(root, &["tag", "-a", "-m", "note", "loose-tag", "HEAD"])?;
+        git(
+            root,
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/loose/b1"],
+        )?;
+        // Packed and loose at once, with the loose value newer.
+        git(root, &["update-ref", "refs/heads/packed/b0", "HEAD~1"])?;
+        for round in 0..3 {
+            let before = rows(&git(root, &["for-each-ref", FORMAT])?.stdout)?;
+            let mut read = Command::new(env!("CARGO_BIN_EXE_rgit"));
+            read.arg("-C").arg(root).args(["for-each-ref", FORMAT]);
+            let paused = Paused::spawn(&mut read, "inspect.refs-snapshot")?;
+            let touched: &[&str] = match round {
+                0 => {
+                    git(root, &["pack-refs", "--all", "--prune"])?;
+                    &[]
+                }
+                1 => {
+                    git(root, &["update-ref", "refs/heads/new/r1", "HEAD~1"])?;
+                    git(root, &["update-ref", "-d", "refs/heads/loose/b3"])?;
+                    git(root, &["pack-refs", "--all", "--prune"])?;
+                    &["refs/heads/new/r1", "refs/heads/loose/b3"]
+                }
+                _ => {
+                    git(root, &["update-ref", "refs/heads/packed/b2", "HEAD"])?;
+                    git(root, &["update-ref", "-d", "refs/heads/packed/b1"])?;
+                    &["refs/heads/packed/b2", "refs/heads/packed/b1"]
+                }
+            };
+            let out = paused.release()?;
+            assert!(out.status.success(), "{hash} round {round}: {out:?}");
+            let listed = rows(&out.stdout)?;
+            let after = rows(&git(root, &["for-each-ref", FORMAT])?.stdout)?;
+            let label = format!("{hash} round {round}: {listed:?}");
+            assert!(
+                listed
+                    .windows(2)
+                    .all(|pair| name(&pair[0]) < name(&pair[1])),
+                "{label}"
+            );
+            let untouched = |rows: &[String]| -> Vec<String> {
+                rows.iter()
+                    .filter(|row| !touched.contains(&name(row)))
+                    .cloned()
+                    .collect()
+            };
+            assert_eq!(untouched(&listed), untouched(&before), "{label}");
+            assert_eq!(untouched(&before), untouched(&after), "{label}");
+            for row in listed.iter().filter(|row| touched.contains(&name(row))) {
+                assert!(
+                    before.contains(row) || after.contains(row),
+                    "{row}: {label}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn seeded_ref_listings_match_git_in_every_writer_state() -> Result {
     for hash in ["sha1", "sha256"] {
