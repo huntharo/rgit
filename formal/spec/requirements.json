@@ -9798,22 +9798,22 @@
       "rust_symbol": "crates/rgit-core/src/store/pack.rs::indexed_incremental_pack_bounds_scattered_reads"
     },
     "REQ-PERF-912": {
-      "statement": "Large packed reference files retain all ten thousand SHA-1 or SHA-256 names in one row table.",
+      "statement": "Large sorted packed reference files retain all ten thousand SHA-1 or SHA-256 names without serial replay on the calling thread.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/src/store/refs/packed.rs::large_files_keep_peels_and_reject_duplicates"
+      "rust_symbol": "crates/rgit-core/src/store/refs.rs::packed_runs_keep_peels_and_reject_cross_run_duplicates"
     },
     "REQ-PERF-913": {
-      "statement": "CRLF peeled IDs stay attached to the packed reference above them.",
+      "statement": "CRLF peeled IDs stay attached across packed reference run boundaries.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/src/store/refs/packed.rs::large_files_keep_peels_and_reject_duplicates"
+      "rust_symbol": "crates/rgit-core/src/store/refs.rs::packed_runs_keep_peels_and_reject_cross_run_duplicates"
     },
     "REQ-PERF-914": {
-      "statement": "Duplicate packed reference names are rejected even far apart in the file.",
+      "statement": "Duplicate names across packed reference runs are rejected with the serial error.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-core/src/store/refs/packed.rs::large_files_keep_peels_and_reject_duplicates"
+      "rust_symbol": "crates/rgit-core/src/store/refs.rs::packed_runs_keep_peels_and_reject_cross_run_duplicates"
     },
     "REQ-PERF-934": {
       "statement": "SHA-1 and SHA-256 graphs with corrected dates check both generation recurrences in one file-order pass and reject a cycle even with a valid checksum.",
@@ -10432,6 +10432,84 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/w54_transport_dst_mbt.rs::http_backend_and_fetch_pack_scaling_audit"
+    },
+    "REQ-PERF-700": {
+      "statement": "Claims that meet again below a merge are walked once, so blame visits each line at most once per commit however many merges there are.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/blame.rs::claims_that_meet_below_merges_are_walked_once"
+    },
+    "REQ-PERF-701": {
+      "statement": "A log limited to fifty commits reads the same number of commits in histories of 500, 1000 and 2000 commits, with and without a commit-graph.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w50_read_hotspot_scaling.rs::bounded_log_work_ignores_history_length"
+    },
+    "REQ-PERF-702": {
+      "statement": "Listing one directory of refs reads only the objects of its own refs, whatever the number of refs beside it.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w50_read_hotspot_scaling.rs::one_directory_of_refs_costs_the_same_in_any_repository"
+    },
+    "REQ-PERF-703": {
+      "statement": "A prefix or name lookup in a sorted packed-refs file reads a bounded number of bytes around the lines it returns.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/refs/packed.rs::large_files_are_searched_with_few_bytes"
+    },
+    "REQ-PARITY-600": {
+      "statement": "Moved and copied blocks take the blame as in C Git for -M and every level of -C, including ties and files past the common-tail blocks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w52_read_parity.rs::moved_and_copied_blocks_match_git"
+    },
+    "REQ-PARITY-601": {
+      "statement": "Blame across merges and renames matches C Git byte for byte, forward and reverse, in human and porcelain formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w52_read_parity.rs::blame_through_merges_matches_git"
+    },
+    "REQ-PARITY-602": {
+      "statement": "Ref patterns fold case only for whole names and version sorts compare leading zeros as C Git does, for files and reftable storage.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w52_read_parity.rs::ref_patterns_and_version_order_match_git"
+    },
+    "REQ-PARITY-603": {
+      "statement": "Simplified history keeps C Git's order and rewritten parents, and --follow, -S and -G paginate as C Git does.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w52_read_parity.rs::log_order_parents_and_follow_match_git"
+    },
+    "REQ-PARITY-604": {
+      "statement": "Rename, copy, -B and dirstat scoring matches C Git for swaps, CRLF text, mode-only changes and blank-line hunks, staged and unstaged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w52_read_parity.rs::rewrites_and_dirstat_match_git"
+    },
+    "REQ-PARITY-605": {
+      "statement": "Seeded merge histories blame identically to C Git under random option combinations for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w52_read_hotspot_mbt.rs::seeded_blame_over_merges_and_moves_matches_git"
+    },
+    "REQ-PARITY-606": {
+      "statement": "Seeded log and rev-list filters, simplification and formats agree with C Git for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w52_read_hotspot_mbt.rs::seeded_history_filters_match_git"
+    },
+    "REQ-PARITY-607": {
+      "statement": "Seeded for-each-ref queries agree with C Git for packed, loose and reftable refs under SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w52_read_hotspot_mbt.rs::seeded_ref_queries_match_git_for_both_storages"
+    },
+    "REQ-PARITY-608": {
+      "statement": "Seeded diff statistics agree with C Git across algorithms, similarity, whitespace, type and mode changes for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w52_read_hotspot_mbt.rs::seeded_diff_statistics_match_git"
     }
   }
 }

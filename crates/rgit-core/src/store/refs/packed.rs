@@ -98,12 +98,20 @@ fn decode_oid(kind: HashKind, digits: &[u8]) -> Result<Oid, Error> {
     Ok(Oid::from_bytes(kind, &bytes[..kind.byte_len()])?)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes that [`visit`] was given on this thread.
+    pub(super) static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Decode every line, passing each reference with the offset of its name.
 pub(super) fn visit<'b>(
     bytes: &'b [u8],
     kind: HashKind,
     mut found: impl FnMut(usize, &'b [u8], PackedRef),
 ) -> Result<(), Error> {
+    #[cfg(test)]
+    VISITED.set(VISITED.get() + bytes.len());
     let digits = kind.byte_len() * 2;
     let line_at = |at: usize| {
         // No reference line ends inside its object name.
@@ -469,30 +477,6 @@ mod tests {
                 assert_eq!(rows.len(), count, "{prefix}");
                 assert!(bytes.len() <= count * 200, "{prefix} read {}", bytes.len());
             }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn large_files_keep_peels_and_reject_duplicates() -> Result<(), Error> {
-        for kind in [HashKind::Sha1, HashKind::Sha256] {
-            let oid = "a".repeat(kind.byte_len() * 2);
-            let peel = "b".repeat(kind.byte_len() * 2);
-            let mut raw = Vec::new();
-            for n in 0..10_000 {
-                write!(raw, "{oid} refs/tags/v{n:05}\r\n^{peel}\r\n")?;
-            }
-            let expected = oid_from_hex(kind, peel.as_bytes())?;
-            let refs = PackedRefs::parse(raw.clone(), kind)?;
-            assert_eq!(refs.len(), 10_000);
-            let rows = refs.into_map();
-            assert_eq!(rows.len(), 10_000);
-            assert!(rows.values().all(|row| row.peeled == Some(expected)));
-            write!(raw, "{oid} refs/tags/v00000\n")?;
-            assert!(matches!(
-                PackedRefs::parse(raw, kind),
-                Err(Error::Malformed("duplicate packed reference"))
-            ));
         }
         Ok(())
     }

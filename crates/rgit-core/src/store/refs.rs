@@ -1480,6 +1480,33 @@ mod prefix_tests {
         Ok(())
     }
 
+    /// One pass reads a sorted file, and one a file with a late duplicate.
+    #[test]
+    fn packed_runs_keep_peels_and_reject_cross_run_duplicates() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let oid = "a".repeat(hash.byte_len() * 2);
+            let peel = "b".repeat(hash.byte_len() * 2);
+            let mut raw = String::new();
+            for n in 0..10_000 {
+                raw.push_str(&format!("{oid} refs/tags/v{n:05}\r\n^{peel}\r\n"));
+            }
+            packed::VISITED.set(0);
+            let rows = PackedRefs::parse(raw.clone().into_bytes(), hash)?.into_map();
+            assert_eq!(packed::VISITED.get(), raw.len());
+            assert_eq!(rows.len(), 10_000);
+            let expected = oid_from_hex(hash, peel.as_bytes())?;
+            assert!(rows.values().all(|row| row.peeled == Some(expected)));
+            raw.push_str(&format!("{oid} refs/tags/v00000\n"));
+            packed::VISITED.set(0);
+            assert!(matches!(
+                PackedRefs::parse(raw.clone().into_bytes(), hash),
+                Err(Error::Malformed("duplicate packed reference"))
+            ));
+            assert_eq!(packed::VISITED.get(), raw.len());
+        }
+        Ok(())
+    }
+
     #[test]
     fn replacement_probe_keeps_cross_block_matches() -> Result<(), Error> {
         let base = b"refs/replace/";
