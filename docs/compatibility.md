@@ -136,7 +136,8 @@ where C Git reports the end of the chain.
 A listing that read `packed-refs` before another process packed and pruned
 loose references reports each of them with the value the newer
 `packed-refs` holds. It never falls back to the older packed value that the
-pruned loose file had replaced (PWR-917).
+pruned loose file had replaced (PWR-917). A reference that the newer file
+lacks was deleted, and the listing leaves it out.
 
 ## Checkout, branch and revision aliases
 
@@ -618,15 +619,12 @@ through children reachable from B and reports the last revision retaining
 each line. A single A implies B is HEAD. The starting revision must be an
 ancestor of B. This mode requires committed contents.
 
-Blame aligns raw byte lines using Myers diff, with deterministic ordering of
-merge parents. For Myers, fixed matching tail blocks are excluded from
-candidate selection and hunk compaction. Default Myers can discard a
-frequent separator surrounded by unmatched lines in a rewrite. The
-minimal algorithm keeps these candidates. Across repeated lines, blame
-merges adjacent changes and prefers to keep insertions paired with deletions.
-For unpaired changes it favors the end of the comparison or boundaries
-after blank separators, breaking ties downward. Attribution can still
-differ from C Git on other ambiguous alignments and indentation heuristics.
+Blame aligns raw byte lines with the alignment that text patches use
+(PWR-917), with deterministic ordering of merge parents. Matching 1024-byte
+tail blocks are left out of the comparison. Repeated lines beside a change go
+to the same commit as in C Git, by default and with `--minimal`. Attribution
+can still differ with the patience and histogram algorithms. Blame always
+applies the indent heuristic, also with `diff.indentHeuristic=false`.
 `-w` compares lines with all whitespace removed. `-M` moves the unexplained
 lines of a commit onto identical blocks anywhere in the parent's version
 when a block has at least the given number of alphanumeric bytes (default
@@ -1167,9 +1165,10 @@ steps and then applies the default limits. Git has no such bound.
 `--patience`, `--histogram` and `--anchored` slide changes the same way but
 can still choose other anchors than Git. The hunk ranges of
 `--function-context` and `--ignore-blank-lines` can still differ from Git
-for the same changed lines. Combined diffs, word diffs,
-`log -L` and patience merges use the same search and sliding without the
-indent heuristic, and can differ from Git. `log -p` and `show` with default
+for the same changed lines. Combined diffs, word diffs and patience merges
+use the same search and sliding without the indent heuristic, and can differ
+from Git. `log -L` applies the heuristic, but prints no heading text and can
+still select another range beside a change. `log -p` and `show` with default
 options do not use this alignment yet. Tests that do not compare patch text
 apply the result with C Git and compare resulting tree IDs.
 
@@ -3456,7 +3455,8 @@ branch against checkout, reset by `checkout -B`, addition and deletion.
 `diff --check` applies `core.whitespace` (including `-c` overrides) and the
 `whitespace` attribute for each path. Supported classes are `blank-at-eol`,
 `space-before-tab`, `indent-with-non-tab`, `tab-in-indent`, `blank-at-eof`,
-`trailing-space`, `cr-at-eol` and `tabwidth=<n>`. A set attribute enables
+`trailing-space`, `cr-at-eol` and `tabwidth=<n>`. A width outside 1 to 63 is
+ignored. C Git warns about it, and rgit does so for `diff`. A set attribute enables
 every class except `tab-in-indent` and `cr-at-eol`. An unset attribute
 disables them. A string attribute starts from the defaults. Leftover conflict
 markers are always reported. Combining `tab-in-indent` with
@@ -3899,7 +3899,9 @@ the index (`diff`, `diff --cached`, `diff <commit>`) also uses an index
 `.gitattributes` entry whose worktree file is missing. A comparison of two
 trees does not. A bare repository reads only `info/attributes`, and a
 `.gitattributes` file that exists only in a compared commit never applies.
-Global or command-line `core.attributesFile`, drivers defined outside the
+An attribute file that cannot be read (a symbolic link, a directory, an
+oversized or unreadable file) holds no rules for headings. C Git also warns
+about some of these. `core.attributesFile` in any configuration, drivers defined outside the
 repository's configuration, `attr.tree` and `GIT_ATTR_SOURCE` are not
 consulted, and `--attr-source` is refused. Only `diff` applies drivers:
 `diff-tree -p` uses the default rule, and `show`, `log -p` and

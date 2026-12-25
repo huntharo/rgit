@@ -249,7 +249,27 @@ impl Default for WhitespaceRules {
     }
 }
 
+/// The leading digits of a `tabwidth` value, when they name a valid width.
+fn tab_width(value: &[u8]) -> Option<usize> {
+    let digits = value
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    std::str::from_utf8(&value[..digits])
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|width| (1..=63).contains(width))
+}
+
 impl WhitespaceRules {
+    /// The `tabwidth` values in `spec` that [`Self::parse`] ignores.
+    pub fn ignored_tab_widths(spec: &[u8]) -> impl Iterator<Item = &[u8]> {
+        spec.split(|&b| b == b',')
+            .filter_map(|word| word.trim_ascii().strip_prefix(b"tabwidth="))
+            .filter(|value| tab_width(value).is_none())
+    }
+
     /// Every class a set `whitespace` attribute enables.
     pub fn all(tab_width: usize) -> Self {
         Self {
@@ -270,7 +290,7 @@ impl WhitespaceRules {
     }
 
     /// Parse a comma-separated rule list starting from Git's defaults.
-    /// Unknown names are ignored, like C Git.
+    /// Unknown names and tab widths outside 1 to 63 are ignored, like C Git.
     pub fn parse(spec: &[u8]) -> Result<Self, Error> {
         let mut rules = Self::default();
         for word in spec.split(|&b| b == b',') {
@@ -279,14 +299,9 @@ impl WhitespaceRules {
                 continue;
             }
             if let Some(width) = word.strip_prefix(b"tabwidth=") {
-                let width = std::str::from_utf8(width)
-                    .ok()
-                    .and_then(|text| text.parse::<usize>().ok())
-                    .filter(|width| (1..=63).contains(width))
-                    .ok_or(Error::UnsupportedCapability(
-                        "invalid core.whitespace tabwidth",
-                    ))?;
-                rules.tab_width = width;
+                if let Some(width) = tab_width(width) {
+                    rules.tab_width = width;
+                }
                 continue;
             }
             let (enable, name) = match word.strip_prefix(b"-") {

@@ -13,7 +13,7 @@ use super::{Node, TreeChanges};
 use crate::{
     Error, ObjectId,
     diff::{Version, render_line_trace},
-    diff_options::{DiffAlgorithm, alignment::align, is_binary, write_line},
+    diff_options::{DiffAlgorithm, alignment::align_text, is_binary, write_line},
     inspection::{InspectionObjects, find_tree_entry, store_corrupt, validate_path},
     log_show::{CommitDiff, FileChange, HistoryDiff},
 };
@@ -333,7 +333,7 @@ fn project(
     if old.len() > MAX_LINES || new.len() > MAX_LINES {
         return Err(store_corrupt("Line history file line limit exceeded"));
     }
-    let ops = align(&old, &new, options.algorithm);
+    let ops = align_text(&old, &new, options.algorithm, &[], Some([&old, &new]));
     let mut inherited = Vec::new();
     let mut hunks = Vec::new();
     let mut changed = false;

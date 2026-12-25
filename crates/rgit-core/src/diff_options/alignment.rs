@@ -43,13 +43,27 @@ pub(crate) fn align<T: Eq + Hash>(old: &[T], new: &[T], kind: DiffAlgorithm) -> 
 /// lines of both sides; with it, a change that can slide through equal
 /// lines is placed by indentation and blank lines like Git's default.
 /// Without it the change is moved as late as possible.
-pub(super) fn align_text<T: Eq + Hash>(
+pub(crate) fn align_text<T: Eq + Hash>(
     old: &[T],
     new: &[T],
     kind: DiffAlgorithm,
     preferred: &[bool],
     text: Option<[&[&[u8]]; 2]>,
 ) -> Vec<DiffOp> {
+    // A pure insertion or deletion needs no search and no interned keys.
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if prefix + suffix == old.len().min(new.len()) {
+        let mut changed = Changed::new(old.len(), new.len());
+        changed.old[prefix..old.len() - suffix].fill(true);
+        changed.new[prefix..new.len() - suffix].fill(true);
+        return changed.into_ops(old, new, text);
+    }
     let mut intern = HashMap::with_capacity(old.len().max(new.len()).min(65536));
     let mut next = 0u32;
     let [old, new] = [old, new].map(|lines| {
@@ -101,21 +115,7 @@ pub(super) fn align_text<T: Eq + Hash>(
             }
         }
     }
-    compact(
-        &old,
-        &mut changed.old,
-        &mut changed.new,
-        text.map(|[lines, _]| lines),
-    );
-    compact(
-        &new,
-        &mut changed.new,
-        &mut changed.old,
-        text.map(|[_, lines]| lines),
-    );
-    let mut ops = Vec::new();
-    changed.push_ops(0, 0, &mut ops);
-    ops
+    changed.into_ops(&old, &new, text)
 }
 
 /// Number of whole trailing lines Git ignores before a zero-context diff.
@@ -149,6 +149,25 @@ impl Changed {
             old: vec![false; old],
             new: vec![false; new],
         }
+    }
+
+    /// Slide the changes of both sides, then list the operations.
+    fn into_ops<T: Eq>(mut self, old: &[T], new: &[T], text: Option<[&[&[u8]]; 2]>) -> Vec<DiffOp> {
+        compact(
+            old,
+            &mut self.old,
+            &mut self.new,
+            text.map(|[lines, _]| lines),
+        );
+        compact(
+            new,
+            &mut self.new,
+            &mut self.old,
+            text.map(|[_, lines]| lines),
+        );
+        let mut ops = Vec::new();
+        self.push_ops(0, 0, &mut ops);
+        ops
     }
 
     /// Unchanged lines pair up in order. Adjacent deleted and inserted
@@ -635,7 +654,7 @@ impl Frontiers<'_> {
 /// the changes it touches, then lines up with a change of the other
 /// file if it can, and otherwise takes the best-scoring position, or the
 /// latest one without `text`.
-fn compact(lines: &[u32], changed: &mut [bool], other: &mut [bool], text: Option<&[&[u8]]>) {
+fn compact<T: Eq>(lines: &[T], changed: &mut [bool], other: &mut [bool], text: Option<&[&[u8]]>) {
     let scorer = text
         .filter(|text| text.len() == lines.len())
         .map(|lines| Slider { lines });

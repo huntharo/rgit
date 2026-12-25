@@ -68,7 +68,9 @@ impl<'a> Headings<'a> {
         let mut lookup = Self {
             source: Some(Source {
                 repo,
-                attributes: AttributeCache::default(),
+                // Attributes choose only the heading text here. A file that
+                // cannot be read must not fail the patch.
+                attributes: AttributeCache::lenient(),
                 indexed,
                 objects: None,
                 // Holding directories open can block renames on Windows.

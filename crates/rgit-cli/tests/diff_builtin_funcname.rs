@@ -426,6 +426,57 @@ fn attribute_sources_match_git() -> Result {
     Ok(())
 }
 
+/// An attribute file only chooses the heading text. One that cannot be read
+/// holds no rules. Git also warns about some of them, so only the output is
+/// compared.
+#[test]
+fn unreadable_attribute_sources_keep_the_patch() -> Result {
+    let dir = history()?;
+    let root = dir.path();
+    let trees: &[&str] = &["diff", "-U0", "one", "two"];
+    let cached: &[&str] = &["diff", "-U0", "--cached", "one", "--", "f.x", "sub/g.x"];
+    let check = |commands: &[&[&str]], case: &str| -> Result {
+        for args in commands {
+            let expected = git_command(root).env("LC_ALL", "C").args(*args).output()?;
+            let actual = rgit(root, args)?;
+            assert_eq!(expected.status.code(), Some(0), "{case}: {expected:?}");
+            assert_eq!(actual.status.code(), Some(0), "{case}: {actual:?}");
+            assert_eq!(hunk_headings(&actual.stdout), [" label:"; 2], "{case}");
+            assert!(actual.stdout == expected.stdout, "{case}: {args:?}");
+        }
+        Ok(())
+    };
+    let attributes = root.join(".gitattributes");
+    fs::create_dir(&attributes)?;
+    check(&[trees, cached], "directory")?;
+    fs::remove_dir(&attributes)?;
+
+    // A setting that headings do not consult must not fail them either.
+    git(root, &["config", "core.attributesFile", "absent"])?;
+    check(&[trees], "core.attributesFile")?;
+    git(root, &["config", "--unset", "core.attributesFile"])?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        fs::write(root.join("rules"), "*.x diff=cpp\n")?;
+        symlink("rules", &attributes)?;
+        check(&[trees, cached], "symbolic link")?;
+        fs::remove_file(&attributes)?;
+
+        let info = root.join(".git/info/attributes");
+        fs::create_dir_all(root.join(".git/info"))?;
+        symlink("absent", &info)?;
+        check(&[trees], "dangling info/attributes")?;
+        fs::remove_file(&info)?;
+
+        fs::rename(root.join("sub"), root.join("moved"))?;
+        symlink("moved", root.join("sub"))?;
+        check(&[trees], "linked directory")?;
+    }
+    Ok(())
+}
+
 #[test]
 fn bare_repository_reads_only_info_attributes() -> Result {
     let dir = history()?;

@@ -836,7 +836,14 @@ impl DiffArgs {
         };
         let rules = crate::external_git::setting(&settings, b"core", None, b"whitespace")
             .map(|setting| {
-                WhitespaceRules::parse(setting.entry.value.as_deref().unwrap_or_default())
+                let spec = setting.entry.value.as_deref().unwrap_or_default();
+                for width in WhitespaceRules::ignored_tab_widths(spec) {
+                    diagnostic!(
+                        "warning: tabwidth {} out of range",
+                        String::from_utf8_lossy(width)
+                    );
+                }
+                WhitespaceRules::parse(spec)
             })
             .transpose()?
             .unwrap_or_default();
@@ -854,13 +861,13 @@ impl DiffArgs {
         if !self.output.quiet {
             // Statistics are colored whether or not a patch follows.
             let enabled = !self.output.nul
-                && word_diff.is_none()
                 && self
                     .output
                     .color
                     .mode_from_settings(b"diff", &settings)?
                     .enabled();
             let color = enabled
+                && word_diff.is_none()
                 && (!report.diff.patch.is_empty()
                     || patch_report
                         .as_ref()

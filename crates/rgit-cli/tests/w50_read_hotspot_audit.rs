@@ -886,7 +886,12 @@ fn ref_listings_cross_concurrent_packing_and_updates() -> Result {
         )?;
         // Packed and loose at once, with the loose value newer.
         git(root, &["update-ref", "refs/heads/packed/b0", "HEAD~1"])?;
-        for round in 0..3 {
+        for round in 0..4 {
+            if round == 3 {
+                // Packed at one value and loose at a newer one.
+                git(root, &["pack-refs", "--all", "--prune"])?;
+                git(root, &["update-ref", "refs/heads/packed/b0", "HEAD"])?;
+            }
             let before = rows(&git(root, &["for-each-ref", FORMAT])?.stdout)?;
             let mut read = Command::new(env!("CARGO_BIN_EXE_rgit"));
             read.arg("-C").arg(root).args(["for-each-ref", FORMAT]);
@@ -901,6 +906,10 @@ fn ref_listings_cross_concurrent_packing_and_updates() -> Result {
                     git(root, &["update-ref", "-d", "refs/heads/loose/b3"])?;
                     git(root, &["pack-refs", "--all", "--prune"])?;
                     &["refs/heads/new/r1", "refs/heads/loose/b3"]
+                }
+                3 => {
+                    git(root, &["update-ref", "-d", "refs/heads/packed/b0"])?;
+                    &["refs/heads/packed/b0"]
                 }
                 _ => {
                     git(root, &["update-ref", "refs/heads/packed/b2", "HEAD"])?;
@@ -1140,6 +1149,79 @@ fn diff_stat_io_is_linear_in_tracked_files_and_never_reads_clean_ones() -> Resul
         );
     }
     assert!(cached[0] <= 64 && staged[0] <= 64, "{cached:?} {staged:?}");
+    Ok(())
+}
+
+/// Blame places a change that can slide through repeated lines by
+/// indentation, as `diff` does.
+#[test]
+fn seeded_blame_of_sliding_changes_matches_git() -> Result {
+    for seed in 0..runs(24)? {
+        let mut rng = SplitMix64(seed ^ 0x5050_0004_51de_000a);
+        let dir = init("sha1")?;
+        let root = dir.path();
+        let mut fresh = 0;
+        let mut lines = text(&mut rng, 40, &mut fresh);
+        let mut stream = Vec::new();
+        for commit in 0..6 {
+            if commit > 0 {
+                edit(&mut rng, &mut lines, &mut fresh);
+            }
+            let data = bytes(&lines, "\n", true);
+            write!(
+                stream,
+                "commit refs/heads/main\ncommitter Test <test@example.invalid> {} +0000\ndata 1\n{commit}\nM 100644 inline f.c\ndata {}\n",
+                1_767_300_000 + commit,
+                data.len()
+            )?;
+            stream.extend_from_slice(&data);
+            stream.push(b'\n');
+        }
+        import(root, &stream)?;
+        for args in [
+            &["blame", "-s", "main", "--", "f.c"][..],
+            &["blame", "-s", "-w", "main", "--", "f.c"],
+            &["blame", "-s", "--minimal", "main", "--", "f.c"],
+        ] {
+            let expected = git_command(root).args(args).output()?;
+            let out = rgit(root, args)?;
+            assert!(
+                out.status.code() == expected.status.code() && out.stdout == expected.stdout,
+                "seed={seed} {args:?}\n--- git\n{}--- rgit\n{}{}",
+                String::from_utf8_lossy(&expected.stdout),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The added function can start at its own first line or at the blank line
+/// and brace before it. Git picks the split by indentation.
+#[test]
+fn line_history_places_a_sliding_change_by_indentation() -> Result {
+    let dir = init("sha1")?;
+    let root = dir.path();
+    let function = |name: &str| format!("int {name}(void)\n{{\n\treturn 0;\n}}\n\n");
+    let [one, two, three] = ["one", "two", "three"].map(function);
+    for (text, message) in [
+        (format!("{one}{three}"), "first"),
+        (format!("{one}{two}{three}"), "second"),
+    ] {
+        fs::write(root.join("f.c"), text)?;
+        git(root, &["add", "f.c"])?;
+        git(root, &["commit", "-qm", message])?;
+    }
+    let args = ["log", "--format=%s", "-L1,15:f.c"];
+    let expected = git(root, &args)?;
+    let out = rgit(root, &args)?;
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&expected.stdout)
+    );
+    let patch = String::from_utf8_lossy(&out.stdout);
+    assert!(patch.contains("+int two(void)\n+{\n"), "{patch}");
     Ok(())
 }
 
@@ -1452,6 +1534,11 @@ fn colored_whitespace_marks_match_git() -> Result {
             "cr-at-eol",
             "cr-at-eol,-trailing-space",
             "-blank-at-eol,-space-before-tab",
+            // Git warns about a width out of range and keeps the last one.
+            "indent-with-non-tab,tabwidth=4,tabwidth=99",
+            "indent-with-non-tab,tabwidth=0",
+            "indent-with-non-tab,tabwidth=x",
+            "indent-with-non-tab,tabwidth=4x",
         ] {
             let rules = format!("core.whitespace={rules}");
             for extra in [
@@ -1475,6 +1562,10 @@ fn colored_whitespace_marks_match_git() -> Result {
                     expected.stdout.escape_ascii(),
                     out.stdout.escape_ascii()
                 );
+                if rules.contains("=99") {
+                    let warning = String::from_utf8_lossy(&out.stderr);
+                    assert_eq!(warning, "warning: tabwidth 99 out of range\n");
+                }
             }
         }
     }
@@ -1536,6 +1627,7 @@ fn headers_statistics_and_combined_formats_match_git() -> Result {
             &["--color=always", "--stat", "-p"],
             &["--color=always", "--stat", "--summary"],
             &["--color=always", "--stat=40", "-M"],
+            &["--color=always", "--word-diff", "--stat"],
             &["--color=always", "--binary"],
             &["--binary"],
             &["--binary", "-M"],

@@ -83,6 +83,10 @@ pub(crate) struct AttributeCache {
     pub(crate) ignore_case: Option<bool>,
     /// Read `.gitattributes` only from the index (`check-attr --cached`).
     pub(crate) index_only: bool,
+    /// Treat a source that cannot be read as absent, as C Git does. Only
+    /// for output that no content conversion depends on, such as the text
+    /// after a hunk range.
+    lenient: bool,
 }
 
 impl Repository {
@@ -97,6 +101,14 @@ impl Repository {
 }
 
 impl AttributeCache {
+    /// A cache that treats a source it cannot read as absent.
+    pub(crate) fn lenient() -> Self {
+        Self {
+            lenient: true,
+            ..Self::default()
+        }
+    }
+
     /// Snapshot the lowest-precedence explicit source once per diagnostic.
     /// Only protected configuration may select a file outside the worktree.
     pub(crate) fn configure(
@@ -182,10 +194,19 @@ impl AttributeCache {
         let path = if path == b"." {
             &b""[..]
         } else {
-            glob::validate_path(path)?;
+            match glob::validate_path(path) {
+                Err(_) if self.lenient => return Ok(Default::default()),
+                valid => valid?,
+            }
             path
         };
-        if !self.configured_checked
+        let lenient = self.lenient;
+        let readable = |read: Result<Option<Vec<u8>>, Error>| match read {
+            Err(_) if lenient => Ok(None),
+            read => read,
+        };
+        if !lenient
+            && !self.configured_checked
             && (repo
                 .config()
                 .get(b"core", None, b"attributesfile")
@@ -216,11 +237,11 @@ impl AttributeCache {
                         Some(worktree) => {
                             let bytes = match held {
                                 Some(dir) if !path[start..].contains(&b'/') => {
-                                    read_optional(dir, b".gitattributes", budget)?
+                                    read_optional(dir, b".gitattributes", budget)
                                 }
-                                _ => super::read_directory_file(worktree, &name, budget)?,
+                                _ => super::read_directory_file(worktree, &name, budget),
                             };
-                            match bytes {
+                            match readable(bytes)? {
                                 Some(bytes) => Ok(Some(bytes)),
                                 None => fallback(&name),
                             }
@@ -237,7 +258,7 @@ impl AttributeCache {
         if let Some(rules) = self.files.read(
             info,
             &mut byte_budget,
-            |budget| read_optional(repo.shared(), info, budget),
+            |budget| readable(read_optional(repo.shared(), info, budget)),
             |bytes| AttributeRules::new(bytes, fold, true),
         )? {
             sources.push((0, rules));

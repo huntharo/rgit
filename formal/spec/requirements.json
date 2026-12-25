@@ -10078,6 +10078,24 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::headers_statistics_and_combined_formats_match_git"
+    },
+    "REQ-PARITY-967": {
+      "statement": "Blame attributes repeated lines beside inserted, deleted, repeated and moved blocks to the same commits as C Git over seeded histories, by default, with -w and with --minimal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::seeded_blame_of_sliding_changes_matches_git"
+    },
+    "REQ-PARITY-968": {
+      "statement": "log -L places an added block that can slide through equal lines at the boundary C Git chooses by indentation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::line_history_places_a_sliding_change_by_indentation"
+    },
+    "REQ-PARITY-969": {
+      "statement": "An attribute file that is a directory, a symbolic link, a dangling link or behind a linked directory, or a core.attributesFile setting, changes neither the patch text nor the exit status of a diff.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_builtin_funcname.rs::unreadable_attribute_sources_keep_the_patch"
     }
   }
 }

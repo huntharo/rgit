@@ -68,7 +68,7 @@ fn reduce(lines: &[usize], freq: &[[usize; 2]], side: usize, len: usize) -> Vec<
 // A line absent from the other file cannot match. A very frequent
 // line (e.g. a blank line) in a mostly unmatched run can create a
 // misleading match. Look a bounded distance to either side of it.
-pub(crate) fn candidate_positions(
+fn candidate_positions(
     lines: &[usize],
     freq: &[[usize; 2]],
     side: usize,
