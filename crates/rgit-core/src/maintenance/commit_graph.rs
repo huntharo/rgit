@@ -8,7 +8,7 @@ use rgit_kernel::{
 };
 
 use crate::{
-    Error, Repository,
+    BStr, Error, ObjectId, Repository,
     fsx::Anchor,
     inspection::store_corrupt,
     log_show,
@@ -17,8 +17,8 @@ use crate::{
             CHAIN, CHAIN_DIR, GRAPH, Graph, MAX_FILE, MAX_LAYERS, decode_chain, decode_single,
             encode_chain, layer_path, parse_chain,
         },
-        odb::{Object, ReadSession},
-        read_optional,
+        odb::{Object, PACK_INDEX_LIMIT, ReadSession},
+        pack, read_optional,
     },
     write::{LockFile, failpoint},
 };
@@ -49,6 +49,16 @@ pub struct CommitGraphOptions {
     pub size_multiple: Option<u32>,
     /// Also merge while the new tip has more than this many commits (0 is unset).
     pub max_commits: Option<usize>,
+    /// Include all commits already present in the existing commit-graph.
+    pub append: bool,
+}
+
+#[derive(Clone, Copy)]
+enum CommitSource<'a> {
+    Reachable,
+    AllPacks,
+    StdinPacks(&'a [Vec<u8>]),
+    StdinCommits(&'a [Vec<u8>]),
 }
 
 /// What a graph write published.
@@ -79,6 +89,49 @@ impl Repository {
         write(&Storage::open(self)?, CommitCache::new(), options)
     }
 
+    /// Write a commit-graph indexing commits from all local packfiles.
+    pub fn write_commit_graph_all_packs(
+        &self,
+        options: &CommitGraphOptions,
+    ) -> Result<CommitGraphOutcome, Error> {
+        write_with_source(
+            &Storage::open(self)?,
+            CommitCache::new(),
+            CommitSource::AllPacks,
+            options,
+        )
+    }
+
+    /// Write a commit-graph indexing commits from the specified pack `.idx`
+    /// filenames (`--stdin-packs`).
+    pub fn write_commit_graph_from_packs(
+        &self,
+        pack_names: &[Vec<u8>],
+        options: &CommitGraphOptions,
+    ) -> Result<CommitGraphOutcome, Error> {
+        write_with_source(
+            &Storage::open(self)?,
+            CommitCache::new(),
+            CommitSource::StdinPacks(pack_names),
+            options,
+        )
+    }
+
+    /// Write a commit-graph walking commits from the specified hex OIDs
+    /// (`--stdin-commits`).
+    pub fn write_commit_graph_from_commits(
+        &self,
+        commit_lines: &[Vec<u8>],
+        options: &CommitGraphOptions,
+    ) -> Result<CommitGraphOutcome, Error> {
+        write_with_source(
+            &Storage::open(self)?,
+            CommitCache::new(),
+            CommitSource::StdinCommits(commit_lines),
+            options,
+        )
+    }
+
     pub fn verify_commit_graph(&self) -> Result<(), Error> {
         verify(&Storage::open(self)?, false)
     }
@@ -99,8 +152,9 @@ fn generation_data(storage: &Storage<'_>) -> Result<bool, Error> {
     }
 }
 
-fn reachable(
+fn collect_commits(
     storage: &Storage<'_>,
+    source: CommitSource<'_>,
     cached: &mut CommitCache,
     known: &Graph,
 ) -> Result<BTreeMap<Oid, Commit>, Error> {
@@ -109,22 +163,119 @@ fn reachable(
     // enough lookups instead of rereading its pages for each one.
     read.long_walk = true;
     let mut pending = Vec::new();
-    let mut peeled = BTreeMap::new();
-    for (tip, expected) in storage.refs()? {
-        if let Some(&kind) = peeled.get(&tip) {
-            expect_kind(expected, kind)?;
-            continue;
-        }
-        let (id, object) = read.peel(tip, None)?;
-        expect_kind(expected, object.kind)?;
-        peeled.insert(tip, object.kind);
-        if object.kind == ObjectKind::Commit {
-            if known.position(id).is_none() {
-                cached
-                    .entry(id)
-                    .or_insert_with(|| decode_commit(id, &object));
+    match source {
+        CommitSource::Reachable => {
+            let mut peeled = BTreeMap::new();
+            for (tip, expected) in storage.refs()? {
+                if let Some(&kind) = peeled.get(&tip) {
+                    expect_kind(expected, kind)?;
+                    continue;
+                }
+                let (id, object) = read.peel(tip, None)?;
+                expect_kind(expected, object.kind)?;
+                peeled.insert(tip, object.kind);
+                if object.kind == ObjectKind::Commit {
+                    if known.position(id).is_none() {
+                        cached
+                            .entry(id)
+                            .or_insert_with(|| decode_commit(id, &object));
+                    }
+                    pending.push(id);
+                }
             }
-            pending.push(id);
+        }
+        CommitSource::AllPacks => {
+            if storage.objects.lstat(b"pack")?.is_some() {
+                let pack_dir = storage.objects.sub(b"pack")?;
+                let mut idx_names = Vec::new();
+                for (name, _) in pack_dir.read_dir(b"")? {
+                    if name.ends_with(b".idx") {
+                        idx_names.push(name);
+                    }
+                }
+                idx_names.sort();
+                collect_pack_commits(
+                    storage,
+                    &pack_dir,
+                    &idx_names,
+                    &mut read,
+                    known,
+                    &mut pending,
+                )?;
+            }
+        }
+        CommitSource::StdinPacks(raw_names) => {
+            let mut idx_names = BTreeSet::new();
+            for raw in raw_names {
+                let name = raw.strip_suffix(b"\r").unwrap_or(raw.as_slice());
+                if name.is_empty() {
+                    continue;
+                }
+                if !name.ends_with(b".idx")
+                    || name.contains(&b'/')
+                    || name.contains(&b'\\')
+                    || name == b".."
+                {
+                    return Err(std::io::Error::other(format!(
+                        "error adding pack {}",
+                        BStr::new(name)
+                    ))
+                    .into());
+                }
+                idx_names.insert(name.to_vec());
+            }
+            if !idx_names.is_empty() {
+                if storage.objects.lstat(b"pack")?.is_none() {
+                    let first = idx_names.iter().next().map_or(&[][..], Vec::as_slice);
+                    return Err(std::io::Error::other(format!(
+                        "error adding pack {}",
+                        BStr::new(first)
+                    ))
+                    .into());
+                }
+                let pack_dir = storage.objects.sub(b"pack")?;
+                let ordered: Vec<Vec<u8>> = idx_names.into_iter().collect();
+                collect_pack_commits(storage, &pack_dir, &ordered, &mut read, known, &mut pending)?;
+            }
+        }
+        CommitSource::StdinCommits(lines) => {
+            let width = storage.hash.byte_len() * 2;
+            let mut seen = BTreeSet::new();
+            for raw in lines {
+                let line = raw.strip_suffix(b"\r").unwrap_or(raw.as_slice());
+                if line.is_empty() {
+                    continue;
+                }
+                if line.len() != width || !line.iter().all(u8::is_ascii_hexdigit) {
+                    return Err(std::io::Error::other(format!(
+                        "unexpected non-hex object ID: {}",
+                        BStr::new(line)
+                    ))
+                    .into());
+                }
+                let oid = ObjectId::from_hex(&line.to_ascii_lowercase())?.oid();
+                if !seen.insert(oid) {
+                    continue;
+                }
+                // Check header first so non-commit blobs/trees are ignored
+                // without inflating their bodies, while missing objects fail.
+                let (kind, _) = read.read_header(oid)?;
+                match kind {
+                    ObjectKind::Commit => pending.push(oid),
+                    ObjectKind::Tag => {
+                        let (peeled_id, object) = read.peel(oid, None)?;
+                        if object.kind == ObjectKind::Commit {
+                            if known.position(peeled_id).is_none() {
+                                cached
+                                    .entry(peeled_id)
+                                    .or_insert_with(|| decode_commit(peeled_id, &object));
+                            }
+                            pending.push(peeled_id);
+                        }
+                    }
+                    ObjectKind::Tree | ObjectKind::Blob => {}
+                }
+            }
         }
     }
     let mut commits = BTreeMap::new();
@@ -148,9 +299,57 @@ fn reachable(
     Ok(commits)
 }
 
+fn collect_pack_commits(
+    storage: &Storage<'_>,
+    pack_dir: &Anchor,
+    idx_names: &[Vec<u8>],
+    read: &mut ReadSession<&crate::store::odb::ObjectDatabase>,
+    known: &Graph,
+    pending: &mut Vec<Oid>,
+) -> Result<(), Error> {
+    let mut seen = BTreeSet::new();
+    for name in idx_names {
+        let pack_file = [&name[..name.len() - 4], b".pack".as_slice()].concat();
+        let Some(index_bytes) = pack::read_index(pack_dir, name, storage.hash, PACK_INDEX_LIMIT)?
+        else {
+            return Err(
+                std::io::Error::other(format!("error adding pack {}", BStr::new(name))).into(),
+            );
+        };
+        if pack_dir.lstat(&pack_file)?.is_none() {
+            return Err(
+                std::io::Error::other(format!("error adding pack {}", BStr::new(name))).into(),
+            );
+        }
+        for oid in pack::transfer::index_ids(storage.hash, index_bytes)? {
+            if !seen.insert(oid) {
+                continue;
+            }
+            if known.position(oid).is_some() {
+                pending.push(oid);
+                continue;
+            }
+            let (kind, _) = read.read_header(oid)?;
+            if kind == ObjectKind::Commit {
+                pending.push(oid);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn write(
     storage: &Storage<'_>,
+    cached: CommitCache,
+    options: &CommitGraphOptions,
+) -> Result<CommitGraphOutcome, Error> {
+    write_with_source(storage, cached, CommitSource::Reachable, options)
+}
+
+fn write_with_source(
+    storage: &Storage<'_>,
     mut cached: CommitCache,
+    source: CommitSource<'_>,
     options: &CommitGraphOptions,
 ) -> Result<CommitGraphOutcome, Error> {
     storage.mutation_policy()?;
@@ -168,12 +367,29 @@ pub(super) fn write(
         .map_err(Error::from);
     let Some(strategy) = options.split else {
         let mut known = Graph::default();
-        let prior = single
-            .as_deref()
-            .map(|raw| known.append_checked(storage.hash, raw, None))
-            .transpose()?
-            .flatten();
-        let commits = reachable(storage, &mut cached, &known)?;
+        let prior = if let Some(raw) = single.as_deref() {
+            known.append_checked(storage.hash, raw, None)?
+        } else if options.append && chain.is_some() {
+            known = decode_chain(
+                &storage.objects,
+                storage.hash,
+                chain_ids
+                    .as_ref()
+                    .map_err(|_| store_corrupt("commit-graph chain"))?,
+            )?;
+            None
+        } else {
+            None
+        };
+        let mut commits = collect_commits(storage, source, &mut cached, &known)?;
+        if options.append {
+            for commit in &known.commits {
+                commits.entry(commit.id).or_insert_with(|| commit.clone());
+            }
+            if commits.len() > MAX_OBJECTS {
+                return Err(crate::store::Error::Limit("commit-graph size").into());
+            }
+        }
         if commits.is_empty() {
             return Ok(CommitGraphOutcome::default());
         }
@@ -230,6 +446,7 @@ pub(super) fn write(
     let mut base = Graph::default();
     let mut converted = None;
     let mut old_ids = Vec::new();
+    let mut append_base = None;
     if strategy != SplitStrategy::Replace {
         if let Some(raw) = &single {
             base = decode_single(storage.hash, raw)?;
@@ -238,10 +455,36 @@ pub(super) fn write(
             old_ids = chain_ids?;
             base = decode_chain(&storage.objects, storage.hash, &old_ids)?;
         }
-    } else if chain.is_some() {
-        old_ids = chain_ids.unwrap_or_default();
+    } else {
+        if chain.is_some() {
+            if options.append && single.is_none() {
+                old_ids = chain_ids?;
+            } else {
+                old_ids = chain_ids.unwrap_or_default();
+            }
+        }
+        if options.append {
+            if let Some(raw) = &single {
+                append_base = Some(decode_single(storage.hash, raw)?);
+            } else if !old_ids.is_empty() {
+                append_base = Some(decode_chain(&storage.objects, storage.hash, &old_ids)?);
+            }
+        }
     }
-    let all = reachable(storage, &mut cached, &base)?;
+    let mut all = collect_commits(
+        storage,
+        source,
+        &mut cached,
+        append_base.as_ref().unwrap_or(&base),
+    )?;
+    if let Some(existing) = &append_base {
+        for commit in &existing.commits {
+            all.entry(commit.id).or_insert_with(|| commit.clone());
+        }
+        if all.len() > MAX_OBJECTS {
+            return Err(crate::store::Error::Limit("commit-graph size").into());
+        }
+    }
     let mut tip: BTreeMap<Oid, Commit> = all
         .into_iter()
         .filter(|(id, _)| base.position(*id).is_none())
@@ -301,6 +544,9 @@ pub(super) fn write(
         outcome_v2 &= layer_v2;
         total += commits.len();
         layers.push((id, Some(bytes)));
+    }
+    if layers.is_empty() {
+        return Ok(CommitGraphOutcome::default());
     }
     if layers.len() > MAX_LAYERS {
         return Err(crate::store::Error::Limit("commit-graph layers").into());
