@@ -597,7 +597,12 @@ impl Repository {
                 continue;
             }
             let result = match resolve_path(self, path, stages)? {
-                EntryPlan::Resolved(leaf) => leaf,
+                EntryPlan::Resolved(leaf) => {
+                    if aligned.nested_conflicts.contains(*path) {
+                        plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
+                    }
+                    leaf
+                }
                 EntryPlan::Unmerged(_) => {
                     plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
                     if depth > 0 {
@@ -634,15 +639,14 @@ impl Repository {
                     if let Some(config) = ctx.conversion {
                         renormalize_blobs(config, &attrs, [&mut old, &mut left, &mut right])?;
                     }
-                    let driver = if base_leaf.is_none()
+                    let mut driver = self.merge_driver(&attrs)?;
+                    if base_leaf.is_none()
                         && [&left, &right]
                             .iter()
                             .any(|data| data.iter().take(8000).copied().any(merge::binary_byte))
                     {
-                        MergeDriver::Binary
-                    } else {
-                        self.merge_driver(&attrs)?
-                    };
+                        driver = MergeDriver::Binary;
+                    }
                     let options = merge::BlobOptions {
                         favor: merge::Favor::None,
                         space: ctx.options.space,
@@ -693,8 +697,12 @@ impl Repository {
                     }
                     plan.messages
                         .push(message(path, "Auto-merging", &[b"Auto-merging ", path]));
+                    let mode_conflict = base_leaf.is_none()
+                        && matches!((stages.ours, stages.theirs), (Some(a), Some(b)) if a.mode != b.mode);
                     let conflicted = matches!(outcome, BlobPlan::Conflict(_))
-                        || aligned.force_conflict.contains(*path);
+                        || mode_conflict
+                        || aligned.force_conflict.contains(*path)
+                        || aligned.nested_conflicts.contains(*path);
                     match outcome {
                         BlobPlan::Clean(data) | BlobPlan::Conflict(data) => {
                             // Conflict markers are supplied by the kernel.
@@ -885,6 +893,7 @@ pub(super) struct Alignment {
     pub(super) messages: Vec<MergeTreeMessage>,
     pub(super) marker_paths: MarkerPaths,
     pub(super) force_conflict: BTreeSet<Vec<u8>>,
+    pub(super) nested_conflicts: BTreeSet<Vec<u8>>,
 }
 
 /// Alignment moves all entries to the destination. Markers still name the
@@ -1089,6 +1098,7 @@ pub(super) fn align(
                             let ((merged, _), conflicted) =
                                 merge_collision(to, label_paths, (renamed, renamed), stages)?;
                             if conflicted {
+                                plan.nested_conflicts.insert(to.clone());
                                 let mut info = message(
                                     to,
                                     "CONFLICT (rename involved in collision)",

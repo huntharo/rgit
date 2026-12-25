@@ -842,7 +842,9 @@ Both preserve the original stage for a split rename, resolve split renames
 into occupied destinations as add/add merges alongside the rename/rename
 conflict, and perform a nested three-way merge when both sides modify a
 renamed source whose destination collides with another path (using width-8
-inner markers when the nested merge conflicts). Similarity, conflict marker
+inner markers when the nested merge conflicts, and keeping the destination
+unmerged whenever the inner merge conflicted even if the colliding side is
+empty or matches the conflict-marked bytes). Similarity, conflict marker
 placement, and messaging can differ for ambiguous changes. Custom merge drivers and conflict marker settings are refused when a
 content merge would use them.
 
@@ -1548,7 +1550,7 @@ object store. The fold allows eight levels, 64 virtual merges and 64 MiB of
 live virtual blob data; exceeding a limit stops planning before publication.
 `merge -s resolve` resolves multiple best common ancestors (up to 64 bases) by
 matching each side against any common ancestor per path without renames, falling
-back to the newest common ancestor for three-way merges. Linear `rebase` over
+back to the newest common ancestor containing that path for three-way merges. Linear `rebase` over
 criss-cross histories selects `upstream..HEAD` by reachability without requiring
 a unique merge base. Unrelated top-level histories remain refused unless
 `--allow-unrelated-histories` is given.

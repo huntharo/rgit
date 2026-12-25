@@ -4480,7 +4480,19 @@ impl IntegrationPlan {
                                 Ok(ours
                                     .get(name)
                                     .filter(|leaf| matches!(leaf.mode, 0o100644 | 0o100755))
-                                    .map(|leaf| blob(&mut reader, leaf.oid))
+                                    .map(|leaf| {
+                                        if let Some(bytes) = aligned_blobs.get(&leaf.oid) {
+                                            Ok(bytes.clone())
+                                        } else if let Some(bytes) = pending
+                                            .map(|blobs| blobs.load(leaf.oid))
+                                            .transpose()?
+                                            .flatten()
+                                        {
+                                            Ok(bytes)
+                                        } else {
+                                            blob(&mut reader, leaf.oid)
+                                        }
+                                    })
                                     .transpose()?)
                             })?;
                         let driver = history.repo.merge_driver(&attrs)?;
@@ -4600,7 +4612,12 @@ impl IntegrationPlan {
                 continue;
             }
             let result = match super::merge_tree::resolve_path(history.repo, path, stages)? {
-                EntryPlan::Resolved(leaf) => leaf,
+                EntryPlan::Resolved(leaf) => {
+                    if aligned.nested_conflicts.contains(*path) {
+                        plan.stages.insert((*path).clone(), stages);
+                    }
+                    leaf
+                }
                 EntryPlan::Unmerged(_) => {
                     if let (Some(a), Some(b)) = (stages.ours, stages.theirs)
                         && a.mode == 0o120000
@@ -4625,7 +4642,19 @@ impl IntegrationPlan {
                             Ok(ours
                                 .get(name)
                                 .filter(|leaf| matches!(leaf.mode, 0o100644 | 0o100755))
-                                .map(|leaf| blob(&mut reader, leaf.oid))
+                                .map(|leaf| {
+                                    if let Some(bytes) = aligned_blobs.get(&leaf.oid) {
+                                        Ok(bytes.clone())
+                                    } else if let Some(bytes) = pending
+                                        .map(|blobs| blobs.load(leaf.oid))
+                                        .transpose()?
+                                        .flatten()
+                                    {
+                                        Ok(bytes)
+                                    } else {
+                                        blob(&mut reader, leaf.oid)
+                                    }
+                                })
                                 .transpose()?)
                         })?;
                     let driver = history.repo.merge_driver(&attrs)?;
@@ -4692,11 +4721,16 @@ impl IntegrationPlan {
                             )
                         }
                     });
+                    let mode_conflict = base_leaf.is_none()
+                        && matches!((stages.ours, stages.theirs), (Some(a), Some(b)) if a.mode != b.mode);
                     let bytes = match result
                         .map_err(|_| WorkflowError::Limit("three-way line merge work"))?
                     {
                         BlobPlan::Clean(data) => {
-                            if aligned.force_conflict.contains(*path) {
+                            if mode_conflict
+                                || aligned.force_conflict.contains(*path)
+                                || aligned.nested_conflicts.contains(*path)
+                            {
                                 plan.stages.insert((*path).clone(), stages);
                             }
                             Some(data)

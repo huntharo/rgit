@@ -876,6 +876,180 @@ fn virtual_base_binary_mode_symlink_df_and_dir_rename_match_c_git() -> Result {
                 true,
             )?;
         }
+        // Symlink base replaced by differing-mode regular files keeps mode
+        // conflicts unmerged even when one side is empty or -X ours/-X theirs
+        // resolves content cleanly.
+        compare_twins(
+            "symlink base replaced by 644 vs 755 empty stays conflicted",
+            "sha1",
+            "files",
+            |root| {
+                let o = commit_tree(
+                    root,
+                    "O",
+                    &[],
+                    &make_tree(root, &[("f", "120000", b"target")])?,
+                    0,
+                )?;
+                commit_tree(
+                    root,
+                    "L",
+                    &[&o],
+                    &make_tree(root, &[("f", "100644", b"a\n")])?,
+                    1,
+                )?;
+                commit_tree(
+                    root,
+                    "R",
+                    &[&o],
+                    &make_tree(root, &[("f", "100755", b"")])?,
+                    2,
+                )?;
+                Ok(("L".into(), "R".into()))
+            },
+            &[],
+            true,
+        )?;
+        for opt in ["ours", "theirs"] {
+            compare_twins(
+                &format!("symlink base replaced by 644 vs 755 with -X {opt} stays conflicted"),
+                "sha1",
+                "files",
+                |root| {
+                    let o = commit_tree(
+                        root,
+                        "O",
+                        &[],
+                        &make_tree(root, &[("f", "120000", b"target")])?,
+                        0,
+                    )?;
+                    commit_tree(
+                        root,
+                        "L",
+                        &[&o],
+                        &make_tree(root, &[("f", "100644", b"a\n")])?,
+                        1,
+                    )?;
+                    commit_tree(
+                        root,
+                        "R",
+                        &[&o],
+                        &make_tree(root, &[("f", "100755", b"b\n")])?,
+                        2,
+                    )?;
+                    Ok(("L".into(), "R".into()))
+                },
+                &["-X", opt],
+                false,
+            )?;
+        }
+    }
+
+    // Add/add with differing executable bits stays unmerged even when one side
+    // is empty or -X ours/-X theirs resolves content cleanly.
+    compare_twins(
+        "add/add 644 vs 755 empty stays conflicted",
+        "sha1",
+        "files",
+        |root| {
+            let o = commit_tree(root, "O", &[], &make_tree(root, &[])?, 0)?;
+            commit_tree(
+                root,
+                "L",
+                &[&o],
+                &make_tree(root, &[("f", "100644", b"a\n")])?,
+                1,
+            )?;
+            commit_tree(
+                root,
+                "R",
+                &[&o],
+                &make_tree(root, &[("f", "100755", b"")])?,
+                2,
+            )?;
+            Ok(("L".into(), "R".into()))
+        },
+        &[],
+        true,
+    )?;
+    for opt in ["ours", "theirs"] {
+        compare_twins(
+            &format!("add/add 644 vs 755 with -X {opt} stays conflicted"),
+            "sha1",
+            "files",
+            |root| {
+                let o = commit_tree(root, "O", &[], &make_tree(root, &[])?, 0)?;
+                commit_tree(
+                    root,
+                    "L",
+                    &[&o],
+                    &make_tree(root, &[("f", "100644", b"a\n")])?,
+                    1,
+                )?;
+                commit_tree(
+                    root,
+                    "R",
+                    &[&o],
+                    &make_tree(root, &[("f", "100755", b"b\n")])?,
+                    2,
+                )?;
+                Ok(("L".into(), "R".into()))
+            },
+            &["-X", opt],
+            false,
+        )?;
+    }
+
+    // merge-tree must still enforce custom merge-driver and conflict-marker-size
+    // capability refusals on binary add/add merges before writing any objects.
+    for attr_line in [
+        b"*.bin merge=custom\n".as_slice(),
+        b"*.bin conflict-marker-size=10\n".as_slice(),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        assert!(init_clean(root, "sha1", "files")?);
+        let o = commit_tree(
+            root,
+            "O",
+            &[],
+            &make_tree(root, &[(".gitattributes", "100644", attr_line)])?,
+            0,
+        )?;
+        commit_tree(
+            root,
+            "L",
+            &[&o],
+            &make_tree(
+                root,
+                &[
+                    (".gitattributes", "100644", attr_line),
+                    ("a.bin", "100644", b"\0L"),
+                ],
+            )?,
+            1,
+        )?;
+        commit_tree(
+            root,
+            "R",
+            &[&o],
+            &make_tree(
+                root,
+                &[
+                    (".gitattributes", "100644", attr_line),
+                    ("a.bin", "100644", b"\0R"),
+                ],
+            )?,
+            2,
+        )?;
+        let before = git(root, &["count-objects", "-v"])?.stdout;
+        let out = rgit(root, &["merge-tree", "--write-tree", "L", "R"])?;
+        assert!(
+            !out.status.success(),
+            "expected capability refusal for {:?}: {out:?}",
+            String::from_utf8_lossy(attr_line)
+        );
+        assert_eq!(git(root, &["count-objects", "-v"])?.stdout, before);
     }
     Ok(())
 }
@@ -1188,7 +1362,174 @@ fn virtual_base_strategy_options_and_zdiff3_depth3_match_c_git() -> Result {
             )?;
         }
         Ok(())
-    })
+    })?;
+
+    // 5. -X patience propagates into inner virtual merge bases (matching C Git
+    // and producing a distinct stage-1 virtual blob from default Histogram:
+    // Histogram anchors on count-2 `b` lines while Patience skips non-unique
+    // lines and aligns the repeated `x` runs).
+    let build_patience_criss_cross = |root: &Path| -> Result<(String, String)> {
+        let co = commit_tree(
+            root,
+            "O",
+            &[],
+            &make_tree(
+                root,
+                &[("f", "100644", b"a\na\nx\nx\nx\nb\nb\nx\nx\nx\nc\n")],
+            )?,
+            0,
+        )?;
+        let ca = commit_tree(
+            root,
+            "A",
+            &[&co],
+            &make_tree(
+                root,
+                &[("f", "100644", b"b\nb\nx\nx\nx\na\na\nx\nx\nx\nc\n")],
+            )?,
+            1,
+        )?;
+        let cb = commit_tree(
+            root,
+            "B",
+            &[&co],
+            &make_tree(
+                root,
+                &[("f", "100644", b"A\na\nx\nx\nx\nb\nb\nx\nx\nx\nc\n")],
+            )?,
+            2,
+        )?;
+        commit_tree(
+            root,
+            "L",
+            &[&ca, &cb],
+            &make_tree(
+                root,
+                &[("f", "100644", b"b\nb\nx\nx\nx\na\na\nx\nx\nx\nL\n")],
+            )?,
+            3,
+        )?;
+        commit_tree(
+            root,
+            "R",
+            &[&cb, &ca],
+            &make_tree(
+                root,
+                &[("f", "100644", b"b\nb\nx\nx\nx\na\na\nx\nx\nx\nR\n")],
+            )?,
+            4,
+        )?;
+        Ok(("L".into(), "R".into()))
+    };
+    compare_twins(
+        "-X patience in virtual base",
+        "sha1",
+        "files",
+        build_patience_criss_cross,
+        &["-X", "patience"],
+        false,
+    )?;
+    {
+        let def_dir = tempfile::tempdir()?;
+        let pat_dir = tempfile::tempdir()?;
+        assert!(init_clean(def_dir.path(), "sha1", "files")?);
+        assert!(init_clean(pat_dir.path(), "sha1", "files")?);
+        build_patience_criss_cross(def_dir.path())?;
+        build_patience_criss_cross(pat_dir.path())?;
+        git(def_dir.path(), &["reset", "--hard", "refs/heads/L"])?;
+        git(pat_dir.path(), &["reset", "--hard", "refs/heads/L"])?;
+        let def_out = rgit(def_dir.path(), &["merge", "R"])?;
+        let pat_out = rgit(pat_dir.path(), &["merge", "-X", "patience", "R"])?;
+        let def_snap = capture_merge_snapshot(def_dir.path(), &def_out)?;
+        let pat_snap = capture_merge_snapshot(pat_dir.path(), &pat_out)?;
+        assert_ne!(
+            def_snap.stages, pat_snap.stages,
+            "-X patience must change the inner virtual-base stage-1 merge vs default Myers"
+        );
+    }
+
+    // 6. -X find-renames=<threshold> and -X no-renames propagate into inner
+    // virtual merge bases.
+    let build_rename_threshold_criss_cross = |root: &Path| -> Result<(String, String)> {
+        let co = commit_tree(
+            root,
+            "O",
+            &[],
+            &make_tree(root, &[("orig.txt", "100644", b"l1\nl2\nl3\nl4\nl5\n")])?,
+            0,
+        )?;
+        let b0 = commit_tree(
+            root,
+            "B0",
+            &[&co],
+            &make_tree(root, &[("orig.txt", "100644", b"b0\nl2\nl3\nl4\nl5\n")])?,
+            1,
+        )?;
+        let b1 = commit_tree(
+            root,
+            "B1",
+            &[&co],
+            &make_tree(root, &[("ren_a.txt", "100644", b"l1\nl2\nl3\nl4\nc0\n")])?,
+            2,
+        )?;
+        commit_tree(
+            root,
+            "L",
+            &[&b0, &b1],
+            &make_tree(root, &[("orig.txt", "100644", b"l1\nl2\nl3\nl4\nl5\n")])?,
+            3,
+        )?;
+        commit_tree(
+            root,
+            "R",
+            &[&b1, &b0],
+            &make_tree(root, &[("orig.txt", "100644", b"R\nl2\nl3\nl4\nl5\n")])?,
+            4,
+        )?;
+        Ok(("L".into(), "R".into()))
+    };
+    compare_twins(
+        "-X find-renames=50% detects virtual-base rename",
+        "sha1",
+        "files",
+        build_rename_threshold_criss_cross,
+        &["-X", "find-renames=50%"],
+        false,
+    )?;
+    compare_twins(
+        "-X find-renames=95% suppresses virtual-base rename",
+        "sha1",
+        "files",
+        build_rename_threshold_criss_cross,
+        &["-X", "find-renames=95%"],
+        false,
+    )?;
+    if git_version_at_least(2, 45) {
+        compare_twins(
+            "-X no-renames suppresses virtual-base rename",
+            "sha1",
+            "files",
+            build_rename_threshold_criss_cross,
+            &["-X", "no-renames"],
+            false,
+        )?;
+    } else {
+        eprintln!(
+            "SKIP -X no-renames C Git twin check: C Git < 2.45 ignores no-renames in virtual bases"
+        );
+        let dir = tempfile::tempdir()?;
+        assert!(init_clean(dir.path(), "sha1", "files")?);
+        build_rename_threshold_criss_cross(dir.path())?;
+        git(dir.path(), &["reset", "--hard", "refs/heads/L"])?;
+        let out = rgit(dir.path(), &["merge", "-X", "no-renames", "R"])?;
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            fs::read(dir.path().join("orig.txt"))?,
+            b"R\nl2\nl3\nl4\nl5\n"
+        );
+        git(dir.path(), &["fsck", "--strict"])?;
+    }
+    Ok(())
 }
 
 // upstream=t6401
@@ -1346,7 +1687,81 @@ fn resolve_octopus_and_rebase_multiple_merge_bases_match_c_git() -> Result {
         false,
     )?;
 
-    // 2. Octopus merge with criss-cross merge bases (clean + conflict refusal).
+    // 1b. -s resolve multi-base conflict parity (both (false, false) fallback
+    // scanning newest->older bases and (true, true) (Some, Some) add/add).
+    type ResolveConflictCase<'a> = (
+        &'a str,
+        Option<&'a [u8]>,
+        Option<&'a [u8]>,
+        &'a [u8],
+        &'a [u8],
+    );
+    let resolve_conflict_cases: [ResolveConflictCase<'_>; 4] = [
+        (
+            "older=OLD newer=None L=L R=R",
+            Some(b"OLD\n"),
+            None,
+            b"L\n",
+            b"R\n",
+        ),
+        (
+            "older=None newer=NEW L=L R=R",
+            None,
+            Some(b"NEW\n"),
+            b"L\n",
+            b"R\n",
+        ),
+        (
+            "older=OLD newer=NEW L=L R=R",
+            Some(b"OLD\n"),
+            Some(b"NEW\n"),
+            b"L\n",
+            b"R\n",
+        ),
+        (
+            "L=OLD R=NEW",
+            Some(b"OLD\n"),
+            Some(b"NEW\n"),
+            b"OLD\n",
+            b"NEW\n",
+        ),
+    ];
+    for (name, b0_val, b1_val, l_val, r_val) in resolve_conflict_cases {
+        let expected_dir = tempfile::tempdir()?;
+        let actual_dir = tempfile::tempdir()?;
+        let (expected, actual) = (expected_dir.path(), actual_dir.path());
+        assert!(init_clean(expected, "sha1", "files")?);
+        assert!(init_clean(actual, "sha1", "files")?);
+        for root in [expected, actual] {
+            let tree_of = |f: Option<&[u8]>| -> Result<String> {
+                match f {
+                    Some(bytes) => make_tree(root, &[("f", "100644", bytes)]),
+                    None => make_tree(root, &[]),
+                }
+            };
+            let o = commit_tree(root, "O", &[], &tree_of(Some(b"O\n"))?, 0)?;
+            let b0 = commit_tree(root, "B0", &[&o], &tree_of(b0_val)?, 1)?;
+            let b1 = commit_tree(root, "B1", &[&o], &tree_of(b1_val)?, 2)?;
+            commit_tree(root, "L", &[&b0, &b1], &tree_of(Some(l_val))?, 3)?;
+            commit_tree(root, "R", &[&b1, &b0], &tree_of(Some(r_val))?, 4)?;
+            git(root, &["reset", "--hard", "refs/heads/L"])?;
+        }
+        let want = git_command(expected)
+            .args(["merge", "-s", "resolve", "R"])
+            .output()?;
+        let got = rgit(actual, &["merge", "-s", "resolve", "R"])?;
+        let want_snap = capture_merge_snapshot(expected, &want)?;
+        let got_snap = capture_merge_snapshot(actual, &got)?;
+        assert_eq!(got_snap.status, Some(1), "-s resolve {name}");
+        assert_eq!(got_snap.status, want_snap.status, "-s resolve {name}");
+        assert_eq!(
+            got_snap.stages, want_snap.stages,
+            "-s resolve {name} index stages mismatch"
+        );
+        git(actual, &["fsck", "--strict"])?;
+    }
+
+    // 2. Octopus merge with criss-cross merge bases (clean + pending .gitattributes + conflict refusal).
     format_matrix(|hash, backend| {
         let expected_dir = tempfile::tempdir()?;
         let actual_dir = tempfile::tempdir()?;
@@ -1450,6 +1865,97 @@ fn resolve_octopus_and_rebase_multiple_merge_bases_match_c_git() -> Result {
         git(actual, &["fsck", "--strict"])?;
         Ok(())
     })?;
+
+    // Octopus merge where head 1 updates .gitattributes (kept only in pending
+    // memory until publication) and head 2 performs a content merge reading
+    // .gitattributes through pending rather than directly from the ODB.
+    {
+        let expected_dir = tempfile::tempdir()?;
+        let actual_dir = tempfile::tempdir()?;
+        let (expected, actual) = (expected_dir.path(), actual_dir.path());
+        assert!(init_clean(expected, "sha1", "files")?);
+        assert!(init_clean(actual, "sha1", "files")?);
+        for root in [expected, actual] {
+            let o = commit_tree(
+                root,
+                "O",
+                &[],
+                &make_tree(
+                    root,
+                    &[
+                        (
+                            ".gitattributes",
+                            "100644",
+                            b"*.a text\n*.b text\n*.c text\n*.d text\n*.txt text\n",
+                        ),
+                        ("f.txt", "100644", b"1\n2\n3\n4\n5\n"),
+                    ],
+                )?,
+                0,
+            )?;
+            commit_tree(
+                root,
+                "L",
+                &[&o],
+                &make_tree(
+                    root,
+                    &[
+                        (
+                            ".gitattributes",
+                            "100644",
+                            b"*.md text\n*.b text\n*.c text\n*.d text\n*.txt text\n",
+                        ),
+                        ("f.txt", "100644", b"1L\n2\n3\n4\n5\n"),
+                    ],
+                )?,
+                1,
+            )?;
+            commit_tree(
+                root,
+                "R1",
+                &[&o],
+                &make_tree(
+                    root,
+                    &[
+                        (
+                            ".gitattributes",
+                            "100644",
+                            b"*.a text\n*.b text\n*.c text\n*.d text\n*.txt text\n*.rs text\n",
+                        ),
+                        ("f.txt", "100644", b"1\n2\n3\n4\n5\n"),
+                    ],
+                )?,
+                2,
+            )?;
+            commit_tree(
+                root,
+                "R2",
+                &[&o],
+                &make_tree(
+                    root,
+                    &[
+                        (
+                            ".gitattributes",
+                            "100644",
+                            b"*.a text\n*.b text\n*.c text\n*.d text\n*.txt text\n",
+                        ),
+                        ("f.txt", "100644", b"1\n2\n3\n4\n5R2\n"),
+                    ],
+                )?,
+                3,
+            )?;
+            git(root, &["reset", "--hard", "refs/heads/L"])?;
+        }
+        let want = git_command(expected)
+            .args(["merge", "-m", "oct-attrs", "R1", "R2"])
+            .output()?;
+        let got = rgit(actual, &["merge", "-m", "oct-attrs", "R1", "R2"])?;
+        assert_eq!(
+            capture_merge_snapshot(actual, &got)?,
+            capture_merge_snapshot(expected, &want)?
+        );
+        git(actual, &["fsck", "--strict"])?;
+    }
 
     // Conflicting criss-cross octopus refuses cleanly before any write.
     {
@@ -1701,6 +2207,146 @@ fn overlapping_rename_destinations_and_rename_add_edits_match_c_git() -> Result 
                 true,
             )
         })?;
+    }
+
+    // 6a under -X ours / -X theirs resolves inner collision cleanly and matches C Git.
+    for opt in ["ours", "theirs"] {
+        compare_twins(
+            &format!("6a: conflicted rename/add with -X {opt}"),
+            "sha1",
+            "files",
+            |root| {
+                let co = commit_tree(
+                    root,
+                    "O",
+                    &[],
+                    &make_tree(root, &[("x", "100644", b"1\n2\n3\n4\n5\n")])?,
+                    0,
+                )?;
+                commit_tree(
+                    root,
+                    "L",
+                    &[&co],
+                    &make_tree(root, &[("a", "100644", b"1L\n2\n3\n4\n5\n")])?,
+                    1,
+                )?;
+                commit_tree(
+                    root,
+                    "R",
+                    &[&co],
+                    &make_tree(
+                        root,
+                        &[
+                            ("a", "100644", b"addedR\n"),
+                            ("x", "100644", b"1R\n2\n3\n4\n5\n"),
+                        ],
+                    )?,
+                    2,
+                )?;
+                Ok(("L".into(), "R".into()))
+            },
+            &["-X", opt],
+            false,
+        )?;
+    }
+
+    // Conflicted nested rename/add collision must NEVER commit raw conflict
+    // markers as a clean merge even when the colliding path is empty or matches
+    // the conflict-marked bytes.
+    let inner_conflict = b"<<<<<<<< HEAD:a\n1L\n========\n1R\n>>>>>>>> R:x\n2\n3\n4\n5\n";
+    let mt_inner_conflict = b"<<<<<<<< L:a\n1L\n========\n1R\n>>>>>>>> R:x\n2\n3\n4\n5\n";
+    for (label, merge_other, mt_other) in [
+        ("empty colliding file", b"".as_slice(), b"".as_slice()),
+        (
+            "colliding file identical to conflict-marked merge",
+            inner_conflict.as_slice(),
+            mt_inner_conflict.as_slice(),
+        ),
+    ] {
+        // 1) rgit merge must exit 1 with unmerged stages and never commit HEAD.
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        assert!(init_clean(root, "sha1", "files")?);
+        let co = commit_tree(
+            root,
+            "O",
+            &[],
+            &make_tree(root, &[("x", "100644", b"1\n2\n3\n4\n5\n")])?,
+            0,
+        )?;
+        let cl = commit_tree(
+            root,
+            "L",
+            &[&co],
+            &make_tree(root, &[("a", "100644", b"1L\n2\n3\n4\n5\n")])?,
+            1,
+        )?;
+        commit_tree(
+            root,
+            "R",
+            &[&co],
+            &make_tree(
+                root,
+                &[
+                    ("a", "100644", merge_other),
+                    ("x", "100644", b"1R\n2\n3\n4\n5\n"),
+                ],
+            )?,
+            2,
+        )?;
+        git(root, &["reset", "--hard", "refs/heads/L"])?;
+        let out = rgit(root, &["merge", "R"])?;
+        assert_eq!(out.status.code(), Some(1), "merge {label}: {out:?}");
+        assert_eq!(
+            String::from_utf8(git(root, &["rev-parse", "HEAD"])?.stdout)?.trim(),
+            cl
+        );
+        let stages = String::from_utf8(git(root, &["ls-files", "-u"])?.stdout)?;
+        assert!(
+            stages.contains("\ta\n"),
+            "merge {label} missing stages: {stages}"
+        );
+        git(root, &["fsck", "--strict"])?;
+
+        // 2) rgit merge-tree --write-tree must also exit 1 with unmerged stages.
+        let mt_dir = tempfile::tempdir()?;
+        let mt_root = mt_dir.path();
+        assert!(init_clean(mt_root, "sha1", "files")?);
+        let co = commit_tree(
+            mt_root,
+            "O",
+            &[],
+            &make_tree(mt_root, &[("x", "100644", b"1\n2\n3\n4\n5\n")])?,
+            0,
+        )?;
+        commit_tree(
+            mt_root,
+            "L",
+            &[&co],
+            &make_tree(mt_root, &[("a", "100644", b"1L\n2\n3\n4\n5\n")])?,
+            1,
+        )?;
+        commit_tree(
+            mt_root,
+            "R",
+            &[&co],
+            &make_tree(
+                mt_root,
+                &[
+                    ("a", "100644", mt_other),
+                    ("x", "100644", b"1R\n2\n3\n4\n5\n"),
+                ],
+            )?,
+            2,
+        )?;
+        let mt = rgit(mt_root, &["merge-tree", "--write-tree", "L", "R"])?;
+        assert_eq!(mt.status.code(), Some(1), "merge-tree {label}: {mt:?}");
+        let mt_stdout = String::from_utf8(mt.stdout)?;
+        assert!(
+            mt_stdout.contains("\ta\n"),
+            "merge-tree {label} missing stages: {mt_stdout}"
+        );
+        git(mt_root, &["fsck", "--strict"])?;
     }
     Ok(())
 }
