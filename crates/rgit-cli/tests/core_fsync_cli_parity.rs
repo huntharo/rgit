@@ -322,11 +322,9 @@ fn cli_core_fsync_precedence_and_fail_closed_recovery() -> Result {
         let inc_target = root.join("cond-fsync.gitconfig");
         fs::write(&inc_target, "[core]\n\tfsync = all\n")?;
         let cond_global = root.join("cond-global.gitconfig");
-        let canonical_root = fs::canonicalize(root)?.to_string_lossy().replace('\\', "/");
-        let inc_path = inc_target.to_string_lossy().replace('\\', "/");
         fs::write(
             &cond_global,
-            format!("[includeIf \"gitdir:{canonical_root}/\"]\n\tpath = {inc_path}\n"),
+            "[includeIf \"gitdir:./.git\"]\n\tpath = cond-fsync.gitconfig\n",
         )?;
         fs::write(root.join("a.txt"), "via-global-includeif\n")?;
         let out = rgit_cmd(root)

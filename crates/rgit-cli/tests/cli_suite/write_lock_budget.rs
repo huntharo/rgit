@@ -78,7 +78,7 @@ impl Trace {
                 "flush" => owed = false,
                 "publish" if name == "rgit-cow-ledger" => {}
                 "publish" => assert!(
-                    !owed || !cfg!(target_os = "macos"),
+                    !owed || !cfg!(unix),
                     "{name} was published before its drive flush: {:?}",
                     self.0
                 ),
@@ -111,7 +111,7 @@ fn fixture(root: &Path) -> Result {
     Ok(())
 }
 
-/// The command, its locks, and its drive flush budget on Darwin.
+/// The command, its locks, and its drive flush budget on Unix.
 type Budget<'a> = (&'a [&'a str], &'a [(&'a str, usize)], usize);
 
 #[test]
@@ -153,7 +153,7 @@ fn write_commands_stay_within_lock_and_flush_budgets() -> Result {
             "{args:?}"
         );
         trace.assert_published_after_flush();
-        if cfg!(target_os = "macos") {
+        if cfg!(unix) {
             assert!(
                 trace.count("flush") <= *flushes,
                 "{args:?} flushed {} times: {:?}",
@@ -183,7 +183,7 @@ fn fast_forward_merge_publishes_each_file_once() -> Result {
         .sum();
     assert!(journal <= 3, "{locks:?}");
     trace.assert_published_after_flush();
-    if cfg!(target_os = "macos") {
+    if cfg!(unix) {
         // Journal and ORIG_HEAD, worktree, index and journal, reference.
         assert!(trace.count("flush") <= 4, "{:?}", trace.0);
     }
@@ -217,6 +217,8 @@ fn checkout_from_a_donor_worktree_flushes_once_per_phase() -> Result {
         assert_eq!(trace.acquired().get("rgit-cow-ledger"), Some(&1));
         let ledger = fs::read_to_string(root.join(".git/rgit-cow-ledger"))?;
         assert_eq!(ledger.lines().count(), 1 + 2 * 12, "{ledger}");
+    }
+    if cfg!(unix) {
         // Journal, worktree, index, HEAD.
         assert!(trace.count("flush") <= 4, "{:?}", trace.0);
     }
@@ -264,7 +266,7 @@ fn merge_commit_locks_the_index_after_writing_objects() -> Result {
     git(root, &["commit", "-qm", "diverge"])?;
     let merge = Trace::run(root, &["merge", "--no-ff", "--no-commit", "side"])?;
     merge.assert_published_after_flush();
-    if cfg!(target_os = "macos") {
+    if cfg!(unix) {
         // Merged trees, journal and ORIG_HEAD, the three markers, worktree,
         // index and journal.
         assert!(merge.count("flush") <= 5, "{:?}", merge.0);
@@ -272,7 +274,7 @@ fn merge_commit_locks_the_index_after_writing_objects() -> Result {
     let commit = Trace::run(root, &["commit", "-m", "merged"])?;
     commit.assert_published_after_flush();
     assert_eq!(commit.acquired().get("index"), Some(&1), "{:?}", commit.0);
-    if cfg!(target_os = "macos") {
+    if cfg!(unix) {
         assert!(commit.flushes_while_holding("index") <= 2, "{:?}", commit.0);
         // Merged trees, commit object (now traced through fsx::sync_file),
         // integration journal, and branch ref publication.
@@ -324,11 +326,7 @@ fn locks_and_flushes_do_not_scale_with_changed_files() -> Result {
             let flushes = trace.count("flush");
             // Installing objects or files flushes once per batch of at
             // least 24. Everything else is constant.
-            let bound = if cfg!(target_os = "macos") {
-                4 + changed / 24
-            } else {
-                0
-            };
+            let bound = if cfg!(unix) { 4 + changed / 24 } else { 0 };
             assert!(
                 flushes <= bound,
                 "{args:?} of {changed}: {flushes} flushes: {:?}",

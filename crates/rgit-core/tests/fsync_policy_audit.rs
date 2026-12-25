@@ -55,12 +55,20 @@ fn make_diverged_repo(root: &Path, files: usize) -> Result {
     Ok(())
 }
 
+/// Serialize counter-measuring tests that exercise process-wide batch
+/// `UNFLUSHED` state so concurrent `Batch` tests in `core_suite` never steal
+/// each other's settle barriers.
+static FSYNC_COUNTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Deterministic fsync-counter matrix across `none`, default
 /// (`committed,-loose-object`), `all` (all 4 methods), and single-component
 /// isolation on real `add`, `commit`, `switch`, `merge`, `repack`, and
 /// `commit-graph write`.
 #[test]
 fn fsync_policy_counters_match_component_and_method_matrix() -> Result {
+    let _guard = FSYNC_COUNTER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // 1. core.fsync=none issues ZERO file syncs, ZERO dir syncs, ZERO full barriers
     //    across every single write & maintenance command.
     {
@@ -731,6 +739,9 @@ fn fsync_config_precedence_mbt_matches_spec_oracle() -> Result {
 /// `all+fsync` policies.
 #[test]
 fn fsync_count_scaling_across_n_2n_4n() -> Result {
+    let _guard = FSYNC_COUNTER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let run_scale = |n: usize, policy: FsyncPolicy| -> Result<rgit_core::FsyncCounts> {
         let dir = tempdir()?;
         git(dir.path(), &["init", "-qb", "main"])?;
@@ -813,6 +824,83 @@ fn fsync_count_scaling_across_n_2n_4n() -> Result {
         "fsync file_syncs must scale linearly: n16={f16:?} n64={f64:?}"
     );
 
+    Ok(())
+}
+
+/// Regression: a thread running `core.fsync=none` (or any non-`batch` method)
+/// must never drain another thread's process-wide `FsyncMethod::Batch`
+/// `UNFLUSHED` queue or emit a settle barrier.
+#[test]
+fn fsync_none_never_drains_concurrent_batch_settle_barrier() -> Result {
+    let _guard = FSYNC_COUNTER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let batch_dir = tempdir()?;
+    make_diverged_repo(batch_dir.path(), 8)?;
+    git(batch_dir.path(), &["config", "core.fsync", "all"])?;
+    git(batch_dir.path(), &["config", "core.fsyncMethod", "batch"])?;
+
+    let none_dir = tempdir()?;
+    make_diverged_repo(none_dir.path(), 4)?;
+    git(none_dir.path(), &["config", "core.fsync", "none"])?;
+
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| -> Result {
+        let batch_path = batch_dir.path();
+        let stop_ref = &stop;
+        let batch_handle = scope.spawn(move || -> std::result::Result<(), String> {
+            for iter in 0..8 {
+                if stop_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                for i in 0..8 {
+                    fs::write(
+                        batch_path.join(format!("d{}/f{i}.txt", i % 4)),
+                        format!("batch-{iter}-{i}\n"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                let repo = Repository::discover(batch_path).map_err(|e| e.to_string())?;
+                repo.add_with_options(
+                    &[],
+                    AddOptions {
+                        update: true,
+                        ..AddOptions::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                repo.commit(&commit_request(b"batch iter"))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        });
+
+        for iter in 0..8 {
+            fs::write(none_dir.path().join("d0/f0.txt"), format!("none-{iter}\n"))?;
+            let (res, counts) = measure_fsync(|| -> Result {
+                let repo = Repository::discover(none_dir.path())?;
+                repo.add_with_options(&[BStr::new(b"d0/f0.txt")], AddOptions::default())?;
+                repo.commit(&commit_request(b"none iter"))?;
+                Ok(())
+            });
+            res?;
+            assert_eq!(
+                counts.total_syncs(),
+                0,
+                "core.fsync=none emitted syncs while another thread ran batch (iter {iter}): {counts:?}"
+            );
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        batch_handle
+            .join()
+            .map_err(|_| "batch worker thread panicked")??;
+        Ok(())
+    })?;
+
+    fsck(batch_dir.path())?;
+    fsck(none_dir.path())?;
     Ok(())
 }
 

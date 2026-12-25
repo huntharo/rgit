@@ -706,6 +706,10 @@ pub(crate) fn sync_file(file: &File, component: FsyncComponent) -> Result<(), Er
 pub(crate) fn settle() -> Result<(), Error> {
     #[cfg(unix)]
     {
+        let policy = current_fsync_policy();
+        if policy.method != FsyncMethod::Batch || policy.components.is_empty() {
+            return Ok(());
+        }
         if !HAS_UNFLUSHED.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(());
         }
