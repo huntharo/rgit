@@ -342,13 +342,21 @@ pub(crate) struct TextChanges<'a> {
 
 impl<'a> TextChanges<'a> {
     pub(crate) fn new(old: &'a [u8], new: &'a [u8], options: &ContentDiff) -> Self {
+        // Without context Git aligns only the part before a common tail.
+        let tail = if options.context == 0 && !options.function_context {
+            alignment::common_tail_lines(old, new)
+        } else {
+            0
+        };
         let old: Vec<_> = old.split_inclusive(|&byte| byte == b'\n').collect();
         let new: Vec<_> = new.split_inclusive(|&byte| byte == b'\n').collect();
+        let (old_head, new_head) = (&old[..old.len() - tail], &new[..new.len() - tail]);
         let algorithm = options.algorithm.unwrap_or_default();
         let anchored: Vec<_> = if options.anchors.is_empty() {
             Vec::new()
         } else {
-            old.iter()
+            old_head
+                .iter()
                 .map(|line| {
                     options
                         .anchors
@@ -357,8 +365,15 @@ impl<'a> TextChanges<'a> {
                 })
                 .collect()
         };
+        // Git places a sliding change by indentation unless told not to.
+        let text = options
+            .indent_heuristic
+            .unwrap_or(true)
+            .then_some([old_head, new_head]);
         let mut ops = match options.whitespace {
-            Whitespace::Exact => alignment::align_with_anchors(&old, &new, algorithm, &anchored),
+            Whitespace::Exact => {
+                alignment::align_text(old_head, new_head, algorithm, &anchored, text)
+            }
             mode => {
                 let keys = |lines: &[&[u8]]| {
                     lines
@@ -366,14 +381,19 @@ impl<'a> TextChanges<'a> {
                         .map(|line| normalized(line, mode))
                         .collect::<Vec<_>>()
                 };
-                alignment::align_with_anchors(&keys(&old), &keys(&new), algorithm, &anchored)
+                alignment::align_text(&keys(old_head), &keys(new_head), algorithm, &anchored, text)
             }
         };
-        if let Some(enabled) = options
-            .indent_heuristic
-            .or((algorithm == DiffAlgorithm::Histogram).then_some(true))
-        {
-            alignment::shift_blocks(&mut ops, &old, &new, enabled);
+        if tail > 0 {
+            if let Some(DiffOp::Equal { len, .. }) = ops.last_mut() {
+                *len += tail;
+            } else {
+                ops.push(DiffOp::Equal {
+                    old_index: old_head.len(),
+                    new_index: new_head.len(),
+                    len: tail,
+                });
+            }
         }
         let mut hunks = group_diff_ops(ops, options.context.min(old.len().max(new.len())));
         if options.ignore_blank_lines {

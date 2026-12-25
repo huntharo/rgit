@@ -1146,9 +1146,27 @@ Unmerged paths print combined conflict patches. Gitlinks render as in
 [revision diff and literal path filtering](#investigation-and-interchange-experimental). Name output can report conflicts
 as U; requesting an unsupported patch is an error before any stdout is written.
 `--no-ext-diff` and `--no-textconv` are accepted; drivers and textconv are never
-executed. Diff output need not choose the same hunks as C Git; patch tests apply
-the result with C Git and compare resulting tree IDs. Output and file contents
+executed. Output and file contents
 are buffered; there is no total-memory bound for large files or patches yet.
+
+With the default Myers algorithm and with `--minimal`, text patches mark the
+same lines as changed as Git 2.56 (PWR-917). The search order and
+tie-breaks, the lines left out of the search, the cost limits of an
+expensive comparison, the sliding of changes and the indent heuristic were
+fitted to black-box runs of C Git. `--no-indent-heuristic` and
+`diff.indentHeuristic=false` turn the heuristic off. With `-U0` and no
+function context, an identical tail is ignored in 1024-byte blocks before
+the comparison, as in Git. The cost limit grows with the file size and is
+verified up to nine million lines. `--minimal` searches exactly for 2^32
+steps and then applies the default limits. Git has no such bound.
+`--patience`, `--histogram` and `--anchored` slide changes the same way but
+can still choose other anchors than Git. The hunk ranges of
+`--function-context` and `--ignore-blank-lines` can still differ from Git
+for the same changed lines. Combined diffs, word diffs,
+`log -L` and patience merges use the same search and sliding without the
+indent heuristic, and can differ from Git. `log -p` and `show` with default
+options do not use this alignment yet. Tests that do not compare patch text
+apply the result with C Git and compare resulting tree IDs.
 
 Revision diffs accept `A..B` to compare both endpoints and `A...B` to
 compare the merge base with `B`. Omitted endpoints denote `HEAD`. A
