@@ -92,6 +92,17 @@ fn exchange_stream(
     input: &[u8],
     deadline: Instant,
 ) -> Result<Vec<u8>, Error> {
+    exchange_stream_with_hook(stream, operation, timeout, input, deadline, || {})
+}
+
+fn exchange_stream_with_hook(
+    stream: &mut UnixStream,
+    operation: Option<CredentialOperation>,
+    timeout: u32,
+    input: &[u8],
+    deadline: Instant,
+    post_write: impl FnOnce(),
+) -> Result<Vec<u8>, Error> {
     let action = operation.map_or("exit", CredentialOperation::as_str);
     let mut request = format!("action={action}\ntimeout={timeout}\n").into_bytes();
     request.extend_from_slice(input);
@@ -104,6 +115,7 @@ fn exchange_stream(
             if operation.is_none() && count >= b"action=exit\n".len() && peer_closed(&error) => {}
         Err((_, error)) => return Err(error.into()),
     }
+    post_write();
     // On BSD/macOS, `shutdown(SHUT_WR)` returns `ENOTCONN` once the peer has
     // closed its end, even when the request was delivered and a reply is
     // buffered for reading.
@@ -486,7 +498,8 @@ mod tests {
                 .map_err(|_| Error::Protocol("peer panicked"))??;
         }
 
-        // 4. Deterministic post-write barrier: force peer close strictly BEFORE `shutdown(SHUT_WR)`.
+        // 4. Deterministic post-write barrier exercising `exchange_stream_with_hook` directly:
+        // force peer close strictly BEFORE `shutdown(SHUT_WR)` for both `exit` and `get`.
         {
             let (mut client, mut server) = UnixStream::pair()?;
             prepare(&client)?;
@@ -500,20 +513,42 @@ mod tests {
                 closed_peer.wait();
                 Ok(())
             });
-            write_all_until(&mut client, b"action=exit\ntimeout=900\n", deadline)
-                .map_err(|(_, e)| e)?;
-            closed.wait();
-            if let Err(err) = client.shutdown(Shutdown::Write)
-                && !peer_closed(&err)
-            {
-                return Err(err.into());
-            }
-            let reply = match read_until_eof(&mut client, CREDENTIAL_LIMIT + 1, deadline) {
-                Ok(bytes) => bytes,
-                Err(err) if peer_closed(&err) => Vec::new(),
-                Err(err) => return Err(err.into()),
-            };
+            let reply = exchange_stream_with_hook(&mut client, None, 900, b"", deadline, || {
+                closed.wait();
+            })?;
             assert!(reply.is_empty());
+            peer.join()
+                .map_err(|_| Error::Protocol("peer panicked"))??;
+        }
+        {
+            let (mut client, mut server) = UnixStream::pair()?;
+            prepare(&client)?;
+            prepare(&server)?;
+            let closed = Arc::new(Barrier::new(2));
+            let closed_peer = Arc::clone(&closed);
+            let peer = std::thread::spawn(move || -> io::Result<()> {
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while !buf.ends_with(b"\n\n") {
+                    server.read_exact(&mut byte)?;
+                    buf.push(byte[0]);
+                }
+                server.write_all(expected)?;
+                drop(server);
+                closed_peer.wait();
+                Ok(())
+            });
+            let reply = exchange_stream_with_hook(
+                &mut client,
+                Some(CredentialOperation::Get),
+                900,
+                query,
+                deadline,
+                || {
+                    closed.wait();
+                },
+            )?;
+            assert_eq!(reply, expected);
             peer.join()
                 .map_err(|_| Error::Protocol("peer panicked"))??;
         }

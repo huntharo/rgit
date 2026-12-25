@@ -1203,5 +1203,153 @@ fn fsck_strict_dst_corruption_and_truncation_fault_matrix() -> Result {
         assert_eq!(restored.status, 0, "{:?}", restored.errors);
     }
 
+    // 3. >= 32 non-regular loose entries (all non-regular under objects/xx/) must not panic
+    //    and must match the `< 32` sequential path for broken/absent ref pointers and packed fallback.
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        fs::write(root.join("tracked.txt"), "packed body\n")?;
+        git(root, &["add", "tracked.txt"])?;
+        git(root, &["commit", "-qm", "packed commit"])?;
+        git(root, &["repack", "-adq"])?;
+        let head_hex = String::from_utf8(git(root, &["rev-parse", "HEAD"])?)?
+            .trim()
+            .to_owned();
+
+        // First measure the `< 32` sequential path with non-regular entries:
+        // one directory shadowing packed HEAD, one directory pointed to by a ref,
+        // and (on Unix) one dangling symlink pointed to by a ref.
+        let objects = root.join(".git/objects");
+        fs::create_dir_all(objects.join(&head_hex[..2]).join(&head_hex[2..]))?;
+        let missing_dir_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        fs::create_dir_all(
+            objects
+                .join(&missing_dir_hex[..2])
+                .join(&missing_dir_hex[2..]),
+        )?;
+        fs::write(
+            root.join(".git/refs/tags/absent-dir"),
+            format!("{missing_dir_hex}\n"),
+        )?;
+        #[cfg(unix)]
+        {
+            let missing_sym_hex = "cccccccccccccccccccccccccccccccccccccccc";
+            fs::create_dir_all(objects.join(&missing_sym_hex[..2]))?;
+            std::os::unix::fs::symlink(
+                "does-not-exist",
+                objects
+                    .join(&missing_sym_hex[..2])
+                    .join(&missing_sym_hex[2..]),
+            )?;
+            fs::write(
+                root.join(".git/refs/tags/absent-sym"),
+                format!("{missing_sym_hex}\n"),
+            )?;
+        }
+
+        let seq_report = Repository::discover(root)?.fsck(FsckOptions {
+            strict: true,
+            ..Default::default()
+        })?;
+
+        // Now add 32 more non-regular loose dirs so loose.len() >= 32 with zero regular files.
+        for i in 0..32u8 {
+            let hex = format!("bb{i:02x}{}", "0".repeat(36));
+            fs::create_dir_all(objects.join(&hex[..2]).join(&hex[2..]))?;
+        }
+
+        let par_report = Repository::discover(root)?.fsck(FsckOptions {
+            strict: true,
+            ..Default::default()
+        })?;
+        assert_eq!(
+            par_report.status, seq_report.status,
+            "parallel loose path must match sequential path status for non-regular entries"
+        );
+        assert_ne!(
+            par_report.status & 1,
+            0,
+            "non-regular loose objects must set storage error bit"
+        );
+        assert!(
+            par_report
+                .errors
+                .iter()
+                .any(|e| e.to_string().contains(missing_dir_hex)),
+            "parallel loose path must still diagnose broken non-regular loose object: {:?}",
+            par_report.errors
+        );
+        #[cfg(unix)]
+        assert!(
+            par_report.errors.iter().any(|e| e
+                .to_string()
+                .contains("cccccccccccccccccccccccccccccccccccccccc")),
+            "parallel loose path must still diagnose dangling-symlink loose object: {:?}",
+            par_report.errors
+        );
+    }
+
+    // 4. Multi-worker intra-pack verification (>= 512 objects) exercises cross-chunk
+    //    delta streaming, updates streamed_blob_bytes for leaf blob deltas, and aborts
+    //    cleanly on mid-pack corruption.
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        let mut lines: Vec<String> = (0..100)
+            .map(|i| format!("parallel delta line {i:03} padding payload\n"))
+            .collect();
+        fs::write(root.join("delta.txt"), lines.concat())?;
+        git(root, &["add", "delta.txt"])?;
+        git(root, &["commit", "-qm", "c0"])?;
+        for step in 1..=200usize {
+            let idx = step % lines.len();
+            lines[idx] = format!("step {step:03} changed line\n");
+            fs::write(root.join("delta.txt"), lines.concat())?;
+            git(root, &["commit", "-qam", &format!("c{step}")])?;
+        }
+        git(root, &["repack", "-adfq", "--depth=50", "--window=50"])?;
+        let packed_objects = String::from_utf8(git(root, &["rev-list", "--all", "--objects"])?)?
+            .lines()
+            .count();
+        assert!(
+            packed_objects >= 512,
+            "expected >= 512 objects, got {packed_objects}"
+        );
+
+        reset_hotpath_counters();
+        let clean = Repository::discover(root)?.fsck(FsckOptions {
+            strict: true,
+            ..Default::default()
+        })?;
+        let counters = hotpath_counters();
+        assert_eq!(clean.status, 0, "{:?}", clean.errors);
+        assert!(
+            counters.streamed_blob_bytes > 0,
+            "expected streamed_blob_bytes > 0 for leaf direct/delta blobs, got {counters:?}"
+        );
+
+        let pack_file = fs::read_dir(root.join(".git/objects/pack"))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "pack"))
+            .ok_or("missing pack")?;
+        let mut bytes = fs::read(&pack_file)?;
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0x55;
+        fs::remove_file(&pack_file)?;
+        fs::write(&pack_file, &bytes)?;
+        let bad = Repository::discover(root)?.fsck(FsckOptions {
+            strict: true,
+            ..Default::default()
+        })?;
+        assert_ne!(
+            bad.status & 1,
+            0,
+            "multi-worker parallel pack scan must catch mid-pack corruption"
+        );
+    }
+
     Ok(())
 }

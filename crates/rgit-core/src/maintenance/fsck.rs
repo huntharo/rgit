@@ -40,6 +40,7 @@ const LARGE_OFFSET_BIT: u32 = 1 << 31;
 const COMPRESSED_LIMIT: usize = OBJECT_LIMIT + 1024 * 1024;
 const DELTA_LIMIT: usize = 512;
 const DELTA_BUDGET: usize = 64 * 1024 * 1024;
+const INDEX_BUDGET: usize = 2048 * 1024 * 1024;
 
 /// Maximum objects per parallel pack verification chunk.
 const CHUNK_MAX_OBJECTS: usize = 8_192;
@@ -333,6 +334,7 @@ impl ParsedPackIdx {
         if large.len() % 8 != 0 || large.len() / 8 > count {
             return Err(store::Error::Malformed("pack index large offsets"));
         }
+        validate_idx_oids(fanout, &body[oids_start..crc_start], count, width)?;
         let pack_hash = Oid::from_bytes(hash, &body[pack_hash_off..])?;
         if pack_hash != expected_pack_hash {
             return Err(store::Error::Checksum("pack index name"));
@@ -465,6 +467,7 @@ struct PackedRegistry {
     packs: Vec<ParsedPackIdx>,
     lookup_order: Vec<usize>,
     states: Vec<AtomicU16>,
+    unique_objects: usize,
 }
 
 impl PackedRegistry {
@@ -477,28 +480,31 @@ impl PackedRegistry {
         lookup_order.sort_by(|&a, &b| packs[b].count.cmp(&packs[a].count).then(a.cmp(&b)));
         let mut states = Vec::with_capacity(total);
         states.resize_with(total, || AtomicU16::new(0));
-        let registry = Self {
+        let mut registry = Self {
             packs,
             lookup_order,
             states,
+            unique_objects: total,
         };
         if registry.packs.len() > 1 {
             // Mark duplicate slots across multi-pack repositories and propagate promisor flags.
-            for (pack_idx, pack) in registry.packs.iter().enumerate() {
+            let mut duplicates = 0usize;
+            for pack in &registry.packs {
                 for row in 0..pack.count {
                     let slot = pack.base_ordinal + row;
                     let oid = pack.oid_at_row(row)?;
                     if let Some(canonical) = registry.find_canonical(oid) {
                         if canonical != slot {
                             registry.states[slot].fetch_or(FLAG_DUPLICATE, Ordering::Relaxed);
+                            duplicates += 1;
                         }
                         if pack.promisor {
                             registry.states[canonical].fetch_or(FLAG_PROMISOR, Ordering::Relaxed);
                         }
                     }
                 }
-                let _ = pack_idx;
             }
+            registry.unique_objects = total.saturating_sub(duplicates);
         } else if let Some(pack) = registry.packs.first()
             && pack.promisor
         {
@@ -583,21 +589,52 @@ impl PackedRegistry {
     }
 
     fn total_unique_objects(&self) -> usize {
-        if self.packs.len() <= 1 {
-            self.states.len()
-        } else {
-            self.states
-                .iter()
-                .filter(|s| s.load(Ordering::Relaxed) & FLAG_DUPLICATE == 0)
-                .count()
+        self.unique_objects
+    }
+}
+
+fn validate_idx_oids(
+    fanout: &[u8],
+    oids: &[u8],
+    count: usize,
+    width: usize,
+) -> Result<(), store::Error> {
+    if Some(oids.len()) != count.checked_mul(width) {
+        return Err(store::Error::Malformed("object index OID table"));
+    }
+    let mut entries = oids.chunks_exact(width).peekable();
+    let mut ordinal = 0usize;
+    let mut previous: Option<&[u8]> = None;
+    for first in 0..=255usize {
+        while entries
+            .peek()
+            .is_some_and(|oid| usize::from(oid[0]) == first)
+        {
+            let oid = entries
+                .next()
+                .ok_or(store::Error::Malformed("object index OID table"))?;
+            if previous.is_some_and(|prev| prev >= oid) {
+                return Err(store::Error::Malformed("object index OID ordering"));
+            }
+            previous = Some(oid);
+            ordinal += 1;
+        }
+        if ordinal != read_be_u32(fanout, first * 4)? as usize {
+            return Err(store::Error::Malformed("object index fanout"));
         }
     }
+    if ordinal != count {
+        return Err(store::Error::Malformed("object index OID ordering"));
+    }
+    Ok(())
 }
 
 #[derive(Default)]
 struct Scan {
     packed: Option<PackedRegistry>,
     objects: HashMap<ObjectId, State>,
+    /// Distinct non-packed objects inserted into `self.objects` (excludes materialized packed slots).
+    overflow_unpacked: usize,
     #[cfg(test)]
     references: u64,
 }
@@ -607,6 +644,7 @@ impl Scan {
         Self {
             packed: Some(packed),
             objects: HashMap::new(),
+            overflow_unpacked: 0,
             #[cfg(test)]
             references: 0,
         }
@@ -617,13 +655,14 @@ impl Scan {
             .packed
             .as_ref()
             .map_or(0, PackedRegistry::total_unique_objects);
-        let count = packed_count + self.objects.len();
+        let count = packed_count + self.overflow_unpacked;
         match self.objects.entry(id) {
             std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 if count >= MAX_OBJECTS {
                     return Err(store::Error::Limit("fsck object count").into());
                 }
+                self.overflow_unpacked += 1;
                 Ok(entry.insert(State::default()))
             }
         }
@@ -1711,7 +1750,12 @@ fn read_delta_copy_operand(
 }
 
 /// Apply a blob delta straight into `Checksum` without allocating the target blob.
-fn stream_verify_blob_delta(base: &[u8], mut delta: &[u8], oid: Oid) -> Result<(), store::Error> {
+/// Returns the verified target blob byte length for streaming work counters.
+fn stream_verify_blob_delta(
+    base: &[u8],
+    mut delta: &[u8],
+    oid: Oid,
+) -> Result<usize, store::Error> {
     let source = read_delta_varint(&mut delta)?;
     let target = read_delta_varint(&mut delta)?;
     if source != base.len() as u64 {
@@ -1764,7 +1808,7 @@ fn stream_verify_blob_delta(base: &[u8], mut delta: &[u8], oid: Oid) -> Result<(
     if digest.finish()? != oid {
         return Err(store::Error::HashMismatch(oid));
     }
-    Ok(())
+    Ok(target)
 }
 
 /// Stream a single huge (> 8 MiB compressed) pack entry straight from `&File`
@@ -1943,7 +1987,9 @@ fn verify_large_pack_entry(
                         return Err(store::Error::Limit("delta chain instructions"));
                     }
                     if base_kind == ObjectKind::Blob {
-                        stream_verify_blob_delta(&base_data, &payload, entry.oid)?;
+                        let streamed = stream_verify_blob_delta(&base_data, &payload, entry.oid)?;
+                        worker.streamed_blob_bytes =
+                            worker.streamed_blob_bytes.saturating_add(streamed);
                         let slot = idx.base_ordinal + entry.row;
                         if registry.slot_bits(slot) & FLAG_DUPLICATE == 0
                             && (loose.is_empty() || !loose.contains_key(&entry.oid))
@@ -2241,9 +2287,20 @@ fn open_and_check_pack_header(
     Ok((file, pack_end))
 }
 
-fn partition_pack_chunks(idx: &ParsedPackIdx, pack_end: u64) -> Vec<(usize, usize)> {
+fn partition_pack_chunks(
+    idx: &ParsedPackIdx,
+    pack_end: u64,
+    max_workers: usize,
+) -> Vec<(usize, usize)> {
     let mut chunks = Vec::new();
     let count = idx.count;
+    let max_chunk_objs = if count >= PARALLEL_PACK_MIN_OBJECTS && max_workers > 1 {
+        count
+            .div_ceil(max_workers * 2)
+            .clamp(256, CHUNK_MAX_OBJECTS)
+    } else {
+        CHUNK_MAX_OBJECTS
+    };
     let mut start = 0usize;
     while start < count {
         let start_off = idx.phys_offset(start);
@@ -2254,7 +2311,7 @@ fn partition_pack_chunks(idx: &ParsedPackIdx, pack_end: u64) -> Vec<(usize, usiz
             continue;
         }
         let mut end = start + 1;
-        while end < count && end - start < CHUNK_MAX_OBJECTS {
+        while end < count && end - start < max_chunk_objs {
             let next_end = idx.phys_end(end, pack_end);
             if next_end - start_off > CHUNK_MAX_BYTES {
                 break;
@@ -2280,10 +2337,14 @@ fn verify_pack_parallel(
     registry: &PackedRegistry,
 ) -> Result<Vec<WorkerOutput>, store::Error> {
     let idx = &registry.packs[pack_idx];
-    let chunks = partition_pack_chunks(idx, pack_end);
+    let max_workers = if idx.count >= PARALLEL_PACK_MIN_OBJECTS {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_PACK_WORKERS))
+    } else {
+        1
+    };
+    let chunks = partition_pack_chunks(idx, pack_end, max_workers);
     let workers = if idx.count >= PARALLEL_PACK_MIN_OBJECTS && chunks.len() > 1 {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get().min(MAX_PACK_WORKERS).min(chunks.len()))
+        max_workers.min(chunks.len())
     } else {
         1
     };
@@ -2689,7 +2750,8 @@ fn verify_delta_in_chunk(
         }
         if base_kind == ObjectKind::Blob && refcount == 0 {
             // Zero-allocation streaming blob delta verification!
-            stream_verify_blob_delta(&cached.data, delta_buf, entry.oid)?;
+            let streamed = stream_verify_blob_delta(&cached.data, delta_buf, entry.oid)?;
+            worker.streamed_blob_bytes = worker.streamed_blob_bytes.saturating_add(streamed);
             if should_inspect {
                 registry.mark_examined(slot, ObjectKind::Blob, false);
                 if options.verbose {
@@ -2779,7 +2841,8 @@ fn verify_delta_in_chunk(
                 return Err(store::Error::Limit("delta chain instructions"));
             }
             if base_kind == ObjectKind::Blob && refcount == 0 {
-                stream_verify_blob_delta(&base_data, delta_buf, entry.oid)?;
+                let streamed = stream_verify_blob_delta(&base_data, delta_buf, entry.oid)?;
+                worker.streamed_blob_bytes = worker.streamed_blob_bytes.saturating_add(streamed);
                 if should_inspect {
                     registry.mark_examined(slot, ObjectKind::Blob, false);
                     if options.verbose {
@@ -2829,6 +2892,105 @@ fn verify_delta_in_chunk(
             Ok(())
         }
     }
+}
+
+/// Verify an exact pack delta record whose chain terminates at an external
+/// `REF_DELTA` base outside `idx`, fetching only the external base OID via
+/// `reader` so loose shadows or duplicate copies in other packs cannot mask a
+/// corrupt delta payload in `file`.
+fn resolve_external_pack_entry(
+    file: &File,
+    idx: &ParsedPackIdx,
+    pack_end: u64,
+    hash: HashKind,
+    start_pos: usize,
+    reader: &mut ReadSession<&store::odb::ObjectDatabase>,
+) -> Result<Object, store::Error> {
+    let mut visited = HashSet::new();
+    let mut chain: Vec<(Oid, Vec<u8>)> = Vec::new();
+    let mut delta_bytes = 0usize;
+    let mut cur_pos = start_pos;
+    let mut raw_buf = Vec::new();
+    let mut stream = Inflate::new(true, 15);
+    let mut scratch = vec![0u8; 32 * 1024];
+
+    let (base_kind, mut data) = loop {
+        if !visited.insert(cur_pos) {
+            return Err(store::Error::DeltaCycle);
+        }
+        let entry = idx.entry_at_phys(cur_pos, pack_end)?;
+        let raw_len = entry
+            .end
+            .checked_sub(entry.offset)
+            .filter(|&n| n > 0)
+            .ok_or(store::Error::Malformed("pack entry range"))?;
+        if raw_len > COMPRESSED_LIMIT as u64 {
+            return Err(store::Error::Limit("compressed pack entry size"));
+        }
+        raw_buf.resize(raw_len as usize, 0);
+        file_read_exact_at(file, &mut raw_buf, entry.offset)?;
+        if crc32fast::hash(&raw_buf) != entry.crc {
+            return Err(store::Error::Checksum("pack entry"));
+        }
+        let mut rest = raw_buf.as_slice();
+        let (kind, size) = parse_pack_entry_header(&mut rest, entry.offset, hash)?;
+        let mut payload = Vec::new();
+        inflate_slice_into(&mut stream, &mut scratch, rest, size, &mut payload)?;
+        match kind {
+            PackKind::Object(obj_kind) => {
+                if hash_object_bytes(hash, obj_kind, &payload)? != entry.oid {
+                    return Err(store::Error::HashMismatch(entry.oid));
+                }
+                break (obj_kind, payload);
+            }
+            PackKind::Offset(base_off) => {
+                if chain.len() == DELTA_LIMIT {
+                    return Err(store::Error::Limit("delta depth"));
+                }
+                delta_bytes += payload.len();
+                if delta_bytes > DELTA_BUDGET {
+                    return Err(store::Error::Limit("delta chain instructions"));
+                }
+                chain.push((entry.oid, payload));
+                cur_pos = idx
+                    .find_phys_by_offset(base_off)
+                    .ok_or(store::Error::Malformed("pack offset outside index"))?;
+            }
+            PackKind::Reference(base_oid) => {
+                if chain.len() == DELTA_LIMIT {
+                    return Err(store::Error::Limit("delta depth"));
+                }
+                delta_bytes += payload.len();
+                if delta_bytes > DELTA_BUDGET {
+                    return Err(store::Error::Limit("delta chain instructions"));
+                }
+                chain.push((entry.oid, payload));
+                if let Some(base_row) = idx.find_row(base_oid) {
+                    cur_pos = idx
+                        .find_phys_by_offset(idx.offsets[base_row])
+                        .ok_or(store::Error::Malformed("pack offset outside index"))?;
+                } else {
+                    let external_base = reader.read(base_oid)?;
+                    if hash_object_bytes(hash, external_base.kind, &external_base.data)? != base_oid
+                    {
+                        return Err(store::Error::HashMismatch(base_oid));
+                    }
+                    break (external_base.kind, external_base.data);
+                }
+            }
+        }
+    };
+
+    for (expected_oid, delta) in chain.into_iter().rev() {
+        data = apply_delta_bounded(&data, &delta, OBJECT_LIMIT)?;
+        if hash_object_bytes(hash, base_kind, &data)? != expected_oid {
+            return Err(store::Error::HashMismatch(expected_oid));
+        }
+    }
+    Ok(Object {
+        kind: base_kind,
+        data,
+    })
 }
 
 fn idx_expected_pack_hash(name: &[u8], hash: HashKind) -> Result<Oid, store::Error> {
@@ -2928,12 +3090,21 @@ impl Repository {
         let has_rebuilt_midx_only = reader.rebuilt_indexes().next().is_some();
 
         // Phase 2: Parallel pack verification & inspection.
-        let mut pre_scanned = false;
+        let mut sidecars_checked = false;
         if verify_packs && inventory_complete && !packs.is_empty() {
             if !has_rebuilt_midx_only && cfg!(any(unix, windows)) {
+                let pack_names: Vec<Vec<u8>> = packs.keys().cloned().collect();
+                // Check `.rev`/`.mtimes` sidecars while the Phase 1 catalog is still warm,
+                // then drop `packs` and reset `reader` so Phase 2 never holds two copies of
+                // every pack index simultaneously.
+                let mut sidecar_errors = Vec::new();
+                reader.verify_reverse_indexes(|error| sidecar_errors.push(error));
+                reader.verify_mtimes_files(|error| sidecar_errors.push(error));
+                drop(packs);
+                reader = ReadSession::new(&storage.db);
                 match self.fsck_packs_parallel(
                     &storage,
-                    &packs,
+                    &pack_names,
                     options,
                     &shallow,
                     retain_commits,
@@ -2945,7 +3116,10 @@ impl Repository {
                 ) {
                     Ok(scan) => {
                         pack_scan = scan;
-                        pre_scanned = true;
+                        for error in sidecar_errors {
+                            report.error(1, error.into());
+                        }
+                        sidecars_checked = true;
                     }
                     Err(Err(fatal)) => return Err(fatal),
                     Err(Ok(error)) => {
@@ -2963,6 +3137,7 @@ impl Repository {
                 }
             } else {
                 // MIDX-only (rebuilt in-memory index) fallback uses ODB's inventory verifier.
+                let mut pre_scanned = false;
                 let mut fallback_report = FsckReport::default();
                 match reader.fsck_inventory(true, !options.verbose, |id, object| {
                     let key = ObjectId::from(id);
@@ -3027,22 +3202,26 @@ impl Repository {
                         pack_commits.clear();
                     }
                 }
+                if inventory_complete {
+                    for (name, index) in &packs {
+                        let promisor = if let Some(stem) = name.strip_suffix(b".idx") {
+                            storage
+                                .objects
+                                .lstat(&[b"pack/".as_slice(), stem, b".promisor"].concat())?
+                                .is_some()
+                        } else {
+                            false
+                        };
+                        if promisor || !pre_scanned {
+                            for row in index.rows() {
+                                let state = pack_scan.record(row?.0.into())?;
+                                state.packed = true;
+                                state.promisor |= promisor;
+                            }
+                        }
+                    }
+                }
             }
-        }
-
-        if inventory_complete && !options.connectivity_only {
-            reader.verify_reverse_indexes(|error| report.error(1, error.into()));
-            reader.verify_mtimes_files(|error| report.error(1, error.into()));
-        }
-
-        // Objects in a pack with a `.promisor` marker came from a promisor
-        // remote; the objects they name may be absent by design.
-        // When `pack_scan.packed` is active, promisor flags were already marked
-        // during `PackedRegistry::new`.
-        // Drop the catalog's `FsckIndex` handles once `pack_scan.packed` owns its
-        // parsed indexes so duplicate index images are freed before the walk.
-        if pack_scan.packed.is_some() {
-            drop(packs);
         } else if inventory_complete {
             for (name, index) in &packs {
                 let promisor = if let Some(stem) = name.strip_suffix(b".idx") {
@@ -3053,14 +3232,17 @@ impl Repository {
                 } else {
                     false
                 };
-                if promisor || !pre_scanned {
-                    for row in index.rows() {
-                        let state = pack_scan.record(row?.0.into())?;
-                        state.packed = true;
-                        state.promisor |= promisor;
-                    }
+                for row in index.rows() {
+                    let state = pack_scan.record(row?.0.into())?;
+                    state.packed = true;
+                    state.promisor |= promisor;
                 }
             }
+        }
+
+        if inventory_complete && !options.connectivity_only && !sidecars_checked {
+            reader.verify_reverse_indexes(|error| report.error(1, error.into()));
+            reader.verify_mtimes_files(|error| report.error(1, error.into()));
         }
 
         let mut roots = Vec::new();
@@ -3141,100 +3323,109 @@ impl Repository {
                     regular_loose.push((id, meta));
                 } else {
                     report.error(1, store_corrupt("non-regular loose object"));
-                    let state = scan.materialize(ObjectId::from(id))?;
-                    state.examined = true;
+                    // Leave `id` unexamined so the queue loop resolves any packed
+                    // fallback or marks it absent identically to the `< 32` path.
+                    if !scan.is_examined(&ObjectId::from(id)) {
+                        queue.push(id);
+                    }
                 }
             }
-            let loose_workers = std::thread::available_parallelism()
-                .map_or(1, |n| n.get().min(8).min(regular_loose.len() / 16).max(1));
-            let chunk_size = regular_loose.len().div_ceil(loose_workers);
-            let objects_anchor = &storage.objects;
-            let worker_results: Vec<LooseWorkerOutput> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(loose_workers);
-                for slice in regular_loose.chunks(chunk_size) {
-                    handles.push(scope.spawn(move || {
-                        let before = store::hotpath_counters();
-                        let mut out = LooseWorkerOutput {
-                            entries: Vec::with_capacity(slice.len()),
-                            ..Default::default()
-                        };
-                        for &(id, meta) in slice {
-                            let path = loose_path(id);
-                            let loaded = store::loose::inspect(objects_anchor, &path, id);
-                            let changed = if loaded.is_ok() {
-                                objects_anchor.lstat(&path).ok().flatten() != Some(meta)
-                            } else {
-                                false
-                            };
-                            out.entries.push((id, loaded, changed));
+            if !regular_loose.is_empty() {
+                let loose_workers = std::thread::available_parallelism()
+                    .map_or(1, |n| n.get().min(8).min(regular_loose.len() / 16).max(1));
+                let chunk_size = regular_loose.len().div_ceil(loose_workers).max(1);
+                let objects_anchor = &storage.objects;
+                let worker_results: Vec<LooseWorkerOutput> =
+                    std::thread::scope(|scope| -> Result<Vec<LooseWorkerOutput>, Error> {
+                        let mut handles = Vec::with_capacity(loose_workers);
+                        for slice in regular_loose.chunks(chunk_size) {
+                            handles.push(scope.spawn(move || {
+                                let before = store::hotpath_counters();
+                                let mut out = LooseWorkerOutput {
+                                    entries: Vec::with_capacity(slice.len()),
+                                    ..Default::default()
+                                };
+                                for &(id, meta) in slice {
+                                    let path = loose_path(id);
+                                    let loaded = store::loose::inspect(objects_anchor, &path, id);
+                                    let changed = if loaded.is_ok() {
+                                        objects_anchor.lstat(&path).ok().flatten() != Some(meta)
+                                    } else {
+                                        false
+                                    };
+                                    out.entries.push((id, loaded, changed));
+                                }
+                                let after = store::hotpath_counters();
+                                out.streamed_blob_bytes = after
+                                    .streamed_blob_bytes
+                                    .saturating_sub(before.streamed_blob_bytes);
+                                out.object_reads =
+                                    after.object_reads.saturating_sub(before.object_reads);
+                                out.odb_commit_reads = after
+                                    .odb_commit_reads
+                                    .saturating_sub(before.odb_commit_reads);
+                                out.odb_tree_reads =
+                                    after.odb_tree_reads.saturating_sub(before.odb_tree_reads);
+                                out.odb_blob_reads =
+                                    after.odb_blob_reads.saturating_sub(before.odb_blob_reads);
+                                out
+                            }));
                         }
-                        let after = store::hotpath_counters();
-                        out.streamed_blob_bytes = after
+                        let mut results = Vec::with_capacity(handles.len());
+                        for handle in handles {
+                            results.push(handle.join().map_err(|_| {
+                                Error::from(store::Error::Malformed("loose scan worker failed"))
+                            })?);
+                        }
+                        Ok(results)
+                    })?;
+                for res in worker_results {
+                    store::count_work(|w| {
+                        w.streamed_blob_bytes = w
                             .streamed_blob_bytes
-                            .saturating_sub(before.streamed_blob_bytes);
-                        out.object_reads = after.object_reads.saturating_sub(before.object_reads);
-                        out.odb_commit_reads = after
-                            .odb_commit_reads
-                            .saturating_sub(before.odb_commit_reads);
-                        out.odb_tree_reads =
-                            after.odb_tree_reads.saturating_sub(before.odb_tree_reads);
-                        out.odb_blob_reads =
-                            after.odb_blob_reads.saturating_sub(before.odb_blob_reads);
-                        out
-                    }));
-                }
-                let mut results = Vec::with_capacity(handles.len());
-                for handle in handles {
-                    if let Ok(res) = handle.join() {
-                        results.push(res);
-                    }
-                }
-                results
-            });
-            for res in worker_results {
-                store::count_work(|w| {
-                    w.streamed_blob_bytes = w
-                        .streamed_blob_bytes
-                        .saturating_add(res.streamed_blob_bytes);
-                    w.object_reads = w.object_reads.saturating_add(res.object_reads);
-                    w.odb_commit_reads = w.odb_commit_reads.saturating_add(res.odb_commit_reads);
-                    w.odb_tree_reads = w.odb_tree_reads.saturating_add(res.odb_tree_reads);
-                    w.odb_blob_reads = w.odb_blob_reads.saturating_add(res.odb_blob_reads);
-                });
-                for (id, loaded, changed) in res.entries {
-                    let key = ObjectId::from(id);
-                    let state = scan.materialize(key)?;
-                    if state.examined {
-                        continue;
-                    }
-                    state.examined = true;
-                    match loaded {
-                        Ok(object) => {
-                            inspect_object(
-                                id,
-                                &object,
-                                storage.hash,
-                                options,
-                                &shallow,
-                                false,
-                                &mut scan,
-                                Some(&mut queue),
-                                &mut gitmodules,
-                                &mut dummy_commits,
-                                &mut report,
-                            )?;
-                            if changed {
-                                report.error(1, object_error(id, super::changed("loose object")));
-                            }
+                            .saturating_add(res.streamed_blob_bytes);
+                        w.object_reads = w.object_reads.saturating_add(res.object_reads);
+                        w.odb_commit_reads =
+                            w.odb_commit_reads.saturating_add(res.odb_commit_reads);
+                        w.odb_tree_reads = w.odb_tree_reads.saturating_add(res.odb_tree_reads);
+                        w.odb_blob_reads = w.odb_blob_reads.saturating_add(res.odb_blob_reads);
+                    });
+                    for (id, loaded, changed) in res.entries {
+                        let key = ObjectId::from(id);
+                        let state = scan.materialize(key)?;
+                        if state.examined {
+                            continue;
                         }
-                        Err(store::Error::MissingObject(_)) => {
-                            absent.insert(id);
-                        }
-                        Err(error) => {
-                            if !matches!(error, store::Error::Checksum("object index")) {
-                                report.error(1, object_error(id, error.into()));
+                        state.examined = true;
+                        match loaded {
+                            Ok(object) => {
+                                inspect_object(
+                                    id,
+                                    &object,
+                                    storage.hash,
+                                    options,
+                                    &shallow,
+                                    false,
+                                    &mut scan,
+                                    Some(&mut queue),
+                                    &mut gitmodules,
+                                    &mut dummy_commits,
+                                    &mut report,
+                                )?;
+                                if changed {
+                                    report
+                                        .error(1, object_error(id, super::changed("loose object")));
+                                }
                             }
-                            broken.insert(key);
+                            Err(store::Error::MissingObject(_)) => {
+                                absent.insert(id);
+                            }
+                            Err(error) => {
+                                if !matches!(error, store::Error::Checksum("object index")) {
+                                    report.error(1, object_error(id, error.into()));
+                                }
+                                broken.insert(key);
+                            }
                         }
                     }
                 }
@@ -3472,7 +3663,7 @@ impl Repository {
     fn fsck_packs_parallel(
         &self,
         storage: &Storage<'_>,
-        packs: &BTreeMap<Vec<u8>, store::odb::FsckIndex>,
+        pack_names: &[Vec<u8>],
         options: FsckOptions,
         shallow: &BTreeSet<Oid>,
         retain_commits: bool,
@@ -3484,11 +3675,12 @@ impl Repository {
     ) -> Result<Scan, Result<store::Error, Error>> {
         let pack_dir = storage.objects.sub(b"pack").map_err(Err)?;
 
-        let mut parsed_idxs = Vec::with_capacity(packs.len());
-        let mut pack_files: Vec<(File, u64)> = Vec::with_capacity(packs.len());
+        let mut parsed_idxs = Vec::with_capacity(pack_names.len());
+        let mut pack_files: Vec<(File, u64)> = Vec::with_capacity(pack_names.len());
         let mut base_ordinal = 0usize;
+        let mut index_budget = INDEX_BUDGET;
 
-        for idx_name in packs.keys() {
+        for idx_name in pack_names {
             let expected_hash = idx_expected_pack_hash(idx_name, storage.hash).map_err(Ok)?;
             let stem = idx_name
                 .strip_suffix(b".idx")
@@ -3497,9 +3689,17 @@ impl Repository {
                 .lstat(&[stem, b".promisor"].concat())
                 .map_err(Err)?
                 .is_some();
-            let raw = read_index(&pack_dir, idx_name, storage.hash, PACK_INDEX_LIMIT)
-                .map_err(Ok)?
-                .ok_or(Ok(store::Error::Malformed("missing pack index")))?;
+            let raw = read_index(
+                &pack_dir,
+                idx_name,
+                storage.hash,
+                PACK_INDEX_LIMIT.min(index_budget),
+            )
+            .map_err(Ok)?
+            .ok_or(Ok(store::Error::Malformed("missing pack index")))?;
+            index_budget = index_budget
+                .checked_sub(raw.len())
+                .ok_or(Ok(store::Error::Limit("pack index budget")))?;
             let idx =
                 ParsedPackIdx::parse(storage.hash, raw, expected_hash, base_ordinal, promisor)
                     .map_err(Ok)?;
@@ -3674,14 +3874,24 @@ impl Repository {
             w.streamed_blob_bytes = w.streamed_blob_bytes.saturating_add(total_streamed_bytes);
         });
 
-        // Resolve any rare external REF_DELTA records (base in another pack or loose) via ODB.
+        // Resolve any rare external REF_DELTA records directly from `pack_files[pack_idx]`
+        // (fetching only the external base OID via `reader`) so a loose shadow or healthy
+        // duplicate in another pack can never mask a corrupt pack delta record.
         if !all_external.is_empty() {
             all_external.sort_unstable();
             let mut ext_worker = WorkerOutput::default();
             for (pack_idx, pos) in all_external {
                 let idx = &registry.packs[pack_idx];
                 let entry = idx.entry_at_phys(pos, pack_files[pack_idx].1).map_err(Ok)?;
-                let object = reader.read(entry.oid).map_err(Ok)?;
+                let object = resolve_external_pack_entry(
+                    &pack_files[pack_idx].0,
+                    idx,
+                    pack_files[pack_idx].1,
+                    storage.hash,
+                    pos,
+                    reader,
+                )
+                .map_err(Ok)?;
                 let slot = idx.base_ordinal + entry.row;
                 let should_inspect = registry.slot_bits(slot) & FLAG_DUPLICATE == 0
                     && (loose.is_empty() || !loose.contains_key(&entry.oid));
@@ -4304,7 +4514,9 @@ mod tests {
             packs: Vec::new(),
             lookup_order: Vec::new(),
             states,
+            unique_objects: 64,
         };
+        assert_eq!(registry.total_unique_objects(), 64);
         std::thread::scope(|scope| {
             for t in 0..4usize {
                 let reg = &registry;
@@ -4337,6 +4549,93 @@ mod tests {
             assert_eq!(report.status, 2);
             assert_eq!(report.errors.len(), 3);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn partition_pack_chunks_splits_medium_packs_for_parallel_workers() {
+        for count in [512usize, 1_280, 4_096] {
+            let offsets: Vec<u64> = (0..count).map(|i| PACK_HEADER + (i as u64) * 32).collect();
+            let by_offset: Vec<u32> = (0..count as u32).collect();
+            let idx = ParsedPackIdx {
+                hash: HashKind::Sha1,
+                raw: Vec::new(),
+                oids_start: 0,
+                crc_start: 0,
+                count,
+                base_ordinal: 0,
+                offsets,
+                by_offset,
+                pack_hash: Oid::Sha1([0; 20]),
+                promisor: false,
+            };
+            let pack_end = PACK_HEADER + (count as u64) * 32;
+            let chunks = partition_pack_chunks(&idx, pack_end, 4);
+            assert!(
+                chunks.len() >= 2,
+                "count={count} should split across workers, got {} chunk(s)",
+                chunks.len()
+            );
+            assert_eq!(chunks.first().map(|c| c.0), Some(0));
+            assert_eq!(chunks.last().map(|c| c.1), Some(count));
+            for pair in chunks.windows(2) {
+                assert_eq!(pair[0].1, pair[1].0);
+            }
+        }
+    }
+
+    #[test]
+    fn external_ref_delta_corruption_is_not_masked_by_loose_shadow() -> Result<(), Error> {
+        use std::io::Write;
+        let temp = tempfile::tempdir()?;
+        let repo = crate::write::init(temp.path(), &Default::default())?;
+        let base_id = repo.write_blob(b"base-payload-bytes\n")?;
+        // Write a healthy loose copy of `target_id` to try to mask the corrupt pack delta.
+        let target_id = repo.write_blob(b"target-payload-bytes\n")?;
+
+        // Build a pack containing ONLY an external REF_DELTA claiming to reconstruct `target_id`
+        // from `base_id`, but whose delta instructions actually produce wrong bytes (`"corrupt"`).
+        // Give the pack a valid pack SHA-1 checksum and valid `.idx` CRC32 so only delta
+        // reconstruction + object hash verification can catch the corruption!
+        let bad_delta = [
+            b"base-payload-bytes\n".len() as u8, // source len = 19
+            7u8,                                 // target len = 7
+            7u8,                                 // insert 7 literal bytes
+            b'c',
+            b'o',
+            b'r',
+            b'r',
+            b'u',
+            b'p',
+            b't',
+        ];
+        let mut record = vec![0x70 | (bad_delta.len() as u8)]; // type 7 (REF_DELTA), size 10
+        record.extend_from_slice(base_id.as_bytes());
+        crate::write::object::compress_at(&mut record, &[], &bad_delta, 1)?;
+
+        let pack_dir = temp.path().join(".git/objects/pack");
+        std::fs::create_dir_all(&pack_dir)?;
+        let mut raw_pack = Vec::new();
+        let mut stream = store::pack::PackStream::start(&mut raw_pack, HashKind::Sha1, 1)?;
+        stream.write_all(&record)?;
+        let pack_hash = stream.finish()?;
+        let mut entries = BTreeMap::new();
+        entries.insert(target_id.oid(), (PACK_HEADER, crc32fast::hash(&record)));
+        let idx_bytes = store::pack::transfer::encode_index(pack_hash, &entries)?;
+        let stem = format!("pack-{}", ObjectId::from(pack_hash));
+        std::fs::write(pack_dir.join(format!("{stem}.pack")), raw_pack)?;
+        std::fs::write(pack_dir.join(format!("{stem}.idx")), idx_bytes)?;
+
+        let report = repo.fsck(FsckOptions {
+            strict: true,
+            ..Default::default()
+        })?;
+        assert_ne!(
+            report.status & 1,
+            0,
+            "corrupt external REF_DELTA must not be masked by a healthy loose copy: {:?}",
+            report.errors
+        );
         Ok(())
     }
 }
