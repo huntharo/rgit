@@ -42,6 +42,20 @@ Gates:
                 files (not `cli_suite.rs` or shared support harnesses) narrow
                 Linux to `targeted` (lib/bins/doc + `core_suite` + edited CLI
                 modules) while keeping `native` macOS/Windows (+ edited modules).
+  style       Skip `Format and Clippy` on docs-only pull requests (`docs/**` or
+              top-level `*.md`). Any non-documentation path (including
+              `Cargo.*`, `crates/**`, `scripts/**`, `.github/**`, `formal/**`,
+              `rust-toolchain*`, `deny.toml`, `about.toml`, `licenses/**`,
+              `THIRD_PARTY_LICENSES`, `.cargo/**`), `ci:full`, `push`,
+              `schedule`, `workflow_dispatch`, or any unverifiable diff runs in
+              full.
+  formal-spec Run Lean specification build and requirement traceability audit
+              when a pull request touches `formal/**`, `crates/**`,
+              `scripts/**`, `docs/decisions/**`, or
+              `.github/workflows/formal-spec.yml`. Non-matching docs-only PRs
+              skip the Lean/Lake build and succeed immediately. `ci:full`,
+              `push`, `schedule`, `workflow_dispatch`, and unverifiable diffs
+              always run in full.
   anneal      Classify pull requests:
               - full: a change to Anneal infrastructure (`formal/anneal/**`,
                 `.cargo/**`, the workflow, the workspace manifest or lockfile,
@@ -125,6 +139,15 @@ CLI_SUPPORT_ROOTS = {
     "support",
     "wave6_support",
 }
+FORMAL_SPEC_PREFIXES = (
+    "formal/",
+    "crates/",
+    "scripts/",
+    "docs/decisions/",
+)
+FORMAL_SPEC_FILES = (
+    ".github/workflows/formal-spec.yml",
+)
 ZERO_SHA = "0" * 40
 
 
@@ -324,6 +347,19 @@ def decide(gate, paths, kernel=None):
     if gate == "rust-tests":
         plan = decide_rust_tests(paths, event="pull_request")
         return plan["run"], plan["reason"], []
+    if gate == "style":
+        code = [path for path in paths if not is_docs_only(path)]
+        if not code:
+            return False, f"all {len(paths)} changed paths are documentation (`docs/**` or top-level `*.md`)", []
+        return True, f"`{code[0]}` requires format, dependency audit, and Clippy checks", []
+    if gate == "formal-spec":
+        triggers = [
+            path for path in paths
+            if path in FORMAL_SPEC_FILES or path.startswith(FORMAL_SPEC_PREFIXES)
+        ]
+        if not triggers:
+            return False, f"none of the {len(paths)} changed paths affect formal specification or traceability", []
+        return True, f"`{triggers[0]}` affects Lean specification or requirement traceability", []
     kernel = kernel or Kernel.load()
     full = [path for path in paths if path in ANNEAL_FILES or path.startswith(ANNEAL_PREFIXES)]
     if full:
@@ -437,6 +473,9 @@ def classify(gate):
         return plan["run"], plan["reason"], paths, [], plan
 
     if event == "pull_request":
+        payload = load_event_payload()
+        if has_full_label(payload):
+            return True, "PR has `ci:full` label, so the gate runs in full", [], [], None
         collect = pull_request_paths
     else:
         return True, f"`{event or 'local'}` events always run the full gate", [], [], None
@@ -476,6 +515,32 @@ def self_test():
         ("rust-tests", ["docs/a.md", "crates/rgit-core/src/lib.rs"], full),
         ("rust-tests", [".github/workflows/ci.yml"], full),
         ("rust-tests", ["formal/spec/README.md"], full),
+        ("style", [], full),
+        ("style", ["docs/compatibility.md"], skip),
+        ("style", ["README.md", "docs/decisions/0001-x.md"], skip),
+        ("style", ["docs/notes.txt", "AGENTS.md"], skip),
+        ("style", ["crates/rgit-cli/README.md"], full),
+        ("style", ["docs/a.md", "crates/rgit-core/src/lib.rs"], full),
+        ("style", ["Cargo.toml"], full),
+        ("style", ["Cargo.lock"], full),
+        ("style", ["rust-toolchain.toml"], full),
+        ("style", ["deny.toml"], full),
+        ("style", ["about.toml"], full),
+        ("style", ["licenses/about.hbs"], full),
+        ("style", ["THIRD_PARTY_LICENSES"], full),
+        ("style", ["scripts/check-policy.py"], full),
+        ("style", [".github/workflows/ci.yml"], full),
+        ("style", ["formal/spec/README.md"], full),
+        ("formal-spec", [], full),
+        ("formal-spec", ["README.md", "docs/compatibility.md", "docs/ci.md", "AGENTS.md"], skip),
+        ("formal-spec", ["Cargo.toml", "deny.toml"], skip),
+        ("formal-spec", [".github/workflows/ci.yml"], skip),
+        ("formal-spec", ["docs/decisions/0003-local-write-lifecycle.md"], full),
+        ("formal-spec", ["formal/spec/requirements.json"], full),
+        ("formal-spec", ["formal/anneal/request.json"], full),
+        ("formal-spec", ["crates/rgit-core/src/lib.rs"], full),
+        ("formal-spec", ["scripts/ci-changed-paths.py"], full),
+        ("formal-spec", [".github/workflows/formal-spec.yml"], full),
         ("anneal", [], full),
         ("anneal", ["docs/a.md"], skip),
         ("anneal", ["crates/rgit-core/src/lib.rs"], skip),
@@ -582,7 +647,7 @@ def self_test():
 
     for event in ("schedule", "workflow_dispatch", ""):
         os.environ["GITHUB_EVENT_NAME"] = event
-        for gate in ("rust-tests", "anneal"):
+        for gate in ("rust-tests", "style", "formal-spec", "anneal"):
             run, _, _, sources, plan = classify(gate)
             if (run, sources) != full:
                 failures += 1
@@ -591,10 +656,21 @@ def self_test():
                 failures += 1
                 print(f"FAIL rust-tests `{event}` event: expected full on all platforms, got {plan}", file=sys.stderr)
     os.environ["GITHUB_EVENT_NAME"] = "push"
-    run, _, _, sources, _ = classify("anneal")
-    if (run, sources) != full:
-        failures += 1
-        print("FAIL anneal `push` event: expected a full run", file=sys.stderr)
+    for gate in ("style", "formal-spec", "anneal"):
+        run, _, _, sources, _ = classify(gate)
+        if (run, sources) != full:
+            failures += 1
+            print(f"FAIL {gate} `push` event: expected a full run", file=sys.stderr)
+    os.environ["GITHUB_EVENT_NAME"] = "pull_request"
+    os.environ["CI_FULL_LABEL"] = "true"
+    try:
+        for gate in ("rust-tests", "style", "formal-spec", "anneal"):
+            run, _, _, sources, _ = classify(gate)
+            if (run, sources) != full:
+                failures += 1
+                print(f"FAIL {gate} `ci:full` override: expected a full run", file=sys.stderr)
+    finally:
+        os.environ.pop("CI_FULL_LABEL", None)
 
     # Shard lists match scopes.
     assert shards_for_scope("skip", 2) == []
@@ -609,14 +685,14 @@ def self_test():
         print("FAIL check_mutations.py mutates an unverified source", file=sys.stderr)
     if failures:
         return 1
-    total_cases = len(cases) + len(fallback_cases) + len(rust_scope_cases) + 7
+    total_cases = len(cases) + len(fallback_cases) + len(rust_scope_cases) + 19
     print(f"ci-changed-paths self-test: {total_cases} cases passed")
     return 0
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("gate", nargs="?", choices=["rust-tests", "anneal"])
+    parser.add_argument("gate", nargs="?", choices=["rust-tests", "style", "formal-spec", "anneal"])
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:

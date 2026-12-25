@@ -13,13 +13,13 @@ on:
 permissions:
   contents: read
 
-# Pull requests share one group per PR, so a rebase, force-push or follow-up
-# commit cancels the superseded run. Every other run gets a group keyed by its
-# commit, so merged `main` builds are never cancelled or replaced by a later
-# merge (a shared group would still drop all but one pending run).
+# Pull requests share one group per PR, and `main` pushes share one single-flight
+# group so back-to-back merges cancel superseded in-flight `main` runs instead
+# of starving open PRs on GitHub-hosted runners. Scheduled and manual runs stay
+# keyed by commit so they are never cancelled by pushes or PRs.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.sha) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && format('push-{0}', github.ref) || format('{0}-{1}', github.event_name, github.sha)) }}
+  cancel-in-progress: true
 
 env:
   # CI builds are never reused incrementally. Line tables keep backtrace file
@@ -104,30 +104,45 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 2
           persist-credentials: false
-      - run: rustup show
-      - run: cargo fmt --all -- --check
+      - name: Classify changed paths
+        id: paths
+        run: python3 scripts/ci-changed-paths.py style
+      - if: steps.paths.outputs.run == 'true'
+        run: rustup show
+      - if: steps.paths.outputs.run == 'true'
+        run: cargo fmt --all -- --check
       # Pull requests restore the cache that `main` saved; only `main` writes it.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: steps.paths.outputs.run == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-deny and cargo-about
+        if: steps.paths.outputs.run == 'true'
         uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
           tool: cargo-deny@0.20.2,cargo-about@0.9.2
       - name: Audit dependency licenses, advisories, bans and sources
+        if: steps.paths.outputs.run == 'true'
         run: cargo deny --locked check
       - name: Check third-party notices
+        if: steps.paths.outputs.run == 'true'
         run: |
           notice="$RUNNER_TEMP/THIRD_PARTY_LICENSES"
           cargo about generate --locked --fail licenses/about.hbs > "$notice"
           diff -u THIRD_PARTY_LICENSES "$notice"
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - if: steps.paths.outputs.run == 'true'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Failpoints must stay inert in optimized builds even with the feature on.
-      - run: cargo test --release -p rgit-core --features failpoints --lib --locked release_build_ignores_failpoint_environment
-  # Linux is the primary workhorse and starts immediately for the fastest test feedback.
+      - if: steps.paths.outputs.run == 'true'
+        run: cargo test --release -p rgit-core --features failpoints --lib --locked release_build_ignores_failpoint_environment
+  # Linux, macOS, and Windows test jobs all start immediately after `paths` (~5 s)
+  # in parallel with `Format and Clippy` and `Workspace policy and LOC`.
   test:
     name: Test (${{ matrix.os }}, Rust ${{ matrix.rust }})
+    needs: [paths]
+    if: needs.paths.outputs.linux_scope != 'skip'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -137,29 +152,22 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          fetch-depth: 2
           persist-credentials: false
-      - name: Classify changed paths
-        id: paths
-        run: python3 scripts/ci-changed-paths.py rust-tests
-      - if: steps.paths.outputs.linux_scope != 'skip'
-        run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component clippy
-      - if: steps.paths.outputs.linux_scope != 'skip'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: rust-${{ matrix.rust }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - if: steps.paths.outputs.linux_scope != 'skip'
-        run: git --version
-      - if: steps.paths.outputs.linux_scope == 'full'
+      - run: git --version
+      - if: needs.paths.outputs.linux_scope == 'full'
         run: cargo +${{ matrix.rust }} test --workspace --locked --no-fail-fast -- --nocapture
         env:
           GIT_CONFIG_NOSYSTEM: "1"
           GIT_CONFIG_GLOBAL: ${{ runner.temp }}/rgit-empty-global-config
-      - if: steps.paths.outputs.linux_scope == 'targeted'
+      - if: needs.paths.outputs.linux_scope == 'targeted'
         run: >
           python3 scripts/run-ci-shard.py --scope targeted --platform linux
-          --extra-modules "${{ steps.paths.outputs.extra_cli_modules }}"
+          --extra-modules "${{ needs.paths.outputs.extra_cli_modules }}"
         env:
           GIT_CONFIG_NOSYSTEM: "1"
           GIT_CONFIG_GLOBAL: ${{ runner.temp }}/rgit-empty-global-config
@@ -185,14 +193,15 @@ jobs:
       - id: paths
         run: python3 scripts/ci-changed-paths.py rust-tests
 
-  # macOS and Windows runners start only after policy, formatting, Clippy (which
-  # compiles every test target), and the dependency audit pass. Ordinary portable
-  # PRs and verified portable `main` pushes run a single focused native lane per
-  # platform; platform-native changes, `ci:full`, `workflow_dispatch`, and the
-  # daily schedule run the full sharded matrices (2 macOS shards, 4 Windows shards).
+  # macOS and Windows runners start immediately after `paths` in parallel with
+  # Linux, policy, and `Format and Clippy` so cross-platform runs do not wait
+  # serially on Clippy. Ordinary portable PRs and verified portable `main` pushes
+  # run a single focused native lane per platform; platform-native changes,
+  # `ci:full`, `workflow_dispatch`, and the daily schedule run the full sharded
+  # matrices (2 macOS shards, 4 Windows shards).
   test-macos-shard:
     name: macOS tests (${{ needs.paths.outputs.macos_scope }} ${{ matrix.shard }}/${{ needs.paths.outputs.macos_shard_count }})
-    needs: [paths, policy, style]
+    needs: [paths]
     if: needs.paths.outputs.macos_scope != 'skip'
     runs-on: macos-latest
     strategy:
@@ -224,7 +233,7 @@ jobs:
 
   test-windows-shard:
     name: Windows tests (${{ needs.paths.outputs.windows_scope }} ${{ matrix.shard }}/${{ needs.paths.outputs.windows_shard_count }})
-    needs: [paths, policy, style]
+    needs: [paths]
     if: needs.paths.outputs.windows_scope != 'skip'
     runs-on: windows-latest
     strategy:
@@ -315,7 +324,7 @@ jobs:
           say "### CI test checkpoint"
           require "Workspace policy and LOC" "$POLICY_RESULT"
           require "Format and Clippy" "$STYLE_RESULT"
-          require "Linux tests (scope=${LINUX_SCOPE:-unknown})" "$LINUX_RESULT"
+          require_scoped_platform "Linux tests" "$LINUX_SCOPE" "$LINUX_RESULT"
           require_scoped_platform "macOS tests" "$MACOS_SCOPE" "$MACOS_RESULT"
           require_scoped_platform "Windows tests" "$WINDOWS_SCOPE" "$WINDOWS_RESULT"
           exit "$status"

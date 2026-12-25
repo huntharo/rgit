@@ -21,28 +21,43 @@ immediately without queueing a dead checkpoint job.
 
 ## Concurrency
 
-Each workflow uses one concurrency group per pull request with
-`cancel-in-progress`, so a rebase, force-push or follow-up commit cancels the
-superseded run. Pushes to `main` and manual runs use a group keyed by commit
-and are never cancelled or replaced.
+Each workflow uses one concurrency group per pull request and one single-flight
+concurrency group for `push` runs on `main`, both with
+`cancel-in-progress: true`, so superseded PR commits and back-to-back `main`
+merges release GitHub-hosted runners immediately instead of piling up and
+starving open PRs. Scheduled, manual (`workflow_dispatch`), and tagged release
+runs are never cancelled by pushes or PRs.
 
 ## Ordering and path gates
 
-- Linux is the primary workhorse and starts immediately. macOS and Windows
-  start only after `Workspace policy and LOC` and `Format and Clippy` pass.
-  Clippy compiles every test target, so format, lint, compile, dependency-audit
-  and notice failures never start cross-platform runners.
+- `Classify test paths`, `Workspace policy and LOC`, and `Format and Clippy`
+  start immediately. Linux, macOS, and Windows test jobs all start in parallel
+  as soon as `Classify test paths` completes (~5 s) instead of waiting serially
+  on `Format and Clippy`. The `Test` checkpoint still requires `Workspace
+  policy and LOC`, `Format and Clippy`, and every non-skipped platform suite.
 - `scripts/ci-changed-paths.py` classifies pull requests against the base
   parent of GitHub's merge commit and verified fast-forward pushes to `main`
   against `before..after`. It fails safe: `schedule`, `workflow_dispatch`,
   `ci:full` PR labels, any unexpected history shape, or any Git error runs
   every platform in full.
+  - `style`: skips `Format and Clippy` Rust/Clippy/audit steps on docs-only
+    pull requests (`docs/**` or top-level `*.md`) so the required check reports
+    `SUCCESS` in <30 s. Any non-documentation path (including `Cargo.*`,
+    `crates/**`, `scripts/**`, `.github/**`, `formal/**`, `rust-toolchain*`,
+    `deny.toml`, `about.toml`, `licenses/**`, `THIRD_PARTY_LICENSES`,
+    `.cargo/**`), `ci:full`, `push` to `main`, `schedule`, and
+    `workflow_dispatch` run in full.
+  - `formal-spec`: skips the Lean/Lake build and traceability steps on pull
+    requests that do not touch `formal/**`, `crates/**`, `scripts/**`,
+    `docs/decisions/**`, or `.github/workflows/formal-spec.yml`, keeping the
+    required `Lean build and traceability audit` check `SUCCESS` in <30 s.
+    `ci:full`, `push` to `main`, and `workflow_dispatch` run in full.
   - `rust-tests` emits per-platform scopes (`linux_scope`, `macos_scope`,
     `windows_scope`) plus dynamic shard lists (`macos_shards`, `windows_shards`)
     and `extra_cli_modules`:
     - **docs-only PRs** (`docs/**` or top-level `*.md`): skip all three test
-      platforms (`scope=skip`). The `Test` checkpoint accepts skipped macOS or
-      Windows jobs only when `paths` succeeded with `scope=skip`.
+      platforms (`scope=skip`). The `Test` checkpoint accepts skipped Linux,
+      macOS, or Windows jobs only when `paths` succeeded with `scope=skip`.
     - **ordinary portable PRs and verified fast-forward portable `main`
       pushes**: Linux runs the full workspace suite (`linux_scope=full`); macOS
       and Windows each run one focused native lane (`scope=native`) via

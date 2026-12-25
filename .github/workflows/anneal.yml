@@ -12,11 +12,13 @@ on:
 permissions:
   contents: read
 
-# Pull requests share one group per PR and cancel superseded runs. Every other
-# run is keyed by its commit, so merged `main` verification is never cancelled.
+# Pull requests share one group per PR, and `main` pushes share one single-flight
+# group so back-to-back merges cancel superseded in-flight `main` runs instead
+# of starving open PRs on GitHub-hosted runners. Scheduled and manual runs stay
+# keyed by commit.
 concurrency:
-  group: anneal-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.sha) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: anneal-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && format('push-{0}', github.ref) || format('{0}-{1}', github.event_name, github.sha)) }}
+  cancel-in-progress: true
 
 jobs:
   verify:
@@ -155,7 +157,7 @@ jobs:
             status=1
           fi
 
-          if [[ "$VERIFY_RESULT" == "success" && "$RUN_MUTATIONS" != "true" && "$MUTATIONS_RESULT" == "skipped" ]]; then
+          if [[ "$VERIFY_RESULT" == "success" && "$RUN_MUTATIONS" == "false" && "$MUTATIONS_RESULT" == "skipped" ]]; then
             say "- SKIP \`Reject kernel mutations\` (no Anneal inputs changed)"
           elif [[ "$VERIFY_RESULT" == "success" && "$MUTATIONS_RESULT" == "success" ]]; then
             say "- PASS \`Reject kernel mutations\` ($MUTATIONS_RESULT)"
