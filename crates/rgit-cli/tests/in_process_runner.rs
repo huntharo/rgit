@@ -40,7 +40,7 @@ fn binary_parity_includes_parser_errors_and_binary_output() -> Result {
 
 #[test]
 fn piped_stdin_and_diagnostics_match_the_binary() -> Result {
-    use crate::checkout_index_refs_geometric::stream;
+    use crate::checkout_index_refs_geometric::stream_subprocess;
     let root = fixture("sha1")?;
     for (args, input) in [
         (&["hash-object", "--stdin"][..], &b"ab\0c\xff\n"[..]),
@@ -49,7 +49,7 @@ fn piped_stdin_and_diagnostics_match_the_binary() -> Result {
     ] {
         let cmd = command(root.path(), args);
         let actual = in_process(&cmd, input)?;
-        assert_eq!(actual, stream(cmd, &[], input)?, "{args:?}");
+        assert_eq!(actual, stream_subprocess(cmd, &[], input)?, "{args:?}");
     }
     Ok(())
 }

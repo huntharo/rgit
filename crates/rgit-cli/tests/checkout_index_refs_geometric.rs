@@ -57,7 +57,11 @@ fn success(output: Output) -> Result<Output> {
     Ok(output)
 }
 
-pub(super) fn stream(mut command: Command, args: &[&str], input: &[u8]) -> Result<Output> {
+pub(super) fn stream_subprocess(
+    mut command: Command,
+    args: &[&str],
+    input: &[u8],
+) -> Result<Output> {
     let mut child = command
         .args(args)
         .stdin(Stdio::piped())
@@ -74,6 +78,11 @@ pub(super) fn stream(mut command: Command, args: &[&str], input: &[u8]) -> Resul
         }
         Ok(output)
     })
+}
+
+pub(super) fn stream(mut command: Command, args: &[&str], input: &[u8]) -> Result<Output> {
+    command.args(args);
+    crate::support::run_rgit_or_spawn(&mut command, input)
 }
 
 pub(super) fn remove_fixture_file(path: &Path) -> Result {

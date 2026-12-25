@@ -58,12 +58,76 @@ pub fn rgit_subprocess(root: &Path, args: &[&str]) -> Result<Output> {
 }
 
 pub fn rgit(root: &Path, args: &[&str]) -> Result<Output> {
-    if args.windows(2).any(|pair| pair == ["submodule", "foreach"]) {
-        return rgit_subprocess(root, args);
+    let mut cmd = rgit_command(root, args);
+    run_rgit_or_spawn(&mut cmd, &[])
+}
+
+/// Conservatively decide whether `command` targets the `rgit` binary with a
+/// pure local invocation that can run via [`in_process`] without spawning a
+/// child process. Never retries after a command has started.
+pub fn can_run_in_process(command: &Command) -> bool {
+    if command.get_program() != env!("CARGO_BIN_EXE_rgit") {
+        return false;
     }
-    if args.iter().any(|arg| {
-        matches!(
-            *arg,
+    if std::env::var_os("RGIT_FAILPOINT").is_some() {
+        return false;
+    }
+    for (key, value) in command.get_envs() {
+        let Some(key_str) = key.to_str() else {
+            continue;
+        };
+        if value.is_some()
+            && matches!(
+                key_str,
+                "RGIT_FAILPOINT"
+                    | "RGIT_FAILPOINT_READY"
+                    | "RGIT_FAILPOINT_RELEASE"
+                    | "GIT_EXTERNAL_DIFF"
+                    | "GIT_PAGER"
+                    | "GIT_SSH"
+                    | "GIT_SSH_COMMAND"
+            )
+        {
+            return false;
+        }
+    }
+    let args: Vec<Option<&str>> = command.get_args().map(|arg| arg.to_str()).collect();
+    let has_any = |needles: &[&str]| {
+        args.iter()
+            .any(|arg| arg.is_some_and(|s| needles.contains(&s)))
+    };
+    let mut prev_was_c = false;
+    for arg in &args {
+        let Some(s) = arg else {
+            continue;
+        };
+        if prev_was_c {
+            prev_was_c = false;
+            let lower = s.to_ascii_lowercase();
+            if lower.starts_with("core.editor=")
+                || lower.starts_with("sequence.editor=")
+                || lower.starts_with("core.pager=")
+                || lower.starts_with("diff.external=")
+                || lower.starts_with("filter.")
+                || lower.starts_with("gpg.")
+                || lower.starts_with("commit.gpgsign=")
+                || lower.starts_with("tag.gpgsign=")
+                || lower.starts_with("merge.tool=")
+                || lower.starts_with("diff.tool=")
+                || lower.starts_with("credential.")
+                || lower.starts_with("core.sshcommand=")
+                || (lower.starts_with("alias.") && lower.contains("=!"))
+            {
+                return false;
+            }
+            continue;
+        }
+        if *s == "-c" {
+            prev_was_c = true;
+            continue;
+        }
+        if matches!(
+            *s,
             "clone"
                 | "fetch"
                 | "push"
@@ -72,19 +136,181 @@ pub fn rgit(root: &Path, args: &[&str]) -> Result<Output> {
                 | "upload-pack"
                 | "receive-pack"
                 | "upload-archive"
+                | "daemon"
+                | "http-backend"
                 | "credential"
+                | "credential-cache"
+                | "credential-store"
+                | "difftool"
+                | "mergetool"
+                | "filter-branch"
+                | "send-email"
+                | "verify-commit"
+                | "verify-tag"
+                | "submodule"
                 | "--paginate"
                 | "--filters"
                 | "--exec"
+                | "-x"
                 | "--edit"
+                | "-e"
+                | "--interactive"
+                | "-i"
+                | "--gpg-sign"
+                | "-S"
+                | "--show-signature"
+                | "--verify-signatures"
+                | "--reedit-message"
+                | "--continue"
                 | "--git-dir"
                 | "--work-tree"
-        ) || arg.starts_with("--git-dir=")
-            || arg.starts_with("--work-tree=")
-    }) {
-        return rgit_subprocess(root, args);
+        ) || s.starts_with("--git-dir=")
+            || s.starts_with("--work-tree=")
+            || s.starts_with("--exec=")
+            || s.starts_with("--gpg-sign=")
+            || (s.starts_with("-S") && s.len() > 2)
+            || s.starts_with("-x") && s.len() > 2
+        {
+            return false;
+        }
     }
-    in_process(&rgit_command(root, args), &[])
+    if has_any(&["bisect"]) && has_any(&["run"]) {
+        return false;
+    }
+    if has_any(&["remote"]) && has_any(&["update", "prune", "show"]) {
+        return false;
+    }
+    if has_any(&["notes"]) && has_any(&["edit", "append"]) {
+        return false;
+    }
+    if has_any(&["revert"])
+        && !has_any(&[
+            "--no-edit",
+            "-n",
+            "--no-commit",
+            "--abort",
+            "--skip",
+            "--quit",
+        ])
+    {
+        return false;
+    }
+    if let Some(pos) = args.iter().position(|arg| *arg == Some("commit")) {
+        let sub_args = &args[pos + 1..];
+        let has_non_editor_message = sub_args.iter().any(|arg| {
+            arg.is_some_and(|s| {
+                matches!(
+                    s,
+                    "-m" | "--message"
+                        | "-F"
+                        | "--file"
+                        | "-C"
+                        | "--reuse-message"
+                        | "--no-edit"
+                        | "--allow-empty-message"
+                        | "--fixup"
+                        | "--squash"
+                ) || s.starts_with("-m")
+                    || s.starts_with("--message=")
+                    || s.starts_with("-F")
+                    || s.starts_with("--file=")
+                    || s.starts_with("-C")
+                    || s.starts_with("--reuse-message=")
+                    || s.starts_with("--fixup=")
+                    || s.starts_with("--squash=")
+            })
+        });
+        if !has_non_editor_message {
+            return false;
+        }
+    }
+    if let Some(pos) = args.iter().position(|arg| *arg == Some("tag")) {
+        let sub_args = &args[pos + 1..];
+        let needs_tag_msg = sub_args.iter().any(|arg| {
+            arg.is_some_and(|s| {
+                matches!(
+                    s,
+                    "-a" | "--annotate"
+                        | "-s"
+                        | "--sign"
+                        | "-u"
+                        | "--local-user"
+                        | "-v"
+                        | "--verify"
+                )
+            })
+        });
+        let has_tag_msg = sub_args.iter().any(|arg| {
+            arg.is_some_and(|s| {
+                matches!(s, "-m" | "--message" | "-F" | "--file")
+                    || s.starts_with("-m")
+                    || s.starts_with("--message=")
+                    || s.starts_with("-F")
+                    || s.starts_with("--file=")
+            })
+        });
+        if needs_tag_msg && !has_tag_msg {
+            return false;
+        }
+    }
+    true
+}
+
+/// Run `command` in process when [`can_run_in_process`] holds, otherwise spawn
+/// the configured binary and pipe `stdin` when non-empty.
+pub fn run_rgit_or_spawn(command: &mut Command, stdin: &[u8]) -> Result<Output> {
+    if can_run_in_process(command) {
+        return in_process(command, stdin);
+    }
+    if stdin.is_empty() {
+        return Ok(command.stdin(std::process::Stdio::null()).output()?);
+    }
+    use std::io::Write;
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let mut writer = child.stdin.take().ok_or("missing input pipe")?;
+    std::thread::scope(|scope| {
+        let send = scope.spawn(move || writer.write_all(stdin));
+        let output = child.wait_with_output()?;
+        let write = send.join().map_err(|_| "stdin writer panicked")?;
+        if output.status.success() {
+            write?;
+        }
+        Ok(output)
+    })
+}
+
+/// Recursively copy a fixture directory (regular files, directories, symlinks)
+/// so differential tests can build one repository and clone it for the twin.
+pub fn copy_dir_all(src: &Path, dst: &Path) -> Result {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_all(&from, &to)?;
+        } else if file_type.is_symlink() {
+            let target = fs::read_link(&from)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, &to)?;
+            #[cfg(windows)]
+            {
+                if from.is_dir() {
+                    std::os::windows::fs::symlink_dir(target, &to)?;
+                } else {
+                    std::os::windows::fs::symlink_file(target, &to)?;
+                }
+            }
+        } else {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
 }
 
 /// Adapt existing fixture builders with explicit env/env_remove entries.

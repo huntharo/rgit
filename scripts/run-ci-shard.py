@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one Windows CI shard of the locked workspace tests."""
+"""Run one CI shard or scoped native/targeted slice of the locked workspace tests."""
 
 import argparse
 import json
@@ -15,11 +15,15 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 CARGO = ["cargo", "+1.100.1"]
-SUITE = [*CARGO, "test", "-p", "rgit-cli", "--test", "cli_suite", "--locked", "--"]
-EXACT = [*SUITE, "--exact", "--nocapture"]
-# Leave headroom for Cargo replacing its prefix with the path to the test binary.
+CLI_SUITE = [*CARGO, "test", "-p", "rgit-cli", "--test", "cli_suite", "--locked", "--"]
+CLI_EXACT = [*CLI_SUITE, "--exact", "--nocapture"]
+CORE_SUITE = [*CARGO, "test", "-p", "rgit-core", "--test", "core_suite", "--locked", "--"]
+CORE_EXACT = [*CORE_SUITE, "--exact", "--nocapture"]
+# Leave headroom for Cargo replacing its prefix with the path to the test binary
+# (safe within the 8192 UTF-16 code unit Windows command-line limit).
 MAX_UNITS = 7800
-# Took 724 s on Windows in CI run 48911177256, about a whole shard.
+# Slowest single Windows test; start it on wave 1 of the final full shard while
+# keeping every shard balanced within +/- 1 test.
 LONG_TEST = "merge_strategies_and_power_cmds::merge_strategies_and_options_match_c_git"
 DEFAULT_LOCAL_CPU_BUDGET = 4
 BUDGET_ENV_KEYS = (
@@ -27,6 +31,61 @@ BUDGET_ENV_KEYS = (
     "RUST_TEST_THREADS",
     "RAYON_NUM_THREADS",
     "TOKIO_WORKER_THREADS",
+)
+
+# Focused Darwin-native CLI modules: APFS/COW/mmap/hardening/lock/fsmonitor/smoke.
+# Additionally, any test in any module matching MACOS_NATIVE_TOKENS is included
+# automatically so new APFS live/final-unmap write gates (PWR-174) are always covered.
+MACOS_NATIVE_MODULES = frozenset({
+    "apfs_generation_cache",
+    "apfs_mmap_detection",
+    "cgit_disk_lock_interop",
+    "conformance",
+    "cow_lfs_filter_sharing",
+    "cow_multivolume_donors",
+    "cow_reflink_worktree",
+    "cow_sampled_repair",
+    "daily_workflows",
+    "fs_hardening",
+    "fsmonitor",
+    "in_process_runner",
+    "lifecycle_write_gates",
+    "submodules_fs_security_p0_matrix",
+})
+MACOS_NATIVE_TOKENS = (
+    "apfs",
+    "macos",
+    "unmap",
+    "mapped",
+    "cow_",
+    "reflink",
+    "native_shared_mmap",
+    "native_path_bytes",
+)
+
+# Focused Windows-native CLI modules: NTFS/locks/CRLF/hardening/fsmonitor/trust/smoke.
+WINDOWS_NATIVE_MODULES = frozenset({
+    "cgit_disk_lock_interop",
+    "conformance",
+    "daily_workflows",
+    "eol_encoding_fuzz_matrix",
+    "fs_hardening",
+    "fsmonitor",
+    "in_process_runner",
+    "lifecycle_bare_init",
+    "lifecycle_concurrency",
+    "status_trust",
+    "submodules_fs_security_p0_matrix",
+})
+WINDOWS_NATIVE_TOKENS = (
+    "windows",
+    "ntfs",
+    "crlf",
+    "symlink",
+    "case_insensitive",
+    "backslash",
+    "drive_letter",
+    "dos_",
 )
 
 
@@ -219,18 +278,60 @@ def parse_list(listing):
     return names
 
 
+def list_runnable(suite_cmd, env=None):
+    listing = [*suite_cmd, "--list", "--format=terse"]
+    # Terse output doesn't mark ignored tests. Ask libtest for their names.
+    all_tests = parse_list(output(listing, env=env))
+    ignored = parse_list(output([*listing, "--ignored"], env=env))
+    if not ignored <= all_tests or not all_tests:
+        raise ValueError("empty or inconsistent test suite inventory")
+    return all_tests - ignored, ignored
+
+
+def select_native_cli_tests(runnable, platform, extra_modules=()):
+    extras = set(extra_modules)
+    if platform == "macos":
+        modules, tokens = MACOS_NATIVE_MODULES, MACOS_NATIVE_TOKENS
+    elif platform == "windows":
+        modules, tokens = WINDOWS_NATIVE_MODULES, WINDOWS_NATIVE_TOKENS
+    else:
+        raise ValueError(f"native scope is only defined for macos/windows, not {platform!r}")
+    selected = []
+    for name in sorted(runnable):
+        mod = name.split("::", 1)[0]
+        lower = name.lower()
+        if mod in modules or mod in extras or any(token in lower for token in tokens):
+            selected.append(name)
+    return selected
+
+
+def select_targeted_cli_tests(runnable, extra_modules):
+    extras = set(extra_modules)
+    if not extras:
+        return []
+    return [name for name in sorted(runnable) if name.split("::", 1)[0] in extras]
+
+
+def select_non_perf_core_tests(runnable):
+    """Exclude pure `*_perf` core_suite modules on native-scoped Windows PRs."""
+    return [
+        name for name in sorted(runnable)
+        if not name.split("::", 1)[0].endswith("_perf")
+    ]
+
+
 def partition(names, k, n):
     ordered = sorted(names)
-    if n == 4 and LONG_TEST in ordered:
-        # Libtest schedules in name order regardless of filter order. Start the
-        # long test immediately on shard 4, filling its other threads with one
-        # round-robin batch of later names. No second batch waits behind it.
-        last = next(chunks(ordered[ordered.index(LONG_TEST)::n]))
+    if n >= 2 and LONG_TEST in ordered:
+        # Keep every shard balanced within +/- 1 test while starting LONG_TEST
+        # in the first batch of shard `n` alongside later tests from its share.
+        rest = [name for name in ordered if name != LONG_TEST]
         if k == n:
-            return last
-        reserved = set(last)
-        ordered = [name for name in ordered if name not in reserved]
-        n -= 1
+            own = rest[n - 1::n]
+            later = [name for name in own if name > LONG_TEST]
+            earlier = [name for name in own if name < LONG_TEST]
+            return [LONG_TEST, *later, *earlier]
+        return rest[k - 1::n]
     return ordered[k - 1::n]
 
 
@@ -238,11 +339,11 @@ def command_units(command):
     return len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2 + 1
 
 
-def chunks(names):
+def chunks(names, prefix=CLI_EXACT):
     chunk = []
     for name in names:
-        if command_units([*EXACT, *chunk, name]) > MAX_UNITS:
-            if command_units([*EXACT, name]) > MAX_UNITS:
+        if command_units([*prefix, *chunk, name]) > MAX_UNITS:
+            if command_units([*prefix, name]) > MAX_UNITS:
                 raise ValueError(f"test name exceeds command line budget: {name!r}")
             yield chunk
             chunk = []
@@ -270,15 +371,81 @@ def workspace_groups(env=None):
     yield ["--doc"]
 
 
-def run(k, n, dry_run):
+def detect_platform():
+    if sys.platform == "darwin":
+        return "macos"
+    if sys.platform.startswith("win"):
+        return "windows"
+    return "linux"
+
+
+def execute_commands(commands, dry_run, env):
+    failed = False
+    for command in commands:
+        print(subprocess.list2cmdline(command), flush=True)
+        if not dry_run and subprocess.run(command, cwd=ROOT, env=env).returncode:
+            failed = True
+    return int(failed)
+
+
+def run(k, n, dry_run, scope="full", platform=None, extra_modules=()):
     env = subprocess_env(cwd=ROOT)
-    listing = [*SUITE, "--list", "--format=terse"]
-    # Terse output doesn't mark ignored tests. Ask libtest for their names.
-    all_tests = parse_list(output(listing, env=env))
-    ignored = parse_list(output([*listing, "--ignored"], env=env))
-    if not ignored < all_tests:
-        raise ValueError("empty or inconsistent cli_suite inventory")
-    runnable = all_tests - ignored
+    platform = platform or detect_platform()
+    extra = tuple(m.strip() for m in extra_modules if m.strip())
+
+    if scope == "native":
+        runnable_cli, ignored_cli = list_runnable(CLI_SUITE, env=env)
+        selected_cli = select_native_cli_tests(runnable_cli, platform, extra)
+        if not selected_cli:
+            raise ValueError(f"native {platform} CLI selection matched 0 tests")
+        print(
+            f"Native {platform} scope: {len(selected_cli)} of {len(runnable_cli)} CLI tests "
+            f"({len(ignored_cli)} ignored, extra={list(extra)})",
+            flush=True,
+        )
+        commands = [
+            [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--lib", "--bins", "--doc", "--", "--nocapture"],
+        ]
+        if platform == "windows":
+            runnable_core, ignored_core = list_runnable(CORE_SUITE, env=env)
+            selected_core = select_non_perf_core_tests(runnable_core)
+            if not selected_core:
+                raise ValueError("native windows core_suite selection matched 0 tests")
+            print(
+                f"Native windows core_suite: {len(selected_core)} of {len(runnable_core)} tests "
+                f"({len(ignored_core)} ignored)",
+                flush=True,
+            )
+            commands.extend([*CORE_EXACT, *chunk] for chunk in chunks(selected_core, prefix=CORE_EXACT))
+        else:
+            commands.append(
+                [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--test", "core_suite", "--", "--nocapture"]
+            )
+        commands.extend([*CLI_EXACT, *chunk] for chunk in chunks(selected_cli, prefix=CLI_EXACT))
+        return execute_commands(commands, dry_run, env)
+
+    if scope == "targeted":
+        commands = [
+            [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--lib", "--bins", "--doc", "--", "--nocapture"],
+            [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--test", "core_suite", "--", "--nocapture"],
+        ]
+        if extra:
+            runnable_cli, ignored_cli = list_runnable(CLI_SUITE, env=env)
+            selected_cli = select_targeted_cli_tests(runnable_cli, extra)
+            if not selected_cli:
+                raise ValueError(f"targeted CLI selection for {extra!r} matched 0 tests")
+            print(
+                f"Targeted {platform} scope: {len(selected_cli)} of {len(runnable_cli)} CLI tests "
+                f"({len(ignored_cli)} ignored, modules={list(extra)})",
+                flush=True,
+            )
+            commands.extend([*CLI_EXACT, *chunk] for chunk in chunks(selected_cli, prefix=CLI_EXACT))
+        else:
+            print(f"Targeted {platform} scope: lib/bins/doc + core_suite (0 CLI modules requested)", flush=True)
+        return execute_commands(commands, dry_run, env)
+
+    # Full sharded workspace run.
+    runnable, ignored = list_runnable(CLI_SUITE, env=env)
     selected = partition(runnable, k, n)
     print(f"Shard {k}/{n}: {len(selected)} of {len(runnable)} CLI tests "
           f"({len(ignored)} ignored)", flush=True)
@@ -287,13 +454,8 @@ def run(k, n, dry_run):
         [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", *group, "--", "--nocapture"]
         for index, group in enumerate(workspace_groups(env=env)) if index % n == k - 1
     ]
-    commands.extend([*EXACT, *chunk] for chunk in chunks(selected))
-    failed = False
-    for command in commands:
-        print(subprocess.list2cmdline(command), flush=True)
-        if not dry_run and subprocess.run(command, cwd=ROOT, env=env).returncode:
-            failed = True
-    return int(failed)
+    commands.extend([*CLI_EXACT, *chunk] for chunk in chunks(selected, prefix=CLI_EXACT))
+    return execute_commands(commands, dry_run, env)
 
 
 class ShardTests(unittest.TestCase):
@@ -319,17 +481,53 @@ class ShardTests(unittest.TestCase):
         self.assertEqual([name for batch in batches for name in batch], names)
         for batch in batches:
             self.assertTrue(batch)
-            self.assertLess(command_units([*EXACT, *batch]), 8192)
+            self.assertLess(command_units([*CLI_EXACT, *batch]), 8192)
         self.assertEqual(list(chunks([])), [])
         with self.assertRaises(ValueError):
             list(chunks(["x" * MAX_UNITS]))
 
-    def test_long_test_starts_first(self):
-        names = ["a::first", LONG_TEST] + [f"z::{i}_" + "x" * 100 for i in range(600)]
-        parts = [partition(names, k, 4) for k in range(1, 5)]
-        self.assertEqual(parts[-1][0], LONG_TEST)
-        self.assertEqual(len(list(chunks(parts[-1]))), 1)
-        self.assertCountEqual([name for part in parts for name in part], names)
+    def test_long_test_starts_first_and_shards_stay_balanced(self):
+        names = ["a::first", LONG_TEST] + [f"z::{i:04d}_" + "x" * 100 for i in range(1800)]
+        for n in (2, 4):
+            parts = [partition(names, k, n) for k in range(1, n + 1)]
+            self.assertEqual(parts[-1][0], LONG_TEST)
+            self.assertCountEqual([name for part in parts for name in part], names)
+            # Every shard must stay balanced (previously shard 4 starved at 1 chunk).
+            self.assertLessEqual(max(map(len, parts)) - min(map(len, parts)), 2)
+
+    def test_native_and_targeted_selection(self):
+        inventory = {
+            "apfs_generation_cache::t1",
+            "cow_reflink_worktree::t1",
+            "refs_p1_matrix::ref_writes_leave_live_and_final_unmap_apfs_edits_intact",
+            "refs_p1_matrix::portable_ref_check",
+            "eol_encoding_fuzz_matrix::crlf_case",
+            "fs_hardening::boundary",
+            "diff::basic_diff",
+            "status::native_shared_mmap_live_with_closed_mapper_fd",
+            "submodules::windows_path_case",
+        }
+        mac = select_native_cli_tests(inventory, "macos", extra_modules=["diff"])
+        self.assertIn("apfs_generation_cache::t1", mac)
+        self.assertIn("cow_reflink_worktree::t1", mac)
+        self.assertIn("refs_p1_matrix::ref_writes_leave_live_and_final_unmap_apfs_edits_intact", mac)
+        self.assertIn("status::native_shared_mmap_live_with_closed_mapper_fd", mac)
+        self.assertIn("diff::basic_diff", mac)
+        self.assertNotIn("refs_p1_matrix::portable_ref_check", mac)
+
+        win = select_native_cli_tests(inventory, "windows", extra_modules=["diff"])
+        self.assertIn("eol_encoding_fuzz_matrix::crlf_case", win)
+        self.assertIn("fs_hardening::boundary", win)
+        self.assertIn("submodules::windows_path_case", win)
+        self.assertIn("diff::basic_diff", win)
+        self.assertNotIn("apfs_generation_cache::t1", win)
+        self.assertNotIn("refs_p1_matrix::portable_ref_check", win)
+
+        targeted = select_targeted_cli_tests(inventory, ["diff"])
+        self.assertEqual(targeted, ["diff::basic_diff"])
+
+        core_inv = {"fsx_windows_lock::a", "add_write_perf::b", "reftable_lifecycle::c"}
+        self.assertEqual(select_non_perf_core_tests(core_inv), ["fsx_windows_lock::a", "reftable_lifecycle::c"])
 
     @patch("builtins.print")
     @patch("subprocess.run")
@@ -348,13 +546,47 @@ class ShardTests(unittest.TestCase):
         for flag in ("--lib", "--bins", "--doc", "core_suite"):
             self.assertEqual(sum(flag in cmd for cmd in commands), 1)
         self.assertCountEqual(
-            [name for cmd in commands if "--exact" in cmd for name in cmd[len(EXACT):]],
+            [name for cmd in commands if "--exact" in cmd for name in cmd[len(CLI_EXACT):]],
             [f"m::case_{i}" for i in range(9)],
         )
         # A later passing chunk must not hide an earlier failure.
         discover.side_effect = ["x" * 4000 + ": test\n" + "y" * 4000 + ": test\n", "", metadata]
         execute.side_effect = [subprocess.CompletedProcess([], rc) for rc in (0, 0, 0, 1, 0)]
         self.assertNotEqual(run(1, 1, False), 0)
+
+    @patch("builtins.print")
+    @patch("subprocess.run")
+    @patch("subprocess.check_output")
+    def test_native_and_targeted_dispatch(self, discover, execute, _print):
+        cli_list = "apfs_generation_cache::one: test\nfs_hardening::two: test\ndiff::three: test\n"
+        core_list = "fsx_windows_lock::one: test\nadd_write_perf::two: test\n"
+        execute.return_value.returncode = 0
+
+        # macOS native runs lib/bins/doc, full core_suite, and macOS native CLI subset.
+        discover.side_effect = [cli_list, ""]
+        self.assertEqual(run(1, 1, False, scope="native", platform="macos"), 0)
+        mac_cmds = [call.args[0] for call in execute.call_args_list]
+        self.assertEqual(len(mac_cmds), 3)
+        self.assertIn("--lib", mac_cmds[0])
+        self.assertIn("core_suite", mac_cmds[1])
+        self.assertEqual(mac_cmds[2][len(CLI_EXACT):], ["apfs_generation_cache::one", "fs_hardening::two"])
+
+        # Windows native skips *_perf core_suite modules and runs Windows native CLI subset.
+        execute.reset_mock()
+        discover.side_effect = [cli_list, "", core_list, ""]
+        self.assertEqual(run(1, 1, False, scope="native", platform="windows", extra_modules=["diff"]), 0)
+        win_cmds = [call.args[0] for call in execute.call_args_list]
+        self.assertEqual(len(win_cmds), 3)
+        self.assertEqual(win_cmds[1][len(CORE_EXACT):], ["fsx_windows_lock::one"])
+        self.assertEqual(win_cmds[2][len(CLI_EXACT):], ["diff::three", "fs_hardening::two"])
+
+        # Targeted Linux runs lib/bins/doc, core_suite, and only the requested CLI module.
+        execute.reset_mock()
+        discover.side_effect = [cli_list, ""]
+        self.assertEqual(run(1, 1, False, scope="targeted", platform="linux", extra_modules=["diff"]), 0)
+        lin_cmds = [call.args[0] for call in execute.call_args_list]
+        self.assertEqual(len(lin_cmds), 3)
+        self.assertEqual(lin_cmds[2][len(CLI_EXACT):], ["diff::three"])
 
     def test_local_cpu_budget_resolution(self):
         now_ms = 1_700_000_000_000
@@ -494,20 +726,27 @@ class ShardTests(unittest.TestCase):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--self-test", action="store_true")
-    mode.add_argument("--shard", metavar="K/N")
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--shard", metavar="K/N")
+    parser.add_argument("--scope", choices=["full", "native", "targeted"], default="full")
+    parser.add_argument("--platform", choices=["linux", "macos", "windows"])
+    parser.add_argument("--extra-modules", default="", help="comma-separated cli_suite modules to include")
     parser.add_argument("--dry-run", action="store_true", help="build and list, then print test commands")
     args = parser.parse_args()
     if args.self_test:
         return int(not unittest.main(argv=[sys.argv[0]], exit=False).result.wasSuccessful())
+    extra_modules = [m for m in args.extra_modules.split(",") if m.strip()]
+    if args.scope in {"native", "targeted"}:
+        return run(1, 1, args.dry_run, scope=args.scope, platform=args.platform, extra_modules=extra_modules)
+    if not args.shard:
+        parser.error("--shard K/N is required when --scope=full")
     try:
         k, n = map(int, args.shard.split("/"))
         if not 1 <= k <= n:
             raise ValueError
     except ValueError:
         parser.error("--shard requires K/N with 1 <= K <= N")
-    return run(k, n, args.dry_run)
+    return run(k, n, args.dry_run, scope="full", platform=args.platform, extra_modules=extra_modules)
 
 
 if __name__ == "__main__":

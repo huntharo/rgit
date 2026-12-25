@@ -117,7 +117,8 @@ pub fn finish(mut child: Child, deadline: Duration) -> Result<Output> {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if start.elapsed() >= deadline {
+        let elapsed = start.elapsed();
+        if elapsed >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             let err = err_reader.join().unwrap_or_default();
@@ -127,7 +128,14 @@ pub fn finish(mut child: Child, deadline: Duration) -> Result<Output> {
             )
             .into());
         }
-        std::thread::sleep(Duration::from_millis(5));
+        let pause = if elapsed < Duration::from_millis(20) {
+            Duration::from_micros(200)
+        } else if elapsed < Duration::from_millis(200) {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_millis(5)
+        };
+        std::thread::sleep(pause);
     };
     Ok(Output {
         status,
@@ -141,6 +149,9 @@ pub fn run(command: &mut Command) -> Result<Output> {
 }
 
 pub fn run_within(command: &mut Command, deadline: Duration) -> Result<Output> {
+    if crate::support::can_run_in_process(command) {
+        return crate::support::in_process(command, &[]);
+    }
     finish(spawn_piped(command)?, deadline)
 }
 

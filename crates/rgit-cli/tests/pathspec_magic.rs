@@ -52,7 +52,7 @@ fn run(program: &str, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result
     for (key, value) in env {
         command.env(key, value);
     }
-    Ok(command.output()?)
+    crate::support::run_rgit_or_spawn(&mut command, &[])
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<Output> {
