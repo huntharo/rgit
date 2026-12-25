@@ -712,3 +712,33 @@ fn grep_workers_stream_past_retention_limit_and_cancel() -> Result {
     assert_eq!(visits, 1);
     Ok(())
 }
+
+#[test]
+fn literal_counters_exclude_regex_word_and_inverted_scans() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git(root, &["init", "-qb", "main"])?;
+    fs::write(root.join("hit"), "a needle b\nother\n")?;
+    fs::write(root.join("miss"), "nothing\nhere\n")?;
+    fs::write(root.join("part"), "needles\n")?;
+    git(root, &["add", "."])?;
+    let repo = Repository::discover(root)?;
+    let measure = |pattern: &str, change: &dyn Fn(&mut Query<'_>)| -> Result<(usize, usize)> {
+        let patterns = vec![pattern.as_bytes().to_vec()];
+        let mut query = base_query(&patterns);
+        change(&mut query);
+        let (found, stats) =
+            with_worktree_stats(|| repo.grep(&query, Source::Worktree, |_| Ok(())));
+        found?;
+        Ok((stats.prefilter_skips, stats.direct_lines))
+    };
+    assert_eq!(measure("needle", &|q| q.fixed = true)?, (1, 2));
+    assert_eq!(measure("needle", &|q| q.ignore_case = true)?, (1, 2));
+    // An occurrence within a longer word is not a rejected buffer.
+    assert_eq!(measure("needle", &|q| q.word = true)?, (1, 1));
+    assert_eq!(measure("needle", &|q| q.invert = true)?, (0, 0));
+    assert_eq!(measure("needle", &|q| q.after = 1)?, (1, 0));
+    assert_eq!(measure("^a.*b$", &|_| ())?, (0, 0));
+    assert_eq!(measure("^absent.*b$", &|_| ())?, (0, 0));
+    Ok(())
+}

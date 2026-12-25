@@ -1,7 +1,10 @@
 //! PWR-827. Black-box Git oracles for binary selection and ordered delivery.
 use crate::support::{Result, git, git_command, rgit};
-use rgit_core::grep::with_worktree_stats;
-use std::{fs, path::Path};
+use rgit_core::{
+    Repository,
+    grep::{Binary, Query, Source, with_worktree_stats},
+};
+use std::{fmt::Write as _, fs, io::Write as _, path::Path, process::Stdio};
 
 fn compare(root: &Path, args: &[&str], oracle: &[&str]) -> Result {
     let expected = git(root, oracle)?;
@@ -270,6 +273,117 @@ fn random_searches_match_git_across_sources() -> Result {
                 actual.stdout == expected.stdout,
                 "seed {seed} query {query} {args:?}"
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn parallel_object_searches_match_git_in_order_and_cancel() -> Result {
+    // One worker per 1,024 paths, after the caller reads the first 256.
+    const PATHS: usize = 2_400;
+    const WARM: usize = 256;
+    for hash in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-qb", "main", "--object-format", hash])?;
+        let mut stream = String::from(
+            "commit refs/heads/main\ncommitter T <t@example.invalid> 1700000000 +0000\ndata 1\nx\n",
+        );
+        let mut paths = Vec::new();
+        for i in 0..PATHS {
+            let path = format!("d{:02}/f{i:04}", i / 70);
+            let mut text = format!("needle {i}\nother\nsome needle{i} again");
+            if i % 3 == 0 {
+                text += "\n";
+            }
+            if i % 401 == 0 {
+                text += "\0";
+            }
+            writeln!(
+                stream,
+                "M 100644 inline {path}\ndata {}\n{text}",
+                text.len()
+            )?;
+            paths.push(path.into_bytes());
+        }
+        let mut child = git_command(root)
+            .args(["fast-import", "--quiet", "--done"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().ok_or("fast-import stdin")?;
+        input.write_all(stream.as_bytes())?;
+        input.write_all(b"done\n")?;
+        drop(input);
+        assert!(child.wait()?.success());
+        git(root, &["repack", "-adq"])?;
+        git(root, &["read-tree", "main"])?;
+
+        for source in ["--cached", "main"] {
+            for search in [
+                &["-n", "needle"][..],
+                &["-w", "-c", "needle"],
+                &["-E", "needle[0-9]*[05]$"],
+                // `-i` alone would make the test helper spawn a process.
+                &["-l", "--ignore-case", "NEEDLE 7"],
+                &["-F", "absent"],
+            ] {
+                let mut args = vec!["grep", "--threads=4"];
+                args.extend(search);
+                // Git takes options only before the pattern.
+                let at = if source == "--cached" { 1 } else { args.len() };
+                args.insert(at, source);
+                let expected = git_command(root).args(&args).output()?;
+                let (actual, stats) = with_worktree_stats(|| rgit(root, &args));
+                let actual = actual?;
+                assert_eq!(stats.worker_paths, PATHS - WARM, "{hash} {args:?}");
+                assert_eq!(actual.status.code(), expected.status.code(), "{args:?}");
+                assert!(actual.stdout == expected.stdout, "{hash} {args:?}");
+                assert!(actual.stderr.is_empty(), "{actual:?}");
+            }
+        }
+
+        // Stop within the workers' part, with every lane still producing.
+        let repo = Repository::discover(root)?;
+        let patterns = [b"needle".to_vec()];
+        for (source, revisions) in [
+            (Source::Index, vec![]),
+            (Source::Worktree, vec![b"main".to_vec()]),
+        ] {
+            let query = Query {
+                binary: Binary::Text,
+                threads: 4,
+                recurse_submodules: false,
+                patterns: &patterns,
+                fixed: true,
+                extended: false,
+                ignore_case: false,
+                invert: false,
+                word: false,
+                without_match: false,
+                summary: false,
+                before: 0,
+                after: 0,
+                paths: &[],
+                revisions: &revisions,
+            };
+            let mut seen = Vec::new();
+            let (stopped, stats) = with_worktree_stats(|| {
+                repo.grep(&query, source, |matched| {
+                    seen.push(matched.path);
+                    if seen.len() == WARM + 400 {
+                        return Err(rgit_core::Error::UnsupportedCapability("visitor stopped"));
+                    }
+                    Ok(())
+                })
+            });
+            assert!(matches!(
+                stopped,
+                Err(rgit_core::Error::UnsupportedCapability("visitor stopped"))
+            ));
+            assert_eq!(seen, paths[..WARM + 400]);
+            assert!(stats.worker_paths >= 400, "{stats:?}");
+            assert!(stats.worker_paths < PATHS - WARM, "{stats:?}");
         }
     }
     Ok(())

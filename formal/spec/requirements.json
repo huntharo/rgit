@@ -8061,6 +8061,12 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/write/hooks.rs::special_message_leaves_are_refused_before_locking"
     },
+    "REQ-AUDIT-949": {
+      "statement": "Cached and commit grep read packed blobs in several workers and preserve C Git output, order and exit codes, and a visitor error during worker delivery stops the search.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/grep_attrs_and_parallel.rs::parallel_object_searches_match_git_in_order_and_cancel"
+    },
     "REQ-AUDIT-957": {
       "statement": "Seeded fixed, basic and extended searches match C Git output and exit codes across the worktree, index and commits.",
       "tier": "os_oracle",

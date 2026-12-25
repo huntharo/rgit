@@ -56,6 +56,8 @@ struct Cursor<'a> {
     search: &'a Search,
     /// The next matching line, or `None` after the last.
     next: Option<Range<usize>>,
+    /// A literal occurred somewhere in the buffer, if only within a word.
+    occurs: bool,
     /// The next occurrence of each required literal of a regex.
     hits: Vec<Option<usize>>,
     dfa: Option<Dfa>,
@@ -90,6 +92,7 @@ impl<'a> Matcher<'a> {
             Cursor {
                 search,
                 next: None,
+                occurs: false,
                 hits: Vec::new(),
                 dfa: regex.map(|regex| Dfa::new(regex, false)),
                 longest: regex
@@ -117,6 +120,9 @@ impl<'a> Matcher<'a> {
             window: 0..0,
             at: 0,
         };
+        for cursor in &mut lines.matcher.cursors {
+            cursor.occurs = false;
+        }
         lines.slide(budget)?;
         Ok(lines)
     }
@@ -130,6 +136,17 @@ impl<'a> Matcher<'a> {
 }
 
 impl Lines<'_, '_, '_> {
+    /// Whether the selected lines come straight from literal searches.
+    pub(super) fn literal(&self) -> bool {
+        let mut cursors = self.matcher.cursors.iter();
+        !self.matcher.query.invert && cursors.all(|c| matches!(c.search, Search::Literal(..)))
+    }
+
+    /// Whether literal searches alone rejected what has been searched.
+    pub(super) fn literals_absent(&self) -> bool {
+        self.literal() && self.matcher.cursors.iter().all(|c| !c.occurs)
+    }
+
     /// Search the next window. Only case folding needs more than one, so that
     /// its copy stays small. Folding is ASCII, so offsets are unchanged.
     fn slide(&mut self, budget: &mut usize) -> Result<(), Error> {
@@ -253,6 +270,7 @@ impl Cursor<'_> {
                     let Some(at) = finder.find(&text[from..]) else {
                         return Ok(());
                     };
+                    self.occurs = true;
                     let line = line_at(text, from, from + at);
                     if word && !literal_word(&text[line.clone()], needle, finder, budget)? {
                         from = line.end + 1;

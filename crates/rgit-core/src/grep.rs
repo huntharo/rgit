@@ -165,6 +165,14 @@ struct AtomicStats {
 }
 
 impl AtomicStats {
+    /// Only the calling thread installs ACTIVE_STATS. Workers receive the
+    /// same counters explicitly, so paths read by the caller do not count.
+    fn count_worker_path(&self) {
+        if ACTIVE_STATS.with_borrow(Option::is_none) {
+            self.worker_paths.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn snapshot(&self) -> WorktreeStats {
         WorktreeStats {
             dir_opens: self.dir_opens.load(Ordering::Relaxed),
@@ -453,11 +461,7 @@ fn open_and_read_worktree_file(
     };
     if let Some(stats) = stats {
         stats.file_opens.fetch_add(1, Ordering::Relaxed);
-        // Only the calling thread installs ACTIVE_STATS. Workers receive the
-        // same counters explicitly, so caller-side rescans cannot count here.
-        if ACTIVE_STATS.with_borrow(Option::is_none) {
-            stats.worker_paths.fetch_add(1, Ordering::Relaxed);
-        }
+        stats.count_worker_path();
     }
     let (mut file, meta) = match parent.open_read(leaf) {
         Ok(opened) => opened,
@@ -1096,6 +1100,9 @@ impl Scanner<'_, '_> {
                 len
             }
             (Reader::Objects(_, objects), Some(id)) => {
+                if let Some(stats) = scan.stats {
+                    stats.count_worker_path();
+                }
                 self.data = blob(objects, id)?;
                 parent = None;
                 self.data.len()
@@ -1178,9 +1185,8 @@ fn match_file(
     let mut budget = FILE_LIMIT;
     let mut lines = matcher.lines(data, &mut budget)?;
     let mut next = lines.next(&mut budget)?;
-    if next.is_none()
-        && !query.invert
-        && !data.is_empty()
+    if !data.is_empty()
+        && lines.literals_absent()
         && let Some(stats) = scan.stats
     {
         stats.prefilter_skips.fetch_add(1, Ordering::Relaxed);
@@ -1210,7 +1216,9 @@ fn match_file(
         next = lines.next(&mut budget)?;
     }
     let lines = if query.before == 0 && query.after == 0 {
-        if let Some(stats) = scan.stats {
+        if lines.literal()
+            && let Some(stats) = scan.stats
+        {
             stats
                 .direct_lines
                 .fetch_add(selected.len(), Ordering::Relaxed);
