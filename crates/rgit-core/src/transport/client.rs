@@ -107,8 +107,7 @@ impl<'a> Connection<'a> {
         }
     }
 
-    /// Close an idle session and report its status. Listing refs is a complete
-    /// operation, unlike discovery that precedes a fetch.
+    /// Close an idle session and report its status.
     pub(super) fn close(&mut self) -> Result<(), Error> {
         match self {
             Self::Ssh(ssh) => {

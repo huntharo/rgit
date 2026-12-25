@@ -2578,6 +2578,8 @@ fn receive(
         }
     }
     if copied || wants.is_empty() {
+        // No fetch will check the discovery session's exit status.
+        peer.close()?;
         if let Some((filter, _)) = plan.filter {
             peer.validate_filter(filter)?;
         }

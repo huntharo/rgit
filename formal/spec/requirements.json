@@ -9928,6 +9928,24 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/transport/wire/dst_sessions.rs::an_expired_session_closes_before_its_replacement_opens"
+    },
+    "REQ-TRANSPORT-977": {
+      "statement": "A fetch or clone that needs no objects publishes nothing until the SSH discovery process exits successfully.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_external_ssh.rs::external_child_failure_prevents_publication_without_a_transfer"
+    },
+    "REQ-TRANSPORT-978": {
+      "statement": "Bundle seeding starts only after the SSH discovery session exits successfully.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/wire/dst_sessions.rs::bundle_seeding_waits_for_the_discovery_exit_status"
+    },
+    "REQ-TRANSPORT-979": {
+      "statement": "In-process SSH authenticates once for discovery and fetch, and reconnects once when the server refuses a second channel or hangs up.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_ssh.rs::in_process_ssh_reuses_a_connection_or_replaces_a_refused_one"
     }
   }
 }

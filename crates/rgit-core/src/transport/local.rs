@@ -113,10 +113,17 @@ impl<'a> Peer<'a> {
 
     pub(super) fn list(&mut self) -> Result<RemoteRefs, Error> {
         let refs = self.list_for_fetch(false)?;
-        if let Self::Network(connection, ..) = self {
-            connection.close()?;
-        }
+        self.close()?;
         Ok(refs)
+    }
+
+    /// End an idle session and require a successful exit status. Call this
+    /// before a local write that no later fetch from this peer precedes.
+    pub(super) fn close(&mut self) -> Result<(), Error> {
+        match self {
+            Self::Network(connection, ..) => connection.close(),
+            Self::Local(..) | Self::Bundle(..) => Ok(()),
+        }
     }
 
     pub(super) fn list_for_fetch(&mut self, filter: bool) -> Result<RemoteRefs, Error> {

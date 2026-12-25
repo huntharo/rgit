@@ -370,6 +370,40 @@ fn a_failed_exit_status_rejects_the_fetch_and_a_plain_listing() -> Result<(), Er
     // Nothing remains to close, and dropping the peer cannot report again.
     conn.close()?;
     assert_eq!(script.log().finished, 2);
+
+    // An expired session reports its status before a replacement opens.
+    let stale = Script {
+        log: Arc::default(),
+        ..script
+    };
+    assert!(matches!(exchange(&stale, 0, true), Err(Error::Io(_))));
+    let log = stale.log();
+    assert_eq!((log.opened, log.finished), (1, 1));
+    Ok(())
+}
+
+#[test]
+fn bundle_seeding_waits_for_the_discovery_exit_status() -> Result<(), Error> {
+    use crate::transport::{bundle_uri, local::Peer};
+    for status in [false, true] {
+        let script = Script {
+            status,
+            ..script(7, 100, 40)
+        };
+        let options = Options {
+            ssh_runner: Some(Box::new(script.clone())),
+            ..Options::default()
+        };
+        let mut peer = Peer::open(b"ssh://git@example.invalid/repo", None, &options, None)?;
+        peer.list_for_fetch(false)?;
+        // No seeding follows an empty plan, so the session stays open.
+        assert!(bundle_uri::plan(&mut peer, None, false, None)?.is_empty());
+        assert_eq!(script.log().finished, 0);
+        let uri = bundle_uri::validate("https://example.invalid/seed.bundle")?;
+        let plan = bundle_uri::plan(&mut peer, Some(uri), true, None);
+        assert_eq!(matches!(plan, Err(Error::Io(_))), status);
+        assert_eq!(script.log().finished, 1);
+    }
     Ok(())
 }
 

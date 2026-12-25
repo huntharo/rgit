@@ -174,21 +174,26 @@ pub(super) fn plan(
     enabled: bool,
     filter: Option<&Filter>,
 ) -> Result<Plan, Error> {
-    if let Some(uri) = explicit {
-        return Ok(Plan {
+    let plan = if let Some(uri) = explicit {
+        Plan {
             entries: vec![Entry {
                 uri,
                 filter: filter.cloned(),
                 token: None,
             }],
             walk: false,
-        });
+        }
+    } else if enabled {
+        parse_list(&peer.bundle_uris()?, filter)?
+    } else {
+        Plan::default()
+    };
+    if !plan.is_empty() {
+        // Seeding installs objects and can take minutes. Check the discovery
+        // session's status first, and do not leave it idle meanwhile.
+        peer.close()?;
     }
-    if !enabled {
-        return Ok(Plan::default());
-    }
-    let lines = peer.bundle_uris()?;
-    parse_list(&lines, filter)
+    Ok(plan)
 }
 
 fn parse_list(lines: &[Vec<u8>], filter: Option<&Filter>) -> Result<Plan, Error> {

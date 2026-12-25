@@ -346,6 +346,56 @@ fn external_child_failure_after_valid_protocol_prevents_publication() -> Result 
 }
 
 #[test]
+fn external_child_failure_prevents_publication_without_a_transfer() -> Result {
+    let shim = Shim::new()?;
+    let run = |status: &str, dir: &Path, args: &[&str]| {
+        shim.command(dir)
+            .env("RGIT_SSH", shim.path("ssh"))
+            .env("SSH_TEST_STATUS", status)
+            .args(args)
+            .output()
+    };
+    let refused = |output: &Output| {
+        assert_eq!(output.status.code(), Some(128), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("SSH client exited with exit status: 42"),
+            "{output:?}"
+        );
+    };
+
+    let empty = shim.path("empty");
+    init(&empty, "sha1", "files", true)?;
+    let url = format!("host:{}", empty.display());
+    refused(&run("42", shim.root.path(), &["clone", &url, "cloned"])?);
+    assert!(!shim.path("cloned").exists());
+    let output = run("0", shim.root.path(), &["clone", &url, "cloned"])?;
+    assert!(output.status.success(), "{output:?}");
+
+    // The client already holds the whole closure and lacks only the ref.
+    for (hash, refs) in [("sha1", "files"), ("sha256", "reftable")] {
+        let source = shim.path(&format!("source-{hash}"));
+        let client = shim.path(&format!("client-{hash}"));
+        init(&source, hash, refs, false)?;
+        commit(&source, "first")?;
+        init(&client, hash, refs, false)?;
+        let path = source.to_str().ok_or("path")?;
+        git(&client, &["fetch", path, "main:refs/heads/held"])?;
+        git(
+            &client,
+            &["remote", "add", "origin", &format!("host:{path}")],
+        )?;
+        let tracking = || git(&client, &["for-each-ref", "refs/remotes"]).map(|out| out.stdout);
+        refused(&run("42", &client, &["fetch", "origin"])?);
+        assert!(tracking()?.is_empty());
+        let output = run("0", &client, &["fetch", "origin"])?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(!tracking()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn ownership_and_protected_config_scopes_control_ssh_selection() -> Result {
     let shim = Shim::new()?;
     let repo = shim.path("repo");

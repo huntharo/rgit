@@ -579,7 +579,7 @@ impl Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
-        // The last command already returned a complete response.
+        // Only an operation that already failed drops an idle session.
         let _ = self.close();
     }
 }
@@ -642,12 +642,19 @@ fn ssh_upload<T>(
     receive: impl FnOnce(Advertisement, &mut Reader<'_>, &mut dyn Read) -> Result<T, Error>,
 ) -> Result<T, Error> {
     reader.cancel.check()?;
-    // Dropping a stale session closes it before its replacement dials.
-    let idle = ssh
-        .idle
-        .take()
-        .filter(|idle| idle.since.elapsed() < MAX_IDLE);
-    let resumed = idle.and_then(|mut idle| Some((idle.session.0.take()?, idle.capabilities)));
+    let resumed = match ssh.idle.take() {
+        Some(mut idle) if idle.since.elapsed() < MAX_IDLE => idle
+            .session
+            .0
+            .take()
+            .map(|stream| (stream, idle.capabilities)),
+        // Its responses can still lead to a local write, so check its status.
+        Some(stale) => {
+            stale.finish()?;
+            None
+        }
+        None => None,
+    };
     let (mut stream, ad) = if let Some((stream, capabilities)) = resumed {
         (stream, Advertisement::V2(capabilities))
     } else {

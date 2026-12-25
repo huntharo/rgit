@@ -2185,16 +2185,16 @@ and POSIX quoting without local shell interpretation. Setting
 contract and service selection rules are in
 [decision 0007](decisions/0007-hardened-external-execution.md).
 
-External SSH runs protocol v2 discovery, bundle lists, negotiation and the final
-fetch in one session, as Git does. A session idle for 15 seconds or more is closed
-and replaced before the next command. The exit status after a fetch or a plain
-ref listing must be success. A fetch that needs no objects ends its session
-without reporting that status. Protocol v0 and v1 use a session for discovery
-and another for the fetch. In-process SSH opens another channel on the same
-authenticated connection, or reconnects if the server refuses one. Its receive
-window is fixed at 256 KiB by the SSH library, and credit is returned in halves,
-so one round trip carries 128 to 256 KiB. Prefer the external client on links
-with high latency.
+External SSH runs protocol v2 discovery, bundle lists, negotiation and the
+final fetch in one session, as Git does. A session idle for 15 seconds or more
+is closed and replaced before the next command. Every session must exit
+successfully before rgit seeds bundles, publishes refs or prints a ref listing.
+Bundle seeding ends the discovery session, and the fetch then opens another.
+Protocol v0 and v1 use a session for discovery and another for the fetch.
+In-process SSH opens another channel on the same authenticated connection, or
+reconnects if the server refuses one. Its receive window is fixed at 256 KiB by
+the SSH library, and credit is returned in halves, so one round trip carries
+128 to 256 KiB. Prefer the external client on links with high latency.
 
 HTTP, HTTPS, local transport and in-process SSH refuse ambient Git
 execution and configuration overrides. Connected commands refuse enabled `core.gitProxy`,
