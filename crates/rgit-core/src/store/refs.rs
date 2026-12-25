@@ -1379,8 +1379,7 @@ fn loose_directory(anchor: &Anchor, prefix: &[u8]) -> Result<Option<Vec<u8>>, Er
     }
     let mut directory = b"refs".to_vec();
     for part in parts {
-        let found = anchor
-            .read_dir_types(&directory)?
+        let found = read_present(anchor, &directory)?
             .into_iter()
             .any(|(name, kind)| name == part && kind == Kind::Dir);
         if !found {
@@ -1390,6 +1389,19 @@ fn loose_directory(anchor: &Anchor, prefix: &[u8]) -> Result<Option<Vec<u8>>, Er
         directory.extend_from_slice(part);
     }
     Ok(Some(directory))
+}
+
+/// The entries of a loose directory. Deleting the last reference below a
+/// directory removes it, possibly after its parent was read.
+fn read_present(anchor: &Anchor, directory: &[u8]) -> Result<Vec<(Vec<u8>, Kind)>, Error> {
+    match anchor.read_dir_types(directory) {
+        Err(crate::Error::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound && directory != b"refs" =>
+        {
+            Ok(Vec::new())
+        }
+        entries => Ok(entries?),
+    }
 }
 
 /// Collect loose reference names below `prefix`. With `invalid`, a path that
@@ -1409,7 +1421,7 @@ fn collect_checked(
     let mut pending = vec![prefix.to_vec()];
     let mut count = 0;
     while let Some(parent) = pending.pop() {
-        for (leaf, kind) in anchor.read_dir_types(&parent)? {
+        for (leaf, kind) in read_present(anchor, &parent)? {
             count += 1;
             if names.len() >= REF_COUNT_LIMIT || count > REF_COUNT_LIMIT {
                 return Err(Error::Limit("reference count"));
@@ -1495,6 +1507,19 @@ fn contains_prefix(mut file: impl std::io::Read, base: &[u8], len: usize) -> Res
 #[cfg(test)]
 mod prefix_tests {
     use super::*;
+
+    #[test]
+    fn a_pruned_directory_lists_as_empty() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let anchor = Anchor::open(dir.path(), crate::fsx::Root::GitDir)?;
+        // Without `refs` itself this is not a repository.
+        assert!(read_present(&anchor, b"refs").is_err());
+        std::fs::create_dir_all(dir.path().join("refs/heads/topic"))?;
+        assert_eq!(read_present(&anchor, b"refs/heads")?.len(), 1);
+        std::fs::remove_dir(dir.path().join("refs/heads/topic"))?;
+        assert!(read_present(&anchor, b"refs/heads/topic")?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn packed_refs_keep_peels_and_reject_duplicates() -> Result<(), Error> {

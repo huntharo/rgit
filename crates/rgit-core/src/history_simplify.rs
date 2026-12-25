@@ -48,6 +48,25 @@ impl RevListOptions {
     pub(crate) fn rewrite_merges(&self) -> bool {
         self.simplify_merges || self.simplify_by_decoration
     }
+
+    /// Whether merges lose parents. Without a path, `--simplify-merges`
+    /// decides only the order.
+    pub(crate) fn simplifies(&self, paths: &[Vec<u8>]) -> bool {
+        self.simplify_by_decoration || self.simplify_merges && !paths.is_empty()
+    }
+
+    /// Whether only the parents that `--first-parent` follows count in a
+    /// topological order. Git needs a commit-graph to order commits while it
+    /// walks. Without one, or with an option that needs the complete list
+    /// first, it counts every listed parent, which another tip can reach.
+    pub(crate) fn orders_first_parents(&self, graph: bool) -> bool {
+        self.first_parent
+            && graph
+            && !self.ancestry_path
+            && !self.rewrite_merges()
+            && !self.maximal_only
+            && self.cherry == super::PatchEquivalence::Ignore
+    }
 }
 
 pub(crate) fn simplify(

@@ -4080,11 +4080,17 @@ Seeded comparisons with Git 2.56.0 and 2.56.1 leave these differences:
   slightly, most visibly for long runs of one byte, and can change which of
   several near-equal files pair. This affected 3 of 1,200 random trees with
   `-M` and 17 of 1,200 with `-B`.
-- With commits dated before their parents, C Git can mark part of a range as
-  excluded later than it uses it. `rev-list A..B -- <path>` and
-  `--full-history` can then list a commit, or keep a parent, that rgit drops.
-- `log --graph` can draw other lanes for octopus merges beside ranges, and
-  `--first-parent --full-history --graph -- <path>` can omit a merge.
+- `rev-list A..B -- <path>`, also with `--full-history`, `--boundary` or
+  `--ancestry-path`, can list or omit a merge, or keep a parent, that C Git
+  treats otherwise. This needs a merge in the range with an excluded parent
+  other than `A`, or commits dated before their parents. It affected up to
+  3 of 100 random ranges over small, merge-heavy histories.
+- `log --graph` can draw other lanes for octopus merges beside ranges and for
+  `--first-parent` with several tips, where C Git leaves some lanes
+  unconnected.
+- `--first-parent --full-history -- <path>` can omit a merge.
+- `--boundary` with `--topo-order` or `--simplify-merges` can list boundary
+  commits in another order.
 
 ### Diff and history selection (PWR-712)
 

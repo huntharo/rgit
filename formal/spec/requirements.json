@@ -10516,6 +10516,18 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/w52_read_hotspot_mbt.rs::seeded_diff_statistics_match_git"
+    },
+    "REQ-PARITY-609": {
+      "statement": "Topological and date orders with several tips agree with C Git under --first-parent, --ancestry-path and --simplify-merges, with and without a commit-graph.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w52_read_hotspot_mbt.rs::seeded_orders_with_several_tips_match_git"
+    },
+    "REQ-PARITY-610": {
+      "statement": "A loose ref directory that another process removes during a listing counts as empty, while a missing refs directory stays an error.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/refs.rs::a_pruned_directory_lists_as_empty"
     }
   }
 }

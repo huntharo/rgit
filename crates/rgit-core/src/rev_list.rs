@@ -2367,9 +2367,10 @@ impl Repository {
             first_parent: options.first_parent,
             ..RevListOptions::default()
         };
-        let simplify = options.rewrite_merges() || !options.paths.is_empty();
+        let simplify = options.simplify_by_decoration || !options.paths.is_empty();
         let reordered = options.maximal_only
             || simplify
+            || options.rewrite_merges()
             || options.order != Order::Default
             || options.ancestry_path;
         let candidates = if reordered || options.objects {
@@ -2432,9 +2433,8 @@ impl Repository {
             let mut ordered = if options.order == Order::Default && !options.rewrite_merges() {
                 candidates
             } else {
-                // Every listed parent counts, even if --first-parent did not
-                // follow it and another tip did.
-                walk.sort_order(candidates, options.order, false)?
+                let first_parent = options.orders_first_parents(walk.graph.len() > 0);
+                walk.sort_order(candidates, options.order, first_parent)?
             };
             if simplify {
                 let roots = tips.iter().map(|tip| tip.id);

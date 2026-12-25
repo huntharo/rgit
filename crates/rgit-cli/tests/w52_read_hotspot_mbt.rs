@@ -461,6 +461,82 @@ fn seeded_history_filters_match_git() -> Result {
     report.finish()
 }
 
+/// Several tips under options that change which parents count in the order,
+/// with and without a commit-graph.
+fn order_scenario(report: &mut Report, hash: &str, seed: u64) -> Result {
+    let mut rng = SplitMix64(seed ^ 0x5052_0988_0d3e_0005);
+    let commits = 12 + rng.below(16);
+    let history = history(hash, &mut rng, commits)?;
+    let label = format!("order hash={hash} seed={seed}");
+    let mut queries: Vec<Vec<String>> = Vec::new();
+    for _ in 0..32 {
+        let mut pick = || history.ids[rng.below(commits)].clone();
+        let (a, b, c) = (pick(), pick(), pick());
+        let mut args: Vec<String> = match rng.below(2) {
+            0 => vec!["rev-list".into()],
+            _ => vec!["log".into(), "--format=%h %p".into()],
+        };
+        let order = ["--topo-order", "--date-order"][rng.below(2)];
+        match rng.below(8) {
+            // `--graph` uses the same order, but its lanes for several tips
+            // are a known difference.
+            0 => args.extend([
+                "--first-parent".into(),
+                "--reverse".into(),
+                order.into(),
+                b,
+                c,
+            ]),
+            1 => args.extend(["--first-parent".into(), order.into(), b, c]),
+            2 | 3 => args.extend([
+                "--first-parent".into(),
+                order.into(),
+                format!("{a}..{b}"),
+                c,
+            ]),
+            4 => args.extend([
+                "--first-parent".into(),
+                order.into(),
+                format!("{a}...{b}"),
+                c,
+            ]),
+            5 => args.extend([
+                "--first-parent".into(),
+                "--ancestry-path".into(),
+                order.into(),
+                format!("{a}..{b}"),
+                c,
+            ]),
+            6 => args.extend([
+                "--simplify-merges".into(),
+                ["--parents", "--boundary"][rng.below(2)].into(),
+                format!("{a}..{b}"),
+            ]),
+            _ => args.extend([
+                "--first-parent".into(),
+                "--simplify-merges".into(),
+                format!("{a}..{b}"),
+                c,
+            ]),
+        }
+        queries.push(args);
+    }
+    report.check(history.dir, &queries, &label)
+}
+
+#[test]
+fn seeded_orders_with_several_tips_match_git() -> Result {
+    let mut report = Report::default();
+    for seed in 0..runs(6)? {
+        order_scenario(
+            &mut report,
+            if seed % 3 == 2 { "sha256" } else { "sha1" },
+            seed,
+        )?;
+    }
+    report.finish()
+}
+
 fn ref_scenario(report: &mut Report, hash: &str, storage: &str, seed: u64) -> Result {
     let mut rng = SplitMix64(seed ^ 0x5052_0988_4ef5_0003);
     let dir = tempfile::tempdir()?;

@@ -473,6 +473,15 @@ fn rewrites_and_dirstat_match_git() -> Result {
     }
     let unstaged: Vec<_> = queries.iter().map(String::as_str).collect();
     all_agree(root, &unstaged, "worktree")?;
+    // Additions without staged content take part in detection too, and only
+    // the files it looks at have their object IDs printed.
+    git(root, &["add", "-N", "new", "copy"])?;
+    let raw: Vec<_> = unstaged
+        .iter()
+        .copied()
+        .filter(|query| query.contains("--raw"))
+        .collect();
+    all_agree(root, &raw, "intent to add")?;
     git(root, &["add", "-A"])?;
     let staged: Vec<_> = queries
         .iter()

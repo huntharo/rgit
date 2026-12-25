@@ -1028,7 +1028,20 @@ impl Repository {
                     .as_ref()
                     .is_some_and(|kept| !kept.contains_key(id))
         };
-        let mut decisions = if walk.rewrite_merges()
+        if walk.rewrite_merges() && options.line_trace.is_some() {
+            return Err(Error::UnsupportedCapability(
+                "history simplification with --follow or -L",
+            ));
+        }
+        // Simplification rewrites parents after the commits were put in order,
+        // so the unsimplified history decides the order of what remains. With
+        // --first-parent, another tip can reach the other parents of a merge.
+        let ordered = walk.rewrite_merges()
+            || walk.first_parent
+                && tips.len() > 1
+                && require_children
+                && options.line_trace.is_none();
+        let mut decisions = if walk.simplifies(paths)
             || (walk.full_history || walk.ancestry_path || options.show_pulls)
                 && !limiting.is_empty()
         {
@@ -1080,14 +1093,12 @@ impl Repository {
         // Following one parent or excluding a range affects the lanes, not the
         // parent IDs in a commit header. Path simplification rewrites those
         // IDs only on request, and then a parent outside the range stays.
-        let rewrite =
-            walk.rewrite_merges() || (!paths.is_empty() && (options.graph || walk.include_parents));
+        let rewrite = walk.simplifies(paths)
+            || (!paths.is_empty() && (options.graph || walk.include_parents));
+        let limited = decisions.is_some() || ordered;
         let mut cut: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
         while let Some(id) = pending.pop() {
-            if excluded.contains(&id)
-                || visible.contains_key(&id)
-                || decisions.is_some() && off_path(&id)
-            {
+            if excluded.contains(&id) || visible.contains_key(&id) || limited && off_path(&id) {
                 continue;
             }
             let node = &nodes[&id];
@@ -1142,9 +1153,8 @@ impl Repository {
                     }
                 }
             }
-            let outside = |parent: &ObjectId| {
-                excluded.contains(parent) || decisions.is_some() && off_path(parent)
-            };
+            let outside =
+                |parent: &ObjectId| excluded.contains(parent) || limited && off_path(parent);
             if rewrite {
                 // `--first-parent` leaves the other parents of a merge alone.
                 let others = match show && walk.first_parent {
@@ -1173,27 +1183,30 @@ impl Repository {
                 Ok(node.time)
             }
         };
-        // Simplification rewrites parents after the commits were put in order,
-        // so the unsimplified history decides the order of what remains. With
-        // --first-parent, another tip can reach the other parents of a merge.
-        let other_parents =
-            walk.first_parent && tips.len() > 1 && require_children && options.line_trace.is_none();
-        let mut fixed = if walk.rewrite_merges() || other_parents {
+        let mut fixed = if ordered {
             let within = |id: &ObjectId| !excluded.contains(id) && !off_path(id);
+            let graph = bloom.is_some()
+                || walk.orders_first_parents(true)
+                    && stored_edges
+                    && !replaced
+                    && self.config_bool("core.commitgraph")? != Some(false)
+                    && WalkGraph::load(&common.sub(b"objects")?, self.object_hash())?.is_some();
+            let counted = |id: &ObjectId, first: bool| {
+                let parents = nodes[id].parents.iter().copied();
+                parents.take(if first { 1 } else { usize::MAX })
+            };
             let mut waiting = HashMap::<_, usize>::new();
             let mut reached = HashSet::new();
             let mut pending: Vec<_> = tips.iter().map(|tip| tip.0).filter(within).collect();
             while let Some(id) = pending.pop() {
                 if reached.insert(id) {
-                    let parents = nodes[&id].parents.iter().copied().filter(within);
-                    let take = if walk.first_parent { 1 } else { usize::MAX };
-                    pending.extend(parents.take(take));
+                    pending.extend(counted(&id, walk.first_parent).filter(within));
                 }
             }
-            // Every parent counts here, even with --first-parent.
-            for parent in reached.iter().flat_map(|id| &nodes[id].parents) {
-                if reached.contains(parent) {
-                    *waiting.entry(*parent).or_default() += 1;
+            let first = walk.orders_first_parents(graph);
+            for parent in reached.iter().flat_map(|id| counted(id, first)) {
+                if reached.contains(&parent) {
+                    *waiting.entry(parent).or_default() += 1;
                 }
             }
             let mut heads = tips.iter().map(|tip| tip.0).collect::<Vec<_>>();
@@ -1219,7 +1232,7 @@ impl Repository {
                 let Some((_, id)) = queue.pop() else {
                     break;
                 };
-                for &parent in &nodes[&id].parents {
+                for parent in counted(&id, first) {
                     if let Some(count) = waiting.get_mut(&parent) {
                         *count -= 1;
                         if *count == 0 {

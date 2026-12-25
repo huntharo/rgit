@@ -1122,7 +1122,7 @@ impl Repository {
             .filter(|entry| entry.stage == 0 && !entry.intent_to_add)
             .map(|entry| (entry.path.as_slice(), entry))
             .collect();
-        let broken = classify_similarity(
+        let hashed = classify_similarity(
             &mut changes,
             &before,
             &after,
@@ -1379,8 +1379,7 @@ impl Repository {
                     &change,
                     old_entry,
                     new_entry,
-                    // Breaking a file for `-B` hashes it.
-                    touched.contains(path) && !broken.contains(path),
+                    touched.contains(path) && !hashed.contains(path),
                     interactive,
                     stat,
                 ));
@@ -1729,6 +1728,11 @@ pub(crate) fn classify_similarity(
             .filter_map(|row| before.get(row.path.as_slice()).copied())
             .collect()
     };
+    // Git hashes every file that it offers a source.
+    let mut hashed = broken.clone();
+    if !sources.is_empty() || !eligible.is_empty() {
+        hashed.extend(additions.iter().map(|entry| entry.path.clone()));
+    }
     let offered: Vec<_> = changes
         .iter()
         .filter(|row| row.code == b'D' || broken.contains(&row.path))
@@ -1802,7 +1806,7 @@ pub(crate) fn classify_similarity(
             change.rename = Some(pair.clone());
         }
     }
-    Ok(broken)
+    Ok(hashed)
 }
 
 pub(crate) fn detect_renames(
