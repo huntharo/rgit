@@ -196,9 +196,9 @@ jobs:
   # macOS and Windows runners start immediately after `paths` in parallel with
   # Linux, policy, and `Format and Clippy` so cross-platform runs do not wait
   # serially on Clippy. Ordinary portable PRs and verified portable `main` pushes
-  # run a single focused native lane per platform; platform-native changes,
-  # `ci:full`, `workflow_dispatch`, and the daily schedule run the full sharded
-  # matrices (2 macOS shards, 4 Windows shards).
+  # run 1 focused native lane on macOS and 2 balanced native shards on Windows;
+  # platform-native changes, `ci:full`, `workflow_dispatch`, and the daily
+  # schedule run the full sharded matrices (2 macOS shards, 4 Windows shards).
   test-macos-shard:
     name: macOS tests (${{ needs.paths.outputs.macos_scope }} ${{ matrix.shard }}/${{ needs.paths.outputs.macos_shard_count }})
     needs: [paths]

@@ -23,9 +23,10 @@ Gates:
                 `crates/rgit-core/src/fsx/portable.rs`) run `full` on all three
                 platforms;
               - ordinary portable PRs and verified fast-forward portable `main`
-                pushes use Linux as the full workhorse (`linux_scope=full`) and
-                run focused 1-lane native suites on macOS (`macos_scope=native`)
-                and Windows (`windows_scope=native`), including any directly
+                pushes use Linux as the full workhorse (`linux_scope=full`),
+                run a focused 1-lane native suite on macOS
+                (`macos_scope=native`), and run 2 balanced native shards on
+                Windows (`windows_scope=native`), including any directly
                 edited `cli_suite` modules;
               - macOS-native changes (`crates/rgit-fs-macos/**`,
                 `crates/rgit-core/src/fsx/unix.rs`,
@@ -56,20 +57,24 @@ Gates:
               skip the Lean/Lake build and succeed immediately. `ci:full`,
               `push`, `schedule`, `workflow_dispatch`, and unverifiable diffs
               always run in full.
-  anneal      Classify pull requests:
+  anneal      Classify pull requests and verified fast-forward `push` runs on
+              `main`:
               - full: a change to Anneal infrastructure (`formal/anneal/**`,
                 `.cargo/**`, the workflow, the workspace manifest or lockfile,
                 the toolchain file, this script), the kernel manifest or crate
-                root (`src/lib.rs`), or a verified kernel source whose
-                dependents carry no mutant;
-              - scoped: only verified kernel sources (request.json
-                `compilation.source_files`) changed. `cargo anneal verify`
-                still checks every root; `check_mutations.py` runs only the
-                mutants in the changed sources and the verified sources that
-                import them;
+                root (`src/lib.rs`), a verified kernel source whose dependents
+                carry no mutant, or any Anneal-input change on a `push` to
+                `main`;
+              - scoped (pull requests only): only verified kernel sources
+                (request.json `compilation.source_files`) changed.
+                `cargo anneal verify` still checks every root;
+                `check_mutations.py` runs only the mutants in the changed
+                sources and the verified sources that import them;
               - skipped: nothing that feeds Anneal changed (for example kernel
-                tests or an unverified kernel module).
-              All other events, including pushes to main, run in full.
+                tests, an unverified kernel module, `rgit-core`, `rgit-cli`, or
+                docs).
+              Unverifiable push diffs, `ci:full`, `schedule`, and
+              `workflow_dispatch` always run in full.
 
 Writes gate outputs to `$GITHUB_OUTPUT` and explains the decision in
 `$GITHUB_STEP_SUMMARY`.
@@ -477,6 +482,9 @@ def classify(gate):
         if has_full_label(payload):
             return True, "PR has `ci:full` label, so the gate runs in full", [], [], None
         collect = pull_request_paths
+    elif gate == "anneal" and event == "push":
+        payload = load_event_payload()
+        collect = lambda: push_paths(payload)
     else:
         return True, f"`{event or 'local'}` events always run the full gate", [], [], None
     try:
@@ -484,14 +492,16 @@ def classify(gate):
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         return True, f"changed paths could not be determined ({error}), so the gate runs in full", [], [], None
     run, reason, sources = decide(gate, paths)
+    if gate == "anneal" and event == "push" and run and sources:
+        return True, f"{reason} (push to main runs every mutant in full)", paths, [], None
     return run, reason, paths, sources, None
 
 
-def shards_for_scope(scope, full_count):
+def shards_for_scope(scope, full_count, native_count=1):
     if scope == "full":
         return list(range(1, full_count + 1))
     if scope == "native":
-        return [1]
+        return list(range(1, native_count + 1))
     return []
 
 
@@ -656,11 +666,28 @@ def self_test():
                 failures += 1
                 print(f"FAIL rust-tests `{event}` event: expected full on all platforms, got {plan}", file=sys.stderr)
     os.environ["GITHUB_EVENT_NAME"] = "push"
+    os.environ.pop("GITHUB_EVENT_PATH", None)
     for gate in ("style", "formal-spec", "anneal"):
         run, _, _, sources, _ = classify(gate)
         if (run, sources) != full:
             failures += 1
-            print(f"FAIL {gate} `push` event: expected a full run", file=sys.stderr)
+            print(f"FAIL {gate} `push` event (no payload): expected a full run", file=sys.stderr)
+    # Verified fast-forward `push` to main skips Anneal when no Anneal inputs changed,
+    # and upgrades scoped kernel changes to a full sweep.
+    orig_push_paths = globals()["push_paths"]
+    try:
+        globals()["push_paths"] = lambda _payload: ["crates/rgit-core/src/blame.rs", "docs/ci.md"]
+        run, _, _, sources, _ = classify("anneal")
+        if (run, sources) != skip:
+            failures += 1
+            print(f"FAIL anneal non-kernel `push` event: expected skip, got {(run, sources)}", file=sys.stderr)
+        globals()["push_paths"] = lambda _payload: ["crates/rgit-kernel/src/merge.rs"]
+        run, _, _, sources, _ = classify("anneal")
+        if (run, sources) != full:
+            failures += 1
+            print(f"FAIL anneal kernel `push` event: expected full sweep, got {(run, sources)}", file=sys.stderr)
+    finally:
+        globals()["push_paths"] = orig_push_paths
     os.environ["GITHUB_EVENT_NAME"] = "pull_request"
     os.environ["CI_FULL_LABEL"] = "true"
     try:
@@ -674,9 +701,9 @@ def self_test():
 
     # Shard lists match scopes.
     assert shards_for_scope("skip", 2) == []
-    assert shards_for_scope("native", 2) == [1]
+    assert shards_for_scope("native", 2, native_count=1) == [1]
     assert shards_for_scope("full", 2) == [1, 2]
-    assert shards_for_scope("native", 4) == [1]
+    assert shards_for_scope("native", 4, native_count=2) == [1, 2]
     assert shards_for_scope("full", 4) == [1, 2, 3, 4]
 
     # Every mutation source must be a verified source, or scoping would drop it.
@@ -685,7 +712,7 @@ def self_test():
         print("FAIL check_mutations.py mutates an unverified source", file=sys.stderr)
     if failures:
         return 1
-    total_cases = len(cases) + len(fallback_cases) + len(rust_scope_cases) + 19
+    total_cases = len(cases) + len(fallback_cases) + len(rust_scope_cases) + 21
     print(f"ci-changed-paths self-test: {total_cases} cases passed")
     return 0
 
@@ -708,8 +735,8 @@ def main():
     if args.gate == "anneal":
         output += f"mutation_sources={','.join(sources)}\n"
     elif plan is not None:
-        mac_shards = shards_for_scope(plan["macos_scope"], 2)
-        win_shards = shards_for_scope(plan["windows_scope"], 4)
+        mac_shards = shards_for_scope(plan["macos_scope"], 2, native_count=1)
+        win_shards = shards_for_scope(plan["windows_scope"], 4, native_count=2)
         output += f"linux_scope={plan['linux_scope']}\n"
         output += f"macos_scope={plan['macos_scope']}\n"
         output += f"windows_scope={plan['windows_scope']}\n"

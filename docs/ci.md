@@ -60,18 +60,21 @@ runs are never cancelled by pushes or PRs.
       macOS, or Windows jobs only when `paths` succeeded with `scope=skip`.
     - **ordinary portable PRs and verified fast-forward portable `main`
       pushes**: Linux runs the full workspace suite (`linux_scope=full`); macOS
-      and Windows each run one focused native lane (`scope=native`) via
+      runs one focused native lane (`macos_scope=native`, 1 shard) and Windows
+      runs two balanced native shards (`windows_scope=native`, 2 shards) via
       `scripts/run-ci-shard.py`:
-      - macOS native lane: `--lib --bins --doc`, `core_suite`, Darwin/APFS/COW/
-        mmap/hardening/lock/fsmonitor/smoke `cli_suite` tests (plus every test
-        matching APFS/unmap/mapped/COW tokens so PWR-174 gates are always
-        included automatically, plus any directly edited `cli_suite` modules),
-        and `rgit-fs-macos` FFI Clippy.
-      - Windows native lane: `--lib --bins --doc`, non-perf `core_suite` (all
-        NTFS/lock/hardening/reftable/lifecycle tests, omitting the pure `*_perf`
-        modules), Windows/NTFS/CRLF/symlink/hardening/lock/fsmonitor/trust/smoke
-        `cli_suite` tests (plus any directly edited `cli_suite` modules), and
-        `rgit-fs-win` FFI Clippy.
+      - macOS native lane (1 shard): `--lib --bins --doc`, `core_suite`,
+        Darwin/APFS/COW/mmap/hardening/lock/fsmonitor/smoke `cli_suite` tests
+        (plus every test matching APFS/unmap/mapped/COW tokens so PWR-174 gates
+        are always included automatically, plus any directly edited `cli_suite`
+        modules), and `rgit-fs-macos` FFI Clippy.
+      - Windows native shards (2 balanced shards): Shard 1 runs `--lib --bins
+        --doc`, half of the Windows/NTFS/CRLF/symlink/hardening/lock/fsmonitor/
+        trust/smoke `cli_suite` tests (plus any directly edited `cli_suite`
+        modules), and `rgit-fs-win` FFI Clippy; Shard 2 runs non-perf
+        `core_suite` (all NTFS/lock/hardening/reftable/lifecycle tests,
+        omitting the pure `*_perf` modules) and the other half of the native
+        `cli_suite` tests.
     - **platform-native changes**: `crates/rgit-fs-macos/**`,
       `crates/rgit-core/src/fsx/unix.rs`, and `crates/rgit-core/src/fsmonitor.rs`
       escalate macOS to `full` (2 shards); `crates/rgit-fs-win/**`,
@@ -92,20 +95,22 @@ runs are never cancelled by pushes or PRs.
       (which triggers a `labeled` pull-request run), `workflow_dispatch`, and
       the daily scheduled run (09:23 UTC) run full Linux, 2-shard full macOS,
       and 4-shard balanced full Windows.
-  - `anneal`: `Verify kernel MIR (Profile v2)` classifies pull requests only.
+  - `anneal`: `Verify kernel MIR (Profile v2)` classifies pull requests and
+    verified fast-forward pushes to `main`.
     - full (every root, all mutants): `formal/anneal/`, `.cargo/`,
       `.github/workflows/anneal.yml`, the workspace `Cargo.toml` or
       `Cargo.lock`, a root `rust-toolchain` file, the classifier itself,
-      `crates/rgit-kernel/Cargo.toml` or `build.rs`, or the kernel crate root
-      `src/lib.rs`;
-    - scoped (every root, some mutants): only verified kernel sources
-      (`formal/anneal/request.json` `compilation.source_files`) changed.
-      `check_mutations.py --only-sources` runs the mutants in those sources
-      and in the verified sources that import them. If no mutant covers a
-      changed source or its importers, every mutant runs;
-    - skipped: nothing above changed, including kernel tests and unverified
-      kernel modules.
-    Every push to `main`, the nightly schedule (07:17 UTC) and manual runs verify in full.
+      `crates/rgit-kernel/Cargo.toml` or `build.rs`, the kernel crate root
+      `src/lib.rs`, or any Anneal-input change on a `push` to `main`;
+    - scoped (pull requests only — every root, some mutants): only verified
+      kernel sources (`formal/anneal/request.json` `compilation.source_files`)
+      changed. `check_mutations.py --only-sources` runs the mutants in those
+      sources and in the verified sources that import them. If no mutant covers
+      a changed source or its importers, every mutant runs;
+    - skipped: nothing above changed, including kernel tests, unverified
+      kernel modules, `rgit-core`, `rgit-cli`, and documentation.
+    Unverifiable `main` pushes, the nightly schedule (07:17 UTC), `ci:full`,
+    and manual runs verify in full.
 - The `Workspace policy and LOC` job runs both the path-classifier and
   shard-runner self-tests.
 

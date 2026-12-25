@@ -4,7 +4,9 @@ on:
   pull_request:
   push:
     branches: [main]
-  # Main, nightly and manual runs always verify every root and run every mutant.
+  # Nightly and manual runs always verify every root and run every mutant;
+  # verified fast-forward pushes to `main` skip when no Anneal inputs changed
+  # and verify every root and mutant in full otherwise.
   schedule:
     - cron: '17 7 * * *'
   workflow_dispatch:
@@ -33,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          fetch-depth: 2
+          fetch-depth: 20
           persist-credentials: false
       - name: Check whether Anneal inputs changed
         id: paths

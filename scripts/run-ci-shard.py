@@ -432,32 +432,40 @@ def run(k, n, dry_run, scope="full", platform=None, extra_modules=()):
         selected_cli = select_native_cli_tests(runnable_cli, platform, extra)
         if not selected_cli:
             raise ValueError(f"native {platform} CLI selection matched 0 tests")
+        shard_cli = partition(selected_cli, k, n)
         print(
-            f"Native {platform} scope: {len(selected_cli)} of {len(runnable_cli)} CLI tests "
-            f"({len(ignored_cli)} ignored, extra={list(extra)})",
+            f"Native {platform} shard {k}/{n}: {len(shard_cli)} of {len(selected_cli)} native CLI tests "
+            f"({len(runnable_cli)} total, {len(ignored_cli)} ignored, extra={list(extra)})",
             flush=True,
         )
-        # Cargo forbids combining `--doc` with `--lib`/`--bins`.
-        commands = [
-            [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--lib", "--bins", "--", "--nocapture"],
-            [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--doc", "--", "--nocapture"],
-        ]
-        if platform == "windows":
-            runnable_core, ignored_core = list_runnable(CORE_SUITE, env=env)
-            selected_core = select_non_perf_core_tests(runnable_core)
-            if not selected_core:
-                raise ValueError("native windows core_suite selection matched 0 tests")
-            print(
-                f"Native windows core_suite: {len(selected_core)} of {len(runnable_core)} tests "
-                f"({len(ignored_core)} ignored)",
-                flush=True,
-            )
-            commands.extend([*CORE_EXACT, *chunk] for chunk in chunks(selected_core, prefix=CORE_EXACT))
-        else:
-            commands.append(
-                [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--test", "core_suite", "--", "--nocapture"]
-            )
-        commands.extend([*CLI_EXACT, *chunk] for chunk in chunks(selected_cli, prefix=CLI_EXACT))
+        commands = []
+        # Distribute unit/doc tests (group 0) and core_suite (group 1) across shards
+        # so multi-shard native runs (e.g. 2 balanced Windows shards) skip compiling
+        # and running the other shard's suite. Cargo forbids combining `--doc` with
+        # `--lib`/`--bins`.
+        if 0 % n == k - 1:
+            commands.extend([
+                [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--lib", "--bins", "--", "--nocapture"],
+                [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--doc", "--", "--nocapture"],
+            ])
+        if 1 % n == k - 1:
+            if platform == "windows":
+                runnable_core, ignored_core = list_runnable(CORE_SUITE, env=env)
+                selected_core = select_non_perf_core_tests(runnable_core)
+                if not selected_core:
+                    raise ValueError("native windows core_suite selection matched 0 tests")
+                print(
+                    f"Native windows core_suite: {len(selected_core)} of {len(runnable_core)} tests "
+                    f"({len(ignored_core)} ignored)",
+                    flush=True,
+                )
+                commands.extend([*CORE_EXACT, *chunk] for chunk in chunks(selected_core, prefix=CORE_EXACT))
+            else:
+                commands.append(
+                    [*CARGO, "test", "--workspace", "--locked", "--no-fail-fast", "--test", "core_suite", "--", "--nocapture"]
+                )
+        if shard_cli:
+            commands.extend([*CLI_EXACT, *chunk] for chunk in chunks(shard_cli, prefix=CLI_EXACT))
         return execute_commands(commands, dry_run, env)
 
     if scope == "targeted":
@@ -635,6 +643,51 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(win_cmds[2][len(CORE_EXACT):], ["fsx_windows_lock::one"])
         self.assertEqual(win_cmds[3][len(CLI_EXACT):], ["diff::three", "fs_hardening::two"])
 
+        # 2-shard Windows native splits unit/doc (shard 1) and non-perf core_suite (shard 2)
+        # and partitions native CLI tests disjointly across both shards without even
+        # listing core_suite on shard 1.
+        win_cli_list = (
+            "eol_encoding_fuzz_matrix::a: test\n"
+            "eol_encoding_fuzz_matrix::b: test\n"
+            "fs_hardening::a: test\n"
+            "fs_hardening::b: test\n"
+        )
+        execute.reset_mock()
+        discover.side_effect = [win_cli_list, ""]
+        self.assertEqual(run(1, 2, False, scope="native", platform="windows"), 0)
+        s1_cmds = [call.args[0] for call in execute.call_args_list]
+        self.assertEqual(len(s1_cmds), 3)
+        self.assertIn("--lib", s1_cmds[0])
+        self.assertIn("--doc", s1_cmds[1])
+        self.assertFalse(any("core_suite" in cmd for cmd in s1_cmds))
+        s1_cli = s1_cmds[2][len(CLI_EXACT):]
+
+        execute.reset_mock()
+        discover.side_effect = [win_cli_list, "", core_list, ""]
+        self.assertEqual(run(2, 2, False, scope="native", platform="windows"), 0)
+        s2_cmds = [call.args[0] for call in execute.call_args_list]
+        self.assertEqual(len(s2_cmds), 2)
+        self.assertFalse(any("--lib" in cmd or "--doc" in cmd for cmd in s2_cmds))
+        self.assertEqual(s2_cmds[0][len(CORE_EXACT):], ["fsx_windows_lock::one"])
+        s2_cli = s2_cmds[1][len(CLI_EXACT):]
+        self.assertEqual(len(s1_cli), 2)
+        self.assertEqual(len(s2_cli), 2)
+        self.assertCountEqual(
+            s1_cli + s2_cli,
+            [
+                "eol_encoding_fuzz_matrix::a",
+                "eol_encoding_fuzz_matrix::b",
+                "fs_hardening::a",
+                "fs_hardening::b",
+            ],
+        )
+
+        # main() forwards --shard K/N for native scope.
+        with patch(f"{__name__}.run", return_value=0) as mock_run:
+            with patch.object(sys, "argv", ["run-ci-shard.py", "--scope", "native", "--platform", "windows", "--shard", "2/2"]):
+                self.assertEqual(main(), 0)
+            mock_run.assert_called_once_with(2, 2, False, scope="native", platform="windows", extra_modules=[])
+
         # Targeted Linux runs lib/bins, doc, core_suite, and only the requested CLI module.
         execute.reset_mock()
         discover.side_effect = [cli_list, ""]
@@ -807,17 +860,17 @@ def main():
     if args.self_test:
         return int(not unittest.main(argv=[sys.argv[0]], exit=False).result.wasSuccessful())
     extra_modules = [m for m in args.extra_modules.split(",") if m.strip()]
-    if args.scope in {"native", "targeted"}:
-        return run(1, 1, args.dry_run, scope=args.scope, platform=args.platform, extra_modules=extra_modules)
-    if not args.shard:
+    k, n = 1, 1
+    if args.shard:
+        try:
+            k, n = map(int, args.shard.split("/"))
+            if not 1 <= k <= n:
+                raise ValueError
+        except ValueError:
+            parser.error("--shard requires K/N with 1 <= K <= N")
+    elif args.scope == "full":
         parser.error("--shard K/N is required when --scope=full")
-    try:
-        k, n = map(int, args.shard.split("/"))
-        if not 1 <= k <= n:
-            raise ValueError
-    except ValueError:
-        parser.error("--shard requires K/N with 1 <= K <= N")
-    return run(k, n, args.dry_run, scope="full", platform=args.platform, extra_modules=extra_modules)
+    return run(k, n, args.dry_run, scope=args.scope, platform=args.platform, extra_modules=extra_modules)
 
 
 if __name__ == "__main__":
