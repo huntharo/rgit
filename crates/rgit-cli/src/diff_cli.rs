@@ -888,7 +888,8 @@ impl DiffArgs {
             }
             if let Some(patch) = patch.filter(|patch| !patch.is_empty()) {
                 if summaries || self.output.raw {
-                    out.write_all(b"\n")?;
+                    // The line terminator separates the patch, as in Git.
+                    out.write_all(if self.output.nul { b"\0" } else { b"\n" })?;
                 }
                 match word_diff {
                     Some(mode) => {

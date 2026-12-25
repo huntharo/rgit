@@ -1545,6 +1545,9 @@ fn headers_statistics_and_combined_formats_match_git() -> Result {
             &["-u", "--raw", "-M"],
             &["--raw", "--stat", "-p"],
             &["--raw", "-p", "--abbrev=9"],
+            &["-p", "--raw", "-z"],
+            &["--stat", "-p", "-z"],
+            &["--numstat", "-p", "-z"],
         ] {
             let args = [&["diff"][..], options, &["main~1", "main"]].concat();
             let expected = git_command(root).args(&args).output()?;
