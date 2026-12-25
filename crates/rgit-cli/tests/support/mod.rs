@@ -262,10 +262,7 @@ pub fn can_run_in_process(command: &Command) -> bool {
             return false;
         }
     }
-    if repo_config_may_launch_external(command) {
-        return false;
-    }
-    true
+    !repo_config_may_launch_external(command)
 }
 
 fn repo_config_may_launch_external(command: &Command) -> bool {
