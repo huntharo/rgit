@@ -9,7 +9,7 @@ use super::{
     Error, HashKind, Oid, PACKED_REFS_LIMIT, PackedRef, REF_COUNT_LIMIT, REF_LIMIT,
     is_per_worktree, oid_from_hex, validate_name,
 };
-use crate::store::pack::file_read_exact_at;
+use crate::{fsx::Anchor, store::pack::file_read_exact_at};
 
 /// The bytes of a line are found again by offset, so a row owns no name.
 struct Row {
@@ -218,6 +218,17 @@ impl PackedRefs {
             },
             None => Self::parse(read_range(&mut file, 0..len)?, kind)?,
         })
+    }
+
+    /// Open `packed-refs` for searching. A missing file holds no names.
+    pub(super) fn open_in(shared: &Anchor, kind: HashKind) -> Result<Self, Error> {
+        match shared.open_read(b"packed-refs") {
+            Ok((file, meta)) => Self::open(file, meta.len, kind),
+            Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(Self::empty(kind))
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// The complete parse of a sorted file whose search met something

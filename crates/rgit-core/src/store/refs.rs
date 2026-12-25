@@ -364,14 +364,15 @@ impl Repository {
         if validate_name(name).is_err() {
             return Ok(false);
         }
-        Ok(RefView::open(self)?.value(name)?.is_some())
+        Ok(self.lookup_view()?.value(name)?.is_some())
     }
 
     pub(crate) fn exact_ref_id(&self, name: &[u8]) -> Result<Option<Oid>, Error> {
         // show-ref --verify accepts stored names. Worktree selectors are
         // lookup syntax for revisions and show-ref --exists only.
         validate_stored_name(name)?;
-        Ok(RefView::open(self)?
+        Ok(self
+            .lookup_view()?
             .follow(name)?
             .map(|reference| reference.oid))
     }
@@ -496,20 +497,41 @@ impl Repository {
             return self.open_ref_view();
         }
         crate::write::failpoint("inspect.refs-snapshot")?;
-        Ok(RefView {
+        Ok(self.unread_view())
+    }
+
+    fn unread_view(&self) -> RefView<'_> {
+        RefView {
             repo: self,
             prefixes: None,
             packed: PackedRefs::empty(self.format().hash),
-            listed: None,
+            listed: OnceCell::new(),
             packed_meta: None,
             replaced_packed: OnceCell::new(),
             kind: self.format().hash,
             table: None,
-        })
+        }
     }
 
     pub(crate) fn open_ref_view(&self) -> Result<RefView<'_>, Error> {
         RefView::open(self)
+    }
+
+    /// A view for resolving a few names. It searches a sorted
+    /// `packed-refs` for each, so damage elsewhere is not reported, and
+    /// reads the whole file only if something lists its names.
+    pub(crate) fn lookup_view(&self) -> Result<RefView<'_>, Error> {
+        if self.format().reftable {
+            return self.open_ref_view();
+        }
+        let packed_meta = self.shared().lstat(b"packed-refs")?;
+        let packed = PackedRefs::open_in(self.shared(), self.format().hash)?;
+        crate::write::failpoint("inspect.refs-snapshot")?;
+        Ok(RefView {
+            packed,
+            packed_meta,
+            ..self.unread_view()
+        })
     }
 
     /// Resolve a simple ref name or full hex OID using an already-opened ref
@@ -558,7 +580,7 @@ impl Repository {
         let refs = if revision.split(|&b| matches!(b, b'^' | b'~')).next() == Some(b"HEAD") {
             self.head_view()?
         } else {
-            RefView::open(self)?
+            self.lookup_view()?
         };
         self.resolve_with_refs(revision, &refs, reader)
     }
@@ -744,8 +766,9 @@ pub(crate) struct RefView<'a> {
     /// these. Lookups by full name are never limited.
     prefixes: Option<Vec<Vec<u8>>>,
     packed: PackedRefs,
-    /// The packed names under `prefixes`, when `packed` is only searched.
-    listed: Option<PackedRefs>,
+    /// The packed names under `prefixes`, once something lists them, when
+    /// `packed` is only searched.
+    listed: OnceCell<PackedRefs>,
     packed_meta: Option<Meta>,
     replaced_packed: OnceCell<PackedRefs>,
     kind: HashKind,
@@ -779,7 +802,7 @@ impl<'a> RefView<'a> {
             let view = Self {
                 repo,
                 packed: PackedRefs::empty(kind),
-                listed: None,
+                listed: OnceCell::new(),
                 packed_meta: None,
                 replaced_packed: OnceCell::new(),
                 kind,
@@ -793,36 +816,43 @@ impl<'a> RefView<'a> {
             return Ok(view);
         }
         let packed_meta = repo.shared().lstat(b"packed-refs")?;
-        let mut listed = None;
-        let packed = if let Some(prefixes) = &prefixes {
-            match repo.shared().open_read(b"packed-refs") {
-                Ok((file, meta)) => {
-                    let packed = PackedRefs::open(file, meta.len, kind)?;
-                    listed = packed.subset(prefixes)?;
-                    packed
-                }
-                Err(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                    PackedRefs::empty(kind)
-                }
-                Err(err) => return Err(err.into()),
-            }
+        let packed = if prefixes.is_some() {
+            PackedRefs::open_in(repo.shared(), kind)?
         } else {
             match read_optional(repo.shared(), b"packed-refs", PACKED_REFS_LIMIT)? {
                 Some(bytes) => PackedRefs::parse(bytes, kind)?,
                 None => PackedRefs::empty(kind),
             }
         };
-        crate::write::failpoint("inspect.refs-snapshot")?;
-        Ok(Self {
+        let view = Self {
             repo,
             packed,
-            listed,
+            listed: OnceCell::new(),
             packed_meta,
             replaced_packed: OnceCell::new(),
             kind,
             table: None,
             prefixes,
-        })
+        };
+        view.listed_packed()?;
+        crate::write::failpoint("inspect.refs-snapshot")?;
+        Ok(view)
+    }
+
+    /// The captured packed names that the view lists.
+    fn listed_packed(&self) -> Result<&PackedRefs, Error> {
+        if self.listed.get().is_none() {
+            match self.packed.subset(&self.owned_prefixes())? {
+                Some(rows) => drop(self.listed.set(rows)),
+                None => return Ok(&self.packed),
+            }
+        }
+        Ok(self.listed.get().unwrap_or(&self.packed))
+    }
+
+    fn owned_prefixes(&self) -> Vec<Vec<u8>> {
+        let prefixes = self.listed_prefixes();
+        prefixes.into_iter().map(<[u8]>::to_vec).collect()
     }
 
     /// The listed prefixes, where one empty prefix covers every name.
@@ -865,10 +895,16 @@ impl<'a> RefView<'a> {
         if self.replaced_packed.get().is_none()
             && self.repo.shared().lstat(b"packed-refs")? != self.packed_meta
         {
-            let latest = match read_optional(self.repo.shared(), b"packed-refs", PACKED_REFS_LIMIT)?
-            {
-                Some(bytes) => PackedRefs::parse(bytes, self.kind)?,
-                None => PackedRefs::empty(self.kind),
+            // A view that read every name is a listing and looks each of
+            // them up again. Other views search for the few they need.
+            let lists = self.packed.len() > 0 || self.listed.get().is_some();
+            let latest = if lists {
+                match read_optional(self.repo.shared(), b"packed-refs", PACKED_REFS_LIMIT)? {
+                    Some(bytes) => PackedRefs::parse(bytes, self.kind)?,
+                    None => PackedRefs::empty(self.kind),
+                }
+            } else {
+                PackedRefs::open_in(self.repo.shared(), self.kind)?
             };
             let _ = self.replaced_packed.set(latest);
         }
@@ -940,6 +976,8 @@ impl<'a> RefView<'a> {
         if let Some(latest) = self.replaced_packed()? {
             // The loose names cover the newer file. A captured entry that
             // it lacks was deleted.
+            let rows = latest.subset(&self.owned_prefixes())?;
+            let latest = rows.as_ref().unwrap_or(latest);
             for prefix in self.listed_prefixes() {
                 loose.extend(latest.range(prefix).map(|(name, _)| name.to_vec()));
             }
@@ -949,7 +987,7 @@ impl<'a> RefView<'a> {
         }
         // Directory enumeration already tells which names can have loose
         // overrides. Only those names need filesystem resolution.
-        let packed = self.listed.as_ref().unwrap_or(&self.packed);
+        let packed = self.listed_packed()?;
         let mut loose = loose.into_iter().peekable();
         for prefix in self.listed_prefixes() {
             for (name, value) in packed.range(prefix) {
@@ -975,7 +1013,7 @@ impl<'a> RefView<'a> {
     ) -> Result<(Vec<Listed<'_>>, RefDefects), Error> {
         let mut invalid = Vec::new();
         let mut defects = Vec::new();
-        let packed = self.listed.as_ref().unwrap_or(&self.packed);
+        let packed = self.listed_packed()?;
         let mut result = Vec::with_capacity(packed.len());
         self.names(include_root, Some(&mut invalid), |name, known| {
             let resolved = match known {
@@ -1521,6 +1559,58 @@ mod prefix_tests {
                 bytes[at..at + base.len()].fill(b'x');
             }
         }
+        Ok(())
+    }
+
+    /// One name costs the lines it needs, whatever the file holds, while a
+    /// listing from the same view stays complete, also after a repack.
+    #[test]
+    fn a_lookup_view_reads_one_name_and_still_lists_all() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let work = tempfile::tempdir()?;
+        for directory in ["objects", "refs"] {
+            std::fs::create_dir_all(work.path().join(".git").join(directory))?;
+        }
+        std::fs::write(work.path().join(".git/HEAD"), "ref: refs/heads/main\n")?;
+        let write = |count: usize, digit: &str| {
+            let oid = digit.repeat(40);
+            let mut raw = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+            for n in 0..count {
+                raw.push_str(&format!("{oid} refs/heads/b{n:06}\n"));
+            }
+            // A new file, as every writer replaces the old one.
+            let path = work.path().join(".git/packed-refs");
+            std::fs::write(path.with_extension("new"), raw)?;
+            std::fs::rename(path.with_extension("new"), path)
+        };
+        let names = |view: &RefView<'_>| -> Result<usize, Error> {
+            let mut count = 0;
+            view.names(false, None, |_, _| {
+                count += 1;
+                Ok(())
+            })?;
+            Ok(count)
+        };
+        let mut work_done = Vec::new();
+        for count in [1_000, 4_000, 16_000] {
+            write(count, "a")?;
+            let repo = Repository::discover(work.path())?;
+            let view = repo.lookup_view()?;
+            packed::VISITED.set(0);
+            assert!(view.value(b"refs/heads/b000500")?.is_some());
+            assert!(view.value(b"refs/heads/missing")?.is_none());
+            work_done.push(packed::VISITED.get());
+            assert_eq!(names(&view)?, count);
+
+            // The view was opened before the repack, so the new file wins.
+            let view = repo.lookup_view()?;
+            write(count + 1, "b")?;
+            let added = format!("refs/heads/b{count:06}");
+            assert!(view.value(added.as_bytes())?.is_some());
+            assert_eq!(names(&view)?, count + 1);
+        }
+        assert!(work_done[0] < 200, "{work_done:?}");
+        assert!(work_done.iter().all(|&done| done == work_done[0]));
         Ok(())
     }
 }

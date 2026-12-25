@@ -10457,6 +10457,12 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/store/refs/packed.rs::large_files_are_searched_with_few_bytes"
     },
+    "REQ-PERF-704": {
+      "statement": "Resolving a name in a sorted packed-refs file parses the same few lines in files of 1000, 4000 and 16000 refs. A listing from the same view stays complete, also after another process replaces the file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/refs.rs::a_lookup_view_reads_one_name_and_still_lists_all"
+    },
     "REQ-PARITY-600": {
       "statement": "Moved and copied blocks take the blame as in C Git for -M and every level of -C, including ties and files past the common-tail blocks.",
       "tier": "os_oracle",

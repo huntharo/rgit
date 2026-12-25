@@ -18,6 +18,7 @@ use rgit_core::{
     diff_options::DiffAlgorithm,
     log_show::{Commit, Person, trim_line},
     mailmap::Mailmap,
+    ref_format::display_width,
     store::config_stack::{self, Setting},
 };
 
@@ -622,7 +623,7 @@ fn human(
     let lines = &blame.lines;
     let author_width = lines
         .iter()
-        .map(|line| identities[line.origin].0.chars().count())
+        .map(|line| display_width(identities[line.origin].0.as_bytes()))
         .max()
         .unwrap_or(0);
     let final_width = lines
@@ -678,7 +679,7 @@ fn human(
                 write!(out, "{:>original_width$} ", line.original)?;
             }
             if !args.suppress_author {
-                let pad = author_width - author.chars().count();
+                let pad = author_width - display_width(author.as_bytes());
                 write!(out, "({author}{:pad$} {} ", "", date_column(date, display))?;
             }
             write!(out, "{:>final_width$}) ", line.final_number)?;

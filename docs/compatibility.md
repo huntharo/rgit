@@ -147,7 +147,8 @@ lacks was deleted, and the listing leaves it out.
 
 A listing limited to literal prefixes reads only those references. A
 `packed-refs` file that declares name order is searched in place, so damage
-in lines outside the prefixes goes unreported. `fsck` reads every line.
+in lines outside the prefixes goes unreported. Resolving a revision by name
+searches such a file the same way. `fsck` reads every line.
 
 ## Checkout, branch and revision aliases
 

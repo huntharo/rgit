@@ -6,6 +6,9 @@
 //! selects, filters and sorts references; and rendering evaluates each atom
 //! against one reference. Callers own presentation of the returned rows.
 
+mod width;
+pub use width::display_width;
+
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1006,10 +1009,6 @@ fn body(message: &[u8]) -> &[u8] {
         }
     }
     rest
-}
-
-fn display_width(bytes: &[u8]) -> usize {
-    std::str::from_utf8(bytes).map_or(bytes.len(), |text| text.chars().count())
 }
 
 fn header<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {

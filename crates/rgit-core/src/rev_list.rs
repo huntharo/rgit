@@ -1806,7 +1806,7 @@ impl Repository {
         let refs = if revisions.iter().all(|r| *r == b"HEAD".as_slice()) {
             self.inner.head_view()?
         } else {
-            self.inner.open_ref_view()?
+            self.inner.lookup_view()?
         };
         let resolve_id = |raw: &[u8]| -> Result<Option<ObjectId>, Error> {
             let name = if raw.is_empty() {

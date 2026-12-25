@@ -677,7 +677,7 @@ impl Repository {
         revisions: &[&BStr],
         limits: GraphLimits,
     ) -> Result<Option<Vec<ObjectId>>, Error> {
-        let refs = self.inner.open_ref_view()?;
+        let refs = self.inner.lookup_view()?;
         let mut reader_slot: Option<
             crate::store::odb::ReadSession<crate::store::odb::ObjectDatabase>,
         > = None;
@@ -791,7 +791,7 @@ impl Repository {
         let refs = if revision == b"HEAD".as_slice() {
             self.inner.head_view()?
         } else {
-            self.inner.open_ref_view()?
+            self.inner.lookup_view()?
         };
         let db = self.inner.object_database()?;
         let mut reader = crate::store::odb::ReadSession::new(&db);
@@ -801,7 +801,7 @@ impl Repository {
     }
 
     pub(crate) fn commit_ids(&self, revisions: &[&BStr]) -> Result<Vec<ObjectId>, Error> {
-        let refs = self.inner.open_ref_view()?;
+        let refs = self.inner.lookup_view()?;
         let db = self.inner.object_database()?;
         let mut reader = crate::store::odb::ReadSession::new(&db);
         revisions

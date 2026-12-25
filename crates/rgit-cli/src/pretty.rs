@@ -729,7 +729,7 @@ fn write_message_line(out: &mut impl Write, line: &[u8], width: usize) -> Result
     while let Some(part) = parts.next() {
         out.write_all(part)?;
         if parts.peek().is_some() {
-            let columns = std::str::from_utf8(part).map_or(part.len(), |s| s.chars().count());
+            let columns = rgit_core::ref_format::display_width(part);
             write!(out, "{:spaces$}", "", spaces = width - columns % width)?;
         }
     }
