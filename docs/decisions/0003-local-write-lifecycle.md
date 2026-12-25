@@ -288,7 +288,7 @@ stage in the index and the replayed file in the worktree. Rerunning
 | `maintenance.before-loose-validation` | Loose names have been enumerated and no maintenance files have been written. The scan can refresh a replaced inventory. |
 | `maintenance.before-midx` | Ordinary repack has published the pack and index. The previous MIDX and loose inventory remain visible. |
 | `maintenance.before-bitmap` | The pack and index are durable and the bitmap lock contains the complete sidecar. Ordinary repack has published any requested MIDX. Loose copies remain. |
-| `maintenance.loose-pruned` | One more packed loose object has been unlinked. Its fanout sync may still be pending. Superseded packs remain. |
+| `maintenance.loose-pruned` | One more loose object has been unlinked. Its fanout sync may still be pending. In ordinary repack, superseded packs remain. Cruft repack has already retired them, and every retained packed object is in a published main or cruft pack or a kept pack. With an expiration, cruft gc also unlinks expired unreachable objects here. |
 | `maintenance.before-retire` | Ordinary repack has finished loose cleanup and still holds the manifest guard before retiring superseded packs. |
 | `rerere.before-image` | Complete image in the lockfile. The old cache contents and tracking record are visible. |
 | `rerere.before-worktree` | The cached resolution was found and the original conflict file is visible. |
@@ -386,8 +386,12 @@ checked under its own lock against the packed value and observed file
 identity. Every object removed from loose storage has a checked durable
 pack copy. Loose object removal syncs each fanout directory once, after
 the last unlink there, including when an error stops the command. A crash
-before that sync can only bring back a redundant or unreachable name. All
-fanouts are synced before any superseded pack is retired. Prefetch uses the same pack quarantine and expected-ref checks
+before that sync can only bring back a redundant or unreachable name.
+Ordinary repack syncs all fanouts before it retires any superseded pack.
+Cruft repack works in the other order: once its replacement packs and any
+manifest are published, it retires superseded packs and then removes loose
+copies. Either way, the published packs hold every object that is kept.
+Prefetch uses the same pack quarantine and expected-ref checks
 as fetch, with a dedicated ref namespace.
 
 Fast import validates framed input, tree and object kinds, ancestry,
