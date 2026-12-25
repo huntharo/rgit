@@ -33,6 +33,8 @@ const MAX_SELECTED: usize = 32;
 std::thread_local! {
     /// 64-bit words combined while expanding bitmap roots (scaling oracle).
     pub(crate) static BITMAP_WORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Object IDs `encode` had to look up to build its graph.
+    pub(crate) static BITMAP_ID_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Objects decoded by `encode` because no pass had retained their links.
     pub(crate) static BITMAP_ROW_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Exhaust the link cache on small fixtures.
@@ -108,12 +110,31 @@ fn slot(kind: ObjectKind) -> usize {
     }
 }
 
+/// An object and the positions of its children.
+type Row = (ObjectKind, Box<[u32]>);
+
+/// Object IDs are uniform, so eight bytes separate them as well as the whole
+/// ID would. The map still mixes them with its own random keys.
+#[derive(Clone, PartialEq, Eq)]
+struct Key(Oid);
+
+impl std::hash::Hash for Key {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (head, _) = self
+            .0
+            .as_bytes()
+            .split_first_chunk()
+            .unwrap_or((&[0; 8], &[]));
+        state.write_u64(u64::from_ne_bytes(*head));
+    }
+}
+
 // Assign each indexed ID a slot before verification. Workers can then
 // decode and translate links concurrently. Duplicate physical copies still
 // undergo full verification, but publish at most one graph row per ID.
 pub(crate) struct Inventory {
-    ids: HashMap<crate::ObjectId, u32>,
-    rows: Vec<std::sync::OnceLock<(ObjectKind, Box<[u32]>)>>,
+    ids: HashMap<Key, u32>,
+    rows: Vec<std::sync::OnceLock<Row>>,
     links: std::sync::atomic::AtomicUsize,
     limit: usize,
 }
@@ -133,7 +154,7 @@ impl Inventory {
     pub(super) fn new(packs: &super::odb::PackInventory) -> Result<Self, Error> {
         let mut cache = Self::default();
         for &id in packs.values().flat_map(|pack| pack.keys()) {
-            if let std::collections::hash_map::Entry::Vacant(slot) = cache.ids.entry(id.into()) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = cache.ids.entry(Key(id)) {
                 if cache.rows.len() == MAX_OBJECTS {
                     return Err(Error::Limit("bitmap object count"));
                 }
@@ -145,7 +166,7 @@ impl Inventory {
     }
 
     pub(super) fn record(&self, id: Oid, object: &super::odb::Object) -> Option<()> {
-        let row = &self.rows[*self.ids.get(&id.into())? as usize];
+        let row = &self.rows[*self.ids.get(&Key(id))? as usize];
         if row.get().is_some() {
             return Some(());
         }
@@ -153,7 +174,7 @@ impl Inventory {
         let mut links = Vec::with_capacity(children.len());
         for (child, _) in children {
             // A loose target will be resolved by the ordinary checked read.
-            links.push(*self.ids.get(&child.into())?);
+            links.push(*self.ids.get(&Key(child))?);
         }
         // Reserve before publishing. Losing the race, or the budget, returns
         // the reservation so a duplicate copy never displaces another row.
@@ -171,12 +192,42 @@ impl Inventory {
         self.limit
             .saturating_sub(self.links.load(std::sync::atomic::Ordering::Relaxed))
     }
+
+    /// Move every row to its place in `ids` and point its links there too, so
+    /// no later step has to look up an ID. A target outside `ids` becomes
+    /// `u32::MAX`. The ID table is freed before the graph is walked.
+    fn into_graph(self, ids: &[Oid]) -> Vec<Option<Row>> {
+        let Self {
+            ids: slots,
+            mut rows,
+            ..
+        } = self;
+        let mut moved = vec![u32::MAX; rows.len()];
+        let mut graph: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(row, &id)| {
+                #[cfg(test)]
+                BITMAP_ID_LOOKUPS.set(BITMAP_ID_LOOKUPS.get() + 1);
+                let slot = *slots.get(&Key(id))? as usize;
+                moved[slot] = row as u32;
+                rows[slot].take()
+            })
+            .collect();
+        drop((slots, rows));
+        for (_, links) in graph.iter_mut().flatten() {
+            for link in links {
+                *link = moved[*link as usize];
+            }
+        }
+        graph
+    }
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum Known<'a> {
     Reachable(&'a ObjectLinks),
-    Packed(&'a Inventory),
+    /// Consumed, because `encode` renumbers the links in place.
+    Packed(Inventory),
 }
 
 pub(crate) fn encode(
@@ -195,77 +246,62 @@ pub(crate) fn encode(
     let inverse = layout.inverse();
     let mut read = ReadSession::new(db);
     let mut incoming = vec![0u64; count];
-    let mut remap = Vec::new();
-    if let Some(Known::Packed(cache)) = known {
-        remap.resize(cache.rows.len(), u32::MAX);
-        for (row, id) in layout.ids.iter().enumerate() {
-            if let Some(&slot) = cache.ids.get(&(*id).into()) {
-                remap[slot as usize] = row as u32;
-            }
-        }
-    }
     // Rows the inventory could not supply share what is left of its budget.
-    let mut room = match known {
-        Some(Known::Packed(cache)) => cache.room(),
-        _ => link_budget(),
+    let mut room = link_budget();
+    let mut reachable = None;
+    let mut graph = match known {
+        Some(Known::Packed(cache)) => {
+            room = cache.room();
+            cache.into_graph(&layout.ids)
+        }
+        known => {
+            if let Some(Known::Reachable(links)) = known {
+                reachable = Some(links);
+            }
+            std::iter::repeat_with(|| None).take(count).collect()
+        }
     };
-    let mut retained = HashMap::<u32, (ObjectKind, Box<[u32]>)>::new();
     // Count predecessors, then replay one row at a time in topological
     // order. Even MAX_OBJECTS objects of OBJECT_LIMIT bytes fit in u64.
     let mut visit = |read: &mut ReadSession<&ObjectDatabase>,
                      row: usize,
                      emit: &mut dyn FnMut(usize)|
      -> Result<Option<ObjectKind>, crate::Error> {
-        let id = layout.ids[row];
-        if let Some((kind, links)) = retained.get(&(row as u32)) {
+        if let Some((kind, links)) = &graph[row] {
             for &target in links {
+                if target == u32::MAX {
+                    return Ok(None);
+                }
                 emit(target as usize);
             }
             return Ok(Some(*kind));
         }
-        let (kind, children) = match known {
-            Some(Known::Packed(cache))
-                if let Some(&cached) = cache.ids.get(&id.into())
-                    && let Some((kind, links)) = cache.rows[cached as usize].get() =>
-            {
-                for &child in links {
-                    let target = remap[child as usize];
-                    if target == u32::MAX {
-                        return Ok(None);
-                    }
-                    emit(target as usize);
-                }
-                return Ok(Some(*kind));
-            }
-            Some(Known::Reachable(cache)) if let Some(entry) = cache.get(&id) => {
-                (entry.0, entry.1.as_slice())
-            }
-            _ => {
+        let id = layout.ids[row];
+        let loaded;
+        let (kind, children) = match reachable.and_then(|links| links.get(&id)) {
+            Some((kind, children)) => (*kind, children.as_slice()),
+            None => {
                 #[cfg(test)]
                 BITMAP_ROW_LOADS.with(|work| work.set(work.get() + 1));
                 let object = read.read(id)?;
-                let children = crate::transport::object_links(checksum.kind(), &object)
+                loaded = crate::transport::object_links(checksum.kind(), &object)
                     .map_err(|err| crate::Error::Other(Box::new(err)))?;
-                let mut links = Vec::with_capacity(children.len());
-                for (child, _) in &children {
-                    let Ok(target) = layout.ids.binary_search(child) else {
-                        return Ok(None);
-                    };
-                    emit(target);
-                    links.push(target as u32);
-                }
-                if !links.is_empty() && links.len() <= room {
-                    room -= links.len();
-                    retained.insert(row as u32, (object.kind, links.into_boxed_slice()));
-                }
-                return Ok(Some(object.kind));
+                (object.kind, loaded.as_slice())
             }
         };
+        #[cfg(test)]
+        BITMAP_ID_LOOKUPS.set(BITMAP_ID_LOOKUPS.get() + children.len());
+        let mut links = Vec::with_capacity(children.len());
         for (child, _) in children {
-            let Ok(index) = layout.ids.binary_search(child) else {
+            let Ok(target) = layout.ids.binary_search(child) else {
                 return Ok(None);
             };
-            emit(index);
+            emit(target);
+            links.push(target as u32);
+        }
+        if links.len() <= room {
+            room -= links.len();
+            graph[row] = Some((kind, links.into_boxed_slice()));
         }
         Ok(Some(kind))
     };
@@ -1078,23 +1114,11 @@ mod tests {
             let checksum = Oid::Sha1([7; 20]);
             let run = |known| -> Result<_, crate::Error> {
                 BITMAP_ROW_LOADS.set(0);
+                BITMAP_ID_LOOKUPS.set(0);
                 let bytes = encode(&db, checksum, &layout, &[head], false, known)?;
-                Ok((bytes, BITMAP_ROW_LOADS.get()))
+                Ok((bytes, BITMAP_ROW_LOADS.get(), BITMAP_ID_LOOKUPS.get()))
             };
-            // The scan decoded every row, whatever its width.
-            let (expected, loads) = run(Some(Known::Packed(&inventory)))?;
-            assert!(expected.is_some());
-            assert_eq!(loads, 0, "{commits} commits");
-            // With no inventory each object is decoded once, not once per pass.
-            let (bytes, loads) = run(None)?;
-            assert_eq!((bytes, loads), (expected.clone(), layout.ids.len()));
-
-            // An exhausted budget still produces the same bitmap. Only rows
-            // with links are missing, and each pass has to reload them.
-            let linked = |cache: &Inventory| {
-                let rows = cache.rows.iter().filter_map(|row| row.get());
-                rows.filter(|(_, links)| !links.is_empty()).count()
-            };
+            // An exhausted budget keeps only the rows without links.
             let mut bounded = Inventory {
                 limit: 0,
                 ..Default::default()
@@ -1104,12 +1128,37 @@ mod tests {
                 .map(|_| Default::default())
                 .collect();
             let mut read = ReadSession::new(&db);
+            let mut reachable = ObjectLinks::new();
             for &id in &layout.ids {
-                let _ = bounded.record(id, &read.read(id)?);
+                let object = read.read(id)?;
+                let _ = bounded.record(id, &object);
+                let links = crate::transport::object_links(HashKind::Sha1, &object)?;
+                reachable.insert(id, (object.kind, links));
             }
-            assert_eq!((linked(&bounded), bounded.room()), (0, 0));
-            let (bytes, loads) = run(Some(Known::Packed(&bounded)))?;
-            assert_eq!((bytes, loads), (expected, 2 * linked(&inventory)));
+            let widths = |cache: &Inventory| -> Vec<_> {
+                let rows = cache.rows.iter().filter_map(|row| row.get());
+                rows.map(|(_, links)| links.len())
+                    .filter(|&n| n > 0)
+                    .collect()
+            };
+            assert_eq!((widths(&bounded).len(), bounded.room()), (0, 0));
+            let (objects, linked) = (layout.ids.len(), widths(&inventory).len());
+            let links: usize = widths(&inventory).iter().sum();
+
+            // The scan decoded every row, whatever its width, and encoding
+            // finds each object once instead of following links by ID.
+            let (expected, loads, lookups) = run(Some(Known::Packed(inventory)))?;
+            assert!(expected.is_some());
+            assert_eq!((loads, lookups), (0, objects), "{commits} commits");
+            // Without an inventory every object is decoded, and every link
+            // resolved, once rather than once per pass.
+            assert_eq!(run(None)?, (expected.clone(), objects, links));
+            let known = run(Some(Known::Reachable(&reachable)))?;
+            assert_eq!(known, (expected.clone(), 0, links));
+            // Over budget, the bitmap is the same and each pass has to
+            // reload the rows with links.
+            let work = (expected, 2 * linked, objects + 2 * links);
+            assert_eq!(run(Some(Known::Packed(bounded)))?, work);
         }
         Ok(())
     }

@@ -196,7 +196,7 @@ impl Repository {
             options,
             &selected,
             PackStrategy {
-                known_links: Some(bitmap::Known::Packed(&known)),
+                known_links: Some(bitmap::Known::Packed(known)),
                 ..Default::default()
             },
             |_| options.delete,
