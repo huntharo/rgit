@@ -10054,6 +10054,24 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::colored_whitespace_marks_match_git"
+    },
+    "REQ-PARITY-963": {
+      "statement": "Default and minimal text diffs of seeded file pairs mark the same lines as changed as C Git, with and without the indent heuristic, at every tested context width.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_alignment_parity.rs::seeded_pairs_align_like_git"
+    },
+    "REQ-PARITY-964": {
+      "statement": "File shapes that isolate one alignment rule each, including frequent lines, sliding groups and the indent heuristic, produce the same hunks as C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_alignment_parity.rs::distilled_shapes_align_like_git"
+    },
+    "REQ-PARITY-965": {
+      "statement": "Text comparisons that exceed the default search cost limit produce the same hunks as C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_alignment_parity.rs::costly_searches_align_like_git"
     }
   }
 }

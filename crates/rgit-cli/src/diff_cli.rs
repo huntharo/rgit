@@ -833,7 +833,9 @@ impl DiffArgs {
             }
         };
         let rules = crate::external_git::setting(&settings, b"core", None, b"whitespace")
-            .map(|setting| WhitespaceRules::parse(setting.entry.value.as_deref().unwrap_or_default()))
+            .map(|setting| {
+                WhitespaceRules::parse(setting.entry.value.as_deref().unwrap_or_default())
+            })
             .transpose()?
             .unwrap_or_default();
         let moved_ws = match self.color_moved_ws(&settings) {
