@@ -234,7 +234,7 @@ impl crate::store::Repository {
         anchor: &'a Anchor,
         name: &[u8],
     ) -> Result<LockFile<'a>, Error> {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         let (key, default_ms): (&[u8], i32) = match name {
             b"packed-refs" => (b"packedrefstimeout", 1000),
@@ -260,20 +260,68 @@ impl crate::store::Repository {
         } else {
             Duration::from_millis(timeout as u64)
         };
-        let start = Instant::now();
-        let mut delay = Duration::from_millis(1);
-        loop {
-            match LockFile::acquire_at(anchor, name, FsyncComponent::Reference) {
-                Err(error @ Error::Locked(_)) => {
-                    let remaining = limit.saturating_sub(start.elapsed());
-                    if remaining.is_zero() {
-                        return Err(error);
-                    }
-                    std::thread::sleep(delay.min(remaining));
-                    delay = (delay * 2).min(Duration::from_millis(32));
+        retry_on_lock_contention(limit, || {
+            LockFile::acquire_at(anchor, name, FsyncComponent::Reference)
+        })
+    }
+}
+
+/// Windows NTFS error codes returned by exclusive `FILE_CREATE` (`CREATE_NEW`)
+/// when a departing lock holder has marked the lock file for deletion
+/// (`ERROR_DELETE_PENDING` = 303) or is still releasing its deny-delete handle
+/// (`ERROR_SHARING_VIOLATION` = 32). `ERROR_ACCESS_DENIED` (5) is intentionally
+/// excluded so genuine permission failures are never masked as lock contention.
+const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
+const WINDOWS_ERROR_DELETE_PENDING: i32 = 303;
+
+fn is_lock_contention_io_error(error: &std::io::Error, is_windows: bool) -> bool {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        return true;
+    }
+    is_windows
+        && matches!(
+            error.raw_os_error(),
+            Some(WINDOWS_ERROR_DELETE_PENDING | WINDOWS_ERROR_SHARING_VIOLATION)
+        )
+}
+
+fn classify_lock_create_error_for_platform(
+    error: Error,
+    lock_path: impl FnOnce() -> PathBuf,
+    is_windows: bool,
+) -> Error {
+    match error {
+        Error::AlreadyExists(_) => Error::Locked(lock_path()),
+        Error::Io(ref io_error) if is_lock_contention_io_error(io_error, is_windows) => {
+            Error::Locked(lock_path())
+        }
+        other => other,
+    }
+}
+
+fn classify_lock_create_error(error: Error, lock_path: impl FnOnce() -> PathBuf) -> Error {
+    classify_lock_create_error_for_platform(error, lock_path, cfg!(windows))
+}
+
+fn retry_on_lock_contention<T>(
+    limit: std::time::Duration,
+    mut attempt: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(1);
+    loop {
+        match attempt() {
+            Err(error @ Error::Locked(_)) => {
+                let remaining = limit.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return Err(error);
                 }
-                result => return result,
+                std::thread::sleep(delay.min(remaining));
+                delay = (delay * 2).min(Duration::from_millis(32));
             }
+            result => return result,
         }
     }
 }
@@ -413,13 +461,11 @@ impl<'a> LockFile<'a> {
             let created = dir.get().create_lock(&lock).map(LockHandle::Native);
             let file = match created {
                 Ok(file) => file,
-                Err(Error::AlreadyExists(_)) => {
-                    return Err(Error::Locked(display(dir.get(), &lock)));
+                Err(error) => {
+                    return Err(classify_lock_create_error(error, || {
+                        display(dir.get(), &lock)
+                    }));
                 }
-                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(Error::Locked(display(dir.get(), &lock)));
-                }
-                Err(error) => return Err(error),
             };
             let identity = match Identity::of_file(file.file()) {
                 Ok(identity) => identity,
@@ -482,10 +528,9 @@ impl<'a> LockFile<'a> {
         }
         let file = match options.open(&lock_path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(Error::Locked(lock_path));
+            Err(error) => {
+                return Err(classify_lock_create_error(Error::Io(error), || lock_path));
             }
-            Err(error) => return Err(error.into()),
         };
         let identity = Identity::of_file(&file)?;
         let lock = Self {
@@ -2101,5 +2146,95 @@ mod tests {
 
         let absent = error(ObservedTarget::Absent).to_string();
         assert!(absent.contains("no longer has our identity"), "{absent}");
+    }
+
+    /// Windows NTFS `ERROR_DELETE_PENDING` (303) and `ERROR_SHARING_VIOLATION`
+    /// (32) during lock teardown classify as transient lock contention and
+    /// trigger retries under timeout, while `PermissionDenied` (`ERROR_ACCESS_DENIED`)
+    /// is never masked.
+    #[test]
+    fn windows_delete_pending_classifies_as_lock_contention_and_retries() {
+        use std::io;
+        use std::time::Duration;
+
+        let lock_path = || PathBuf::from("packed-refs.lock");
+
+        // Windows ERROR_DELETE_PENDING (303) and ERROR_SHARING_VIOLATION (32) -> Error::Locked.
+        for code in [
+            WINDOWS_ERROR_DELETE_PENDING,
+            WINDOWS_ERROR_SHARING_VIOLATION,
+        ] {
+            let err = classify_lock_create_error_for_platform(
+                Error::Io(io::Error::from_raw_os_error(code)),
+                lock_path,
+                true,
+            );
+            assert!(
+                matches!(err, Error::Locked(ref p) if p == Path::new("packed-refs.lock")),
+                "Windows os error {code} must classify as Error::Locked, got {err:?}"
+            );
+        }
+
+        // Genuine permission errors (PermissionDenied / ERROR_ACCESS_DENIED=5) must NOT be masked.
+        let denied = classify_lock_create_error_for_platform(
+            Error::Io(io::Error::from(io::ErrorKind::PermissionDenied)),
+            lock_path,
+            true,
+        );
+        assert!(
+            matches!(denied, Error::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "PermissionDenied must not be masked as Error::Locked: {denied:?}"
+        );
+        let access_denied = classify_lock_create_error_for_platform(
+            Error::Io(io::Error::from_raw_os_error(5)),
+            lock_path,
+            true,
+        );
+        assert!(
+            matches!(access_denied, Error::Io(_)),
+            "ERROR_ACCESS_DENIED (5) must not be masked as Error::Locked: {access_denied:?}"
+        );
+
+        // Non-Windows platforms only treat AlreadyExists as contention.
+        let non_win = classify_lock_create_error_for_platform(
+            Error::Io(io::Error::from_raw_os_error(WINDOWS_ERROR_DELETE_PENDING)),
+            lock_path,
+            false,
+        );
+        assert!(
+            matches!(non_win, Error::Io(_)),
+            "raw os error 303 on non-Windows must remain Error::Io: {non_win:?}"
+        );
+
+        // Retry loop retries transient Windows ERROR_DELETE_PENDING (303) until lock clears.
+        let mut attempts = 0usize;
+        let outcome = retry_on_lock_contention(Duration::from_millis(200), || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(classify_lock_create_error_for_platform(
+                    Error::Io(io::Error::from_raw_os_error(WINDOWS_ERROR_DELETE_PENDING)),
+                    lock_path,
+                    true,
+                ))
+            } else {
+                Ok("acquired")
+            }
+        });
+        assert_eq!(attempts, 3);
+        assert_eq!(outcome.ok(), Some("acquired"));
+
+        // Retry loop stops immediately on PermissionDenied without sleeping.
+        let mut denied_attempts = 0usize;
+        let denied_outcome: Result<(), Error> =
+            retry_on_lock_contention(Duration::from_millis(200), || {
+                denied_attempts += 1;
+                Err(classify_lock_create_error_for_platform(
+                    Error::Io(io::Error::from(io::ErrorKind::PermissionDenied)),
+                    lock_path,
+                    true,
+                ))
+            });
+        assert_eq!(denied_attempts, 1);
+        assert!(matches!(denied_outcome, Err(Error::Io(_))));
     }
 }

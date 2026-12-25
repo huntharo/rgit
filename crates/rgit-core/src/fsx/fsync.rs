@@ -623,6 +623,7 @@ pub(crate) fn record_dir_sync(component: FsyncComponent, full_barrier: bool) {
     });
 }
 
+#[cfg(unix)]
 #[inline]
 pub(crate) fn record_settle_barrier(full_barrier: bool) {
     crate::store::count_work(|work| {
