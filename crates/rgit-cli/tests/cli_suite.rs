@@ -180,6 +180,7 @@ mod transport_ssh;
 mod transport_submodule_p2_matrix;
 mod transport_submodule_refs_p3_matrix;
 mod tree_plumbing;
+mod virtual_merge_base_mbt;
 
 #[path = "cli_suite/merge_base_unindexed.rs"]
 mod merge_base_unindexed;

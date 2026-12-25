@@ -10336,6 +10336,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/w53_maintenance_push_parity.rs::cli_repack_max_pack_size_and_keep_pack_parity"
+    },
+    "REQ-MERGE-991": {
+      "statement": "Seeded criss-cross, nested depth 1-3, and 3-base DAG merges and merge-tree invocations match black-box C Git trees, index stages, stage blobs, and worktree contents across SHA-1/SHA-256 and files/reftable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/virtual_merge_base_mbt.rs::criss_cross_dag_mbt_matches_c_git_across_formats"
+    },
+    "REQ-MERGE-992": {
+      "statement": "Virtual merge bases match C Git for binary add/add and mod/mod, same-content mode add/add, symlink vs regular type conflicts, D/F conflicts, identical tip short-circuiting, and suppressed inner directory renames.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/virtual_merge_base_mbt.rs::virtual_base_binary_mode_symlink_df_and_dir_rename_match_c_git"
+    },
+    "REQ-MERGE-993": {
+      "statement": "Criss-cross merges keep -X ours/theirs outer-only while propagating whitespace, renormalize, patience, and rename-threshold options and zdiff3 markers through nested virtual bases.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/virtual_merge_base_mbt.rs::virtual_base_strategy_options_and_zdiff3_depth3_match_c_git"
+    },
+    "REQ-MERGE-994": {
+      "statement": "Multi-base merge -s resolve, criss-cross octopus merges, and linear rebases over criss-cross histories resolve cleanly and match C Git without refusing multiple merge bases.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/virtual_merge_base_mbt.rs::resolve_octopus_and_rebase_multiple_merge_bases_match_c_git"
+    },
+    "REQ-MERGE-995": {
+      "statement": "Overlapping rename/rename destinations and rename/add or 2-to-1 rename collisions with edits on both sides produce C Git-compatible stages, nested markers, and readable blobs in merge and merge-tree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/virtual_merge_base_mbt.rs::overlapping_rename_destinations_and_rename_add_edits_match_c_git"
+    },
+    "REQ-MERGE-996": {
+      "statement": "Criss-cross merge, squash merge, and resolve crash cuts under --features failpoints preserve fsck integrity, readable stage-1 virtual blobs, and convergence via --abort or --continue.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/virtual_merge_base_mbt.rs::criss_cross_merge_failpoint_dst_recovers_every_cut"
+    },
+    "REQ-MERGE-997": {
+      "statement": "Criss-cross ort, resolve, and octopus merges detect same-size APFS mapped modifications live and after final unmap and refuse before any object, index, journal, or ref publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/virtual_merge_base_mbt.rs::criss_cross_virtual_merge_apfs_live_and_final_unmap_gate"
+    },
+    "REQ-MERGE-998": {
+      "statement": "Virtual merge-base tree folding, intermediate virtual-blob pruning, identical-tree short-circuiting, and octopus remerge-patch graph walks stay subquadratic and leak zero dead virtual blobs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/virtual_merge_base_scaling.rs::remerge_patch_octopus_avoids_quadratic_dag_walks"
     }
   }
 }

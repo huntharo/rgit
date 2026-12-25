@@ -33,8 +33,17 @@ type Blobs = BTreeMap<Oid, Vec<u8>>;
 pub(super) mod directory;
 #[path = "rebase/history.rs"]
 mod history;
-mod patience;
+pub(super) mod patience;
 pub use history::HistoryEdit;
+
+pub(super) fn patience_merge(
+    inputs: [&[u8]; 3],
+    labels: merge::MergeLabels<'_>,
+    style: merge::ConflictStyle,
+    options: merge::BlobOptions,
+) -> Result<BlobPlan, merge::MergeError> {
+    patience::merge(inputs, labels, style, options)
+}
 const ORIG: &[u8] = b"ORIG_HEAD";
 const MESSAGE: &[u8] = b"MERGE_MSG";
 pub(super) const SQUASH_MSG: &[u8] = b"SQUASH_MSG";
@@ -573,18 +582,7 @@ impl Repository {
         let ours_strategy = settings.strategy == MergeStrategy::Ours;
         if settings.strategy == MergeStrategy::Resolve {
             history.rename_threshold = Some(0);
-            if history.merge_bases.as_ref().map_or_else(
-                || {
-                    self.integration_bases(old.into(), first.into())
-                        .map(|bases| bases.len())
-                },
-                |bases| Ok(bases.len()),
-            )? > 1
-            {
-                return Err(Error::UnsupportedHistory(
-                    "resolve with multiple merge bases",
-                ));
-            }
+            history.resolve_strategy = true;
         }
         history.subtree = settings
             .subtree
@@ -877,20 +875,20 @@ impl Repository {
         } else {
             None
         };
-        let base = if fork.is_some() {
-            fork
+        let (base, multiple_bases) = if fork.is_some() {
+            (fork, false)
         } else if let Some(upstream) = upstream {
             match self
                 .integration_bases(old.into(), upstream.into())?
                 .as_slice()
             {
-                [base] => Some(base.oid()),
-                [] if options.onto.is_some() => None,
+                [base] => (Some(base.oid()), false),
+                [] if options.onto.is_some() => (None, false),
                 [] => return Err(Error::UnsupportedHistory("unrelated integration histories")),
-                _ => return Err(Error::UnsupportedHistory("multiple best merge bases")),
+                _ => (None, true),
             }
         } else {
-            None
+            (None, false)
         };
         let root_replay = options.root && onto.is_none();
         let mut todo = Vec::new();
@@ -906,7 +904,12 @@ impl Repository {
         let comparable_upstream = upstream.filter(|&id| Some(id) != base && Some(old) != base);
         if !up_to_date || options.autosquash || comparable_upstream.is_some() || sequence.is_some()
         {
-            let graph = replay_graph(self, &history.db, old, base)?;
+            let graph = if multiple_bases {
+                let upstream = upstream.ok_or(Error::UnsupportedHistory("missing rebase base"))?;
+                replay_graph_excluding(self, &history.db, old, upstream)?
+            } else {
+                replay_graph(self, &history.db, old, base)?
+            };
             let mut commits: Vec<_> = graph
                 .iter()
                 .filter(|(_, parents)| parents.len() < 2)
@@ -1474,6 +1477,7 @@ struct History<'a> {
     merge_signoff: bool,
     stop_before_commit: bool,
     allow_unrelated: bool,
+    resolve_strategy: bool,
     rename_threshold: Option<u8>,
     subtree: Option<Vec<u8>>,
     _fsync: crate::fsx::FsyncPolicyGuard,
@@ -1879,6 +1883,7 @@ impl<'a> History<'a> {
             merge_bases: None,
             stop_before_commit: false,
             allow_unrelated: false,
+            resolve_strategy: false,
             rename_threshold: None,
             subtree: None,
             _fsync,
@@ -2032,17 +2037,35 @@ impl<'a> History<'a> {
         )
     }
 
+    fn virtual_options(&self, strategy: StrategyOptions) -> super::merge_tree::VirtualOptions {
+        super::merge_tree::VirtualOptions {
+            space: strategy.space,
+            patience: strategy.patience,
+            renormalize: strategy.renormalize,
+            rename_threshold: self.rename_threshold,
+        }
+    }
+
     fn base(
         &self,
         left: Oid,
         right: Oid,
         reader: &mut crate::store::odb::ReadSession<&ObjectDatabase>,
         ours: &TreeSnapshot,
+        theirs: &Tree,
+        strategy: StrategyOptions,
     ) -> Result<(Tree, Vec<u8>, Blobs), Error> {
+        const MAX_RESOLVE_BASES: usize = 64;
         let bases = match &self.merge_bases {
             Some(bases) => bases.clone(),
             None => self.repo.integration_bases(left.into(), right.into())?,
         };
+        if bases.is_empty() && !self.allow_unrelated {
+            return Err(Error::UnsupportedHistory("unrelated integration histories"));
+        }
+        if ours.leaves == *theirs && self.subtree.is_none() && !strategy.renormalize {
+            return Ok((ours.leaves.clone(), b"same tree".to_vec(), Blobs::new()));
+        }
         match bases.as_slice() {
             [base] => Ok((
                 self.local
@@ -2051,10 +2074,63 @@ impl<'a> History<'a> {
                 abbrev(base.oid())?,
                 Blobs::new(),
             )),
-            [] if self.allow_unrelated => Ok((Tree::new(), b"empty tree".to_vec(), Blobs::new())),
-            [] => Err(Error::UnsupportedHistory("unrelated integration histories")),
+            [] => Ok((Tree::new(), b"empty tree".to_vec(), Blobs::new())),
+            _ if self.resolve_strategy => {
+                if bases.len() > MAX_RESOLVE_BASES {
+                    return Err(WorkflowError::Limit("resolve merge bases").into());
+                }
+                let base_trees = bases
+                    .iter()
+                    .map(|id| {
+                        Ok(self
+                            .local
+                            .snapshot_tree(reader, id.oid(), Some(ours))?
+                            .leaves)
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?;
+                let mut paths = BTreeSet::new();
+                for path in ours.leaves.keys().chain(theirs.keys()) {
+                    paths.insert(path.as_slice());
+                }
+                for tree in &base_trees {
+                    for path in tree.keys() {
+                        paths.insert(path.as_slice());
+                    }
+                }
+                let mut base = Tree::new();
+                for path in paths {
+                    let o = ours.leaves.get(path).copied();
+                    let t = theirs.get(path).copied();
+                    let chosen = if o == t {
+                        o
+                    } else {
+                        let our_match = base_trees.iter().any(|tree| tree.get(path).copied() == o);
+                        let their_match =
+                            base_trees.iter().any(|tree| tree.get(path).copied() == t);
+                        match (our_match, their_match) {
+                            (true, false) => o,
+                            (false, true) => t,
+                            (true, true) => match (o, t) {
+                                (None, Some(leaf)) | (Some(leaf), None) => Some(leaf),
+                                (Some(_), Some(_)) | (None, None) => None,
+                            },
+                            (false, false) => {
+                                base_trees.iter().find_map(|tree| tree.get(path).copied())
+                            }
+                        }
+                    };
+                    if let Some(leaf) = chosen {
+                        base.insert(path.to_vec(), leaf);
+                    }
+                }
+                Ok((base, abbrev(bases[0].oid())?, Blobs::new()))
+            }
             _ => {
-                let (tree, label, blobs) = super::merge_tree::virtual_base(self.repo, bases)?;
+                let (tree, label, blobs) = super::merge_tree::virtual_base_with_options(
+                    self.repo,
+                    bases,
+                    self.virtual_options(strategy),
+                )?;
                 Ok((
                     tree,
                     label,
@@ -2196,37 +2272,61 @@ impl<'a> History<'a> {
         let mut merged = IntegrationPlan::clean(ours.clone());
         let mut tips = vec![state.current];
         for &tip in merge_heads {
-            let mut best = None;
-            for &parent in &tips {
-                for base in self.repo.integration_bases(parent.into(), tip.into())? {
-                    let base = base.oid();
-                    match best {
-                        Some(previous) if self.is_ancestor(base, previous)? => {}
-                        Some(previous) if !self.is_ancestor(previous, base)? => {
-                            return Err(Error::UnsupportedHistory(
-                                "multiple best octopus merge bases",
-                            ));
-                        }
-                        _ => best = Some(base),
-                    }
+            let bases = if tips.len() == 1 {
+                self.repo.integration_bases(tips[0].into(), tip.into())?
+            } else {
+                let mut roots = Vec::with_capacity(1 + tips.len());
+                roots.push(tip.into());
+                roots.extend(tips.iter().map(|&id| ObjectId::from(id)));
+                self.repo
+                    .hypothetical_merge_bases(&roots, crate::GraphLimits::default())?
+            };
+            let (base_tree, label, mut virtual_blobs) = match bases.as_slice() {
+                [base] => (
+                    self.local.tree(Some(base.oid()))?,
+                    abbrev(base.oid())?,
+                    Blobs::new(),
+                ),
+                [] if self.allow_unrelated => (Tree::new(), b"empty tree".to_vec(), Blobs::new()),
+                [] => return Err(Error::UnsupportedHistory("unrelated integration histories")),
+                _ => {
+                    let (tree, label, blobs) = super::merge_tree::virtual_base_with_options(
+                        self.repo,
+                        bases,
+                        self.virtual_options(state.strategy),
+                    )?;
+                    (
+                        tree,
+                        label,
+                        blobs
+                            .into_iter()
+                            .map(|(id, data)| (id.oid(), data))
+                            .collect(),
+                    )
                 }
-            }
-            let label = match best {
-                Some(base) => abbrev(base)?,
-                None if self.allow_unrelated => b"empty tree".to_vec(),
-                None => return Err(Error::UnsupportedHistory("unrelated integration histories")),
+            };
+            let combined = CombinedBlobs {
+                primary: &merged.blobs,
+                fallback: &virtual_blobs,
             };
             let mut next = IntegrationPlan::build(
                 self,
-                &self.local.tree(best)?,
+                &base_tree,
                 &merged.worktree,
                 &self.local.tree(Some(tip))?,
                 (&label, theirs_label),
-                Some(&merged.blobs),
+                Some(&combined),
                 state.strategy,
             )?;
             if !next.stages.is_empty() {
                 return Err(Error::OctopusConflict);
+            }
+            if !virtual_blobs.is_empty() {
+                for leaf in next.worktree.values() {
+                    if let Some(data) = virtual_blobs.remove(&leaf.oid) {
+                        next.blobs.save(&self.local.git, leaf.oid, &data)?;
+                    }
+                }
             }
             for id in merged.blobs.ids() {
                 next.blobs
@@ -2551,8 +2651,22 @@ impl<'a> History<'a> {
                         Vec::new(),
                     )
                 };
+                let mut theirs = match theirs {
+                    Some(id) => {
+                        other = self.local.snapshot_tree(&mut reader, id, Some(&current))?;
+                        std::mem::take(&mut other.leaves)
+                    }
+                    None => Tree::new(),
+                };
                 let (base, base_label, mut pending) = if !merge_heads.is_empty() {
-                    self.base(state.current, target, &mut reader, &current)?
+                    self.base(
+                        state.current,
+                        target,
+                        &mut reader,
+                        &current,
+                        &theirs,
+                        state.strategy,
+                    )?
                 } else {
                     let label = if state.kind == HistoryKind::Revert {
                         replay_label(&self.db, HistoryKind::CherryPick, target)?
@@ -2564,13 +2678,6 @@ impl<'a> History<'a> {
                         .concat()
                     };
                     (self.local.tree(base)?, label, Blobs::new())
-                };
-                let mut theirs = match theirs {
-                    Some(id) => {
-                        other = self.local.snapshot_tree(&mut reader, id, Some(&current))?;
-                        std::mem::take(&mut other.leaves)
-                    }
-                    None => Tree::new(),
                 };
                 if state.rebase.fix_whitespace {
                     self.fix_whitespace(target, &base, &mut theirs, &mut pending)?;
@@ -2609,12 +2716,22 @@ impl<'a> History<'a> {
                         plan.blobs.save(&self.local.git, id, &bytes)?;
                     }
                 }
-                // Only a final conflict can reference a virtual base blob.
-                // The final worktree contains side entries or newly merged data.
+                // Persist any virtual blob referenced by the final worktree
+                // or any conflict stage so objects always precede index/tree
+                // names.
                 if !pending.is_empty() {
-                    for base in plan.stages.values().filter_map(|stages| stages.base) {
-                        if let Some(data) = pending.remove(&base.oid) {
-                            plan.blobs.save(&self.local.git, base.oid, &data)?;
+                    for leaf in
+                        plan.worktree
+                            .values()
+                            .copied()
+                            .chain(plan.stages.values().flat_map(|stages| {
+                                [stages.base, stages.ours, stages.theirs]
+                                    .into_iter()
+                                    .flatten()
+                            }))
+                    {
+                        if let Some(data) = pending.remove(&leaf.oid) {
+                            plan.blobs.save(&self.local.git, leaf.oid, &data)?;
                         }
                     }
                 }
@@ -4320,10 +4437,142 @@ impl IntegrationPlan {
         )?;
         // Borrow all three trees on the common path without file renames.
         let labels = [b"HEAD".as_slice(), label];
+        let mut attributes = crate::store::attributes::AttributeCache::default();
+        let normalizer = if strategy.renormalize {
+            let wanted = base
+                .keys()
+                .chain(ours.keys())
+                .chain(theirs.keys())
+                .cloned()
+                .collect();
+            Some(super::switch::Projection::read(
+                &history.local,
+                history.local.workdir()?,
+                ours,
+                ours,
+                &wanted,
+                (&history.db, pending),
+                true,
+            )?)
+        } else {
+            None
+        };
+        let mut aligned_blobs = Blobs::new();
         let mut trees = (!renames.left.is_empty() || !renames.right.is_empty())
             .then(|| [base.clone(), ours.clone(), theirs.clone()]);
         let mut aligned = match &mut trees {
-            Some(trees) => super::merge_tree::align(trees.each_mut(), &renames, labels)?,
+            Some(trees) => super::merge_tree::align(
+                trees.each_mut(),
+                &renames,
+                labels,
+                0,
+                |attr_path, label_paths, fallback, stages| match super::merge_tree::resolve_path(
+                    history.repo,
+                    attr_path,
+                    stages,
+                )? {
+                    EntryPlan::Resolved(Some(leaf)) => Ok(((leaf, leaf), false)),
+                    EntryPlan::Resolved(None) => Ok((fallback, false)),
+                    EntryPlan::Unmerged(_) => Ok((fallback, true)),
+                    EntryPlan::MergeBlob { mode, .. } => {
+                        let (attrs, _) =
+                            attributes.query(&history.repo.inner, attr_path, false, |name| {
+                                Ok(ours
+                                    .get(name)
+                                    .filter(|leaf| matches!(leaf.mode, 0o100644 | 0o100755))
+                                    .map(|leaf| blob(&mut reader, leaf.oid))
+                                    .transpose()?)
+                            })?;
+                        let driver = history.repo.merge_driver(&attrs)?;
+                        let [old, ours_bytes, theirs_bytes] =
+                            [stages.base, stages.ours, stages.theirs].map(|leaf| {
+                                leaf.map(|leaf| {
+                                    if let Some(bytes) = aligned_blobs.get(&leaf.oid) {
+                                        Ok(bytes.clone())
+                                    } else if let Some(bytes) = pending
+                                        .map(|blobs| blobs.load(leaf.oid))
+                                        .transpose()?
+                                        .flatten()
+                                    {
+                                        Ok(bytes)
+                                    } else {
+                                        blob(&mut reader, leaf.oid)
+                                    }
+                                })
+                                .transpose()
+                            });
+                        let (mut old, mut ours_bytes, mut theirs_bytes) = (
+                            old?.unwrap_or_default(),
+                            ours_bytes?.unwrap_or_default(),
+                            theirs_bytes?.unwrap_or_default(),
+                        );
+                        if let Some(projection) = &normalizer {
+                            let rule = projection.for_path(attr_path)?;
+                            if rule.filter.as_ref().is_some_and(|filter| {
+                                *filter != crate::store::attributes::Attribute::Unspecified
+                            }) {
+                                return Err(Error::UnsupportedCapability(
+                                    "renormalize through a filter driver",
+                                ));
+                            }
+                            for bytes in [&mut old, &mut ours_bytes, &mut theirs_bytes] {
+                                let checked_out = rule.builtin.checkout(std::mem::take(bytes))?;
+                                let decoded = rule.builtin.encoding.decode(checked_out)?;
+                                *bytes = rule.builtin.clean(decoded, false, false)?.0;
+                            }
+                        }
+                        let [ours_label, ancestor, theirs_label] =
+                            super::merge_tree::collision_labels(label_paths, labels, base_label);
+                        let merge_labels = merge::MergeLabels {
+                            ours: &ours_label,
+                            base: &ancestor,
+                            theirs: &theirs_label,
+                        };
+                        let mut options = strategy.blob_options();
+                        options.marker_width = 8;
+                        let result = driver.apply(options, &ours_bytes, &theirs_bytes, |options| {
+                            if strategy.patience {
+                                patience::merge(
+                                    [&old, &ours_bytes, &theirs_bytes],
+                                    merge_labels,
+                                    style,
+                                    options,
+                                )
+                            } else {
+                                merge::merge_blob_styled_with_options(
+                                    &old,
+                                    &ours_bytes,
+                                    &theirs_bytes,
+                                    merge_labels,
+                                    style,
+                                    options,
+                                )
+                            }
+                        });
+                        match result
+                            .map_err(|_| WorkflowError::Limit("three-way line merge work"))?
+                        {
+                            BlobPlan::Clean(data) => {
+                                let oid =
+                                    hash_object(history.local.hash(), ObjectKind::Blob, &data)?
+                                        .oid();
+                                aligned_blobs.insert(oid, data);
+                                let leaf = Leaf { oid, mode };
+                                Ok(((leaf, leaf), false))
+                            }
+                            BlobPlan::Conflict(data) => {
+                                let oid =
+                                    hash_object(history.local.hash(), ObjectKind::Blob, &data)?
+                                        .oid();
+                                aligned_blobs.insert(oid, data);
+                                let leaf = Leaf { oid, mode };
+                                Ok(((leaf, leaf), true))
+                            }
+                            BlobPlan::BinaryConflict => Ok((fallback, true)),
+                        }
+                    }
+                },
+            )?,
             None => super::merge_tree::Alignment::default(),
         };
         let [base, ours, theirs] = trees
@@ -4341,21 +4590,6 @@ impl IntegrationPlan {
             .chain(ours.keys())
             .chain(theirs.keys())
             .collect();
-        let mut attributes = crate::store::attributes::AttributeCache::default();
-        let normalizer = if strategy.renormalize {
-            let wanted = paths.iter().map(|path| (*path).clone()).collect();
-            Some(super::switch::Projection::read(
-                &history.local,
-                history.local.workdir()?,
-                ours,
-                ours,
-                &wanted,
-                (&history.db, pending),
-                true,
-            )?)
-        } else {
-            None
-        };
         for path in &paths {
             let stages = Stages {
                 base: base.get(*path).copied(),
@@ -4368,8 +4602,22 @@ impl IntegrationPlan {
             let result = match super::merge_tree::resolve_path(history.repo, path, stages)? {
                 EntryPlan::Resolved(leaf) => leaf,
                 EntryPlan::Unmerged(_) => {
-                    plan.stages.insert((*path).clone(), stages);
-                    stages.ours.or(stages.theirs)
+                    if let (Some(a), Some(b)) = (stages.ours, stages.theirs)
+                        && a.mode == 0o120000
+                        && b.mode == 0o120000
+                    {
+                        match strategy.favor {
+                            merge::Favor::Ours => Some(a),
+                            merge::Favor::Theirs => Some(b),
+                            merge::Favor::None | merge::Favor::Union => {
+                                plan.stages.insert((*path).clone(), stages);
+                                Some(a)
+                            }
+                        }
+                    } else {
+                        plan.stages.insert((*path).clone(), stages);
+                        stages.ours.or(stages.theirs)
+                    }
                 }
                 EntryPlan::MergeBlob { mode, .. } => {
                     let (attrs, _) =
@@ -4381,16 +4629,20 @@ impl IntegrationPlan {
                                 .transpose()?)
                         })?;
                     let driver = history.repo.merge_driver(&attrs)?;
+                    let base_leaf = super::merge_tree::regular_base(stages);
                     let [base, ours, theirs] =
-                        [stages.base, stages.ours, stages.theirs].map(|leaf| {
+                        [base_leaf, stages.ours, stages.theirs].map(|leaf| {
                             leaf.map(|leaf| {
-                                match pending
+                                if let Some(bytes) = aligned_blobs.get(&leaf.oid) {
+                                    Ok(bytes.clone())
+                                } else if let Some(bytes) = pending
                                     .map(|blobs| blobs.load(leaf.oid))
                                     .transpose()?
                                     .flatten()
                                 {
-                                    Some(bytes) => Ok(bytes),
-                                    None => blob(&mut reader, leaf.oid),
+                                    Ok(bytes)
+                                } else {
+                                    blob(&mut reader, leaf.oid)
                                 }
                             })
                             .transpose()
@@ -4422,6 +4674,15 @@ impl IntegrationPlan {
                         base: &ancestor,
                         theirs: &theirs_label,
                     };
+                    let driver = if base_leaf.is_none()
+                        && [&ours, &theirs]
+                            .iter()
+                            .any(|data| data.iter().take(8000).copied().any(merge::binary_byte))
+                    {
+                        super::merge_tree::MergeDriver::Binary
+                    } else {
+                        driver
+                    };
                     let result = driver.apply(strategy.blob_options(), &ours, &theirs, |options| {
                         if strategy.patience {
                             patience::merge([&base, &ours, &theirs], labels, style, options)
@@ -4434,7 +4695,12 @@ impl IntegrationPlan {
                     let bytes = match result
                         .map_err(|_| WorkflowError::Limit("three-way line merge work"))?
                     {
-                        BlobPlan::Clean(data) => Some(data),
+                        BlobPlan::Clean(data) => {
+                            if aligned.force_conflict.contains(*path) {
+                                plan.stages.insert((*path).clone(), stages);
+                            }
+                            Some(data)
+                        }
                         BlobPlan::Conflict(data) => {
                             plan.stages.insert((*path).clone(), stages);
                             Some(data)
@@ -4455,6 +4721,22 @@ impl IntegrationPlan {
             };
             if let Some(leaf) = result {
                 plan.worktree.insert((*path).clone(), leaf);
+            }
+        }
+        if !aligned_blobs.is_empty() {
+            for leaf in plan
+                .worktree
+                .values()
+                .copied()
+                .chain(plan.stages.values().flat_map(|stages| {
+                    [stages.base, stages.ours, stages.theirs]
+                        .into_iter()
+                        .flatten()
+                }))
+            {
+                if let Some(data) = aligned_blobs.remove(&leaf.oid) {
+                    plan.blobs.save(&history.local.git, leaf.oid, &data)?;
+                }
             }
         }
         for movement in renames.moves {
@@ -4566,6 +4848,59 @@ impl IntegrationPlan {
         }
         encode_index_with_trees(hash, input.version, &entries, known_trees)
     }
+}
+
+struct CombinedBlobs<'a> {
+    primary: &'a Images,
+    fallback: &'a Blobs,
+}
+
+impl BlobSource for CombinedBlobs<'_> {
+    fn contains_key(&self, oid: &Oid) -> bool {
+        self.primary.contains(*oid) || self.fallback.contains_key(oid)
+    }
+
+    fn load(&self, oid: Oid) -> Result<Option<Vec<u8>>, Error> {
+        if let Some(bytes) = self.primary.load(oid)? {
+            return Ok(Some(bytes));
+        }
+        Ok(self.fallback.get(&oid).cloned())
+    }
+}
+
+/// Parent-first traversal of `upstream..tip` when multiple best common
+/// ancestors exist between `tip` and `upstream`.
+fn replay_graph_excluding(
+    repo: &Repository,
+    db: &ObjectDatabase,
+    tip: Oid,
+    upstream: Oid,
+) -> Result<Vec<(Oid, Vec<Oid>)>, Error> {
+    const MAX_COMMITS: usize = 10_000;
+    let excluded = crate::rev_list::QueryWalk::new(repo, crate::GraphLimits::default())?
+        .reachable([upstream.into()])?;
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![(tip, None)];
+    let mut result = Vec::new();
+    while let Some((id, parents)) = pending.pop() {
+        if let Some(parents) = parents {
+            result.push((id, parents));
+            continue;
+        }
+        if excluded.contains(&ObjectId::from(id)) || !seen.insert(id) {
+            continue;
+        }
+        if seen.len() > MAX_COMMITS {
+            return Err(WorkflowError::Limit("replay commits").into());
+        }
+        let object = read_commit(db, id)?;
+        let parents = headers(&object.data, b"parent ")
+            .map(|p| parse_oid(id.kind(), p))
+            .collect::<Result<Vec<_>, _>>()?;
+        pending.push((id, Some(parents.clone())));
+        pending.extend(parents.into_iter().rev().map(|parent| (parent, None)));
+    }
+    Ok(result)
 }
 
 fn path_or_descendant_exists(paths: &BTreeSet<&[u8]>, candidate: &[u8], work: &mut usize) -> bool {
