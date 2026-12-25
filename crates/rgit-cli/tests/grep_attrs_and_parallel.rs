@@ -229,6 +229,10 @@ fn random_searches_match_git_across_sources() -> Result {
                 if random.below(5) == 0 {
                     text.pop();
                 }
+                // Git for Windows never reports an empty last line.
+                while cfg!(windows) && (text == "\n" || text.ends_with("\n\n")) {
+                    text.pop();
+                }
                 if random.below(12) == 0 {
                     text = text.replace('\n', "\r\n");
                 }
@@ -248,7 +252,7 @@ fn random_searches_match_git_across_sources() -> Result {
             for (flag, share) in [("-i", 3), ("-w", 3), ("-v", 7), ("-I", 9)] {
                 // Git leaves the extent of a regex match to the platform
                 // library, and macOS can miss a longest match with `{1,3}`.
-                let portable = flag != "-w" || kind == "-F" || cfg!(target_os = "linux");
+                let portable = flag != "-w" || kind == "-F" || !cfg!(target_os = "macos");
                 if random.below(share) == 0 && portable {
                     args.push(flag.into());
                 }

@@ -769,9 +769,11 @@ retained lines separately for each file, so repository size does not exhaust
 the budget. Other regex searches and patch context matching keep a fixed work
 budget for the whole operation.
 Grep counts lines present in the file. Some C Git regex searches can also
-report a zero-length match after the final newline. In text containing NUL
-bytes, dot and negated classes match a NUL in rgit. C Git's result depends
-on the platform regex library, and glibc does not match one. With `-w`, rgit
+report a zero-length match after the final newline. Git for Windows omits an
+empty last line from matches and context; rgit reports it on every platform.
+In text containing NUL bytes, dot and negated classes match a NUL in rgit.
+C Git's result depends on the platform regex library, and glibc does not
+match one. With `-w`, rgit
 always tests the longest match from each start. C Git also leaves that to the
 platform library, and on macOS it can miss a longest match of a group with a
 bounded repetition such as `(.){1,3}`.
