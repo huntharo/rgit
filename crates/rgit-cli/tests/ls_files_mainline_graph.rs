@@ -57,7 +57,9 @@ fn git(root: &Path, args: &[&str]) -> Result<Output> {
 }
 
 fn rgit(root: &Path, args: &[&str]) -> Result<Output> {
-    Ok(rgit_command(root).args(args).output()?)
+    let mut cmd = rgit_command(root);
+    cmd.args(args);
+    crate::support::run_rgit_or_spawn(&mut cmd, &[])
 }
 
 fn text(output: &Output) -> String {

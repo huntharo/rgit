@@ -122,13 +122,14 @@ jobs:
           retention-days: 7
 
   # Stable, version-independent checkpoint covering both MIR verification and
-  # every mutation shard. `always()` is required so a failed upstream job
-  # reaches this job and cannot turn a required check into a skip.
+  # every mutation shard. `always()` ensures a failed or skipped upstream job
+  # reaches this job, while `!cancelled()` avoids blocking superseded PR runs
+  # on the concurrency lock.
   anneal-result:
     name: Anneal
     runs-on: ubuntu-latest
     needs: [verify, mutations]
-    if: always()
+    if: always() && !cancelled()
     timeout-minutes: 5
     steps:
       - name: Require kernel MIR verification and every mutation shard

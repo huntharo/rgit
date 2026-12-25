@@ -8,7 +8,7 @@ use crate::support;
 use std::{
     fs,
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
 };
 
 use support::{Result, git, git_command};
@@ -46,10 +46,13 @@ fn repository(hash: &str, backend: &str) -> Result<Option<TempDir>> {
             return Err(format!("init {hash}/{backend}: {out:?}").into());
         }
     }
-    git(root.path(), &["config", "user.name", "Test"])?;
-    git(
-        root.path(),
-        &["config", "user.email", "test@example.invalid"],
+    use std::io::Write;
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(root.path().join(".git/config"))?;
+    writeln!(
+        config,
+        "[user]\n\tname = Test\n\temail = test@example.invalid\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false"
     )?;
     Ok(Some(root))
 }
@@ -60,13 +63,12 @@ fn pair(
     backend: &str,
     build: impl Fn(&Path) -> Result,
 ) -> Result<Option<(TempDir, TempDir)>> {
-    let (Some(expected), Some(actual)) = (repository(hash, backend)?, repository(hash, backend)?)
-    else {
+    let Some(expected) = repository(hash, backend)? else {
         return Ok(None);
     };
     build(expected.path())?;
-    build(actual.path())?;
-    assert_eq!(rev(expected.path(), "HEAD")?, rev(actual.path(), "HEAD")?);
+    let actual = tempfile::tempdir()?;
+    support::copy_dir_all(expected.path(), actual.path())?;
     Ok(Some((expected, actual)))
 }
 
@@ -89,7 +91,8 @@ fn rgit(root: &Path) -> Command {
 }
 
 fn run(mut command: Command, args: &[&str]) -> Result<Output> {
-    Ok(command.args(args).stdin(Stdio::null()).output()?)
+    command.args(args);
+    support::run_rgit_or_spawn(&mut command, &[])
 }
 
 fn write(root: &Path, path: &str, data: &[u8]) -> Result {
@@ -103,7 +106,19 @@ fn write(root: &Path, path: &str, data: &[u8]) -> Result {
 fn commit(root: &Path, path: &str, data: &[u8], msg: &str) -> Result {
     write(root, path, data)?;
     git(root, &["add", path])?;
-    git(root, &["commit", "-q", "-m", msg])?;
+    git(
+        root,
+        &[
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+            "commit",
+            "-q",
+            "-m",
+            msg,
+        ],
+    )?;
     Ok(())
 }
 
@@ -115,7 +130,16 @@ fn commit_at(root: &Path, path: &str, data: &[u8], msg: &str, tick: u32) -> Resu
     let out = git_command(root)
         .env("GIT_AUTHOR_DATE", &date)
         .env("GIT_COMMITTER_DATE", &date)
-        .args(["commit", "-q", "-m", msg])
+        .args([
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+            "commit",
+            "-q",
+            "-m",
+            msg,
+        ])
         .output()?;
     assert!(out.status.success(), "{out:?}");
     Ok(())
@@ -409,7 +433,9 @@ fn squash_merge_stages_without_merge_head_and_commit_consumes_squash_msg() -> Re
                     }
                 }
                 // Without -m the editor template is SQUASH_MSG; the editor keeps it.
-                let oracle = run(git_command(e), &["-c", "core.editor=true", "commit", "-q"])?;
+                let mut oracle_cmd = git_command(e);
+                oracle_cmd.env("GIT_EDITOR", "true");
+                let oracle = run(oracle_cmd, &["-c", "core.editor=true", "commit", "-q"])?;
                 assert!(oracle.status.success(), "{context}: {oracle:?}");
                 let result = run(rgit(a), &["commit", "-q"])?;
                 assert!(result.status.success(), "{context}: {result:?}");
@@ -735,18 +761,7 @@ fn native_apfs_squash_detects_live_and_final_unmapped_changes() {
 fn same(expected: &Path, actual: &Path, args: &[&str], input: Option<&[u8]>) -> Result {
     let execute = |mut command: Command| -> Result<Output> {
         command.args(args);
-        let Some(input) = input else {
-            return Ok(command.stdin(Stdio::null()).output()?);
-        };
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            std::io::Write::write_all(&mut stdin, input)?;
-        }
-        Ok(child.wait_with_output()?)
+        support::run_rgit_or_spawn(&mut command, input.unwrap_or(&[]))
     };
     let oracle = execute(git_command(expected))?;
     let result = execute(rgit(actual))?;

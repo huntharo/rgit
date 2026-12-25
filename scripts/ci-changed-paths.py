@@ -1,15 +1,47 @@
 #!/usr/bin/env python3
-"""Decide whether an expensive CI gate must run for the current event.
+"""Decide whether an expensive CI gate must run and what platform scopes it needs.
 
 Pull request runs check out GitHub's synthetic merge commit, whose first parent
 is the base branch tip the PR was merged against. The PR's effective change set
-is therefore exactly `git diff HEAD^1 HEAD`. Any unexpected history shape and
-any Git failure fail safe: the gate runs in full.
+is therefore exactly `git diff HEAD^1 HEAD`. Verified fast-forward `push` runs
+on `main` compare `before..after` from `$GITHUB_EVENT_PATH`. Any unexpected
+history shape and any Git failure fail safe: every gate runs in full.
 
 Gates:
-  rust-tests  Skip only when every changed path is documentation (`docs/**` or
-              a top-level `*.md`). No Rust test reads those files. Only pull
-              requests are classified; every other event runs the tests.
+  rust-tests  Compute per-platform scopes (`linux_scope`, `macos_scope`,
+              `windows_scope`) plus `extra_cli_modules`, `macos_shards`,
+              `macos_shard_count`, `windows_shards`, and `windows_shard_count`:
+              - `schedule`, `workflow_dispatch`, `ci:full` PR label, unknown
+                events, or unverifiable diffs run `full` on all three platforms
+                (Linux 1 lane, macOS 2 shards, Windows 4 balanced shards);
+              - docs-only pull requests (`docs/**` or top-level `*.md`) skip all
+                three platforms (`run=false`, all scopes `skip`);
+              - shared build/CI/fsx-core changes (`Cargo.toml`, `Cargo.lock`,
+                `rust-toolchain*`, `.cargo/**`, `.github/workflows/ci.yml`,
+                `scripts/ci-changed-paths.py`, `scripts/run-ci-shard.py`,
+                `crates/rgit-core/src/fsx/mod.rs`,
+                `crates/rgit-core/src/fsx/portable.rs`) run `full` on all three
+                platforms;
+              - ordinary portable PRs and verified fast-forward portable `main`
+                pushes use Linux as the full workhorse (`linux_scope=full`) and
+                run focused 1-lane native suites on macOS (`macos_scope=native`)
+                and Windows (`windows_scope=native`), including any directly
+                edited `cli_suite` modules;
+              - macOS-native changes (`crates/rgit-fs-macos/**`,
+                `crates/rgit-core/src/fsx/unix.rs`,
+                `crates/rgit-core/src/fsmonitor.rs`) escalate `macos_scope=full`
+                (2 shards); PRs confined to `crates/rgit-fs-macos/**` (and/or
+                macOS-only tests) run `linux_scope=targeted` and skip Windows;
+              - Windows-native changes (`crates/rgit-fs-win/**`,
+                `crates/rgit-core/src/fsx/windows.rs`,
+                `crates/rgit-core/src/fsmonitor.rs`) escalate
+                `windows_scope=full` (4 balanced shards); PRs confined to
+                `crates/rgit-fs-win/**` run `linux_scope=targeted` and skip
+                macOS;
+              - PRs confined to standalone `crates/rgit-cli/tests/<mod>.rs`
+                files (not `cli_suite.rs` or shared support harnesses) narrow
+                Linux to `targeted` (lib/bins/doc + `core_suite` + edited CLI
+                modules) while keeping `native` macOS/Windows (+ edited modules).
   anneal      Classify pull requests:
               - full: a change to Anneal infrastructure (`formal/anneal/**`,
                 `.cargo/**`, the workflow, the workspace manifest or lockfile,
@@ -25,9 +57,8 @@ Gates:
                 tests or an unverified kernel module).
               All other events, including pushes to main, run in full.
 
-Writes `run=true|false` to `$GITHUB_OUTPUT` (and, for `anneal`,
-`mutation_sources=` with comma-separated kernel sources, empty for a full
-sweep), and explains the decision in `$GITHUB_STEP_SUMMARY`.
+Writes gate outputs to `$GITHUB_OUTPUT` and explains the decision in
+`$GITHUB_STEP_SUMMARY`.
 """
 
 import argparse
@@ -58,9 +89,71 @@ ANNEAL_FILES = (
 # The crate root defines the shared error and buffer helpers every module uses.
 KERNEL_ROOT = "src/lib.rs"
 
+FULL_PLATFORM_PREFIXES = (
+    ".cargo/",
+)
+FULL_PLATFORM_FILES = (
+    ".github/workflows/ci.yml",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "scripts/ci-changed-paths.py",
+    "scripts/run-ci-shard.py",
+    "crates/rgit-core/src/fsx/mod.rs",
+    "crates/rgit-core/src/fsx/portable.rs",
+)
+MACOS_FULL_PREFIXES = (
+    "crates/rgit-fs-macos/",
+)
+MACOS_FULL_FILES = (
+    "crates/rgit-core/src/fsx/unix.rs",
+    "crates/rgit-core/src/fsmonitor.rs",
+)
+WINDOWS_FULL_PREFIXES = (
+    "crates/rgit-fs-win/",
+)
+WINDOWS_FULL_FILES = (
+    "crates/rgit-core/src/fsx/windows.rs",
+    "crates/rgit-core/src/fsmonitor.rs",
+)
+CLI_TESTS_PREFIX = "crates/rgit-cli/tests/"
+CLI_SUPPORT_ROOTS = {
+    "cli_suite",
+    "fs_hardening_support",
+    "lifecycle_support",
+    "support",
+    "wave6_support",
+}
+ZERO_SHA = "0" * 40
+
 
 def is_docs_only(path):
     return path.startswith("docs/") or ("/" not in path and path.endswith(".md"))
+
+
+def cli_test_module_for_path(path):
+    """Return the top-level `cli_suite` module name for a standalone test file, or None."""
+    if not path.startswith(CLI_TESTS_PREFIX) or not path.endswith(".rs"):
+        return None
+    rel = path.removeprefix(CLI_TESTS_PREFIX)
+    parts = Path(rel).parts
+    if not parts:
+        return None
+    # `tests/cli_suite/<mod>.rs` declares `mod <mod>;` in `cli_suite.rs`.
+    if parts[0] == "cli_suite" and len(parts) == 2:
+        mod = Path(parts[1]).stem
+        return None if mod in CLI_SUPPORT_ROOTS else mod
+    # Top-level `tests/<mod>.rs` or `tests/<mod>/...`.
+    mod = Path(parts[0]).stem
+    if mod in CLI_SUPPORT_ROOTS:
+        return None
+    return mod
+
+
+def is_macos_only_test_path(path):
+    mod = cli_test_module_for_path(path)
+    return bool(mod and (mod.startswith("apfs_") or mod.startswith("cow_")))
 
 
 class Kernel:
@@ -106,6 +199,121 @@ class Kernel:
         return closure
 
 
+def full_rust_plan(reason):
+    return {
+        "run": True,
+        "linux_scope": "full",
+        "macos_scope": "full",
+        "windows_scope": "full",
+        "extra_cli_modules": [],
+        "reason": reason,
+    }
+
+
+def decide_rust_tests(paths, event="pull_request", full_requested=False, existing_modules=None):
+    """Return the per-platform plan dict for `rust-tests`."""
+    if full_requested:
+        return full_rust_plan("`ci:full` requested full cross-platform test matrices")
+    if event not in {"pull_request", "push"}:
+        return full_rust_plan(f"`{event or 'local'}` events always run full cross-platform matrices")
+    if not paths:
+        return full_rust_plan("no changed paths were reported, so all platforms run in full")
+
+    code = [path for path in paths if not is_docs_only(path)]
+    if not code:
+        if event == "pull_request":
+            return {
+                "run": False,
+                "linux_scope": "skip",
+                "macos_scope": "skip",
+                "windows_scope": "skip",
+                "extra_cli_modules": [],
+                "reason": f"all {len(paths)} changed paths are documentation (`docs/**` or top-level `*.md`)",
+            }
+        return {
+            "run": True,
+            "linux_scope": "full",
+            "macos_scope": "native",
+            "windows_scope": "native",
+            "extra_cli_modules": [],
+            "reason": "documentation push to main runs full Linux and native macOS/Windows gates",
+        }
+
+    full_triggers = [
+        path for path in code
+        if path in FULL_PLATFORM_FILES or path.startswith(FULL_PLATFORM_PREFIXES)
+    ]
+    if full_triggers:
+        return full_rust_plan(f"`{full_triggers[0]}` changes shared build, CI, or fsx core inputs")
+
+    macos_triggered = any(
+        path in MACOS_FULL_FILES or path.startswith(MACOS_FULL_PREFIXES)
+        for path in code
+    )
+    windows_triggered = any(
+        path in WINDOWS_FULL_FILES or path.startswith(WINDOWS_FULL_PREFIXES)
+        for path in code
+    )
+
+    edited_cli_modules = sorted({
+        mod for path in code
+        if (mod := cli_test_module_for_path(path)) is not None
+        and (existing_modules is None or mod in existing_modules)
+    })
+
+    # Pull-request-only narrowing for platform-exclusive FFI crates and standalone CLI tests.
+    if event == "pull_request":
+        if all(path.startswith(MACOS_FULL_PREFIXES) or is_macos_only_test_path(path) for path in code):
+            return {
+                "run": True,
+                "linux_scope": "targeted",
+                "macos_scope": "full",
+                "windows_scope": "skip",
+                "extra_cli_modules": edited_cli_modules,
+                "reason": "changes are confined to macOS/APFS code; running full macOS (2 shards), targeted Linux, and skipping Windows",
+            }
+        if all(path.startswith(WINDOWS_FULL_PREFIXES) for path in code):
+            return {
+                "run": True,
+                "linux_scope": "targeted",
+                "macos_scope": "skip",
+                "windows_scope": "full",
+                "extra_cli_modules": [],
+                "reason": "changes are confined to `crates/rgit-fs-win/`; running full Windows (4 shards), targeted Linux, and skipping macOS",
+            }
+        all_standalone_cli_tests = all(cli_test_module_for_path(path) is not None for path in code)
+        if all_standalone_cli_tests and edited_cli_modules:
+            # Verify no edited standalone test file was deleted without being in existing_modules.
+            expected_mods = {cli_test_module_for_path(path) for path in code}
+            if existing_modules is None or expected_mods <= set(existing_modules):
+                return {
+                    "run": True,
+                    "linux_scope": "targeted",
+                    "macos_scope": "native",
+                    "windows_scope": "native",
+                    "extra_cli_modules": edited_cli_modules,
+                    "reason": (
+                        f"changes are confined to standalone CLI test module(s) "
+                        f"{', '.join(f'`{m}`' for m in edited_cli_modules)}; running targeted Linux "
+                        "and native macOS/Windows suites"
+                    ),
+                }
+
+    macos_scope = "full" if macos_triggered else "native"
+    windows_scope = "full" if windows_triggered else "native"
+    return {
+        "run": True,
+        "linux_scope": "full",
+        "macos_scope": macos_scope,
+        "windows_scope": windows_scope,
+        "extra_cli_modules": edited_cli_modules,
+        "reason": (
+            f"{len(code)} of {len(paths)} changed paths are code; "
+            f"linux=full, macos={macos_scope}, windows={windows_scope}"
+        ),
+    }
+
+
 def decide(gate, paths, kernel=None):
     """Return (run, reason, mutation_sources) for a list of changed paths.
 
@@ -114,10 +322,8 @@ def decide(gate, paths, kernel=None):
     if not paths:
         return True, "no changed paths were reported, so the gate runs in full", []
     if gate == "rust-tests":
-        code = [path for path in paths if not is_docs_only(path)]
-        if code:
-            return True, f"{len(code)} of {len(paths)} changed paths are not documentation", []
-        return False, f"all {len(paths)} changed paths are documentation (`docs/**` or top-level `*.md`)", []
+        plan = decide_rust_tests(paths, event="pull_request")
+        return plan["run"], plan["reason"], []
     kernel = kernel or Kernel.load()
     full = [path for path in paths if path in ANNEAL_FILES or path.startswith(ANNEAL_PREFIXES)]
     if full:
@@ -164,18 +370,90 @@ def pull_request_paths():
     return diff_paths("HEAD^1")
 
 
+def load_event_payload():
+    event_path = os.environ.get("GITHUB_EVENT_PATH", "").strip()
+    if not event_path:
+        return {}
+    try:
+        return json.loads(Path(event_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def has_full_label(payload):
+    override = os.environ.get("CI_FULL_LABEL", "").strip().lower()
+    if override in {"1", "true", "yes"}:
+        return True
+    labels = payload.get("pull_request", {}).get("labels", [])
+    if not isinstance(labels, list):
+        return False
+    return any(isinstance(item, dict) and item.get("name") == "ci:full" for item in labels)
+
+
+def push_paths(payload):
+    before = str(payload.get("before", "")).strip()
+    after = str(payload.get("after", "")).strip()
+    if not before or before == ZERO_SHA or not after or after == ZERO_SHA:
+        raise ValueError("missing push before/after commit SHAs")
+    head = git("rev-parse", "HEAD").decode("ascii").strip()
+    if head != after:
+        raise ValueError(f"HEAD {head} does not match push after {after}")
+    git("merge-base", "--is-ancestor", before, "HEAD")
+    return diff_paths(before)
+
+
+def declared_cli_modules(root=ROOT):
+    suite = root / "crates" / "rgit-cli" / "tests" / "cli_suite.rs"
+    if not suite.is_file():
+        return None
+    return set(re.findall(r"^mod (\w+);$", suite.read_text(encoding="utf-8"), re.MULTILINE))
+
+
 def classify(gate):
     event = os.environ.get("GITHUB_EVENT_NAME", "")
+    if gate == "rust-tests":
+        payload = load_event_payload()
+        if has_full_label(payload):
+            plan = full_rust_plan("PR has `ci:full` label")
+            return True, plan["reason"], [], [], plan
+        if event == "pull_request":
+            collect = pull_request_paths
+        elif event == "push":
+            collect = lambda: push_paths(payload)
+        else:
+            plan = full_rust_plan(f"`{event or 'local'}` events always run full cross-platform matrices")
+            return True, plan["reason"], [], [], plan
+        try:
+            paths = collect()
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            plan = full_rust_plan(f"changed paths could not be determined ({error}), so all platforms run in full")
+            return True, plan["reason"], [], [], plan
+        plan = decide_rust_tests(
+            paths,
+            event=event,
+            full_requested=False,
+            existing_modules=declared_cli_modules(),
+        )
+        return plan["run"], plan["reason"], paths, [], plan
+
     if event == "pull_request":
         collect = pull_request_paths
     else:
-        return True, f"`{event or 'local'}` events always run the full gate", [], []
+        return True, f"`{event or 'local'}` events always run the full gate", [], [], None
     try:
         paths = collect()
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        return True, f"changed paths could not be determined ({error}), so the gate runs in full", [], []
+        return True, f"changed paths could not be determined ({error}), so the gate runs in full", [], [], None
     run, reason, sources = decide(gate, paths)
-    return run, reason, paths, sources
+    return run, reason, paths, sources, None
+
+
+def shards_for_scope(scope, full_count):
+    if scope == "full":
+        return list(range(1, full_count + 1))
+    if scope == "native":
+        return [1]
+    return []
 
 
 def append(variable, text):
@@ -187,6 +465,7 @@ def append(variable, text):
 
 def self_test():
     kernel = Kernel.load()
+    existing_cli = declared_cli_modules()
     full, skip = (True, []), (False, [])
     cases = [
         ("rust-tests", [], full),
@@ -248,21 +527,90 @@ def self_test():
             if (run, sources) != expected:
                 failures += 1
                 print(f"FAIL {gate} {paths}: expected {expected}, got {(run, sources)}", file=sys.stderr)
-    for gate in ("rust-tests", "anneal"):
-        for event in ("push", "schedule", "workflow_dispatch", ""):
-            os.environ["GITHUB_EVENT_NAME"] = event
-            run, _, _, sources = classify(gate)
+
+    # Platform scoping matrix for rust-tests.
+    rust_scope_cases = [
+        # Portable PR: full Linux, 1-lane native macOS & Windows.
+        ("pull_request", False, ["crates/rgit-core/src/blame.rs"], ("full", "native", "native", [])),
+        # Portable verified push to main: same scoped cross-platform plan.
+        ("push", False, ["crates/rgit-core/src/blame.rs", "crates/rgit-cli/tests/diff.rs"],
+         ("full", "native", "native", ["diff"])),
+        # Docs-only PR skips everything; docs-only main push still keeps gates green.
+        ("pull_request", False, ["docs/ci.md", "README.md"], ("skip", "skip", "skip", [])),
+        ("push", False, ["docs/ci.md"], ("full", "native", "native", [])),
+        # ci:full, schedule, workflow_dispatch run full everywhere.
+        ("pull_request", True, ["crates/rgit-core/src/blame.rs"], ("full", "full", "full", [])),
+        ("schedule", False, ["crates/rgit-core/src/blame.rs"], ("full", "full", "full", [])),
+        ("workflow_dispatch", False, ["docs/ci.md"], ("full", "full", "full", [])),
+        # Shared build/CI/fsx-core changes run full everywhere.
+        ("pull_request", False, ["Cargo.lock"], ("full", "full", "full", [])),
+        ("pull_request", False, [".github/workflows/ci.yml"], ("full", "full", "full", [])),
+        ("pull_request", False, ["scripts/run-ci-shard.py"], ("full", "full", "full", [])),
+        ("pull_request", False, ["crates/rgit-core/src/fsx/mod.rs"], ("full", "full", "full", [])),
+        # macOS-only FFI crate or APFS test PR runs full macOS, targeted Linux, skips Windows.
+        ("pull_request", False, ["crates/rgit-fs-macos/src/clone.rs", "docs/ci.md"],
+         ("targeted", "full", "skip", [])),
+        ("pull_request", False, ["crates/rgit-cli/tests/apfs_generation_cache.rs"],
+         ("targeted", "full", "skip", ["apfs_generation_cache"])),
+        # Mixed macOS + core change escalates macOS to full, keeps Linux full & Windows native.
+        ("pull_request", False, ["crates/rgit-fs-macos/src/clone.rs", "crates/rgit-core/src/diff.rs"],
+         ("full", "full", "native", [])),
+        # unix fsx escalates macOS to full.
+        ("pull_request", False, ["crates/rgit-core/src/fsx/unix.rs"], ("full", "full", "native", [])),
+        # Windows-only FFI crate PR runs full Windows, targeted Linux, skips macOS.
+        ("pull_request", False, ["crates/rgit-fs-win/src/reparse.rs"], ("targeted", "skip", "full", [])),
+        # windows fsx escalates Windows to full.
+        ("pull_request", False, ["crates/rgit-core/src/fsx/windows.rs"], ("full", "native", "full", [])),
+        # fsmonitor touches both macOS and Windows.
+        ("pull_request", False, ["crates/rgit-core/src/fsmonitor.rs"], ("full", "full", "full", [])),
+        # Standalone CLI test-only PR narrows Linux to targeted + edited module.
+        ("pull_request", False, ["crates/rgit-cli/tests/diff.rs", "crates/rgit-cli/tests/cli_suite/pack_transfer_perf.rs"],
+         ("targeted", "native", "native", ["diff", "pack_transfer_perf"])),
+        # Editing shared CLI test harness or cli_suite.rs runs full Linux.
+        ("pull_request", False, ["crates/rgit-cli/tests/support/mod.rs"], ("full", "native", "native", [])),
+        ("pull_request", False, ["crates/rgit-cli/tests/cli_suite.rs"], ("full", "native", "native", [])),
+        # Deleting/renaming a non-existent CLI test module falls back to full Linux.
+        ("pull_request", False, ["crates/rgit-cli/tests/deleted_module_does_not_exist.rs"],
+         ("full", "native", "native", [])),
+    ]
+    for event, full_req, paths, expected in rust_scope_cases:
+        plan = decide_rust_tests(paths, event=event, full_requested=full_req, existing_modules=existing_cli)
+        actual = (plan["linux_scope"], plan["macos_scope"], plan["windows_scope"], plan["extra_cli_modules"])
+        if actual != expected:
+            failures += 1
+            print(f"FAIL rust-scope {event} full={full_req} {paths}: expected {expected}, got {actual}", file=sys.stderr)
+
+    for event in ("schedule", "workflow_dispatch", ""):
+        os.environ["GITHUB_EVENT_NAME"] = event
+        for gate in ("rust-tests", "anneal"):
+            run, _, _, sources, plan = classify(gate)
             if (run, sources) != full:
                 failures += 1
                 print(f"FAIL {gate} `{event}` event: expected a full run", file=sys.stderr)
-            cases.append((gate, event, full))
+            if gate == "rust-tests" and (plan["linux_scope"], plan["macos_scope"], plan["windows_scope"]) != ("full", "full", "full"):
+                failures += 1
+                print(f"FAIL rust-tests `{event}` event: expected full on all platforms, got {plan}", file=sys.stderr)
+    os.environ["GITHUB_EVENT_NAME"] = "push"
+    run, _, _, sources, _ = classify("anneal")
+    if (run, sources) != full:
+        failures += 1
+        print("FAIL anneal `push` event: expected a full run", file=sys.stderr)
+
+    # Shard lists match scopes.
+    assert shards_for_scope("skip", 2) == []
+    assert shards_for_scope("native", 2) == [1]
+    assert shards_for_scope("full", 2) == [1, 2]
+    assert shards_for_scope("native", 4) == [1]
+    assert shards_for_scope("full", 4) == [1, 2, 3, 4]
+
     # Every mutation source must be a verified source, or scoping would drop it.
     if not kernel.mutation_sources <= kernel.sources:
         failures += 1
         print("FAIL check_mutations.py mutates an unverified source", file=sys.stderr)
     if failures:
         return 1
-    print(f"ci-changed-paths self-test: {len(cases) + len(fallback_cases)} cases passed")
+    total_cases = len(cases) + len(fallback_cases) + len(rust_scope_cases) + 7
+    print(f"ci-changed-paths self-test: {total_cases} cases passed")
     return 0
 
 
@@ -275,7 +623,7 @@ def main():
         return self_test()
     if not args.gate:
         parser.error("a gate is required unless --self-test is given")
-    run, reason, paths, sources = classify(args.gate)
+    run, reason, paths, sources, plan = classify(args.gate)
     verdict = ("runs scoped" if sources else "runs") if run else "skipped"
     print(f"{args.gate}: {verdict}; {reason}")
     for path in paths[:50]:
@@ -283,6 +631,17 @@ def main():
     output = f"run={'true' if run else 'false'}\n"
     if args.gate == "anneal":
         output += f"mutation_sources={','.join(sources)}\n"
+    elif plan is not None:
+        mac_shards = shards_for_scope(plan["macos_scope"], 2)
+        win_shards = shards_for_scope(plan["windows_scope"], 4)
+        output += f"linux_scope={plan['linux_scope']}\n"
+        output += f"macos_scope={plan['macos_scope']}\n"
+        output += f"windows_scope={plan['windows_scope']}\n"
+        output += f"extra_cli_modules={','.join(plan['extra_cli_modules'])}\n"
+        output += f"macos_shards={json.dumps(mac_shards)}\n"
+        output += f"macos_shard_count={len(mac_shards)}\n"
+        output += f"windows_shards={json.dumps(win_shards)}\n"
+        output += f"windows_shard_count={len(win_shards)}\n"
     append("GITHUB_OUTPUT", output)
     append("GITHUB_STEP_SUMMARY", f"### `{args.gate}` gate {verdict}\n\n{reason[0].upper()}{reason[1:]}.\n\n")
     return 0

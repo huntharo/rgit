@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  # Daily scheduled run exercises the full cross-platform matrices on `main`.
+  schedule:
+    - cron: '23 9 * * *'
   workflow_dispatch:
 
 permissions:
@@ -121,7 +125,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Failpoints must stay inert in optimized builds even with the feature on.
       - run: cargo test --release -p rgit-core --features failpoints --lib --locked release_build_ignores_failpoint_environment
-  # The Linux matrix starts immediately for the fastest test feedback.
+  # Linux is the primary workhorse and starts immediately for the fastest test feedback.
   test:
     name: Test (${{ matrix.os }}, Rust ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
@@ -138,58 +142,41 @@ jobs:
       - name: Classify changed paths
         id: paths
         run: python3 scripts/ci-changed-paths.py rust-tests
-      - if: steps.paths.outputs.run == 'true'
+      - if: steps.paths.outputs.linux_scope != 'skip'
         run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component clippy
-      - if: steps.paths.outputs.run == 'true'
+      - if: steps.paths.outputs.linux_scope != 'skip'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: rust-${{ matrix.rust }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - if: steps.paths.outputs.run == 'true'
+      - if: steps.paths.outputs.linux_scope != 'skip'
         run: git --version
-      - if: steps.paths.outputs.run == 'true'
+      - if: steps.paths.outputs.linux_scope == 'full'
         run: cargo +${{ matrix.rust }} test --workspace --locked --no-fail-fast -- --nocapture
         env:
           GIT_CONFIG_NOSYSTEM: "1"
           GIT_CONFIG_GLOBAL: ${{ runner.temp }}/rgit-empty-global-config
-  # macOS (10x) and Windows (2x) runners start only after policy, formatting,
-  # Clippy (which compiles every test target) and the dependency audit pass, so
-  # those failures never spend cross-platform runner minutes. Docs-only PRs
-  # skip both cross-platform suites via the `paths` classifier; the `Test`
-  # checkpoint job below gates all platforms behind one stable status check.
-  test-cross:
-    name: Test (${{ matrix.os }}, Rust ${{ matrix.rust }})
-    needs: [paths, policy, style]
-    if: needs.paths.outputs.run == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest]
-        rust: ["1.100.1"]
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: rust-${{ matrix.rust }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: git --version
-      - run: cargo +${{ matrix.rust }} test --workspace --locked --no-fail-fast -- --nocapture
+      - if: steps.paths.outputs.linux_scope == 'targeted'
+        run: >
+          python3 scripts/run-ci-shard.py --scope targeted --platform linux
+          --extra-modules "${{ steps.paths.outputs.extra_cli_modules }}"
         env:
           GIT_CONFIG_NOSYSTEM: "1"
           GIT_CONFIG_GLOBAL: ${{ runner.temp }}/rgit-empty-global-config
-      - name: Check macOS FFI lint rules
-        run: cargo +${{ matrix.rust }} clippy -p rgit-fs-macos --all-targets --locked -- -D warnings
 
   paths:
     name: Classify test paths
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.paths.outputs.run || 'true' }}
+      linux_scope: ${{ steps.paths.outputs.linux_scope || 'full' }}
+      macos_scope: ${{ steps.paths.outputs.macos_scope || 'full' }}
+      windows_scope: ${{ steps.paths.outputs.windows_scope || 'full' }}
+      extra_cli_modules: ${{ steps.paths.outputs.extra_cli_modules || '' }}
+      macos_shards: ${{ steps.paths.outputs.macos_shards || '[1, 2]' }}
+      macos_shard_count: ${{ steps.paths.outputs.macos_shard_count || '2' }}
+      windows_shards: ${{ steps.paths.outputs.windows_shards || '[1, 2, 3, 4]' }}
+      windows_shard_count: ${{ steps.paths.outputs.windows_shard_count || '4' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -198,15 +185,52 @@ jobs:
       - id: paths
         run: python3 scripts/ci-changed-paths.py rust-tests
 
-  test-windows-shard:
-    name: Windows tests (${{ matrix.shard }}/4)
+  # macOS and Windows runners start only after policy, formatting, Clippy (which
+  # compiles every test target), and the dependency audit pass. Ordinary portable
+  # PRs and verified portable `main` pushes run a single focused native lane per
+  # platform; platform-native changes, `ci:full`, `workflow_dispatch`, and the
+  # daily schedule run the full sharded matrices (2 macOS shards, 4 Windows shards).
+  test-macos-shard:
+    name: macOS tests (${{ needs.paths.outputs.macos_scope }} ${{ matrix.shard }}/${{ needs.paths.outputs.macos_shard_count }})
     needs: [paths, policy, style]
-    if: needs.paths.outputs.run == 'true'
+    if: needs.paths.outputs.macos_scope != 'skip'
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.paths.outputs.macos_shards) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: rust-1.100.1
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+      - run: git --version
+      - run: >
+          python3 scripts/run-ci-shard.py
+          --scope "${{ needs.paths.outputs.macos_scope }}"
+          --platform macos
+          --shard "${{ matrix.shard }}/${{ needs.paths.outputs.macos_shard_count }}"
+          --extra-modules "${{ needs.paths.outputs.extra_cli_modules }}"
+        env:
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/rgit-empty-global-config
+      - name: Check macOS FFI lint rules
+        if: matrix.shard == 1
+        run: cargo +1.100.1 clippy -p rgit-fs-macos --all-targets --locked -- -D warnings
+
+  test-windows-shard:
+    name: Windows tests (${{ needs.paths.outputs.windows_scope }} ${{ matrix.shard }}/${{ needs.paths.outputs.windows_shard_count }})
+    needs: [paths, policy, style]
+    if: needs.paths.outputs.windows_scope != 'skip'
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: ${{ fromJSON(needs.paths.outputs.windows_shards) }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -218,7 +242,12 @@ jobs:
           key: rust-1.100.1
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       - run: git --version
-      - run: python scripts/run-ci-shard.py --shard ${{ matrix.shard }}/4
+      - run: >
+          python scripts/run-ci-shard.py
+          --scope "${{ needs.paths.outputs.windows_scope }}"
+          --platform windows
+          --shard "${{ matrix.shard }}/${{ needs.paths.outputs.windows_shard_count }}"
+          --extra-modules "${{ needs.paths.outputs.extra_cli_modules }}"
         env:
           GIT_CONFIG_NOSYSTEM: "1"
           GIT_CONFIG_GLOBAL: ${{ runner.temp }}/rgit-empty-global-config
@@ -227,24 +256,27 @@ jobs:
         run: cargo +1.100.1 clippy -p rgit-fs-win --all-targets --locked -- -D warnings
 
   # Stable, version- and platform-independent checkpoint required by branch
-  # protection. `always()` is required so a failed upstream job reaches this
-  # job and cannot turn the required check into a skip (branch protection
-  # treats a skipped required check as satisfied).
+  # protection. `always()` ensures a failed or skipped upstream job reaches
+  # this job and cannot turn the required check into a skip, while
+  # `!cancelled()` prevents a superseded PR run from queueing this job and
+  # blocking the replacement run on the concurrency lock.
   test-result:
     name: Test
     runs-on: ubuntu-latest
-    needs: [paths, policy, style, test, test-cross, test-windows-shard]
-    if: always()
+    needs: [paths, policy, style, test, test-macos-shard, test-windows-shard]
+    if: always() && !cancelled()
     timeout-minutes: 5
     steps:
       - name: Require policy, style, and every platform test suite
         env:
           PATHS_RESULT: ${{ needs.paths.result }}
-          RUN_TESTS: ${{ needs.paths.outputs.run }}
+          LINUX_SCOPE: ${{ needs.paths.outputs.linux_scope }}
+          MACOS_SCOPE: ${{ needs.paths.outputs.macos_scope }}
+          WINDOWS_SCOPE: ${{ needs.paths.outputs.windows_scope }}
           POLICY_RESULT: ${{ needs.policy.result }}
           STYLE_RESULT: ${{ needs.style.result }}
           LINUX_RESULT: ${{ needs.test.result }}
-          MACOS_RESULT: ${{ needs.test-cross.result }}
+          MACOS_RESULT: ${{ needs.test-macos-shard.result }}
           WINDOWS_RESULT: ${{ needs.test-windows-shard.result }}
         run: |
           set -euo pipefail
@@ -265,14 +297,17 @@ jobs:
             fi
           }
 
-          require_cross_platform() {
-            if [[ "$PATHS_RESULT" == "success" && "$RUN_TESTS" == "false" && "$2" == "skipped" ]]; then
-              say "- SKIP \`$1\` (docs-only PR)"
-            elif [[ "$PATHS_RESULT" == "success" && "$2" == "success" ]]; then
-              say "- PASS \`$1\` ($2)"
+          require_scoped_platform() {
+            local label="$1"
+            local scope="$2"
+            local result="$3"
+            if [[ "$PATHS_RESULT" == "success" && "$scope" == "skip" && "$result" == "skipped" ]]; then
+              say "- SKIP \`$label\` (scope=$scope)"
+            elif [[ "$PATHS_RESULT" == "success" && "$result" == "success" ]]; then
+              say "- PASS \`$label\` (scope=$scope, result=$result)"
             else
-              say "- FAIL \`$1\` (paths=$PATHS_RESULT, run=$RUN_TESTS, result=$2)"
-              echo "::error::$1 did not succeed (paths=$PATHS_RESULT, run=$RUN_TESTS, result=$2)."
+              say "- FAIL \`$label\` (paths=$PATHS_RESULT, scope=$scope, result=$result)"
+              echo "::error::$label did not succeed (paths=$PATHS_RESULT, scope=$scope, result=$result)."
               status=1
             fi
           }
@@ -280,7 +315,7 @@ jobs:
           say "### CI test checkpoint"
           require "Workspace policy and LOC" "$POLICY_RESULT"
           require "Format and Clippy" "$STYLE_RESULT"
-          require "Linux tests" "$LINUX_RESULT"
-          require_cross_platform "macOS tests" "$MACOS_RESULT"
-          require_cross_platform "Windows tests" "$WINDOWS_RESULT"
+          require "Linux tests (scope=${LINUX_SCOPE:-unknown})" "$LINUX_RESULT"
+          require_scoped_platform "macOS tests" "$MACOS_SCOPE" "$MACOS_RESULT"
+          require_scoped_platform "Windows tests" "$WINDOWS_SCOPE" "$WINDOWS_RESULT"
           exit "$status"

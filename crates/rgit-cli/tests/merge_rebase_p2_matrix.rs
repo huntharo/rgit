@@ -28,19 +28,23 @@ impl Repo {
         let mut cmd = Command::new(tool);
         isolate(&mut cmd, self.home.path());
         identity(&mut cmd, 1700000000);
-        let answers = self.home.path().join("answers");
-        fs::write(&answers, input)?;
         cmd.current_dir(self.root())
             .args(args)
             .env("GIT_COMMITTER_DATE", format!("{clock} +0000"))
             .env("RGIT_EXEC_TRACE", self.home.path().join("exec-trace"))
             .env("GIT_EDITOR", ":")
             .env("GIT_SEQUENCE_EDITOR", ":")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .stdin(fs::File::open(answers)?)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let out = finish(cmd.spawn()?, DEADLINE)?;
+            .env_remove("GIT_CONFIG_PARAMETERS");
+        let out = if crate::support::can_run_in_process(&cmd) {
+            crate::support::in_process(&cmd, input)?
+        } else {
+            let answers = self.home.path().join("answers");
+            fs::write(&answers, input)?;
+            cmd.stdin(fs::File::open(answers)?)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            finish(cmd.spawn()?, DEADLINE)?
+        };
         assert_eq!(
             out.status.code(),
             Some(code),

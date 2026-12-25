@@ -9,9 +9,10 @@ Branch protection on `main` requires these stable, version- and
 platform-independent checkpoint job names so Rust toolchain bumps, runner OS
 upgrades, and shard changes never break required status checks. Never skip a
 whole workflow with `paths`/`paths-ignore`: a required check that never reports
-blocks the PR. Gate aggregate checkpoint jobs with `if: always()` and inspect
-each upstream job's `result` so a failed or cancelled dependency cannot turn a
-required check into a skip.
+blocks the PR. Gate aggregate checkpoint jobs with `if: always() && !cancelled()` and inspect
+each upstream job's `result` so a failed dependency cannot turn a required
+check into a skip while superseded PR runs release their concurrency lock
+immediately without queueing a dead checkpoint job.
 
 - `Format and Clippy`
 - `Test` (aggregates `Workspace policy and LOC`, `Format and Clippy`, Linux, macOS, and all Windows test shards)
@@ -27,20 +28,55 @@ and are never cancelled or replaced.
 
 ## Ordering and path gates
 
-- The Linux test matrix starts immediately. macOS (10x billing multiplier on
-  private repositories) and Windows (2x) start only after `Workspace policy
-  and LOC` and `Format and Clippy` pass. Clippy compiles every test target, so
-  format, lint, compile, dependency-audit and notice failures never start
-  those runners. If either gate fails, the cross-platform checks stay pending
-  until a fixed commit passes.
+- Linux is the primary workhorse and starts immediately. macOS and Windows
+  start only after `Workspace policy and LOC` and `Format and Clippy` pass.
+  Clippy compiles every test target, so format, lint, compile, dependency-audit
+  and notice failures never start cross-platform runners.
 - `scripts/ci-changed-paths.py` classifies pull requests against the base
-  parent of GitHub's merge commit. It fails safe: any other event, history
-  shape or Git error runs the full gate.
-  - `rust-tests`: Linux skips toolchain setup and `cargo test` inside the job,
-    while macOS and Windows skip their runners via `paths`, only when every
-    changed path is under `docs/` or is a top-level `*.md` file. The `Test`
-    checkpoint accepts skipped macOS/Windows jobs only when `paths` succeeded
-    with `run=false`. No Rust test reads those files.
+  parent of GitHub's merge commit and verified fast-forward pushes to `main`
+  against `before..after`. It fails safe: `schedule`, `workflow_dispatch`,
+  `ci:full` PR labels, any unexpected history shape, or any Git error runs
+  every platform in full.
+  - `rust-tests` emits per-platform scopes (`linux_scope`, `macos_scope`,
+    `windows_scope`) plus dynamic shard lists (`macos_shards`, `windows_shards`)
+    and `extra_cli_modules`:
+    - **docs-only PRs** (`docs/**` or top-level `*.md`): skip all three test
+      platforms (`scope=skip`). The `Test` checkpoint accepts skipped macOS or
+      Windows jobs only when `paths` succeeded with `scope=skip`.
+    - **ordinary portable PRs and verified fast-forward portable `main`
+      pushes**: Linux runs the full workspace suite (`linux_scope=full`); macOS
+      and Windows each run one focused native lane (`scope=native`) via
+      `scripts/run-ci-shard.py`:
+      - macOS native lane: `--lib --bins --doc`, `core_suite`, Darwin/APFS/COW/
+        mmap/hardening/lock/fsmonitor/smoke `cli_suite` tests (plus every test
+        matching APFS/unmap/mapped/COW tokens so PWR-174 gates are always
+        included automatically, plus any directly edited `cli_suite` modules),
+        and `rgit-fs-macos` FFI Clippy.
+      - Windows native lane: `--lib --bins --doc`, non-perf `core_suite` (all
+        NTFS/lock/hardening/reftable/lifecycle tests, omitting the pure `*_perf`
+        modules), Windows/NTFS/CRLF/symlink/hardening/lock/fsmonitor/trust/smoke
+        `cli_suite` tests (plus any directly edited `cli_suite` modules), and
+        `rgit-fs-win` FFI Clippy.
+    - **platform-native changes**: `crates/rgit-fs-macos/**`,
+      `crates/rgit-core/src/fsx/unix.rs`, and `crates/rgit-core/src/fsmonitor.rs`
+      escalate macOS to `full` (2 shards); `crates/rgit-fs-win/**`,
+      `crates/rgit-core/src/fsx/windows.rs`, and
+      `crates/rgit-core/src/fsmonitor.rs` escalate Windows to `full` (4 balanced
+      shards). PRs confined exclusively to `crates/rgit-fs-macos/**` (or
+      APFS/COW tests) skip Windows and run targeted Linux; PRs confined to
+      `crates/rgit-fs-win/**` skip macOS and run targeted Linux.
+    - **standalone CLI test-only PRs**: PRs confined to standalone
+      `crates/rgit-cli/tests/<mod>.rs` files (not `cli_suite.rs` or shared test
+      harnesses) run `linux_scope=targeted` (`--lib --bins --doc`, `core_suite`,
+      and the edited `cli_suite` modules) plus `native` macOS/Windows.
+    - **full cross-platform matrices**: shared build/CI/fsx-core changes
+      (`Cargo.toml`, `Cargo.lock`, `rust-toolchain*`, `.cargo/**`,
+      `.github/workflows/ci.yml`, `scripts/ci-changed-paths.py`,
+      `scripts/run-ci-shard.py`, `crates/rgit-core/src/fsx/mod.rs`,
+      `crates/rgit-core/src/fsx/portable.rs`), applying the `ci:full` PR label
+      (which triggers a `labeled` pull-request run), `workflow_dispatch`, and
+      the daily scheduled run (09:23 UTC) run full Linux, 2-shard full macOS,
+      and 4-shard balanced full Windows.
   - `anneal`: `Verify kernel MIR (Profile v2)` classifies pull requests only.
     - full (every root, all mutants): `formal/anneal/`, `.cargo/`,
       `.github/workflows/anneal.yml`, the workspace `Cargo.toml` or
@@ -55,7 +91,8 @@ and are never cancelled or replaced.
     - skipped: nothing above changed, including kernel tests and unverified
       kernel modules.
     Every push to `main`, the nightly schedule (07:17 UTC) and manual runs verify in full.
-- The `Workspace policy and LOC` job runs the classifier self-test.
+- The `Workspace policy and LOC` job runs both the path-classifier and
+  shard-runner self-tests.
 
 ## Test binaries
 

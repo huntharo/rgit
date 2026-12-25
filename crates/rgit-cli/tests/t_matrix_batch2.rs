@@ -54,11 +54,18 @@ fn command(tool: Tool, root: &Path) -> Command {
 }
 
 fn run(tool: Tool, root: &Path, args: &[&str]) -> Result<Output> {
-    Ok(command(tool, root).args(args).output()?)
+    let mut cmd = command(tool, root);
+    cmd.args(args);
+    support::run_rgit_or_spawn(&mut cmd, &[])
 }
 
 fn run_input(tool: Tool, root: &Path, args: &[&str], input: &[u8]) -> Result<Output> {
-    pipe(command(tool, root).args(args), input)
+    let mut cmd = command(tool, root);
+    cmd.args(args);
+    if support::can_run_in_process(&cmd) {
+        return support::in_process(&cmd, input);
+    }
+    pipe(&mut cmd, input)
 }
 
 fn pipe(command: &mut Command, input: &[u8]) -> Result<Output> {

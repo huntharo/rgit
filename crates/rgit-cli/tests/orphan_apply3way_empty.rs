@@ -52,7 +52,9 @@ fn command(tool: Tool, dir: &Path) -> Command {
 }
 
 fn run(tool: Tool, dir: &Path, args: &[&str]) -> Result<Output> {
-    Ok(command(tool, dir).args(args).output()?)
+    let mut cmd = command(tool, dir);
+    cmd.args(args);
+    support::run_rgit_or_spawn(&mut cmd, &[])
 }
 
 fn ok(tool: Tool, dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
