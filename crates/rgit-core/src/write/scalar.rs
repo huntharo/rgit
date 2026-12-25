@@ -1,9 +1,10 @@
-//! Native Scalar enlistment management following ADR-0003 and ADR-0007.
+//! Native Scalar enlistment management following ADR-0003, ADR-0004, and ADR-0007.
 //!
 //! All repository and global config updates publish through lock-then-rename
-//! with compare-and-swap under the lock. Enlistment deletion fails closed on
-//! current-working-directory containment or symlink traversal, and no external
-//! schedulers or hooks are ever invoked.
+//! with compare-and-swap under the lock. Enlistment deletion uses handle-anchored
+//! [`crate::fsx::Anchor`] traversal, fails closed on current-working-directory
+//! containment, symlinks (including trailing-slash symlinks), or non-enlistment
+//! targets, and never invokes external schedulers or hooks.
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -13,6 +14,7 @@ use std::{
 
 use crate::{
     Error, Repository,
+    fsx::{Anchor, Kind, Root},
     store::{
         config::Config,
         config_stack::{self, Scope},
@@ -28,7 +30,8 @@ use super::{
 
 const SCALAR_REPO_KEY: &[u8] = b"scalar.repo";
 const MAINTENANCE_REPO_KEY: &[u8] = b"maintenance.repo";
-const CONFIG_LIMIT: usize = 8 * 1024 * 1024;
+const MAX_DELETE_ENTRIES: usize = 8 * 1024 * 1024;
+const MAX_DELETE_DEPTH: usize = 256;
 
 /// Recommended monorepo settings applied by `scalar clone`, `register`,
 /// `reconfigure`, and `run config`.
@@ -75,7 +78,7 @@ pub struct EnlistmentPaths {
     pub worktree_root: PathBuf,
 }
 
-/// Summary returned by [`reconfigure_all`].
+/// Summary returned by [`reconfigure_all`] / [`reconfigure_all_with_admission`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReconfigureAllReport {
     pub reconfigured: Vec<PathBuf>,
@@ -97,17 +100,95 @@ pub fn global_config_path(directory: &Path) -> Result<PathBuf, Error> {
     Ok(config_stack::write_path(directory, Scope::Global)?)
 }
 
-fn canonicalize_path(path: &Path) -> Result<PathBuf, std::io::Error> {
+/// Strip Windows verbatim prefixes (`\\?\UNC\server\share` -> `\\server\share`,
+/// `\\?\C:\...` -> `C:\...`) without corrupting UNC network paths.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_windows_verbatim(path: &str) -> PathBuf {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(local) = path.strip_prefix(r"\\?\") {
+        PathBuf::from(local)
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+/// Canonicalize `path` and normalize Windows verbatim prefixes cleanly.
+pub fn canonicalize_path(path: &Path) -> Result<PathBuf, std::io::Error> {
     let canon = fs::canonicalize(path)?;
     #[cfg(windows)]
     {
-        if let Some(s) = canon.to_str()
-            && let Some(stripped) = s.strip_prefix(r"\\?\")
-        {
-            return Ok(PathBuf::from(stripped));
+        if let Some(s) = canon.to_str() {
+            return Ok(strip_windows_verbatim(s));
         }
     }
     Ok(canon)
+}
+
+/// Strip trailing path separators (preserving filesystem roots) so leaf
+/// `lstat` checks never follow a trailing-slash symlink on POSIX.
+fn strip_trailing_separators(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        let trimmed = trim_trailing_bytes(bytes, |b| b == b'/');
+        if trimmed.is_empty() && bytes.starts_with(b"/") {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(std::ffi::OsStr::from_bytes(trimmed))
+        }
+    }
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            path.to_path_buf()
+        } else if trimmed.len() == 2 && trimmed.ends_with(':') {
+            // Preserve drive root `C:\`.
+            PathBuf::from(format!("{trimmed}\\"))
+        } else {
+            PathBuf::from(trimmed)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn trim_trailing_bytes(mut bytes: &[u8], pred: impl Fn(u8) -> bool) -> &[u8] {
+    while let Some(&last) = bytes.last() {
+        if pred(last) {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Return true only when `parent` is a genuine Scalar enlistment wrapper around
+/// `src`: it has no `.git` of its own and contains no entries other than `src`
+/// and optional `.scalarDiagnostics`.
+fn is_verified_enlistment_wrapper(parent: &Path) -> bool {
+    if parent.join(".git").exists() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    let mut saw_src = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name = entry.file_name();
+        if name == "src" {
+            saw_src = true;
+        } else if name != ".scalarDiagnostics" {
+            return false;
+        }
+    }
+    saw_src
 }
 
 /// Resolve an enlistment target directory to its outer enlistment root and Git
@@ -116,13 +197,14 @@ pub fn resolve_enlistment(target: &Path) -> Result<EnlistmentPaths, Error> {
     if target.as_os_str().is_empty() {
         return Err(Error::InvalidPath(Vec::new()));
     }
-    let meta = fs::symlink_metadata(target)?;
+    let trimmed = strip_trailing_separators(target);
+    let meta = fs::symlink_metadata(&trimmed)?;
     if !meta.is_dir() {
         return Err(Error::UnsupportedCapability(
             "scalar enlistment must be an existing directory",
         ));
     }
-    let canonical = canonicalize_path(target)?;
+    let canonical = canonicalize_path(&trimmed)?;
     let src = canonical.join("src");
     if !canonical.join(".git").exists() && src.join(".git").exists() {
         let src_canon = canonicalize_path(&src)?;
@@ -137,6 +219,7 @@ pub fn resolve_enlistment(target: &Path) -> Result<EnlistmentPaths, Error> {
     ))?)?;
     let enlistment_root = if worktree_root.file_name().is_some_and(|n| n == "src")
         && let Some(parent) = worktree_root.parent()
+        && is_verified_enlistment_wrapper(parent)
     {
         parent.to_path_buf()
     } else {
@@ -236,7 +319,8 @@ pub fn unregister_enlistment(directory: &Path, target: &Path) -> Result<PathBuf,
             paths.worktree_root
         }
         Err(_) => {
-            let resolved = canonicalize_path(target).unwrap_or_else(|_| target.to_path_buf());
+            let trimmed = strip_trailing_separators(target);
+            let resolved = canonicalize_path(&trimmed).unwrap_or(trimmed);
             candidates.insert(path_to_config_bytes(&resolved)?);
             let src = resolved.join("src");
             candidates.insert(path_to_config_bytes(&src)?);
@@ -245,7 +329,7 @@ pub fn unregister_enlistment(directory: &Path, target: &Path) -> Result<PathBuf,
     };
     failpoint("scalar.unregister-before-publish")?;
     edit_global_repo_list(&global, SCALAR_REPO_KEY, None, &candidates)?;
-    let _ = edit_global_repo_list(&global, MAINTENANCE_REPO_KEY, None, &candidates);
+    edit_global_repo_list(&global, MAINTENANCE_REPO_KEY, None, &candidates)?;
     Ok(display_path)
 }
 
@@ -297,6 +381,18 @@ pub fn reconfigure_all(
     overrides: &[std::ffi::OsString],
     maintenance: MaintenanceMode,
 ) -> Result<(ReconfigureAllReport, ScalarWorkCounters), Error> {
+    reconfigure_all_with_admission(directory, overrides, maintenance, |_| Ok(()))
+}
+
+/// Like [`reconfigure_all`], invoking `admit` on each discovered worktree
+/// before touching its repository configuration (used by the CLI to enforce
+/// `safe.directory` ownership and `safe.bareRepository` admission).
+pub fn reconfigure_all_with_admission(
+    directory: &Path,
+    overrides: &[std::ffi::OsString],
+    maintenance: MaintenanceMode,
+    mut admit: impl FnMut(&Path) -> Result<(), Error>,
+) -> Result<(ReconfigureAllReport, ScalarWorkCounters), Error> {
     let (entries, mut counters) = list_enlistments(directory, overrides)?;
     let global = global_config_path(directory)?;
     let mut report = ReconfigureAllReport::default();
@@ -313,6 +409,7 @@ pub fn reconfigure_all(
         }
         failpoint("scalar.reconfigure-before-write")?;
         match resolve_enlistment(&path).and_then(|resolved| {
+            admit(&resolved.worktree_root)?;
             apply_recommended_config(&resolved.worktree_root, &[])?;
             Ok(resolved)
         }) {
@@ -337,41 +434,61 @@ pub fn reconfigure_all(
     if !stale_bytes.is_empty() {
         edit_global_repo_list(&global, SCALAR_REPO_KEY, None, &stale_bytes)?;
         counters.config_writes += 1;
-        let _ = edit_global_repo_list(&global, MAINTENANCE_REPO_KEY, None, &stale_bytes);
+        remove_maintenance.extend(stale_bytes);
     }
     if !add_maintenance.is_empty() || !remove_maintenance.is_empty() {
-        edit_global_repo_list_batch(
+        let changed = edit_global_repo_list_batch(
             &global,
             MAINTENANCE_REPO_KEY,
             &add_maintenance,
             &remove_maintenance,
         )?;
-        counters.config_writes += 1;
+        if changed {
+            counters.config_writes += 1;
+        }
     }
 
     Ok((report, counters))
 }
 
 /// Fail-closed enlistment deletion: refuses if the path is invalid, is a
-/// symlink, does not identify an enlistment, or contains `cwd`/`invocation_dir`.
-/// Unregisters from `scalar.repo` before removing the directory tree without
-/// following symlinks outside the enlistment.
+/// symlink (even with a trailing slash), does not identify an enlistment, or
+/// contains `cwd`/`directory`. Never ascends to a parent directory when
+/// deleting a standalone repo named `src`. Unregisters from `scalar.repo` and
+/// `maintenance.repo` before removing the directory tree exclusively through
+/// handle-anchored [`Anchor`] operations.
 pub fn delete_enlistment(directory: &Path, cwd: &Path, target: &Path) -> Result<PathBuf, Error> {
     if target.as_os_str().is_empty() {
         return Err(Error::InvalidPath(Vec::new()));
     }
-    let meta = fs::symlink_metadata(target)?;
-    if meta.file_type().is_symlink() {
+    let trimmed = strip_trailing_separators(target);
+    let absolute = std::path::absolute(&trimmed)?;
+    let parent_dir = absolute.parent().ok_or(Error::UnsupportedCapability(
+        "refusing to delete filesystem root",
+    ))?;
+    let leaf_os = absolute.file_name().ok_or(Error::UnsupportedCapability(
+        "refusing to delete filesystem root",
+    ))?;
+    let leaf_bytes = native_bytes(leaf_os)?;
+
+    // Anchor the parent directory and inspect the final component via `lstat`
+    // without following symlinks (even if the user supplied a trailing slash).
+    let parent_anchor = Anchor::open(parent_dir, Root::Worktree)?;
+    let meta = parent_anchor
+        .lstat(&leaf_bytes)?
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "enlistment not found"))?;
+    if matches!(meta.kind, Kind::Symlink) {
         return Err(Error::UnsupportedCapability(
             "refusing to delete symlink enlistment path",
         ));
     }
-    if !meta.is_dir() {
+    if !matches!(meta.kind, Kind::Dir) {
         return Err(Error::UnsupportedCapability(
             "scalar delete target must be a directory",
         ));
     }
-    let canonical = canonicalize_path(target)?;
+
+    let canonical = canonicalize_path(&absolute)?;
     if canonical.parent().is_none() {
         return Err(Error::UnsupportedCapability(
             "refusing to delete filesystem root",
@@ -385,11 +502,12 @@ pub fn delete_enlistment(directory: &Path, cwd: &Path, target: &Path) -> Result<
         ));
     }
 
-    // Verify the directory is a Git enlistment (has `.git`, `src/.git`, or is registered).
+    // Verify the target is a Git enlistment (has `.git`, `src/.git`, or is registered).
     let has_git = canonical.join(".git").exists() || canonical.join("src").join(".git").exists();
     let (registered, _) = list_enlistments(directory, &[])?;
     let canon_bytes = path_to_config_bytes(&canonical)?;
-    let src_bytes = path_to_config_bytes(&canonical.join("src"))?;
+    let src_path = canonical.join("src");
+    let src_bytes = path_to_config_bytes(&src_path)?;
     let is_registered = registered
         .iter()
         .any(|entry| entry == &canon_bytes || entry == &src_bytes);
@@ -399,37 +517,27 @@ pub fn delete_enlistment(directory: &Path, cwd: &Path, target: &Path) -> Result<
         ));
     }
 
-    // Determine outer enlistment root if caller passed `<enlistment>/src`.
-    let (enlistment_root, reported_repo) = if canonical.join("src").join(".git").exists() {
-        (canonical.clone(), canonical.join("src"))
-    } else if canonical.file_name().is_some_and(|n| n == "src")
-        && canonical.join(".git").exists()
-        && let Some(parent) = canonical.parent()
-    {
-        let parent = parent.to_path_buf();
-        if canon_cwd.starts_with(&parent) || canon_dir.starts_with(&parent) {
-            return Err(Error::UnsupportedCapability(
-                "refusing to delete current working directory",
-            ));
-        }
-        (parent, canonical.clone())
+    // Never auto-ascend to `canonical.parent()`: delete only the directory the
+    // caller named. If `canonical` itself wraps `src/.git`, report `canonical/src`
+    // and unregister both `canonical` and `canonical/src`.
+    let reported_repo = if !canonical.join(".git").exists() && src_path.join(".git").exists() {
+        src_path
     } else {
-        (canonical.clone(), canonical.clone())
+        canonical.clone()
     };
 
     let mut to_remove = BTreeSet::new();
-    to_remove.insert(path_to_config_bytes(&enlistment_root)?);
-    to_remove.insert(path_to_config_bytes(&reported_repo)?);
     to_remove.insert(canon_bytes);
     to_remove.insert(src_bytes);
+    to_remove.insert(path_to_config_bytes(&reported_repo)?);
 
     failpoint("scalar.delete-before-unregister")?;
     let global = global_config_path(directory)?;
     edit_global_repo_list(&global, SCALAR_REPO_KEY, None, &to_remove)?;
-    let _ = edit_global_repo_list(&global, MAINTENANCE_REPO_KEY, None, &to_remove);
+    edit_global_repo_list(&global, MAINTENANCE_REPO_KEY, None, &to_remove)?;
 
     failpoint("scalar.delete-before-remove")?;
-    remove_tree_no_follow(&enlistment_root)?;
+    remove_tree_anchored(&parent_anchor, &leaf_bytes)?;
     Ok(reported_repo)
 }
 
@@ -601,79 +709,60 @@ fn bytes_to_path(bytes: &[u8]) -> Result<PathBuf, Error> {
     }
 }
 
-/// Recursively remove `root` without ever following symlinks (neither at `root`
-/// nor inside any subdirectory). Read-only files/directories inside the tree
-/// (such as Git packfiles) are made writable before removal on Unix/Windows.
-fn remove_tree_no_follow(root: &Path) -> Result<(), Error> {
-    let mut stack: Vec<(PathBuf, bool)> = vec![(root.to_path_buf(), false)];
-    let mut visited = 0usize;
-    while let Some((path, children_removed)) = stack.pop() {
-        visited += 1;
-        if visited > CONFIG_LIMIT {
-            return Err(WorkflowError::Limit("scalar delete entry budget").into());
-        }
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
-        };
-        if meta.file_type().is_symlink() {
-            // Unlink the symlink itself; NEVER descend into its target!
-            if let Err(err) = fs::remove_file(&path) {
-                #[cfg(windows)]
-                {
-                    if fs::remove_dir(&path).is_ok() {
-                        continue;
-                    }
-                }
-                return Err(err.into());
-            }
-            continue;
-        }
-        if meta.is_dir() {
-            if children_removed {
-                make_writable_dir(&path);
-                fs::remove_dir(&path)?;
-            } else {
-                make_writable_dir(&path);
-                stack.push((path.clone(), true));
-                for entry in fs::read_dir(&path)? {
-                    let entry = entry?;
-                    stack.push((entry.path(), false));
-                }
-            }
-        } else {
-            make_writable_file(&path, &meta);
-            fs::remove_file(&path)?;
-        }
+/// Remove the directory `name` under `parent` exclusively through
+/// handle-anchored [`Anchor`] operations (`sub`, `read_dir_types`,
+/// `adjust_directory_mode`, `unlink`, `rmdir`), eliminating path-based TOCTOU
+/// symlink-swap races.
+fn remove_tree_anchored(parent: &Anchor, name: &[u8]) -> Result<(), Error> {
+    let Some(meta) = parent.lstat(name)? else {
+        return Ok(());
+    };
+    if matches!(meta.kind, Kind::Symlink) {
+        return Err(Error::UnsupportedCapability(
+            "refusing to delete symlink enlistment path",
+        ));
     }
+    if !matches!(meta.kind, Kind::Dir) {
+        return Err(Error::UnsupportedCapability(
+            "scalar delete target must be a directory",
+        ));
+    }
+    let root = parent.sub(name)?;
+    let mut visited = 0usize;
+    remove_dir_contents_anchored(&root, 0, &mut visited)?;
+    drop(root);
+    #[cfg(unix)]
+    let _ = parent.adjust_directory_mode(|mode| mode | 0o700);
+    parent.rmdir(name)?;
     Ok(())
 }
 
-fn make_writable_dir(path: &Path) {
+fn remove_dir_contents_anchored(
+    dir: &Anchor,
+    depth: usize,
+    visited: &mut usize,
+) -> Result<(), Error> {
+    if depth > MAX_DELETE_DEPTH {
+        return Err(WorkflowError::Limit("scalar delete directory depth").into());
+    }
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            let mode = meta.permissions().mode();
-            if mode & 0o700 != 0o700 {
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
-            }
+    let _ = dir.adjust_directory_mode(|mode| mode | 0o700);
+    let entries = dir.read_dir_types(b"")?;
+    for (entry_name, kind) in entries {
+        *visited += 1;
+        if *visited > MAX_DELETE_ENTRIES {
+            return Err(WorkflowError::Limit("scalar delete entry budget").into());
+        }
+        if matches!(kind, Kind::Dir) {
+            let child = dir.sub(&entry_name)?;
+            remove_dir_contents_anchored(&child, depth + 1, visited)?;
+            drop(child);
+            dir.rmdir(&entry_name)?;
+        } else {
+            dir.unlink(&entry_name)?;
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-}
-
-fn make_writable_file(path: &Path, meta: &fs::Metadata) {
-    let mut perms = meta.permissions();
-    if perms.readonly() {
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-        let _ = fs::set_permissions(path, perms);
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -692,7 +781,24 @@ mod tests {
     }
 
     #[test]
-    fn delete_refuses_symlink_outside_enlistment() -> Result<(), Box<dyn std::error::Error>> {
+    fn strip_windows_verbatim_preserves_unc_and_disk_paths() {
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\UNC\server\share\repo"),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\C:\Users\dev\repo"),
+            PathBuf::from(r"C:\Users\dev\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim(r"C:\Users\dev\repo"),
+            PathBuf::from(r"C:\Users\dev\repo")
+        );
+    }
+
+    #[test]
+    fn anchored_delete_does_not_follow_symlink_outside_enlistment()
+    -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
         let outside = tmp.path().join("outside");
         fs::create_dir_all(&outside)?;
@@ -707,11 +813,53 @@ mod tests {
         {
             std::os::unix::fs::symlink(&outside, src.join("escape_link"))?;
         }
-        remove_tree_no_follow(&enlist)?;
+        let parent = Anchor::open(tmp.path(), Root::Worktree)?;
+        remove_tree_anchored(&parent, b"enlist")?;
         assert!(!enlist.exists());
         assert!(
             secret.exists(),
             "symlink target outside enlistment was deleted!"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn delete_standalone_repo_named_src_preserves_parent_directory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let workspace = tmp.path().join("workspace");
+        let standalone_src = workspace.join("src");
+        let sibling = workspace.join("keep_me.txt");
+        init(&standalone_src, &InitOptions::default())?;
+        fs::write(&sibling, b"sibling data")?;
+        let global_cfg = tmp.path().join("global.gitconfig");
+
+        crate::environment::with_overrides(
+            vec![
+                (
+                    std::ffi::OsString::from("GIT_CONFIG_NOSYSTEM"),
+                    Some(std::ffi::OsString::from("1")),
+                ),
+                (
+                    std::ffi::OsString::from("GIT_CONFIG_GLOBAL"),
+                    Some(global_cfg.into_os_string()),
+                ),
+                (std::ffi::OsString::from("GIT_CONFIG_COUNT"), None),
+            ],
+            || delete_enlistment(tmp.path(), tmp.path(), &standalone_src),
+        )?;
+
+        assert!(
+            !standalone_src.exists(),
+            "standalone src repo should be removed"
+        );
+        assert!(
+            workspace.exists(),
+            "parent workspace directory must survive"
+        );
+        assert!(
+            sibling.exists(),
+            "sibling file in parent directory must survive"
         );
         Ok(())
     }

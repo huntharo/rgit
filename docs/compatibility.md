@@ -4774,9 +4774,17 @@ and symbolic refs. Any mismatch fails the replay.
   - `--maintenance=enabled|disabled` and `reconfigure --maintenance=enable|disable|keep`
     update global `maintenance.repo` only; rgit never installs or invokes OS
     background schedulers (`cron`, `launchd`, `systemd`, `schtasks`) per ADR-0007.
-  - `scalar delete <enlistment>` fails closed if the target is a symlink,
-    missing, not an enlistment, or contains the current working directory, and
-    unlinks symlinks inside the enlistment without descending outside.
+  - `scalar delete <enlistment>` fails closed if the target is a symlink
+    (including trailing-slash symlink spellings), missing, not an enlistment,
+    or contains the current working directory. It never auto-ascends to a
+    parent directory when deleting a standalone repository named `src`, and
+    removes the enlistment exclusively through handle-anchored `fsx::Anchor`
+    operations without descending through symlinks.
+  - `scalar register`, `reconfigure`, `diagnose`, and `run` enforce repository
+    ownership and `safe.directory` / `safe.bareRepository` admission before
+    reading or modifying repository state.
+  - `scalar clone --no-tags` omits local tag refs and persists
+    `remote.origin.tagOpt = --no-tags` for subsequent fetches.
   - `scalar run <task>` executes native `rgit-core` maintenance tasks
     (`config`, `commit-graph`, `loose-objects`, `incremental-repack`/`pack-files`,
     `pack-refs`, `prefetch`/`fetch`, `all`).

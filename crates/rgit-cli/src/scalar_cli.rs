@@ -17,16 +17,16 @@ use rgit_core::{
     maintenance::{MaintenanceOptions, Task},
     transport::{self, CloneOptions},
     write::{
-        SparseAction, SparseOptions,
+        LocalRepository, SparseAction, SparseOptions,
         scalar::{
             MaintenanceMode, apply_recommended_config, delete_enlistment, finalize_clone,
-            list_enlistments, reconfigure_all, reconfigure_one, register_enlistment,
+            list_enlistments, reconfigure_all_with_admission, reconfigure_one, register_enlistment,
             resolve_enlistment, unregister_enlistment,
         },
     },
 };
 
-use crate::{Result, diagnostics, native_path, os_bytes, transport_options};
+use crate::{Result, diagnostics, external_git, native_path, os_bytes, transport_options};
 
 #[derive(Args)]
 #[command(about = "A tool for managing large Git repositories.")]
@@ -333,6 +333,8 @@ pub(crate) fn run(
                 .as_deref()
                 .map(|p| directory.join(p))
                 .unwrap_or_else(|| directory.to_path_buf());
+            let resolved = resolve_enlistment(&target)?;
+            external_git::admit_repository(&resolved.worktree_root, overrides)?;
             let paths = register_enlistment(directory, &target, maintenance)?;
             writeln!(out, "{}", paths.worktree_root.display())?;
             Ok(0)
@@ -361,7 +363,11 @@ pub(crate) fn run(
                     .unwrap_or(MaintenanceMode::Keep)
             };
             if rec_args.all {
-                let (report, _) = reconfigure_all(directory, overrides, maintenance)?;
+                let (report, _) =
+                    reconfigure_all_with_admission(directory, overrides, maintenance, |wt| {
+                        external_git::admit_repository(wt, overrides)
+                            .map_err(|error| std::io::Error::other(error.to_string()).into())
+                    })?;
                 for stale in &report.pruned_stale {
                     writeln!(
                         err,
@@ -383,6 +389,8 @@ pub(crate) fn run(
                     .as_deref()
                     .map(|p| directory.join(p))
                     .unwrap_or_else(|| directory.to_path_buf());
+                let resolved = resolve_enlistment(&target)?;
+                external_git::admit_repository(&resolved.worktree_root, overrides)?;
                 reconfigure_one(directory, &target, maintenance)?;
                 Ok(0)
             }
@@ -394,6 +402,7 @@ pub(crate) fn run(
                 .map(|p| directory.join(p))
                 .unwrap_or_else(|| directory.to_path_buf());
             let paths = resolve_enlistment(&target)?;
+            external_git::admit_repository(&paths.worktree_root, overrides)?;
             let output_dir = paths.enlistment_root.join(".scalarDiagnostics");
             let diag = diagnostics::Diagnose::for_scalar(output_dir);
             diagnostics::run(&paths.worktree_root, None, Some(&diag), out, err)
@@ -513,6 +522,13 @@ fn run_clone(
         return Err(error.into());
     }
 
+    if args.no_tags {
+        let local = LocalRepository::discover_tags(&target_repo)?;
+        for tag in local.tags(&[])? {
+            let _ = local.delete_tag(&tag)?;
+        }
+    }
+
     if !args.full_clone {
         let repo = Repository::discover_queries(&target_repo)?;
         if repo.resolve(rgit_core::BStr::new(b"HEAD")).is_ok() {
@@ -564,6 +580,7 @@ fn run_task(
         .map(|p| directory.join(p))
         .unwrap_or_else(|| directory.to_path_buf());
     let paths = resolve_enlistment(&target)?;
+    external_git::admit_repository(&paths.worktree_root, overrides)?;
     let repo = rgit_core::maintenance::discover(&paths.worktree_root)?;
     let mut transport = transport_options(&paths.worktree_root, Some(overrides))?;
     transport.config_overrides = Some(overrides.to_vec());

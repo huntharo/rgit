@@ -8,13 +8,18 @@ use std::process::Command;
 
 use rgit_core::url_parse::{UrlComponent, parse_git_url};
 use rgit_core::write::scalar::{
-    MaintenanceMode, delete_enlistment, list_enlistments, reconfigure_all, reconfigure_one,
-    register_enlistment, unregister_enlistment,
+    MaintenanceMode, canonicalize_path, delete_enlistment, list_enlistments, reconfigure_all,
+    reconfigure_one, register_enlistment, unregister_enlistment,
 };
 use rgit_core::write::{InitOptions, init};
 use tempfile::tempdir;
 
 use crate::common::{Result, fsck, git};
+
+/// Format a path safely for writing into a `.gitconfig` file on both POSIX and Windows.
+fn config_path_str(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
 
 /// Tiny deterministic PRNG (SplitMix64) for zero-bloat reproducible MBT.
 struct SplitMix64(u64);
@@ -162,9 +167,81 @@ fn cgit_supports_url_parse() -> bool {
 
 #[test]
 fn url_parse_seeded_mbt_matches_black_box_cgit() -> Result {
-    if !cgit_supports_url_parse() {
-        return Ok(());
+    // 1. Unconditional deterministic assertions that run even on hosts whose
+    // system `git` predates `git url-parse` (Git < 2.56).
+    let pinned_ok: &[(&str, UrlComponent, &[u8])] = &[
+        (
+            "https://user:pass@example.com:8443/a/b.git?x=1#frag",
+            UrlComponent::Host,
+            b"example.com",
+        ),
+        (
+            "https://user:pass@example.com:8443/a/b.git?x=1#frag",
+            UrlComponent::Port,
+            b"8443",
+        ),
+        ("http://[::1]:80/a/../b/", UrlComponent::Port, b""),
+        ("http://[::1]:80/a/../b/", UrlComponent::Path, b"/b/"),
+        ("https://example.com:00443/a//../b", UrlComponent::Port, b""),
+        ("https://example.com/x%2541y", UrlComponent::Path, b"/xAy"),
+        ("https://example.com/x%252fy", UrlComponent::Path, b"/x%2Fy"),
+        ("ssh://host/~user/a/../b", UrlComponent::Path, b"~user/b"),
+        ("git@github.com:org/repo.git", UrlComponent::Scheme, b"ssh"),
+        ("git@github.com:org/repo.git", UrlComponent::User, b"git"),
+        (
+            "git@github.com:org/repo.git",
+            UrlComponent::Path,
+            b"/org/repo.git",
+        ),
+        ("u:p@c:org/repo.git", UrlComponent::User, b"u"),
+        ("u:p@c:org/repo.git", UrlComponent::Password, b"p"),
+        ("u:p@c:org/repo.git", UrlComponent::Host, b"c"),
+        ("host:a@b", UrlComponent::User, b"host"),
+        ("host:a@b", UrlComponent::Password, b"a"),
+        ("host:a@b", UrlComponent::Host, b"b"),
+        ("host:~user/repo", UrlComponent::Path, b"~user/repo"),
+        ("file:///tmp/repo", UrlComponent::Host, b""),
+        ("file:///tmp/repo", UrlComponent::Path, b"/tmp/repo"),
+        ("file://", UrlComponent::Path, b"/"),
+    ];
+    for &(url, comp, expected) in pinned_ok {
+        let parsed = parse_git_url(url.as_bytes())?;
+        assert_eq!(
+            parsed.component(comp),
+            expected,
+            "deterministic pinned url-parse mismatch for {url:?} ({comp:?})"
+        );
     }
+
+    let pinned_err: &[(&str, &str)] = &[
+        ("https://example.com/x%25y", "invalid %XX escape sequence"),
+        (
+            "https://user%40name:p%3Ass@example.com/a",
+            "invalid port number",
+        ),
+        (":a%ZZ", "missing host and scheme is not 'file:'"),
+        ("http://%2f/a%ZZ", "missing host and scheme is not 'file:'"),
+        (
+            "/abs/path",
+            "if you meant a local repository, use 'file:///abs/path'",
+        ),
+        (
+            "a/b:c",
+            "if you meant a local repository, use a 'file://' URL with an absolute path",
+        ),
+    ];
+    for &(url, expected_reason) in pinned_err {
+        let Err(err) = parse_git_url(url.as_bytes()) else {
+            panic!("expected error for {url:?}");
+        };
+        assert!(
+            err.to_string().contains(expected_reason),
+            "unexpected error for {url:?}: got {err:?}, expected substring {expected_reason:?}"
+        );
+    }
+
+    // 2. Seeded MBT generator: always exercise parser stability & self-invariants;
+    // compare byte-for-byte against black-box `git url-parse` when available.
     let runs: usize = std::env::var("RGIT_MBT_RUNS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -179,33 +256,42 @@ fn url_parse_seeded_mbt_matches_black_box_cgit() -> Result {
         ("path", UrlComponent::Path),
     ];
 
-    // Also include pinned edge cases alongside randomized generation.
-    let mut inputs: Vec<String> = vec![
-        "https://user:pass@example.com:8443/a/b.git?x=1#frag".into(),
-        "http://[::1]:80/a/../b/".into(),
-        "https://example.com:00443/a//../b".into(),
-        "https://example.com/x%2541y".into(),
-        "https://example.com/x%252fy".into(),
-        "https://example.com/x%25y".into(),
-        "https://user%40name:p%3Ass@example.com/a".into(),
-        "ssh://host/~user/a/../b".into(),
-        "git@github.com:org/repo.git".into(),
-        "host:~user/repo".into(),
-        "file:///tmp/repo".into(),
-        "file://".into(),
-        ":a%ZZ".into(),
-        "http://%2f/a%ZZ".into(),
-        "u:p@c:org/repo.git".into(),
-        "host:a@b".into(),
-        "/abs/path".into(),
-        "a/b:c".into(),
-    ];
+    let mut inputs: Vec<String> = pinned_ok
+        .iter()
+        .map(|(u, _, _)| (*u).to_owned())
+        .chain(pinned_err.iter().map(|(u, _)| (*u).to_owned()))
+        .collect();
     for _ in 0..runs {
         inputs.push(generate_candidate_url(&mut rng));
     }
 
+    let has_cgit = cgit_supports_url_parse();
+    if !has_cgit {
+        eprintln!(
+            "SKIP: system git lacks `git url-parse`; verified deterministic assertions and parser invariants only"
+        );
+    }
+
     for (idx, url) in inputs.iter().enumerate() {
         let native = parse_git_url(url.as_bytes());
+        if let Ok(parsed) = &native {
+            // Self-invariants that hold for every valid normalized Git URL.
+            assert!(!parsed.scheme.is_empty(), "empty scheme for {url:?}");
+            assert_eq!(
+                parsed.scheme,
+                parsed.scheme.to_ascii_lowercase(),
+                "scheme not lowercase for {url:?}"
+            );
+            assert_eq!(
+                parsed.host,
+                parsed.host.to_ascii_lowercase(),
+                "host not lowercase for {url:?}"
+            );
+            assert!(!parsed.path.is_empty(), "empty path for {url:?}");
+        }
+        if !has_cgit {
+            continue;
+        }
         let (comp_name, comp) = components[idx % components.len()];
         let oracle = Command::new("git")
             .args(["url-parse", "-c", comp_name, "--", url])
@@ -272,12 +358,13 @@ fn with_isolated_global<T>(global_path: &Path, f: impl FnOnce() -> Result<T>) ->
 #[test]
 fn scalar_state_machine_mbt_matches_independent_model() -> Result {
     let tmp = tempdir()?;
-    let root = fs::canonicalize(tmp.path())?;
+    let root = canonicalize_path(tmp.path())?;
     let global_cfg = root.join("home").join(".gitconfig");
     let mut rng = SplitMix64(0x54_9960_0002);
 
-    // Independent model: set of currently registered worktree paths and live enlistments.
-    let mut model_registered: BTreeSet<PathBuf> = BTreeSet::new();
+    // Independent model: set of currently registered worktree paths (in config
+    // forward-slash spelling on Windows) and live enlistments.
+    let mut model_registered: BTreeSet<String> = BTreeSet::new();
     let mut live_enlistments: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut next_id = 0usize;
 
@@ -300,11 +387,11 @@ fn scalar_state_machine_mbt_matches_independent_model() -> Result {
                         enlist.clone()
                     };
                     init(&wt, &InitOptions::default())?;
-                    let wt_canon = fs::canonicalize(&wt)?;
+                    let wt_canon = canonicalize_path(&wt)?;
                     let paths = register_enlistment(&root, &enlist, MaintenanceMode::Disable)?;
                     assert_eq!(paths.worktree_root, wt_canon, "step {step}");
-                    model_registered.insert(wt_canon.clone());
-                    live_enlistments.push((fs::canonicalize(&enlist)?, wt_canon));
+                    model_registered.insert(config_path_str(&wt_canon));
+                    live_enlistments.push((canonicalize_path(&enlist)?, wt_canon));
                 }
                 // Re-register existing (must deduplicate!)
                 1 => {
@@ -312,14 +399,14 @@ fn scalar_state_machine_mbt_matches_independent_model() -> Result {
                     let (enlist, wt) = live_enlistments[idx].clone();
                     let paths = register_enlistment(&root, &enlist, MaintenanceMode::Keep)?;
                     assert_eq!(paths.worktree_root, wt, "step {step}");
-                    model_registered.insert(wt);
+                    model_registered.insert(config_path_str(&wt));
                 }
                 // Unregister an existing enlistment
                 2 => {
                     let idx = rng.range(live_enlistments.len());
                     let (enlist, wt) = live_enlistments[idx].clone();
                     unregister_enlistment(&root, &enlist)?;
-                    model_registered.remove(&wt);
+                    model_registered.remove(&config_path_str(&wt));
                 }
                 // Reconfigure one
                 3 => {
@@ -333,10 +420,15 @@ fn scalar_state_machine_mbt_matches_independent_model() -> Result {
                     let idx = rng.range(live_enlistments.len());
                     let (enlist, wt) = live_enlistments.remove(idx);
                     fs::remove_dir_all(&enlist)?;
-                    let was_registered = model_registered.remove(&wt);
+                    let was_registered = model_registered.remove(&config_path_str(&wt));
                     let (report, _) = reconfigure_all(&root, &[], MaintenanceMode::Keep)?;
+                    let pruned_strs: BTreeSet<String> = report
+                        .pruned_stale
+                        .iter()
+                        .map(|p| config_path_str(p))
+                        .collect();
                     assert_eq!(
-                        report.pruned_stale.contains(&wt),
+                        pruned_strs.contains(&config_path_str(&wt)),
                         was_registered,
                         "step {step}: stale pruning mismatch for {}",
                         wt.display()
@@ -349,15 +441,15 @@ fn scalar_state_machine_mbt_matches_independent_model() -> Result {
                     let (enlist, wt) = live_enlistments.remove(idx);
                     delete_enlistment(&root, &root, &enlist)?;
                     assert!(!enlist.exists(), "step {step}: enlistment still exists");
-                    model_registered.remove(&wt);
+                    model_registered.remove(&config_path_str(&wt));
                 }
             }
 
             // Snapshot invariant check after EVERY step:
             let (listed, _) = list_enlistments(&root, &[])?;
-            let listed_set: BTreeSet<PathBuf> = listed
+            let listed_set: BTreeSet<String> = listed
                 .iter()
-                .map(|b| PathBuf::from(String::from_utf8_lossy(b).into_owned()))
+                .map(|b| String::from_utf8_lossy(b).into_owned())
                 .collect();
             assert_eq!(
                 listed.len(),
@@ -383,7 +475,7 @@ fn scalar_state_machine_mbt_matches_independent_model() -> Result {
 #[test]
 fn scalar_list_and_reconfigure_all_scale_linearly() -> Result {
     let tmp = tempdir()?;
-    let root = fs::canonicalize(tmp.path())?;
+    let root = canonicalize_path(tmp.path())?;
     let mut list_scans = Vec::new();
     let mut reconf_writes = Vec::new();
 
@@ -392,14 +484,15 @@ fn scalar_list_and_reconfigure_all_scale_linearly() -> Result {
         fs::create_dir_all(&case_dir)?;
         let global_cfg = case_dir.join(".gitconfig");
 
-        // Build global config with n/2 live repos and n/2 stale missing paths.
+        // Build global config with n/2 live repos and n/2 stale missing paths
+        // using forward-slash paths safe for Git config parsing on Windows too.
         let mut cfg_text = String::from("[scalar]\n");
         for i in 0..n {
             let dir = case_dir.join(format!("repo_{i}"));
             if i.is_multiple_of(2) {
                 init(&dir, &InitOptions::default())?;
             }
-            cfg_text.push_str(&format!("\trepo = {}\n", dir.display()));
+            cfg_text.push_str(&format!("\trepo = {}\n", config_path_str(&dir)));
         }
         fs::write(&global_cfg, cfg_text)?;
 

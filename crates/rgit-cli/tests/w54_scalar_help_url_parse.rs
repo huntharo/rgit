@@ -1,4 +1,4 @@
-//! Differential, scaling, and failpoint DST tests for native `scalar`,
+//! Differential, scaling, security, and failpoint DST tests for native `scalar`,
 //! `help`, and `url-parse` (PWR-996).
 
 use std::collections::BTreeSet;
@@ -36,6 +36,10 @@ fn cgit_supports_url_parse() -> bool {
 fn path_str(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| format!("non-UTF-8 test path: {}", path.display()).into())
+}
+
+fn config_path_str(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 fn create_upstream(dir: &Path, object_format: &str, ref_format: &str) -> Result {
@@ -77,94 +81,245 @@ fn url_parse_cli_differential_parity_with_cgit() -> Result {
     let root = tmp.path();
     let global_cfg = root.join("empty.gitconfig");
 
-    let cases: &[&[&str]] = &[
-        &[
-            "url-parse",
-            "https://user:pass@example.com:8443/a/b.git?x=1#frag",
-        ],
-        &[
-            "url-parse",
-            "-c",
-            "scheme",
-            "https://user:pass@example.com:8443/a/b.git?x=1#frag",
-        ],
-        &[
-            "url-parse",
-            "-c",
-            "user",
-            "https://user:pass@example.com:8443/a/b.git?x=1#frag",
-        ],
-        &[
-            "url-parse",
-            "-c",
-            "password",
-            "https://user:pass@example.com:8443/a/b.git?x=1#frag",
-        ],
-        &[
-            "url-parse",
-            "-c",
-            "host",
-            "https://user:pass@example.com:8443/a/b.git?x=1#frag",
-        ],
-        &[
-            "url-parse",
-            "-c",
-            "port",
-            "https://user:pass@example.com:8443/a/b.git?x=1#frag",
-        ],
-        &[
-            "url-parse",
-            "-c",
-            "path",
-            "https://user:pass@example.com:8443/a/b.git?x=1#frag",
-        ],
-        &["url-parse", "-c", "host", "http://[::1]:8080/path"],
-        &["url-parse", "-c", "port", "http://[::1]:8080/path"],
-        &["url-parse", "-c", "scheme", "git@github.com:org/repo.git"],
-        &["url-parse", "-c", "user", "git@github.com:org/repo.git"],
-        &["url-parse", "-c", "host", "git@github.com:org/repo.git"],
-        &["url-parse", "-c", "path", "git@github.com:org/repo.git"],
-        &["url-parse", "-c", "path", "host:~alice/repo.git"],
-        &["url-parse", "-c", "path", "file:///tmp/repo"],
-        &[
-            "url-parse",
-            "-c",
-            "host",
-            "https://a.com/1",
-            "https://b.com/2",
-        ],
-        &["url-parse", "-c", "scheme", "-c", "host", "https://a.com/1"],
-        &[
-            "url-parse",
-            "-c",
-            "scheme",
-            "--no-component",
-            "https://a.com/1",
-        ],
-        &["url-parse", "--", "/tmp/local-repo"],
-        &["url-parse", "--", "relative/local-repo"],
-        &["url-parse", "-c", "invalid", "https://a.com/1"],
-        &["url-parse", "https://example.com:99999/a"],
-        &["url-parse", "https://example.com/a%ZZ"],
-        &[
-            "url-parse",
-            "-c",
-            "host",
-            "https://a.com/1",
-            "not-a-url",
-            "https://b.com/2",
-        ],
+    // Deterministic expected (code, stdout, stderr_substr) assertions run on
+    // every platform, even when system `git` predates `git url-parse` (< 2.56).
+    let cases: &[(&[&str], i32, &str, &str)] = &[
+        (
+            &[
+                "url-parse",
+                "https://user:pass@example.com:8443/a/b.git?x=1#frag",
+            ],
+            0,
+            "",
+            "",
+        ),
+        (
+            &[
+                "url-parse",
+                "-c",
+                "scheme",
+                "https://user:pass@example.com:8443/a/b.git?x=1#frag",
+            ],
+            0,
+            "https\n",
+            "",
+        ),
+        (
+            &[
+                "url-parse",
+                "-c",
+                "user",
+                "https://user:pass@example.com:8443/a/b.git?x=1#frag",
+            ],
+            0,
+            "user\n",
+            "",
+        ),
+        (
+            &[
+                "url-parse",
+                "-c",
+                "password",
+                "https://user:pass@example.com:8443/a/b.git?x=1#frag",
+            ],
+            0,
+            "pass\n",
+            "",
+        ),
+        (
+            &[
+                "url-parse",
+                "-c",
+                "host",
+                "https://user:pass@example.com:8443/a/b.git?x=1#frag",
+            ],
+            0,
+            "example.com\n",
+            "",
+        ),
+        (
+            &[
+                "url-parse",
+                "-c",
+                "port",
+                "https://user:pass@example.com:8443/a/b.git?x=1#frag",
+            ],
+            0,
+            "8443\n",
+            "",
+        ),
+        (
+            &[
+                "url-parse",
+                "-c",
+                "path",
+                "https://user:pass@example.com:8443/a/b.git?x=1#frag",
+            ],
+            0,
+            "/a/b.git\n",
+            "",
+        ),
+        (
+            &["url-parse", "-c", "host", "http://[::1]:8080/path"],
+            0,
+            "[::1]\n",
+            "",
+        ),
+        (
+            &["url-parse", "-c", "port", "http://[::1]:8080/path"],
+            0,
+            "8080\n",
+            "",
+        ),
+        (
+            &["url-parse", "-c", "scheme", "git@github.com:org/repo.git"],
+            0,
+            "ssh\n",
+            "",
+        ),
+        (
+            &["url-parse", "-c", "user", "git@github.com:org/repo.git"],
+            0,
+            "git\n",
+            "",
+        ),
+        (
+            &["url-parse", "-c", "host", "git@github.com:org/repo.git"],
+            0,
+            "github.com\n",
+            "",
+        ),
+        (
+            &["url-parse", "-c", "path", "git@github.com:org/repo.git"],
+            0,
+            "/org/repo.git\n",
+            "",
+        ),
+        (
+            &["url-parse", "-c", "path", "host:~alice/repo.git"],
+            0,
+            "~alice/repo.git\n",
+            "",
+        ),
+        (
+            &["url-parse", "-c", "path", "file:///tmp/repo"],
+            0,
+            "/tmp/repo\n",
+            "",
+        ),
+        (
+            &[
+                "url-parse",
+                "-c",
+                "host",
+                "https://a.com/1",
+                "https://b.com/2",
+            ],
+            0,
+            "a.com\nb.com\n",
+            "",
+        ),
+        (
+            &["url-parse", "-c", "scheme", "-c", "host", "https://a.com/1"],
+            0,
+            "a.com\n",
+            "",
+        ),
+        (
+            &[
+                "url-parse",
+                "-c",
+                "scheme",
+                "--no-component",
+                "https://a.com/1",
+            ],
+            0,
+            "",
+            "",
+        ),
+        (
+            &["url-parse", "--", "/tmp/local-repo"],
+            128,
+            "",
+            "use 'file:///tmp/local-repo'",
+        ),
+        (
+            &["url-parse", "--", "relative/local-repo"],
+            128,
+            "",
+            "use a 'file://' URL with an absolute path",
+        ),
+        (
+            &["url-parse", "-c", "invalid", "https://a.com/1"],
+            128,
+            "",
+            "invalid git URL component 'invalid'",
+        ),
+        (
+            &["url-parse", "https://example.com:99999/a"],
+            128,
+            "",
+            "invalid port number",
+        ),
+        (
+            &["url-parse", "https://example.com/a%ZZ"],
+            128,
+            "",
+            "invalid %XX escape sequence",
+        ),
+        (
+            &[
+                "url-parse",
+                "-c",
+                "host",
+                "https://a.com/1",
+                "not-a-url",
+                "https://b.com/2",
+            ],
+            128,
+            "a.com\n",
+            "'not-a-url' is not a URL",
+        ),
     ];
 
     let has_cgit = cgit_supports_url_parse();
-    for args in cases {
+    if !has_cgit {
+        eprintln!(
+            "SKIP: system git lacks `git url-parse`; verified deterministic CLI expectations only"
+        );
+    }
+
+    for &(args, expected_code, expected_out, expected_err) in cases {
         let native = rgit_with_global(root, &global_cfg, args)?;
+        assert_eq!(
+            native.status.code(),
+            Some(expected_code),
+            "deterministic exit code mismatch for {args:?}: stderr={}",
+            String::from_utf8_lossy(&native.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&native.stdout),
+            expected_out,
+            "deterministic stdout mismatch for {args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&native.stderr);
+        if expected_err.is_empty() {
+            assert!(
+                stderr.is_empty(),
+                "unexpected stderr for {args:?}: {stderr}"
+            );
+        } else {
+            assert!(
+                stderr.contains(expected_err),
+                "expected stderr containing {expected_err:?} for {args:?}, got {stderr:?}"
+            );
+        }
         if has_cgit {
             let oracle = Command::new("git")
                 .current_dir(root)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", &global_cfg)
-                .args(*args)
+                .args(args)
                 .output()?;
             assert_eq!(
                 native.status.code(),
@@ -435,6 +590,11 @@ fn scalar_full_lifecycle_across_sha1_sha256_and_files_reftable() -> Result {
             .stdout,
             b"--no-tags\n"
         );
+        // Verify `--no-tags` actually omitted upstream tag `v1.0`!
+        assert!(
+            git(&enlist2, &["tag", "-l"])?.stdout.is_empty(),
+            "scalar clone --no-tags must not install remote tags"
+        );
         git(&enlist2, &["fsck", "--strict", "--no-dangling"])?;
 
         // 3. `scalar list` reports both canonicalized paths without duplicates.
@@ -445,10 +605,13 @@ fn scalar_full_lifecycle_across_sha1_sha256_and_files_reftable() -> Result {
             .map(str::to_owned)
             .collect();
         assert_eq!(list_lines.len(), 2, "expected 2 entries: {list_lines:?}");
-        assert_eq!(PathBuf::from(&list_lines[0]), dunce::canonicalize(&src1)?);
+        assert_eq!(
+            PathBuf::from(&list_lines[0]),
+            PathBuf::from(config_path_str(&dunce::canonicalize(&src1)?))
+        );
         assert_eq!(
             PathBuf::from(&list_lines[1]),
-            dunce::canonicalize(&enlist2)?
+            PathBuf::from(config_path_str(&dunce::canonicalize(&enlist2)?))
         );
 
         // 4. `scalar register` duplicate is idempotent.
@@ -503,10 +666,14 @@ fn scalar_full_lifecycle_across_sha1_sha256_and_files_reftable() -> Result {
             diag_dir.display()
         );
 
-        // 7. `scalar reconfigure -a` re-applies config and prunes stale missing entries.
+        // 7. `scalar reconfigure -a` re-applies config and prunes stale missing entries
+        // (using forward-slash path escaping compatible with Windows gitconfig).
         let mut cfg_contents = fs::read_to_string(&global_cfg)?;
         let missing_dir = case.join("never_existed");
-        cfg_contents.push_str(&format!("[scalar]\n\trepo = {}\n", missing_dir.display()));
+        cfg_contents.push_str(&format!(
+            "[scalar]\n\trepo = {}\n",
+            config_path_str(&missing_dir)
+        ));
         fs::write(&global_cfg, cfg_contents)?;
         let reconf = rgit_with_global(
             &case,
@@ -524,13 +691,31 @@ fn scalar_full_lifecycle_across_sha1_sha256_and_files_reftable() -> Result {
             String::from_utf8_lossy(&reconf.stderr)
         );
 
-        // 8. `scalar delete` safety gates: refuse cwd inside enlistment, then delete cleanly
-        // without following symlinks outside the enlistment!
+        // 8. `scalar delete` safety gates: refuse cwd inside enlistment, refuse
+        // trailing-slash symlink, preserve parent when deleting standalone `src`
+        // repo, and delete cleanly without following symlinks outside enlistment!
         let outside = case.join("outside_secret");
         fs::create_dir_all(&outside)?;
         fs::write(outside.join("precious.txt"), "keep me\n")?;
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, src1.join("symlink_escape"))?;
+        {
+            std::os::unix::fs::symlink(&outside, src1.join("symlink_escape"))?;
+            let link_to_enlist = case.join("link_to_enlist1");
+            std::os::unix::fs::symlink(&enlist1, &link_to_enlist)?;
+            // Trailing-slash symlink MUST be refused without following into enlist1!
+            let trailing = format!("{}/", path_str(&link_to_enlist)?);
+            let refuse_sym =
+                rgit_with_global(&case, &global_cfg, &["scalar", "delete", &trailing])?;
+            assert!(
+                !refuse_sym.status.success(),
+                "scalar delete with trailing-slash symlink must fail"
+            );
+            assert!(
+                enlist1.exists(),
+                "enlist1 must survive refused symlink delete"
+            );
+            fs::remove_file(&link_to_enlist)?;
+        }
 
         let refuse_cwd = rgit_with_global(
             &src1,
@@ -554,6 +739,29 @@ fn scalar_full_lifecycle_across_sha1_sha256_and_files_reftable() -> Result {
         assert!(
             outside.join("precious.txt").exists(),
             "scalar delete followed symlink outside enlistment!"
+        );
+
+        // Standalone repo named `src` under a workspace with sibling files:
+        // deleting `workspace/src` must NOT delete `workspace` or its siblings!
+        let workspace = case.join("workspace");
+        let standalone_src = workspace.join("src");
+        fs::create_dir_all(&workspace)?;
+        fs::write(workspace.join("sibling.txt"), "do not wipe parent\n")?;
+        git(&workspace, &["init", "-b", "main", "src"])?;
+        let del_src = rgit_with_global(
+            &case,
+            &global_cfg,
+            &["scalar", "delete", path_str(&standalone_src)?],
+        )?;
+        assert!(
+            del_src.status.success(),
+            "scalar delete standalone src failed: {}",
+            String::from_utf8_lossy(&del_src.stderr)
+        );
+        assert!(!standalone_src.exists());
+        assert!(
+            workspace.join("sibling.txt").exists(),
+            "scalar delete wiped parent directory of standalone src repo!"
         );
 
         // 9. `scalar unregister` removes enlist2 cleanly.
