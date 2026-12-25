@@ -206,6 +206,7 @@ impl Repository {
         expected_head: Option<&[u8]>,
         decide: impl FnOnce() -> Result<bool, Error>,
     ) -> Result<bool, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let anchors = RefAnchors::open(self)?;
         super::object::check_object_store(&anchors.common)?;
         super::commit::validate_signature(&log.committer)?;
@@ -266,6 +267,7 @@ impl Repository {
         new: ObjectId,
         log: &RefLog,
     ) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let location = self.ref_location(name)?;
         super::commit::validate_signature(&log.committer)?;
         if old.kind() != self.object_hash() || new.kind() != self.object_hash() {
@@ -301,7 +303,8 @@ impl Repository {
             create_ref_dirs(root, name)?;
             let guard = self.inner.lock_ref(root, name)?;
             create_ref_dirs(root, &path)?;
-            let log_guard = LockFile::acquire_at(root, &path)?;
+            let log_guard =
+                LockFile::acquire_at(root, &path, crate::fsx::FsyncComponent::Reference)?;
             guard.confirm_ownership()?;
             log_guard.confirm_ownership()?;
             failpoint("reflog-write.before-append")?;
@@ -689,7 +692,11 @@ impl Repository {
             let log_path = join(b"logs", name);
             let previous_log = anchor.lstat(&log_path)?;
             let log_lock = if edit.delete() && previous_log.is_some() {
-                Some(LockFile::acquire_at(anchor, &log_path)?)
+                Some(LockFile::acquire_at(
+                    anchor,
+                    &log_path,
+                    crate::fsx::FsyncComponent::Reference,
+                )?)
             } else {
                 None
             };
@@ -783,7 +790,7 @@ impl Repository {
                 lock.confirm_ownership()?;
                 if meta.is_some() {
                     anchor.unlink(name)?;
-                    sync_parent(anchor, name)?;
+                    sync_parent(anchor, name, crate::fsx::FsyncComponent::Reference)?;
                 }
                 if let Some(log_lock) = log_lock
                     && log_meta.is_some()
@@ -791,7 +798,7 @@ impl Repository {
                     log_lock.confirm_ownership()?;
                     let path = join(b"logs", name);
                     anchor.unlink(&path)?;
-                    sync_parent(anchor, &path)?;
+                    sync_parent(anchor, &path, crate::fsx::FsyncComponent::Reference)?;
                 }
             }
         }

@@ -286,10 +286,11 @@ impl Dir {
 
     pub(crate) fn create_lock(&self, rel: &[u8]) -> Result<RenameSource, Error> {
         let parent = self.parent(rel)?;
-        parent
-            .dir()
-            .create_lock(&parent.leaf)
-            .map_err(|error| parent.mutation_error(error, "exclusive lock creation"))
+        rgit_fs_win::retry_namespace(
+            || parent.dir().create_lock(&parent.leaf),
+            rgit_fs_win::deletion_pending,
+        )
+        .map_err(|error| parent.mutation_error(error, "exclusive lock creation"))
     }
 
     pub(crate) fn mkdir(&self, rel: &[u8]) -> Result<bool, Error> {
@@ -392,10 +393,10 @@ impl Dir {
         ))
     }
 
-    pub(crate) fn sync(&self) -> Result<(), Error> {
+    pub(crate) fn sync(&self, _method: super::FsyncMethod) -> Result<bool, Error> {
         // Directory entry flush is unavailable. File sync and atomic visibility
         // are provided separately.
-        Ok(())
+        Ok(false)
     }
 
     pub(super) fn owned_by_current_user(&self) -> Result<bool, Error> {

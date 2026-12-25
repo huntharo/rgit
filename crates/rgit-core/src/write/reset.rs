@@ -63,13 +63,13 @@ impl ResetCheckout {
             // Only empty placeholders qualify. rmdir cannot remove a
             // repository populated after the preflight.
             wt.rmdir(path)?;
-            sync_parent(wt, path)?;
+            sync_parent(wt, path, crate::fsx::FsyncComponent::Worktree)?;
         }
         for path in &self.create {
             let mut parent = wt.clone();
             for component in path.split(|&b| b == b'/') {
                 if parent.mkdir(component)? {
-                    parent.sync()?;
+                    parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
                 }
                 parent = parent.sub(component)?;
                 if parent.lstat(b".git")?.is_some() {
@@ -84,6 +84,7 @@ impl ResetCheckout {
 impl LocalRepository {
     /// Reset HEAD; a finished `merge --squash` leaves no message behind.
     pub fn reset(&self, mode: ResetMode, revision: &[u8]) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         if matches!(mode, ResetMode::Soft | ResetMode::Keep) {
             self.preflight()?;
             if mode == ResetMode::Soft
@@ -440,7 +441,8 @@ impl LocalRepository {
             let Some((bytes, plan)) = &checkout else {
                 return Ok(());
             };
-            let mut lock = LockFile::acquire_at(&self.git, b"index")?;
+            let mut lock =
+                LockFile::acquire_at(&self.git, b"index", crate::fsx::FsyncComponent::Index)?;
             let snapshot = snapshot
                 .as_ref()
                 .ok_or(WorkflowError::Malformed("missing reset index snapshot"))?;
@@ -487,7 +489,7 @@ impl LocalRepository {
         };
         let mut index_lock = checkout
             .as_ref()
-            .map(|_| LockFile::acquire_at(&self.git, b"index"))
+            .map(|_| LockFile::acquire_at(&self.git, b"index", crate::fsx::FsyncComponent::Index))
             .transpose()?;
         self.check_head(&head, old)?;
         if let Some(snapshot) = &snapshot {
@@ -507,7 +509,13 @@ impl LocalRepository {
         }
         let packed_guard = self.store.lock_ref(&self.common, b"packed-refs")?;
         let mut orig_lock = old
-            .map(|_| LockFile::acquire_at(&self.git, b"ORIG_HEAD"))
+            .map(|_| {
+                LockFile::acquire_at(
+                    &self.git,
+                    b"ORIG_HEAD",
+                    crate::fsx::FsyncComponent::Reference,
+                )
+            })
             .transpose()?;
         if let (Some(lock), Some(old)) = (&mut orig_lock, old) {
             lock.write_all(&direct(old)?)?;

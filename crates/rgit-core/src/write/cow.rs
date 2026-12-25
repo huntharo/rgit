@@ -429,7 +429,7 @@ impl Donors {
                 crate::fsx::set_checkout_metadata(&file, bits)?;
                 let verified = same_bytes(&file, data)?;
                 if verified && sync {
-                    file.sync_all()?;
+                    crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Worktree)?;
                 }
                 Ok::<_, Error>(verified)
             })();
@@ -453,7 +453,7 @@ impl Donors {
                 let (reader, _) = parent.open_read(name)?;
                 let verified = same_bytes(&reader, data)?;
                 if verified && sync {
-                    file.sync_all()?;
+                    crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Worktree)?;
                 }
                 Ok::<_, Error>(verified)
             })();
@@ -732,7 +732,7 @@ pub(super) mod ledger {
 
     /// Record `(donor, clone)` pairs. A clone joins its donor's lineage.
     pub(super) fn merge(common: &Anchor, clones: &[(Meta, Meta)]) -> Result<(), Error> {
-        let mut lock = LockFile::private(common, LEDGER)?;
+        let mut lock = LockFile::private(common, LEDGER, crate::fsx::FsyncComponent::Worktree)?;
         let mut all = load(common)?;
         for (donor, clone) in clones {
             let lineage = all

@@ -20,18 +20,27 @@ reset variants and linked-worktree add/remove are later G1 issues.
 
 ## Invariants
 
-1. **Objects before names.** Every object rgit writes is synced (file and
-   containing directory on Unix) before an index entry or reference names it.
+Process-crash ordering, compare-and-swap locking, and handle-anchored
+filesystem isolation (invariants 1–5 below) are always enforced regardless of
+`core.fsync`. Power-loss durability (`fsync` / `F_FULLFSYNC` calls) is governed
+by Git-compatible `core.fsync`, `core.fsyncMethod`, and deprecated
+`core.fsyncObjectFiles` (see PWR-987 below).
+
+1. **Objects before names.** Every object rgit writes is written, published
+   to its object path, and (when `loose-object` or `pack` syncing is enabled by
+   `core.fsync`) synced before an index entry or reference names it.
    Before publishing, `commit` also syncs its parent commit and every tree of
-   the new commit (including ones that already existed), and `update_ref`
-   syncs the loose object it publishes. Blobs named by the index are durable
-   only if their writer synced them (rgit `add` does); packed objects are
-   assumed durable. No published reference points at an unavailable
+   the new commit when `loose-object` syncing is enabled, and `update_ref`
+   syncs the loose object it publishes when `loose-object` syncing is enabled.
+   Blobs named by the index are power-loss durable only if their writer synced
+   them; packed objects are synced by default (`pack` is enabled in
+   `committed,-loose-object`). No published reference points at an unavailable
    object; `update_ref` verifies existence (and commit type for
    `refs/heads/*`) before locking.
 2. **Lock then rename.** Index, `HEAD`, loose refs and `packed-refs` change only
-   through an exclusively created `<file>.lock`, fully written and synced, then
-   renamed over the target. Nothing is rewritten in place. A held lock refuses
+   through an exclusively created `<file>.lock`, fully written (and synced when
+   the target component is enabled in `core.fsync`), then renamed over the
+   target. Nothing is rewritten in place. A held lock refuses
    the operation with `Error::Locked` and leaves state unchanged. A crash can
    leave a stale lock, as with C Git; it is never silently broken.
 3. **Compare-and-swap.** A commit reads the HEAD target before writing objects
@@ -51,9 +60,11 @@ reset variants and linked-worktree add/remove are later G1 issues.
    same process; removal is a manual step after confirming no writer is
    running. Handled errors (no crash) remove their own locks and temporaries.
 
-Durability: on Unix, file content and directory entries are synced before
-publication. On Windows, std offers no directory sync; guarantees there are
-visibility/atomic-rename only.
+Durability: on Unix, file content and directory entries are synced for every
+component enabled in `core.fsync` using the configured `core.fsyncMethod`
+(default `core.fsync=committed,-loose-object`, `core.fsyncMethod=fsync`; set
+`core.fsync=all` for full power-loss durability across every write). On Windows,
+std offers no directory sync; guarantees there are visibility/atomic-rename only.
 
 ## Reference and reflog ordering
 
@@ -646,27 +657,65 @@ worktree mutation depends on several names, the locks still span the
 mutation and its corresponding publication to prevent partial projections
 on contention. A process death can still leave those Git locks.
 
-## One flush per publication (PWR-855, PWR-918)
+## One flush per publication (PWR-855, PWR-918) and `core.fsync` policy (PWR-987)
 
-On Darwin a complete sync has two steps. `fsync` hands a file to the drive,
-and `F_FULLFSYNC` empties the drive's cache, which covers every earlier
-write to that device. The second step costs about a hundred times the
-first. A writer hands over each object, lock and reflog line as it is
-written, and flushes once before the next rename that depends on them.
-`LockFile` flushes all outstanding writes of the process before it renames
-any lock, so invariants 1 and 2 don't depend on callers. Loose objects are
-flushed before they get their names, and worktree files before they replace
-a leaf. A failed flush publishes nothing and stays owed. Elsewhere a file is
-synced completely when it is written, as before. Directory syncs are unchanged.
+Every file and directory durability call in `rgit-core` routes through
+`fsx::FsyncPolicy` with an explicit `FsyncComponent` (`loose-object`, `pack`,
+`pack-metadata`, `commit-graph`, `index`, `reference`, `worktree`,
+`derived-metadata`) resolved across system, global, local, worktree,
+`GIT_CONFIG_*` environment, and CLI `-c` configuration:
 
-The copy-on-write sharing ledger (ADR-0011) is the one exception. It is
-handed over and renamed, and the next publication flushes it. A lost or
-damaged ledger is treated as absent and only repeats verified work.
+- **Default (`core.fsync` unset):** matches C Git's `committed,-loose-object`
+  (`pack`, `pack-metadata`, `commit-graph`, `derived-metadata`) with
+  `core.fsyncMethod=fsync` (plain `fsync(2)` on Unix/macOS, not Darwin
+  `F_FULLFSYNC`). Daily writes (`add`, `commit`, `checkout`, `switch`, `merge`,
+  `reset`, `stash`, `branch`, `tag`, `update-ref`, `worktree`) issue zero
+  `fsync`/`F_FULLFSYNC` syscalls while keeping 100% of process-crash ordering,
+  compare-and-swap locking, anchored `fsx`, failpoint, and APFS invariants.
+  Pack creation (`repack`, `receive-pack`, quarantine promotion) and
+  `commit-graph write` still sync their packs and derived metadata by default.
+- **`core.fsync` tokens:** case-insensitive comma-separated list applied
+  left-to-right (last-wins) with `-<component>` exclusions, `none` (clear all),
+  `default` or empty string `""` (reset to `committed,-loose-object`), `all`
+  (sync every component and parent directory on Unix), and aggregate aliases
+  `objects`, `derived-metadata`, `committed`, `added`, plus `multi-pack-index`
+  and `bitmap` mapped to `pack-metadata`.
+- **Deprecated `core.fsyncObjectFiles`:** honored (`true`/`batch`/`false` and
+  valueless `true`) when `core.fsync` is unset; `core.fsync` always overrides
+  it. `batch` enables `loose-object` and selects `core.fsyncMethod=batch` unless
+  `core.fsyncMethod` is explicitly configured.
+- **`core.fsyncMethod` strategies:**
+  - `fsync` (default): plain `fsync(2)` on Unix/macOS (`File::sync_all()` on
+    Windows).
+  - `writeout-only`: page-cache writeout (`fdatasync(2)` with `fsync(2)`
+    fallback on Linux, `fsync(2)` on macOS, `File::sync_all()` on Windows).
+  - `batch`: bulk page-cache writeout (`fsx::write_through`) followed by a
+    single drive-cache barrier (`fsx::settle`, `F_FULLFSYNC` on macOS) before
+    the next publication rename that depends on those writes. `LockFile` settles
+    all outstanding writes of the process before renaming any lock, so
+    invariants 1 and 2 never depend on callers; loose objects and worktree files
+    settle before replacing a leaf. A failed barrier publishes nothing and stays
+    owed.
+  - `full`: explicit `File::sync_all()` (`fcntl(F_FULLFSYNC)` on macOS) on
+    every synced file and parent directory for operators requesting full
+    drive-cache flushes on every barrier.
+- **Fail-closed validation:** invalid `core.fsync`, `core.fsyncMethod`, or
+  `core.fsyncObjectFiles` values fail closed with a typed configuration error
+  (exit 128 on the CLI). `rgit config` temporarily tolerates malformed values so
+  operators can inspect or `--unset` them.
+
+The copy-on-write sharing ledger (ADR-0011) is the one exception under
+`core.fsyncMethod=batch`. It is handed over and renamed, and the next
+publication flushes it. A lost or damaged ledger is treated as absent and only
+repeats verified work.
 
 In the tables above "synced" for a lock or reflog line that precedes a
-rename means handed to the drive. A process crash cannot tell the difference.
-After a power loss at `ref.logged` or earlier, the new reflog line may be
-missing. The reference still has its old value.
+rename means synced according to the active `core.fsync` / `core.fsyncMethod`
+policy (handed to the drive under `batch`, no-op when the component is disabled,
+and full drive barrier under `core.fsync=all` + `core.fsyncMethod=full`). A
+process crash cannot tell the difference. After a power loss at `ref.logged` or
+earlier, the new reflog line may be missing. The reference still has its old
+value.
 
 Checkout and merge take the index lock once. The journal pins the planned
 index. The published image adds the stat data of the files this checkout

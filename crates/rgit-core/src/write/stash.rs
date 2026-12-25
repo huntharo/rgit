@@ -616,6 +616,7 @@ impl LocalRepository {
         paths: &[Vec<u8>],
         prompt: Option<Selection<'_>>,
     ) -> Result<Option<(Oid, Vec<u8>)>, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         let (author, committer) = identities;
         self.preflight()?;
         let specs = Pathspecs::with_attributes(&self.store, paths)?;
@@ -976,7 +977,8 @@ impl LocalRepository {
             create_ref_dirs(&self.common, REF)?;
             create_ref_dirs(&self.common, LOG)?;
             let mut ref_lock = self.store.lock_ref(&self.common, REF)?;
-            let mut log_lock = LockFile::acquire_at(&self.common, LOG)?;
+            let mut log_lock =
+                LockFile::acquire_at(&self.common, LOG, crate::fsx::FsyncComponent::Reference)?;
             let packed = self.store.lock_ref(&self.common, b"packed-refs")?;
             ref_lock.write_all(&direct(id)?)?;
             ref_lock.sync_content()?;
@@ -1060,6 +1062,7 @@ impl LocalRepository {
         restore_index: bool,
         expected: Option<Oid>,
     ) -> Result<(Option<SavedStash>, Vec<Vec<u8>>), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.preflight()?;
         let stack = Stack::read(self)?;
         let (selected, entry) = stack.at(position)?;
@@ -1092,6 +1095,7 @@ impl LocalRepository {
     /// Refuses before the first write when the branch exists or local
     /// changes touch any path the entry records.
     pub fn stash_branch(&self, name: &[u8], position: usize) -> Result<SavedStash, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.preflight()?;
         let full = branch_name(name)?;
         if self.direct_ref(&full)?.is_some() {
@@ -1453,6 +1457,7 @@ impl LocalRepository {
     }
 
     fn drop_from_stack(&self, stack: &Stack, selected: Option<usize>) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         if let Some(table) = self.store.transport_reftable()? {
             return table
                 .edit_snapshot(|table, update| {
@@ -1516,7 +1521,8 @@ impl LocalRepository {
                 .map_err(boxed);
         }
         let mut ref_lock = self.store.lock_ref(&self.common, REF)?;
-        let mut log_lock = LockFile::acquire_at(&self.common, LOG)?;
+        let mut log_lock =
+            LockFile::acquire_at(&self.common, LOG, crate::fsx::FsyncComponent::Reference)?;
         let packed = self.store.lock_ref(&self.common, b"packed-refs")?;
         stack.confirm(self)?;
         let mut tip = None;

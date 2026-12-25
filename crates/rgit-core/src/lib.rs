@@ -162,6 +162,11 @@ pub mod filter;
 pub mod fsmonitor;
 
 pub use branch_query::{BranchListing, BranchSelection, TrackingStatus};
+pub use fsx::{
+    ExternalFsyncConfig, FsyncComponent, FsyncComponents, FsyncCounts, FsyncMethod, FsyncPolicy,
+    current_fsync_policy, measure_fsync, with_external_fsync_config,
+    with_external_fsync_config_and_includes, with_fsync_policy, with_permissive_fsync_config,
+};
 pub mod combined_diff;
 mod conversion;
 pub mod date_format;
@@ -404,6 +409,10 @@ fn parse_config_overrides(
     Ok(Some(Arc::new(store::config::Config::from_entries(entries))))
 }
 
+pub(crate) fn config_overrides() -> Option<Arc<store::config::Config>> {
+    CONFIG_OVERRIDES.with_borrow(Clone::clone)
+}
+
 /// Run `operation` with parsed CLI `-c key=value` overrides taking highest
 /// precedence over worktree and repository-local configuration on this thread.
 ///
@@ -424,8 +433,22 @@ pub fn with_config_overrides<T>(
     }
 
     let parsed = parse_config_overrides(overrides)?;
+    let policy = {
+        let external = fsx::external_fsync_config();
+        let pre = external.as_deref().map_or(&[][..], |cfg| &cfg.pre_repo);
+        let env_cmd = external.as_deref().map_or(&[][..], |cfg| &cfg.env_command);
+        let cli = parsed
+            .as_deref()
+            .map_or(&[][..], store::config::Config::entries);
+        match FsyncPolicy::resolve_entries(pre.iter().chain(env_cmd.iter()).chain(cli.iter())) {
+            Ok(policy) => policy,
+            Err(_) if fsx::allow_invalid_fsync_config() => FsyncPolicy::default(),
+            Err(error) => return Err(error.into()),
+        }
+    };
     let previous = CONFIG_OVERRIDES.with(|slot| slot.replace(parsed));
     let _restore = Restore(previous);
+    let _fsync = fsx::enter_fsync_policy(policy);
     Ok(operation())
 }
 
@@ -548,6 +571,18 @@ impl Repository {
         self.config_entry(key).map_or(Ok(None), |(config, entry)| {
             Ok(config.boolean(&entry.section, &entry.name)?)
         })
+    }
+
+    /// Resolve the effective [`FsyncPolicy`] for this repository from system,
+    /// global, repository-local, worktree, environment, and CLI `-c` config.
+    pub fn fsync_policy(&self) -> Result<FsyncPolicy, Error> {
+        Ok(self.inner.fsync_policy()?)
+    }
+
+    /// Activate this repository's resolved [`FsyncPolicy`] on the current
+    /// thread until the returned guard is dropped.
+    pub(crate) fn enter_fsync_policy(&self) -> Result<fsx::FsyncPolicyGuard, Error> {
+        Ok(self.inner.enter_fsync_policy()?)
     }
 
     pub fn is_bare(&self) -> bool {

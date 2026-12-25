@@ -15,7 +15,7 @@ use rgit_kernel::{
 
 use crate::{
     Error,
-    fsx::{Anchor, Kind, Root},
+    fsx::{Anchor, FsyncComponent, Kind, Root},
     reftable::{Change, LogChange, LogUpdate, Record, RefValue, Stack},
     store::{self, odb::ObjectDatabase},
 };
@@ -457,6 +457,7 @@ impl LocalRepository {
         self.write_branch(name, revision, true)
     }
     fn write_branch(&self, name: &[u8], revision: &[u8], force: bool) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.preflight()?;
         let name = branch_name(name)?;
         let id = self.resolve_commit(revision)?;
@@ -540,6 +541,7 @@ impl LocalRepository {
         is_ancestor(&self.store.object_database()?, id, tip)
     }
     pub fn delete_branch(&self, short: &[u8], force: bool) -> Result<Oid, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.preflight()?;
         let name = branch_name(short)?;
         let id = self
@@ -580,12 +582,14 @@ impl LocalRepository {
     }
 
     pub fn rename_branch(&self, old: Option<&[u8]>, new: &[u8]) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.rename_files_branch(old, new, false)
     }
 
     /// Plumbing moves the reference and its history only. Leave even a
     /// symbolic HEAD pointing at the original name and preserve branch config.
     pub fn rename_reference(&self, old: &[u8], new: &[u8], message: &[u8]) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.preflight()?;
         let (Some(old), Some(new)) = (old.strip_prefix(HEADS), new.strip_prefix(HEADS)) else {
             return Err(Error::UnsupportedCapability(
@@ -691,7 +695,11 @@ impl LocalRepository {
         self.check_branch(&old, Some(id))?;
         self.check_branch(&new, replaced)?;
         let packed = self.packed()?;
-        let mut new_log = LockFile::acquire_at(&self.common, &join(b"logs", &new))?;
+        let mut new_log = LockFile::acquire_at(
+            &self.common,
+            &join(b"logs", &new),
+            FsyncComponent::Reference,
+        )?;
         if let Some(history) = read(&self.common, &old_log, PACKED_LIMIT)? {
             new_log.write_all(&history)?;
         }
@@ -803,7 +811,7 @@ impl LocalRepository {
             confirm(&old_guard)?;
             self.check_branch(old, Some(id))?;
             remove_file(root, old)?;
-            sync_parent(root, old)?;
+            sync_parent(root, old, FsyncComponent::Reference)?;
         }
         failpoint("branch.nested-packed")?;
         // Unlink only empty directories on the old path. Never prune a
@@ -825,7 +833,7 @@ impl LocalRepository {
         // Keep a durable copy of the displaced history until the new log
         // exists. An interrupted retry can recover it for this exact move.
         const SAVE: &[u8] = b"rgit-nested-reflog";
-        let mut save = LockFile::acquire_at(root, SAVE)?;
+        let mut save = LockFile::acquire_at(root, SAVE, FsyncComponent::Reference)?;
         let key = [old, b"\0", new, b"\0", &direct(id)?].concat();
         let saved = read(root, SAVE, PACKED_LIMIT)?;
         let expected = if let Some(bytes) = &saved {
@@ -844,7 +852,7 @@ impl LocalRepository {
             save.write_all(&key)?;
             save.write_all(&data)?;
             save.commit_new()?;
-            save = LockFile::acquire_at(root, SAVE)?;
+            save = LockFile::acquire_at(root, SAVE, FsyncComponent::Reference)?;
             data
         };
         if history.is_some() {
@@ -853,12 +861,12 @@ impl LocalRepository {
                 return Err(WorkflowError::Conflict(old_log).into());
             }
             remove_file(root, &old_log)?;
-            sync_parent(root, &old_log)?;
+            sync_parent(root, &old_log, FsyncComponent::Reference)?;
         }
         drop(log_guard);
         prune_nested(root, &old_log, &new_log)?;
         create_ref_dirs(root, &new_log)?;
-        let mut log = LockFile::acquire_at(root, &new_log)?;
+        let mut log = LockFile::acquire_at(root, &new_log, FsyncComponent::Reference)?;
 
         if let Some(existing) = read_log_history(root, &new_log)?
             && (saved.is_none() || existing != expected)
@@ -880,7 +888,7 @@ impl LocalRepository {
             == Some([key.as_slice(), &expected].concat().as_slice())
         {
             remove_file(root, SAVE)?;
-            root.sync()?;
+            root.sync_component(FsyncComponent::Reference)?;
         }
         failpoint("branch.after-new-ref")?;
         if current {
@@ -903,12 +911,12 @@ impl LocalRepository {
         }
         if self.common.lstat(name)?.is_some() {
             remove_file(&self.common, name)?;
-            sync_parent(&self.common, name)?;
+            sync_parent(&self.common, name, FsyncComponent::Reference)?;
         }
         let log = join(b"logs", name);
         if log_parent && self.common.lstat(&log)?.is_some() {
             remove_file(&self.common, &log)?;
-            sync_parent(&self.common, &log)?;
+            sync_parent(&self.common, &log, FsyncComponent::Reference)?;
         }
         Ok(())
     }
@@ -925,14 +933,17 @@ impl LocalRepository {
         let path = join(b"logs", name);
         let (mut file, created) = anchor.open_append(&path, 0o666)?;
         file.write_all(&log_line(self.hash(), old, new, signature, message)?)?;
-        crate::fsx::write_through(&file)?;
+        crate::fsx::write_through(&file, FsyncComponent::Reference)?;
         if created {
-            sync_parent(anchor, &path)?;
+            sync_parent(anchor, &path, FsyncComponent::Reference)?;
         }
         Ok(())
     }
 
     pub(super) fn sync_object(&self, id: Oid) -> Result<(), Error> {
+        if !crate::fsx::current_fsync_policy().should_sync(FsyncComponent::LooseObject) {
+            return Ok(());
+        }
         let objects = self.common.sub(b"objects")?;
         let mut path = id.to_hex()?;
         path.insert(2, b'/');
@@ -941,8 +952,8 @@ impl LocalRepository {
                 // Windows needs write access to flush; packed/external writers
                 // retain their own durability guarantees there.
                 if cfg!(unix) {
-                    crate::fsx::write_through(&file)?;
-                    sync_parent(&objects, &path)?;
+                    crate::fsx::write_through(&file, FsyncComponent::LooseObject)?;
+                    sync_parent(&objects, &path, FsyncComponent::LooseObject)?;
                 }
             }
             Err(error) if missing(&error) => {}
@@ -1058,10 +1069,17 @@ pub(super) fn join(dir: &[u8], leaf: &[u8]) -> Vec<u8> {
     }
 }
 
-pub(super) fn sync_parent(root: &Anchor, path: &[u8]) -> Result<(), Error> {
+pub(super) fn sync_parent(
+    root: &Anchor,
+    path: &[u8],
+    component: FsyncComponent,
+) -> Result<(), Error> {
+    if !crate::fsx::current_fsync_policy().should_sync(component) {
+        return Ok(());
+    }
     match parents(path).next_back() {
-        Some(parent) => root.sub(parent)?.sync(),
-        None => root.sync(),
+        Some(parent) => root.sub(parent)?.sync_component(component),
+        None => root.sync_component(component),
     }
 }
 
@@ -1088,7 +1106,7 @@ fn prune_nested(root: &Anchor, old: &[u8], new: &[u8]) -> Result<(), Error> {
     for dir in parents(old).rev().take_while(|dir| dir.len() >= new.len()) {
         if root.lstat(dir)?.is_some_and(|m| m.kind == Kind::Dir) {
             root.rmdir(dir)?;
-            sync_parent(root, dir)?;
+            sync_parent(root, dir, FsyncComponent::Reference)?;
         }
     }
     Ok(())

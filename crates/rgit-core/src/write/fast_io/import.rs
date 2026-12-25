@@ -74,6 +74,7 @@ impl Repository {
         mut input: impl BufRead,
         options: &ImportOptions<'_>,
     ) -> Result<ImportStats, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let hash = self.object_hash();
         let common = self.common_anchor()?;
         crate::write::object::check_object_store(&common)?;
@@ -867,7 +868,7 @@ impl Importer<'_> {
                     .take(length),
             )?;
             file.write_all(id.as_bytes())?;
-            file.sync_all()?;
+            crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
             quarantine
                 .stage_index(&encode_index(id, &entries)?)
                 .map_err(transport_error)?;

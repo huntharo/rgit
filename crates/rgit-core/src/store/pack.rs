@@ -2176,7 +2176,7 @@ pub(crate) fn index_received(
             sink.write_all(&record)?;
         }
         digest = sink.finish()?;
-        output.sync_all()?;
+        crate::fsx::sync_file(&output, crate::fsx::FsyncComponent::Pack)?;
         drop(output);
         drop(pack);
         dir.replace_worktree(b"thick.lock", b"pack")?;

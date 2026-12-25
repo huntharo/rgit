@@ -171,6 +171,7 @@ impl Repository {
         allow_shared_reftable_only: bool,
         delete: Option<usize>,
     ) -> Result<Vec<ExpireDecision>, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         if refs.is_empty() && !options.all {
             return Ok(Vec::new());
         }
@@ -330,7 +331,7 @@ impl Repository {
         for (index, name, path, before, after, tip, new_tip) in plans {
             let root = &roots[index];
             let mut reference = self.inner.lock_ref(root, &name)?;
-            let mut log = LockFile::acquire_at(root, &path)?;
+            let mut log = LockFile::acquire_at(root, &path, crate::fsx::FsyncComponent::Reference)?;
             let confirm = || {
                 if self.files_tip(root, &name)? != tip
                     || store::read_optional(root, &path, LOG_LIMIT)?.as_deref() != Some(&before)

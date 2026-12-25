@@ -297,7 +297,7 @@ impl Repository {
                 thickened = Quarantine::new(&storage.objects).map_err(boxed)?;
                 let mut file = thickened.create_pack().map_err(boxed)?;
                 file.write_all(&bytes)?;
-                file.sync_all()?;
+                crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
                 validate_pack(&result, Some(self), strict)?;
                 (
                     &thickened,
@@ -333,7 +333,9 @@ impl Repository {
             )?;
         } else {
             storage.objects.mkdir(b"pack")?;
-            storage.objects.sync()?;
+            storage
+                .objects
+                .sync_component(crate::fsx::FsyncComponent::Pack)?;
             if let Some(index) = index {
                 let pack_dir = storage.objects.sub(b"pack")?;
                 let name = format!("pack-{}.pack", ObjectId::from(result.hash));
@@ -992,14 +994,15 @@ impl Repository {
         // The bitmap is synced and published before the MIDX naming it.
         let bitmap_lock = match &bitmap {
             Some((name, bytes)) => {
-                let mut lock = LockFile::acquire_at(&pack, name)?;
+                let mut lock =
+                    LockFile::acquire_at(&pack, name, crate::fsx::FsyncComponent::PackMetadata)?;
                 lock.write_all(bytes)?;
                 lock.sync_content()?;
                 Some(lock)
             }
             None => None,
         };
-        let mut lock = LockFile::acquire_at(&pack, MIDX)?;
+        let mut lock = LockFile::acquire_at(&pack, MIDX, crate::fsx::FsyncComponent::PackMetadata)?;
         lock.write_all(&data)?;
         lock.sync_content()?;
         if pack_files(&pack)? != files {
@@ -1017,7 +1020,11 @@ impl Repository {
         if pack.lstat(MIDX_DIR)?.is_some() {
             let midx_dir = pack.sub(MIDX_DIR)?;
             if let Some(chain_meta) = midx_dir.lstat(MIDX_CHAIN)? {
-                let chain_lock = LockFile::acquire_at(&midx_dir, MIDX_CHAIN)?;
+                let chain_lock = LockFile::acquire_at(
+                    &midx_dir,
+                    MIDX_CHAIN,
+                    crate::fsx::FsyncComponent::PackMetadata,
+                )?;
                 let old_layers = read_chain_hexes(&midx_dir, storage.hash)?;
                 check_file(&midx_dir, MIDX_CHAIN, Some(chain_meta))?;
                 chain_lock.confirm_ownership()?;
@@ -1025,7 +1032,7 @@ impl Repository {
                 for hex in old_layers {
                     unlink_layer_files(&midx_dir, &hex)?;
                 }
-                midx_dir.sync()?;
+                midx_dir.sync_component(crate::fsx::FsyncComponent::PackMetadata)?;
             }
         }
         Ok(bitmap.is_some())
@@ -1050,7 +1057,7 @@ impl Repository {
             return Ok(false);
         }
         if pack.mkdir(MIDX_DIR)? {
-            pack.sync()?;
+            pack.sync_component(crate::fsx::FsyncComponent::PackMetadata)?;
         }
         let midx_dir = pack.sub(MIDX_DIR)?;
         let (old_chain_meta, chain_hexes, existing_layers) =
@@ -1123,7 +1130,11 @@ impl Repository {
         let layer_name = midx_layer_filename(&new_hex);
         let bitmap_name = midx_bitmap_filename(&new_hex);
 
-        let mut chain_lock = LockFile::acquire_at(&midx_dir, MIDX_CHAIN)?;
+        let mut chain_lock = LockFile::acquire_at(
+            &midx_dir,
+            MIDX_CHAIN,
+            crate::fsx::FsyncComponent::PackMetadata,
+        )?;
         if pack_files(&pack)? != files {
             return Err(changed("pack inventory"));
         }
@@ -1150,11 +1161,12 @@ impl Repository {
 
         // Retire any superseded standalone MIDX after the chain is durable.
         if let Some(standalone_meta) = pack.lstat(MIDX)? {
-            let standalone_lock = LockFile::acquire_at(&pack, MIDX)?;
+            let standalone_lock =
+                LockFile::acquire_at(&pack, MIDX, crate::fsx::FsyncComponent::PackMetadata)?;
             check_file(&pack, MIDX, Some(standalone_meta))?;
             standalone_lock.confirm_ownership()?;
             pack.unlink(MIDX)?;
-            pack.sync()?;
+            pack.sync_component(crate::fsx::FsyncComponent::PackMetadata)?;
         }
         Ok(bitmap_bytes.is_some())
     }
@@ -1261,7 +1273,11 @@ impl Repository {
         let layer_name = midx_layer_filename(&new_hex);
         let bitmap_name = midx_bitmap_filename(&new_hex);
 
-        let mut chain_lock = LockFile::acquire_at(&midx_dir, MIDX_CHAIN)?;
+        let mut chain_lock = LockFile::acquire_at(
+            &midx_dir,
+            MIDX_CHAIN,
+            crate::fsx::FsyncComponent::PackMetadata,
+        )?;
         if pack_files(&pack)? != files {
             return Err(changed("pack inventory"));
         }
@@ -1296,7 +1312,7 @@ impl Repository {
                 unlink_layer_files(&midx_dir, hex)?;
             }
         }
-        midx_dir.sync()?;
+        midx_dir.sync_component(crate::fsx::FsyncComponent::PackMetadata)?;
         Ok(bitmap_bytes.is_some())
     }
 
@@ -1390,7 +1406,7 @@ pub fn index_pack_file_with_options(
     let rev = (write_rev && name.ends_with(b".idx"))
         .then(|| store::pack::encode_reverse_from_index(result.hash.kind(), &result.index))
         .transpose()?;
-    let mut lock = LockFile::acquire_at(&dir, name)?;
+    let mut lock = LockFile::acquire_at(&dir, name, crate::fsx::FsyncComponent::PackMetadata)?;
     lock.write_all(&result.index)?;
     lock.sync_content()?;
     check_file(&pack_dir, pack_name, Some(old_pack))?;
@@ -1676,7 +1692,7 @@ fn unlink_layer_files(midx_dir: &Anchor, hex: &[u8]) -> Result<(), Error> {
 }
 
 pub(super) fn publish_sidecar_at(dir: &Anchor, name: &[u8], bytes: &[u8]) -> Result<(), Error> {
-    let mut lock = LockFile::acquire_at(dir, name)?;
+    let mut lock = LockFile::acquire_at(dir, name, crate::fsx::FsyncComponent::PackMetadata)?;
     if let Some(existing) = store::read_optional(dir, name, bytes.len())?
         && existing == bytes
     {
@@ -1692,7 +1708,7 @@ fn ingest(stage: &Quarantine<'_>, input: impl Read) -> Result<(), Error> {
     if io::copy(&mut input.take(MAX_STREAM_PACK + 1), &mut file)? > MAX_STREAM_PACK {
         return Err(store::Error::Limit("pack size").into());
     }
-    file.sync_all()?;
+    crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
     Ok(())
 }
 
@@ -1761,12 +1777,14 @@ fn publish_pack_files_at(
         ));
     }
     let old_index = idx_dir.lstat(idx_name)?;
-    let mut idx_lock = LockFile::acquire_at(idx_dir, idx_name)?;
+    let mut idx_lock =
+        LockFile::acquire_at(idx_dir, idx_name, crate::fsx::FsyncComponent::PackMetadata)?;
     idx_lock.write_all(bytes)?;
     idx_lock.sync_content()?;
     match pack_dir.lstat(pack_name)? {
         None => {
-            let mut pack_lock = LockFile::acquire_at(pack_dir, pack_name)?;
+            let mut pack_lock =
+                LockFile::acquire_at(pack_dir, pack_name, crate::fsx::FsyncComponent::Pack)?;
             let mut buffer = [0; 32 * 1024];
             loop {
                 let n = data.read(&mut buffer)?;

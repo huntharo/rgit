@@ -32,6 +32,7 @@ impl LocalRepository {
         worktree: bool,
         revision: Option<&[u8]>,
     ) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.restore_selected(paths, staged, worktree, revision, None)
     }
 
@@ -47,6 +48,7 @@ impl LocalRepository {
         revision: &[u8],
         intent: bool,
     ) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.restore_selected(paths, true, false, Some(revision), Some(intent))
     }
 
@@ -284,7 +286,7 @@ pub(super) fn prepare_index_bytes<'a>(
     snapshot: &IndexSnapshot,
     bytes: Option<&[u8]>,
 ) -> Result<LockFile<'a>, Error> {
-    let mut lock = LockFile::acquire_at(&repo.git, b"index")?;
+    let mut lock = LockFile::acquire_at(&repo.git, b"index", crate::fsx::FsyncComponent::Index)?;
     snapshot.confirm(&repo.git)?;
     if let Some(bytes) = bytes {
         lock.write_all(bytes)?;

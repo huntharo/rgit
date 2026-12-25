@@ -440,10 +440,12 @@ impl Repository {
     }
 
     pub fn bisect(&self, action: BisectAction<'_>) -> Result<BisectOutcome, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         self.bisect_checked(action, None, false)
     }
 
     pub fn bisect_run(&self, runner: &mut impl BisectRunner) -> Result<BisectOutcome, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let local = self.bisect_repository()?;
         let db = local.store.object_database().map_err(boxed)?;
         let bisect = Bisect {
@@ -510,6 +512,7 @@ impl Repository {
     /// revision resolved before the first write, so a malformed or
     /// unsupported directive leaves the repository untouched.
     pub fn bisect_replay(&self, script: &[u8]) -> Result<Vec<BisectOutcome>, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         if script.len() > LIMIT {
             return Err(WorkflowError::Limit("bisect replay script").into());
         }
@@ -1458,7 +1461,7 @@ impl Bisect<'_> {
         } else {
             None
         };
-        let mut journal = LockFile::private(git, JOURNAL)?;
+        let mut journal = LockFile::private(git, JOURNAL, crate::fsx::FsyncComponent::Reference)?;
         let already = read(git, JOURNAL, JOURNAL_LIMIT)?;
         if already.is_some() != recovery
             || (recovery && already.as_deref() != Some(&plan.encode()?))
@@ -1475,7 +1478,8 @@ impl Bisect<'_> {
             return Err(malformed());
         }
         let mut head_lock = local.store.lock_ref(git, HEAD)?;
-        let mut index_lock = LockFile::acquire_at(git, b"index")?;
+        let mut index_lock =
+            LockFile::acquire_at(git, b"index", crate::fsx::FsyncComponent::Index)?;
         let _packed = local.store.lock_ref(&local.common, b"packed-refs")?;
         let mut branch_guards = Vec::new();
         let branches: BTreeSet<_> = [&plan.old, &plan.target]
@@ -1501,7 +1505,10 @@ impl Bisect<'_> {
             FIRST_PARENT,
             BISECT_HEAD,
         ] {
-            busy.insert(name.to_vec(), LockFile::acquire_at(git, name)?);
+            busy.insert(
+                name.to_vec(),
+                LockFile::acquire_at(git, name, crate::fsx::FsyncComponent::Reference)?,
+            );
         }
         let (before_terms, after_terms) =
             if let Some(edit) = plan.changes.iter().find(|edit| edit.name == TERMS) {
@@ -1552,7 +1559,14 @@ impl Bisect<'_> {
             let table_edit = stack.is_some() && is_table_edit(&edit.name);
             if !table_edit {
                 if !busy.contains_key(&edit.name) {
-                    busy.insert(edit.name.clone(), LockFile::acquire_at(git, &edit.name)?);
+                    busy.insert(
+                        edit.name.clone(),
+                        LockFile::acquire_at(
+                            git,
+                            &edit.name,
+                            crate::fsx::FsyncComponent::Reference,
+                        )?,
+                    );
                 }
                 let actual = read(git, &edit.name, LIMIT)?;
                 if actual != edit.before && !(recovery && actual == edit.after) {
@@ -1657,7 +1671,7 @@ impl Bisect<'_> {
         }
         failpoint("bisect.before-journal-removal")?;
         git.unlink(JOURNAL)?;
-        git.sync()
+        git.sync_component(crate::fsx::FsyncComponent::Reference)
     }
 }
 
@@ -1691,9 +1705,10 @@ fn publish(
             .rposition(|&byte| byte == b'/')
             .map(|i| edit.name.split_at(i))
         {
-            git.sub(parent)?.sync()
+            git.sub(parent)?
+                .sync_component(crate::fsx::FsyncComponent::Reference)
         } else {
-            git.sync()
+            git.sync_component(crate::fsx::FsyncComponent::Reference)
         }
     }
 }

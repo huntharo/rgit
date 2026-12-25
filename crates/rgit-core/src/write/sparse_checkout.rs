@@ -370,6 +370,7 @@ impl Repository {
         action: SparseAction<'_>,
         options: SparseOptions,
     ) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let repo = LocalRepository::from_store(crate::store::Repository::discover_transport(
             self.work_dir().ok_or(Error::UnsupportedCapability(
                 "sparse checkout without a worktree",
@@ -616,19 +617,30 @@ impl Repository {
         }
         let operation = crate::write::Advisory::acquire(&repo.git, OPERATION)?;
         let mut common_config_lock = if let Some((_, updated)) = &common_config {
-            let mut lock = LockFile::acquire_at(&repo.common, b"config")?;
+            let mut lock = LockFile::acquire_at(
+                &repo.common,
+                b"config",
+                crate::fsx::FsyncComponent::Reference,
+            )?;
             lock.write_all(updated)?;
             lock.sync_content()?;
             Some(lock)
         } else {
             None
         };
-        let mut config_lock = LockFile::acquire_at(config_root, config_name)?;
-        let mut index_lock = LockFile::acquire_at(&repo.git, INDEX)?;
+        let mut config_lock = LockFile::acquire_at(
+            config_root,
+            config_name,
+            crate::fsx::FsyncComponent::Reference,
+        )?;
+        let mut index_lock =
+            LockFile::acquire_at(&repo.git, INDEX, crate::fsx::FsyncComponent::Index)?;
         if repo.git.mkdir(b"info")? {
-            repo.git.sync()?;
+            repo.git
+                .sync_component(crate::fsx::FsyncComponent::Reference)?;
         }
-        let mut pattern_lock = LockFile::acquire_at(&repo.git, PATTERNS)?;
+        let mut pattern_lock =
+            LockFile::acquire_at(&repo.git, PATTERNS, crate::fsx::FsyncComponent::Reference)?;
         let confirm = || {
             if let Some((previous, _)) = &common_config
                 && read(&repo.common, b"config", LIMIT)? != *previous
@@ -668,7 +680,8 @@ impl Repository {
                 .map(|(&id, data)| (id, ObjectKind::Tree, data.as_slice())),
         )?;
         if pending.is_none() {
-            let mut journal = LockFile::private(&repo.git, JOURNAL)?;
+            let mut journal =
+                LockFile::private(&repo.git, JOURNAL, crate::fsx::FsyncComponent::Index)?;
             journal.write_all(&projection.journal())?;
             journal.commit()?;
         }
@@ -694,7 +707,7 @@ impl Repository {
                     && wt.lstat(path)? == Some(meta)
                 {
                     match wt.rmdir(path) {
-                        Ok(()) => sync_parent(wt, path)?,
+                        Ok(()) => sync_parent(wt, path, crate::fsx::FsyncComponent::Worktree)?,
                         Err(Error::Io(error))
                             if matches!(
                                 error.kind(),
@@ -730,7 +743,7 @@ impl Repository {
                 return Err(WorkflowError::Conflict(JOURNAL.to_vec()).into());
             }
             repo.git.unlink(JOURNAL)?;
-            repo.git.sync()
+            repo.git.sync_component(crate::fsx::FsyncComponent::Index)
         };
         effects().map_err(|source| {
             WorkflowError::Interrupted {

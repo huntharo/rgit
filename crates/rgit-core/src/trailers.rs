@@ -665,7 +665,7 @@ pub fn interpret_file(
     if !in_place {
         return Ok(result);
     }
-    let mut lock = LockFile::acquire_at(&root, name)?;
+    let mut lock = LockFile::acquire_at(&root, name, crate::fsx::FsyncComponent::Worktree)?;
     let confirm = || {
         let current = crate::store::read_optional(&root, name, INPUT_LIMIT)?;
         if root.lstat(name)? != Some(previous) || current.as_deref() != Some(&input) {

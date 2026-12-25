@@ -1106,12 +1106,12 @@ impl Repository {
         }
         let git = &storage.git;
         if git.mkdir(b"lost-found")? {
-            git.sync()?;
+            git.sync_component(crate::fsx::FsyncComponent::LooseObject)?;
         }
         let dir = git.sub(b"lost-found")?;
         for leaf in [b"commit".as_slice(), b"other"] {
             if dir.mkdir(leaf)? {
-                dir.sync()?;
+                dir.sync_component(crate::fsx::FsyncComponent::LooseObject)?;
             }
         }
         for &(kind, id) in dangling {
@@ -1127,7 +1127,8 @@ impl Repository {
                 format!("{hex}\n").into_bytes()
             };
             let path = join(leaf, hex.as_bytes());
-            let mut lock = LockFile::acquire_at(&dir, &path)?;
+            let mut lock =
+                LockFile::acquire_at(&dir, &path, crate::fsx::FsyncComponent::LooseObject)?;
             lock.write_all(&content)?;
             lock.sync_content()?;
             failpoint("fsck.lost-found-before-publish")?;

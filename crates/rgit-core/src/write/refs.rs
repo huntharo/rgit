@@ -104,6 +104,7 @@ impl Repository {
     /// [`RefPublishedUnsyncedError`] and [`RefPublishedUnreachableError`] for
     /// failures around publication.
     pub fn update_ref(&self, update: &RefUpdate) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let anchors = RefAnchors::open(self)?;
         super::object::check_object_store(&anchors.common)?;
         self.publish_ref(
@@ -902,9 +903,17 @@ pub(super) fn create_ref_dirs(anchor: &Anchor, rel: &[u8]) -> Result<(), Error> 
 
 /// Sync the directory containing `rel` (below `anchor`).
 fn sync_parent_dir(anchor: &Anchor, rel: &[u8]) -> Result<(), Error> {
+    let component = if anchor.root() == crate::fsx::Root::Worktree {
+        crate::fsx::FsyncComponent::Worktree
+    } else {
+        crate::fsx::FsyncComponent::Reference
+    };
+    if !crate::fsx::current_fsync_policy().should_sync(component) {
+        return Ok(());
+    }
     match rel.iter().rposition(|byte| *byte == b'/') {
-        Some(slash) => anchor.sub(&rel[..slash])?.sync(),
-        None => anchor.sync(),
+        Some(slash) => anchor.sub(&rel[..slash])?.sync_component(component),
+        None => anchor.sync_component(component),
     }
 }
 
@@ -979,7 +988,7 @@ pub(super) fn append_reflog(anchor: &Anchor, rel: &[u8], line: &[u8]) -> std::io
     // One write call so concurrent appenders do not interleave within a line.
     file.write_all(line)?;
     // The reference lock's publication flushes the drive before its rename.
-    crate::fsx::write_through(&file).map_err(io)?;
+    crate::fsx::write_through(&file, crate::fsx::FsyncComponent::Reference).map_err(io)?;
     if created {
         sync_parent_dir(anchor, rel).map_err(io)?;
     }
@@ -1424,8 +1433,14 @@ impl Repository {
                     }
                     sync_log_batch(&files)?;
                 }
-                for dir in directories {
-                    anchor.sub(dir)?.sync()?;
+                if crate::fsx::current_fsync_policy()
+                    .should_sync(crate::fsx::FsyncComponent::Reference)
+                {
+                    for dir in directories {
+                        anchor
+                            .sub(dir)?
+                            .sync_component(crate::fsx::FsyncComponent::Reference)?;
+                    }
                 }
                 super::failpoint("transport.ref-logged")?;
                 Ok(())
@@ -1491,7 +1506,11 @@ impl Repository {
                         deletes.insert(name);
                         if log_meta.is_some() {
                             super::branch::preflight_path(anchor, &log)?;
-                            Some(LockFile::acquire_at(anchor, &log)?)
+                            Some(LockFile::acquire_at(
+                                anchor,
+                                &log,
+                                crate::fsx::FsyncComponent::Reference,
+                            )?)
                         } else {
                             None
                         }
@@ -1758,8 +1777,13 @@ impl Repository {
                     removed_from.insert(&name[..end]);
                 }
             }
-            for dir in removed_from {
-                anchor.sub(dir)?.sync()?;
+            if crate::fsx::current_fsync_policy().should_sync(crate::fsx::FsyncComponent::Reference)
+            {
+                for dir in removed_from {
+                    anchor
+                        .sub(dir)?
+                        .sync_component(crate::fsx::FsyncComponent::Reference)?;
+                }
             }
             super::failpoint("transport.atomic-packed-prepared")?;
         }
@@ -1779,17 +1803,32 @@ impl Repository {
 }
 
 /// Bound both outstanding descriptors and synchronous flushes. Each log
-/// still reaches stable storage before the packed-refs publication.
+/// still reaches stable storage before the packed-refs publication when
+/// `reference` syncing is enabled.
 fn sync_log_batch(files: &[std::fs::File]) -> std::io::Result<()> {
-    if files.is_empty() {
+    let policy = crate::fsx::current_fsync_policy();
+    if files.is_empty() || !policy.should_sync(crate::fsx::FsyncComponent::Reference) {
         return Ok(());
     }
-    std::thread::scope(|scope| {
+    let scope = crate::fsx::current_fsync_scope();
+    std::thread::scope(|scope_runner| {
         let mut workers = Vec::new();
         for chunk in files.chunks(files.len().div_ceil(4)) {
-            workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                chunk.iter().try_for_each(std::fs::File::sync_all)
-            })?);
+            let fsync_scope = scope.clone();
+            workers.push(
+                std::thread::Builder::new().spawn_scoped(scope_runner, move || {
+                    let _policy = crate::fsx::enter_fsync_policy(policy);
+                    let _scope = crate::fsx::enter_fsync_scope(fsync_scope);
+                    for file in chunk {
+                        crate::fsx::write_through(file, crate::fsx::FsyncComponent::Reference)
+                            .map_err(|error| match error {
+                                Error::Io(io) => io,
+                                other => std::io::Error::other(other),
+                            })?;
+                    }
+                    Ok::<(), std::io::Error>(())
+                })?,
+            );
         }
         for worker in workers {
             worker

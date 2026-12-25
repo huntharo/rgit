@@ -105,7 +105,14 @@ pub(super) fn transfer(
         let target = root.sub(b"pack")?;
         for (id, [data, index]) in &pairs {
             cancel.check()?;
-            install(pack, data, &target, hardlinks, super::wire::MAX_STREAM_PACK)?;
+            install(
+                pack,
+                data,
+                &target,
+                hardlinks,
+                super::wire::MAX_STREAM_PACK,
+                crate::fsx::FsyncComponent::Pack,
+            )?;
             check_pack_trailer(&target, data, id.oid())?;
             failpoint("transport.pack-before-index")?;
             install(
@@ -114,9 +121,10 @@ pub(super) fn transfer(
                 &target,
                 hardlinks,
                 crate::store::odb::PACK_INDEX_LIMIT as u64,
+                crate::fsx::FsyncComponent::PackMetadata,
             )?;
         }
-        target.sync()?;
+        target.sync_component(crate::fsx::FsyncComponent::Pack)?;
     }
     for group in loose_ids.chunk_by(|a, b| a.1 == b.1) {
         let prefix = &group[0].1;
@@ -125,11 +133,23 @@ pub(super) fn transfer(
         let target = root.sub(prefix)?;
         for (_, _, leaf) in group {
             cancel.check()?;
-            install(&fan, leaf, &target, hardlinks, 65 * 1024 * 1024)?;
+            install(
+                &fan,
+                leaf,
+                &target,
+                hardlinks,
+                65 * 1024 * 1024,
+                crate::fsx::FsyncComponent::LooseObject,
+            )?;
         }
-        target.sync()?;
+        target.sync_component(crate::fsx::FsyncComponent::LooseObject)?;
     }
-    root.sync()?;
+    if !pairs.is_empty() {
+        root.sync_component(crate::fsx::FsyncComponent::Pack)?;
+    }
+    if !loose_ids.is_empty() {
+        root.sync_component(crate::fsx::FsyncComponent::LooseObject)?;
+    }
 
     // Validate the staged inodes, including every record and every loose
     // object. The destination has no alternates and stays private until all
@@ -225,6 +245,7 @@ fn install(
     target: &Anchor,
     hardlinks: bool,
     limit: u64,
+    component: crate::fsx::FsyncComponent,
 ) -> Result<(), Error> {
     use io::Read;
 
@@ -242,7 +263,10 @@ fn install(
                 if meta.id != observed.id || meta.len != observed.len {
                     return Err(Error::Protocol("local clone object changed while linking"));
                 }
-                crate::write::object::sync_read_only(&linked)?;
+                #[cfg(unix)]
+                crate::fsx::sync_file(&linked, component)?;
+                #[cfg(not(unix))]
+                let _ = linked;
                 return Ok(());
             }
             Err(crate::Error::Io(error)) if error.kind() == io::ErrorKind::CrossesDevices => {}
@@ -255,6 +279,6 @@ fn install(
     if io::copy(&mut input.take(limit + 1), &mut output)? != observed.len {
         return Err(Error::Protocol("local clone object changed while copying"));
     }
-    output.sync_all()?;
+    crate::fsx::sync_file(&output, component)?;
     Ok(())
 }

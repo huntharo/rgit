@@ -254,7 +254,7 @@ pub(super) fn install_config(
     set(b"remote", Some(remote), b"promisor", b"true")?;
     set(b"remote", Some(remote), b"partialclonefilter", &filter)?;
     let common = repo.inner.shared();
-    let mut lock = LockFile::acquire_at(common, b"config")?;
+    let mut lock = LockFile::acquire_at(common, b"config", crate::fsx::FsyncComponent::Reference)?;
     let disk = store::read_optional(common, b"config", store::METADATA_LIMIT)?;
     if edits.is_empty() && add.is_empty() && disk.as_deref() == Some(current.raw()) {
         lock.confirm_ownership()?;
@@ -322,6 +322,7 @@ impl Repository {
         no_sparse: bool,
         options: &Options,
     ) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         if !no_sparse && self.config_bool("core.sparsecheckout")?.unwrap_or(false) {
             return Err(Error::Protocol("sparse backfill requires --no-sparse"));
         }
@@ -536,6 +537,7 @@ fn retrieve(
     missing: &BTreeSet<Oid>,
     options: &Options,
 ) -> Result<(), Error> {
+    let _fsync = repo.enter_fsync_policy()?;
     let super::Approved {
         url, executable, ..
     } = approve(Some(repo), name, super::SshService::Upload, options)?;
@@ -574,7 +576,7 @@ fn retrieve(
                 "promisor object fetch returned shallow boundaries",
             ));
         }
-        file.sync_all()?;
+        crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
         drop(file);
         let (pack, _) = quarantine.verify(
             repo.object_hash(),

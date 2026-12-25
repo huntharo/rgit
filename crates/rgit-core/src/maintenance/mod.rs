@@ -97,10 +97,12 @@ struct Storage<'a> {
     objects: Anchor,
     db: ObjectDatabase,
     hash: HashKind,
+    _fsync: crate::fsx::FsyncPolicyGuard,
 }
 
 impl<'a> Storage<'a> {
     fn open(repo: &'a Repository) -> Result<Self, Error> {
+        let _fsync = repo.enter_fsync_policy()?;
         let common = repo.common_anchor()?;
         let git = repo.git_dir_anchor()?;
         let hash = repo.object_hash();
@@ -113,6 +115,7 @@ impl<'a> Storage<'a> {
             objects,
             db,
             hash,
+            _fsync,
         })
     }
 
@@ -513,7 +516,7 @@ fn publish(
     data: &[u8],
     pause: &'static str,
 ) -> Result<(), Error> {
-    let mut lock = LockFile::acquire_at(anchor, path)?;
+    let mut lock = LockFile::acquire_at(anchor, path, crate::fsx::FsyncComponent::CommitGraph)?;
     if read_optional(anchor, path, crate::store::commit_graph::MAX_FILE)?.as_deref() != old {
         return Err(changed(&String::from_utf8_lossy(path)));
     }

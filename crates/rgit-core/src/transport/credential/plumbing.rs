@@ -352,7 +352,7 @@ fn rewrite(
     pattern: &Credential,
     insert: Option<&Credential>,
 ) -> Result<(), Error> {
-    let mut lock = LockFile::acquire_at(anchor, name)?;
+    let mut lock = LockFile::acquire_at(anchor, name, crate::fsx::FsyncComponent::Reference)?;
     let before = anchor.lstat(name)?;
     let existing = read(anchor, name)?.unwrap_or_default();
     let mut next = insert.map(Credential::url).transpose()?.unwrap_or_default();

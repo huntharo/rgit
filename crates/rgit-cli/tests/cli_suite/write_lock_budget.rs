@@ -8,8 +8,20 @@ struct Trace(Vec<(String, String)>);
 
 impl Trace {
     fn run(root: &Path, args: &[&str]) -> Result<Self> {
+        Self::run_with(
+            root,
+            &["-c", "core.fsync=all", "-c", "core.fsyncMethod=batch"],
+            args,
+        )
+    }
+
+    fn run_default(root: &Path, args: &[&str]) -> Result<Self> {
+        Self::run_with(root, &[], args)
+    }
+
+    fn run_with(root: &Path, prefix: &[&str], args: &[&str]) -> Result<Self> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rgit"));
-        command.current_dir(root).args(args);
+        command.current_dir(root).args(prefix).args(args);
         for (key, value) in git_command(root).get_envs() {
             match value {
                 Some(value) => command.env(key, value),
@@ -18,14 +30,14 @@ impl Trace {
         }
         let output = command.env("RGIT_TEST_TRACE_WRITES", "1").output()?;
         let stderr = String::from_utf8(output.stderr)?;
-        assert!(output.status.success(), "{args:?}: {stderr}");
+        assert!(output.status.success(), "{prefix:?} {args:?}: {stderr}");
         let events = stderr
             .lines()
             .filter_map(|line| line.strip_prefix("rgit-test-write "))
             .filter_map(|line| line.split_once(' '))
             .map(|(event, name)| (event.to_owned(), name.to_owned()))
             .collect();
-        eprintln!("{args:?} {events:?}");
+        eprintln!("{prefix:?} {args:?} {events:?}");
         Ok(Self(events))
     }
 
@@ -66,7 +78,7 @@ impl Trace {
                 "flush" => owed = false,
                 "publish" if name == "rgit-cow-ledger" => {}
                 "publish" => assert!(
-                    !owed || !cfg!(target_os = "macos"),
+                    !owed || !cfg!(unix),
                     "{name} was published before its drive flush: {:?}",
                     self.0
                 ),
@@ -99,7 +111,7 @@ fn fixture(root: &Path) -> Result {
     Ok(())
 }
 
-/// The command, its locks, and its drive flush budget on Darwin.
+/// The command, its locks, and its drive flush budget on Unix.
 type Budget<'a> = (&'a [&'a str], &'a [(&'a str, usize)], usize);
 
 #[test]
@@ -141,7 +153,7 @@ fn write_commands_stay_within_lock_and_flush_budgets() -> Result {
             "{args:?}"
         );
         trace.assert_published_after_flush();
-        if cfg!(target_os = "macos") {
+        if cfg!(unix) {
             assert!(
                 trace.count("flush") <= *flushes,
                 "{args:?} flushed {} times: {:?}",
@@ -171,7 +183,7 @@ fn fast_forward_merge_publishes_each_file_once() -> Result {
         .sum();
     assert!(journal <= 3, "{locks:?}");
     trace.assert_published_after_flush();
-    if cfg!(target_os = "macos") {
+    if cfg!(unix) {
         // Journal and ORIG_HEAD, worktree, index and journal, reference.
         assert!(trace.count("flush") <= 4, "{:?}", trace.0);
     }
@@ -205,6 +217,8 @@ fn checkout_from_a_donor_worktree_flushes_once_per_phase() -> Result {
         assert_eq!(trace.acquired().get("rgit-cow-ledger"), Some(&1));
         let ledger = fs::read_to_string(root.join(".git/rgit-cow-ledger"))?;
         assert_eq!(ledger.lines().count(), 1 + 2 * 12, "{ledger}");
+    }
+    if cfg!(unix) {
         // Journal, worktree, index, HEAD.
         assert!(trace.count("flush") <= 4, "{:?}", trace.0);
     }
@@ -252,7 +266,7 @@ fn merge_commit_locks_the_index_after_writing_objects() -> Result {
     git(root, &["commit", "-qm", "diverge"])?;
     let merge = Trace::run(root, &["merge", "--no-ff", "--no-commit", "side"])?;
     merge.assert_published_after_flush();
-    if cfg!(target_os = "macos") {
+    if cfg!(unix) {
         // Merged trees, journal and ORIG_HEAD, the three markers, worktree,
         // index and journal.
         assert!(merge.count("flush") <= 5, "{:?}", merge.0);
@@ -260,9 +274,11 @@ fn merge_commit_locks_the_index_after_writing_objects() -> Result {
     let commit = Trace::run(root, &["commit", "-m", "merged"])?;
     commit.assert_published_after_flush();
     assert_eq!(commit.acquired().get("index"), Some(&1), "{:?}", commit.0);
-    if cfg!(target_os = "macos") {
+    if cfg!(unix) {
         assert!(commit.flushes_while_holding("index") <= 2, "{:?}", commit.0);
-        assert!(commit.count("flush") <= 3, "{:?}", commit.0);
+        // Merged trees, commit object (now traced through fsx::sync_file),
+        // integration journal, and branch ref publication.
+        assert!(commit.count("flush") <= 4, "{:?}", commit.0);
     }
     git(root, &["diff", "--quiet", "HEAD"])?;
     git(root, &["rev-parse", "--verify", "HEAD^2"])?;
@@ -310,11 +326,7 @@ fn locks_and_flushes_do_not_scale_with_changed_files() -> Result {
             let flushes = trace.count("flush");
             // Installing objects or files flushes once per batch of at
             // least 24. Everything else is constant.
-            let bound = if cfg!(target_os = "macos") {
-                4 + changed / 24
-            } else {
-                0
-            };
+            let bound = if cfg!(unix) { 4 + changed / 24 } else { 0 };
             assert!(
                 flushes <= bound,
                 "{args:?} of {changed}: {flushes} flushes: {:?}",
@@ -331,5 +343,37 @@ fn locks_and_flushes_do_not_scale_with_changed_files() -> Result {
         previous = Some(counts);
         git(root, &["fsck", "--strict", "--no-dangling"])?;
     }
+    Ok(())
+}
+
+/// Under default `core.fsync` (`committed,-loose-object`), daily write
+/// commands (`add`, `commit`, `checkout`, `merge`) issue zero file/directory
+/// fsyncs and zero drive flushes while retaining identical lock discipline.
+#[test]
+fn default_core_fsync_issues_zero_flushes_on_daily_writes() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fixture(root)?;
+    for i in 20..24 {
+        fs::write(
+            root.join(format!("d{}/s{}/f{i}", i % 8, i % 3)),
+            format!("default-edit {i}\n"),
+        )?;
+    }
+    git(root, &["branch", "base-ff"])?;
+    for args in [
+        &["add", "."][..],
+        &["commit", "-m", "default-edit"],
+        &["checkout", "base-ff"],
+        &["merge", "--ff-only", "main"],
+        &["checkout", "side"],
+        &["merge", "--no-ff", "-m", "default-merge", "main"],
+    ] {
+        let trace = Trace::run_default(root, args)?;
+        assert_eq!(trace.count("handoff"), 0, "{args:?}: {:?}", trace.0);
+        assert_eq!(trace.count("flush"), 0, "{args:?}: {:?}", trace.0);
+        assert_eq!(trace.count("dir-sync"), 0, "{args:?}: {:?}", trace.0);
+    }
+    git(root, &["fsck", "--strict", "--no-dangling"])?;
     Ok(())
 }

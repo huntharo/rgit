@@ -281,6 +281,7 @@ impl Repository {
     /// ([`Error::UnmergedIndex`]), intent-to-add entries and gitlinks are
     /// refused, and each blob must be present ([`Error::MissingObject`]).
     pub fn write_tree_from_index(&self) -> Result<ObjectId, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let anchors = RefAnchors::open(self)?;
         super::object::check_object_store(&anchors.common)?;
         let plan = self.plan_tree_from_index(&anchors, None)?;
@@ -603,6 +604,7 @@ impl Repository {
         signing: Signing<'_>,
         hooks: Option<CommitHooks<'_>>,
     ) -> Result<(CommitOutcome, Vec<u8>), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let signer = self.commit_signer(signing)?;
         if !selection.all
             && selection.paths.is_empty()
@@ -743,6 +745,7 @@ impl Repository {
         signing: Signing<'_>,
         hooks: Option<CommitHooks<'_>>,
     ) -> Result<(CommitOutcome, Vec<u8>), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let signer = self.commit_signer(signing)?;
         self.commit_index(
             request.message.as_deref(),
@@ -951,7 +954,11 @@ impl Repository {
         {
             self.install_commit_all_blobs(&anchors, worktree, staged)?;
             let name = format!(".tmp-hook-index-{}", super::object::unique_suffix());
-            let mut file = super::LockFile::scratch(&anchors.git, name.as_bytes())?;
+            let mut file = super::LockFile::scratch(
+                &anchors.git,
+                name.as_bytes(),
+                crate::fsx::FsyncComponent::Index,
+            )?;
             let bytes = if let Some(rows) = &projected {
                 let entries = rows
                     .iter()
@@ -1076,7 +1083,11 @@ impl Repository {
                 crate::UntrackedRequest::Config,
             )?;
             self.install_commit_all_blobs(&anchors, worktree, staged)?;
-            let mut index = super::LockFile::acquire_at(&anchors.git, b"index")?;
+            let mut index = super::LockFile::acquire_at(
+                &anchors.git,
+                b"index",
+                crate::fsx::FsyncComponent::Index,
+            )?;
             if super::index::read_index_bytes(&anchors.git)?.map(|(data, _)| data)
                 != staged.snapshot
             {

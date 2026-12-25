@@ -160,7 +160,7 @@ fn interchange_file(path: &std::path::Path, bytes: &[u8], new: bool) -> Result<(
     if previous.is_some_and(|meta| !matches!(meta.kind, Kind::File { .. })) {
         return Err(crate::Error::InvalidPath(name));
     }
-    let mut lock = LockFile::acquire_at(&directory, &name)?;
+    let mut lock = LockFile::acquire_at(&directory, &name, crate::fsx::FsyncComponent::Worktree)?;
     if directory.lstat(&name)? != previous {
         return Err(branch::WorkflowError::Conflict(name).into());
     }
@@ -185,7 +185,12 @@ pub fn publish_report(
         return Err(crate::Error::InvalidPath(name.as_bytes().to_vec()));
     }
     let root = init::open_or_create(directory)?;
-    let mut lock = LockFile::acquire_with_mode(&root, name.as_bytes(), 0o600)?;
+    let mut lock = LockFile::acquire_with_mode(
+        &root,
+        name.as_bytes(),
+        0o600,
+        crate::fsx::FsyncComponent::Worktree,
+    )?;
     lock.write_all(bytes)?;
     lock.commit_new()
 }

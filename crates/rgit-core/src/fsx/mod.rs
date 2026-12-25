@@ -18,6 +18,17 @@ use std::sync::Arc;
 
 use crate::Error;
 
+pub(crate) mod fsync;
+pub use fsync::{
+    ExternalFsyncConfig, FsyncComponent, FsyncComponents, FsyncCounts, FsyncMethod, FsyncPolicy,
+    current_fsync_policy, measure_fsync, with_external_fsync_config,
+    with_external_fsync_config_and_includes, with_fsync_policy, with_permissive_fsync_config,
+};
+pub(crate) use fsync::{
+    FsyncPolicyGuard, allow_invalid_fsync_config, current_fsync_scope, enter_fsync_policy,
+    enter_fsync_scope, external_fsync_config,
+};
+
 #[cfg(not(any(unix, windows)))]
 mod portable;
 #[cfg(unix)]
@@ -542,10 +553,20 @@ impl Anchor {
         self.inner.adjust_directory_mode(adjust)
     }
 
-    /// Flush the anchored directory's entries (no-op where unsupported; the
-    /// limitation is documented per platform).
-    pub(crate) fn sync(&self) -> Result<(), Error> {
-        self.inner.sync()
+    /// Flush the anchored directory's entries when `component` is enabled in
+    /// the active [`FsyncPolicy`] (no-op where unsupported or disabled).
+    pub(crate) fn sync_component(&self, component: FsyncComponent) -> Result<(), Error> {
+        let policy = current_fsync_policy();
+        if !policy.should_sync(component) {
+            return Ok(());
+        }
+        let synced = self.inner.sync(policy.method)?;
+        if synced {
+            trace_write("dir-sync", component.name().as_bytes());
+            let full = cfg!(target_os = "macos") && policy.method == FsyncMethod::Full;
+            fsync::record_dir_sync(component, full);
+        }
+        Ok(())
     }
 
     /// Identity of the directory this anchor holds. The anchored backend
@@ -558,67 +579,174 @@ impl Anchor {
     }
 }
 
-/// Volumes holding data that reached the drive but may still sit in its
-/// volatile cache, each with a descriptor that can flush it. Process-wide on
-/// purpose: a publication must wait for every write that preceded it, even
-/// one made by a worker thread or on behalf of a different file.
-#[cfg(target_os = "macos")]
+/// Volumes holding data staged by [`FsyncMethod::Batch`] that still owe a
+/// barrier in [`settle`]. Process-wide on purpose: a publication must wait for
+/// every write that preceded it, even one made by a worker thread or on behalf
+/// of a different file.
+#[cfg(unix)]
+static HAS_UNFLUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(unix)]
 static UNFLUSHED: std::sync::Mutex<std::collections::BTreeMap<u64, File>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Hand a file's data and metadata to its drive, leaving the flush of the
-/// drive's own cache to the next [`settle`]. `LockFile` settles before every
-/// rename, so no Git name is published ahead of the data it depends on.
-/// Publications that bypass `LockFile` must use [`sync_files`] instead.
-///
-/// Only Darwin separates the two steps (`fsync`, then `F_FULLFSYNC`). A
-/// complete sync happens here on every other platform.
-pub(crate) fn write_through(file: &File) -> Result<(), Error> {
-    trace_write("handoff", b"-");
-    #[cfg(target_os = "macos")]
+/// Perform the low-level writeout syscall for [`FsyncMethod::WriteoutOnly`] and
+/// the staging phase of [`FsyncMethod::Batch`].
+fn writeout_file(file: &File) -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    {
+        match rustix::fs::fdatasync(file) {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL) => {}
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        }
+        rustix::fs::fsync(file).map_err(std::io::Error::from)?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // On macOS, POSIX fsync(2) flushes the page cache to the drive without
+        // issuing F_FULLFSYNC, matching C Git's writeout-only behavior.
+        rustix::fs::fsync(file).map_err(std::io::Error::from)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        file.sync_all()?;
+        Ok(())
+    }
+}
+
+/// Perform a plain `fsync(2)` (Unix/macOS) or `File::sync_all()` (Windows).
+fn plain_fsync_file(file: &File) -> Result<(), Error> {
+    #[cfg(unix)]
     {
         rustix::fs::fsync(file).map_err(std::io::Error::from)?;
-        let volume = file_id(file)?.volume;
-        let mut unflushed = UNFLUSHED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let std::collections::btree_map::Entry::Vacant(entry) = unflushed.entry(volume) {
-            entry.insert(file.try_clone()?);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        file.sync_all()?;
+        Ok(())
+    }
+}
+
+/// Hand a file's data to its drive under the active [`FsyncPolicy`].
+///
+/// When `component` is disabled in the active policy, this is a zero-syscall
+/// no-op. In [`FsyncMethod::Batch`], the file is written out and its volume is
+/// queued for the next [`settle`] barrier. In [`FsyncMethod::Fsync`] and
+/// [`FsyncMethod::WriteoutOnly`], the file is synced directly without
+/// `F_FULLFSYNC`. In [`FsyncMethod::Full`], `File::sync_all()` (`F_FULLFSYNC`
+/// on macOS) is issued immediately.
+pub(crate) fn write_through(file: &File, component: FsyncComponent) -> Result<(), Error> {
+    let policy = current_fsync_policy();
+    if !policy.should_sync(component) {
+        return Ok(());
+    }
+    match policy.method {
+        FsyncMethod::Fsync => {
+            trace_write("handoff", component.name().as_bytes());
+            plain_fsync_file(file)?;
+            fsync::record_file_sync(component, false);
+        }
+        FsyncMethod::WriteoutOnly => {
+            trace_write("handoff", component.name().as_bytes());
+            writeout_file(file)?;
+            fsync::record_file_sync(component, false);
+        }
+        FsyncMethod::Batch => {
+            trace_write("handoff", component.name().as_bytes());
+            writeout_file(file)?;
+            #[cfg(unix)]
+            {
+                let volume = file_id(file)?.volume;
+                let mut unflushed = UNFLUSHED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let std::collections::btree_map::Entry::Vacant(entry) = unflushed.entry(volume) {
+                    entry.insert(file.try_clone()?);
+                }
+                HAS_UNFLUSHED.store(true, std::sync::atomic::Ordering::Release);
+            }
+            fsync::record_file_sync(component, false);
+        }
+        FsyncMethod::Full => {
+            trace_write("handoff", component.name().as_bytes());
+            file.sync_all()?;
+            trace_write("flush", component.name().as_bytes());
+            fsync::record_file_sync(component, cfg!(target_os = "macos"));
         }
     }
-    #[cfg(not(target_os = "macos"))]
-    file.sync_all()?;
     Ok(())
 }
 
-/// Flush every drive that still owes durability for earlier
-/// [`write_through`] calls. One `F_FULLFSYNC` covers all prior writes to its
-/// device, however many files they touched.
+/// Sync a single file completely under the active [`FsyncPolicy`].
 ///
-/// The lock is held across the flush. A concurrent publisher that finds no
-/// debt therefore knows the flush covering its own writes has finished. A
-/// failed flush keeps the debt, so a retry cannot skip it.
+/// For [`FsyncMethod::Batch`], this writes out the file and settles its drive
+/// barrier immediately; for all other methods it delegates to [`write_through`].
+pub(crate) fn sync_file(file: &File, component: FsyncComponent) -> Result<(), Error> {
+    let policy = current_fsync_policy();
+    if !policy.should_sync(component) {
+        return Ok(());
+    }
+    write_through(file, component)?;
+    if policy.method == FsyncMethod::Batch {
+        settle()?;
+    }
+    Ok(())
+}
+
+/// Flush every drive that still owes a barrier for earlier [`FsyncMethod::Batch`]
+/// [`write_through`] calls. One barrier covers all prior writes to its device,
+/// however many files they touched.
+///
+/// When no volumes have pending batch writeouts (including all non-`batch`
+/// methods and `core.fsync=none`), this is a single atomic check with zero
+/// syscalls and no mutex acquisition.
 pub(crate) fn settle() -> Result<(), Error> {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
+        let policy = current_fsync_policy();
+        if policy.method != FsyncMethod::Batch || policy.components.is_empty() {
+            return Ok(());
+        }
+        if !HAS_UNFLUSHED.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
         let mut unflushed = UNFLUSHED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while let Some(entry) = unflushed.first_entry() {
             trace_write("flush", b"-");
+            #[cfg(target_os = "macos")]
             entry.get().sync_all()?;
+            #[cfg(not(target_os = "macos"))]
+            rustix::fs::fsync(entry.get()).map_err(std::io::Error::from)?;
             entry.remove();
+            fsync::record_settle_barrier(cfg!(target_os = "macos"));
         }
+        HAS_UNFLUSHED.store(false, std::sync::atomic::Ordering::Release);
     }
     Ok(())
 }
 
-/// Make every file durable before the caller publishes any of them.
-pub(crate) fn sync_files<'a>(files: impl IntoIterator<Item = &'a File>) -> Result<(), Error> {
-    for file in files {
-        write_through(file)?;
+/// Sync every file in `files` under `component` before the caller publishes
+/// any of them. No-op when `component` is disabled in the active policy.
+pub(crate) fn sync_files<'a>(
+    files: impl IntoIterator<Item = &'a File>,
+    component: FsyncComponent,
+) -> Result<(), Error> {
+    let policy = current_fsync_policy();
+    if !policy.should_sync(component) {
+        return Ok(());
     }
-    settle()
+    for file in files {
+        write_through(file, component)?;
+    }
+    if policy.method == FsyncMethod::Batch {
+        settle()?;
+    }
+    Ok(())
 }
 
 /// Debug integration tests budget durability work and lock hold spans per

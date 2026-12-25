@@ -15,6 +15,7 @@ impl Repository {
         parents: &[ObjectId],
         request: &CommitRequest,
     ) -> Result<ObjectId, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let anchors = RefAnchors::open(self)?;
         super::object::check_object_store(&anchors.common)?;
         self.refuse_unsupported_commit_config()?;

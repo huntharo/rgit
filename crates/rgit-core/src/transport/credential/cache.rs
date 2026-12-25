@@ -331,7 +331,11 @@ pub fn serve(socket: &Path, output: &mut impl Write) -> Result<(), Error> {
         .file_name()
         .ok_or(Error::Protocol("invalid credential-cache socket path"))?;
     let anchor = Anchor::open(parent, Root::Worktree)?;
-    let bind = LockFile::acquire_at(&anchor, &native_bytes(file)?)?;
+    let bind = LockFile::acquire_at(
+        &anchor,
+        &native_bytes(file)?,
+        crate::fsx::FsyncComponent::Reference,
+    )?;
     if connect(socket)?.is_some() {
         output.write_all(b"ok\n")?;
         output.flush()?;

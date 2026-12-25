@@ -25,6 +25,7 @@ impl LocalRepository {
     /// Copy `old` (default: the current branch) to `new`. With `force`, an
     /// existing `new` that no worktree has checked out is replaced.
     pub fn copy_branch(&self, old: Option<&[u8]>, new: &[u8], force: bool) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.preflight()?;
         let old = self.transfer_source(old)?;
         let new_full = branch_name(new)?;
@@ -63,6 +64,7 @@ impl LocalRepository {
     /// Rename `old` (default: the current branch) to `new`, moving the
     /// reflog and `branch.<old>.*` configuration.
     pub fn move_branch(&self, old: Option<&[u8]>, new: &[u8], force: bool) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.preflight()?;
         let old = self.transfer_source(old)?;
         let new_full = branch_name(new)?;
@@ -161,7 +163,11 @@ impl LocalRepository {
         let packed_lock = self.store.lock_ref(&self.common, PACKED_REFS)?;
         self.check_branch(old, Some(id))?;
         self.check_branch(new, replaced)?;
-        let mut new_log = LockFile::acquire_at(&self.common, &new_log_name)?;
+        let mut new_log = LockFile::acquire_at(
+            &self.common,
+            &new_log_name,
+            crate::fsx::FsyncComponent::Reference,
+        )?;
         if let Some(history) = read_log_history(&self.common, &old_log)? {
             new_log.write_all(&history)?;
         }

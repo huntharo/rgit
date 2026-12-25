@@ -71,7 +71,8 @@ impl<'a> PrivateDir<'a> {
     pub(crate) fn publish(self, name: &[u8]) -> Result<(), Error> {
         self.confirm()?;
         self.parent.rename_noreplace(&self.name, name)?;
-        self.parent.sync()?;
+        self.parent
+            .sync_component(crate::fsx::FsyncComponent::Pack)?;
         Ok(())
     }
 
@@ -240,7 +241,7 @@ impl<'a> Quarantine<'a> {
             .parent
             .create_new(&self.directory.entry(b"index"), 0o600)?;
         file.write_all(index)?;
-        file.sync_all()?;
+        crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
         Ok(())
     }
 
@@ -271,14 +272,16 @@ impl<'a> Quarantine<'a> {
         let index_name = format!("pack/pack-{}.idx", ObjectId::from(hash)).into_bytes();
         let pack = self.directory.entry(b"pack");
         let index = self.directory.entry(b"index");
-        let mut lock = LockFile::acquire_at(root, &index_name)?;
+        let mut lock =
+            LockFile::acquire_at(root, &index_name, crate::fsx::FsyncComponent::PackMetadata)?;
         let mark = || -> Result<(), Error> {
             if !promisor {
                 return Ok(());
             }
             let marker = format!("pack/pack-{}.promisor", ObjectId::from(hash)).into_bytes();
             if root.lstat(&marker)?.is_none() {
-                LockFile::acquire_at(root, &marker)?.commit_new()?;
+                LockFile::acquire_at(root, &marker, crate::fsx::FsyncComponent::PackMetadata)?
+                    .commit_new()?;
             } else {
                 root.open_read(&marker)?;
             }
@@ -323,7 +326,8 @@ impl<'a> Quarantine<'a> {
         }
 
         let result = (|| {
-            root.sub(b"pack")?.sync()?;
+            root.sub(b"pack")?
+                .sync_component(crate::fsx::FsyncComponent::Pack)?;
             failpoint("transport.pack-before-index")?;
             before_index()?;
             lock.publish_synced()?;
@@ -337,7 +341,9 @@ impl<'a> Quarantine<'a> {
                 .is_ok_and(|meta| meta.is_some_and(|meta| meta.id == staged.id))
         {
             let _ = root.unlink(&pack_name);
-            let _ = root.sub(b"pack").and_then(|dir| dir.sync());
+            let _ = root
+                .sub(b"pack")
+                .and_then(|dir| dir.sync_component(crate::fsx::FsyncComponent::Pack));
         }
         result
     }

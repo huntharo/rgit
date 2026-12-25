@@ -19,6 +19,7 @@ mod fs_hardening_selection;
 mod fsx_unix;
 mod fsx_unix_worktree;
 mod fsx_windows_lock;
+mod fsync_policy_audit;
 mod g1_reftable;
 mod grep_syscall_perf;
 mod hotpath_graph_blame_fsck_perf;

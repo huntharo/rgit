@@ -8,6 +8,7 @@ use std::io::Write;
 
 pub fn update_server_info(repository: &TransportRepository, force: bool) -> Result<(), Error> {
     let repo = &repository.0;
+    let _fsync = repo.enter_fsync_policy()?;
     let common = repo.inner.shared();
     let objects = quarantine::preflight(repo)?;
     // Take the preimages before computing the advertisements. Compare
@@ -46,7 +47,8 @@ pub fn update_server_info(repository: &TransportRepository, force: bool) -> Resu
     let files = [(refs_path, refs), (packs_path, packs)];
     let mut staged = Vec::new();
     for ((name, bytes), expected) in files.iter().zip(before) {
-        let mut lock = LockFile::acquire_at(common, name)?;
+        let mut lock =
+            LockFile::acquire_at(common, name, crate::fsx::FsyncComponent::DerivedMetadata)?;
         if read(name)? != expected {
             return Err(Error::Protocol("server information changed before locking"));
         }

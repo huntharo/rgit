@@ -188,6 +188,7 @@ impl LocalRepository {
         request: SwitchTarget<'_>,
         options: CheckoutOptions,
     ) -> Result<Switched, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         if !request.is_orphan() && !options.merge {
             return self.switch_checkout(request, options, false, None);
         }
@@ -253,6 +254,7 @@ impl LocalRepository {
         options: CheckoutOptions,
         allow_revision: bool,
     ) -> Result<Switched, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         let _operation = crate::write::Advisory::acquire(&self.git, journal::GUARD)?;
         if journal::recover(self)? {
             return Ok(Switched::Recovered);
@@ -734,7 +736,8 @@ impl LocalRepository {
             .concat()
         };
         let guard = self.worktrees_lock()?;
-        let mut index_lock = LockFile::acquire_at(&self.git, b"index")?;
+        let mut index_lock =
+            LockFile::acquire_at(&self.git, b"index", crate::fsx::FsyncComponent::Index)?;
         snapshot.confirm(&self.git)?;
         // The new index equals the new HEAD unless something was carried
         // over, left out, or merged. Then only the files are in question.
@@ -1079,6 +1082,7 @@ impl LocalRepository {
         force: bool,
         overlay: bool,
     ) -> Result<usize, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         let _operation = crate::write::Advisory::acquire(&self.git, journal::GUARD)?;
         if journal::recover(self)? {
             return Ok(0);
@@ -1322,7 +1326,8 @@ impl LocalRepository {
         let count = recreated.len();
         let checkout = Checkout::new(self, Some(wt), &source, &target, &selected, false, &db)?;
         checkout.refuse_untracked_overwrites(&source)?;
-        let mut lock = LockFile::acquire_at(&self.git, b"index")?;
+        let mut lock =
+            LockFile::acquire_at(&self.git, b"index", crate::fsx::FsyncComponent::Index)?;
         snapshot.confirm(&self.git)?;
         failpoint("checkout.paths-before-worktree")?;
         snapshot.confirm(&self.git)?;

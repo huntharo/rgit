@@ -138,13 +138,13 @@ pub(super) fn install(common: &Anchor, wt: &Anchor, blobs: &[&StagedBlob]) -> Re
     }
     let hash = pack.finish()?;
     file.write_all(hash.as_bytes())?;
-    file.sync_all()?;
+    crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
     drop(file);
     stage
         .stage_index(&transfer::encode_index(hash, &entries)?)
         .map_err(transport)?;
     if objects.mkdir(b"pack")? {
-        objects.sync()?;
+        objects.sync_component(crate::fsx::FsyncComponent::Pack)?;
     }
     stage.install(hash).map_err(transport)
 }

@@ -180,7 +180,7 @@ fn directory(cache: &Anchor, id: ObjectId, create: bool) -> Result<Option<Anchor
             return Ok(None);
         }
         cache.mkdir(name)?;
-        cache.sync()?;
+        cache.sync_component(crate::fsx::FsyncComponent::Reference)?;
     }
     Ok(Some(cache.sub(name)?))
 }
@@ -218,7 +218,7 @@ fn publish(dir: &Anchor, path: &[u8], previous: Option<&[u8]>, data: &[u8]) -> R
     if previous == Some(data) {
         return Ok(());
     }
-    let mut lock = LockFile::acquire_at(dir, path)?;
+    let mut lock = LockFile::acquire_at(dir, path, crate::fsx::FsyncComponent::Reference)?;
     if read(dir, path, LIMIT)?.as_deref() != previous {
         return Err(WorkflowError::Conflict(path.to_vec()).into());
     }
@@ -229,13 +229,13 @@ fn publish(dir: &Anchor, path: &[u8], previous: Option<&[u8]>, data: &[u8]) -> R
 }
 
 fn remove(dir: &Anchor, path: &[u8], observed: Meta) -> Result<(), Error> {
-    let lock = LockFile::acquire_at(dir, path)?;
+    let lock = LockFile::acquire_at(dir, path, crate::fsx::FsyncComponent::Reference)?;
     lock.confirm_ownership()?;
     if dir.lstat(path)? != Some(observed) {
         return Err(WorkflowError::Conflict(path.to_vec()).into());
     }
     dir.unlink(path)?;
-    dir.sync()
+    dir.sync_component(crate::fsx::FsyncComponent::Reference)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -405,6 +405,7 @@ impl Repository {
     }
 
     pub fn rerere(&self, action: RerereAction<'_>) -> Result<Vec<u8>, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         if matches!(action, RerereAction::Run)
             && self.work_dir().is_some()
             && self.rerere_autoupdate()?
@@ -521,16 +522,23 @@ impl Repository {
         if cache.is_none() && matches!(action, RerereAction::Clear | RerereAction::Gc) {
             return Ok((Vec::new(), Vec::new()));
         }
-        let mut track_lock = LockFile::acquire_at(&local.git, TRACKING)?;
+        let mut track_lock =
+            LockFile::acquire_at(&local.git, TRACKING, crate::fsx::FsyncComponent::Reference)?;
         if read(&local.git, TRACKING, LIMIT)? != previous {
             return Err(WorkflowError::Conflict(TRACKING.to_vec()).into());
         }
         if cache.is_none() {
             local.common.mkdir(CACHE)?;
-            local.common.sync()?;
+            local
+                .common
+                .sync_component(crate::fsx::FsyncComponent::Reference)?;
         }
         let cache = local.common.sub(CACHE)?;
-        let _cache_guard = LockFile::acquire_at(&local.common, b"rr-cache")?;
+        let _cache_guard = LockFile::acquire_at(
+            &local.common,
+            b"rr-cache",
+            crate::fsx::FsyncComponent::Reference,
+        )?;
         let mut forget = Vec::new();
         let mut forgotten = Vec::new();
         let mut replayed = Vec::new();
@@ -554,7 +562,7 @@ impl Repository {
                         if dir.read_dir(b"")?.is_empty() {
                             drop(dir);
                             cache.rmdir(record.id.to_string().as_bytes())?;
-                            cache.sync()?;
+                            cache.sync_component(crate::fsx::FsyncComponent::Reference)?;
                         }
                     }
                 }
@@ -863,7 +871,7 @@ impl Repository {
             }
             if dir.read_dir(b"")?.is_empty() {
                 cache.rmdir(&name_bytes)?;
-                cache.sync()?;
+                cache.sync_component(crate::fsx::FsyncComponent::Reference)?;
             }
         }
         Ok(())

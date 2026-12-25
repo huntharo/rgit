@@ -351,6 +351,7 @@ impl Repository {
         identities: &CommitRequest,
         mut report: impl FnMut(ObjectId, bool) -> Result<(), Error>,
     ) -> Result<bool, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         crate::without_replace_objects(|| {
             let anchors = RefAnchors::open(self)?;
             super::object::check_object_store(&anchors.common)?;
@@ -519,6 +520,7 @@ impl Repository {
         identities: &CommitRequest,
         reason: &[u8],
     ) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let previous = tree.head;
         let id = self.write_notes_commit(name, tree, merge, identities, reason)?;
         super::failpoint("notes.objects-written")?;

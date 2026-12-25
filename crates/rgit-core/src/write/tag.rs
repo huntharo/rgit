@@ -90,6 +90,7 @@ impl LocalRepository {
         force: bool,
         signing: Signing<'_>,
     ) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         let name = tag_name(short)?;
         let signing_default =
             matches!(signing, Signing::Config) && self.tag_signing_default(annotation.is_some())?;
@@ -203,6 +204,7 @@ impl LocalRepository {
     }
 
     pub fn delete_tag(&self, short: &[u8]) -> Result<crate::ObjectId, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         let name = tag_name(short)?;
         if let Some(stack) = self.store.transport_reftable()? {
             let expected =

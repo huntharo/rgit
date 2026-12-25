@@ -596,6 +596,7 @@ impl Repository {
         options: AddOptions,
         dry_run: bool,
     ) -> Result<AddOutcome, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         if self.work_dir().is_none() {
             return Err(Error::UnsupportedCapability("add in a bare repository"));
         }
@@ -906,6 +907,7 @@ impl Repository {
                         anchors.git,
                         b"index",
                         config.sharing,
+                        crate::fsx::FsyncComponent::Index,
                     )?);
                 }
                 Effect::CompareUnderLock {

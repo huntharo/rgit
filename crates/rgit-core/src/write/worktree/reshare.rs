@@ -227,6 +227,7 @@ impl Member {
 impl LocalRepository {
     /// Restrict replacements and recovery to the calling checkout.
     pub fn reflink_worktree(&self, dry_run: bool) -> Result<ReshareReport, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if cow::PLATFORM {
             return self.reshare_engine(dry_run, true);
@@ -240,6 +241,7 @@ impl LocalRepository {
     /// of this repository on one copy-on-write volume, and (unless
     /// `dry_run`) replace the duplicates with verified clones.
     pub fn reshare_worktrees(&self, dry_run: bool) -> Result<ReshareReport, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if cow::PLATFORM {
             return self.reshare_engine(dry_run, false);
@@ -301,12 +303,17 @@ impl LocalRepository {
     /// are read-only donors, subject to the checkout pin and index budget.
     pub(in crate::write) fn reshare_checkout(&self, donors: &cow::Donors) -> Result<(), Error> {
         let wt = self.workdir()?;
-        let index_lock = LockFile::acquire_at(&self.git, b"index")?;
+        let index_lock =
+            LockFile::acquire_at(&self.git, b"index", crate::fsx::FsyncComponent::Index)?;
         // An add may have completed since projection. Never publish an index
         // from the sample, or even refresh stat rows over concurrent staging.
         let snapshot = IndexSnapshot::read(&self.git)?;
         let state = snapshot.decode(self)?;
-        let lock = LockFile::private(&self.common, cow::LEDGER)?;
+        let lock = LockFile::private(
+            &self.common,
+            cow::LEDGER,
+            crate::fsx::FsyncComponent::Worktree,
+        )?;
         let mut records = ledger::load(&self.common)?;
         if !cow::probe::clones(wt)? || !cow::probe::exchanges(wt)? {
             return Ok(());
@@ -417,7 +424,11 @@ impl LocalRepository {
         } else {
             let started = std::time::Instant::now();
             loop {
-                match LockFile::private(&self.common, cow::LEDGER) {
+                match LockFile::private(
+                    &self.common,
+                    cow::LEDGER,
+                    crate::fsx::FsyncComponent::Worktree,
+                ) {
                     Err(Error::Locked(_))
                         if single && started.elapsed() < std::time::Duration::from_secs(10) =>
                     {
@@ -571,7 +582,7 @@ impl LocalRepository {
                         if !dry_run {
                             let (parent, leaf) = split(&root.wt, &rel)?;
                             parent.unlink(&leaf)?;
-                            parent.sync()?;
+                            parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
                         }
                         report.recovered.push(shown);
                     } else {
@@ -897,7 +908,7 @@ impl LocalRepository {
             if digest_of(&reader, target.meta.len, hash)? != Some(digest) {
                 return Ok(None);
             }
-            clone.sync_all()?;
+            crate::fsx::sync_file(&clone, crate::fsx::FsyncComponent::Worktree)?;
             Ok::<_, Error>(Some(meta.id))
         })();
         let clone_id = match prepared {
@@ -979,14 +990,14 @@ impl LocalRepository {
             // Undo: the displaced entry returns to the target name.
             if parent.exchange(&temp, &leaf)? && clone_matches()? {
                 parent.unlink(&temp)?;
-                parent.sync()?;
+                parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
                 return Ok(Outcome::Skipped("changed during reshare"));
             }
             return Ok(retained());
         }
         let (old, _) = displaced?;
         parent.unlink(&temp)?;
-        parent.sync()?;
+        parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
         // A writer holding the old file open may have written after the
         // check; keep any such bytes in a private recovery file.
         let after = old.metadata()?;
@@ -1001,8 +1012,8 @@ impl LocalRepository {
             let mut reader = &old;
             std::io::Seek::seek(&mut reader, std::io::SeekFrom::Start(0))?;
             std::io::copy(&mut reader, &mut copy)?;
-            copy.sync_all()?;
-            parent.sync()?;
+            crate::fsx::sync_file(&copy, crate::fsx::FsyncComponent::Worktree)?;
+            parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
             return Ok(Outcome::Retained(super::super::branch::join(
                 parents_of(&target.path),
                 &name,

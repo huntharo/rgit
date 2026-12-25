@@ -154,7 +154,9 @@ impl Repository {
                 guard.confirm_ownership()?;
                 if storage.objects.read_dir(&dir)?.is_empty() {
                     match storage.objects.rmdir(&dir) {
-                        Ok(()) => storage.objects.sync()?,
+                        Ok(()) => storage
+                            .objects
+                            .sync_component(crate::fsx::FsyncComponent::LooseObject)?,
                         Err(Error::Io(e))
                             if matches!(
                                 e.kind(),
@@ -181,13 +183,17 @@ pub(super) fn unlink_in(anchor: &Anchor, dir: &[u8], leaf: &[u8]) -> Result<(), 
     Ok(())
 }
 
-/// Make every earlier unlink in `dir` durable.
-pub(super) fn sync_dir(anchor: &Anchor, dir: &[u8]) -> Result<(), Error> {
+/// Make every earlier unlink in `dir` durable when `component` is enabled.
+pub(super) fn sync_dir(
+    anchor: &Anchor,
+    dir: &[u8],
+    component: crate::fsx::FsyncComponent,
+) -> Result<(), Error> {
     #[cfg(test)]
     super::simulation::observe(super::simulation::DirOp::Sync(dir.to_vec()))?;
     #[cfg(not(test))]
     let _ = dir;
-    anchor.sync()
+    anchor.sync_component(component)
 }
 
 impl Storage<'_> {
@@ -342,7 +348,7 @@ impl Storage<'_> {
                 Some((name, fan)) if name == dir => fan,
                 _ => {
                     if let Some((name, fan)) = open.take() {
-                        sync_dir(&fan, &name)?;
+                        sync_dir(&fan, &name, crate::fsx::FsyncComponent::LooseObject)?;
                     }
                     let fan = self.objects.sub(dir)?;
                     &mut open.insert((dir.to_vec(), fan)).1
@@ -353,7 +359,9 @@ impl Storage<'_> {
             unlink_in(fan, dir, &leaf[1..])?;
             failpoint(unlinked)
         });
-        let synced = open.map_or(Ok(()), |(name, fan)| sync_dir(&fan, &name));
+        let synced = open.map_or(Ok(()), |(name, fan)| {
+            sync_dir(&fan, &name, crate::fsx::FsyncComponent::LooseObject)
+        });
         result.and(synced).map(|()| touched)
     }
 
@@ -377,7 +385,9 @@ impl Storage<'_> {
             // another object or a temporary file to this fanout.
             if self.objects.read_dir(&dir)?.is_empty() {
                 match self.objects.rmdir(&dir) {
-                    Ok(()) => self.objects.sync()?,
+                    Ok(()) => self
+                        .objects
+                        .sync_component(crate::fsx::FsyncComponent::LooseObject)?,
                     Err(Error::Io(e))
                         if matches!(
                             e.kind(),

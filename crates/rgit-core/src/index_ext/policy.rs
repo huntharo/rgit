@@ -234,7 +234,7 @@ fn publish_shared(git: &Anchor, hash: HashKind, image: &[u8]) -> Result<Oid, Err
         }
         return Err(store_corrupt("split index: conflicting shared index file"));
     }
-    let mut lock = LockFile::acquire_at(git, &name)?;
+    let mut lock = LockFile::acquire_at(git, &name, crate::fsx::FsyncComponent::Index)?;
     lock.write_all(image)?;
     lock.sync_content()?;
     failpoint("split-index.before-shared")?;

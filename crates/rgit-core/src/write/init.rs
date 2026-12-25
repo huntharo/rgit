@@ -250,9 +250,14 @@ pub(super) fn open_or_create(directory: &Path) -> Result<Anchor, Error> {
 
 /// Sync the directory containing `rel` below `anchor`.
 fn sync_parent_of(anchor: &Anchor, rel: &[u8]) -> Result<(), Error> {
+    if !crate::fsx::current_fsync_policy().should_sync(crate::fsx::FsyncComponent::Reference) {
+        return Ok(());
+    }
     match rel.iter().rposition(|byte| *byte == b'/') {
-        Some(slash) => anchor.sub(&rel[..slash])?.sync(),
-        None => anchor.sync(),
+        Some(slash) => anchor
+            .sub(&rel[..slash])?
+            .sync_component(crate::fsx::FsyncComponent::Reference),
+        None => anchor.sync_component(crate::fsx::FsyncComponent::Reference),
     }
 }
 
@@ -342,7 +347,7 @@ fn populate_in_place(
         root.unlink(&temporary)
             .map_err(|source| published(&shown, "removing the temporary HEAD", source))?;
     }
-    root.sync()
+    root.sync_component(crate::fsx::FsyncComponent::Reference)
         .map_err(|source| published(&shown, "syncing the repository", source))
 }
 
@@ -433,12 +438,12 @@ fn publish_git_dir(
     let shown = || shown(parent, target);
     match result {
         Ok(()) => parent
-            .sync()
+            .sync_component(crate::fsx::FsyncComponent::Reference)
             .map_err(|source| published(&shown(), "syncing its parent directory", source)),
         Err(Error::UnsupportedCapability(_)) => {
             remove_tree(parent, temporary)?;
             mkdir_new(parent, target)?;
-            parent.sync()?;
+            parent.sync_component(crate::fsx::FsyncComponent::Reference)?;
             let created = parent.sub(target)?;
             populate_in_place(
                 &created,
@@ -568,13 +573,14 @@ fn sync_tree(root: &Anchor, format: RefFormat, sharing: Option<Sharing>) -> Resu
         }
         #[cfg(not(unix))]
         let _ = sharing;
-        dir.sync()
+        dir.sync_component(crate::fsx::FsyncComponent::Reference)
     };
     for directory in directories(format).iter().rev() {
         sync(&root.sub(directory.as_bytes())?)?;
     }
     if format == RefFormat::Reftable {
-        root.sub(b"reftable")?.sync()?;
+        root.sub(b"reftable")?
+            .sync_component(crate::fsx::FsyncComponent::Reference)?;
     }
     sync(root)
 }
@@ -703,6 +709,6 @@ fn write_synced(
     }
     #[cfg(not(unix))]
     let _ = sharing;
-    file.sync_all()?;
+    crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Reference)?;
     Ok(())
 }

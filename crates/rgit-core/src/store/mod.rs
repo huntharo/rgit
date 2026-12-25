@@ -63,6 +63,9 @@ pub struct HotpathCounters {
     pub graph_pruned_edges: usize,
     pub graph_visited_nodes: usize,
     pub blame_tree_scans: usize,
+    pub fsync_file_calls: usize,
+    pub fsync_dir_calls: usize,
+    pub fsync_full_barriers: usize,
 }
 
 std::thread_local! {
@@ -94,6 +97,9 @@ std::thread_local! {
             graph_pruned_edges: 0,
             graph_visited_nodes: 0,
             blame_tree_scans: 0,
+            fsync_file_calls: 0,
+            fsync_dir_calls: 0,
+            fsync_full_barriers: 0,
         }) };
 }
 

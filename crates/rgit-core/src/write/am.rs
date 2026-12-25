@@ -215,6 +215,7 @@ impl Repository {
         mut applying: impl FnMut(&[u8]),
         mut warn: impl FnMut(),
     ) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let local = self.patch_repository()?;
         local.workdir()?;
         self.refuse_unsupported_commit_config()?;
@@ -734,7 +735,9 @@ impl Session<'_> {
         }
         let retired = format!("rgit-am-finished-{}", unique_suffix());
         self.local.git.rename_noreplace(DIR, retired.as_bytes())?;
-        self.local.git.sync()?;
+        self.local
+            .git
+            .sync_component(crate::fsx::FsyncComponent::Reference)?;
         self.directory.unlink(MAIL)?;
         self.directory.unlink(STATE)?;
         for optional in [MESSAGE, APPLYING] {
@@ -743,7 +746,9 @@ impl Session<'_> {
             }
         }
         self.local.git.rmdir(retired.as_bytes())?;
-        self.local.git.sync()
+        self.local
+            .git
+            .sync_component(crate::fsx::FsyncComponent::Reference)
     }
 }
 
@@ -860,7 +865,9 @@ fn initialize(local: &LocalRepository, state: &State, input: &[u8]) -> Result<An
         write(&dir, STATE, &state.encode()?)?;
         write(&dir, APPLYING, b"")?;
         local.git.rename_noreplace(name, DIR)?;
-        local.git.sync()?;
+        local
+            .git
+            .sync_component(crate::fsx::FsyncComponent::Reference)?;
         local.git.sub(DIR)
     })();
     if result.is_err() && local.git.sub(name).and_then(|anchor| anchor.id()).ok() == dir.id().ok() {
@@ -874,9 +881,9 @@ fn initialize(local: &LocalRepository, state: &State, input: &[u8]) -> Result<An
 
 fn write(root: &Anchor, name: &[u8], bytes: &[u8]) -> Result<(), Error> {
     let mut lock = if matches!(name, STATE | MAIL) {
-        LockFile::private(root, name)?
+        LockFile::private(root, name, crate::fsx::FsyncComponent::Reference)?
     } else {
-        LockFile::acquire_at(root, name)?
+        LockFile::acquire_at(root, name, crate::fsx::FsyncComponent::Reference)?
     };
     lock.write_all(bytes)?;
     lock.commit()

@@ -241,7 +241,7 @@ pub fn for_each(
             }
             .run(|| {
                 external_git::admit_repository(&start, overrides)?;
-                crate::run(cli, out, err)
+                crate::run(cli, out, err, None)
             })
         };
         let result = match one() {

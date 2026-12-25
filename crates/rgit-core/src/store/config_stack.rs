@@ -162,6 +162,27 @@ pub fn load(
     expand_sources(repo, includes, &sources)
 }
 
+/// Expand only repository-local and worktree config files (with `[include]` and
+/// `[includeIf]`) without reading host system or global configuration.
+pub(crate) fn load_repo_only(repo: &Repository) -> Result<Vec<Setting>, Error> {
+    let mut sources: Vec<Source> = vec![(
+        Scope::Local,
+        Some(repo.common_dir().join("config")),
+        Some(repo.config().entries().to_vec()),
+    )];
+    if repo.format().worktree_config {
+        sources.push((
+            Scope::Worktree,
+            Some(repo.git_dir().join("config.worktree")),
+            Some(
+                repo.worktree_config()
+                    .map_or_else(Vec::new, |config| config.entries().to_vec()),
+            ),
+        ));
+    }
+    expand_sources(Some(repo), true, &sources)
+}
+
 /// Read one explicitly named config file (`config --file`). Its entries use
 /// the command scope, as in C Git.
 pub fn load_file(

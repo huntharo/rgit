@@ -315,6 +315,7 @@ impl Repository {
         base: Option<&BStr>,
         allow_unrelated: bool,
     ) -> Result<MergeTree, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let common = self.common_anchor()?;
         check_object_store(&common)?;
         let mut objects = InspectionObjects::new(self, &common)?;
