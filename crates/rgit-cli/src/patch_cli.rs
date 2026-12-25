@@ -658,8 +658,9 @@ fn format_patch(
         for (name, bytes) in messages {
             publish_interchange_file(&target.join(&name), &bytes)?;
             if let Some(dir) = args.output.as_ref() {
-                out.write_all(os_bytes(dir.as_os_str())?)?;
-                out.write_all(b"/")?;
+                let raw = os_bytes(dir.as_os_str())?;
+                out.write_all(raw)?;
+                out.write_all(output_dir_separator(raw, cfg!(windows)))?;
             }
             writeln!(out, "{name}")?;
         }
@@ -1277,9 +1278,32 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
     Ok(())
 }
 
+/// Separator between `-o <dir>` and the emitted patch filename: avoids
+/// doubling a trailing separator and uses `\` for Windows verbatim (`\\?\`)
+/// paths, where Win32 disables `/` normalization.
+fn output_dir_separator(dir: &[u8], windows: bool) -> &'static [u8] {
+    if windows && dir.starts_with(br"\\?\") {
+        if dir.ends_with(b"\\") { b"" } else { b"\\" }
+    } else if dir.ends_with(b"/") || (windows && dir.ends_with(b"\\")) {
+        b""
+    } else {
+        b"/"
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::summary;
+    use super::{output_dir_separator, summary};
+
+    #[test]
+    fn output_dir_separator_handles_trailing_separators_and_windows_verbatim_paths() {
+        assert_eq!(output_dir_separator(b"out", false), b"/");
+        assert_eq!(output_dir_separator(b"out/", false), b"");
+        assert_eq!(output_dir_separator(br"C:\out", true), b"/");
+        assert_eq!(output_dir_separator(br"C:\out\", true), b"");
+        assert_eq!(output_dir_separator(br"\\?\C:\out", true), b"\\");
+        assert_eq!(output_dir_separator(br"\\?\C:\out\", true), b"");
+    }
 
     #[test]
     fn summary_handles_rename_with_mode_change_pure_chmod_and_quoted_paths() {

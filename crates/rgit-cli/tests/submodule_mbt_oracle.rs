@@ -103,7 +103,25 @@ fn init_repo(dir: &Path, hash: &str, backend: &str) -> Result<bool> {
 }
 
 fn canonical(path: &Path) -> Result<PathBuf> {
-    Ok(fs::canonicalize(path)?)
+    Ok(dunce::canonicalize(path)?)
+}
+
+fn local_url(path: &Path) -> Result<String> {
+    let raw = path.to_str().ok_or("utf8")?;
+    Ok(if cfg!(windows) {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_owned()
+    })
+}
+
+fn file_url(path: &Path) -> Result<String> {
+    let normalized = local_url(path)?;
+    Ok(if cfg!(windows) {
+        format!("file:///{normalized}")
+    } else {
+        format!("file://{normalized}")
+    })
 }
 
 fn compare_cmd(root: &Path, args: &[&str], label: &str) -> Result {
@@ -149,6 +167,7 @@ fn nested_submodule_status_and_diff_matrix_matches_c_git() -> Result {
         init_repo(&mid, hash, backend)?;
         fs::write(mid.join("m.txt"), "mid v1\n")?;
         git_ok(&mid, &["add", "m.txt"])?;
+        let leaf_url = file_url(&leaf)?;
         git_ok(
             &mid,
             &[
@@ -156,7 +175,7 @@ fn nested_submodule_status_and_diff_matrix_matches_c_git() -> Result {
                 "protocol.file.allow=always",
                 "submodule",
                 "add",
-                leaf.to_str().ok_or("utf8")?,
+                &leaf_url,
                 "leaf",
             ],
         )?;
@@ -165,6 +184,7 @@ fn nested_submodule_status_and_diff_matrix_matches_c_git() -> Result {
         init_repo(&top, hash, backend)?;
         fs::write(top.join("t.txt"), "top v1\n")?;
         git_ok(&top, &["add", "t.txt"])?;
+        let mid_url = file_url(&mid)?;
         git_ok(
             &top,
             &[
@@ -172,7 +192,7 @@ fn nested_submodule_status_and_diff_matrix_matches_c_git() -> Result {
                 "protocol.file.allow=always",
                 "submodule",
                 "add",
-                mid.to_str().ok_or("utf8")?,
+                &mid_url,
                 "mid",
             ],
         )?;
@@ -284,14 +304,11 @@ fn submodule_lifecycle_edge_cases_match_c_git() -> Result {
         git_ok(&upstream_sub, &["commit", "-qam", "sub2"])?;
 
         // Clone an alternate upstream with one more commit for `sync` / `set-url`.
+        let upstream_sub_url = local_url(&upstream_sub)?;
+        let upstream_alt_path = local_url(&upstream_alt)?;
         git_ok(
             &base,
-            &[
-                "clone",
-                "-q",
-                upstream_sub.to_str().ok_or("utf8")?,
-                upstream_alt.to_str().ok_or("utf8")?,
-            ],
+            &["clone", "-q", &upstream_sub_url, &upstream_alt_path],
         )?;
         git_ok(&upstream_alt, &["config", "user.name", "Test"])?;
         git_ok(
@@ -309,16 +326,9 @@ fn submodule_lifecycle_edge_cases_match_c_git() -> Result {
         let sup_rgit = base.join("sup_rgit");
         init_repo(&sup_git, hash, backend)?;
         init_repo(&sup_rgit, hash, backend)?;
+        let sup_origin_url = local_url(&base.join("sup_origin"))?;
         for sup in [&sup_git, &sup_rgit] {
-            git_ok(
-                sup,
-                &[
-                    "remote",
-                    "add",
-                    "origin",
-                    base.join("sup_origin").to_str().ok_or("utf8")?,
-                ],
-            )?;
+            git_ok(sup, &["remote", "add", "origin", &sup_origin_url])?;
             fs::write(sup.join("root.txt"), "root\n")?;
             git_ok(sup, &["add", "root.txt"])?;
             git_ok(sup, &["commit", "-qm", "root"])?;
@@ -483,11 +493,9 @@ fn submodule_lifecycle_edge_cases_match_c_git() -> Result {
         fs::write(emb_sub.join("e.txt"), "embedded\n")?;
         git_ok(&emb_sub, &["add", "e.txt"])?;
         git_ok(&emb_sub, &["commit", "-qm", "emb1"])?;
+        let emb_sub_url = local_url(&emb_sub)?;
         for sup in [&sup_git, &sup_rgit] {
-            git_ok(
-                sup,
-                &["clone", "-q", emb_sub.to_str().ok_or("utf8")?, "emb"],
-            )?;
+            git_ok(sup, &["clone", "-q", &emb_sub_url, "emb"])?;
             let mut gm = fs::read_to_string(sup.join(".gitmodules"))?;
             gm.push_str("[submodule \"emb\"]\n\tpath = emb\n\turl = ../emb_origin\n");
             fs::write(sup.join(".gitmodules"), gm)?;
@@ -511,7 +519,7 @@ fn submodule_lifecycle_edge_cases_match_c_git() -> Result {
         );
 
         // 8. Shallow submodule add (`--depth 1` on `file://` URL) & strict fsck.
-        let file_url = format!("file://{}", upstream_sub.display());
+        let shallow_url = file_url(&upstream_sub)?;
         let shallow_add = [
             "-c",
             "protocol.file.allow=always",
@@ -519,29 +527,27 @@ fn submodule_lifecycle_edge_cases_match_c_git() -> Result {
             "add",
             "--depth",
             "1",
-            &file_url,
+            &shallow_url,
             "shallow_sub",
         ];
-        if !cfg!(windows) {
-            git_ok(&sup_git, &shallow_add)?;
-            rgit_ok(&sup_rgit, &shallow_add)?;
-            assert_eq!(
-                git_ok(
-                    &sup_rgit.join("shallow_sub"),
-                    &["rev-parse", "--is-shallow-repository"]
-                )?,
-                git_ok(
-                    &sup_git.join("shallow_sub"),
-                    &["rev-parse", "--is-shallow-repository"]
-                )?,
-                "{hash}/{backend} shallow submodule"
-            );
-            assert_eq!(
-                git_ok(&sup_rgit, &["submodule", "status"])?,
-                git_ok(&sup_git, &["submodule", "status"])?,
-                "{hash}/{backend} status after shallow add"
-            );
-        }
+        git_ok(&sup_git, &shallow_add)?;
+        rgit_ok(&sup_rgit, &shallow_add)?;
+        assert_eq!(
+            git_ok(
+                &sup_rgit.join("shallow_sub"),
+                &["rev-parse", "--is-shallow-repository"]
+            )?,
+            git_ok(
+                &sup_git.join("shallow_sub"),
+                &["rev-parse", "--is-shallow-repository"]
+            )?,
+            "{hash}/{backend} shallow submodule"
+        );
+        assert_eq!(
+            git_ok(&sup_rgit, &["submodule", "status"])?,
+            git_ok(&sup_git, &["submodule", "status"])?,
+            "{hash}/{backend} status after shallow add"
+        );
         git_ok(&sup_git, &["fsck", "--strict", "--no-dangling"])?;
         git_ok(&sup_rgit, &["fsck", "--strict", "--no-dangling"])?;
         git_ok(
@@ -578,16 +584,11 @@ fn submodule_fail_closed_security_boundaries() -> Result {
 
     // 1. Local file transport denied by default; repo-local protocol.file.allow=always
     //    must NOT authorize submodule transport (ADR-0006).
-    let denied = run_rgit(
-        &sup,
-        &["submodule", "add", sub.to_str().ok_or("utf8")?, "m"],
-    )?;
+    let sub_url = file_url(&sub)?;
+    let denied = run_rgit(&sup, &["submodule", "add", &sub_url, "m"])?;
     assert!(!denied.status.success(), "default file transport must fail");
     git_ok(&sup, &["config", "protocol.file.allow", "always"])?;
-    let local_still_denied = run_rgit(
-        &sup,
-        &["submodule", "add", sub.to_str().ok_or("utf8")?, "m"],
-    )?;
+    let local_still_denied = run_rgit(&sup, &["submodule", "add", &sub_url, "m"])?;
     assert!(
         !local_still_denied.status.success(),
         "repo-local protocol.file.allow must NOT authorize submodule transport"
@@ -663,17 +664,15 @@ fn submodule_fail_closed_security_boundaries() -> Result {
             "protocol.file.allow=always",
             "submodule",
             "add",
-            sub.to_str().ok_or("utf8")?,
+            &sub_url,
             "legit",
         ],
     )?;
     git_ok(&sup, &["commit", "-qm", "add legit"])?;
     let outside = base.join("outside_gitdir");
     init_repo(&outside, "sha1", "files")?;
-    fs::write(
-        sup.join("legit/.git"),
-        format!("gitdir: {}\n", outside.join(".git").display()),
-    )?;
+    let outside_git = local_url(&outside.join(".git"))?;
+    fs::write(sup.join("legit/.git"), format!("gitdir: {outside_git}\n"))?;
     let redirected = run_rgit(&sup, &["submodule", "status"])?;
     assert!(
         !redirected.status.success(),
@@ -718,12 +717,13 @@ fn seeded_submodule_stateful_mbt_matches_c_git() -> Result {
             git_ok(sup, &["add", "top.txt"])?;
             git_ok(sup, &["commit", "-qm", "top0"])?;
         }
+        let upstream_url = file_url(&upstream)?;
         let add = [
             "-c",
             "protocol.file.allow=always",
             "submodule",
             "add",
-            upstream.to_str().ok_or("utf8")?,
+            &upstream_url,
             "m",
         ];
         git_ok(&sup_g, &add)?;

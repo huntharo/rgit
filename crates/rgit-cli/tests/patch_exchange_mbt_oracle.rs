@@ -119,7 +119,7 @@ fn init_repo(dir: &Path, hash: &str, backend: &str) -> Result<bool> {
 }
 
 fn canonical(p: &Path) -> Result<PathBuf> {
-    Ok(fs::canonicalize(p)?)
+    Ok(dunce::canonicalize(p)?)
 }
 
 fn assert_repo_parity(git_root: &Path, rgit_root: &Path, files: &[&str], label: &str) -> Result {

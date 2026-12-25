@@ -204,7 +204,7 @@ fn build_fixture(root: &Path, hash: &str, backend: &str) -> Result<bool> {
 }
 
 fn canonical_root(path: &Path) -> Result<PathBuf> {
-    Ok(fs::canonicalize(path)?)
+    Ok(dunce::canonicalize(path)?)
 }
 
 fn compare_read(
