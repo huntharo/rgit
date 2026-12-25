@@ -10138,6 +10138,30 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/server_services.rs::credential_cache_survives_racing_clients_and_daemon_exits"
+    },
+    "REQ-WRITE-996": {
+      "statement": "core.fsync, core.fsyncMethod, and deprecated core.fsyncObjectFiles resolve across system, global, local, worktree, environment, and CLI -c layers matching the specification oracle and fail closed on invalid values.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/fsync_policy_audit.rs::fsync_config_precedence_mbt_matches_spec_oracle"
+    },
+    "REQ-WRITE-997": {
+      "statement": "Default core.fsync (committed,-loose-object with core.fsyncMethod=fsync) issues zero fsyncs on daily add, commit, switch, and merge writes while syncing packs and commit-graph without F_FULLFSYNC; core.fsync=none issues zero syncs everywhere; core.fsync=all syncs every component and parent directory across fsync, writeout-only, batch, and full methods.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/fsync_policy_audit.rs::fsync_policy_counters_match_component_and_method_matrix"
+    },
+    "REQ-WRITE-998": {
+      "statement": "Fsync counts remain zero under default core.fsync and scale linearly in file syncs with bounded O(1) drive barriers under core.fsync=all and core.fsyncMethod=batch across n, 2n, and 4n modified files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/fsync_policy_audit.rs::fsync_count_scaling_across_n_2n_4n"
+    },
+    "REQ-WRITE-999": {
+      "statement": "CLI core.fsync* precedence, fail-closed exit 128 on malformed config with rgit config recovery, and multi-format write workflows interoperate cleanly with C Git fsck --strict.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/core_fsync_cli_parity.rs::cli_core_fsync_precedence_and_fail_closed_recovery"
     }
   }
 }

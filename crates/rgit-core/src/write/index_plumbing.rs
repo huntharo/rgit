@@ -94,6 +94,7 @@ type IndexRows = BTreeMap<(Vec<u8>, u8), StoredEntry>;
 impl Repository {
     /// Write the index, or a subtree selected relative to the repository root.
     pub fn write_tree(&self, missing_ok: bool, prefix: Option<&[u8]>) -> Result<ObjectId, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let anchors = RefAnchors::open(self)?;
         check_object_store(&anchors.common)?;
         let (_, state) = snapshot(self, &anchors.git)?;
@@ -182,6 +183,7 @@ impl Repository {
         revisions: &[Vec<u8>],
         options: ReadTreeOptions<'_>,
     ) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let ReadTreeOptions {
             update_worktree,
             dry_run,
@@ -415,6 +417,7 @@ impl Repository {
         &self,
         options: RefreshOptions,
     ) -> Result<Vec<RefreshIssue>, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let anchors = RefAnchors::open(self)?;
         let local = local(self, &anchors)?;
         let (snapshot, mut state) = snapshot(self, &anchors.git)?;
@@ -541,6 +544,7 @@ impl Repository {
         edits: &[IndexEdit<'_>],
         options: UpdateIndexOptions,
     ) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         if edits.is_empty()
             && options.again.is_none()
             && options.version.is_none()
@@ -1081,7 +1085,7 @@ fn prepare<'a>(
     snapshot: &IndexSnapshot,
     bytes: &[u8],
 ) -> Result<LockFile<'a>, Error> {
-    let mut lock = LockFile::acquire_at(git, &snapshot.name)?;
+    let mut lock = LockFile::acquire_at(git, &snapshot.name, crate::fsx::FsyncComponent::Index)?;
     snapshot.confirm(git)?;
     lock.write_all(bytes)?;
     lock.sync_content()?;
@@ -1174,6 +1178,7 @@ impl Repository {
     ) -> Result<CheckoutIndexOutcome, Error> {
         use crate::fsx::Kind;
 
+        let _fsync = self.enter_fsync_policy()?;
         self.inspection_execution_policy()?;
         let anchors = RefAnchors::open(self)?;
         check_object_store(&anchors.common)?;
@@ -1324,7 +1329,11 @@ impl Repository {
             return Ok(outcome);
         }
         let mut lock = if refresh {
-            Some(LockFile::acquire_at(&anchors.git, b"index")?)
+            Some(LockFile::acquire_at(
+                &anchors.git,
+                b"index",
+                crate::fsx::FsyncComponent::Index,
+            )?)
         } else {
             None
         };
@@ -1518,19 +1527,22 @@ fn checkout_index_temporary(root: &Anchor, file: &CheckoutIndexFile<'_>) -> Resu
     };
     let name = format!("{prefix}{}", super::object::unique_suffix()).into_bytes();
     checkout_index_write(root, &name, &file.data, 0o600)?;
-    root.sync()?;
+    root.sync_component(crate::fsx::FsyncComponent::Worktree)?;
     Ok(name)
 }
 
 fn checkout_index_write(root: &Anchor, name: &[u8], data: &[u8], mode: u32) -> Result<(), Error> {
     use std::io::Write;
     let mut handle = root.create_new(name, mode)?;
-    let result = handle.write_all(data).and_then(|()| handle.sync_all());
+    let result = handle
+        .write_all(data)
+        .map_err(Error::from)
+        .and_then(|()| crate::fsx::sync_file(&handle, crate::fsx::FsyncComponent::Worktree));
     drop(handle);
     if result.is_err() {
         let _ = root.unlink(name);
     }
-    result.map_err(Into::into)
+    result
 }
 
 fn checkout_index_publish(
@@ -1551,7 +1563,7 @@ fn checkout_index_publish(
             return Err(WorkflowError::ChangedPath(file.dest.clone()).into());
         }
         parent.mkdir(leaf)?;
-        return parent.sync();
+        return parent.sync_component(crate::fsx::FsyncComponent::Worktree);
     }
     let name = format!(".rgit-checkout-{}", super::object::unique_suffix());
     let name = name.as_bytes();
@@ -1581,7 +1593,7 @@ fn checkout_index_publish(
         } else {
             parent.rename_noreplace(name, leaf)?;
         }
-        parent.sync()
+        parent.sync_component(crate::fsx::FsyncComponent::Worktree)
     })();
     if result.is_err() {
         let _ = parent.unlink(name);

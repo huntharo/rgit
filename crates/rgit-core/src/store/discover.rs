@@ -447,7 +447,7 @@ impl Repository {
         if !valid_head(&git)? {
             return Err(Error::Malformed("HEAD"));
         }
-        Ok(Self {
+        let repo = Self {
             read_alternates: Vec::new(),
             git,
             common,
@@ -456,7 +456,11 @@ impl Repository {
             worktree_config: worktree_config.map(Arc::new),
             format,
             settings,
-        })
+        };
+        if !crate::fsx::allow_invalid_fsync_config() {
+            let _ = repo.fsync_policy()?;
+        }
+        Ok(repo)
     }
 
     pub(crate) fn transport_reftable(&self) -> Result<Option<crate::reftable::Stack>, Error> {
@@ -518,6 +522,39 @@ impl Repository {
 
     pub fn settings(&self) -> Settings {
         self.settings
+    }
+
+    /// Resolve the effective [`crate::fsx::FsyncPolicy`] from system, global,
+    /// repository-local, worktree, environment, and CLI `-c` configuration.
+    pub fn fsync_policy(&self) -> Result<crate::fsx::FsyncPolicy, Error> {
+        let external = crate::fsx::external_fsync_config();
+        let overrides = crate::config_overrides();
+        let pre = external.as_deref().map_or(&[][..], |cfg| &cfg.pre_repo);
+        let local = self.config.entries();
+        let worktree = self
+            .worktree_config
+            .as_deref()
+            .map_or(&[][..], Config::entries);
+        let env_cmd = external.as_deref().map_or(&[][..], |cfg| &cfg.env_command);
+        let cli = overrides.as_deref().map_or(&[][..], Config::entries);
+        crate::fsx::FsyncPolicy::resolve_entries(
+            pre.iter()
+                .chain(local.iter())
+                .chain(worktree.iter())
+                .chain(env_cmd.iter())
+                .chain(cli.iter()),
+        )
+    }
+
+    pub(crate) fn enter_fsync_policy(&self) -> Result<crate::fsx::FsyncPolicyGuard, Error> {
+        let policy = match self.fsync_policy() {
+            Ok(policy) => policy,
+            Err(_) if crate::fsx::allow_invalid_fsync_config() => {
+                crate::fsx::FsyncPolicy::default()
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(crate::fsx::enter_fsync_policy(policy))
     }
 }
 

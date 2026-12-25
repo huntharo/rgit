@@ -102,6 +102,7 @@ pub fn fetch_with(
     fetch: FetchOptions<'_>,
     options: &Options,
 ) -> Result<FetchOutcome, Error> {
+    let _fsync = repo.0.enter_fsync_policy()?;
     let children = if fetch.dry_run {
         Vec::new()
     } else {
@@ -1064,7 +1065,11 @@ fn write_fetch_head(
     append: bool,
 ) -> Result<(), Error> {
     let bytes = format_fetch_head(entries, url);
-    let mut lock = LockFile::acquire_at(repo.inner.git_anchor(), b"FETCH_HEAD")?;
+    let mut lock = LockFile::acquire_at(
+        repo.inner.git_anchor(),
+        b"FETCH_HEAD",
+        crate::fsx::FsyncComponent::Reference,
+    )?;
     if append
         && let Some(previous) = crate::store::read_optional(
             repo.inner.git_anchor(),
@@ -1737,9 +1742,13 @@ fn install_references(
         }
         let objects = repo.inner.shared().sub(b"objects")?;
         if objects.mkdir(b"info")? {
-            objects.sync()?;
+            objects.sync_component(crate::fsx::FsyncComponent::Reference)?;
         }
-        let mut file = LockFile::acquire_at(&objects, b"info/alternates")?;
+        let mut file = LockFile::acquire_at(
+            &objects,
+            b"info/alternates",
+            crate::fsx::FsyncComponent::Reference,
+        )?;
         file.write_all(&contents)?;
         file.commit()?;
     }
@@ -1958,6 +1967,8 @@ pub fn clone_with_mode(
         .collect::<Result<Vec<_>, _>>()?;
     let mut config_append = clone_config(&extra)?;
     let entries = settings.iter().map(|s| &s.entry).chain(&extra);
+    let _fsync =
+        crate::fsx::enter_fsync_policy(crate::fsx::FsyncPolicy::resolve_entries(entries.clone())?);
     let setting = |name: &[u8]| {
         entries
             .clone()
@@ -2247,7 +2258,7 @@ pub fn clone_with_mode(
     config.read_to_end(&mut contents)?;
     drop(config);
     contents.extend_from_slice(&config_append);
-    let mut config = LockFile::acquire_at(git, b"config")?;
+    let mut config = LockFile::acquire_at(git, b"config", crate::fsx::FsyncComponent::Reference)?;
     config.write_all(&contents)?;
     config.commit()?;
     // Release the initialized repository's handles before reopening it.
@@ -2382,7 +2393,11 @@ pub fn clone_with_mode(
                 )
                 .map_err(|error| crate::Error::Other(Box::new(error)))?;
         } else {
-            let mut lock = LockFile::acquire_at(repo.inner.git_anchor(), b"HEAD")?;
+            let mut lock = LockFile::acquire_at(
+                repo.inner.git_anchor(),
+                b"HEAD",
+                crate::fsx::FsyncComponent::Reference,
+            )?;
             lock.write_all(format!("{head}\n").as_bytes())?;
             lock.commit()?;
         }
@@ -2400,7 +2415,7 @@ pub fn clone_with_mode(
         write::failpoint("transport.clone-dissociate-before-unlink")?;
         let info = repo.inner.shared().sub(b"objects/info")?;
         info.unlink(b"alternates")?;
-        info.sync()?;
+        info.sync_component(crate::fsx::FsyncComponent::Reference)?;
     }
     if clone.checkout
         && !clone.bare
@@ -2711,7 +2726,7 @@ fn receive(
                     "fetch would introduce shallow boundaries; use --update-shallow",
                 ));
             }
-            file.sync_all()?;
+            crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
             drop(file);
             let validation = Validation {
                 required: &plan.refs,
@@ -2834,7 +2849,7 @@ fn copy_pack<'a>(
         }
         file.write_all(&buffer[..count])?;
     }
-    file.sync_all()?;
+    crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
     drop(file);
     let copied =
         cancel.finish(quarantine.validate_indexed(hash, index, validation, cancel, true))?;

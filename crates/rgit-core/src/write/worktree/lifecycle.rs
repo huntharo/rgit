@@ -186,7 +186,8 @@ impl LocalRepository {
             ));
         }
         let guard = self.worktrees_lock()?;
-        let mut lock = LockFile::acquire_at(&entry.admin, LOCKED)?;
+        let mut lock =
+            LockFile::acquire_at(&entry.admin, LOCKED, crate::fsx::FsyncComponent::Reference)?;
         if !reason.is_empty() {
             lock.write_all(reason)?;
             if !reason.ends_with(b"\n") {
@@ -209,7 +210,8 @@ impl LocalRepository {
             .ok_or(Error::UnsupportedCapability("worktree is not locked"))?;
         let before = require_regular(Some(marker), LOCKED)?;
         let guard = self.worktrees_lock()?;
-        let lock = LockFile::acquire_at(&entry.admin, LOCKED)?;
+        let lock =
+            LockFile::acquire_at(&entry.admin, LOCKED, crate::fsx::FsyncComponent::Reference)?;
         failpoint("worktree.before-unlock")?;
         guard.confirm_ownership()?;
         lock.confirm_ownership()?;
@@ -220,7 +222,11 @@ impl LocalRepository {
         }
         entry.admin.unlink(LOCKED)?;
         failpoint("worktree.after-unlock")
-            .and_then(|()| entry.admin.sync())
+            .and_then(|()| {
+                entry
+                    .admin
+                    .sync_component(crate::fsx::FsyncComponent::Reference)
+            })
             .map_err(|source| {
                 WorkflowError::Interrupted {
                     stage: "worktree lock removed; synchronization failed",
@@ -277,8 +283,9 @@ impl LocalRepository {
                 drop(_claims);
                 registry.rename_to(&entry.name, &self.common, &temp)?;
                 let cleanup = || {
-                    registry.sync()?;
-                    self.common.sync()?;
+                    registry.sync_component(crate::fsx::FsyncComponent::Reference)?;
+                    self.common
+                        .sync_component(crate::fsx::FsyncComponent::Reference)?;
                     let moved = self.common.sub(&temp)?;
                     if moved.id()? != id || list_for_removal(&moved, true)? != *contents {
                         return Err(metadata_conflict(&entry.name));
@@ -288,7 +295,8 @@ impl LocalRepository {
                     let _claims = claim_guards(&moved, contents)?;
                     erase(&moved, contents)?;
                     self.common.rmdir(&temp)?;
-                    self.common.sync()
+                    self.common
+                        .sync_component(crate::fsx::FsyncComponent::Reference)
                 };
                 cleanup().map_err(|source| WorkflowError::Interrupted {
                     stage: "worktree registration removed; check the private prune directory",
@@ -361,17 +369,26 @@ impl LocalRepository {
         let gitdir = reverse_value(&target)?;
         let wt_id = wt.id()?;
         let guard = self.worktrees_lock()?;
-        let locked_guard = LockFile::acquire_at(&entry.admin, LOCKED)?;
+        let locked_guard =
+            LockFile::acquire_at(&entry.admin, LOCKED, crate::fsx::FsyncComponent::Reference)?;
         let head_guard = self.store.lock_ref(&entry.admin, HEAD)?;
-        let index_guard = LockFile::acquire_at(&entry.admin, b"index")?;
+        let index_guard =
+            LockFile::acquire_at(&entry.admin, b"index", crate::fsx::FsyncComponent::Index)?;
         let table_guard = self
             .store
             .format()
             .reftable
-            .then(|| LockFile::acquire_at(&entry.admin, b"reftable/tables.list"))
+            .then(|| {
+                LockFile::acquire_at(
+                    &entry.admin,
+                    b"reftable/tables.list",
+                    crate::fsx::FsyncComponent::Reference,
+                )
+            })
             .transpose()?;
-        let mut back = LockFile::acquire_at(&entry.admin, GITDIR)?;
-        let front = LockFile::acquire_at(&wt, DOTGIT)?;
+        let mut back =
+            LockFile::acquire_at(&entry.admin, GITDIR, crate::fsx::FsyncComponent::Reference)?;
+        let front = LockFile::acquire_at(&wt, DOTGIT, crate::fsx::FsyncComponent::Worktree)?;
         back.write_all(&gitdir)?;
         back.sync_content()?;
         failpoint("worktree.before-move")?;
@@ -401,8 +418,8 @@ impl LocalRepository {
         }
         from.rename_to(&from_name, &to, &to_name)?;
         let complete = || {
-            from.sync()?;
-            to.sync()?;
+            from.sync_component(crate::fsx::FsyncComponent::Worktree)?;
+            to.sync_component(crate::fsx::FsyncComponent::Worktree)?;
             failpoint("worktree.after-move")?;
             confirm_root(&to)?;
             confirm_registry(&self.common, &registry)?;
@@ -561,11 +578,17 @@ impl<'a> Repair<'a> {
     ) -> Result<(), Error> {
         let front = self
             .update_gitfile
-            .then(|| LockFile::acquire_at(&self.wt, DOTGIT))
+            .then(|| LockFile::acquire_at(&self.wt, DOTGIT, crate::fsx::FsyncComponent::Worktree))
             .transpose()?;
         let back = self
             .update_gitdir
-            .then(|| LockFile::acquire_at(&self.entry.admin, GITDIR))
+            .then(|| {
+                LockFile::acquire_at(
+                    &self.entry.admin,
+                    GITDIR,
+                    crate::fsx::FsyncComponent::Reference,
+                )
+            })
             .transpose()?;
         failpoint("worktree.before-repair")?;
         guard.confirm_ownership()?;

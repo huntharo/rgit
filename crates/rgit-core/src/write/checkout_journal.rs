@@ -115,7 +115,7 @@ pub(super) fn save(
     if data.len() > JOURNAL_LIMIT {
         return Err(WorkflowError::Limit("checkout recovery journal").into());
     }
-    let mut lock = LockFile::private(&repo.git, STATE)?;
+    let mut lock = LockFile::private(&repo.git, STATE, crate::fsx::FsyncComponent::Index)?;
     if repo.git.lstat(STATE)?.is_some() {
         return Err(WorkflowError::Conflict(STATE.to_vec()).into());
     }
@@ -141,7 +141,7 @@ pub(super) fn save(
 
 pub(super) fn clear(repo: &LocalRepository) -> Result<(), Error> {
     repo.git.unlink(STATE)?;
-    repo.git.sync()
+    repo.git.sync_component(crate::fsx::FsyncComponent::Index)
 }
 
 pub(super) fn recover(repo: &LocalRepository) -> Result<bool, Error> {

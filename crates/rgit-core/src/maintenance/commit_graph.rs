@@ -188,7 +188,9 @@ pub(super) fn write(
         };
         let bytes = base.encode_layer(storage.hash, &commits, v2, filters.as_ref())?;
         storage.objects.mkdir(b"info")?;
-        storage.objects.sync()?;
+        storage
+            .objects
+            .sync_component(crate::fsx::FsyncComponent::CommitGraph)?;
         publish(
             &storage.objects,
             GRAPH,
@@ -199,12 +201,16 @@ pub(super) fn write(
         if let Some(raw) = &chain {
             // Readers prefer the single file, so the chain is now unused.
             failpoint("maintenance.graph-before-expire")?;
-            let lock = LockFile::acquire_at(&storage.objects, CHAIN)?;
+            let lock = LockFile::acquire_at(
+                &storage.objects,
+                CHAIN,
+                crate::fsx::FsyncComponent::CommitGraph,
+            )?;
             if read_optional(&storage.objects, CHAIN, 128 * MAX_LAYERS)?.as_ref() == Some(raw) {
                 lock.confirm_ownership()?;
                 storage.objects.unlink(CHAIN)?;
                 let dir = storage.objects.sub(CHAIN_DIR)?;
-                dir.sync()?;
+                dir.sync_component(crate::fsx::FsyncComponent::CommitGraph)?;
                 if let Ok(ids) = chain_ids {
                     expire_layers(&storage.objects, &ids, &[])?;
                 }
@@ -299,10 +305,12 @@ pub(super) fn write(
 
     // Objects before names: every layer file is durable before the chain.
     storage.objects.mkdir(b"info")?;
-    storage.objects.sync()?;
+    storage
+        .objects
+        .sync_component(crate::fsx::FsyncComponent::CommitGraph)?;
     let info = storage.objects.sub(b"info")?;
     if info.mkdir(b"commit-graphs")? {
-        info.sync()?;
+        info.sync_component(crate::fsx::FsyncComponent::CommitGraph)?;
     }
     for (id, bytes) in &layers {
         let Some(bytes) = bytes else {
@@ -312,7 +320,11 @@ pub(super) fn write(
         if read_optional(&storage.objects, &path, MAX_FILE)?.as_deref() == Some(bytes.as_slice()) {
             continue;
         }
-        let mut lock = LockFile::acquire_at(&storage.objects, &path)?;
+        let mut lock = LockFile::acquire_at(
+            &storage.objects,
+            &path,
+            crate::fsx::FsyncComponent::CommitGraph,
+        )?;
         lock.write_all(bytes)?;
         lock.sync_content()?;
         lock.publish_replacing_readonly()?;
@@ -329,7 +341,11 @@ pub(super) fn write(
     )?;
     failpoint("maintenance.graph-before-expire")?;
     // Hold the chain lock so no writer can name an expiring layer.
-    let guard = LockFile::acquire_at(&storage.objects, CHAIN)?;
+    let guard = LockFile::acquire_at(
+        &storage.objects,
+        CHAIN,
+        crate::fsx::FsyncComponent::CommitGraph,
+    )?;
     if read_optional(&storage.objects, CHAIN, 128 * MAX_LAYERS)?.as_deref()
         != Some(listing.as_slice())
     {
@@ -337,11 +353,15 @@ pub(super) fn write(
     }
     // Readers prefer a single file, so remove the one this chain supersedes.
     if let Some(raw) = &single {
-        let lock = LockFile::acquire_at(&storage.objects, GRAPH)?;
+        let lock = LockFile::acquire_at(
+            &storage.objects,
+            GRAPH,
+            crate::fsx::FsyncComponent::CommitGraph,
+        )?;
         if read_optional(&storage.objects, GRAPH, MAX_FILE)?.as_ref() == Some(raw) {
             lock.confirm_ownership()?;
             storage.objects.unlink(GRAPH)?;
-            info.sync()?;
+            info.sync_component(crate::fsx::FsyncComponent::CommitGraph)?;
         }
     }
     expire_layers(&storage.objects, &old_ids, &ids)?;
@@ -361,13 +381,15 @@ fn expire_layers(objects: &Anchor, old: &[Oid], keep: &[Oid]) -> Result<(), Erro
         if objects.lstat(&path)?.is_none() {
             continue;
         }
-        let lock = LockFile::acquire_at(objects, &path)?;
+        let lock = LockFile::acquire_at(objects, &path, crate::fsx::FsyncComponent::CommitGraph)?;
         lock.confirm_ownership()?;
         objects.unlink(&path)?;
         removed = true;
     }
     if removed {
-        objects.sub(CHAIN_DIR)?.sync()?;
+        objects
+            .sub(CHAIN_DIR)?
+            .sync_component(crate::fsx::FsyncComponent::CommitGraph)?;
     }
     Ok(())
 }

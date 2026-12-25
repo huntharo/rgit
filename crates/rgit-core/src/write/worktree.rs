@@ -308,6 +308,7 @@ impl LocalRepository {
         source: Option<&Path>,
         reflink: Option<bool>,
     ) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.preflight()?;
         let marker = source.map(|path| donors::marker(self, path)).transpose()?;
         if lock.is_some_and(|reason| reason.contains(&0) || reason.len() >= 4096) {
@@ -406,7 +407,8 @@ impl LocalRepository {
         let backlink = pointer_bytes(&path.join(".git"))?;
         let guard = self.worktrees_lock()?;
         if self.common.mkdir(WORKTREES)? {
-            self.common.sync()?;
+            self.common
+                .sync_component(crate::fsx::FsyncComponent::Reference)?;
         }
         let registry = self.common.sub(WORKTREES)?;
         let name = admin_name(&registry, &leaf)?;
@@ -476,7 +478,9 @@ impl LocalRepository {
                         &logs,
                     )
                     .map_err(boxed)?;
-                admin.sub(b"refs")?.sync()?;
+                admin
+                    .sub(b"refs")?
+                    .sync_component(crate::fsx::FsyncComponent::Reference)?;
             } else {
                 put(admin, HEAD, &head.encode()?)?;
                 if !orphan {
@@ -491,8 +495,8 @@ impl LocalRepository {
                     )?;
                 }
             }
-            wt.sync()?;
-            admin.sync()?;
+            wt.sync_component(crate::fsx::FsyncComponent::Worktree)?;
+            admin.sync_component(crate::fsx::FsyncComponent::Reference)?;
             // Neither staged directory is visible by its final name. Only
             // serialize Git refs once checkout and directory sync are done.
             let head_guard = self.store.lock_ref(&self.git, HEAD)?;
@@ -607,6 +611,7 @@ impl LocalRepository {
     }
 
     pub fn remove_worktree_with_force(&self, path: &Path, force: u8) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.preflight()?;
         let (parent, leaf, path) = destination(path)?;
         let guard = self.worktrees_lock()?;
@@ -651,13 +656,20 @@ impl LocalRepository {
             self.require_clean_worktree(wt, &index, &head, data)?;
         }
         let head_lock = self.store.lock_ref(admin, HEAD)?;
-        let index_lock = LockFile::acquire_at(admin, b"index")?;
-        let locked_lock = LockFile::acquire_at(admin, LOCKED)?;
+        let index_lock = LockFile::acquire_at(admin, b"index", crate::fsx::FsyncComponent::Index)?;
+        let locked_lock =
+            LockFile::acquire_at(admin, LOCKED, crate::fsx::FsyncComponent::Reference)?;
         let table_lock = self
             .store
             .format()
             .reftable
-            .then(|| LockFile::acquire_at(admin, b"reftable/tables.list"))
+            .then(|| {
+                LockFile::acquire_at(
+                    admin,
+                    b"reftable/tables.list",
+                    crate::fsx::FsyncComponent::Reference,
+                )
+            })
             .transpose()?;
         let mut held = vec![b"HEAD.lock".as_slice(), b"index.lock", b"locked.lock"];
         if table_lock.is_some() {
@@ -708,7 +720,7 @@ impl LocalRepository {
         let result = (|| {
             if let (Some(wt), Some(data)) = (&wt, &data_entries) {
                 parent.rename_noreplace(&leaf, &temporary)?;
-                parent.sync()?;
+                parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
                 let moved = parent.sub(&temporary)?;
                 if moved.id()? != wt.id()? {
                     return Err(WorkflowError::ChangedWorktree(path.clone()).into());
@@ -716,7 +728,7 @@ impl LocalRepository {
                 failpoint("worktree.after-unlink")?;
                 erase(&moved, data)?;
                 parent.rmdir(&temporary)?;
-                parent.sync()?;
+                parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
             }
             admin_entries.retain(|entry| !held.contains(&entry.path.as_slice()));
             // NTFS refuses moving directories with open handles below them.
@@ -734,7 +746,7 @@ impl LocalRepository {
                 }
             }
             root.rename_noreplace(&linked.name, &temporary)?;
-            root.sync()?;
+            root.sync_component(crate::fsx::FsyncComponent::Reference)?;
             let moved = root.sub(&temporary)?;
             if moved.id()? != admin_id {
                 return Err(WorkflowError::ChangedWorktree(path.clone()).into());
@@ -750,7 +762,7 @@ impl LocalRepository {
             let _claims = claim_guards(&moved, &admin_entries)?;
             erase(&moved, &admin_entries)?;
             root.rmdir(&temporary)?;
-            root.sync()
+            root.sync_component(crate::fsx::FsyncComponent::Reference)
         })();
         result.map_err(|source| WorkflowError::Interrupted {
             stage: "worktree removal interrupted; check the registration and private removal directory",
@@ -813,7 +825,7 @@ fn put(dir: &Anchor, name: &[u8], bytes: &[u8]) -> Result<(), Error> {
     // This directory is private until its complete contents are published.
     let mut file = dir.create_new(name, 0o666)?;
     file.write_all(bytes)?;
-    Ok(file.sync_all()?)
+    crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Reference)
 }
 
 fn pointer_bytes(path: &Path) -> Result<Vec<u8>, Error> {
@@ -1021,9 +1033,10 @@ impl<'a> Stage<'a> {
             return Err(WorkflowError::ChangedPath(target.to_vec()).into());
         }
         if !std::ptr::eq(self.parent, destination) {
-            destination.sync()?;
+            destination.sync_component(crate::fsx::FsyncComponent::Worktree)?;
         }
-        self.parent.sync()
+        self.parent
+            .sync_component(crate::fsx::FsyncComponent::Worktree)
     }
 }
 
@@ -1132,7 +1145,7 @@ fn erase(root: &Anchor, entries: &[Removal]) -> Result<(), Error> {
         } else {
             parent.unlink(leaf)?;
         }
-        parent.sync()?;
+        parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
     }
     Ok(())
 }

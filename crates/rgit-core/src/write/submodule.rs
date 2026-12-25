@@ -428,6 +428,7 @@ impl Repository {
         options: SubmoduleAdd<'_>,
         transport: &transport::Options,
     ) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let roots = self.checkout_roots()?;
         let name = options.name.unwrap_or(path);
         validate_module_path(path)?;
@@ -552,8 +553,13 @@ impl Repository {
                 Ok((edits, ()))
             },
             |()| {
-                let mut index_lock = LockFile::acquire_at(roots.git, b"index")?;
-                let mut modules_lock = LockFile::acquire_at(roots.wt, GITMODULES)?;
+                let mut index_lock =
+                    LockFile::acquire_at(roots.git, b"index", crate::fsx::FsyncComponent::Index)?;
+                let mut modules_lock = LockFile::acquire_at(
+                    roots.wt,
+                    GITMODULES,
+                    crate::fsx::FsyncComponent::Worktree,
+                )?;
                 snapshot.confirm(roots.git)?;
                 if read(roots.wt, GITMODULES, MODULE_LIMIT)? != before {
                     return Err(changed(GITMODULES));
@@ -640,6 +646,7 @@ impl Repository {
         depth: usize,
         updated: &mut Vec<SubmoduleUpdated>,
     ) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         check_depth(depth)?;
         let roots = self.checkout_roots()?;
         let mut modules = self.selected_modules(&roots, paths)?;
@@ -809,6 +816,7 @@ impl Repository {
     /// Move embedded repositories under the superproject without copying
     /// objects or overwriting an existing module directory.
     pub fn submodule_absorb_gitdirs(&self, paths: &[Vec<u8>]) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let roots = self.checkout_roots()?;
         let modules = self.selected_modules(&roots, paths)?;
         let mut moves = Vec::new();
@@ -851,7 +859,8 @@ impl Repository {
         }
         for (module, wt, id, destination, setting, pointer) in moves {
             let (parent, leaf) = ensure_parent(roots.common, &destination)?;
-            let mut marker = LockFile::acquire_at(&wt, b".git")?;
+            let mut marker =
+                LockFile::acquire_at(&wt, b".git", crate::fsx::FsyncComponent::Worktree)?;
             marker.write_all(&[b"gitdir: ".as_slice(), &pointer, b"\n"].concat())?;
             marker.sync_content()?;
             let snapshot = read(&wt, b".git/config", MODULE_LIMIT)?.unwrap_or_default();
@@ -871,8 +880,8 @@ impl Repository {
                 if git.id()? != id {
                     return Err(changed(&module.path));
                 }
-                parent.sync()?;
-                wt.sync()?;
+                parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
+                wt.sync_component(crate::fsx::FsyncComponent::Worktree)?;
                 failpoint("submodule.absorb-after-move")?;
                 config::edit_at(
                     &git,
@@ -913,8 +922,8 @@ impl Repository {
                     && parent.lstat(&leaf)?.is_some_and(|meta| meta.id == id)
                 {
                     parent.rename_to(&leaf, &wt, b".git")?;
-                    wt.sync()?;
-                    parent.sync()?;
+                    wt.sync_component(crate::fsx::FsyncComponent::Worktree)?;
+                    parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
                 }
                 return Err(error);
             }
@@ -930,6 +939,7 @@ impl Repository {
     }
 
     pub fn submodule_deinit(&self, paths: &[Vec<u8>], all: bool, force: bool) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         if paths.is_empty() != all {
             return Err(Error::UnsupportedCapability(
                 "submodule deinit requires --all or paths",
@@ -1397,7 +1407,7 @@ fn absorbed_child(roots: &Roots<'_>, module: &Module) -> Result<Option<Repositor
 pub(super) fn ensure_gitlink(wt: &Anchor, path: &[u8]) -> Result<(), Error> {
     let (parent, name) = ensure_parent(wt, path)?;
     if parent.mkdir(&name)? {
-        parent.sync()?;
+        parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
     } else {
         parent.sub(&name)?;
     }
@@ -1415,7 +1425,7 @@ fn ensure_parent(root: &Anchor, path: &[u8]) -> Result<(Anchor, Vec<u8>), Error>
     if !parent.is_empty() {
         for part in parent.split(|&b| b == b'/') {
             if root.mkdir(part)? {
-                root.sync()?;
+                root.sync_component(crate::fsx::FsyncComponent::Reference)?;
             }
             root = root.sub(part)?;
         }
@@ -1434,7 +1444,11 @@ fn materialize(
 ) -> Result<ObjectId, Error> {
     let (wt_parent, wt_name) = ensure_parent(roots.wt, &module.path)?;
     let (git_parent, git_name) = ensure_parent(roots.common, &join(b"modules", &module.name))?;
-    let _guard = LockFile::acquire_at(&git_parent, &git_name)?;
+    let _guard = LockFile::acquire_at(
+        &git_parent,
+        &git_name,
+        crate::fsx::FsyncComponent::Reference,
+    )?;
     let before = wt_parent.lstat(&wt_name)?;
     if before.is_some() && !wt_parent.read_dir(&wt_name)?.is_empty() {
         return Err(changed(&module.path));
@@ -1535,10 +1549,10 @@ fn materialize(
         b"\n",
     ]
     .concat();
-    let mut lock = LockFile::acquire_at(&wt, b".git")?;
+    let mut lock = LockFile::acquire_at(&wt, b".git", crate::fsx::FsyncComponent::Worktree)?;
     lock.write_all(&gitfile)?;
     lock.commit_new()?;
-    wt.sync()?;
+    wt.sync_component(crate::fsx::FsyncComponent::Worktree)?;
     failpoint("submodule.before-gitdir")?;
     drop(repo);
     if let Some(staged) = staged_git {
@@ -1781,7 +1795,7 @@ fn project(
     }
     let bytes = tree_index(&local, snapshot.bytes(), &target)?;
     local.sync_object(id.oid())?;
-    let mut index = LockFile::acquire_at(git, b"index")?;
+    let mut index = LockFile::acquire_at(git, b"index", crate::fsx::FsyncComponent::Index)?;
     snapshot.confirm(git)?;
     index.write_all(&bytes)?;
     index.sync_content()?;
@@ -1901,7 +1915,9 @@ fn remove_checkout(roots: &Roots<'_>, module: &Module, child: Repository) -> Res
     if !roots.wt.mkdir(&module.path)? {
         return Err(changed(&module.path));
     }
-    roots.wt.sync()?;
+    roots
+        .wt
+        .sync_component(crate::fsx::FsyncComponent::Worktree)?;
     failpoint("submodule.deinit-before-config")?;
     Ok(())
 }
@@ -1973,6 +1989,6 @@ pub(super) fn clear_checkout(wt: &Anchor, path: &[u8], child: Repository) -> Res
         }
         return Err(error);
     }
-    wt.sync()?;
+    wt.sync_component(crate::fsx::FsyncComponent::Worktree)?;
     Ok(())
 }

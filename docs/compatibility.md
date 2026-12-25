@@ -1207,13 +1207,21 @@ configuration values are in milliseconds. Zero means one attempt and
 are still checked under the acquired lock. These settings do not apply to
 index, config, reflog or reftable list locks.
 
-`init`, `add` and `commit` follow decision 0003: objects are written and synced
-before any index or reference names them; the index, `HEAD` and loose refs are
-replaced only through an exclusively created `<file>.lock`, synced and renamed;
+`init`, `add` and `commit` follow decision 0003: objects are written before any
+index or reference names them; the index, `HEAD` and loose refs are replaced
+only through an exclusively created `<file>.lock`, written and renamed;
 reference updates compare the expected value while holding the lock. A held
 lock refuses the operation (exit 128, naming the lock) and is never removed by
-rgit. On Unix, files and directory entries are synced; Windows has no directory
-sync, so its guarantees are atomic visibility only. Hooks never run.
+rgit. Power-loss durability follows Git-compatible `core.fsync` (default
+`committed,-loose-object`, syncing `pack`, `pack-metadata`, `commit-graph`, and
+`derived-metadata` while skipping `loose-object`, `index`, `reference`, and
+`worktree`), `core.fsyncMethod` (default `fsync`, plain `fsync(2)` on Unix and
+macOS; also `writeout-only`, `batch`, and explicit `full` for `File::sync_all()`
+/ macOS `F_FULLFSYNC`), and deprecated `core.fsyncObjectFiles`
+(`true`/`batch`/`false`, overridden by `core.fsync`). Set `core.fsync=all` to
+sync every component and parent directory on Unix (`core.fsync=none` issues zero
+syncs). Windows has no directory sync, so its guarantees are atomic visibility
+only. Hooks never run.
 The commit encoder accepts UTF-8. The SSH signature support below applies
 to `commit`, `commit --amend` and annotated tag creation.
 
@@ -1307,11 +1315,20 @@ Differences from C Git:
   removes it and proceeds.
 - A logged update of a branch takes `HEAD.lock` (as C Git does) to decide
   whether `HEAD`'s log receives the line, so a held `HEAD.lock` refuses it.
-- Durability covers objects rgit writes, plus a commit's parent and trees and
-  the object `update_ref` publishes, which rgit syncs before publishing. Blobs
-  another program wrote (for example C Git without `core.fsync`) are checked
-  for presence, not synced; packed objects are assumed durable. A symlink or
-  special file at a loose object path is refused.
+- Power-loss durability follows `core.fsync`, `core.fsyncMethod`, and
+  deprecated `core.fsyncObjectFiles` resolved in standard Git precedence
+  (system, global, local, worktree, `GIT_CONFIG_*`, CLI `-c`). When
+  `loose-object` syncing is enabled, rgit syncs loose objects it writes plus a
+  commit's parent/trees and the object `update_ref` publishes before
+  publishing. Blobs another program wrote are checked for presence, not synced;
+  packed objects written by rgit are synced by default (`pack` is enabled).
+  Unlike C Git (which warns and ignores unknown `core.fsync` /
+  `core.fsyncMethod` tokens), rgit fails closed with exit 128 on malformed
+  values while keeping `rgit config` permissive so operators can inspect or
+  `--unset` broken entries. rgit also accepts `worktree`, `multi-pack-index`,
+  and `bitmap` in `core.fsync`, `full` in `core.fsyncMethod`, and `batch` in
+  `core.fsyncObjectFiles`. A symlink or special file at a loose object path is
+  refused.
 
 Publication never replaces an existing entry: objects, `HEAD` and a new Git
 directory are published by `hard_link` or an atomic no-replace rename

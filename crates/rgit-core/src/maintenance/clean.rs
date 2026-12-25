@@ -66,6 +66,7 @@ impl Repository {
         excludes: &[&[u8]],
         select: impl FnOnce(&[Vec<u8>]) -> Result<Vec<bool>, Error>,
     ) -> Result<Vec<Vec<u8>>, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         if options.include_ignored && options.only_ignored {
             return Err(Error::UnsupportedCapability(
                 "clean cannot combine -x and -X",
@@ -188,7 +189,7 @@ impl Repository {
             }
         }
         if let Some(previous) = previous {
-            let lock = LockFile::acquire_at(&git, b"index")?;
+            let lock = LockFile::acquire_at(&git, b"index", crate::fsx::FsyncComponent::Index)?;
             if previous != crate::store::read_optional(&git, b"index", MAX_METADATA)? {
                 return Err(changed("index"));
             }
@@ -365,7 +366,7 @@ impl Plan<'_> {
                 check_file(directory, leaf, Some(entry.meta))?;
                 directory.unlink(leaf)?;
             }
-            directory.sync()?;
+            directory.sync_component(crate::fsx::FsyncComponent::Worktree)?;
         }
         Ok(())
     }

@@ -566,7 +566,7 @@ impl Cache {
             return Ok(());
         };
         failpoint("apfs-gen-cache.before-lock")?;
-        let mut lock = LockFile::private(&self.git, NAME)?;
+        let mut lock = LockFile::private(&self.git, NAME, crate::fsx::FsyncComponent::Index)?;
         failpoint("apfs-gen-cache.locked")?;
         if read_image(&self.git)? != self.original {
             return Ok(());

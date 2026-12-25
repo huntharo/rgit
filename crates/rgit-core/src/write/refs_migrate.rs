@@ -35,6 +35,7 @@ impl Repository {
     /// Plan or carry out a conversion while other Git processes are idle.
     /// A dry run validates the input and destination layout without writing.
     pub fn migrate_refs(&self, format: RefFormat, dry_run: bool) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let local = LocalRepository::discover_tags(self.git_dir())?;
         let git = &local.git;
         if git.id()? != self.git_dir_anchor()?.id()? || git.id()? != local.common.id()? {
@@ -74,7 +75,8 @@ impl Repository {
             return Ok(());
         }
 
-        let mut config_lock = LockFile::acquire_at(git, b"config")?;
+        let mut config_lock =
+            LockFile::acquire_at(git, b"config", crate::fsx::FsyncComponent::Reference)?;
         let mut head_lock = self.inner.lock_ref(git, b"HEAD")?;
         let source_lock = self.inner.lock_ref(
             git,
@@ -114,7 +116,7 @@ impl Repository {
                 RefFormat::Reftable => stage_reftable(&private, local.hash(), &refs, &logs)?,
                 RefFormat::Files => stage_files(&private, local.hash(), &refs, &logs)?,
             }
-            private.sync()?;
+            private.sync_component(crate::fsx::FsyncComponent::Reference)?;
             failpoint("refs-migrate.prepared")?;
             source_lock.confirm_ownership()?;
             head_lock.confirm_ownership()?;
@@ -170,7 +172,8 @@ impl Repository {
                         }
                     }
                     write_new(git, b"refs/heads", REFTABLE_SENTINEL)?;
-                    git.sub(b"refs")?.sync()?;
+                    git.sub(b"refs")?
+                        .sync_component(crate::fsx::FsyncComponent::Reference)?;
                     head_lock.write_all(REFTABLE_HEAD)?;
                     head_lock.commit()?;
                 }
@@ -183,7 +186,7 @@ impl Repository {
                     git.rename_noreplace(b"reftable", &join(&temporary, b"reftable"))?;
                 }
             }
-            git.sync()
+            git.sync_component(crate::fsx::FsyncComponent::Reference)
         })();
 
         if result.is_err() && !published {
@@ -229,7 +232,7 @@ fn install(
 ) -> Result<(), Error> {
     git.rename_noreplace(&join(temporary, name), name)?;
     installed.push(name.to_vec());
-    sync_parent(git, name)
+    sync_parent(git, name, crate::fsx::FsyncComponent::Reference)
 }
 
 fn check_locks(git: &Anchor) -> Result<(), Error> {
@@ -541,7 +544,7 @@ fn stage_files(dir: &Anchor, hash: HashKind, refs: &Refs, logs: &Logs) -> Result
         }
         create_ref_dirs(dir, name)?;
         write_new(dir, name, &ref_bytes(hash, value)?)?;
-        sync_parent(dir, name)?;
+        sync_parent(dir, name, crate::fsx::FsyncComponent::Reference)?;
     }
     for (name, updates) in logs {
         let path = join(b"logs", name);
@@ -551,7 +554,7 @@ fn stage_files(dir: &Anchor, hash: HashKind, refs: &Refs, logs: &Logs) -> Result
             bytes.extend(encode_log(hash, log)?);
         }
         write_new(dir, &path, &bytes)?;
-        sync_parent(dir, &path)?;
+        sync_parent(dir, &path, crate::fsx::FsyncComponent::Reference)?;
     }
     Ok(())
 }
@@ -567,6 +570,6 @@ fn ref_bytes(hash: HashKind, value: &RefValue) -> Result<Vec<u8>, Error> {
 fn write_new(root: &Anchor, path: &[u8], bytes: &[u8]) -> Result<(), Error> {
     let mut file = root.create_new(path, 0o666)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Reference)?;
     Ok(())
 }

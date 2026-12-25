@@ -223,7 +223,8 @@ fn pack_selected(
             lock.confirm_ownership()?;
             root.unlink(&name)?;
             if let Some(at) = name.iter().rposition(|&byte| byte == b'/') {
-                root.sub(&name[..at])?.sync()?;
+                root.sub(&name[..at])?
+                    .sync_component(crate::fsx::FsyncComponent::Reference)?;
             }
         }
     }

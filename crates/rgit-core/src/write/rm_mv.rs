@@ -86,6 +86,7 @@ impl LocalRepository {
         specs: &[Vec<u8>],
         options: RemoveOptions,
     ) -> Result<RemoveOutcome, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         let RemoveOptions {
             cached,
             recursive,
@@ -276,6 +277,7 @@ impl LocalRepository {
     }
 
     pub fn move_path(&self, from: &[u8], to: &[u8], force: bool) -> Result<(), Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.move_inner(from, to, force, None)
     }
 
@@ -406,10 +408,16 @@ impl LocalRepository {
             wt.rename_noreplace(from, &to)?;
         }
         let finish = || {
-            source_parent.as_ref().unwrap_or(wt).sync()?;
-            dest_parent.as_ref().unwrap_or(wt).sync()?;
+            source_parent
+                .as_ref()
+                .unwrap_or(wt)
+                .sync_component(crate::fsx::FsyncComponent::Worktree)?;
+            dest_parent
+                .as_ref()
+                .unwrap_or(wt)
+                .sync_component(crate::fsx::FsyncComponent::Worktree)?;
             require_identity(wt, &to, Some(source))?;
-            sync_parent(wt, &to)?;
+            sync_parent(wt, &to, crate::fsx::FsyncComponent::Worktree)?;
             failpoint("mv.after-worktree")?;
             lock.publish_synced()
         };
@@ -486,7 +494,7 @@ pub(super) fn prune_empty<'a>(
             continue;
         }
         match wt.rmdir(directory) {
-            Ok(()) => sync_parent(wt, directory)?,
+            Ok(()) => sync_parent(wt, directory, crate::fsx::FsyncComponent::Worktree)?,
             Err(error) if missing(&error) => {}
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
             Err(error) => return Err(error),

@@ -157,7 +157,7 @@ impl Stack {
     /// Install a complete snapshot into a private, empty reftable directory.
     pub(crate) fn install_snapshot(dir: &Anchor, table: &Table) -> Result<(), Error> {
         let bytes = file::encode(table)?;
-        let lock = LockFile::acquire_at(dir, LIST)?;
+        let lock = LockFile::acquire_at(dir, LIST, crate::fsx::FsyncComponent::Reference)?;
         publish(dir, lock, &[], table.header, &bytes)
     }
 
@@ -535,13 +535,15 @@ impl Stack {
             }
         }
         if removed != 0 {
-            dir.sync()?;
+            dir.sync_component(crate::fsx::FsyncComponent::Reference)?;
         }
         Ok(removed)
     }
 
     fn lock(&self, dir: &Anchor) -> Result<LockFile<'_>, Error> {
-        let lock = retry_io(|| LockFile::acquire_at(&self.git, REL_LIST))?;
+        let lock = retry_io(|| {
+            LockFile::acquire_at(&self.git, REL_LIST, crate::fsx::FsyncComponent::Reference)
+        })?;
         check_lock(dir, &lock)?;
         Ok(lock)
     }
@@ -803,7 +805,11 @@ fn check_lock(dir: &Anchor, lock: &LockFile<'_>) -> Result<(), Error> {
 fn lock_layers<'a>(dir: &'a Anchor, layers: &[Layer]) -> Result<Vec<LockFile<'a>>, crate::Error> {
     layers
         .iter()
-        .map(|layer| retry_io(|| LockFile::acquire_at(dir, &layer.name)))
+        .map(|layer| {
+            retry_io(|| {
+                LockFile::acquire_at(dir, &layer.name, crate::fsx::FsyncComponent::Reference)
+            })
+        })
         .collect()
 }
 
@@ -855,19 +861,20 @@ fn write_table(dir: &Anchor, header: Header, bytes: &[u8]) -> Result<Vec<u8>, Er
             Err(error) => return Err(error.into()),
         };
         let id = file_id(&file)?;
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        let written = file
+            .write_all(bytes)
+            .map_err(crate::Error::from)
+            .and_then(|()| crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Reference));
         if !dir.lstat(temp)?.is_some_and(|meta| meta.id == id) {
             return Err(Error::ChangedStack);
         }
-        let result = written
-            .map_err(crate::Error::from)
-            .and_then(|()| dir.rename_noreplace(temp, &name));
+        let result = written.and_then(|()| dir.rename_noreplace(temp, &name));
         match result {
             Ok(()) => {
                 if !dir.lstat(&name)?.is_some_and(|meta| meta.id == id) {
                     return Err(Error::ChangedStack);
                 }
-                dir.sync()?;
+                dir.sync_component(crate::fsx::FsyncComponent::Reference)?;
                 return Ok(name);
             }
             Err(error) => {

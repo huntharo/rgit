@@ -1775,8 +1775,17 @@ fn dispatch_args(
         {
             // Do not discover a repository for a standalone config command,
             // even indirectly through the pager's configuration lookup.
-            return run(cli, out, &mut runner::Stderr);
+            return rgit_core::with_permissive_fsync_config(|| {
+                run(cli, out, &mut runner::Stderr, None)
+            });
         }
+        let initial_fsync = if let Some(initial) = settings.as_deref()
+            && cli.options.directory.as_ref() == start
+        {
+            Some(extract_external_fsync(initial))
+        } else {
+            None
+        };
         if !matches!(
             subcommand.as_str(),
             "init" | "init-db" | "clone" | "version" | "show-index" | "get-tar-commit-id"
@@ -1806,7 +1815,7 @@ fn dispatch_args(
             _ => {}
         }
         let Command::External(args) = &cli.command else {
-            return run_with_pager(cli, &subcommand, out);
+            return run_with_pager(cli, &subcommand, out, initial_fsync);
         };
         let (name, rest) = args.split_first().ok_or("missing external command")?;
         let key = os_bytes(name)?;
@@ -1944,7 +1953,37 @@ fn dispatch_args(
     }
 }
 
-fn run_with_pager(cli: Cli, name: &str, out: &mut impl Write) -> Result<u8> {
+fn extract_external_fsync(
+    settings: &[rgit_core::store::config_stack::Setting],
+) -> (
+    Vec<rgit_core::store::config::Entry>,
+    Vec<rgit_core::store::config::Entry>,
+) {
+    use rgit_core::store::config_stack::Scope;
+    let mut pre_repo = Vec::new();
+    let mut env_command = Vec::new();
+    for setting in settings {
+        if !rgit_core::FsyncPolicy::is_fsync_key(&setting.entry) {
+            continue;
+        }
+        match setting.scope {
+            Scope::System | Scope::Global => pre_repo.push(setting.entry.clone()),
+            Scope::Command => env_command.push(setting.entry.clone()),
+            Scope::Local | Scope::Worktree => {}
+        }
+    }
+    (pre_repo, env_command)
+}
+
+fn run_with_pager(
+    cli: Cli,
+    name: &str,
+    out: &mut impl Write,
+    initial_fsync: Option<(
+        Vec<rgit_core::store::config::Entry>,
+        Vec<rgit_core::store::config::Entry>,
+    )>,
+) -> Result<u8> {
     use daily::DailyCommand;
     use history_cli::HistoryCommand;
 
@@ -1958,7 +1997,7 @@ fn run_with_pager(cli: Cli, name: &str, out: &mut impl Write) -> Result<u8> {
     let mut err = crate::runner::Stderr;
     if cli.options.no_pager || name.is_empty() && !cli.options.paginate || !terminal::is_terminal()
     {
-        return run(cli, out, &mut err);
+        return run(cli, out, &mut err, initial_fsync);
     }
     let directory = cli.options.directory.to_path_buf();
     let Some(mut pager) = external_git::pager(
@@ -1969,10 +2008,10 @@ fn run_with_pager(cli: Cli, name: &str, out: &mut impl Write) -> Result<u8> {
         &cli.options.config_overrides,
     )?
     else {
-        return run(cli, out, &mut err);
+        return run(cli, out, &mut err, initial_fsync);
     };
     let result = if let Some(mut input) = pager.stdin.take() {
-        run(cli, &mut input, &mut err)
+        run(cli, &mut input, &mut err, initial_fsync)
     } else {
         Err(io::Error::other("pager input unavailable").into())
     };
@@ -1983,7 +2022,44 @@ fn run_with_pager(cli: Cli, name: &str, out: &mut impl Write) -> Result<u8> {
     result
 }
 
-fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
+fn run(
+    cli: Cli,
+    out: &mut impl Write,
+    err: &mut impl Write,
+    initial_fsync: Option<(
+        Vec<rgit_core::store::config::Entry>,
+        Vec<rgit_core::store::config::Entry>,
+    )>,
+) -> Result<u8> {
+    let is_config_cmd = matches!(cli.command, Command::Daily(daily::DailyCommand::Config(_)));
+    let (pre_repo, env_command) = match initial_fsync {
+        Some(pair) => pair,
+        None => {
+            let loaded =
+                rgit_core::store::config_stack::load(&cli.options.directory, None, None, true, &[])
+                    .unwrap_or_default();
+            extract_external_fsync(&loaded)
+        }
+    };
+    let base_policy =
+        match rgit_core::FsyncPolicy::resolve_entries(pre_repo.iter().chain(env_command.iter())) {
+            Ok(policy) => policy,
+            Err(_) if is_config_cmd => rgit_core::FsyncPolicy::default(),
+            Err(error) => return Err(error.into()),
+        };
+    let execute = || {
+        rgit_core::with_external_fsync_config(pre_repo, env_command, base_policy, || {
+            run_inner(cli, out, err)
+        })
+    };
+    if is_config_cmd {
+        rgit_core::with_permissive_fsync_config(execute)
+    } else {
+        execute()
+    }
+}
+
+fn run_inner(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
     struct Restore(rgit_core::pathspec::Defaults, bool);
     impl Drop for Restore {
         fn drop(&mut self) {

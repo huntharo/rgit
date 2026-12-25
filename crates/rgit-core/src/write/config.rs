@@ -50,6 +50,7 @@ impl LocalRepository {
         all: bool,
         pattern: Option<&Pattern>,
     ) -> Result<bool, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         change_config_at(&self.common, CONFIG, key, value, all, pattern)
     }
 
@@ -63,6 +64,7 @@ impl LocalRepository {
         all: bool,
         pattern: Option<&Pattern>,
     ) -> Result<bool, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         change_config_at(&self.common, CONFIG, key, None, all, pattern)
     }
 }
@@ -152,6 +154,7 @@ impl LocalRepository {
         plan: impl FnOnce(&Config) -> Result<(Vec<Edit>, T), Error>,
         prerequisite: impl FnOnce(T) -> Result<(), Error>,
     ) -> Result<bool, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         edit_at(&self.common, plan, prerequisite)
     }
 }
@@ -166,6 +169,7 @@ pub(super) fn edit_at<T>(
 
 impl crate::Repository {
     pub fn config_append(&self, key: &[u8], value: &[u8], worktree: bool) -> Result<bool, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let plan = |config: &Config| Ok((append_value(config, key, value)?, ()));
         if worktree && self.inner.format().worktree_config {
             edit_named(self.inner.git_anchor(), b"config.worktree", plan, |()| {
@@ -194,6 +198,7 @@ impl crate::Repository {
         all: bool,
         pattern: Option<&Pattern>,
     ) -> Result<bool, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         if self.inner.format().worktree_config {
             change_config_at(
                 self.inner.git_anchor(),
@@ -243,6 +248,7 @@ fn section_edits(config: &Config, name: &[u8]) -> Result<Vec<Edit>, Error> {
 }
 impl LocalRepository {
     pub fn remove_config_section(&self, name: &[u8]) -> Result<bool, Error> {
+        let _fsync = self.store.enter_fsync_policy()?;
         self.edit_config(|config| section_edits(config, name))
     }
 }
@@ -305,7 +311,7 @@ pub(super) fn edit_named<T>(
         return Err(WorkflowError::Limit("repository config").into());
     }
     let candidate = Config::parse(bytes).map_err(boxed)?;
-    let mut lock = LockFile::acquire_at(root, file)?;
+    let mut lock = LockFile::acquire_at(root, file, crate::fsx::FsyncComponent::Reference)?;
     if read(root, file, LIMIT)? != snapshot {
         return Err(WorkflowError::Conflict(file.to_vec()).into());
     }

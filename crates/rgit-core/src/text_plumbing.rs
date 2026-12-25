@@ -93,7 +93,7 @@ pub fn merge_text(
 /// keeping its permissions. The file must still be the one that was read.
 pub fn replace_merged_file(path: &Path, input: &MergeInput, data: &[u8]) -> Result<(), Error> {
     let (dir, name) = split(path)?;
-    let mut lock = LockFile::acquire_at(&dir, name)?;
+    let mut lock = LockFile::acquire_at(&dir, name, crate::fsx::FsyncComponent::Worktree)?;
     lock.write_all(data)?;
     lock.set_permissions(input.permissions.clone())?;
     lock.sync_content()?;

@@ -586,7 +586,11 @@ impl Repository {
             } else {
                 let _guard = history.local.worktrees_lock()?;
                 history.no_operation()?;
-                let lock = LockFile::acquire_at(&history.local.git, b"index")?;
+                let lock = LockFile::acquire_at(
+                    &history.local.git,
+                    b"index",
+                    crate::fsx::FsyncComponent::Index,
+                )?;
                 index.confirm(&history.local.git)?;
                 lock.confirm_ownership()?;
                 let sibling_edits: Vec<RefEdit> = sibling_updates

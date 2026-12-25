@@ -808,8 +808,16 @@ impl Dir {
         }
     }
 
-    pub(crate) fn sync(&self) -> Result<(), Error> {
-        rustix::fs::fsync(&self.fd).map_err(io)
+    pub(crate) fn sync(&self, method: super::FsyncMethod) -> Result<bool, Error> {
+        #[cfg(target_os = "macos")]
+        if method == super::FsyncMethod::Full {
+            let owned = self.fd.as_fd().try_clone_to_owned()?;
+            File::from(owned).sync_all()?;
+            return Ok(true);
+        }
+        let _ = method;
+        rustix::fs::fsync(&self.fd).map_err(io)?;
+        Ok(true)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1304,7 +1312,7 @@ mod tests {
         dir.rmdir(b"made")?;
         dir.symlink(b"target", b"sym")?;
         assert_eq!(dir.read_link(b"sym")?, b"target");
-        dir.sync()?;
+        dir.sync(crate::FsyncMethod::Fsync)?;
         std::fs::remove_dir_all(&root)?;
         Ok(())
     }

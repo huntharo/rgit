@@ -75,7 +75,11 @@ impl Repository {
         }))?;
         let guard = crate::write::Advisory::acquire(&storage.objects, b"maintenance")?;
         // Git maintenance uses this sentinel for the full task sequence.
-        let git_guard = crate::write::LockFile::acquire_at(&storage.objects, b"maintenance")?;
+        let git_guard = crate::write::LockFile::acquire_at(
+            &storage.objects,
+            b"maintenance",
+            crate::fsx::FsyncComponent::DerivedMetadata,
+        )?;
         failpoint("maintenance.run-locked")?;
         for task in tasks {
             git_guard.confirm_ownership()?;

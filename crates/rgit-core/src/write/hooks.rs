@@ -95,7 +95,7 @@ pub(super) fn write_message(root: &Anchor, name: &[u8], message: &[u8]) -> Resul
     {
         return Err(Error::InvalidPath(name.to_vec()));
     }
-    let mut lock = LockFile::acquire_at(root, name)?;
+    let mut lock = LockFile::acquire_at(root, name, crate::fsx::FsyncComponent::Index)?;
     lock.write_all(message)?;
     lock.sync_content()?;
     if root.lstat(name)? != previous {

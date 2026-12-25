@@ -26,7 +26,7 @@ pub(super) fn save(
     if header.len() + before.map_or(0, <[u8]>::len) + after.len() > LIMIT {
         return Err(malformed());
     }
-    let mut lock = LockFile::private(git, JOURNAL)?;
+    let mut lock = LockFile::private(git, JOURNAL, crate::fsx::FsyncComponent::Index)?;
     if read(git, JOURNAL, LIMIT)?.is_some() {
         return Err(malformed());
     }
@@ -38,12 +38,13 @@ pub(super) fn save(
 
 pub(super) fn clear(git: &Anchor) -> Result<(), Error> {
     git.unlink(JOURNAL)?;
-    git.sync()
+    git.sync_component(crate::fsx::FsyncComponent::Index)
 }
 
 impl Repository {
     /// Recover an interrupted commit and report whether the commit had published.
     pub fn recover_commit_all(&self) -> Result<bool, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let git = self.git_dir_anchor()?;
         if read(&git, JOURNAL, LIMIT)?.is_none() {
             return Ok(false);
@@ -75,7 +76,7 @@ impl Repository {
             (Some(before), after)
         };
         self.decode_index(after, std::time::UNIX_EPOCH)?;
-        let mut index = LockFile::acquire_at(&git, b"index")?;
+        let mut index = LockFile::acquire_at(&git, b"index", crate::fsx::FsyncComponent::Index)?;
         let current = read_index_bytes(&git)?.map(|(data, _)| data);
         let actual = self
             .inner

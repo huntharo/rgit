@@ -66,7 +66,8 @@ impl<'a> Change<'a> {
         previous: &Boundaries,
         next: &Boundaries,
     ) -> Result<Self, Error> {
-        let mut lock = LockFile::acquire_at(common, b"shallow")?;
+        let mut lock =
+            LockFile::acquire_at(common, b"shallow", crate::fsx::FsyncComponent::Reference)?;
         if read(repo, common)? != *previous {
             return Err(Error::Protocol(
                 "shallow boundaries changed during transfer",
@@ -97,7 +98,8 @@ impl<'a> Change<'a> {
             Action::Remove => {
                 failpoint("transport.shallow-before-publish")?;
                 self.common.unlink(b"shallow")?;
-                self.common.sync()?;
+                self.common
+                    .sync_component(crate::fsx::FsyncComponent::Reference)?;
                 Ok(())
             }
             Action::Replace => {

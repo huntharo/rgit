@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rgit_kernel::oid::{self, HashKind, ObjectHeader};
 use zlib_rs::{Deflate, DeflateFlush, Inflate, InflateFlush, Status};
 
-use crate::fsx::{Anchor, Kind, Root};
+use crate::fsx::{Anchor, FsyncComponent, Kind, Root};
 use crate::inspection::{hash_chunks, store_corrupt};
 use crate::store::odb::{ObjectDatabase, ReadSession};
 use crate::{Error, ObjectId, ObjectKind, Repository};
@@ -107,6 +107,7 @@ impl Repository {
         kind: ObjectKind,
         data: &[u8],
     ) -> Result<ObjectId, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let id = install_shared(
             &mut WriteReader::default(),
             common,
@@ -187,8 +188,13 @@ pub(super) fn install_batch_shared(
     // objects. Hold only a chunk of verified handles and finish syncing
     // all of them before publishing any new object. Keep failpoints serial.
     let allow_parallel = !failpoint_active();
+    let sync_loose = crate::fsx::current_fsync_policy().should_sync(FsyncComponent::LooseObject);
     let mut existing = Vec::new();
     let mut sync_existing = |file: File| -> Result<(), Error> {
+        if !sync_loose {
+            drop(file);
+            return Ok(());
+        }
         if !allow_parallel {
             return hand_over(&file);
         }
@@ -373,11 +379,15 @@ pub(super) fn install_batch_shared(
             }
         }
 
-        // Phase 2: sync every temporary file in the chunk before publishing.
-        let files: Vec<&File> = written.iter().filter_map(|t| t.file.as_ref()).collect();
-        observe_io("obj-file-sync", files.len());
-        let sync_result = sync_file_batch(&files, allow_parallel);
-        drop(files);
+        // Phase 2: sync every temporary file in the chunk before publishing
+        // (no-op when `loose-object` syncing is disabled in `core.fsync`).
+        let sync_result = if sync_loose {
+            let files: Vec<&File> = written.iter().filter_map(|t| t.file.as_ref()).collect();
+            observe_io("obj-file-sync", files.len());
+            sync_file_batch(&files, allow_parallel)
+        } else {
+            Ok(())
+        };
         // Close all temporary file handles promptly once synced.
         for temp in &mut written {
             temp.file.take();
@@ -415,25 +425,28 @@ pub(super) fn install_batch_shared(
     }
 
     // Phase 4: sync all distinct touched fan-out directories (each ONCE) and
-    // `objects/` (AT MOST ONCE if any fan-out directory was newly created).
-    let mut dirs_to_sync: Vec<(bool, Anchor)> = Vec::new();
-    if any_fanout_created {
-        dirs_to_sync.push((true, objects.clone()));
-    }
-    let touched_list: Vec<[u8; 2]> = touched_fanouts.into_iter().collect();
-    for fan_chunk in touched_list.chunks(BATCH_CHUNK_SIZE) {
-        for &fanout in fan_chunk {
-            let fan = match fanouts.get(&fanout) {
-                Some(fan) => fan.clone(),
-                None => objects.sub(&fanout)?,
-            };
-            dirs_to_sync.push((false, fan));
+    // `objects/` (AT MOST ONCE if any fan-out directory was newly created)
+    // when `loose-object` syncing is enabled.
+    if sync_loose {
+        let mut dirs_to_sync: Vec<(bool, Anchor)> = Vec::new();
+        if any_fanout_created {
+            dirs_to_sync.push((true, objects.clone()));
         }
-        sync_dirs_batch(&dirs_to_sync, allow_parallel && dirs_to_sync.len() >= 2)?;
-        dirs_to_sync.clear();
-    }
-    if !dirs_to_sync.is_empty() {
-        sync_dirs_batch(&dirs_to_sync, allow_parallel && dirs_to_sync.len() >= 2)?;
+        let touched_list: Vec<[u8; 2]> = touched_fanouts.into_iter().collect();
+        for fan_chunk in touched_list.chunks(BATCH_CHUNK_SIZE) {
+            for &fanout in fan_chunk {
+                let fan = match fanouts.get(&fanout) {
+                    Some(fan) => fan.clone(),
+                    None => objects.sub(&fanout)?,
+                };
+                dirs_to_sync.push((false, fan));
+            }
+            sync_dirs_batch(&dirs_to_sync, allow_parallel && dirs_to_sync.len() >= 2)?;
+            dirs_to_sync.clear();
+        }
+        if !dirs_to_sync.is_empty() {
+            sync_dirs_batch(&dirs_to_sync, allow_parallel && dirs_to_sync.len() >= 2)?;
+        }
     }
 
     // Phase 5: confirm every newly published object is still reachable from
@@ -469,13 +482,22 @@ fn sync_existing_batch(files: &[File]) -> Result<(), Error> {
 /// covers a whole batch on Darwin. Elsewhere each file needs its own sync,
 /// issued in parallel so the kernel can coalesce the flushes.
 fn sync_file_batch(files: &[&File], parallel: bool) -> Result<(), Error> {
-    if cfg!(target_os = "macos") {
-        return crate::fsx::sync_files(files.iter().copied());
+    let policy = crate::fsx::current_fsync_policy();
+    if !policy.should_sync(FsyncComponent::LooseObject) {
+        return Ok(());
     }
-    sync_batch(files, parallel, |file| crate::fsx::write_through(file))
+    if policy.method == crate::fsx::FsyncMethod::Batch {
+        return crate::fsx::sync_files(files.iter().copied(), FsyncComponent::LooseObject);
+    }
+    sync_batch(files, parallel, |file| {
+        crate::fsx::write_through(file, FsyncComponent::LooseObject)
+    })
 }
 
 fn sync_dirs_batch(dirs: &[(bool, Anchor)], parallel: bool) -> Result<(), Error> {
+    if !crate::fsx::current_fsync_policy().should_sync(FsyncComponent::LooseObject) {
+        return Ok(());
+    }
     let sync_one = |(is_objects, dir): &(bool, Anchor)| -> Result<(), Error> {
         observe_io(
             if *is_objects {
@@ -485,7 +507,7 @@ fn sync_dirs_batch(dirs: &[(bool, Anchor)], parallel: bool) -> Result<(), Error>
             },
             1,
         );
-        dir.sync()
+        dir.sync_component(FsyncComponent::LooseObject)
     };
     sync_batch(dirs, parallel, sync_one)
 }
@@ -503,7 +525,11 @@ fn sync_batch<T: Sync>(
     }
     let workers = items.len().min(BATCH_SYNC_WORKERS);
     let next = AtomicUsize::new(0);
+    let fsync_policy = crate::fsx::current_fsync_policy();
+    let fsync_scope = crate::fsx::current_fsync_scope();
     let run_worker = || -> Result<(), Error> {
+        let _policy = crate::fsx::enter_fsync_policy(fsync_policy);
+        let _scope = crate::fsx::enter_fsync_scope(fsync_scope.clone());
         loop {
             let index = next.fetch_add(1, Ordering::Relaxed);
             if index >= items.len() {
@@ -569,13 +595,16 @@ fn install_loose(
     super::failpoint("object.before-fanout")?;
     let created = objects.mkdir(&fanout)?;
     let fan = objects.sub(&fanout)?;
+    let sync_loose = crate::fsx::current_fsync_policy().should_sync(FsyncComponent::LooseObject);
     if created {
         #[cfg(unix)]
         if let Some(policy) = sharing {
             fan.adjust_directory_mode(|mode| policy.mode(mode, true))?;
         }
-        observe_io("obj-objects-sync", 1);
-        objects.sync()?;
+        if sync_loose {
+            observe_io("obj-objects-sync", 1);
+            objects.sync_component(FsyncComponent::LooseObject)?;
+        }
     }
     let temporary = write_temporary(&fan, &id, kind, data, sharing)?;
     let published = publish(&fan, &temporary, &name, &id);
@@ -589,8 +618,10 @@ fn install_loose(
     };
     published?;
     removed?;
-    observe_io("obj-fan-sync", 1);
-    fan.sync()?;
+    if sync_loose {
+        observe_io("obj-fan-sync", 1);
+        fan.sync_component(FsyncComponent::LooseObject)?;
+    }
     same_entry(common, &fan, &id)?;
     Ok(id)
 }
@@ -750,10 +781,16 @@ pub(super) fn existing_loose(objects: &Anchor, id: &ObjectId) -> Result<bool, Er
         None => Ok(false),
         Some(meta) if matches!(meta.kind, Kind::File { .. }) => {
             // Another writer may have published it without syncing yet. The
-            // publication that names this object flushes the drive.
-            hand_over(&verify_loose_object(objects, &rel, id)?)?;
-            observe_io("obj-fan-sync", 1);
-            objects.sub(&loose_names(id)?.0)?.sync()?;
+            // publication that names this object flushes the drive when
+            // `loose-object` syncing is enabled.
+            let file = verify_loose_object(objects, &rel, id)?;
+            if crate::fsx::current_fsync_policy().should_sync(FsyncComponent::LooseObject) {
+                hand_over(&file)?;
+                observe_io("obj-fan-sync", 1);
+                objects
+                    .sub(&loose_names(id)?.0)?
+                    .sync_component(FsyncComponent::LooseObject)?;
+            }
             Ok(true)
         }
         Some(_) => Err(Error::UnsupportedCapability(
@@ -783,9 +820,12 @@ fn same_entry(common: &Anchor, fan: &Anchor, id: &ObjectId) -> Result<(), Error>
 /// [`sync_read_only`] without the drive flush, for callers that publish
 /// through a `LockFile` or call [`crate::fsx::settle`] themselves.
 fn hand_over(file: &File) -> Result<(), Error> {
+    if !crate::fsx::current_fsync_policy().should_sync(FsyncComponent::LooseObject) {
+        return Ok(());
+    }
     observe_io("obj-file-sync", 1);
     #[cfg(unix)]
-    crate::fsx::write_through(file)?;
+    crate::fsx::write_through(file, FsyncComponent::LooseObject)?;
     #[cfg(not(unix))]
     let _ = file;
     Ok(())
@@ -796,9 +836,12 @@ fn hand_over(file: &File) -> Result<(), Error> {
 /// read-only), so, as before this change, durability there relies on the
 /// writer that created it.
 pub(crate) fn sync_read_only(file: &File) -> Result<(), Error> {
+    if !crate::fsx::current_fsync_policy().should_sync(FsyncComponent::LooseObject) {
+        return Ok(());
+    }
     observe_io("obj-file-sync", 1);
     #[cfg(unix)]
-    file.sync_all()?;
+    crate::fsx::sync_file(file, FsyncComponent::LooseObject)?;
     #[cfg(not(unix))]
     let _ = file;
     Ok(())
@@ -1025,10 +1068,12 @@ fn write_temporary(
         &mut deflate,
         &mut output,
     )?;
-    observe_io("obj-file-sync", 1);
-    if let Err(error) = file.sync_all() {
-        let _ = fan.unlink(&name);
-        return Err(error.into());
+    if crate::fsx::current_fsync_policy().should_sync(FsyncComponent::LooseObject) {
+        observe_io("obj-file-sync", 1);
+        if let Err(error) = crate::fsx::sync_file(&file, FsyncComponent::LooseObject) {
+            let _ = fan.unlink(&name);
+            return Err(error);
+        }
     }
     Ok(name)
 }

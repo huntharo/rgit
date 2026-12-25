@@ -392,10 +392,10 @@ impl Dir {
         ))
     }
 
-    pub(crate) fn sync(&self) -> Result<(), Error> {
+    pub(crate) fn sync(&self, _method: super::FsyncMethod) -> Result<bool, Error> {
         // Directory entry flush is unavailable. File sync and atomic visibility
         // are provided separately.
-        Ok(())
+        Ok(false)
     }
 
     pub(super) fn owned_by_current_user(&self) -> Result<bool, Error> {

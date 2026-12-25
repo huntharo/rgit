@@ -402,7 +402,8 @@ impl LocalRepository {
         if bytes.len() > INDEX_LIMIT {
             return Err(WorkflowError::Limit("clone index").into());
         }
-        let mut lock = super::LockFile::acquire_at(&self.git, b"index")?;
+        let mut lock =
+            super::LockFile::acquire_at(&self.git, b"index", crate::fsx::FsyncComponent::Index)?;
         snapshot.confirm(&self.git)?;
         self.check_head(&head, Some(id.oid()))?;
         lock.write_all(&bytes)?;
@@ -2574,7 +2575,7 @@ impl Checkout {
                     require_identity(parent, leaf, Some(*expected))?;
                     self.confirm_leaf(path, parent, leaf)?;
                     parent.unlink(leaf)?;
-                    parent.sync()?;
+                    parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
                     failpoint("checkout.after-leaf")?;
                 }
             }
@@ -2601,7 +2602,7 @@ impl Checkout {
             let parent = parent.as_ref().unwrap_or(wt);
             require_identity(parent, leaf, self.observed[path])?;
             parent.rmdir(leaf)?;
-            parent.sync()?;
+            parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
         }
         // Directories spanning sorted chunks must be created once.
         // All other new directories belong to a single worker.
@@ -2635,13 +2636,18 @@ impl Checkout {
                 publication_parent(wt, chunk[0].0, &self.observed, &mut shared)?;
             }
             let io = crate::fsx::current_io_scope();
+            let fsync_policy = crate::fsx::current_fsync_policy();
+            let fsync_scope = crate::fsx::current_fsync_scope();
             std::thread::scope(|scope| -> Result<(), Error> {
                 let mut workers = Vec::new();
                 for chunk in files.chunks(size) {
                     let created = shared.clone();
                     let io = io.clone();
+                    let fsync_scope = fsync_scope.clone();
                     workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                         let _guard = crate::fsx::enter_io_scope(io);
+                        let _policy = crate::fsx::enter_fsync_policy(fsync_policy);
+                        let _fscope = crate::fsx::enter_fsync_scope(fsync_scope);
                         #[cfg(target_os = "macos")]
                         if chunk.len() >= 16 {
                             return self.write_batches(wt, chunk, None, created, lanes);
@@ -2774,7 +2780,10 @@ impl Checkout {
                 }
                 staged.push((path, expected, temp, None));
             }
-            crate::fsx::sync_files(staged.iter().map(|(_, _, temp, _)| &temp.file))?;
+            crate::fsx::sync_files(
+                staged.iter().map(|(_, _, temp, _)| &temp.file),
+                crate::fsx::FsyncComponent::Worktree,
+            )?;
             let mut dirty = HashMap::new();
             for (path, expected, mut temp, donor) in staged {
                 // Revalidate both bindings after the batch barrier.
@@ -2806,7 +2815,7 @@ impl Checkout {
                 dirty.entry(parent_id).or_insert_with(|| parent.clone());
             }
             for parent in dirty.values() {
-                parent.sync()?;
+                parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
             }
         }
         Ok(())
@@ -3482,7 +3491,7 @@ fn publish_file(
         } else {
             parent.rename_noreplace(temp, leaf)?;
         }
-        parent.sync()?;
+        parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
         Ok(installed_meta(staged, parent.lstat(leaf)?))
     })();
     if result.is_err() {
@@ -3536,7 +3545,7 @@ fn write_file(
         } else {
             file.write_all(&change.data)?;
         }
-        Ok(file.sync_all()?)
+        crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Worktree)
     })();
     if result.is_err() {
         drop(file);
@@ -3551,13 +3560,18 @@ fn checkout_workers<T: Sync>(
 ) -> Result<(), Error> {
     let lanes = checkout_lanes();
     let io = crate::fsx::current_io_scope();
+    let fsync_policy = crate::fsx::current_fsync_policy();
+    let fsync_scope = crate::fsx::current_fsync_scope();
     std::thread::scope(|scope| {
         let mut workers = Vec::new();
         for chunk in items.chunks(items.len().div_ceil(lanes).max(1)) {
             let io = io.clone();
+            let fsync_scope = fsync_scope.clone();
             let run = &run;
             workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                 let _guard = crate::fsx::enter_io_scope(io);
+                let _policy = crate::fsx::enter_fsync_policy(fsync_policy);
+                let _fscope = crate::fsx::enter_fsync_scope(fsync_scope);
                 run(chunk)
             })?);
         }
@@ -3636,7 +3650,7 @@ fn cached_publication_parent<'a>(
             let meta =
                 observe(dir, name)?.ok_or_else(|| WorkflowError::ChangedPath(parent.to_vec()))?;
             created.insert(parent.to_vec(), meta);
-            dir.sync()?;
+            dir.sync_component(crate::fsx::FsyncComponent::Worktree)?;
             meta
         };
         if let Some((id, child)) = handles.get(depth)

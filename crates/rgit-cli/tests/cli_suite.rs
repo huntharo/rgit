@@ -47,6 +47,7 @@ mod config_branch_worktree_diff;
 mod config_cli_discovery_p1_matrix;
 mod config_execution;
 mod conformance;
+mod core_fsync_cli_parity;
 #[cfg(unix)]
 mod cow_lfs_filter_sharing;
 #[cfg(unix)]

@@ -152,6 +152,7 @@ pub fn push_with(
     push: PushOptions<'_>,
     options: &Options,
 ) -> Result<PushOutcome, Error> {
+    let _fsync = repo.0.enter_fsync_policy()?;
     crate::without_replace_objects(|| push_raw(repo, remote, refspecs, push, options, 0))
 }
 
@@ -1536,7 +1537,7 @@ fn receive_local(
             file.write_all(pack)?;
             None
         };
-        file.sync_all()?;
+        crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
         drop(file);
         let refs: Vec<_> = updates
             .iter()
@@ -1582,7 +1583,11 @@ fn receive_local(
                         continue;
                     }
                 }
-                let lock = match crate::write::LockFile::acquire_at(common, name) {
+                let lock = match crate::write::LockFile::acquire_at(
+                    common,
+                    name,
+                    crate::fsx::FsyncComponent::Reference,
+                ) {
                     Ok(lock) => lock,
                     Err(crate::Error::Locked(_)) => continue,
                     Err(error) => return Err(error.into()),

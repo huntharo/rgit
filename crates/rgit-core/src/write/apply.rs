@@ -95,6 +95,7 @@ impl Repository {
         input: &mut impl std::io::BufRead,
         output: &mut impl std::io::Write,
     ) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         if self.recover_apply()? {
             return Ok(());
         }
@@ -161,6 +162,7 @@ impl Repository {
         check: bool,
         reject: bool,
     ) -> Result<Vec<Vec<u8>>, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let local = self.patch_repository()?;
         local.preflight()?;
         let mut rejected = BTreeMap::new();
@@ -248,6 +250,7 @@ impl Repository {
         cached: bool,
         check: bool,
     ) -> Result<ThreeWayApply, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let local = self.patch_repository()?;
         local.preflight()?;
         let guard = if check {
@@ -306,6 +309,7 @@ impl Repository {
     /// Resume a journal without reading another patch. Returns whether there
     /// was an interrupted operation.
     pub fn recover_apply(&self) -> Result<bool, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let local = self.patch_repository()?;
         local.preflight()?;
         if read(&local.git, STATE, JOURNAL_LIMIT)?.is_none() {
@@ -799,7 +803,8 @@ impl PatchPlan {
         } else {
             self.encode()?
         };
-        let mut state_lock = LockFile::private(&local.git, STATE)?;
+        let mut state_lock =
+            LockFile::private(&local.git, STATE, crate::fsx::FsyncComponent::Index)?;
         if read(&local.git, STATE, JOURNAL_LIMIT)?.is_some() {
             return Err(changed(STATE));
         }
@@ -883,7 +888,8 @@ impl PatchPlan {
         let mut index = None;
         let mut write_index = false;
         if let Some((before, after)) = &self.index {
-            let mut lock = LockFile::acquire_at(&local.git, b"index")?;
+            let mut lock =
+                LockFile::acquire_at(&local.git, b"index", crate::fsx::FsyncComponent::Index)?;
             let current = read(&local.git, b"index", INDEX_LIMIT)?;
             // Checkout publishes its planned index with the stat data of the
             // files it installed, so its own postimage may differ there.
@@ -1099,13 +1105,13 @@ pub(super) fn recover(local: &LocalRepository) -> Result<bool, Error> {
 }
 
 fn clear(local: &LocalRepository, saved: &[u8]) -> Result<(), Error> {
-    let lock = LockFile::private(&local.git, STATE)?;
+    let lock = LockFile::private(&local.git, STATE, crate::fsx::FsyncComponent::Index)?;
     if read(&local.git, STATE, JOURNAL_LIMIT)?.as_deref() != Some(saved) {
         return Err(changed(STATE));
     }
     lock.confirm_ownership()?;
     local.git.unlink(STATE)?;
-    local.git.sync()
+    local.git.sync_component(crate::fsx::FsyncComponent::Index)
 }
 
 pub(super) fn put_field(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {

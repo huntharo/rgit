@@ -406,7 +406,9 @@ impl<'a> Inputs<'a> {
         )?;
         let created_pack_dir = storage.objects.mkdir(b"pack")?;
         if created_pack_dir {
-            storage.objects.sync()?;
+            storage
+                .objects
+                .sync_component(crate::fsx::FsyncComponent::Pack)?;
         }
         let pack = storage.objects.sub(b"pack")?;
         self.confirm_packs(&pack)?;
@@ -453,7 +455,9 @@ impl<'a> Inputs<'a> {
                 || options.write_bitmap
                 || options.delete && !self.loose.is_empty())
         {
-            storage.objects.sync()?;
+            storage
+                .objects
+                .sync_component(crate::fsx::FsyncComponent::Pack)?;
         }
         transaction.confirm_ownership()?;
         if let Some(guard) = strategy.gc {
@@ -462,7 +466,7 @@ impl<'a> Inputs<'a> {
         // Exclude a competing manifest writer through publication. Additive
         // packs without a manifest change only need their own locks.
         let mut midx_lock = (write_midx || replace && !self.packs.is_empty())
-            .then(|| LockFile::acquire_at(&pack, MIDX))
+            .then(|| LockFile::acquire_at(&pack, MIDX, crate::fsx::FsyncComponent::PackMetadata))
             .transpose()?;
         if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
             return Err(changed("multi-pack-index"));
@@ -576,7 +580,8 @@ impl<'a> Inputs<'a> {
             None
         };
         let mut bitmap_lock = if let Some((name, bytes)) = &bitmap {
-            let mut lock = LockFile::acquire_at(&pack, name)?;
+            let mut lock =
+                LockFile::acquire_at(&pack, name, crate::fsx::FsyncComponent::PackMetadata)?;
             let old = bitmap::read(&pack, name)?;
             lock.write_all(bytes)?;
             lock.sync_content()?;
@@ -603,7 +608,8 @@ impl<'a> Inputs<'a> {
             if options.delete {
                 // C Git can also take this lock. Reacquire and validate the
                 // new contents before unlinking any packs it might index.
-                let guard = LockFile::acquire_at(&pack, MIDX)?;
+                let guard =
+                    LockFile::acquire_at(&pack, MIDX, crate::fsx::FsyncComponent::PackMetadata)?;
                 if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)?.as_ref() != Some(bytes)
                 {
                     return Err(changed("multi-pack-index"));
@@ -797,7 +803,9 @@ impl<'a> Inputs<'a> {
         )?;
         let created_pack_dir = storage.objects.mkdir(b"pack")?;
         if created_pack_dir {
-            storage.objects.sync()?;
+            storage
+                .objects
+                .sync_component(crate::fsx::FsyncComponent::Pack)?;
         }
         let pack = storage.objects.sub(b"pack")?;
         self.confirm_packs(&pack)?;
@@ -918,7 +926,8 @@ impl<'a> Inputs<'a> {
         };
 
         let mut bitmap_lock = if let Some((name, bytes)) = &bitmap {
-            let mut lock = LockFile::acquire_at(&pack, name)?;
+            let mut lock =
+                LockFile::acquire_at(&pack, name, crate::fsx::FsyncComponent::PackMetadata)?;
             let old = bitmap::read(&pack, name)?;
             lock.write_all(bytes)?;
             lock.sync_content()?;
@@ -933,7 +942,9 @@ impl<'a> Inputs<'a> {
                 || bitmap.is_some()
                 || options.delete && !self.loose.is_empty())
         {
-            storage.objects.sync()?;
+            storage
+                .objects
+                .sync_component(crate::fsx::FsyncComponent::Pack)?;
         }
         transaction.confirm_ownership()?;
         if let Some(guard) = strategy.gc {
@@ -942,7 +953,7 @@ impl<'a> Inputs<'a> {
         // An additive pack without a manifest change needs only its own
         // publication locks. Retirement must exclude Git's MIDX writer.
         let mut midx_lock = (midx.is_some() || !retire.is_empty())
-            .then(|| LockFile::acquire_at(&pack, MIDX))
+            .then(|| LockFile::acquire_at(&pack, MIDX, crate::fsx::FsyncComponent::PackMetadata))
             .transpose()?;
         if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
             return Err(changed("multi-pack-index"));
@@ -977,7 +988,8 @@ impl<'a> Inputs<'a> {
                 .ok_or_else(|| changed("multi-pack-index"))?
                 .publish_synced()?;
             if options.delete {
-                let guard = LockFile::acquire_at(&pack, MIDX)?;
+                let guard =
+                    LockFile::acquire_at(&pack, MIDX, crate::fsx::FsyncComponent::PackMetadata)?;
                 if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)?.as_ref() != Some(bytes)
                 {
                     return Err(changed("multi-pack-index"));
@@ -1163,7 +1175,7 @@ impl<'a> Inputs<'a> {
     }
 
     fn retire_pack(&self, pack: &Anchor, name: &[u8], include_cruft: bool) -> Result<(), Error> {
-        let lock = LockFile::acquire_at(pack, name)?;
+        let lock = LockFile::acquire_at(pack, name, crate::fsx::FsyncComponent::Pack)?;
         if pack.lstat(&sibling(name, b".keep"))?.is_some()
             || (!include_cruft && pack.lstat(&sibling(name, b".mtimes"))?.is_some())
         {
@@ -1175,7 +1187,7 @@ impl<'a> Inputs<'a> {
         lock.confirm_ownership()?;
         if self.pack_files.contains_key(name) {
             unlink_in(pack, b"pack", name)?;
-            sync_dir(pack, b"pack")?;
+            sync_dir(pack, b"pack", crate::fsx::FsyncComponent::Pack)?;
             failpoint("maintenance.old-index-removed")?;
         }
         check_file(pack, &data, self.pack_files.get(&data).copied())?;
@@ -1192,7 +1204,7 @@ impl<'a> Inputs<'a> {
                 unlink_in(pack, b"pack", &sidecar)?;
             }
         }
-        sync_dir(pack, b"pack")
+        sync_dir(pack, b"pack", crate::fsx::FsyncComponent::Pack)
     }
 }
 
@@ -1295,7 +1307,7 @@ impl<'a> StagedPack<'a> {
         }
         let (stream, offset, entries) = writer.finish()?;
         let hash = stream.finish()?;
-        file.sync_all()?;
+        crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
         drop(file);
         let (_, observed) = temp.staging.open_read(b"pack")?;
         if observed.id != id || observed.len != offset + storage.hash.byte_len() as u64 {
@@ -1328,7 +1340,8 @@ impl<'a> StagedPack<'a> {
         let dir = self.temp.dir;
         let idx = self.idx_name();
         let pack = sibling(&idx, b".pack");
-        let mut index_lock = LockFile::acquire_at(dir, &idx)?;
+        let mut index_lock =
+            LockFile::acquire_at(dir, &idx, crate::fsx::FsyncComponent::PackMetadata)?;
         let old = dir.lstat(&idx)?;
         let old_pack = dir.lstat(&pack)?;
         if let Some(old) = old {
@@ -1355,13 +1368,13 @@ impl<'a> StagedPack<'a> {
         if old_pack.is_some() {
             verify_pack_checksum(dir, &pack, self.hash)?;
             #[cfg(unix)]
-            dir.open_read(&pack)?.0.sync_all()?;
+            crate::fsx::sync_file(&dir.open_read(&pack)?.0, crate::fsx::FsyncComponent::Pack)?;
         } else {
             // PackStream already hashed exactly the bytes accepted by this
             // synced inode. Move it under both locks, with no replacement
             // even if another writer races the absence check. The private
             // directory remains until the index is published or we unwind.
-            let pack_lock = LockFile::acquire_at(dir, &pack)?;
+            let pack_lock = LockFile::acquire_at(dir, &pack, crate::fsx::FsyncComponent::Pack)?;
             check_file(dir, &pack, None)?;
             if dir.sub(&self.temp.name)?.id()? != self.temp.staging.id()? {
                 return Err(changed("staged pack directory"));
@@ -1381,7 +1394,10 @@ impl<'a> StagedPack<'a> {
                 }
                 verify_pack_checksum(staging, b"pack", self.hash)?;
                 #[cfg(unix)]
-                staging.open_read(b"pack")?.0.sync_all()?;
+                crate::fsx::sync_file(
+                    &staging.open_read(b"pack")?.0,
+                    crate::fsx::FsyncComponent::Pack,
+                )?;
                 if staging.lstat(b"pack")? != Some(current) {
                     return Err(changed("staged pack"));
                 }
@@ -1397,9 +1413,11 @@ impl<'a> StagedPack<'a> {
             // time. Check the bytes again there before publishing an index.
             #[cfg(not(unix))]
             verify_pack_checksum(dir, &pack, self.hash)?;
-            self.temp.staging.sync()?;
+            self.temp
+                .staging
+                .sync_component(crate::fsx::FsyncComponent::Pack)?;
         }
-        dir.sync()?;
+        dir.sync_component(crate::fsx::FsyncComponent::Pack)?;
         if let Some(mtimes) = &self.mtimes {
             failpoint("maintenance.pack-before-mtimes")?;
             publish_sidecar_at(dir, &sibling(&idx, b".mtimes"), mtimes)?;

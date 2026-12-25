@@ -85,9 +85,9 @@ impl Repository {
             }
             let mut file = root.create_new(target.to_string().as_bytes(), 0o600)?;
             file.write_all(&content)?;
-            file.sync_all()?;
+            crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Reference)?;
         }
-        root.sync()?;
+        root.sync_component(crate::fsx::FsyncComponent::Reference)?;
         if let Some(stack) = self.inner.transport_reftable()? {
             let changes = [
                 Change {
@@ -111,8 +111,10 @@ impl Repository {
                 })
                 .map_err(boxed)?;
         } else {
-            let mut partial_lock = LockFile::acquire_at(git, PARTIAL)?;
-            let mut ref_lock = LockFile::acquire_at(git, DESTINATION)?;
+            let mut partial_lock =
+                LockFile::acquire_at(git, PARTIAL, crate::fsx::FsyncComponent::Reference)?;
+            let mut ref_lock =
+                LockFile::acquire_at(git, DESTINATION, crate::fsx::FsyncComponent::Reference)?;
             if self.read_notes_merge(git)?.partial.is_some() || git.lstat(DESTINATION)?.is_some() {
                 return Err(Error::UnsupportedCapability("notes merge state changed"));
             }
@@ -177,8 +179,10 @@ impl Repository {
                         .map_err(boxed)?;
                 }
             } else {
-                let partial_lock = LockFile::acquire_at(&git, PARTIAL)?;
-                let ref_lock = LockFile::acquire_at(&git, DESTINATION)?;
+                let partial_lock =
+                    LockFile::acquire_at(&git, PARTIAL, crate::fsx::FsyncComponent::Reference)?;
+                let ref_lock =
+                    LockFile::acquire_at(&git, DESTINATION, crate::fsx::FsyncComponent::Reference)?;
                 let observed = self.read_notes_merge(&git)?;
                 if observed.partial != state.partial || observed.destination != state.destination {
                     return Err(Error::UnsupportedCapability("notes merge state changed"));
@@ -196,7 +200,7 @@ impl Repository {
             if git.lstat(RESULT)?.is_some() {
                 git.unlink(RESULT)?;
             }
-            git.sync()
+            git.sync_component(crate::fsx::FsyncComponent::Reference)
         })
     }
 
@@ -263,7 +267,7 @@ impl Repository {
             }
             let result =
                 self.write_notes_commit(&name, tree, Some(*remote), identities, parsed.message)?;
-            let mut lock = LockFile::private(git, RESULT)?;
+            let mut lock = LockFile::private(git, RESULT, crate::fsx::FsyncComponent::Reference)?;
             if git.lstat(RESULT)?.is_some() {
                 return Err(Error::UnsupportedCapability("notes merge result changed"));
             }

@@ -671,12 +671,16 @@ impl FilesTracking {
                     }
                     if repo.common.lstat(&entry.old)?.is_some() {
                         repo.common.unlink(&entry.old)?;
-                        sync_parent(&repo.common, &entry.old)?;
+                        sync_parent(
+                            &repo.common,
+                            &entry.old,
+                            crate::fsx::FsyncComponent::Reference,
+                        )?;
                     }
                     if entry.log.is_some() {
                         let log = join(b"logs", &entry.old);
                         repo.common.unlink(&log)?;
-                        sync_parent(&repo.common, &log)?;
+                        sync_parent(&repo.common, &log, crate::fsx::FsyncComponent::Reference)?;
                     }
                 }
             }

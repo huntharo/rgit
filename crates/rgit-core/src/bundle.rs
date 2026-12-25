@@ -366,6 +366,7 @@ impl Repository {
 
     /// Validate and publish objects through pack quarantine, without updating refs.
     pub fn unbundle(&self, file: File) -> Result<BundleHeader, Error> {
+        let _fsync = self.enter_fsync_policy()?;
         self.install_bundle(file, None, None, || Ok(()))
     }
 
@@ -417,7 +418,7 @@ impl Repository {
         let staging = Quarantine::new(&objects).map_err(boxed)?;
         let mut destination = staging.create_pack().map_err(boxed)?;
         destination.write_all(&bytes)?;
-        destination.sync_all()?;
+        crate::fsx::sync_file(&destination, crate::fsx::FsyncComponent::Pack)?;
         drop(destination);
         staging.stage_index(&index).map_err(boxed)?;
         failpoint("bundle.before-pack-install")?;

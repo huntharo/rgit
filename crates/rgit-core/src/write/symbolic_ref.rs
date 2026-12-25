@@ -136,6 +136,7 @@ impl Repository {
         target: Option<&[u8]>,
         log: Option<&RefLog>,
     ) -> Result<(), Error> {
+        let _fsync = self.enter_fsync_policy()?;
         let location = self.ref_location(name)?;
         if name == HEAD && target.is_none_or(|target| !target.starts_with(HEADS)) {
             return Err(Error::UnsupportedCapability("HEAD must name a branch"));
@@ -267,7 +268,11 @@ impl Repository {
             }
         }
         let log_lock = if target.is_none() && root.lstat(&log_path)?.is_some() {
-            Some(LockFile::acquire_at(root, &log_path)?)
+            Some(LockFile::acquire_at(
+                root,
+                &log_path,
+                crate::fsx::FsyncComponent::Reference,
+            )?)
         } else {
             None
         };
@@ -307,11 +312,11 @@ impl Repository {
                 return Err(WorkflowError::Conflict(name.to_vec()).into());
             }
             root.unlink(name)?;
-            sync_parent(root, name)?;
+            sync_parent(root, name, crate::fsx::FsyncComponent::Reference)?;
             if let Some(log_lock) = log_lock {
                 log_lock.confirm_ownership()?;
                 root.unlink(&log_path)?;
-                sync_parent(root, &log_path)?;
+                sync_parent(root, &log_path, crate::fsx::FsyncComponent::Reference)?;
             }
             Ok(())
         }

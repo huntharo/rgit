@@ -1474,6 +1474,7 @@ struct History<'a> {
     allow_unrelated: bool,
     rename_threshold: Option<u8>,
     subtree: Option<Vec<u8>>,
+    _fsync: crate::fsx::FsyncPolicyGuard,
 }
 
 impl<'a> History<'a> {
@@ -1847,6 +1848,7 @@ impl<'a> History<'a> {
         request: &'a CommitRequest,
         allow_shallow: bool,
     ) -> Result<Self, Error> {
+        let _fsync = repo.enter_fsync_policy()?;
         repo.inspection_execution_policy()?;
         repo.refuse_unsupported_commit_encoding()?;
         validate_signature(&request.author)?;
@@ -1877,6 +1879,7 @@ impl<'a> History<'a> {
             allow_unrelated: false,
             rename_threshold: None,
             subtree: None,
+            _fsync,
         })
     }
 
@@ -2964,7 +2967,8 @@ impl<'a> History<'a> {
         } else {
             Some(target)
         };
-        let mut index_lock = LockFile::acquire_at(&self.local.git, b"index")?;
+        let mut index_lock =
+            LockFile::acquire_at(&self.local.git, b"index", crate::fsx::FsyncComponent::Index)?;
         let head_lock = self.local.store.lock_ref(&self.local.git, HEAD)?;
         let expected = state.head();
         let packed_guard = (!self.local.store.format().reftable)
@@ -3254,7 +3258,8 @@ impl<'a> History<'a> {
             return Err(WorkflowError::Malformed("integration phase").into());
         }
         self.local.check_head(&state.head(), Some(state.current))?;
-        let lock = LockFile::acquire_at(&self.local.git, b"index")?;
+        let lock =
+            LockFile::acquire_at(&self.local.git, b"index", crate::fsx::FsyncComponent::Index)?;
         let snapshot = IndexSnapshot::read(&self.local.git)?;
         if self
             .decode(&snapshot)?
@@ -3414,7 +3419,8 @@ impl<'a> History<'a> {
         self.repo.write_planned_trees(&self.local.common, &plan)?;
         let outcome = self.install_commit(state, plan.root.oid(), parent, &data)?;
         let result = outcome.id.oid();
-        let lock = LockFile::acquire_at(&self.local.git, b"index")?;
+        let lock =
+            LockFile::acquire_at(&self.local.git, b"index", crate::fsx::FsyncComponent::Index)?;
         snapshot.confirm(&self.local.git)?;
         self.repo.rerere_automatic()?;
         lock.confirm_ownership()?;
@@ -3737,7 +3743,7 @@ impl<'a> History<'a> {
         if !git.mkdir(REBASE)? {
             return Err(WorkflowError::Conflict(REBASE.to_vec()).into());
         }
-        git.sync()?;
+        git.sync_component(crate::fsx::FsyncComponent::Reference)?;
         let dir = git.sub(REBASE)?;
         let name = match &state.original_head {
             Head::Branch(name) => name.as_slice(),
@@ -4015,7 +4021,7 @@ impl<'a> History<'a> {
                 remove_file(&dir, name)?;
             }
             git.rmdir(REBASE)?;
-            git.sync()?;
+            git.sync_component(crate::fsx::FsyncComponent::Reference)?;
         }
         remove_file(git, JOURNAL)
     }
@@ -4149,7 +4155,7 @@ impl<'a> History<'a> {
         let head = self.local.head()?;
         let old = self.local.head_oid(&head)?;
         let head_lock = self.local.store.lock_ref(git, HEAD)?;
-        let mut lock = LockFile::acquire_at(git, b"index")?;
+        let mut lock = LockFile::acquire_at(git, b"index", crate::fsx::FsyncComponent::Index)?;
         snapshot.confirm(git)?;
         self.local.check_head(&head, old)?;
         lock.write_all(&bytes)?;
@@ -4924,9 +4930,9 @@ fn apply_delta(index: &mut Tree, target: &Tree, delta: &BTreeSet<Vec<u8>>) {
 
 fn lock_state<'a>(root: &'a Anchor, name: &[u8]) -> Result<LockFile<'a>, Error> {
     if name == JOURNAL {
-        LockFile::private(root, name)
+        LockFile::private(root, name, crate::fsx::FsyncComponent::Reference)
     } else {
-        LockFile::acquire_at(root, name)
+        LockFile::acquire_at(root, name, crate::fsx::FsyncComponent::Reference)
     }
 }
 
@@ -4954,7 +4960,7 @@ fn remove_file(root: &Anchor, name: &[u8]) -> Result<(), Error> {
         }
         lock.confirm_ownership()?;
         root.unlink(name)?;
-        root.sync()?;
+        root.sync_component(crate::fsx::FsyncComponent::Reference)?;
     }
     Ok(())
 }
@@ -5080,7 +5086,7 @@ fn finish_stopped(
             git.unlink(name)?;
         }
     }
-    git.sync()?;
+    git.sync_component(crate::fsx::FsyncComponent::Reference)?;
     Ok(())
 }
 

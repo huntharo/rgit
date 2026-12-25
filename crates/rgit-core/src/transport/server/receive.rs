@@ -138,6 +138,7 @@ pub fn receive_pack(
     input: &mut impl Read,
     out: &mut impl Write,
 ) -> Result<(), Error> {
+    let _fsync = repo.enter_fsync_policy()?;
     let policy = Policy::read(repo, hooks)?;
     let cancel = Cancellation::default();
     if mode != ServiceMode::Stateless {
@@ -420,7 +421,7 @@ fn stage(
     let (mut file, _, entries) = writer.finish()?;
     let digest = checksum(hash, quarantine.open_pack()?)?;
     file.write_all(digest.as_bytes())?;
-    file.sync_all()?;
+    crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
     quarantine.stage_index(&encode_index(digest, &entries)?)?;
     failpoint("transport.pack-validated")?;
     Ok(digest)

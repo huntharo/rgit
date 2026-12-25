@@ -342,10 +342,22 @@ impl Dir {
         }
     }
 
-    pub(crate) fn sync(&self) -> Result<(), Error> {
+    pub(crate) fn sync(&self, method: super::FsyncMethod) -> Result<bool, Error> {
         #[cfg(unix)]
-        File::open(&self.path)?.sync_all()?;
-        Ok(())
+        {
+            let file = File::open(&self.path)?;
+            if method == super::FsyncMethod::Full {
+                file.sync_all()?;
+            } else {
+                rustix::fs::fsync(&file).map_err(std::io::Error::from)?;
+            }
+            return Ok(true);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = method;
+            Ok(false)
+        }
     }
 
     /// Legacy backend: identity of whatever the path names now.

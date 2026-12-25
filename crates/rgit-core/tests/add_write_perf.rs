@@ -264,6 +264,9 @@ fn batch_add_deduplicates_directory_syncs_and_reads_once() -> Result {
         "test fixture must share at least one fan-out dir to verify dedup"
     );
 
+    // Enable loose-object fsync to verify batch file-sync and fan-out dedup
+    // budgets (default core.fsync skips loose-object fsyncs).
+    git(&root, &["config", "core.fsync", "all"])?;
     // Force content verification for every row, even across a clock tick.
     set_past_mtime(&root.join(".git/index"), 3600)?;
     let (ok, res, counts) = spawn_counted("add-u", &root, None)?;
@@ -297,7 +300,7 @@ fn batch_add_deduplicates_directory_syncs_and_reads_once() -> Result {
         assert_eq!(
             counts.get("obj-file-sync").copied().unwrap_or(0),
             modified_count,
-            "every written loose object is synced (ADR-0003): {counts:?}"
+            "every written loose object is synced when core.fsync=all: {counts:?}"
         );
         assert!(
             counts.get("obj-objects-sync").copied().unwrap_or(0) <= 1,
@@ -306,12 +309,14 @@ fn batch_add_deduplicates_directory_syncs_and_reads_once() -> Result {
         assert_eq!(
             counts.get("obj-fan-sync").copied().unwrap_or(0),
             distinct_fanouts.len(),
-            "each distinct fan-out dir synced once: {counts:?}"
+            "each distinct fan-out dir synced once when core.fsync=all: {counts:?}"
         );
     }
     assert!(!has_temp_objects(&root.join(".git"))?);
     fsck(&root)?;
 
+    // Reset to default core.fsync and verify second batch performs zero loose-object fsyncs.
+    git(&root, &["config", "--unset", "core.fsync"])?;
     // Once non-racy, only the newly modified files need content reads.
     for rel in &paths {
         set_past_mtime(&root.join(rel), 30)?;
@@ -336,9 +341,20 @@ fn batch_add_deduplicates_directory_syncs_and_reads_once() -> Result {
             second_batch,
             "add -u hashes ONLY the modified files: {counts:?}"
         );
-        assert!(
-            counts.get("obj-objects-sync").copied().unwrap_or(0) <= 1,
-            "objects/ synced at most once: {counts:?}"
+        assert_eq!(
+            counts.get("obj-file-sync").copied().unwrap_or(0),
+            0,
+            "default core.fsync skips loose-object file fsyncs: {counts:?}"
+        );
+        assert_eq!(
+            counts.get("obj-fan-sync").copied().unwrap_or(0),
+            0,
+            "default core.fsync skips loose-object fan-out dir fsyncs: {counts:?}"
+        );
+        assert_eq!(
+            counts.get("obj-objects-sync").copied().unwrap_or(0),
+            0,
+            "default core.fsync skips objects/ dir fsyncs: {counts:?}"
         );
     }
     fsck(&root)?;

@@ -254,6 +254,20 @@ fn commit_batches_syncs_without_skipping_existing_loose_trees() -> Result {
     }
     git(root, &["add", "."])?;
     let tree = git(root, &["write-tree"])?;
+    // Under default core.fsync (committed,-loose-object), commit skips loose-object fsyncs.
+    let default_events = commit_io(root)?;
+    assert_eq!(
+        default_events
+            .matches("rgit-test-write-io obj-file-sync 1")
+            .count(),
+        0
+    );
+    assert_eq!(
+        git(root, &["rev-parse", "HEAD^{tree}"])?.stdout,
+        tree.stdout
+    );
+    // Under core.fsync=all, commit still batches existing loose tree syncs without skipping any.
+    git(root, &["config", "core.fsync", "all"])?;
     let events = commit_io(root)?;
     // 50 subtrees, the root, the new commit and its loose parent.
     assert_eq!(
