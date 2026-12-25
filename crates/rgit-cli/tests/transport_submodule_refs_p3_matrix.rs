@@ -252,8 +252,7 @@ fn reftable_http_and_execution_boundaries() -> Result {
     let cgi = invoke(root, true, &["http-backend"])?;
     assert!(!cgi.status.success() && cgi.stdout.is_empty());
     assert!(
-        String::from_utf8_lossy(&cgi.stderr)
-            .contains("external HTTP transport commands are unsupported"),
+        String::from_utf8_lossy(&cgi.stderr).contains("No REQUEST_METHOD"),
         "{cgi:?}"
     );
     for url in ["ext::unused", "unavailable-helper::repo"] {

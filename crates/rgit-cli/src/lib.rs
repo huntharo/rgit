@@ -196,6 +196,8 @@ enum TransferCommand {
     UploadArchive(Box<server_cli::ArchiveArgs>),
     UploadPack(Box<server_cli::UploadArgs>),
     ReceivePack(Box<server_cli::ReceiveArgs>),
+    HttpBackend(Box<server_cli::HttpBackendArgs>),
+    FetchPack(Box<server_cli::FetchPackArgs>),
     Credential(Box<credential_cli::PlumbingArgs>),
     CredentialStore(Box<credential_cli::StoreArgs>),
     CredentialCache(Box<credential_cli::CacheArgs>),
@@ -1803,6 +1805,7 @@ fn dispatch_args(
                 | "help"
                 | "scalar"
                 | "url-parse"
+                | "http-backend"
         ) {
             if let Some(initial) = settings.take()
                 && cli.options.config_overrides.is_empty()
@@ -1836,7 +1839,6 @@ fn dispatch_args(
         if [
             b"remote-http".as_slice(),
             b"remote-https",
-            b"http-backend",
             b"http-push",
             b"http-fetch",
         ]

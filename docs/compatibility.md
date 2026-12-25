@@ -1817,8 +1817,9 @@ the entry still listed. Before application, finish with `stash pop
 | Remote helpers and dumb HTTP | Refused | Refused | Refused |
 
 The pack services accept `--http-backend-info-refs` as an alias for
-`--advertise-refs`. The standalone CGI backend, HTTP remote helpers and
-WebDAV publishing are unsupported. They cannot fall through to Git plugins.
+`--advertise-refs`. HTTP remote helpers (`remote-http`, `remote-https`,
+`http-push`, `http-fetch`) and WebDAV publishing remain unsupported and
+cannot fall through to Git plugins.
 Smart HTTP uses native requests without curl verbose traces or external
 one-time scripts. A 429 response ends the exchange immediately. Configurable
 HTTP retries and proxy routing are outside the supported transport policy.
@@ -1846,6 +1847,31 @@ single indexed pack when all its objects belong to the selected history.
 
 ### Serving Git streams and credentials
 
+- `http-backend` serves stateless Smart HTTP (`GET /<repo>/info/refs?service=git-upload-pack|git-receive-pack`,
+  `POST /<repo>/git-upload-pack`, `POST /<repo>/git-receive-pack`) and safe
+  read-only dumb-HTTP endpoints (`GET`/`HEAD` `/<repo>/HEAD` and `/<repo>/info/refs`)
+  as a native CGI program over `rgit`'s `upload-pack` and `receive-pack`
+  engines, without invoking C Git or a shell. It anchors repository resolution
+  strictly inside `GIT_PROJECT_ROOT` (refusing `..` traversal, NUL bytes,
+  double slashes, backslashes, and symlink escapes outside `GIT_PROJECT_ROOT`),
+  enforces `git-daemon-export-ok` unless `GIT_HTTP_EXPORT_ALL` is set,
+  enforces `http.uploadpack` (default enabled), `http.receivepack` (default
+  disabled unless authenticated via `REMOTE_USER`), and `http.getanyfile`
+  (default enabled), negotiates `HTTP_GIT_PROTOCOL`/`GIT_PROTOCOL` across
+  Protocol v0/v1/v2, enforces `Content-Length` and bounded request sizes,
+  accepts `identity` and bounded `gzip` `HTTP_CONTENT_ENCODING`, and rejects
+  unsupported content encodings (`415`) and `GIT_NAMESPACE` (`500`).
+- `fetch-pack [--all] [--stdin] [--stateless-rpc] [--depth=<n>] [--deepen-relative] [--shallow-since=<date>] [--shallow-exclude=<rev>] [--thin] [-k|--keep] [--lock-pack] [--no-progress] [-q|--quiet] [-v] [--include-tag] [--filter=<spec>] [--negotiation-tip=<rev|glob>] [--upload-pack=<service>] [--refetch] [--check-self-contained-and-connected] <repository> [<refs>...]`
+  negotiates and fetches missing objects into the local object database over
+  local paths, `file://`, `git://`, `ssh://`, and `http(s)://` without
+  modifying local refs or `FETCH_HEAD`. It supports Protocol v0/v1/v2,
+  SHA-1 and SHA-256, files and reftable repositories, honors
+  `fetch.fsckObjects` and `transfer.fsckObjects` in quarantine, writes
+  crash-safe `.keep` files for `--keep` (`keep\t<hash>`) and `--lock-pack`
+  (`lock <path>`), allows default `git-upload-pack`/`rgit-upload-pack`
+  identities on local endpoints while refusing arbitrary external shell
+  commands per ADR-0007, and supports `--stateless-rpc` against `http(s)://`
+  URLs (refusing legacy stdio remote-helper pipe mode cleanly).
 - `upload-pack [--strict] [--timeout=<seconds>] [--stateless-rpc] [--advertise-refs] <repository>`
   serves v2 ref discovery and fetch or legacy v0/v1 upload-pack. Clients
   can request shallow history and supported filters. Enable filtering
@@ -1930,10 +1956,11 @@ destinations per remote. `--atomic` and `send-pack` require a single URL.
 them to their advertised object IDs. Local receive
 continues to refuse writes through symbolic destination refs.
 
-Smart HTTP clients can fetch between reftable repositories using a Git
-CGI server. The standalone `http-backend` CGI program, `ext::` URLs and
-external remote helpers are explicitly refused. The reftable reader also
-has a JGit 7.2 v1 fixture for a SHA-1 tag pointing at a blob.
+Smart HTTP clients can fetch and push between files and reftable
+repositories using native `rgit http-backend` or a C Git CGI server.
+`ext::` URLs and external remote helpers remain explicitly refused. The
+reftable reader also has a JGit 7.2 v1 fixture for a SHA-1 tag pointing
+at a blob.
 
 ### Remote groups, clone selection and tracking (PWR-705)
 

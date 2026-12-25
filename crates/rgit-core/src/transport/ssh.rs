@@ -309,6 +309,10 @@ fn ssh_url(url: &[u8]) -> Option<&[u8]> {
 }
 
 pub(super) fn is_ssh(url: &[u8]) -> bool {
+    #[cfg(windows)]
+    if matches!(url, [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic()) {
+        return false;
+    }
     ssh_url(url).is_some()
         || scp_colon(url).is_some_and(|i| {
             let tail = &url[i + 1..];
@@ -1070,6 +1074,15 @@ mod tests {
         let held = Anchor::open(&alias, Root::Worktree)?;
         assert!(protected_directory(&held, std::slice::from_ref(&native)));
         Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_paths_are_not_ssh() {
+        assert!(!is_ssh(b"C:\\Users\\runner\\repo"));
+        assert!(!is_ssh(b"c:/Users/runner/repo"));
+        assert!(is_ssh(b"host:repo.git"));
+        assert!(is_ssh(b"ssh://host/repo.git"));
     }
 
     #[cfg(windows)]

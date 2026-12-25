@@ -7,10 +7,15 @@ mod client;
 pub use client::tls_initializations;
 mod credential;
 mod daemon;
+mod fetch_pack;
 #[cfg(unix)]
 pub use credential::cache as credential_cache;
 pub use credential::plumbing::{Credential, credential, credential_store};
 pub use credential::{CREDENTIAL_LIMIT, CredentialOperation, CredentialRunner};
+pub use fetch_pack::{
+    FetchPackOptions, FetchPackOutcome, KeepMode, ServerTransferWorkCounters, fetch_pack,
+    parse_pktline_refs, reset_server_transfer_work_counters, server_transfer_work_counters,
+};
 mod local;
 pub(crate) mod local_clone;
 pub(crate) mod promisor;
@@ -598,7 +603,18 @@ fn approve(
     service: SshService,
     options: &Options,
 ) -> Result<Approved, Error> {
-    approve_all(repo, remote, service, options)?
+    approve_all_with(repo, remote, service, options, false)?
+        .into_iter()
+        .next()
+        .ok_or(Error::Protocol("missing transport endpoint"))
+}
+
+fn approve_fetch_pack(
+    repo: Option<&Repository>,
+    remote: &[u8],
+    options: &Options,
+) -> Result<Approved, Error> {
+    approve_all_with(repo, remote, SshService::Upload, options, true)?
         .into_iter()
         .next()
         .ok_or(Error::Protocol("missing transport endpoint"))
@@ -609,6 +625,23 @@ fn approve_all(
     remote: &[u8],
     service: SshService,
     options: &Options,
+) -> Result<Vec<Approved>, Error> {
+    approve_all_with(repo, remote, service, options, false)
+}
+
+fn is_default_upload_pack_identity(value: &[u8]) -> bool {
+    matches!(
+        value,
+        b"git-upload-pack" | b"rgit-upload-pack" | b"git upload-pack" | b"rgit upload-pack"
+    )
+}
+
+fn approve_all_with(
+    repo: Option<&Repository>,
+    remote: &[u8],
+    service: SshService,
+    options: &Options,
+    allow_default_local_upload_pack: bool,
 ) -> Result<Vec<Approved>, Error> {
     let push = service == SshService::Receive;
     validate_server_options(&options.server_options)?;
@@ -709,10 +742,19 @@ fn approve_all(
                 }
                 executable = Some(entries[index].value.clone().unwrap_or_default());
             }
-            if executable.is_some() && !ssh::is_ssh(endpoint) {
-                return Err(Error::Protocol(
-                    "remote pack executable overrides require SSH",
-                ));
+            if executable.is_some() && class != Some(policy::Scheme::Ssh) {
+                if allow_default_local_upload_pack
+                    && service == SshService::Upload
+                    && executable
+                        .as_deref()
+                        .is_some_and(is_default_upload_pack_identity)
+                {
+                    executable = None;
+                } else {
+                    return Err(Error::Protocol(
+                        "remote pack executable overrides require SSH",
+                    ));
+                }
             }
             if let Some(stack) = &stack {
                 let credential = options.credential_runner.is_some()

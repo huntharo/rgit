@@ -10402,6 +10402,36 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/w54_scalar_help_url_parse.rs::scalar_full_lifecycle_across_sha1_sha256_and_files_reftable"
+    },
+    "REQ-TRANSPORT-720": {
+      "statement": "Native http-backend anchors every resolved repository strictly inside GIT_PROJECT_ROOT, refuses path traversal, NUL bytes, symlink escapes, and unsupported encodings/methods, and enforces export-ok, http.uploadpack, http.receivepack, and REMOTE_USER policy matching the specification oracle.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w54_transport_dst_mbt.rs::http_backend_policy_and_route_mbt"
+    },
+    "REQ-TRANSPORT-721": {
+      "statement": "Native http-backend interoperates with both C Git and rgit clients across Smart HTTP v0/v1/v2, SHA-1/SHA-256, and files/reftable for clone, shallow/filtered fetch, authenticated push, and dumb-HTTP HEAD and info/refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w54_http_backend_fetch_pack.rs::http_backend_differential_smart_http_interop_matrix"
+    },
+    "REQ-TRANSPORT-722": {
+      "statement": "Native fetch-pack fetches wanted objects across local, file://, http(s):// --stateless-rpc, and SSH transports for SHA-1/SHA-256 and files/reftable without updating local refs, writes crash-safe .keep files for --keep and --lock-pack, enforces ADR-0007 upload-pack policy, and honors fetch.fsckObjects and transfer.fsckObjects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w54_http_backend_fetch_pack.rs::fetch_pack_differential_interop_and_flags"
+    },
+    "REQ-TRANSPORT-723": {
+      "statement": "Faulted thin packs with missing bases, mid-pack truncation, early EOF, and corrupt pkt-line headers leave zero quarantine directories, packs, or refs published in the destination repository.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/dst_quarantine.rs::faulted_thin_pack_missing_base_and_fetch_pack_mid_pack_truncation"
+    },
+    "REQ-TRANSPORT-724": {
+      "statement": "Native http-backend CGI advertisement and fetch-pack ref selection scale linearly across n, 2n, and 4n advertised refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w54_transport_dst_mbt.rs::http_backend_and_fetch_pack_scaling_audit"
     }
   }
 }

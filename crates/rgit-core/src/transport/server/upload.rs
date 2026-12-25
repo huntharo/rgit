@@ -19,10 +19,11 @@ use crate::{
         push,
         shallow::{Boundaries, Depth, ShallowCut},
     },
+    write::failpoint,
 };
 
 /// Versions of the fetch protocol negotiated through the transport.
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Protocol {
     #[default]
     V0,
@@ -45,7 +46,7 @@ impl Protocol {
 }
 
 /// Whether the caller already performed service discovery on a separate request.
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ServiceMode {
     #[default]
     Stateful,
@@ -159,6 +160,7 @@ pub fn upload_pack(
                 .unwrap_or(false),
         };
         if mode != ServiceMode::Stateless {
+            failpoint("transport.upload-before-advertise")?;
             line(output, b"version 2\n")?;
             line(output, &[b"agent=", wire::AGENT, b"\n"].concat())?;
             line(output, b"ls-refs=unborn\n")?;
@@ -210,6 +212,7 @@ pub fn upload_pack(
     } else {
         let (refs, hidden_tips) = hidden.filter(local::list(repo, &cancel)?);
         if mode != ServiceMode::Stateless {
+            failpoint("transport.upload-before-advertise")?;
             if version == Protocol::V1 {
                 line(output, b"version 1\n")?;
             }
@@ -274,6 +277,7 @@ fn advertise_legacy(
     );
     let mut first = true;
     for reference in &refs.refs {
+        super::super::fetch_pack::bump_upload_advertised_refs(1);
         if let Some(id) = reference.id {
             let mut record = [id.to_string().as_bytes(), b" ", &reference.name].concat();
             if first {
@@ -458,6 +462,7 @@ fn serve_v2(
                     output.write_all(b"0001")?;
                 }
                 line(output, b"packfile\n")?;
+                failpoint("transport.upload-before-pack")?;
                 pack.send(output, Some(packet_line_limit()), cancel)?;
             } else {
                 line(output, b"acknowledgments\n")?;
@@ -558,6 +563,7 @@ fn ls_refs(refs: &RemoteRefs, args: &[Vec<u8>], output: &mut impl Write) -> Resu
         }
     }
     for r in &refs.refs {
+        super::super::fetch_pack::bump_upload_ls_refs_steps(prefixes.len().max(1));
         if !prefixes.is_empty() && !prefixes.iter().any(|prefix| r.name.starts_with(prefix)) {
             continue;
         }
@@ -801,6 +807,7 @@ enum PackData {
 struct Response<'a, W> {
     output: &'a mut W,
     band: Option<usize>,
+    mid_pack_checked: bool,
 }
 
 impl<W: Write> Write for Response<'_, W> {
@@ -809,6 +816,10 @@ impl<W: Write> Write for Response<'_, W> {
             sideband(self.output, 1, bytes, limit).map_err(std::io::Error::other)?;
         } else {
             self.output.write_all(bytes)?;
+        }
+        if !self.mid_pack_checked && !bytes.is_empty() {
+            self.mid_pack_checked = true;
+            failpoint("transport.upload-mid-pack").map_err(std::io::Error::other)?;
         }
         Ok(bytes.len())
     }
@@ -825,9 +836,23 @@ impl Pack {
         band: Option<usize>,
         cancel: &Cancellation,
     ) -> Result<(), Error> {
-        let mut response = Response { output, band };
+        let mut response = Response {
+            output,
+            band,
+            mid_pack_checked: false,
+        };
         match self.data {
-            PackData::Buffered(bytes) => response.write_all(&bytes)?,
+            PackData::Buffered(bytes) => {
+                // Split the initial header from the body so mid-pack failpoints
+                // deterministically cut after partial pack bytes are on the wire.
+                let split = bytes.len().min(12);
+                if split > 0 {
+                    response.write_all(&bytes[..split])?;
+                }
+                if split < bytes.len() {
+                    response.write_all(&bytes[split..])?;
+                }
+            }
             PackData::Selected(selected) => {
                 selected.write(&mut response, cancel)?;
             }
@@ -1029,6 +1054,7 @@ fn serve_legacy(
     } else {
         line(output, b"NAK\n")?;
     }
+    failpoint("transport.upload-before-pack")?;
     pack.send(output, band, cancel)?;
     if band.is_some() {
         finish(output)?;
@@ -1036,4 +1062,281 @@ fn serve_legacy(
         output.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use rgit_kernel::pktline;
+
+    use super::*;
+    use crate::write::{self, CommitRequest, InitOptions, Signature};
+
+    fn sig(sec: i64) -> Signature {
+        Signature {
+            name: b"UploadTest".to_vec(),
+            email: b"upload@example.invalid".to_vec(),
+            seconds: sec,
+            offset_minutes: 0,
+        }
+    }
+
+    fn seed_repo(
+        root: &std::path::Path,
+    ) -> Result<(Repository, ObjectId, ObjectId), Box<dyn std::error::Error>> {
+        let work = write::init(root, &InitOptions::default())?;
+        fs::write(root.join("a.txt"), b"alpha\n")?;
+        work.add(&[crate::BStr::new(b"a.txt")])?;
+        let c1 = work
+            .commit(&CommitRequest {
+                message: b"first\n".to_vec(),
+                author: sig(1_700_000_000),
+                committer: sig(1_700_000_000),
+                allow_empty: false,
+            })?
+            .id;
+        fs::write(root.join("b.txt"), b"beta\n")?;
+        work.add(&[crate::BStr::new(b"b.txt")])?;
+        let c2 = work
+            .commit(&CommitRequest {
+                message: b"second\n".to_vec(),
+                author: sig(1_700_000_100),
+                committer: sig(1_700_000_100),
+                allow_empty: false,
+            })?
+            .id;
+        let repo = super::super::open(root)?;
+        Ok((repo, c1, c2))
+    }
+
+    #[test]
+    fn protocol_negotiation_and_hidden_refs_rules() {
+        assert_eq!(Protocol::negotiate(b""), Protocol::V0);
+        assert_eq!(Protocol::negotiate(b"version=1"), Protocol::V1);
+        assert_eq!(Protocol::negotiate(b"version=1:version=2"), Protocol::V2);
+        assert_eq!(
+            Protocol::negotiate(b"foo=bar:version=2:version=1"),
+            Protocol::V2
+        );
+        assert_eq!(Protocol::negotiate(b"version=99"), Protocol::V0);
+
+        let hidden = HiddenRefs(vec![
+            b"refs/internal/".to_vec(),
+            b"!refs/internal/public".to_vec(),
+            b"^refs/secret".to_vec(),
+        ]);
+        assert!(hidden.is_hidden(b"refs/internal/private"));
+        assert!(!hidden.is_hidden(b"refs/internal/public"));
+        assert!(!hidden.is_hidden(b"refs/internal/public/sub"));
+        assert!(hidden.is_hidden(b"refs/secret"));
+        assert!(hidden.is_hidden(b"refs/secret/deep"));
+        assert!(!hidden.is_hidden(b"refs/heads/main"));
+    }
+
+    #[test]
+    fn capability_and_request_argument_validation() -> Result<(), Box<dyn std::error::Error>> {
+        assert!(validate_capability(b"object-format=sha1", HashKind::Sha1, true).is_ok());
+        assert!(validate_capability(b"object-format=sha256", HashKind::Sha1, true).is_err());
+        assert!(validate_capability(b"agent=rgit/0.1", HashKind::Sha1, false).is_ok());
+        assert!(validate_capability(b"server-option=ok", HashKind::Sha1, true).is_ok());
+        assert!(validate_capability(b"server-option=ok", HashKind::Sha1, false).is_err());
+        assert!(validate_capability(b"unknown-cap", HashKind::Sha1, true).is_err());
+
+        let mut req = Request::default();
+        let oid_hex = b"1111111111111111111111111111111111111111";
+        req.argument(
+            &[b"want ".as_slice(), oid_hex].concat(),
+            HashKind::Sha1,
+            false,
+        )?;
+        req.argument(
+            &[b"have ".as_slice(), oid_hex].concat(),
+            HashKind::Sha1,
+            false,
+        )?;
+        req.argument(b"deepen 3", HashKind::Sha1, false)?;
+        req.argument(b"deepen-relative", HashKind::Sha1, false)?;
+        req.argument(b"done", HashKind::Sha1, false)?;
+        assert_eq!(req.wants.len(), 1);
+        assert_eq!(req.haves.len(), 1);
+        assert!(req.done);
+        assert_eq!(
+            req.depth(&[])?,
+            Depth::Relative(NonZeroU32::new(3).ok_or("non-zero")?)
+        );
+
+        // Filter rejected when disabled; accepted when enabled.
+        assert!(matches!(
+            req.argument(b"filter blob:none", HashKind::Sha1, false),
+            Err(Error::InvalidFilter)
+        ));
+        req.argument(b"filter blob:none", HashKind::Sha1, true)?;
+        assert!(req.filter.is_some());
+
+        // Incompatible deepen + deepen-since fails.
+        req.argument(b"deepen-since 1700000000", HashKind::Sha1, true)?;
+        assert!(req.depth(&[]).is_err());
+        Ok(())
+    }
+
+    fn pkt_push(buf: &mut Vec<u8>, data: &[u8]) -> Result<(), Error> {
+        pktline::append(buf, data).map_err(Error::from)
+    }
+
+    #[test]
+    fn upload_pack_v2_advertise_ls_refs_and_fetch_roundtrip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let (repo, _c1, c2) = seed_repo(dir.path())?;
+
+        // Advertise v2 capabilities.
+        let mut ad = Vec::new();
+        upload_pack(
+            &repo,
+            Protocol::V2,
+            ServiceMode::Advertise,
+            &mut std::io::empty(),
+            &mut ad,
+        )?;
+        let ad_str = String::from_utf8_lossy(&ad);
+        assert!(ad_str.contains("version 2\n"));
+        assert!(ad_str.contains("ls-refs=unborn\n"));
+        assert!(ad_str.contains("object-format=sha1\n"));
+
+        // Stateless ls-refs.
+        let mut req = Vec::new();
+        pkt_push(&mut req, b"command=ls-refs\n")?;
+        req.extend_from_slice(b"0001");
+        pkt_push(&mut req, b"symrefs\n")?;
+        pkt_push(&mut req, b"peel\n")?;
+        req.extend_from_slice(b"0000");
+        let mut out = Vec::new();
+        upload_pack(
+            &repo,
+            Protocol::V2,
+            ServiceMode::Stateless,
+            &mut req.as_slice(),
+            &mut out,
+        )?;
+        let ls_str = String::from_utf8_lossy(&out);
+        assert!(ls_str.contains(&format!("{c2} HEAD symref-target:refs/heads/")));
+
+        // Stateless fetch for c2 with done produces a valid packfile section.
+        let mut fetch_req = Vec::new();
+        pkt_push(&mut fetch_req, b"command=fetch\n")?;
+        fetch_req.extend_from_slice(b"0001");
+        pkt_push(&mut fetch_req, b"ofs-delta\n")?;
+        pkt_push(&mut fetch_req, format!("want {c2}\n").as_bytes())?;
+        pkt_push(&mut fetch_req, b"done\n")?;
+        fetch_req.extend_from_slice(b"0000");
+        let mut pack_out = Vec::new();
+        upload_pack(
+            &repo,
+            Protocol::V2,
+            ServiceMode::Stateless,
+            &mut fetch_req.as_slice(),
+            &mut pack_out,
+        )?;
+        assert!(pack_out.windows(9).any(|w| w == b"packfile\n"));
+        assert!(pack_out.windows(4).any(|w| w == b"PACK"));
+
+        // Unadvertised / unreachable object must be refused.
+        let mut bad_req = Vec::new();
+        pkt_push(&mut bad_req, b"command=fetch\n")?;
+        bad_req.extend_from_slice(b"0001");
+        pkt_push(
+            &mut bad_req,
+            b"want ffffffffffffffffffffffffffffffffffffffff\n",
+        )?;
+        pkt_push(&mut bad_req, b"done\n")?;
+        bad_req.extend_from_slice(b"0000");
+        let mut bad_out = Vec::new();
+        assert!(
+            upload_pack(
+                &repo,
+                Protocol::V2,
+                ServiceMode::Stateless,
+                &mut bad_req.as_slice(),
+                &mut bad_out
+            )
+            .is_err()
+        );
+
+        // Legacy v0/v1 advertise and stateless fetch.
+        let mut v1_ad = Vec::new();
+        upload_pack(
+            &repo,
+            Protocol::V1,
+            ServiceMode::Advertise,
+            &mut std::io::empty(),
+            &mut v1_ad,
+        )?;
+        assert!(v1_ad.windows(10).any(|w| w == b"version 1\n"));
+        let mut legacy_req = Vec::new();
+        pkt_push(
+            &mut legacy_req,
+            format!("want {c2} side-band-64k ofs-delta\n").as_bytes(),
+        )?;
+        legacy_req.extend_from_slice(b"0000");
+        pkt_push(&mut legacy_req, b"done\n")?;
+        let mut legacy_out = Vec::new();
+        upload_pack(
+            &repo,
+            Protocol::V0,
+            ServiceMode::Stateless,
+            &mut legacy_req.as_slice(),
+            &mut legacy_out,
+        )?;
+        assert!(legacy_out.windows(4).any(|w| w == b"NAK\n"));
+        assert!(legacy_out.windows(4).any(|w| w == b"PACK"));
+        Ok(())
+    }
+
+    #[test]
+    fn upload_pack_refuses_pack_objects_hook_and_disabled_want_ref()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let (repo, _c1, _c2) = seed_repo(dir.path())?;
+
+        // want-ref refused when uploadpack.allowRefInWant is false.
+        let mut req = Vec::new();
+        pkt_push(&mut req, b"command=fetch\n")?;
+        req.extend_from_slice(b"0001");
+        pkt_push(&mut req, b"want-ref refs/heads/master\n")?;
+        pkt_push(&mut req, b"done\n")?;
+        req.extend_from_slice(b"0000");
+        let mut out = Vec::new();
+        assert!(
+            upload_pack(
+                &repo,
+                Protocol::V2,
+                ServiceMode::Stateless,
+                &mut req.as_slice(),
+                &mut out
+            )
+            .is_err()
+        );
+        assert!(out.windows(4).any(|w| w == b"ERR "));
+
+        // packObjectsHook refused before advertising.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(".git/config"))?
+            .write_all(b"\n[uploadpack]\n\tpackObjectsHook = /bin/true\n")?;
+        let hooked = super::super::open(dir.path())?;
+        let mut ad = Vec::new();
+        assert!(matches!(
+            upload_pack(
+                &hooked,
+                Protocol::V2,
+                ServiceMode::Advertise,
+                &mut std::io::empty(),
+                &mut ad
+            ),
+            Err(Error::Protocol("unsupported upload-pack pack hook"))
+        ));
+        assert!(ad.is_empty());
+        Ok(())
+    }
 }

@@ -1,22 +1,15 @@
 //! Static advertisements for clients that read a repository over dumb HTTP.
 use super::{Error, TransportRepository, quarantine};
 use crate::{
+    Repository,
     store::{self, odb::ReadSession},
     write::{self, LockFile},
 };
 use std::io::Write;
 
-pub fn update_server_info(repository: &TransportRepository, force: bool) -> Result<(), Error> {
-    let repo = &repository.0;
-    let _fsync = repo.enter_fsync_policy()?;
-    let common = repo.inner.shared();
-    let objects = quarantine::preflight(repo)?;
-    // Take the preimages before computing the advertisements. Compare
-    // again while locked so an older snapshot cannot undo another refresh.
-    let refs_path = b"info/refs".as_slice();
-    let packs_path = b"objects/info/packs".as_slice();
-    let read = |name: &[u8]| store::read_optional(common, name, 64 * 1024 * 1024);
-    let before = [read(refs_path)?, read(packs_path)?];
+/// Format the static `info/refs` listing used by `update-server-info` and
+/// dumb-HTTP `GET /<repo>/info/refs`.
+pub(super) fn format_info_refs(repo: &Repository) -> Result<Vec<u8>, Error> {
     let db = repo.inner.local_object_database()?;
     let mut reader = ReadSession::new(&db);
     let mut refs = Vec::new();
@@ -32,6 +25,23 @@ pub fn update_server_info(repository: &TransportRepository, force: bool) -> Resu
             refs.push(b'\n');
         }
     }
+    Ok(refs)
+}
+
+pub fn update_server_info(repository: &TransportRepository, force: bool) -> Result<(), Error> {
+    let repo = &repository.0;
+    let _fsync = repo.enter_fsync_policy()?;
+    let common = repo.inner.shared();
+    let objects = quarantine::preflight(repo)?;
+    // Take the preimages before computing the advertisements. Compare
+    // again while locked so an older snapshot cannot undo another refresh.
+    let refs_path = b"info/refs".as_slice();
+    let packs_path = b"objects/info/packs".as_slice();
+    let read = |name: &[u8]| store::read_optional(common, name, 64 * 1024 * 1024);
+    let before = [read(refs_path)?, read(packs_path)?];
+    let refs = format_info_refs(repo)?;
+    let db = repo.inner.local_object_database()?;
+    let mut reader = ReadSession::new(&db);
     let mut packs = Vec::new();
     for name in reader.pack_inventory(false)?.keys() {
         let stem = name
