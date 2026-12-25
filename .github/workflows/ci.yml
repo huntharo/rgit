@@ -256,14 +256,15 @@ jobs:
         run: cargo +1.100.1 clippy -p rgit-fs-win --all-targets --locked -- -D warnings
 
   # Stable, version- and platform-independent checkpoint required by branch
-  # protection. `always()` is required so a failed upstream job reaches this
-  # job and cannot turn the required check into a skip (branch protection
-  # treats a skipped required check as satisfied).
+  # protection. `always()` ensures a failed or skipped upstream job reaches
+  # this job and cannot turn the required check into a skip, while
+  # `!cancelled()` prevents a superseded PR run from queueing this job and
+  # blocking the replacement run on the concurrency lock.
   test-result:
     name: Test
     runs-on: ubuntu-latest
     needs: [paths, policy, style, test, test-macos-shard, test-windows-shard]
-    if: always()
+    if: always() && !cancelled()
     timeout-minutes: 5
     steps:
       - name: Require policy, style, and every platform test suite

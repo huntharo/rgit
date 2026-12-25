@@ -9,9 +9,10 @@ Branch protection on `main` requires these stable, version- and
 platform-independent checkpoint job names so Rust toolchain bumps, runner OS
 upgrades, and shard changes never break required status checks. Never skip a
 whole workflow with `paths`/`paths-ignore`: a required check that never reports
-blocks the PR. Gate aggregate checkpoint jobs with `if: always()` and inspect
-each upstream job's `result` so a failed or cancelled dependency cannot turn a
-required check into a skip.
+blocks the PR. Gate aggregate checkpoint jobs with `if: always() && !cancelled()` and inspect
+each upstream job's `result` so a failed dependency cannot turn a required
+check into a skip while superseded PR runs release their concurrency lock
+immediately without queueing a dead checkpoint job.
 
 - `Format and Clippy`
 - `Test` (aggregates `Workspace policy and LOC`, `Format and Clippy`, Linux, macOS, and all Windows test shards)
