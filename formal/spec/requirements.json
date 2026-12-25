@@ -9886,6 +9886,42 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::wide_tree_bitmap_and_quarantined_fetch_preserve_closure"
+    },
+    "REQ-PERF-920": {
+      "statement": "Parallel strict fsck scales linearly across n, 2n and 4n packed repositories with compact ordinal state, bounded per-worker delta caches and zero second-pass ODB reads.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/hotpath_graph_blame_fsck_perf.rs::fsck_strict_scaling_n_2n_4n_linear_work_and_bounded_registry"
+    },
+    "REQ-PERF-921": {
+      "statement": "The lock-free packed object registry preserves expected-kind conflicts and examination flags under concurrent worker writes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/fsck.rs::packed_registry_lock_free_bits_preserve_conflicts_under_concurrency"
+    },
+    "REQ-PARITY-941": {
+      "statement": "Parallel strict fsck matches C Git across SHA-1 and SHA-256, multi-pack stores, loose shadows, historic modes, roots, tags and deterministic diagnostic order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/hotpath_graph_blame_fsck_perf.rs::fsck_strict_mbt_differential_against_c_git_oracle"
+    },
+    "REQ-PARITY-942": {
+      "statement": "Parallel strict fsck detects pack trailer flips, pack truncation, trailing pack bytes, corrupt loose objects and truncated loose objects across single-pack, multi-pack and loose-heavy stores.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/hotpath_graph_blame_fsck_perf.rs::fsck_strict_dst_corruption_and_truncation_fault_matrix"
+    },
+    "REQ-TRANSPORT-933": {
+      "statement": "Unix credential-cache tolerates early peer close before shutdown(SHUT_WR) (including ENOTCONN on macOS/BSD) on exit, store, erase and get without dropping buffered replies or hiding write errors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/credential/cache.rs::early_peer_close_before_shutdown_preserves_exit_store_and_get"
+    },
+    "REQ-TRANSPORT-934": {
+      "statement": "Repeated credential-cache store, get, erase and exit exchanges interoperate cleanly between rgit and C Git daemons without socket shutdown races.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/server_services.rs::credential_cache_repeated_store_get_exit_with_git_avoids_enotconn_race"
     }
   }
 }

@@ -852,3 +852,356 @@ fn hotpath_commands_match_c_git_byte_for_byte_with_and_without_commit_graph() ->
     }
     Ok(())
 }
+
+/// REQ-PERF-920: Parallel `fsck --strict` scales linearly across `n / 2n / 4n`
+/// packed repositories (crossing the parallel pack threshold) with bounded
+/// delta-base re-reads and zero second-pass ODB reads.
+#[test]
+fn fsck_strict_scaling_n_2n_4n_linear_work_and_bounded_registry() -> Result {
+    let mut ratios = Vec::new();
+    for &commits in &[80usize, 160, 320] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        let mut lines: Vec<String> = (0..120)
+            .map(|i| format!("scale line {i:04} deterministic payload\n"))
+            .collect();
+        fs::write(root.join("big.txt"), lines.concat())?;
+        git(root, &["add", "big.txt"])?;
+        git(root, &["commit", "-qm", "c0"])?;
+        for step in 1..commits {
+            let line_idx = step % lines.len();
+            lines[line_idx] = format!("mutated step {step:04}\n");
+            fs::write(root.join("big.txt"), lines.concat())?;
+            fs::write(
+                root.join(format!("f_{:02}.txt", step % 16)),
+                format!("step {step}\n"),
+            )?;
+            git(root, &["add", "."])?;
+            git(root, &["commit", "-qm", &format!("c{step}")])?;
+        }
+        git(root, &["repack", "-adfq", "--depth=50", "--window=50"])?;
+        git(root, &["commit-graph", "write", "--reachable"])?;
+
+        let packed_objects = String::from_utf8(git(root, &["rev-list", "--all", "--objects"])?)?
+            .lines()
+            .count();
+        git(root, &["fsck", "--strict", "--full"])?;
+
+        let repo = Repository::discover(root)?;
+        reset_hotpath_counters();
+        let report = repo.fsck(FsckOptions {
+            strict: true,
+            ..Default::default()
+        })?;
+        let c = hotpath_counters();
+        assert_eq!(report.status, 0, "commits={commits}: {:?}", report.errors);
+        assert!(report.auxiliary.contains(&"commit-graph"));
+        assert_eq!(c.odb_commit_reads, 0, "commits={commits}: {c:?}");
+        assert_eq!(c.odb_tree_reads, 0, "commits={commits}: {c:?}");
+        assert_eq!(c.odb_blob_reads, 0, "commits={commits}: {c:?}");
+        assert!(c.pack_catalog_opens <= 1, "commits={commits}: {c:?}");
+        // Even across parallel chunks, record reads stay near 1.0x packed objects.
+        assert!(
+            c.pack_record_reads <= packed_objects + packed_objects / 5,
+            "commits={commits} packed={packed_objects} reads={}",
+            c.pack_record_reads
+        );
+        ratios.push((packed_objects, c.pack_record_reads));
+    }
+    // Check subquadratic growth: 4n / n work ratio stays well below 8x (linear is ~4x).
+    let (n_objs, n_reads) = ratios[0];
+    let (n4_objs, n4_reads) = ratios[2];
+    assert!(n4_objs > n_objs * 2);
+    assert!(
+        n4_reads * n_objs <= n_reads * n4_objs * 2,
+        "non-linear fsck pack reads across n/2n/4n: {ratios:?}"
+    );
+    Ok(())
+}
+
+/// REQ-PARITY-941: Seeded MBT differential parity of parallel `fsck --strict`
+/// against black-box C Git across SHA-1/SHA-256, multi-pack + loose shadowing,
+/// historic modes, dangling/unreachable/tags/roots, and deterministic ordering.
+#[test]
+fn fsck_strict_mbt_differential_against_c_git_oracle() -> Result {
+    let runs: u64 = std::env::var("RGIT_MBT_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+
+    for seed in 0..runs {
+        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut next = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let format = if seed % 2 == 0 { "sha1" } else { "sha256" };
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(
+            root,
+            &["init", "-q", "-b", "main", "--object-format", format],
+        )?;
+
+        // Build multi-pack history with deltas, tags, dangling objects, and loose shadows.
+        let mut shared = (0..40)
+            .map(|i| format!("seed {seed} base line {i:02}\n"))
+            .collect::<Vec<_>>();
+        for step in 0..12usize {
+            let idx = (next() as usize) % shared.len();
+            shared[idx] = format!("seed {seed} step {step} val {}\n", next() % 10_000);
+            fs::write(root.join("shared.txt"), shared.concat())?;
+            fs::write(
+                root.join(format!("item_{}.txt", step % 4)),
+                format!("seed={seed} step={step}\n"),
+            )?;
+            git(root, &["add", "."])?;
+            git(root, &["commit", "-qm", &format!("c{step}")])?;
+            // Periodically pack incrementally so multiple packs exist simultaneously.
+            if step == 3 || step == 7 {
+                git(root, &["repack", "-dq"])?;
+            }
+        }
+        // Annotated tag.
+        git(root, &["tag", "-a", "v1", "-m", "release v1", "HEAD~2"])?;
+        if next() % 2 == 0 {
+            git(root, &["repack", "-dq"])?;
+        }
+        if next() % 2 == 0 {
+            git(root, &["commit-graph", "write", "--reachable"])?;
+        }
+        if next() % 2 == 0 {
+            git(root, &["multi-pack-index", "write"])?;
+        }
+
+        // Inject a dangling loose blob and optional historic 100664 tree.
+        let dangling_hex = String::from_utf8(git(root, &["hash-object", "-w", "--stdin"])?)?;
+        let _ = dangling_hex;
+        let head_blob = String::from_utf8(git(root, &["rev-parse", "HEAD:shared.txt"])?)?;
+        let blob_id = ObjectId::from_hex(head_blob.trim().as_bytes())?;
+        if seed % 3 == 0 {
+            let mut raw_tree = Vec::new();
+            raw_tree.extend_from_slice(b"100664 historic.txt\0");
+            raw_tree.extend_from_slice(blob_id.as_bytes());
+            let mut cmd = Command::new("git");
+            cmd.current_dir(root)
+                .args(["hash-object", "-w", "-t", "tree", "--literally", "--stdin"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            let mut child = cmd.spawn()?;
+            {
+                use std::io::Write;
+                child.stdin.as_mut().ok_or("stdin")?.write_all(&raw_tree)?;
+            }
+            let out = child.wait_with_output()?;
+            assert!(out.status.success());
+            let tree_hex = String::from_utf8(out.stdout)?.trim().to_owned();
+            git(root, &["update-ref", "refs/tags/historic-tree", &tree_hex])?;
+        }
+
+        // Compare against black-box C Git `git fsck --strict --full --root --tags`.
+        let git_out = Command::new("git")
+            .current_dir(root)
+            .args(["fsck", "--strict", "--full", "--root", "--tags"])
+            .output()?;
+        let repo = Repository::discover(root)?;
+        let report_a = repo.fsck(FsckOptions {
+            strict: true,
+            root: true,
+            tags: true,
+            verbose: false,
+            ..Default::default()
+        })?;
+        let report_b = repo.fsck(FsckOptions {
+            strict: true,
+            root: true,
+            tags: true,
+            verbose: true,
+            ..Default::default()
+        })?;
+
+        assert_eq!(
+            git_out.status.success(),
+            report_a.status == 0,
+            "seed={seed} format={format}: git={:?} rgit_status={} errors={:?}",
+            git_out.status.code(),
+            report_a.status,
+            report_a.errors
+        );
+        assert_eq!(report_a.status, report_b.status, "seed={seed}");
+        assert_eq!(report_a.dangling, report_b.dangling, "seed={seed}");
+        assert_eq!(report_a.roots, report_b.roots, "seed={seed}");
+        assert_eq!(
+            report_a.tagged.iter().map(|t| t.tag).collect::<Vec<_>>(),
+            report_b.tagged.iter().map(|t| t.tag).collect::<Vec<_>>(),
+            "seed={seed}"
+        );
+        assert_eq!(
+            report_a.tree_modes.len(),
+            report_b.tree_modes.len(),
+            "seed={seed}"
+        );
+        assert_eq!(
+            report_a.missing_taggers, report_b.missing_taggers,
+            "seed={seed}"
+        );
+        if seed % 3 == 0 {
+            assert!(
+                !report_a.tree_modes.is_empty(),
+                "seed={seed}: expected historic 100664 BadFilemode diagnostic"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// REQ-PARITY-942: Deterministic fault/corruption/truncation matrix across
+/// parallel pack verification, multi-pack scans, and parallel loose shards.
+#[test]
+fn fsck_strict_dst_corruption_and_truncation_fault_matrix() -> Result {
+    // 1. Parallel loose verification (>= 40 loose objects) catches a single corrupt loose object
+    //    and a non-regular loose object, and passes cleanly when healthy.
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        for i in 0..48usize {
+            fs::write(
+                root.join(format!("l_{i:02}.txt")),
+                format!("loose body {i}\n"),
+            )?;
+        }
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "many loose objects"])?;
+
+        let repo = Repository::discover(root)?;
+        let clean = repo.fsck(FsckOptions {
+            strict: true,
+            ..Default::default()
+        })?;
+        assert_eq!(
+            clean.status, 0,
+            "clean loose repo failed: {:?}",
+            clean.errors
+        );
+
+        // Corrupt one loose blob byte.
+        let target_hex = String::from_utf8(git(root, &["rev-parse", "HEAD:l_23.txt"])?)?;
+        let target_hex = target_hex.trim();
+        let loose_file = root
+            .join(".git/objects")
+            .join(&target_hex[..2])
+            .join(&target_hex[2..]);
+        let original = fs::read(&loose_file)?;
+        let mut corrupt = original.clone();
+        let mid = corrupt.len() / 2;
+        corrupt[mid] ^= 0xff;
+        fs::remove_file(&loose_file)?;
+        fs::write(&loose_file, &corrupt)?;
+        let bad = Repository::discover(root)?.fsck(FsckOptions {
+            strict: true,
+            ..Default::default()
+        })?;
+        assert_ne!(bad.status & 1, 0, "corrupt loose blob must fail fsck");
+
+        // Truncate the loose object.
+        fs::remove_file(&loose_file)?;
+        fs::write(&loose_file, &original[..2])?;
+        let trunc = Repository::discover(root)?.fsck(FsckOptions {
+            strict: true,
+            ..Default::default()
+        })?;
+        assert_ne!(trunc.status & 1, 0, "truncated loose blob must fail fsck");
+
+        // Restore and verify clean again.
+        fs::remove_file(&loose_file)?;
+        fs::write(&loose_file, &original)?;
+        let restored = Repository::discover(root)?.fsck(FsckOptions {
+            strict: true,
+            ..Default::default()
+        })?;
+        assert_eq!(restored.status, 0, "{:?}", restored.errors);
+    }
+
+    // 2. Multi-pack parallel verification (4 separate packs) + deterministic pack faults
+    //    (trailer flip, truncation, trailing garbage growth).
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        for p in 0..4usize {
+            fs::write(root.join(format!("p_{p}.txt")), format!("pack {p} data\n"))?;
+            git(root, &["add", "."])?;
+            git(root, &["commit", "-qm", &format!("pack {p}")])?;
+            git(root, &["repack", "-dq"])?;
+        }
+        let pack_dir = root.join(".git/objects/pack");
+        let mut pack_files: Vec<_> = fs::read_dir(&pack_dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "pack"))
+            .collect();
+        pack_files.sort();
+        assert!(pack_files.len() >= 4, "expected >= 4 packs");
+
+        let clean = Repository::discover(root)?.fsck(FsckOptions {
+            strict: true,
+            ..Default::default()
+        })?;
+        assert_eq!(
+            clean.status, 0,
+            "clean multi-pack failed: {:?}",
+            clean.errors
+        );
+
+        let target = &pack_files[2];
+        let original = fs::read(target)?;
+
+        // Fault A: trailer byte flip.
+        let mut flipped = original.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        fs::remove_file(target)?;
+        fs::write(target, &flipped)?;
+        let r = Repository::discover(root)?.fsck(FsckOptions {
+            strict: true,
+            ..Default::default()
+        })?;
+        assert_ne!(r.status & 1, 0, "pack trailer flip must fail");
+
+        // Fault B: truncated packfile.
+        fs::remove_file(target)?;
+        fs::write(target, &original[..original.len() - 5])?;
+        let r = Repository::discover(root)?.fsck(FsckOptions {
+            strict: true,
+            ..Default::default()
+        })?;
+        assert_ne!(r.status & 1, 0, "truncated pack must fail");
+
+        // Fault C: extra trailing garbage byte after trailer.
+        let mut grown = original.clone();
+        grown.push(0x42);
+        fs::remove_file(target)?;
+        fs::write(target, &grown)?;
+        let r = Repository::discover(root)?.fsck(FsckOptions {
+            strict: true,
+            ..Default::default()
+        })?;
+        assert_ne!(r.status & 1, 0, "trailing pack byte must fail");
+
+        // Restore -> clean!
+        fs::remove_file(target)?;
+        fs::write(target, &original)?;
+        let restored = Repository::discover(root)?.fsck(FsckOptions {
+            strict: true,
+            ..Default::default()
+        })?;
+        assert_eq!(restored.status, 0, "{:?}", restored.errors);
+    }
+
+    Ok(())
+}

@@ -724,6 +724,69 @@ fn credential_store_and_cache_exchange_records_with_git() -> Result {
 }
 
 #[test]
+fn credential_cache_repeated_store_get_exit_with_git_avoids_enotconn_race() -> Result {
+    let root = tempfile::tempdir()?;
+    let root = root.path();
+    let rounds = std::env::var("RGIT_CREDENTIAL_CACHE_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(12);
+    for round in 0..rounds {
+        for ours in [false, true] {
+            let directory = root.join(format!("cache-{round}-{}", usize::from(ours)));
+            let socket = directory.join("socket");
+            let option = format!("--socket={}", socket.display());
+            let record = format!(
+                "protocol=https\nhost=stress-{round}.test\nusername=u{round}\npassword=p{round}\n\n"
+            );
+            let query = format!("protocol=https\nhost=stress-{round}.test\n\n");
+            let expected = format!("username=u{round}\npassword=p{round}\n");
+            let client = |rgit_client| {
+                if rgit_client {
+                    rgit(root)
+                } else {
+                    git_command(root)
+                }
+            };
+            let stored = send(
+                client(ours).args(["credential-cache", &option, "store"]),
+                record.as_bytes(),
+            )?;
+            assert!(
+                stored.status.success(),
+                "round={round} ours={ours}: {stored:?}"
+            );
+            let found = send(
+                client(!ours).args(["credential-cache", &option, "get"]),
+                query.as_bytes(),
+            )?;
+            assert!(
+                found.status.success(),
+                "round={round} ours={ours}: {found:?}"
+            );
+            assert!(
+                found.stdout.ends_with(expected.as_bytes()),
+                "round={round} ours={ours}: {found:?}"
+            );
+            let erased = send(
+                client(!ours).args(["credential-cache", &option, "erase"]),
+                query.as_bytes(),
+            )?;
+            assert!(
+                erased.status.success(),
+                "round={round} ours={ours}: {erased:?}"
+            );
+            let exit = send(
+                client(!ours).args(["credential-cache", &option, "exit"]),
+                b"",
+            )?;
+            assert!(exit.status.success(), "round={round} ours={ours}: {exit:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn credential_store_duplicates_and_invalid_lines_match_c_git() -> Result {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path();

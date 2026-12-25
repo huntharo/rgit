@@ -1782,10 +1782,14 @@ single indexed pack when all its objects belong to the selected history.
   uses the usual home and XDG credential files or an explicit path.
   On Unix it publishes plaintext files at mode 0600. `credential-cache`
   uses a private Unix socket and expiring in-memory entries. The daemon
-  puts each accepted socket in blocking mode (BSD systems inherit the
-  listener's non-blocking flag), and both sides retry `EAGAIN`, `EINTR`
-  and per-call timeouts with exponential backoff capped at 250 ms inside a
-  10-second exchange deadline. Windows
+  binds a private mode-0600 socket before publishing its final name when
+  path length permits, puts each accepted socket in blocking mode (BSD
+  systems inherit the listener's non-blocking flag), and both sides retry
+  `EAGAIN`, `EINTR` and per-call timeouts with exponential backoff capped
+  at 250 ms inside a 10-second exchange deadline. Clients treat an
+  already-closed peer (`ENOTCONN`/`EPIPE`/`ECONNRESET`) on
+  `shutdown(SHUT_WR)` as benign so buffered replies are still drained and
+  `exit` exchanges against C Git's daemon do not race on macOS/BSD. Windows
   reports that credential-cache is unsupported. A Unix cache miss on
   get, erase or exit does not start a daemon. External helpers, when
   enabled, run only through the CLI execution boundary.
@@ -2425,12 +2429,18 @@ another worktree's private refs; rgit retains them.
   reverse order. Forward indexes share a 2 GiB catalog budget. Large files
   undergo header and length checks before the reader allocates their tables.
   Bitmaps are capped at 256 MiB including optional name hashes and trailers.
-  Full `fsck` tracks distinct objects and forward references in one table.
+  Full `fsck` tracks distinct objects and forward references in a compact
+  lock-free ordinal table for packed objects plus an overflow table for
+  loose and unresolved targets. Pack verification overlaps whole-pack
+  checksums with parallel chunked record verification, streams non-base
+  direct blobs and leaf delta blobs without materializing blob payloads,
+  parallelizes multi-pack and loose-shard inspection, and sorts all
+  diagnostics back into deterministic physical pack order.
   The 16,777,216-object resource limit includes unresolved targets. Repeated
   tree entries do not consume additional slots. There is no aggregate link
   limit. Reports that need reachability or paths reread non-blob objects.
-  Loose blobs and large direct pack blobs are hashed in chunks. Delta
-  reconstruction and checks of `.gitmodules` still need bounded payloads.
+  Loose blobs and direct/leaf-delta pack blobs are hashed in chunks. Non-leaf
+  delta reconstruction and checks of `.gitmodules` still need bounded payloads.
   Strict checks warn about historic tags that lack a tagger.
 - `repack -b` writes a v1 reachability bitmap for a complete pack. With
   `--write-midx` or an existing MIDX, it writes a bitmap for the new MIDX.

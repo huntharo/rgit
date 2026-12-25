@@ -75,12 +75,50 @@ pub fn request(
     };
     prepare(&stream)?;
     let deadline = Instant::now() + EXCHANGE_DEADLINE;
+    exchange_stream(&mut stream, operation, timeout, input, deadline)
+}
+
+fn peer_closed(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotConnected | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    )
+}
+
+fn exchange_stream(
+    stream: &mut UnixStream,
+    operation: Option<CredentialOperation>,
+    timeout: u32,
+    input: &[u8],
+    deadline: Instant,
+) -> Result<Vec<u8>, Error> {
     let action = operation.map_or("exit", CredentialOperation::as_str);
     let mut request = format!("action={action}\ntimeout={timeout}\n").into_bytes();
     request.extend_from_slice(input);
-    write_all_until(&mut stream, &request, deadline)?;
-    stream.shutdown(Shutdown::Write)?;
-    let result = read_until_eof(&mut stream, CREDENTIAL_LIMIT + 1, deadline)?;
+    let written = write_all_until(stream, &request, deadline);
+    match written {
+        Ok(()) => {}
+        // A daemon processing `exit` can close its socket right after reading
+        // `action=exit\n` before draining the trailing `timeout=` line.
+        Err((count, error))
+            if operation.is_none() && count >= b"action=exit\n".len() && peer_closed(&error) => {}
+        Err((_, error)) => return Err(error.into()),
+    }
+    // On BSD/macOS, `shutdown(SHUT_WR)` returns `ENOTCONN` once the peer has
+    // closed its end, even when the request was delivered and a reply is
+    // buffered for reading.
+    if let Err(error) = stream.shutdown(Shutdown::Write)
+        && !peer_closed(&error)
+    {
+        return Err(error.into());
+    }
+    let result = match read_until_eof(stream, CREDENTIAL_LIMIT + 1, deadline) {
+        Ok(bytes) => bytes,
+        // On `exit`, closing with the unread `timeout=` line can surface
+        // `ECONNRESET`/`ENOTCONN` instead of EOF.
+        Err(error) if operation.is_none() && peer_closed(&error) => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
     Credential::parse(&result)?;
     Ok(result)
 }
@@ -117,15 +155,21 @@ fn backoff(delay: &mut Duration, deadline: Instant, error: io::Error) -> io::Res
     Ok(())
 }
 
-fn write_all_until(stream: &mut UnixStream, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+fn write_all_until(
+    stream: &mut UnixStream,
+    bytes: &[u8],
+    deadline: Instant,
+) -> Result<(), (usize, io::Error)> {
     let mut written = 0;
     let mut delay = Duration::from_millis(1);
     while written < bytes.len() {
         match stream.write(&bytes[written..]) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(0) => return Err((written, io::ErrorKind::WriteZero.into())),
             Ok(count) => written += count,
-            Err(error) if transient(&error) => backoff(&mut delay, deadline, error)?,
-            Err(error) => return Err(error),
+            Err(error) if transient(&error) => {
+                backoff(&mut delay, deadline, error).map_err(|err| (written, err))?;
+            }
+            Err(error) => return Err((written, error)),
         }
     }
     Ok(())
@@ -247,15 +291,13 @@ pub fn serve(socket: &Path, output: &mut impl Write) -> Result<(), Error> {
     if fs::symlink_metadata(socket).is_ok_and(|meta| meta.file_type().is_socket()) {
         anchor.unlink(&native_bytes(file)?)?;
     }
-    let listener = UnixListener::bind(socket)?;
+    let listener = bind_private_socket(parent, socket)?;
     let meta = fs::symlink_metadata(socket)?;
     let _cleanup = SocketFile {
         path: socket,
         device: meta.dev(),
         inode: meta.ino(),
     };
-    fs::set_permissions(socket, Permissions::from_mode(0o600))?;
-    listener.set_nonblocking(true)?;
     drop(bind);
     output.write_all(b"ok\n")?;
     output.flush()?;
@@ -296,6 +338,9 @@ fn handle(
         .next()
         .and_then(|line| line.strip_prefix(b"action="))
         .ok_or(Error::Protocol("invalid cache action"))?;
+    if action == b"exit" {
+        return Ok(true);
+    }
     let timeout: u32 = lines
         .next()
         .and_then(|line| line.strip_prefix(b"timeout="))
@@ -307,7 +352,7 @@ fn handle(
     match action {
         b"get" if record.has_selector() => {
             if let Some((_, matched)) = cache.iter().find(|(_, entry)| record.matches(entry)) {
-                write_all_until(&mut stream, &matched.reply(), deadline)?;
+                write_all_until(&mut stream, &matched.reply(), deadline).map_err(|(_, e)| e)?;
             }
         }
         b"erase" if record.has_selector() => cache.retain(|(_, entry)| !record.matches(entry)),
@@ -321,8 +366,332 @@ fn handle(
                 cache.push_front((now + Duration::from_secs(u64::from(timeout)), record));
             }
         }
-        b"exit" => return Ok(true),
         _ => {}
     }
     Ok(false)
+}
+
+/// Bind a socket at mode 0600 before publishing its final name when the
+/// temporary path fits within Unix `sun_path`, avoiding a mode-0755 race for
+/// concurrent clients.
+fn bind_private_socket(parent: &Path, socket: &Path) -> io::Result<UnixListener> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(".tmp-{}-{seq}.sock", std::process::id()));
+    // macOS `sun_path` is 104 bytes including NUL; leave room safely below it.
+    if tmp.as_os_str().as_encoded_bytes().len() < 96 {
+        let _ = fs::remove_file(&tmp);
+        let listener = UnixListener::bind(&tmp)?;
+        let publish = (|| -> io::Result<()> {
+            fs::set_permissions(&tmp, Permissions::from_mode(0o600))?;
+            listener.set_nonblocking(true)?;
+            fs::rename(&tmp, socket)?;
+            Ok(())
+        })();
+        if let Err(error) = publish {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+        return Ok(listener);
+    }
+    let listener = UnixListener::bind(socket)?;
+    fs::set_permissions(socket, Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn early_peer_close_before_shutdown_preserves_exit_store_and_get() -> Result<(), Error> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // 1. Peer closes right after reading `action=exit\n` (leaving `timeout=` unread).
+        // Without ignoring `ENOTCONN` on `shutdown(Shutdown::Write)`, macOS fails with os error 57.
+        for _ in 0..32 {
+            let (mut client, mut server) = UnixStream::pair()?;
+            prepare(&client)?;
+            prepare(&server)?;
+            let peer = std::thread::spawn(move || -> io::Result<()> {
+                let mut line = [0u8; b"action=exit\n".len()];
+                server.read_exact(&mut line)?;
+                assert_eq!(&line, b"action=exit\n");
+                drop(server);
+                Ok(())
+            });
+            let reply = exchange_stream(&mut client, None, 900, b"", deadline)?;
+            assert!(reply.is_empty());
+            peer.join()
+                .map_err(|_| Error::Protocol("peer panicked"))??;
+        }
+
+        // 2. Peer reads `get` up to `\n\n`, sends reply, and closes immediately before client shutdown.
+        let query = b"protocol=https\nhost=example.test\n\n";
+        let expected = b"username=alice\npassword=secret\n";
+        for _ in 0..32 {
+            let (mut client, mut server) = UnixStream::pair()?;
+            prepare(&client)?;
+            prepare(&server)?;
+            let peer = std::thread::spawn(move || -> io::Result<()> {
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while !buf.ends_with(b"\n\n") {
+                    server.read_exact(&mut byte)?;
+                    buf.push(byte[0]);
+                }
+                server.write_all(expected)?;
+                drop(server);
+                Ok(())
+            });
+            let reply = exchange_stream(
+                &mut client,
+                Some(CredentialOperation::Get),
+                900,
+                query,
+                deadline,
+            )?;
+            assert_eq!(reply, expected);
+            peer.join()
+                .map_err(|_| Error::Protocol("peer panicked"))??;
+        }
+
+        // 3. Peer reads `store` up to `\n\n` and closes immediately before client shutdown.
+        let record = b"protocol=https\nhost=example.test\nusername=alice\npassword=secret\n\n";
+        for _ in 0..32 {
+            let (mut client, mut server) = UnixStream::pair()?;
+            prepare(&client)?;
+            prepare(&server)?;
+            let peer = std::thread::spawn(move || -> io::Result<()> {
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while !buf.ends_with(b"\n\n") {
+                    server.read_exact(&mut byte)?;
+                    buf.push(byte[0]);
+                }
+                drop(server);
+                Ok(())
+            });
+            let reply = exchange_stream(
+                &mut client,
+                Some(CredentialOperation::Store),
+                900,
+                record,
+                deadline,
+            )?;
+            assert!(reply.is_empty());
+            peer.join()
+                .map_err(|_| Error::Protocol("peer panicked"))??;
+        }
+
+        // 4. Deterministic post-write barrier: force peer close strictly BEFORE `shutdown(SHUT_WR)`.
+        {
+            let (mut client, mut server) = UnixStream::pair()?;
+            prepare(&client)?;
+            prepare(&server)?;
+            let closed = Arc::new(Barrier::new(2));
+            let closed_peer = Arc::clone(&closed);
+            let peer = std::thread::spawn(move || -> io::Result<()> {
+                let mut line = [0u8; b"action=exit\n".len()];
+                server.read_exact(&mut line)?;
+                drop(server);
+                closed_peer.wait();
+                Ok(())
+            });
+            write_all_until(&mut client, b"action=exit\ntimeout=900\n", deadline)
+                .map_err(|(_, e)| e)?;
+            closed.wait();
+            if let Err(err) = client.shutdown(Shutdown::Write)
+                && !peer_closed(&err)
+            {
+                return Err(err.into());
+            }
+            let reply = match read_until_eof(&mut client, CREDENTIAL_LIMIT + 1, deadline) {
+                Ok(bytes) => bytes,
+                Err(err) if peer_closed(&err) => Vec::new(),
+                Err(err) => return Err(err.into()),
+            };
+            assert!(reply.is_empty());
+            peer.join()
+                .map_err(|_| Error::Protocol("peer panicked"))??;
+        }
+
+        // 5. Real write failure (peer closed BEFORE any bytes written on `store`) still errors.
+        {
+            let (mut client, server) = UnixStream::pair()?;
+            prepare(&client)?;
+            drop(server);
+            let err = exchange_stream(
+                &mut client,
+                Some(CredentialOperation::Store),
+                900,
+                record,
+                deadline,
+            );
+            assert!(err.is_err(), "write to dead peer must still fail");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn seeded_mbt_credential_cache_daemon_and_concurrent_clients() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let cache_dir = dir.path().join("cache");
+        DirBuilder::new().mode(0o700).create(&cache_dir)?;
+        let socket = cache_dir.join("socket");
+
+        let socket_srv = socket.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        struct SignalWriter(Option<std::sync::mpsc::Sender<()>>);
+        impl Write for SignalWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if buf.contains(&b'\n')
+                    && let Some(tx) = self.0.take()
+                {
+                    let _ = tx.send(());
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let server = std::thread::spawn(move || serve(&socket_srv, &mut SignalWriter(Some(tx))));
+        rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| Error::Protocol("daemon did not become ready"))?;
+        assert_eq!(
+            fs::symlink_metadata(&socket)?.mode() & 0o777,
+            0o600,
+            "published socket must be mode 0600"
+        );
+
+        // Seeded MBT model: Vec<(host, user, pass)> in MRU order (newest first).
+        let mut model: Vec<(String, String, String)> = Vec::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let hosts = ["alpha.test", "beta.test", "gamma.test", "delta.test"];
+        let users = ["u1", "u2", "u3"];
+
+        let steps = std::env::var("RGIT_MBT_RUNS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
+        for step in 0..steps {
+            let host = hosts[(next() as usize) % hosts.len()];
+            let user = users[(next() as usize) % users.len()];
+            let op = next() % 3;
+            match op {
+                0 => {
+                    let pass = format!("p-{step}-{}", next() % 1000);
+                    let input = format!(
+                        "protocol=https\nhost={host}\nusername={user}\npassword={pass}\n\n"
+                    );
+                    let out = request(
+                        &socket,
+                        Some(CredentialOperation::Store),
+                        300,
+                        input.as_bytes(),
+                        || Ok(()),
+                    )?;
+                    assert!(out.is_empty());
+                    model.retain(|(h, u, _)| !(h == host && u == user));
+                    model.insert(0, (host.to_owned(), user.to_owned(), pass));
+                }
+                1 => {
+                    let with_user = next() & 1 == 0;
+                    let input = if with_user {
+                        format!("protocol=https\nhost={host}\nusername={user}\n\n")
+                    } else {
+                        format!("protocol=https\nhost={host}\n\n")
+                    };
+                    let out = request(
+                        &socket,
+                        Some(CredentialOperation::Get),
+                        300,
+                        input.as_bytes(),
+                        || Ok(()),
+                    )?;
+                    let expected = model
+                        .iter()
+                        .find(|(h, u, _)| h == host && (!with_user || u == user))
+                        .map(|(_, u, p)| format!("username={u}\npassword={p}\n").into_bytes())
+                        .unwrap_or_default();
+                    assert_eq!(out, expected, "mismatch at step {step}");
+                }
+                _ => {
+                    let with_user = next() & 1 == 0;
+                    let input = if with_user {
+                        format!("protocol=https\nhost={host}\nusername={user}\n\n")
+                    } else {
+                        format!("protocol=https\nhost={host}\n\n")
+                    };
+                    let out = request(
+                        &socket,
+                        Some(CredentialOperation::Erase),
+                        300,
+                        input.as_bytes(),
+                        || Ok(()),
+                    )?;
+                    assert!(out.is_empty());
+                    model.retain(|(h, u, _)| !(h == host && (!with_user || u == user)));
+                }
+            }
+        }
+
+        // Concurrent readers & writers hammering the daemon before clean exit.
+        std::thread::scope(|scope| -> Result<(), Error> {
+            let mut handles = Vec::new();
+            for tid in 0..4usize {
+                let sock = socket.clone();
+                handles.push(scope.spawn(move || -> Result<(), Error> {
+                    for iter in 0..16usize {
+                        let rec = format!(
+                            "protocol=https\nhost=conc-{tid}.test\nusername=u{tid}\npassword=p{iter}\n\n"
+                        );
+                        request(
+                            &sock,
+                            Some(CredentialOperation::Store),
+                            300,
+                            rec.as_bytes(),
+                            || Ok(()),
+                        )?;
+                        let q = format!("protocol=https\nhost=conc-{tid}.test\n\n");
+                        let reply = request(
+                            &sock,
+                            Some(CredentialOperation::Get),
+                            300,
+                            q.as_bytes(),
+                            || Ok(()),
+                        )?;
+                        assert_eq!(
+                            reply,
+                            format!("username=u{tid}\npassword=p{iter}\n").as_bytes()
+                        );
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().map_err(|_| Error::Protocol("worker panicked"))??;
+            }
+            Ok(())
+        })?;
+
+        let exit = request(&socket, None, 300, b"", || Ok(()))?;
+        assert!(exit.is_empty());
+        server
+            .join()
+            .map_err(|_| Error::Protocol("daemon panicked"))??;
+        Ok(())
+    }
 }
