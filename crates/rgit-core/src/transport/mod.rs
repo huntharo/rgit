@@ -23,6 +23,8 @@ pub use remote::{
 };
 pub use server_info::update_server_info;
 pub(crate) mod quarantine;
+#[doc(hidden)]
+pub use quarantine::{ValidationCounters, reset_validation_counters, validation_counters};
 pub mod server;
 mod shallow;
 pub use push::{

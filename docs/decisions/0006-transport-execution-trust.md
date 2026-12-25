@@ -85,8 +85,15 @@ replacement streams the records with an updated count, appends each
 missing full base once, and writes a new checksum and complete index.
 The received body is checked again during copying. The replacement is
 synced and independently inspected before installation. A complete
-incremental fetch verifies each referenced local tip and its snapshot,
-ending the prior-history walk at already offered local commit tips.
+incremental fetch or local push reads each referenced common tip and ends
+the prior-history walk there. A common tip is a commit the destination
+already published under a ref the transfer keeps in place. The transfer
+trusts that published closure as C Git's connectivity check does: a tree
+entry with the same name, kind and object ID as the tip's tree at the same
+path is accepted without reading the object again (PWR-919). Every other
+object the new refs name is read and hash-checked from the pack or the
+destination before publication. Damage inside an unchanged published
+snapshot is therefore reported by `fsck`, not by the next transfer.
 Shallow or filtered operations retain their separate connectivity rules.
 
 Sideband data streams to a unique directory under the anchored object store.

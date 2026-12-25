@@ -802,11 +802,27 @@ fn push_one(
                 .map(|u| u.new)
                 .filter(|id| !ObjectId::from(*id).is_null())
                 .collect::<BTreeSet<_>>();
+            // An annotated tag also offers the object it finally names.
             let known: BTreeSet<_> = remote
                 .refs
                 .iter()
-                .filter_map(|r| r.id.map(ObjectId::oid))
+                .flat_map(|r| [r.id, r.peeled])
+                .flatten()
+                .map(ObjectId::oid)
                 .collect();
+            let exact = || -> Result<_, Error> {
+                Ok(local::SelectedPack::select(
+                    repo,
+                    &wants,
+                    &known,
+                    &boundaries,
+                    &[],
+                    true,
+                    cancel,
+                )?
+                .map(Box::new)
+                .map(LocalPack::Selected))
+            };
             let selected = if wants.is_empty()
                 || !boundaries.is_empty()
                 || super::promisor::configured(&repo.inner)
@@ -820,33 +836,32 @@ fn push_one(
                 };
                 match delta {
                     Some(delta) => Some(LocalPack::Delta(delta)),
-                    None => local::SelectedPack::select(
-                        repo,
-                        &wants,
-                        &known,
-                        &boundaries,
-                        &[],
-                        true,
-                        cancel,
-                    )?
-                    .map(Box::new)
-                    .map(LocalPack::Selected),
+                    None => exact()?,
                 }
             };
-            let pack = if selected.is_none() {
-                push_pack(repo, &updates, &boundaries, true, options)?
-            } else {
-                Vec::new()
+            let send = |selected: Option<LocalPack>| {
+                let pack = if selected.is_none() {
+                    push_pack(repo, &updates, &boundaries, true, options)?
+                } else {
+                    Vec::new()
+                };
+                receive_local(
+                    &destination,
+                    &updates,
+                    &remote.refs,
+                    selected,
+                    &pack,
+                    push.atomic,
+                    cancel,
+                )
             };
-            receive_local(
-                &destination,
-                &updates,
-                &remote.refs,
-                selected,
-                &pack,
-                push.atomic,
-                cancel,
-            )
+            match send(selected) {
+                // The receiver held an object without its closure, so the
+                // pruned pack left a dependency out. Nothing was published.
+                // Select by reachability from the receiver's refs alone.
+                Err(Error::Protocol(INCOMPLETE_DELTA)) => send(exact()?),
+                result => result,
+            }
             .map(|acks| (acks, outcomes))
         }
     };
@@ -1280,6 +1295,10 @@ enum LocalPack {
     Delta(LocalDelta),
 }
 
+// A pack pruned by receiver membership failed validation on a missing
+// dependency before anything was published.
+const INCOMPLETE_DELTA: &str = "receiver holds an object without its closure";
+
 /// A small update can be selected by querying the receiver directly.
 /// Keep the decoded changes only up to a fixed budget. Larger transfers
 /// use the streaming compressed-record selector.
@@ -1393,8 +1412,9 @@ fn walk_local_delta(
         if !seen.insert(id) {
             continue;
         }
-        // Membership only prunes the sender walk. The receiver must
-        // still authenticate omitted dependencies through quarantine.
+        // Membership only prunes the sender walk. Quarantine still
+        // authenticates each omitted dependency, unless a protected
+        // published snapshot holds it in place.
         if (haves.contains(&id) || kind.is_some()) && receiver.contains_local(id)? {
             if haves.contains(&id) {
                 common.entry(id).or_default().insert(id);
@@ -1500,6 +1520,7 @@ fn receive_local(
         let quarantine = Quarantine::new(&root)?;
         let mut file = quarantine.create_pack()?;
         let mut bases = BTreeMap::new();
+        let pruned = matches!(selected, Some(LocalPack::Delta(_)));
         let index = if let Some(selected) = selected {
             Some(match selected {
                 LocalPack::Selected(selected) => {
@@ -1536,32 +1557,41 @@ fn receive_local(
             .filter(|u| u.name.starts_with(b"refs/heads/") && !ObjectId::from(u.old).is_null())
             .map(|u| u.old)
             .collect();
-        // A new branch may fork directly from another published head.
-        // Pin only loose, direct heads actually encountered in the walk.
-        // A contested or packed head loses the optimization, never its lock.
+        // A new branch may fork directly from another published head or
+        // tag. Pin only direct refs actually encountered in the walk, loose
+        // or packed: a held lock excludes every writer of that name. A
+        // packed ref needs its directory to exist already. A contested ref
+        // loses the optimization, never its lock.
         if !bases.is_empty() && boundaries.is_empty() && !repo.inner.format().reftable {
             for reference in advertised {
                 let Some(id) = reference.id else { continue };
                 let name = &reference.name;
-                if !bases.contains_key(&id.oid())
-                    || common_tips.contains(&id.oid())
-                    || !name.starts_with(b"refs/heads/")
+                let tip = reference.peeled.unwrap_or(id).oid();
+                if !bases.contains_key(&tip)
+                    || common_tips.contains(&tip)
+                    || !(name.starts_with(b"refs/heads/") || name.starts_with(b"refs/tags/"))
                     || reference.symref_target.is_some()
                     || updates.iter().any(|u| u.name == *name)
-                    || common.lstat(name)?.is_none()
                 {
                     continue;
+                }
+                let loose = common.lstat(name)?.is_some();
+                if !loose {
+                    let directory = name.iter().rposition(|&byte| byte == b'/').unwrap_or(0);
+                    if common.lstat(&name[..directory])?.is_none() {
+                        continue;
+                    }
                 }
                 let lock = match crate::write::LockFile::acquire_at(common, name) {
                     Ok(lock) => lock,
                     Err(crate::Error::Locked(_)) => continue,
                     Err(error) => return Err(error.into()),
                 };
-                if common.lstat(name)?.is_some()
+                if common.lstat(name)?.is_some() == loose
                     && repo.inner.symbolic_reference(name, false)?.is_none()
                     && repo.inner.exact_ref_id(name)? == Some(id.oid())
                 {
-                    common_tips.insert(id.oid());
+                    common_tips.insert(tip);
                     pinned.push(lock);
                     if pinned.len() == 8 {
                         break;
@@ -1569,8 +1599,9 @@ fn receive_local(
                 }
             }
         }
-        // Trust only cutoffs proved from one of the protected branch
-        // tips. Quarantine still authenticates every cutoff's snapshot.
+        // Trust only cutoffs proved from one of the protected tips.
+        // Quarantine accepts what their published snapshots hold in
+        // place and authenticates everything else.
         let verified = bases
             .into_iter()
             .filter(|(tip, _)| common_tips.contains(tip))
@@ -1589,12 +1620,18 @@ fn receive_local(
             wants: &BTreeSet::new(),
             ancestry: None,
         };
-        let (pack_id, _) = if let Some(index) = index {
+        let validated = if let Some(index) = index {
             quarantine
-                .validate_indexed(repo.object_hash(), index, validation, cancel, false)?
-                .ok_or(Error::Protocol("received pack was not staged"))?
+                .validate_indexed(repo.object_hash(), index, validation, cancel, false)
+                .and_then(|staged| staged.ok_or(Error::Protocol("received pack was not staged")))
         } else {
-            quarantine.validate(repo.object_hash(), validation, cancel)?
+            quarantine.validate(repo.object_hash(), validation, cancel)
+        };
+        let (pack_id, _) = match validated {
+            Err(error) if pruned && super::quarantine::missing_dependency(&error) => {
+                return Err(Error::Protocol(INCOMPLETE_DELTA));
+            }
+            validated => validated?,
         };
         Some((quarantine, pack_id))
     };

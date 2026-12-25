@@ -386,5 +386,17 @@
   "REQ-PARITY-915": {
     "revision_sha256": "c1e0be39e79126f679268f158b5fa7863a8645daef06699e5a0bf2a123f6b058",
     "reason": "PWR-886 removes the aggregate link budget. The replacement oracle preserves conflicting kinds and bounds pending work by distinct objects."
+  },
+  "REQ-PERF-959": {
+    "revision_sha256": "8a5ac0a56c3dea5190edcfeb246b680ac46f741a678956d73d04a20985c00d9b",
+    "reason": "PWR-919: The push accepts the unchanged snapshot from the published tip instead of rechecking it, so the bound drops from 96 MiB."
+  },
+  "REQ-PERF-995": {
+    "revision_sha256": "37868ffe76583bf2f51d7ee8cacf830a91428b4408392a27eb88a2a2e96c171d",
+    "reason": "PWR-919: An entry the published common tip holds in place is accepted without reading it. A moved blob keeps the streaming check."
+  },
+  "REQ-PERF-999": {
+    "revision_sha256": "bce72108e4249427f91284b9877eb6b02c3fe25deea48480bc9db2bc994abb8d",
+    "reason": "PWR-919: Transfers trust an unchanged published snapshot as C Git does. Corruption still blocks every object the update names outside it."
   }
 }

@@ -213,16 +213,54 @@ offset in its forward index. For one potentially loose tip, bitmap
 validation can overlap the bounded local selection walk. A malformed
 bitmap still aborts the transfer before staging.
 
-Local push still authenticates the receiver's omitted blobs before
-publishing refs. Parallel readers share immutable index tables where
-available and read small pack windows independently. On Unix, workers
-that share positional indexes may also share up to 16 MiB of decoded
-offset bases and 8 MiB of intermediate deltas per catalog generation.
-Workers interleave small batches from four regions of the pack.
-On a wide tree walk, local readers can prefetch up to 128 trees of at
-most 32 KiB each. The walk consumes results in discovery order and
-retries failed or oversized reads with the ordinary reader.
-Every requested blob still needs its own object ID check. Quarantine
+An incremental local push or fetch compares each new snapshot with the
+snapshots of its protected common tips. A protected tip is a commit the
+receiver already published under a ref. For a push it is the old value of
+an updated branch, checked again under the ref lock, or a ref held under
+its lock. For a fetch it is a local tip offered to the peer. A tree entry
+with the same name, kind and object ID as a protected tip's tree at the
+same path is accepted without reading the object again. The receiver
+published that object and its closure with the tip. Like C Git's
+connectivity check, the transfer does not rehash an unchanged published
+snapshot, so earlier damage inside one is left for `fsck` to report. The
+comparison uses at most eight tips and keeps at most 4 MiB of their
+decoded trees. A larger tree is compared but not kept.
+
+Every other object the update names keeps its full check. New commits
+and trees are read and hashed. A blob the sender omitted is hashed again
+unless a protected tip holds it under the same path, so a moved or
+restored blob, and anything outside those tips, is still authenticated
+before refs are published. Shallow and filtered transfers do not use
+the comparison.
+
+A local sender leaves out trees and blobs the receiver already stores.
+The receiver may store such an object without its closure, for example
+after an interrupted transfer by another tool. Validation then finds a
+dependency in neither the pack nor the receiver. Nothing has been
+published at that point. The transfer selects again by reachability from
+the receiver's refs alone, as C Git does, and validates the new pack. A
+damaged stored copy is a different error and is still refused when the
+update relies on it. When the pack carries its own valid copy the
+transfer succeeds, as with C Git. The damaged loose file remains, and
+rgit still reads a loose copy before a packed one.
+
+A local push forked from another branch or tag of the receiver holds that
+ref's lock while it validates, for up to eight direct refs under
+`refs/heads/` or `refs/tags/`, loose or packed. An annotated tag protects
+the commit it names. A packed ref is pinned only when its directory
+already exists. A ref locked by another writer is not pinned and its lock
+is never removed. The push then checks the history behind that ref
+itself. Reftable receivers pin no refs.
+
+Receiver reads keep bounded index pages for the first 1,024 objects.
+A longer walk may load whole index tables and share them with parallel
+readers. Those readers read small pack windows independently. On Unix,
+workers that share positional indexes may also share up to 16 MiB of
+decoded offset bases and 8 MiB of intermediate deltas per catalog
+generation. Workers interleave small batches from four regions of the
+pack. On a wide tree walk, local readers can prefetch up to 128 trees of
+at most 32 KiB each. The walk consumes results in discovery order and
+retries failed or oversized reads with the ordinary reader. Quarantine
 caches at most 16,777,216 same-kind edges for cycle detection and replays
 uncached rows from the verified pack or the receiver.
 
@@ -253,8 +291,9 @@ need a matching pack record type. Their payloads need not be inflated.
 The worktree check hashes the actual file bytes, including under lock
 where the operation requires a second check. Loose trees still undergo
 verification and sync. Files projected into the worktree still require
-the full blob read. A complete incremental local fetch verifies the
-snapshot at a published common tip even when the target is already local.
+the full blob read. A complete incremental local fetch whose target is
+already local still compares the target's snapshot with a published
+common tip and authenticates what differs (PWR-919).
 
 ### Incremental integration and transfer (PWR-849)
 
