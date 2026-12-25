@@ -7,20 +7,26 @@ use crate::support;
 use std::{
     fs,
     io::{self, Read, Write},
-    net::TcpListener,
-    path::PathBuf,
-    process::Stdio,
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use puressh::{
-    auth::{AuthAttempt, AuthDecision, Authenticator},
+    auth::{AuthAttempt, AuthDecision, Authenticator, ServerAuth, ServerStep},
+    channel::{
+        ChannelEvent, ChannelOpen, ChannelRequest, ConnectionState,
+        SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
+    },
+    driver::{Event, ServerDriver},
     hostkey::{Ed25519HostKey, HostKey},
     key::PrivateKey,
     server::{CommandHandler, Config, ExecResult, ExecStreamHandler, SessionEnv, handle_session},
@@ -57,7 +63,38 @@ impl Authenticator for KeyAuth {
     }
 }
 
-struct GitService(PathBuf);
+struct GitService {
+    repo: PathBuf,
+    log: Arc<Log>,
+}
+
+#[derive(Default)]
+struct Log {
+    authenticators: AtomicUsize,
+    commands: AtomicUsize,
+    refused: AtomicUsize,
+}
+
+fn git_service(repo: &Path, command: &str, protocol: Option<&str>) -> io::Result<Child> {
+    let (service, version) = match command {
+        "git-upload-pack '/server.git'" if protocol == Some("version=2") => {
+            ("upload-pack", protocol)
+        }
+        "legacy-upload '/server.git'" => ("upload-pack", None),
+        "git-receive-pack '/server.git'" => ("receive-pack", None),
+        _ => return Err(io::Error::other("unexpected test Git service")),
+    };
+    let mut git = git_command(repo);
+    git.env_remove("GIT_PROTOCOL");
+    if let Some(version) = version {
+        git.env("GIT_PROTOCOL", version);
+    }
+    git.args([service, "."])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+}
 
 impl CommandHandler for GitService {
     fn handle(&self, _: &str, _: &SessionEnv, _: &str) -> ExecResult {
@@ -86,26 +123,8 @@ impl ExecStreamHandler for GitService {
         command: &str,
         stream: ChannelStream,
     ) -> puressh::Result<()> {
-        let service = match command {
-            "git-upload-pack '/server.git'" if env.get("GIT_PROTOCOL") == Some("version=2") => {
-                "upload-pack"
-            }
-            "legacy-upload '/server.git'" => "upload-pack",
-            "git-receive-pack '/server.git'" => "receive-pack",
-            _ => return Err(puressh::Error::Protocol("unexpected test Git service")),
-        };
-        let mut git = git_command(&self.0);
-        if command.starts_with("legacy-upload ") {
-            git.env_remove("GIT_PROTOCOL");
-        } else if service == "upload-pack" {
-            git.env("GIT_PROTOCOL", "version=2");
-        }
-        let mut child = git
-            .args([service, "."])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+        self.log.commands.fetch_add(1, Ordering::Relaxed);
+        let mut child = git_service(&self.repo, command, env.get("GIT_PROTOCOL"))?;
         let mut input = child
             .stdin
             .take()
@@ -144,6 +163,296 @@ impl ExecStreamHandler for GitService {
     }
 }
 
+const USER_SEED: [u8; 32] = [3; 32];
+
+fn host_blob(seed: [u8; 32]) -> String {
+    STANDARD.encode(Ed25519HostKey::from_seed(seed).public_blob())
+}
+
+fn write_key(dir: &Path) -> Result<PathBuf> {
+    let identity = PrivateKey::Ed25519 {
+        seed: USER_SEED,
+        public: Ed25519HostKey::from_seed(USER_SEED).public_bytes(),
+        comment: "rgit loopback test key".into(),
+    };
+    let path = dir.join("test-key");
+    fs::write(&path, identity.to_openssh_pem(None)?)?;
+    Ok(path)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Server {
+    /// The library's own loop. It disconnects once its last channel closes.
+    Library,
+    /// Accepts further channels on one connection, as OpenSSH does.
+    Persistent,
+    /// Stays connected but refuses a second channel.
+    SingleChannel,
+    /// Hangs up once a channel closes.
+    HangUp,
+}
+
+struct Running {
+    channel: u32,
+    child: Child,
+    input: Option<ChildStdin>,
+    output: Receiver<Vec<u8>>,
+    pending: Vec<u8>,
+    closed: bool,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.input = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The library's own loop always ends a connection with its last channel. Drive
+/// the protocol engine directly to control when the connection ends.
+fn driven_session(
+    mut socket: TcpStream,
+    config: &Arc<Config>,
+    repo: &Path,
+    log: &Log,
+    server: Server,
+) -> Result {
+    socket.set_read_timeout(Some(Duration::from_millis(5)))?;
+    let mut driver = ServerDriver::new(Arc::clone(config));
+    driver.start(Instant::now())?;
+    let mut auth: Option<ServerAuth> = None;
+    let mut authenticated = false;
+    let mut connection = ConnectionState::new();
+    let (mut opened, mut protocol) = (0, None);
+    let mut running: Option<Running> = None;
+    let mut buffer = [0; 8192];
+    loop {
+        while let Some(event) = driver.poll_event() {
+            let Event::AppData(payload) = event else {
+                let session = driver.session_id().to_vec();
+                let authenticator = config.authenticator.build();
+                auth = Some(ServerAuth::new(session, vec!["publickey"], authenticator));
+                continue;
+            };
+            if !authenticated {
+                match auth.as_mut().ok_or("handshake")?.on_packet(&payload)? {
+                    ServerStep::Send(reply) => driver.enqueue_payload(&reply)?,
+                    ServerStep::Authenticated { payload, .. } => {
+                        driver.enqueue_payload(&payload)?;
+                        driver.notify_auth_success();
+                        authenticated = true;
+                    }
+                    ServerStep::Disconnect(reason) => return Err(reason.into()),
+                }
+                continue;
+            }
+            match connection.on_packet(&payload)? {
+                ChannelEvent::OpenRequest {
+                    channel,
+                    kind: ChannelOpen::Session,
+                } => {
+                    opened += 1;
+                    let reply = if opened > 1 && matches!(server, Server::SingleChannel) {
+                        log.refused.fetch_add(1, Ordering::Relaxed);
+                        connection.reject_open(
+                            channel,
+                            SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
+                            "one session per connection",
+                            "",
+                        )?
+                    } else {
+                        connection.accept_open(channel)?
+                    };
+                    driver.enqueue_payload(&reply)?;
+                }
+                ChannelEvent::Request {
+                    channel,
+                    request,
+                    want_reply,
+                } => {
+                    match request {
+                        ChannelRequest::Env { name, value } if name == "GIT_PROTOCOL" => {
+                            protocol = Some(value);
+                        }
+                        ChannelRequest::Exec { command } => {
+                            log.commands.fetch_add(1, Ordering::Relaxed);
+                            let mut child = git_service(repo, &command, protocol.as_deref())?;
+                            let mut stdout = child.stdout.take().ok_or("fixture stdout")?;
+                            let (sender, output) = mpsc::channel();
+                            thread::spawn(move || {
+                                let mut buffer = [0; 8192];
+                                while let Ok(len) = retry_interrupted(|| stdout.read(&mut buffer)) {
+                                    if len == 0 || sender.send(buffer[..len].to_vec()).is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            running = Some(Running {
+                                channel,
+                                input: child.stdin.take(),
+                                child,
+                                output,
+                                pending: Vec::new(),
+                                closed: false,
+                            });
+                        }
+                        other => return Err(format!("unexpected request {other:?}").into()),
+                    }
+                    if want_reply {
+                        driver.enqueue_payload(&connection.send_request_success(channel)?)?;
+                    }
+                }
+                ChannelEvent::Data { channel, data } => {
+                    if let Some(input) = running.as_mut().and_then(|run| run.input.as_mut()) {
+                        // The service may already have exited.
+                        let _ = input.write_all(&data);
+                    }
+                    let credit = connection.replenish_window(channel, data.len() as u32)?;
+                    if let Some(credit) = credit {
+                        driver.enqueue_payload(&credit)?;
+                    }
+                }
+                ChannelEvent::Eof { .. } => {
+                    if let Some(run) = &mut running {
+                        run.input = None;
+                    }
+                }
+                ChannelEvent::Close { channel } => {
+                    let ended = running.take();
+                    if ended.is_some_and(|run| !run.closed) {
+                        driver.enqueue_payload(&connection.send_close(channel)?)?;
+                    }
+                    if matches!(server, Server::HangUp) {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(run) = running.as_mut().filter(|run| !run.closed) {
+            if run.pending.is_empty() {
+                match run.output.try_recv() {
+                    Ok(bytes) => run.pending = bytes,
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        driver.enqueue_payload(&connection.send_eof(run.channel)?)?;
+                        driver.enqueue_payload(&connection.send_close(run.channel)?)?;
+                        run.closed = true;
+                    }
+                }
+            }
+            if !run.pending.is_empty() {
+                let (payload, sent) = connection.send_data(run.channel, &run.pending)?;
+                if sent != 0 {
+                    driver.enqueue_payload(&payload)?;
+                    run.pending.drain(..sent);
+                }
+            }
+        }
+        while let Some(bytes) = driver.poll_transmit() {
+            socket.write_all(&bytes)?;
+        }
+        match socket.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(len) => driver.handle_input(&buffer[..len], Instant::now())?,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Serves one connection at a time until dropped.
+struct Loopback {
+    address: SocketAddr,
+    log: Arc<Log>,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Loopback {
+    fn new(repo: &Path, server: Server) -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let address = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let (log, stop) = (Arc::new(Log::default()), Arc::new(AtomicBool::new(false)));
+        let worker = thread::spawn({
+            let (log, stop, repo) = (Arc::clone(&log), Arc::clone(&stop), repo.to_owned());
+            move || {
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((socket, _)) => {
+                            retry_interrupted(|| socket.set_nonblocking(false)).unwrap();
+                            retry_interrupted(|| {
+                                socket.set_read_timeout(Some(Duration::from_secs(10)))
+                            })
+                            .unwrap();
+                            let config = Arc::new(session_config(&repo, &log));
+                            // A client can hang up at any point.
+                            match server {
+                                Server::Library => {
+                                    let _ = handle_session(socket, config);
+                                }
+                                _ => {
+                                    let _ = driven_session(socket, &config, &repo, &log, server);
+                                }
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("SSH fixture listener: {error}"),
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            address,
+            log,
+            stop,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let result = self.worker.take().map(thread::JoinHandle::join);
+        if !thread::panicking() {
+            assert!(!matches!(result, Some(Err(_))), "SSH fixture failed");
+        }
+    }
+}
+
+fn session_config(repo: &Path, log: &Arc<Log>) -> Config {
+    let service = Arc::new(GitService {
+        repo: repo.to_owned(),
+        log: Arc::clone(log),
+    });
+    let public = Ed25519HostKey::from_seed(USER_SEED).public_blob();
+    let log = Arc::clone(log);
+    let factory = move || -> Box<dyn Authenticator> {
+        log.authenticators.fetch_add(1, Ordering::Relaxed);
+        Box::new(KeyAuth(public.clone()))
+    };
+    Config::new(
+        vec![Box::new(Ed25519HostKey::from_seed([1; 32]))],
+        Arc::new(factory),
+        vec!["publickey"],
+        service.clone(),
+    )
+    .with_accept_env(vec!["GIT_PROTOCOL".to_owned()])
+    .with_exec_stream_handler(service)
+}
+
 #[test]
 fn ssh_strict_host_verification_and_c_git_transport() -> Result {
     for hash in ["sha1", "sha256"] {
@@ -159,69 +468,15 @@ fn ssh_strict_host_verification_and_c_git_transport() -> Result {
             &server_git,
             &["config", "uploadpack.allowanysha1inwant", "true"],
         )?;
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        let address = listener.local_addr()?;
+        let server = Loopback::new(&server_git, Server::Library)?;
+        let address = server.address;
         let url = format!("ssh://git@{address}/server.git");
-        listener.set_nonblocking(true)?;
-
-        let host = Ed25519HostKey::from_seed([1; 32]);
-        let pinned = STANDARD.encode(host.public_blob());
-        let changed = STANDARD.encode(Ed25519HostKey::from_seed([2; 32]).public_blob());
-        let seed = [3; 32];
-        let user = Ed25519HostKey::from_seed(seed);
-        let identity = PrivateKey::Ed25519 {
-            seed,
-            public: user.public_bytes(),
-            comment: "rgit loopback test key".into(),
-        };
-        let private_key = source.path().join("test-key");
-        fs::write(&private_key, identity.to_openssh_pem(None)?)?;
+        let pinned = host_blob([1; 32]);
+        let changed = host_blob([2; 32]);
+        let private_key = write_key(source.path())?;
         let known_hosts = source.path().join("known_hosts");
-        let auth_requests = Arc::new(AtomicUsize::new(0));
-        let factory = {
-            let count = Arc::clone(&auth_requests);
-            let public = user.public_blob();
-            move || -> Box<dyn Authenticator> {
-                count.fetch_add(1, Ordering::Relaxed);
-                Box::new(KeyAuth(public.clone()))
-            }
-        };
-        let service = Arc::new(GitService(server_git.clone()));
-        let config = Arc::new(
-            Config::new(
-                vec![Box::new(host)],
-                Arc::new(factory),
-                vec!["publickey"],
-                service.clone(),
-            )
-            .with_accept_env(vec!["GIT_PROTOCOL".to_owned()])
-            .with_exec_stream_handler(service),
-        );
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker = thread::spawn({
-            let stop = Arc::clone(&stop);
-            move || {
-                while !stop.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((socket, _)) => {
-                            retry_interrupted(|| socket.set_nonblocking(false)).unwrap();
-                            retry_interrupted(|| {
-                                socket.set_read_timeout(Some(Duration::from_secs(10)))
-                            })
-                            .unwrap();
-                            let _ = handle_session(socket, Arc::clone(&config));
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(2));
-                        }
-                        Err(error) => panic!("SSH fixture listener: {error}"),
-                    }
-                }
-            }
-        });
 
-        let outcome = (|| -> Result {
+        {
             let target = source.path().join("ssh-clone");
             let options = Options {
                 ssh_credential: Some(SshCredential {
@@ -248,7 +503,7 @@ fn ssh_strict_host_verification_and_c_git_transport() -> Result {
                 mismatch.err()
             );
             assert!(!target.exists());
-            assert_eq!(auth_requests.load(Ordering::Relaxed), 0);
+            assert_eq!(server.log.authenticators.load(Ordering::Relaxed), 0);
 
             fs::write(
                 &known_hosts,
@@ -359,11 +614,52 @@ fn ssh_strict_host_verification_and_c_git_transport() -> Result {
                 git(&server_git, &["rev-parse", "main"])?.stdout
             );
             git(&server_git, &["fsck", "--strict"])?;
-            Ok(())
-        })();
-        stop.store(true, Ordering::Release);
-        worker.join().unwrap();
-        outcome?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn in_process_ssh_reuses_a_connection_or_replaces_a_refused_one() -> Result {
+    let source = fixture("sha1")?;
+    git(source.path(), &["clone", "--bare", ".", "server.git"])?;
+    let identity_file = write_key(source.path())?;
+    let known_hosts = source.path().join("known_hosts");
+    // Discovery and the fetch are separate commands. They share a connection
+    // unless the server refuses the second one.
+    for (server, connections, refused) in [
+        (Server::Persistent, 1, 0),
+        (Server::SingleChannel, 2, 1),
+        (Server::HangUp, 2, 0),
+    ] {
+        for upload_pack in [None, Some(b"legacy-upload".to_vec())] {
+            let context = format!("{server:?}-{}", upload_pack.is_some());
+            let host = Loopback::new(&source.path().join("server.git"), server)?;
+            fs::write(
+                &known_hosts,
+                format!(
+                    "[127.0.0.1]:{} ssh-ed25519 {}\n",
+                    host.address.port(),
+                    host_blob([1; 32])
+                ),
+            )?;
+            let options = Options {
+                ssh_credential: Some(SshCredential {
+                    identity_file: identity_file.clone(),
+                    known_hosts: known_hosts.clone(),
+                }),
+                upload_pack,
+                ..Options::default()
+            };
+            let url = format!("ssh://git@{}/server.git", host.address);
+            let target = source.path().join(&context);
+            transport::clone(url.as_bytes(), &target, false, true, &options)?;
+            git(&target, &["fsck", "--strict"])?;
+            let log = &host.log;
+            let counts = [&log.authenticators, &log.commands, &log.refused]
+                .map(|count| count.load(Ordering::Relaxed));
+            assert_eq!(counts, [connections, 2, refused], "{context}");
+        }
     }
     Ok(())
 }

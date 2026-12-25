@@ -9886,6 +9886,66 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::wide_tree_bitmap_and_quarantined_fetch_preserve_closure"
+    },
+    "REQ-TRANSPORT-970": {
+      "statement": "Every completion order of a bounded bundle fan-out yields the result of a sequential download, never requests a byte twice before a fallback, and admits no more than the scratch budget.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/bundle_uri/dst.rs::every_completion_order_matches_a_sequential_download"
+    },
+    "REQ-TRANSPORT-971": {
+      "statement": "Bundle responses with redirects, truncation, resets, changed validators or shifted intervals fail closed, while missing range support or length falls back to one stream.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/bundle_uri/dst.rs::http_faults_fall_back_or_fail_closed"
+    },
+    "REQ-TRANSPORT-972": {
+      "statement": "Bundles in one list download concurrently within one connection limit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/bundle_uri/dst.rs::bundles_overlap_within_the_connection_limit"
+    },
+    "REQ-TRANSPORT-973": {
+      "statement": "A creation-token list depends on exactly the bundles C Git requests for the same list and local history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/partial_clone_bundle_uri.rs::creation_token_lists_need_the_same_bundles_as_git"
+    },
+    "REQ-TRANSPORT-974": {
+      "statement": "One external SSH session carries discovery, bundle lists, negotiation and fetch across arbitrary read and write fragmentation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/wire/dst_sessions.rs::one_session_carries_every_command_of_a_fetch"
+    },
+    "REQ-TRANSPORT-975": {
+      "statement": "An SSH stream cut after any server byte aborts its session without reuse or partial success.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/wire/dst_sessions.rs::resets_at_every_byte_abort_without_reusing_the_session"
+    },
+    "REQ-TRANSPORT-976": {
+      "statement": "A replacement SSH session that loses ref-in-want stops the fetch instead of requesting stale object IDs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/wire/dst_sessions.rs::an_expired_session_closes_before_its_replacement_opens"
+    },
+    "REQ-TRANSPORT-977": {
+      "statement": "A fetch or clone that needs no objects publishes nothing until the SSH discovery process exits successfully.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_external_ssh.rs::external_child_failure_prevents_publication_without_a_transfer"
+    },
+    "REQ-TRANSPORT-978": {
+      "statement": "Bundle seeding starts only after the SSH discovery session exits successfully.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/wire/dst_sessions.rs::bundle_seeding_waits_for_the_discovery_exit_status"
+    },
+    "REQ-TRANSPORT-979": {
+      "statement": "In-process SSH authenticates once for discovery and fetch, and reconnects once when the server refuses a second channel or hangs up.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_ssh.rs::in_process_ssh_reuses_a_connection_or_replaces_a_refused_one"
     }
   }
 }

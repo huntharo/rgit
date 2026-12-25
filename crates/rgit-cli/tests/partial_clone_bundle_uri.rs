@@ -694,3 +694,331 @@ fn unsupported_checkout_leaves_promised_blobs_unmaterialized() -> Result {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+fn held<T>(value: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A TLS file server that records body requests and can withhold files.
+#[cfg(unix)]
+struct BundleHost {
+    url: String,
+    state: std::sync::Arc<HostState>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct HostState {
+    files: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+    withheld: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    log: std::sync::Mutex<Vec<String>>,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(unix)]
+impl BundleHost {
+    fn new() -> Result<Self> {
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+        use std::sync::{Arc, atomic::Ordering};
+        #[expect(deprecated, reason = "the fixture uses the client's ring provider")]
+        let provider = rustls::crypto::ring::default_provider();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(
+                    include_bytes!("transport_fixtures/test-loopback.der").as_slice(),
+                )],
+                PrivatePkcs8KeyDer::from(
+                    include_bytes!("transport_fixtures/test-loopback.pkcs8").as_slice(),
+                )
+                .into(),
+            )?;
+        let config = Arc::new(config);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let url = format!("https://{}", listener.local_addr()?);
+        let state = Arc::new(HostState::default());
+        let thread = std::thread::spawn({
+            let state = Arc::clone(&state);
+            move || {
+                for socket in listener.incoming().flatten() {
+                    if state.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let (state, config) = (Arc::clone(&state), Arc::clone(&config));
+                    std::thread::spawn(move || {
+                        // Clients may abandon a connection at any point.
+                        let _ = state.serve(socket, config);
+                    });
+                }
+            }
+        });
+        Ok(Self {
+            url,
+            state,
+            thread: Some(thread),
+        })
+    }
+
+    /// Take the bodies requested since the last call.
+    fn requested(&self) -> std::collections::BTreeSet<String> {
+        std::mem::take(&mut *held(&self.state.log))
+            .into_iter()
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+impl HostState {
+    fn serve(
+        &self,
+        socket: std::net::TcpStream,
+        config: std::sync::Arc<rustls::ServerConfig>,
+    ) -> Result {
+        use std::io::{BufRead, BufReader, Write};
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+        let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(config)?, socket);
+        let mut lines = Vec::new();
+        for line in BufReader::new(&mut tls).lines() {
+            let line = line?;
+            if line.is_empty() {
+                break;
+            }
+            lines.push(line);
+        }
+        let mut words = lines.first().ok_or("request")?.split(' ');
+        let (method, path) = (words.next().ok_or("method")?, words.next().ok_or("path")?);
+        let name = path.trim_start_matches('/').to_owned();
+        let body = held(&self.files).get(&name).cloned();
+        let withheld = held(&self.withheld).contains(&name);
+        if method == "GET" {
+            held(&self.log).push(name);
+        }
+        match body {
+            Some(body) if !withheld => {
+                write!(
+                    tls,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )?;
+                if method == "GET" {
+                    tls.write_all(&body)?;
+                }
+            }
+            _ => tls.write_all(
+                b"HTTP/1.1 500 Withheld\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )?,
+        }
+        tls.conn.send_close_notify();
+        tls.flush()?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BundleHost {
+    fn drop(&mut self) {
+        self.state
+            .stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(self.url.trim_start_matches("https://"));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// C Git decides which bundles each list needs. Every other bundle then
+/// returns an error, so an extra dependency in rgit fails the operation.
+#[cfg(unix)]
+#[test]
+fn creation_token_lists_need_the_same_bundles_as_git() -> Result {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::collections::BTreeSet;
+    const COMMITS: u64 = 6;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let ca = include_bytes!("transport_fixtures/test-ca.der");
+    fs::write(root.join("ca.der"), ca)?;
+    fs::write(
+        root.join("ca.pem"),
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            STANDARD.encode(ca)
+        ),
+    )?;
+    let host = BundleHost::new()?;
+    let origin = root.join("origin");
+    fs::create_dir(&origin)?;
+    git(&origin, &["init", "-b", "main"])?;
+    for n in 1..=COMMITS {
+        fs::write(origin.join("file"), n.to_string())?;
+        git(&origin, &["add", "file"])?;
+        git(&origin, &["commit", "-m", &n.to_string()])?;
+        git(&origin, &["tag", &format!("t{n}")])?;
+    }
+    git(
+        &origin,
+        &["config", "uploadpack.advertiseBundleURIs", "true"],
+    )?;
+    let config = origin.join(".git/config");
+    let settings = fs::read_to_string(&config)?;
+    let url = file_url(&origin);
+    let runs = std::env::var("RGIT_MBT_RUNS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(10);
+    let (mut stopped_early, mut incomplete) = (0, 0);
+    // In seed 51 an older bundle needs a commit that only a newer one supplies.
+    // C Git 2.56.1 abandons that list.
+    for seed in (0..runs).chain((runs <= 51).then_some(51)) {
+        let mut state: u64 = seed;
+        let mut below = |limit: u64| {
+            // SplitMix64 keeps each scenario reproducible from its seed.
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) % limit
+        };
+        let mode = ["all", "any"][below(2) as usize];
+        let mut list =
+            format!("[bundle]\n version = 1\n mode = {mode}\n heuristic = creationToken\n");
+        let mut files = std::collections::BTreeMap::new();
+        let mut spans = Vec::new();
+        for n in 1..=COMMITS {
+            if below(8) == 0 {
+                continue;
+            }
+            // Self-contained, incremental, or reaching further back.
+            let base = match below(4) {
+                0 => 0,
+                1 | 2 => n - 1,
+                _ => below(n),
+            };
+            let name = format!("s{seed}-{n}");
+            git(&origin, &["branch", "-f", "tip", &format!("t{n}")])?;
+            let path = root.join("bundle");
+            let mut args = vec![
+                "bundle",
+                "create",
+                "-q",
+                path.to_str().ok_or("path")?,
+                "tip",
+            ];
+            let exclude = format!("^t{base}");
+            if base != 0 {
+                args.push(&exclude);
+            }
+            git(&origin, &args)?;
+            files.insert(name.clone(), fs::read(&path)?);
+            spans.push((base, n));
+            list.push_str(&format!(
+                "[bundle \"{name}\"]\n uri = {}/{name}\n creationToken = {}\n",
+                host.url,
+                n * 10 + below(5)
+            ));
+        }
+        git(&origin, &["branch", "-D", "tip"]).ok();
+        if files.is_empty() {
+            continue;
+        }
+        let names: BTreeSet<_> = files.keys().cloned().collect();
+        files.insert("list".into(), list.clone().into_bytes());
+        *held(&host.state.files) = files;
+        held(&host.state.withheld).clear();
+        fs::write(&config, format!("{settings}{list}"))?;
+
+        // A clone starts empty. A fetch may already hold older commits.
+        let history = below(COMMITS);
+        let (expected, actual) = (
+            root.join(format!("git-{seed}")),
+            root.join(format!("rgit-{seed}")),
+        );
+        for client in [&expected, &actual] {
+            fs::create_dir(client)?;
+            git(client, &["init", "-b", "main"])?;
+            git(client, &["remote", "add", "origin", &url])?;
+            if history != 0 {
+                git(
+                    client,
+                    &["fetch", "--no-tags", &url, &format!("t{history}")],
+                )?;
+            }
+        }
+        git(
+            &expected,
+            &["config", "fetch.bundleURI", &format!("{}/list", host.url)],
+        )?;
+        host.requested();
+        let output = support::git_command(&expected)
+            .env("GIT_SSL_CAINFO", root.join("ca.pem"))
+            .args(["fetch", "origin"])
+            .output()?;
+        assert!(output.status.success(), "seed {seed}: {output:?}");
+        let mut needed = host.requested();
+        assert!(
+            needed.remove("list"),
+            "seed {seed}: C Git skipped the list: {output:?}"
+        );
+        // C Git records the newest token only after a complete walk.
+        let complete = support::git_command(&expected)
+            .args(["config", "fetch.bundleCreationToken"])
+            .output()?
+            .status
+            .success();
+        stopped_early += usize::from(complete && needed.len() < names.len());
+        incomplete += usize::from(!complete);
+        *held(&host.state.withheld) = names.difference(&needed).cloned().collect();
+
+        let output = Command::new(env!("CARGO_BIN_EXE_rgit"))
+            .arg("-C")
+            .arg(&actual)
+            .args(["-c", "transfer.bundleURI=true", "fetch", "origin"])
+            .env("RGIT_HTTP_CA_DER", root.join("ca.der"))
+            .output()?;
+        let error = String::from_utf8_lossy(&output.stderr);
+        let requested = host.requested();
+        let context = format!(
+            "seed {seed} history {history}\n{list}\nneeded {needed:?}\nrequested {requested:?}\n{error}"
+        );
+        // Walk down to the first bundle whose base exists, then install the
+        // walked bundles in any order that satisfies their prerequisites.
+        let mut present: BTreeSet<_> = (0..=history).collect();
+        let first = spans
+            .iter()
+            .rposition(|(base, _)| present.contains(base))
+            .unwrap_or(0);
+        let mut walked = spans.split_off(first);
+        while let Some(next) = walked.iter().position(|(base, _)| present.contains(base)) {
+            let (base, tip) = walked.remove(next);
+            present.extend(base + 1..=tip);
+        }
+        let installable = walked.is_empty();
+        // C Git gives up on some lists that a different order can install.
+        assert!(installable || !complete, "{context}");
+        assert_eq!(output.status.success(), installable, "{context}");
+        if complete {
+            assert!(requested.is_superset(&needed), "{context}");
+        }
+        if installable {
+            assert_eq!(id(&actual, "origin/main")?, id(&origin, "main")?);
+            git(&actual, &["fsck", "--strict"])?;
+        } else {
+            // C Git warns and fetches everything from the origin. rgit's
+            // documented contract is to stop at an unusable list.
+            assert!(error.contains("prerequisites"), "{context}");
+        }
+    }
+    if runs >= 10 {
+        assert!(
+            stopped_early > 0 && incomplete > 0,
+            "{stopped_early} {incomplete}"
+        );
+    }
+    Ok(())
+}

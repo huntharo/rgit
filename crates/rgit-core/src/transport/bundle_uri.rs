@@ -3,7 +3,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
-    sync::Mutex,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
     thread,
 };
 
@@ -23,9 +24,19 @@ use super::{
     quarantine::PrivateDir,
 };
 
+#[cfg(test)]
+mod dst;
+mod fanout;
+use fanout::{Fanout, Outcome, Span, Step, Task, Work};
+
 const MAX_DOWNLOAD: u64 = 520 * 1024 * 1024;
 const RANGE_MIN: u64 = 4 * 1024 * 1024;
-const MAX_CONNECTIONS: u64 = 4;
+/// Concurrent requests across every bundle in one list.
+pub(super) const MAX_CONNECTIONS: usize = 4;
+/// Each connection holds one buffer of this size.
+const CHUNK: usize = 256 * 1024;
+/// A bundle header usually fits here. Inspect it before the pack arrives.
+const FIRST_CHUNK: usize = 16 * 1024;
 const MAX_BUNDLES: usize = 16;
 
 fn safe_segment_byte(byte: u8) -> bool {
@@ -97,10 +108,25 @@ fn parse_url(text: &str, allow_test_http: bool) -> Result<Uri, Error> {
     Ok(uri)
 }
 
-pub(super) struct Entry {
+struct Entry {
     uri: Uri,
     filter: Option<Filter>,
     token: Option<u64>,
+}
+
+/// Selected bundles in download order.
+#[derive(Default)]
+pub(super) struct Plan {
+    entries: Vec<Entry>,
+    /// Newest first by creation token. Stop at the first bundle whose
+    /// prerequisites are already present, as Git does.
+    walk: bool,
+}
+
+impl Plan {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 #[derive(Default)]
@@ -147,24 +173,32 @@ pub(super) fn plan(
     explicit: Option<Uri>,
     enabled: bool,
     filter: Option<&Filter>,
-) -> Result<Vec<Entry>, Error> {
-    if let Some(uri) = explicit {
-        return Ok(vec![Entry {
-            uri,
-            filter: filter.cloned(),
-            token: None,
-        }]);
+) -> Result<Plan, Error> {
+    let plan = if let Some(uri) = explicit {
+        Plan {
+            entries: vec![Entry {
+                uri,
+                filter: filter.cloned(),
+                token: None,
+            }],
+            walk: false,
+        }
+    } else if enabled {
+        parse_list(&peer.bundle_uris()?, filter)?
+    } else {
+        Plan::default()
+    };
+    if !plan.is_empty() {
+        // Seeding installs objects and can take minutes. Check the discovery
+        // session's status first, and do not leave it idle meanwhile.
+        peer.close()?;
     }
-    if !enabled {
-        return Ok(Vec::new());
-    }
-    let lines = peer.bundle_uris()?;
-    parse_list(&lines, filter)
+    Ok(plan)
 }
 
-fn parse_list(lines: &[Vec<u8>], filter: Option<&Filter>) -> Result<Vec<Entry>, Error> {
+fn parse_list(lines: &[Vec<u8>], filter: Option<&Filter>) -> Result<Plan, Error> {
     if lines.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Plan::default());
     }
     let invalid = Error::Protocol("malformed or unsupported bundle URI list");
     let mut keys = BTreeSet::new();
@@ -240,66 +274,83 @@ fn parse_list(lines: &[Vec<u8>], filter: Option<&Filter>) -> Result<Vec<Entry>, 
             });
         }
     }
-    if any {
+    if tokens {
+        // Git walks the tokens whatever the mode says. Equal tokens keep the
+        // order of their identifiers.
+        selected.sort_by_key(|entry| std::cmp::Reverse(entry.token));
+    } else if any {
         selected.sort_by_key(|entry| std::cmp::Reverse(entry.token));
         selected.truncate(1);
     } else {
         selected.sort_by_key(|entry| entry.token);
     }
-    Ok(selected)
+    Ok(Plan {
+        entries: selected,
+        walk: tokens,
+    })
+}
+
+/// Whether every prerequisite is a commit in the local object database.
+fn prerequisites_present(
+    header: &BundleHeader,
+    db: &crate::store::odb::ObjectDatabase,
+) -> Result<bool, Error> {
+    let mut reader = crate::store::odb::ReadSession::new(db);
+    for prerequisite in &header.prerequisites {
+        match reader.read(prerequisite.oid()) {
+            Ok(object) if object.kind == ObjectKind::Commit => {}
+            Ok(_) => return Err(Error::Protocol("bundle prerequisite is not a commit")),
+            Err(crate::store::Error::MissingObject(_)) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(true)
 }
 
 pub(super) fn seed(
     repo: &Repository,
     root: &Anchor,
-    entries: Vec<Entry>,
+    plan: Plan,
     options: &Options,
     promisor_remote: Option<&[u8]>,
 ) -> Result<BTreeSet<Oid>, Error> {
-    if entries.is_empty() {
+    if plan.is_empty() {
         return Ok(BTreeSet::new());
     }
     let directory = PrivateDir::new(root, ".rgit-bundle-download-")?;
     let scratch = directory.anchor()?;
-    let mut budget = options
+    let budget = options
         .bundle_max_bytes
         .map_or(MAX_DOWNLOAD, |limit| limit.get().min(MAX_DOWNLOAD));
-    let mut pending = Vec::new();
     let http = HttpAgent::new(options, Scheme::Https);
-    for (index, entry) in entries.iter().enumerate() {
-        let name = format!("bundle-{index}").into_bytes();
-        let file = scratch.create_new(&name, 0o600)?;
-        let len = download(
-            http.get(),
-            &entry.uri,
-            file,
-            budget,
-            RANGE_MIN,
-            &options.cancellation,
-        )?;
-        budget -= len;
-        let header = BundleHeader::read(&mut scratch.open_read(&name)?.0)?;
-        pending.push((name, header, entry.filter.clone()));
-    }
     let db = repo.inner.local_object_database()?;
+    let ready = |file: &mut File| prerequisites_present(&BundleHeader::read(file)?, &db);
+    let count = Downloads {
+        agent: http.get(),
+        scratch: &scratch,
+        cancel: &options.cancellation,
+        threshold: RANGE_MIN,
+        ready: plan
+            .walk
+            .then_some(&ready as &(dyn Fn(&mut File) -> Result<bool, Error> + Sync)),
+    }
+    .run(plan.entries.iter().map(|entry| &entry.uri), budget)?;
+    options.cancellation.check()?;
+    let mut pending = Vec::new();
+    for (index, entry) in plan.entries.into_iter().enumerate().take(count) {
+        let name = scratch_name(index);
+        let header = BundleHeader::read(&mut scratch.open_read(&name)?.0)?;
+        pending.push((name, header, entry.filter));
+    }
+    if plan.walk {
+        // The walk ends at the bundle that can be installed first.
+        pending.reverse();
+    }
     let mut haves = BTreeSet::new();
     while !pending.is_empty() {
-        let mut reader = crate::store::odb::ReadSession::new(&db);
         let mut ready = None;
         for (index, (_, header, _)) in pending.iter().enumerate() {
-            let mut missing = false;
-            for prerequisite in &header.prerequisites {
-                match reader.read(prerequisite.oid()) {
-                    Ok(object) if object.kind == ObjectKind::Commit => {}
-                    Ok(_) => return Err(Error::Protocol("bundle prerequisite is not a commit")),
-                    Err(crate::store::Error::MissingObject(_)) => {
-                        missing = true;
-                        break;
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            if !missing {
+            if prerequisites_present(header, &db)? {
                 ready = Some(index);
                 break;
             }
@@ -368,16 +419,17 @@ fn strong_etag(headers: &HeaderMap) -> Option<&HeaderValue> {
     }
 }
 
-struct Validator<'a> {
+#[derive(Debug)]
+struct Validator {
     name: header::HeaderName,
-    value: &'a HeaderValue,
+    value: HeaderValue,
 }
 
-fn validator(headers: &HeaderMap) -> Option<Validator<'_>> {
+fn validator(headers: &HeaderMap) -> Option<Validator> {
     if headers.contains_key(header::ETAG) {
         return Some(Validator {
             name: header::ETAG,
-            value: strong_etag(headers)?,
+            value: strong_etag(headers)?.clone(),
         });
     }
     let modified = unique(headers, header::LAST_MODIFIED)?;
@@ -389,7 +441,7 @@ fn validator(headers: &HeaderMap) -> Option<Validator<'_>> {
     }
     Some(Validator {
         name: header::LAST_MODIFIED,
-        value: modified,
+        value: modified.clone(),
     })
 }
 
@@ -462,197 +514,331 @@ fn identity(headers: &HeaderMap) -> bool {
             .is_some_and(|value| value.as_bytes() == b"identity")
 }
 
-fn download(
-    agent: &ureq::Agent,
-    uri: &Uri,
-    mut file: File,
-    budget: u64,
+fn scratch_name(index: usize) -> Vec<u8> {
+    format!("bundle-{index}").into_bytes()
+}
+
+type Ready<'a> = &'a (dyn Fn(&mut File) -> Result<bool, Error> + Sync);
+
+/// One private scratch file and the identity its range requests must match.
+struct Target {
+    url: String,
+    file: Mutex<File>,
+    validator: OnceLock<Validator>,
+}
+
+/// Fetch a bundle list over a fixed number of connections. Scratch files are
+/// private to this operation, so they need no durability barrier. Quarantine
+/// verifies and syncs the pack before it becomes visible.
+struct Downloads<'a> {
+    agent: &'a ureq::Agent,
+    scratch: &'a Anchor,
+    cancel: &'a Cancellation,
     threshold: u64,
-    cancel: &Cancellation,
-) -> Result<u64, Error> {
-    cancel.check()?;
-    let url = uri.to_string();
-    let probe = agent
-        .head(&url)
-        .header(header::ACCEPT_ENCODING, "identity")
-        .call()?;
-    if probe.status().is_redirection() {
-        return Err(Error::InvalidBundleUri);
+    /// Reports whether a header's prerequisites exist. Set for ordered walks.
+    ready: Option<Ready<'a>>,
+}
+
+struct Shared {
+    plan: Fanout,
+    errors: BTreeMap<usize, Error>,
+}
+
+struct Workers<'a> {
+    downloads: &'a Downloads<'a>,
+    targets: Vec<Target>,
+    shared: Mutex<Shared>,
+    wake: Condvar,
+}
+
+impl Downloads<'_> {
+    /// Return how many leading bundles were needed and completed.
+    fn run<'u>(
+        &self,
+        uris: impl ExactSizeIterator<Item = &'u Uri>,
+        budget: u64,
+    ) -> Result<usize, Error> {
+        self.cancel.check()?;
+        let plan = Fanout::new(
+            uris.len(),
+            budget,
+            self.threshold,
+            MAX_CONNECTIONS as u64,
+            self.ready.is_some(),
+        );
+        let targets = uris
+            .enumerate()
+            .map(|(index, uri)| {
+                Ok(Target {
+                    url: uri.to_string(),
+                    file: Mutex::new(self.scratch.create_new(&scratch_name(index), 0o600)?),
+                    validator: OnceLock::new(),
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let workers = Workers {
+            downloads: self,
+            targets,
+            shared: Mutex::new(Shared {
+                plan,
+                errors: BTreeMap::new(),
+            }),
+            wake: Condvar::new(),
+        };
+        thread::scope(|scope| {
+            for _ in 1..MAX_CONNECTIONS {
+                scope.spawn(|| workers.work());
+            }
+            workers.work();
+        });
+        let mut shared = workers
+            .shared
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.cancel.check()?;
+        shared.plan.result().map_err(|failed| {
+            shared
+                .errors
+                .remove(&failed)
+                .unwrap_or(Error::Protocol("bundle download failed"))
+        })
     }
-    if probe.status() == 200
-        && let Some(len) = length(probe.headers())
-    {
-        if len > budget {
-            return Err(Error::Protocol("bundle exceeds download budget"));
-        }
-        if len >= threshold
-            && len >= 2
-            && identity(probe.headers())
-            && unique(probe.headers(), header::ACCEPT_RANGES)
-                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"bytes"))
-            && let Some(validator) = validator(probe.headers())
-        {
-            let count = len.div_ceil(threshold).clamp(2, MAX_CONNECTIONS).min(len);
-            let output = Mutex::new(&mut file);
-            let complete = thread::scope(|scope| {
-                let jobs: Vec<_> = (0..count)
-                    .map(|index| {
-                        let start = index * len / count;
-                        let end = (index + 1) * len / count - 1;
-                        let url = &url;
-                        let output = &output;
-                        let validator = &validator;
-                        scope.spawn(move || {
-                            range(
-                                agent,
-                                url,
-                                output,
-                                Interval {
-                                    start,
-                                    end,
-                                    total: len,
-                                },
-                                validator,
-                                cancel,
-                            )
-                        })
-                    })
-                    .collect();
-                let mut complete = true;
-                let mut error = None;
-                for job in jobs {
-                    match job.join() {
-                        Ok(Ok(received)) => complete &= received,
-                        Ok(Err(cause)) => {
-                            error.get_or_insert(cause);
-                        }
-                        Err(_) => {
-                            error.get_or_insert_with(|| {
-                                io::Error::other("bundle range worker panicked").into()
-                            });
-                        }
+}
+
+/// Report a panic as an error. A worker that vanished without recording its
+/// task would leave the others waiting forever.
+fn contain<T>(work: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    catch_unwind(AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(io::Error::other("bundle worker panicked").into()))
+}
+
+impl Workers<'_> {
+    fn shared(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn work(&self) {
+        let mut shared = self.shared();
+        loop {
+            let task = match shared.plan.next() {
+                Step::Run(task) => task,
+                Step::Wait => {
+                    shared = self
+                        .wake
+                        .wait(shared)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                }
+                Step::Done => return,
+            };
+            drop(shared);
+            let result = contain(|| self.execute(&task));
+            shared = self.shared();
+            let complete = self.record(&mut shared, &task, result);
+            if complete && self.downloads.ready.is_some() {
+                drop(shared);
+                let ready = contain(|| self.ready(task.job));
+                shared = self.shared();
+                match ready {
+                    Ok(true) => shared.plan.satisfied(task.job),
+                    Ok(false) => {}
+                    Err(error) => {
+                        shared.plan.fail(task.job);
+                        shared.errors.entry(task.job).or_insert(error);
                     }
                 }
-                error.map_or(Ok(complete), Err)
-            })?;
-            if complete {
-                file.sync_all()?;
-                return Ok(len);
             }
+            self.wake.notify_all();
+        }
+    }
+
+    fn record(&self, shared: &mut Shared, task: &Task, result: Result<Outcome, Error>) -> bool {
+        let outcome = result.unwrap_or_else(|error| {
+            shared.errors.entry(task.job).or_insert(error);
+            Outcome::Failed
+        });
+        shared.plan.finish(task, outcome)
+    }
+
+    fn active(&self, task: &Task) -> bool {
+        self.shared().plan.active(task)
+    }
+
+    fn file(&self, job: usize) -> Result<MutexGuard<'_, File>, Error> {
+        Ok(self.targets[job]
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("bundle file lock poisoned"))?)
+    }
+
+    fn ready(&self, job: usize) -> Result<bool, Error> {
+        let Some(ready) = self.downloads.ready else {
+            return Ok(false);
+        };
+        ready(&mut self.downloads.scratch.open_read(&scratch_name(job))?.0)
+    }
+
+    fn execute(&self, task: &Task) -> Result<Outcome, Error> {
+        self.downloads.cancel.check()?;
+        match task.work {
+            Work::Probe => self.probe(task.job),
+            Work::Span(span) => self.span(task, span),
+            Work::Stream(limit) => self.stream(task, limit),
+            Work::OverBudget => Err(Error::Protocol("bundle exceeds download budget")),
+        }
+    }
+
+    fn probe(&self, job: usize) -> Result<Outcome, Error> {
+        let target = &self.targets[job];
+        let probe = self
+            .downloads
+            .agent
+            .head(&target.url)
+            .header(header::ACCEPT_ENCODING, "identity")
+            .call()?;
+        if probe.status().is_redirection() {
+            return Err(Error::InvalidBundleUri);
+        }
+        let headers = probe.headers();
+        // An empty bundle is invalid. Some servers report zero for a body
+        // they did not measure, so ask again with GET.
+        let len = length(headers).filter(|&len| probe.status() == 200 && len != 0);
+        let ranges = identity(headers)
+            && unique(headers, header::ACCEPT_RANGES)
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"bytes"))
+            && validator(headers).is_some_and(|value| target.validator.set(value).is_ok());
+        Ok(Outcome::Probed { len, ranges })
+    }
+
+    fn stream(&self, task: &Task, limit: u64) -> Result<Outcome, Error> {
+        {
+            let mut file = self.file(task.job)?;
             file.set_len(0)?;
             file.rewind()?;
         }
-    }
-    cancel.check()?;
-    let response = agent
-        .get(&url)
-        .header(header::ACCEPT_ENCODING, "identity")
-        .call()?;
-    if response.status().is_redirection() {
-        return Err(Error::InvalidBundleUri);
-    }
-    if response.status() != 200 {
-        return Err(Error::HttpStatus(response.status().as_u16()));
-    }
-    let exact = length(response.headers());
-    if !identity(response.headers()) || exact.is_some_and(|len| len > budget) {
-        return Err(Error::Protocol("unsupported bundle encoding or size"));
-    }
-    let len = copy(
-        response.into_body().into_reader(),
-        exact.unwrap_or(budget),
-        cancel,
-        |_, bytes| {
-            file.write_all(bytes)?;
-            Ok(())
-        },
-    )?;
-    if exact.is_some_and(|expected| expected != len) {
-        return Err(Error::Protocol(
-            "bundle body length differs from Content-Length",
-        ));
-    }
-    file.sync_all()?;
-    Ok(len)
-}
-
-struct Interval {
-    start: u64,
-    end: u64,
-    total: u64,
-}
-
-fn range(
-    agent: &ureq::Agent,
-    url: &str,
-    output: &Mutex<&mut File>,
-    interval: Interval,
-    validator: &Validator<'_>,
-    cancel: &Cancellation,
-) -> Result<bool, Error> {
-    let Interval { start, end, total } = interval;
-    cancel.check()?;
-    let response = agent
-        .get(url)
-        .header(header::ACCEPT_ENCODING, "identity")
-        .header(header::RANGE, format!("bytes={start}-{end}"))
-        .header(header::IF_RANGE, validator.value.clone())
-        .call()?;
-    if response.status().is_redirection() {
-        return Err(Error::InvalidBundleUri);
-    }
-    if response.status() != 206 {
-        return Ok(false);
-    }
-    let headers = response.headers();
-    let expected = format!("bytes {start}-{end}/{total}");
-    let size = end + 1 - start;
-    if !identity(headers)
-        || unique(headers, validator.name.clone()) != Some(validator.value)
-        || unique(headers, header::CONTENT_RANGE)
-            .is_none_or(|value| value.as_bytes() != expected.as_bytes())
-        || headers.contains_key(header::CONTENT_LENGTH) && length(headers) != Some(size)
-    {
-        return Err(Error::BundleChanged);
-    }
-    let len = copy(
-        response.into_body().into_reader(),
-        size,
-        cancel,
-        |offset, bytes| {
-            let mut file = output
-                .lock()
-                .map_err(|_| io::Error::other("bundle file lock poisoned"))?;
-            file.seek(SeekFrom::Start(start + offset))?;
-            file.write_all(bytes)?;
-            Ok(())
-        },
-    )?;
-    if len != size {
-        return Err(Error::BundleChanged);
-    }
-    Ok(true)
-}
-
-fn copy(
-    mut reader: impl Read,
-    limit: u64,
-    cancel: &Cancellation,
-    mut write: impl FnMut(u64, &[u8]) -> Result<(), Error>,
-) -> Result<u64, Error> {
-    let mut scratch = vec![0; 32 * 1024];
-    let mut offset = 0u64;
-    loop {
-        cancel.check()?;
-        let read = reader.read(&mut scratch)?;
-        if read == 0 {
-            return Ok(offset);
+        let response = self
+            .downloads
+            .agent
+            .get(&self.targets[task.job].url)
+            .header(header::ACCEPT_ENCODING, "identity")
+            .call()?;
+        if response.status().is_redirection() {
+            return Err(Error::InvalidBundleUri);
         }
-        if offset + read as u64 > limit {
-            return Err(Error::Protocol("bundle exceeds response byte budget"));
+        if response.status() != 200 {
+            return Err(Error::HttpStatus(response.status().as_u16()));
         }
-        write(offset, &scratch[..read])?;
-        offset += read as u64;
+        let exact = length(response.headers());
+        if !identity(response.headers())
+            || exact.is_some_and(|len| !self.shared().plan.resize(task.job, len))
+        {
+            return Err(Error::Protocol("unsupported bundle encoding or size"));
+        }
+        if exact.is_some() {
+            // Later bundles can start once this length is admitted.
+            self.wake.notify_all();
+        }
+        let body = response.into_body().into_reader();
+        let Some(len) = self.copy(task, body, 0, exact.unwrap_or(limit))? else {
+            return Ok(Outcome::Abandoned);
+        };
+        if exact.is_some_and(|expected| expected != len) {
+            return Err(Error::Protocol(
+                "bundle body length differs from Content-Length",
+            ));
+        }
+        Ok(Outcome::Whole(len))
+    }
+
+    fn span(&self, task: &Task, span: Span) -> Result<Outcome, Error> {
+        let Span { start, end, total } = span;
+        let target = &self.targets[task.job];
+        let validator = target.validator.get().ok_or(Error::BundleChanged)?;
+        let response = self
+            .downloads
+            .agent
+            .get(&target.url)
+            .header(header::ACCEPT_ENCODING, "identity")
+            .header(header::RANGE, format!("bytes={start}-{end}"))
+            .header(header::IF_RANGE, validator.value.clone())
+            .call()?;
+        if response.status().is_redirection() {
+            return Err(Error::InvalidBundleUri);
+        }
+        if response.status() != 206 {
+            return Ok(Outcome::Refused);
+        }
+        let headers = response.headers();
+        let expected = format!("bytes {start}-{end}/{total}");
+        let size = end + 1 - start;
+        if !identity(headers)
+            || unique(headers, validator.name.clone()) != Some(&validator.value)
+            || unique(headers, header::CONTENT_RANGE)
+                .is_none_or(|value| value.as_bytes() != expected.as_bytes())
+            || headers.contains_key(header::CONTENT_LENGTH) && length(headers) != Some(size)
+        {
+            return Err(Error::BundleChanged);
+        }
+        let body = response.into_body().into_reader();
+        match self.copy(task, body, start, size)? {
+            None => Ok(Outcome::Abandoned),
+            Some(len) if len == size => Ok(Outcome::Part),
+            Some(_) => Err(Error::BundleChanged),
+        }
+    }
+
+    /// Write a response at its offset. Return `None` if the scheduler no
+    /// longer needs it. Only one worker writes any given interval.
+    fn copy(
+        &self,
+        task: &Task,
+        mut reader: impl Read,
+        start: u64,
+        limit: u64,
+    ) -> Result<Option<u64>, Error> {
+        let mut buffer = vec![0; CHUNK];
+        let mut received = 0u64;
+        // The header is a prefix of the bundle. Retry only after doubling the
+        // prefix, so a long header is parsed in linear total work.
+        let mut inspect = (start == 0 && self.downloads.ready.is_some()).then_some(0);
+        loop {
+            let size = if received == 0 { FIRST_CHUNK } else { CHUNK };
+            let mut filled = 0;
+            while filled < size {
+                self.downloads.cancel.check()?;
+                if !self.active(task) {
+                    return Ok(None);
+                }
+                match reader.read(&mut buffer[filled..size]) {
+                    Ok(0) => break,
+                    Ok(read) => filled += read,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if filled == 0 {
+                return Ok(Some(received));
+            }
+            if received + filled as u64 > limit {
+                return Err(Error::Protocol("bundle exceeds response byte budget"));
+            }
+            {
+                let mut file = self.file(task.job)?;
+                file.seek(SeekFrom::Start(start + received))?;
+                file.write_all(&buffer[..filled])?;
+            }
+            received += filled as u64;
+            if inspect.is_some_and(|next| received >= next) {
+                // A partial header does not parse. The completed file decides.
+                if self.ready(task.job).unwrap_or(false) {
+                    self.shared().plan.satisfied(task.job);
+                    self.wake.notify_all();
+                    inspect = None;
+                } else {
+                    inspect = Some(received * 2);
+                }
+            }
+        }
     }
 }
 
@@ -752,10 +938,14 @@ mod tests {
             "bundle.a.filter=blob:none",
             "bundle.a.creationToken=1",
         ];
-        let entries = parse_list(&list(&valid), Some(&Filter::BlobNone))?;
+        let plan = parse_list(&list(&valid), Some(&Filter::BlobNone))?;
+        assert!(plan.walk);
         assert_eq!(
-            entries.iter().map(|entry| entry.token).collect::<Vec<_>>(),
-            [Some(1), Some(2)]
+            plan.entries
+                .iter()
+                .map(|entry| entry.token)
+                .collect::<Vec<_>>(),
+            [Some(2), Some(1)]
         );
         assert!(parse_list(&list(&valid), None)?.is_empty());
         for invalid in [

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Read, Write},
+    io::{BufReader, BufWriter, Read, Write},
+    time::{Duration, Instant},
 };
 
 use rgit_kernel::{
@@ -11,10 +12,11 @@ use rgit_kernel::{
 };
 
 use super::{
-    Cancellation, Error, RemoteRef, RemoteRefs, SshService as Service,
+    Cancellation, Error, RemoteRef, RemoteRefs, SshService as Service, SshSession,
     client::Connection,
     local::{FetchRequest, FetchedPack},
     shallow::{Boundaries, Depth},
+    ssh::Ssh,
 };
 
 pub(super) const MAX_REFS: usize = 65_536;
@@ -24,6 +26,13 @@ pub(super) const FILTER_ERR: &[u8] = b"ERR malformed or unavailable partial clon
 pub(super) use crate::store::pack::MAX_STREAM_PACK;
 // push and receive still materialize complete packs in memory.
 pub(super) const MAX_PACK: usize = 512 * 1024 * 1024;
+// A pipe or socket can hold many small packets. Read ahead so framing does not
+// need separate system calls for a header and its payload.
+const READ_AHEAD: usize = 64 * 1024;
+// Coalesce small sideband packets. Larger payloads bypass this buffer.
+const WRITE_BEHIND: usize = 32 * 1024;
+// Do not depend on a peer or middlebox to keep an idle session for longer.
+const MAX_IDLE: Duration = Duration::from_secs(15);
 
 pub(super) enum Packet<'a> {
     Flush,
@@ -390,6 +399,7 @@ impl PromisorPolicy {
     }
 }
 
+#[derive(Clone)]
 struct Capabilities {
     ref_in_want: bool,
     accepted: Option<Vec<u8>>,
@@ -545,30 +555,75 @@ enum Upload<T> {
     Request(Advertisement, Vec<u8>),
 }
 
-/// Each operation opens a fresh service. Negotiate on that connection before
-/// sending any request. Only v2 accepts another flush after the pack.
+/// A v2 upload service between commands. No request is outstanding and the
+/// capabilities were validated when the session opened.
+pub(super) struct Idle {
+    session: Live,
+    capabilities: Capabilities,
+    since: Instant,
+}
+
+/// Ends the v2 dialog in order when an idle session is no longer needed.
+/// A session that fails during a command is dropped directly, which aborts it.
+struct Live(Option<BufReader<Box<dyn SshSession>>>);
+
+impl Live {
+    fn close(&mut self) -> std::io::Result<()> {
+        let Some(mut stream) = self.0.take() else {
+            return Ok(());
+        };
+        stream.get_mut().write_all(b"0000")?;
+        stream.into_inner().finish()
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        // Only an operation that already failed drops an idle session.
+        let _ = self.close();
+    }
+}
+
+impl Idle {
+    /// Close the session and report the SSH client's exit status.
+    pub(super) fn finish(mut self) -> Result<(), Error> {
+        Ok(self.session.close()?)
+    }
+}
+
+/// Whether another command may follow on the same connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Command,
+    Close,
+}
+
+/// Run one upload-pack command. HTTP is stateless. An external SSH session
+/// carries successive v2 commands, so discovery, bundle lists, negotiation and
+/// fetch authenticate once. Legacy peers and git:// use a fresh service.
 fn upload<T>(
     conn: &mut Connection<'_>,
     policy: &PromisorPolicy,
+    next: Next,
     prepare: impl FnOnce(Advertisement) -> Result<Upload<T>, Error>,
     receive: impl FnOnce(Advertisement, &mut Reader<'_>, &mut dyn Read) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let mut reader = Reader::new(conn.cancel());
     match conn {
-        Connection::Ssh(ssh) => ssh.session(Service::Upload, |stream| {
-            stream_upload(stream, &mut reader, policy, prepare, receive)
-        }),
+        Connection::Ssh(ssh) => ssh_upload(ssh, &mut reader, policy, next, prepare, receive),
         Connection::Daemon(daemon) => daemon.session(Service::Upload, |stream| {
             stream_upload(stream, &mut reader, policy, prepare, receive)
         }),
         Connection::Http(http) => {
-            let mut discovery = http.request(Service::Upload, None)?;
+            let discovery = http.request(Service::Upload, None)?;
+            let mut discovery = BufReader::with_capacity(READ_AHEAD, discovery);
             let ad = upload_advertisement(policy, &mut reader, &mut discovery, true)?;
             http_end(&mut discovery)?;
             match prepare(ad)? {
                 Upload::Complete(result) => Ok(result),
                 Upload::Request(ad, request) => {
-                    let mut response = http.request(Service::Upload, Some(&request))?;
+                    let response = http.request(Service::Upload, Some(&request))?;
+                    let mut response = BufReader::with_capacity(READ_AHEAD, response);
                     let result = receive(ad, &mut reader, &mut response)?;
                     http_end(&mut response)?;
                     Ok(result)
@@ -578,33 +633,100 @@ fn upload<T>(
     }
 }
 
+fn ssh_upload<T>(
+    ssh: &mut Ssh<'_>,
+    reader: &mut Reader<'_>,
+    policy: &PromisorPolicy,
+    next: Next,
+    prepare: impl FnOnce(Advertisement) -> Result<Upload<T>, Error>,
+    receive: impl FnOnce(Advertisement, &mut Reader<'_>, &mut dyn Read) -> Result<T, Error>,
+) -> Result<T, Error> {
+    reader.cancel.check()?;
+    let resumed = match ssh.idle.take() {
+        Some(mut idle) if idle.since.elapsed() < MAX_IDLE => idle
+            .session
+            .0
+            .take()
+            .map(|stream| (stream, idle.capabilities)),
+        // Its responses can still lead to a local write, so check its status.
+        Some(stale) => {
+            stale.finish()?;
+            None
+        }
+        None => None,
+    };
+    let (mut stream, ad) = if let Some((stream, capabilities)) = resumed {
+        (stream, Advertisement::V2(capabilities))
+    } else {
+        let Some(stream) = ssh.open(Service::Upload)? else {
+            let result = ssh.session(Service::Upload, |stream| {
+                stream_upload(stream, reader, policy, prepare, receive)
+            });
+            if next == Next::Close {
+                ssh.disconnect();
+            }
+            return result;
+        };
+        let mut stream = BufReader::with_capacity(READ_AHEAD, stream);
+        let ad = upload_advertisement(policy, reader, &mut stream, false)?;
+        (stream, ad)
+    };
+    let (result, idle) = converse(&mut stream, reader, ad, next, prepare, receive)?;
+    match idle {
+        Some(capabilities) => {
+            ssh.idle = Some(Idle {
+                session: Live(Some(stream)),
+                capabilities,
+                since: Instant::now(),
+            });
+        }
+        None => stream.into_inner().finish()?,
+    }
+    Ok(result)
+}
+
 fn stream_upload<T>(
-    mut stream: &mut (impl Read + Write + ?Sized),
+    stream: &mut (impl Read + Write + ?Sized),
     reader: &mut Reader<'_>,
     policy: &PromisorPolicy,
     prepare: impl FnOnce(Advertisement) -> Result<Upload<T>, Error>,
     receive: impl FnOnce(Advertisement, &mut Reader<'_>, &mut dyn Read) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let ad = upload_advertisement(policy, reader, stream, false)?;
-    match prepare(ad) {
+    let mut stream = BufReader::with_capacity(READ_AHEAD, stream);
+    let ad = upload_advertisement(policy, reader, &mut stream, false)?;
+    let (result, _) = converse(&mut stream, reader, ad, Next::Close, prepare, receive)?;
+    Ok(result)
+}
+
+/// Negotiate before sending any request. Return the capabilities when the
+/// session remains open for another command. Only v2 permits that.
+fn converse<T, S: Read + Write>(
+    stream: &mut BufReader<S>,
+    reader: &mut Reader<'_>,
+    ad: Advertisement,
+    next: Next,
+    prepare: impl FnOnce(Advertisement) -> Result<Upload<T>, Error>,
+    receive: impl FnOnce(Advertisement, &mut Reader<'_>, &mut dyn Read) -> Result<T, Error>,
+) -> Result<(T, Option<Capabilities>), Error> {
+    let (v2, idle) = match &ad {
+        Advertisement::V2(cap) => (true, (next == Next::Command).then(|| cap.clone())),
+        Advertisement::V0(_) => (false, None),
+    };
+    let (result, open) = match prepare(ad) {
         Ok(Upload::Request(ad, request)) => {
-            let v2 = matches!(ad, Advertisement::V2(_));
-            stream.write_all(&request)?;
-            let result = receive(ad, reader, &mut stream)?;
-            if v2 {
-                stream.write_all(b"0000")?;
-            }
-            Ok(result)
+            stream.get_mut().write_all(&request)?;
+            (receive(ad, reader, stream)?, v2)
         }
-        Ok(Upload::Complete(result)) => {
-            stream.write_all(b"0000")?;
-            Ok(result)
-        }
+        Ok(Upload::Complete(result)) => (result, true),
         Err(error) => {
-            let _ = stream.write_all(b"0000");
-            Err(error)
+            let _ = stream.get_mut().write_all(b"0000");
+            return Err(error);
         }
+    };
+    if open && idle.is_none() {
+        stream.get_mut().write_all(b"0000")?;
     }
+    Ok((result, idle))
 }
 
 pub(super) fn ls_refs(
@@ -616,6 +738,7 @@ pub(super) fn ls_refs(
     upload(
         conn,
         policy,
+        Next::Command,
         |ad| match ad {
             Advertisement::V2(ref cap) => {
                 let request = ls_request(cap, filter, options)?;
@@ -705,6 +828,7 @@ pub(super) fn bundle_uris(
     upload(
         conn,
         policy,
+        Next::Command,
         |ad| {
             if let Advertisement::V2(cap) = &ad
                 && cap.bundle_uri
@@ -852,6 +976,7 @@ pub(super) fn fetch(
             let ready = upload(
                 conn,
                 policy,
+                Next::Command,
                 |ad| {
                     let Advertisement::V2(cap) = &ad else {
                         return Err(Error::Protocol("server changed negotiation protocol"));
@@ -883,6 +1008,7 @@ pub(super) fn fetch(
     let boundaries = upload(
         conn,
         policy,
+        Next::Close,
         |ad| {
             if matches!(
                 discovery,
@@ -1028,6 +1154,7 @@ fn sideband_pack(
     input: &mut (impl Read + ?Sized),
     out: &mut impl Write,
 ) -> Result<(), Error> {
+    let mut out = BufWriter::with_capacity(WRITE_BEHIND, out);
     let mut total = 0;
     let mut wire_bytes = 0;
     loop {
@@ -1050,7 +1177,7 @@ fn sideband_pack(
                     _ => return Err(Error::Protocol("invalid pack sideband")),
                 }
             }
-            Packet::Flush if total != 0 => return Ok(()),
+            Packet::Flush if total != 0 => return Ok(out.flush()?),
             Packet::Flush | Packet::Delimiter | Packet::End => {
                 return Err(Error::Protocol("incomplete Git pack response"));
             }
@@ -1628,6 +1755,9 @@ fn legacy_fetch_response(
         out.write_all(&reader.buffer[..count])?;
     }
 }
+
+#[cfg(test)]
+mod dst_sessions;
 
 #[cfg(test)]
 mod tests {

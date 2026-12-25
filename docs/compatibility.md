@@ -2054,13 +2054,25 @@ advertisement. See the [Git protocol v2 specification](https://git-scm.com/docs/
 Bundle URLs require absolute HTTPS with an unambiguous authority and path.
 Credentials, redirects, query strings, fragments, and relative or traversing
 paths are refused. Bundle downloads carry no Git server credentials. The
-downloader uses up to four connections for sufficiently large objects with
-byte-range support, a known size, and a strong ETag or usable Last-Modified
-validator. Each partial response must agree on the validator and exact byte
-interval. Unsupported ranges trigger a fresh single-stream download. Bundle
-scratch space is limited to 520 MiB per operation, with a lower limit available
-through the library. Bundles use the same lazy platform TLS agent as Smart HTTPS.
+downloader shares four connections across every bundle in a list. It splits a
+sufficiently large object into byte ranges when the server supports them and
+supplies a known size and a strong ETag or usable Last-Modified validator. Each
+partial response must agree on the validator and exact byte interval.
+Unsupported ranges trigger a fresh single-stream download of that bundle.
+Bundle scratch space is limited to 520 MiB per operation, including downloads
+that are later discarded, with a lower limit available through the library.
+Bundles use the same lazy platform TLS agent as Smart HTTPS.
 See [HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110.html#name-if-range).
+
+With `bundle.heuristic=creationToken`, rgit reads the list from the highest
+token down in either mode and stops at the first bundle whose prerequisites
+are already present, as Git does. It then installs the bundles in any order
+that satisfies their prerequisites, so it can use some lists that Git
+abandons. Older bundles can start downloading before that bundle's header
+arrives. They are then abandoned and their failures ignored, so a server can
+see up to three more requests than it would from Git. A stalled response is
+abandoned when its next read returns or times out. Without the heuristic,
+`all` needs every bundle and `any` needs the first.
 
 Seeding supports advertised or explicit bundle files. Nested provider lists,
 persistent creation-token caches, and seeding shallow history are outside this
@@ -2172,6 +2184,17 @@ and POSIX quoting without local shell interpretation. Setting
 `RGIT_SSH_KNOWN_HOSTS` (default `~/.ssh/known_hosts`). The SSH runner
 contract and service selection rules are in
 [decision 0007](decisions/0007-hardened-external-execution.md).
+
+External SSH runs protocol v2 discovery, bundle lists, negotiation and the
+final fetch in one session, as Git does. A session idle for 15 seconds or more
+is closed and replaced before the next command. Every session must exit
+successfully before rgit seeds bundles, publishes refs or prints a ref listing.
+Bundle seeding ends the discovery session, and the fetch then opens another.
+Protocol v0 and v1 use a session for discovery and another for the fetch.
+In-process SSH opens another channel on the same authenticated connection, or
+reconnects if the server refuses one. Its receive window is fixed at 256 KiB by
+the SSH library, and credit is returned in halves, so one round trip carries
+128 to 256 KiB. Prefer the external client on links with high latency.
 
 HTTP, HTTPS, local transport and in-process SSH refuse ambient Git
 execution and configuration overrides. Connected commands refuse enabled `core.gitProxy`,

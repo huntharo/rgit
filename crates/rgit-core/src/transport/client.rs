@@ -107,6 +107,17 @@ impl<'a> Connection<'a> {
         }
     }
 
+    /// Close an idle session and report its status.
+    pub(super) fn close(&mut self) -> Result<(), Error> {
+        match self {
+            Self::Ssh(ssh) => {
+                ssh.disconnect();
+                ssh.idle.take().map_or(Ok(()), super::wire::Idle::finish)
+            }
+            Self::Http(_) | Self::Daemon(_) => Ok(()),
+        }
+    }
+
     pub(super) fn cancel(&self) -> &'a Cancellation {
         match self {
             Self::Http(http) => &http.options.cancellation,
@@ -388,6 +399,8 @@ fn http_config(roots: RootCerts) -> ureq::config::Config {
     let provider = rustls::crypto::ring::default_provider();
     ureq::Agent::config_builder()
         .max_redirects(0)
+        // Bundle range workers can each resume an established connection.
+        .max_idle_connections_per_host(super::bundle_uri::MAX_CONNECTIONS)
         .http_status_as_error(false)
         .proxy(None)
         .timeout_global(Some(Duration::from_secs(600)))
