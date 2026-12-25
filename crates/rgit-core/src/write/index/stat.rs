@@ -468,7 +468,9 @@ mod tests {
         let id = crate::write::hash_object(HashKind::Sha1, ObjectKind::Blob, b"same")?;
         let other = crate::write::hash_object(HashKind::Sha1, ObjectKind::Blob, b"diff")?;
         let mtime = std::fs::metadata(tmp.path().join("f"))?.modified()?;
-        let later = mtime + std::time::Duration::from_nanos(1);
+        // Windows clocks tick every 100 ns; a smaller step rounds to nothing.
+        let later = mtime + std::time::Duration::from_nanos(100);
+        assert!(later > mtime);
         let check = |index, id: &ObjectId, stat: &Stat| {
             Racy::new(index, HashKind::Sha1, Some((&wt, &repo.inner))).must_smudge(b"f", id, stat)
         };
