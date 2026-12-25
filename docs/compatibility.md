@@ -122,6 +122,23 @@ refname order and conflicts with patterns, stdin and custom sorting.
 `--shell`, `--perl`, `--python` and `--tcl` quote top-level substitutions.
 `--omit-empty` skips empty rows, including in `branch --format`.
 
+As in C Git, `%(symref)` names the end of a symbolic chain, not its first
+hop, and `%(HEAD)` marks the branch that the chain from `HEAD` ends at. The
+plain `branch` listing does the same for its `*` marker and its `->` target.
+A symbolic reference whose chain ends at a missing name or loops is left
+out of `for-each-ref`, `show-ref` and `branch` listings and of
+`branch --format` and `tag --format` (PWR-917). A plain `tag -l` still
+refuses a repository that holds one, where C Git lists the other tags.
+When `HEAD` names a branch that is itself symbolic, `status`,
+`branch --show-current` and `log` decorations still report the first hop,
+where C Git reports the end of the chain.
+
+A listing that read `packed-refs` before another process packed and pruned
+loose references reports each of them with the value the newer
+`packed-refs` holds. It never falls back to the older packed value that the
+pruned loose file had replaced (PWR-917). A reference that the newer file
+lacks was deleted, and the listing leaves it out.
+
 ## Checkout, branch and revision aliases
 
 | Invocation | Contract |
@@ -602,15 +619,12 @@ through children reachable from B and reports the last revision retaining
 each line. A single A implies B is HEAD. The starting revision must be an
 ancestor of B. This mode requires committed contents.
 
-Blame aligns raw byte lines using Myers diff, with deterministic ordering of
-merge parents. For Myers, fixed matching tail blocks are excluded from
-candidate selection and hunk compaction. Default Myers can discard a
-frequent separator surrounded by unmatched lines in a rewrite. The
-minimal algorithm keeps these candidates. Across repeated lines, blame
-merges adjacent changes and prefers to keep insertions paired with deletions.
-For unpaired changes it favors the end of the comparison or boundaries
-after blank separators, breaking ties downward. Attribution can still
-differ from C Git on other ambiguous alignments and indentation heuristics.
+Blame aligns raw byte lines with the alignment that text patches use
+(PWR-917), with deterministic ordering of merge parents. Matching 1024-byte
+tail blocks are left out of the comparison. Repeated lines beside a change go
+to the same commit as in C Git, by default and with `--minimal`. Attribution
+can still differ with the patience and histogram algorithms. Blame always
+applies the indent heuristic, also with `diff.indentHeuristic=false`.
 `-w` compares lines with all whitespace removed. `-M` moves the unexplained
 lines of a commit onto identical blocks anywhere in the parent's version
 when a block has at least the given number of alphanumeric bytes (default
@@ -1135,9 +1149,28 @@ Unmerged paths print combined conflict patches. Gitlinks render as in
 [revision diff and literal path filtering](#investigation-and-interchange-experimental). Name output can report conflicts
 as U; requesting an unsupported patch is an error before any stdout is written.
 `--no-ext-diff` and `--no-textconv` are accepted; drivers and textconv are never
-executed. Diff output need not choose the same hunks as C Git; patch tests apply
-the result with C Git and compare resulting tree IDs. Output and file contents
+executed. Output and file contents
 are buffered; there is no total-memory bound for large files or patches yet.
+
+With the default Myers algorithm and with `--minimal`, text patches mark the
+same lines as changed as Git 2.56 (PWR-917). The search order and
+tie-breaks, the lines left out of the search, the cost limits of an
+expensive comparison, the sliding of changes and the indent heuristic were
+fitted to black-box runs of C Git. `--no-indent-heuristic` and
+`diff.indentHeuristic=false` turn the heuristic off. With `-U0` and no
+function context, an identical tail is ignored in 1024-byte blocks before
+the comparison, as in Git. The cost limit grows with the file size and is
+verified up to nine million lines. `--minimal` searches exactly for 2^32
+steps and then applies the default limits. Git has no such bound.
+`--patience`, `--histogram` and `--anchored` slide changes the same way but
+can still choose other anchors than Git. The hunk ranges of
+`--function-context` and `--ignore-blank-lines` can still differ from Git
+for the same changed lines. Combined diffs, word diffs and patience merges
+use the same search and sliding without the indent heuristic, and can differ
+from Git. `log -L` applies the heuristic, but prints no heading text and can
+still select another range beside a change. `log -p` and `show` with default
+options do not use this alignment yet. Tests that do not compare patch text
+apply the result with C Git and compare resulting tree IDs.
 
 Revision diffs accept `A..B` to compare both endpoints and `A...B` to
 compare the merge base with `B`. Omitted endpoints denote `HEAD`. A
@@ -2618,7 +2651,11 @@ bytes and one record per permitted commit. A split file may identify up to
 The walk reader checks the entire encoded graph, including checksums, and
 keeps one private snapshot per layer. On Linux and macOS the reader fills an
 anonymous mapping from the anchored file. Other platforms use byte vectors.
-Both keep validated bytes stable across truncation or replacement. Memory
+Both keep validated bytes stable across truncation or replacement. When a
+graph file fails these checks, `rev-list` and `merge-base` ignore it and
+walk the object store, and `log` and the other history commands report the
+damage and stop. An empty graph file is such a failure (PWR-917). C Git
+warns and continues in every case. Memory
 includes the encoded files, octopus edges and query state. Full object
 fallbacks, graph maintenance and mixed chains requiring generation
 recomputation can use additional O(V + E) storage.
@@ -2627,6 +2664,16 @@ For a single positive revision outside the graph, `rev-list --count`
 walks commit objects until reaching covered history. It checks the tree,
 parents and timestamp at each crossing, counts shared ancestors once and
 checks that visited graph commits are present in the object store.
+
+A graph of 4,096 or more commits is counted while another thread verifies
+it. The count path first decodes the header, chunk table, base links, fanout
+and edge bounds, which make positions, parents and IDs safe to read. The
+layer checksums, duplicate commits across layers, Bloom layout and
+generation data are then checked beside the walk. No count is returned until
+every check passes. A failed check discards the walk, including any error it
+reported, and the commits are counted from the object store instead. The
+checks accept exactly the graphs the ordinary reader accepts. Smaller graphs
+are verified before the walk.
 
 Shallow boundaries and grafts disable commit-graph acceleration for
 ancestry queries, including `merge-base --is-ancestor` and `--independent`.
@@ -3408,7 +3455,8 @@ branch against checkout, reset by `checkout -B`, addition and deletion.
 `diff --check` applies `core.whitespace` (including `-c` overrides) and the
 `whitespace` attribute for each path. Supported classes are `blank-at-eol`,
 `space-before-tab`, `indent-with-non-tab`, `tab-in-indent`, `blank-at-eof`,
-`trailing-space`, `cr-at-eol` and `tabwidth=<n>`. A set attribute enables
+`trailing-space`, `cr-at-eol` and `tabwidth=<n>`. A width outside 1 to 63 is
+ignored. C Git warns about it, and rgit does so for `diff`. A set attribute enables
 every class except `tab-in-indent` and `cr-at-eol`. An unset attribute
 disables them. A string attribute starts from the defaults. Leftover conflict
 markers are always reported. Combining `tab-in-indent` with
@@ -3800,17 +3848,70 @@ Porcelain diff detects renames by default. `diff.renames`, `--no-renames`,
 `--break-rewrites[=<n>[/<m>]]` (`-B`). Similarity candidate work is bounded,
 so ambiguous or low-overlap pairs can differ from C Git.
 
+Sources that tie on similarity for one destination pair as C Git's candidate
+slots decide (PWR-917). Git keeps four candidates for each destination. It
+offers every source in path order, whatever its type or size, and a source
+takes the worst slot only when its score, or at an equal score a shared
+basename, is strictly better. Equal candidates pair in slot order, and equal
+scores across destinations pair in destination order. Scores rank on Git's
+60000-point scale, so two sources that print one percentage can still rank
+apart, and a source whose size alone rules out the threshold scores zero.
+rgit replays the slots only for a destination offered more than four sources
+whose candidates rank alike or share a blob. It never replays over more than
+1024 sources, and stops once one detection has spent 2^20 chunk lookups on
+replays. Past either cap, equal candidates keep path order. With `-C`,
+modified, unchanged and exactly renamed sources hold slots too, and a replay
+reads them within the same caps. Without a tie, a source that only a copy
+could use does not displace a rename candidate as it can in C Git.
+`-C --find-copies-harder` can still credit another of several identical
+sources, or label the pair a copy where Git labels it a rename: 42 of 300
+seeded tree pairs differ from Git 2.56.1 this way.
+`status`, `merge`, `diff --no-index` and the rename step of `log --follow`
+keep path order for ties.
+
 For patch output, `diff` refuses `diff.external` and `GIT_EXTERNAL_DIFF`
 before running any external command. Use `--no-ext-diff` to request the built-in
 renderer. Quiet and name-only comparisons stay internal.
 
-In a working repository, ordinary two-sided patches use the path's `diff`
-attribute to select repository-local `diff.<driver>.funcname` (basic) or
-`diff.<driver>.xfuncname` (extended) expressions. The last setting wins.
-The bounded grep engine selects the matched text and honors leading
-exclusion expressions. Capture-group extraction and built-in language
-patterns are outside this surface. `--ignore-cr-at-eol` ignores one CR before
-LF and preserves other whitespace and unterminated lines.
+Ordinary two-sided patches use the path's `diff` attribute to choose the
+text after each hunk's `@@` range. Repository-local `diff.<driver>.funcname`
+(basic) or `diff.<driver>.xfuncname` (extended) expressions come first. The
+last setting wins. The bounded grep engine selects the matched text and
+honors leading exclusion expressions. Capture-group extraction is outside
+this surface.
+
+Without such a setting, every built-in driver name that gitattributes(5)
+lists selects the same lines and text as Git 2.56 (PWR-917): `ada`, `bash`,
+`bibtex`, `cpp`, `csharp`, `css`, `dts`, `elixir`, `fortran`, `fountain`,
+`golang`, `html`, `java`, `kotlin`, `markdown`, `matlab`, `objc`, `pascal`,
+`perl`, `php`, `python`, `ruby`, `rust`, `scheme`, `swift` and `tex`. Their
+rules are hand-written matchers derived from black-box probes, which
+`crates/rgit-core/src/diff_options/funcname_corpus/` records. Driver names
+are case-sensitive. Any other name uses the default rule (a line that
+starts with a letter, `_` or `$`). Git 2.54 has other `scheme` rules and no
+`swift` driver, so its headings differ for those two names.
+
+The rules match bytes, as C Git's do in the C locale. In a UTF-8 locale C
+Git selects no line that holds malformed UTF-8, and rgit still does. As in
+C Git, the heading is cut to 80 bytes, loses trailing blanks and ends before
+the first malformed UTF-8 sequence.
+
+As in C Git, heading attributes come from the worktree's `.gitattributes`
+files, tracked or not, and from `info/attributes`. A comparison that reads
+the index (`diff`, `diff --cached`, `diff <commit>`) also uses an index
+`.gitattributes` entry whose worktree file is missing. A comparison of two
+trees does not. A bare repository reads only `info/attributes`, and a
+`.gitattributes` file that exists only in a compared commit never applies.
+An attribute file that cannot be read (a symbolic link, a directory, an
+oversized or unreadable file) holds no rules for headings. C Git also warns
+about some of these. `core.attributesFile` in any configuration, drivers defined outside the
+repository's configuration, `attr.tree` and `GIT_ATTR_SOURCE` are not
+consulted, and `--attr-source` is refused. Only `diff` applies drivers:
+`diff-tree -p` uses the default rule, and `show`, `log -p` and
+`format-patch` print no heading text.
+
+`--ignore-cr-at-eol` ignores one CR before LF and preserves other
+whitespace and unterminated lines.
 
 `diff` selects line alignment with `--diff-algorithm` (`myers`,
 `minimal`, `patience`, or `histogram`), the aliases `--minimal`,
@@ -3898,8 +3999,25 @@ default, including automatic sizing from packed object counts. The indent
 heuristic is on by default. Use `--no-indent-heuristic` to disable scoring.
 Ambiguous blocks can still align differently. `--stat` accepts width,
 name width and count limits. `--ws-error-highlight` selects old, new
-and context lines for trailing whitespace coloring. Standalone comparisons
+and context lines for whitespace error coloring. Standalone comparisons
 support `-R` and `--stat -p`.
+
+On the selected lines, colored `diff` output marks the errors that
+`core.whitespace` enables and leaves the tabs of an indent uncolored, byte
+for byte as Git 2.56 (PWR-917). The `whitespace` attribute does not change
+the coloring yet, and new blank lines at the end of a file are not marked.
+`log -p` and `show` color whole lines. Colored output prints every extended
+header line in bold, and colors the `--stat` graph and the sizes of a
+binary change, also in `log` and `show`.
+
+`--binary` prints full object IDs only on the index line of a binary patch;
+text patches keep the abbreviated IDs unless `--full-index` is given.
+`-p --raw` prints the raw rows, a blank line and then the patch.
+`--name-only` and `--name-status` refuse `-p` and `--stat`, and
+`--patch-with-raw`, `--patch-with-stat` and `--compact-summary` are refused,
+where C Git accepts them. `--word-diff` splits on whitespace for every path;
+C Git uses a built-in driver's word pattern where a `diff` attribute selects
+one, so word diffs of such files differ.
 
 `diff-tree`, `diff-index` and `diff-files` support patch output and raw
 ID abbreviation. Read-only tree listings preserve duplicate file entries

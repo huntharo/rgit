@@ -136,11 +136,29 @@ fn broken_graph_files_fall_back() -> Result {
             let expected = git(root, &["rev-list", "HEAD"])?.stdout;
             let mut bad = fs::read(&path)?;
             *bad.last_mut().ok_or("empty graph")? ^= 1;
-            for bytes in [bad.as_slice(), &bad[..13]] {
+            // An empty file is one more truncation, not an I/O failure.
+            for bytes in [bad.as_slice(), &bad[..13], &[]] {
                 overwrite(&path, bytes)?;
                 let out = rgit(root, &["rev-list", "HEAD"])?;
                 assert!(out.status.success(), "{out:?}");
                 assert_eq!(out.stdout, expected);
+                for args in [
+                    &["rev-list", "--count", "HEAD"][..],
+                    &["merge-base", "HEAD", "HEAD~1"],
+                ] {
+                    let theirs = git_command(root).args(args).output()?;
+                    let ours = rgit(root, args)?;
+                    assert_eq!(
+                        ours.status.code(),
+                        theirs.status.code(),
+                        "{args:?}: {ours:?}"
+                    );
+                    assert_eq!(ours.stdout, theirs.stdout, "{args:?}");
+                }
+                // `log` reports graph damage and prints nothing.
+                let out = rgit(root, &["log", "--oneline", "-n", "3"])?;
+                assert_eq!(out.status.code(), Some(128), "{out:?}");
+                assert!(out.stdout.is_empty() && !out.stderr.is_empty(), "{out:?}");
             }
             fs::remove_file(path)?;
             assert_eq!(rgit(root, &["rev-list", "HEAD"])?.stdout, expected);
@@ -248,6 +266,132 @@ fn graph_cannot_hide_a_missing_parent() -> Result {
             &["-c", "core.commitGraph=false", "rev-list", "HEAD"],
         ] {
             let out = rgit(root, args)?;
+            assert_eq!(out.status.code(), Some(128), "{out:?}");
+            assert!(out.stdout.is_empty());
+        }
+    }
+    Ok(())
+}
+
+/// Extend `main` with a linear run of empty commits.
+fn grow(root: &Path, from: usize, count: usize) -> Result {
+    use std::{io::Write, process::Stdio};
+    let mut child = git_command(root)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    {
+        let mut pipe =
+            std::io::BufWriter::new(child.stdin.take().ok_or("missing fast-import stdin")?);
+        for i in from..from + count {
+            let label = format!("c{i}");
+            writeln!(
+                pipe,
+                "commit refs/heads/main\ncommitter Test <test@example.invalid> {} +0000\ndata {}\n{label}",
+                1_767_300_000 + i * 60,
+                label.len()
+            )?;
+            if i == from {
+                writeln!(pipe, "from refs/heads/main^0")?;
+            }
+            writeln!(pipe)?;
+        }
+        pipe.flush()?;
+    }
+    assert!(child.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn concurrent_count_verification_gates_the_answer() -> Result {
+    // A graph this large is counted while another thread verifies its
+    // checksums and generations. The count must wait for that verdict.
+    for hash in ["sha1", "sha256"] {
+        for split in [false, true] {
+            let dir = fixture(hash)?;
+            let root = dir.path();
+            git(root, &["config", "gc.auto", "0"])?;
+            grow(root, 0, 4200)?;
+            let info = root.join(".git/objects/info");
+            if split {
+                git(
+                    root,
+                    &["commit-graph", "write", "--reachable", "--split=no-merge"],
+                )?;
+            }
+            grow(root, 4200, 300)?;
+            let path = if split {
+                git(
+                    root,
+                    &["commit-graph", "write", "--reachable", "--split=no-merge"],
+                )?;
+                let chain = fs::read_to_string(info.join("commit-graphs/commit-graph-chain"))?;
+                assert_eq!(chain.lines().count(), 2);
+                info.join(format!(
+                    "commit-graphs/graph-{}.graph",
+                    chain.lines().next().ok_or("base")?
+                ))
+            } else {
+                git(root, &["commit-graph", "write", "--reachable"])?;
+                info.join("commit-graph")
+            };
+            git(root, &["commit-graph", "verify"])?;
+            let count = ["rev-list", "--count", "HEAD"];
+            let expected = git(
+                root,
+                &[&["-c", "core.commitGraph=false"][..], &count].concat(),
+            )?;
+            assert_eq!(expected.stdout, b"4501\n");
+            same(root, &count)?;
+
+            let original = fs::read(&path)?;
+            let width = if hash == "sha1" { 20 } else { 32 };
+            let ids = chunk(&original, b"OIDL")?;
+            let data = chunk(&original, b"CDAT")?;
+            let row = |name: &str| -> Result<usize> {
+                let hex = git(root, &["rev-parse", name])?.stdout;
+                let id = rgit_core::ObjectId::from_hex(hex.trim_ascii())?;
+                Ok(original[ids..data]
+                    .chunks_exact(width)
+                    .position(|bytes| bytes == id.as_slice())
+                    .ok_or("row")?)
+            };
+            // Point an interior commit of the base layer at the root. An
+            // unverified walk would stop 3,499 commits short.
+            let at = data + row("HEAD~1000")? * (width + 16) + width;
+            let mut bad = original.clone();
+            bad[at..at + 4].copy_from_slice(&(row("HEAD~4500")? as u32).to_be_bytes());
+            overwrite(&path, &bad)?;
+            let out = rgit(root, &count)?;
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(out.stdout, expected.stdout, "stale checksum, split={split}");
+            if !split {
+                // With a matching checksum, only generation validation can
+                // reject the edge.
+                let end = bad.len() - width;
+                let digest = if width == 20 {
+                    sha::sha1(&bad[..end]).to_vec()
+                } else {
+                    sha::sha256(&bad[..end]).to_vec()
+                };
+                bad[end..].copy_from_slice(&digest);
+                overwrite(&path, &bad)?;
+                let out = rgit(root, &count)?;
+                assert!(out.status.success(), "{out:?}");
+                assert_eq!(out.stdout, expected.stdout, "generation mismatch");
+            }
+            overwrite(&path, &original)?;
+            same(root, &count)?;
+
+            // The fixture's root commit is still loose. A valid graph must
+            // not count past its missing object.
+            let id = String::from_utf8(git(root, &["rev-parse", "HEAD~4500"])?.stdout)?;
+            fs::remove_file(
+                root.join(".git/objects")
+                    .join(&id[..2])
+                    .join(&id.trim()[2..]),
+            )?;
+            let out = rgit(root, &count)?;
             assert_eq!(out.status.code(), Some(128), "{out:?}");
             assert!(out.stdout.is_empty());
         }

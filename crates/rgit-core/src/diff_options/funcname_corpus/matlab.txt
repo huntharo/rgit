@@ -1,0 +1,150 @@
+function f	function f
+function [a, b] = f(x)	function [a, b] = f(x)
+    function obj = f(x)	function obj = f(x)
+classdef Foo < handle	classdef Foo < handle
+%% Section	%% Section
+%%% x	%%% x
+%%%% x
+## x	## x
+### x
+ %% x
+%%x
+%%
+%%\s	%%
+functions f
+function
+\x0bfunction f	function f
+function\x0bf	function\x0bf
+methods
+end
+\t(/*\s
+\r %%%
+\x0b,\x0c
+\t}\s
+\\=classdef\s
+ ,`
+!]
+  \x0bclassdef\s	classdef
+endf//
+%%f#\r/,
+\t\r\xc3\xa9\x0b][\r
+ -->
+^
+[function\x0cf)f%%%,
+endfoo%%\x0c \x0b
+%%\x0cend	%%\x0cend
+#
+  (
+\t,\x0c#
+\r####
+==function\r
+\t%%%%%%\r
+\x0c\xc3\xa9classdef methods.] )
+) end##^\rf9
+\x0c%%,#[)%\s
+)xf
+\t\t
+##"::
+>x##fx
+fxf
+= [;classdefmethods\r\r
+endclassdef=;,\t9%%%
+\t##function%%
+(xfoo[
+classdef end#classdef#%	classdef end#classdef#%
+  #f
+=%#
+::`f %%{
+\r,function \x0c \x0b#\x0c
+&: %]function\s
+,[)\s
+end \x0b
+#9methods=
+\xe9\x0c\r=[^
+ \t]
+x,\r
+ f\\##:%%*/function\x0c{
+)\x0b
+classdef)function classdef >\x0c,end
+[/)
+  [%%%\x0c
+\t[\x0b
+x\x0b
+ \t.
+\t
+xf ##\x0b%}#
+\xc3\xa9x{
+[
+%%%::
+classdef<
+  )function\t
+classdef
+  \txfunction[x###\s\s
+#%%function\t
+)%!\t
+##{ x
+(%
+function !	function !
+function\x0bAf	function\x0bAf
+\x0bfunctio f
+functin\x0bf
+%-x
+%-%%<x
+    fu\tnction obj = f(x)
+funct9on
+%%\rSetion	%%\rSetion
+%=% x
+functions{ f
+met ods
+fun,tion f
+function [a, b] =) f(x)	function [a, b] =) f(x)
+functxon f
+functionf
+@nction
+methAds
+'%%\s
+functio n [a, b] = f(x)
+)func)ion f
+fuction\x0bf
+functi\tn f
+functi:on f
+%%%% ;
+\x0bfunAction f
+methxods
+%%%%'x
+x
+metho*ds
+fxunction f
+func\ttion; [a, b] = f(x)
+mthods
+%
+functio [a, b] = f(x)
+ethod.s
+\rfunction f	function f
+fucion f
+function< f
+%#%
+funct@ion
+A# x
+\x0bfunctixon f
+func\tion{\x0bf
+cla-def Foo < handle
+%%:
+ed
+%%%& x
+.\s
+<methds
+%% Se=ction	%% Se=ction
+%%%%x
+func"ion f
+funct!ions f
+functi'o(
+functi,on\s
+functon
+metods
+%% Sectin	%% Sectin
+fuc#tion\x0bf
+fu#nctions f
+%/%:\s
+%% {	%% {
+ %% _

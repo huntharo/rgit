@@ -664,6 +664,9 @@ impl Repository {
         let mut dirty = BTreeMap::new();
         let mut probe = None;
         let mut tree_objects = None;
+        // Index rows that stand in for `.gitattributes` files missing from
+        // the worktree. Git consults them only when it reads the index.
+        let mut indexed_attributes = Vec::new();
         if matches!(source, Trees(..) | TreesById(..)) {
             let mut walk = crate::history_filter::TreeChanges::new(self)?;
             let (left, right) = match source {
@@ -725,6 +728,18 @@ impl Repository {
                 Ok((Vec::new(), Some((objects, root))))
             })?;
             let (entries, baseline) = baseline?;
+            if style == HistoryDiff::Patch {
+                indexed_attributes.extend(
+                    (0..view.len())
+                        .filter(|&pos| {
+                            view.path(pos)
+                                .strip_suffix(b".gitattributes")
+                                .is_some_and(|dir| dir.is_empty() || dir.ends_with(b"/"))
+                        })
+                        .filter_map(|pos| view.get(pos))
+                        .map(EntryRef::to_index_entry),
+                );
+            }
             if matches!(source, IndexToWorktree | TreeToWorktree(_)) {
                 old = entries;
                 let anchor = self.worktree_anchor()?;
@@ -1075,7 +1090,7 @@ impl Repository {
                 None
             };
         let mut headings = if style == HistoryDiff::Patch {
-            Headings::new(self, request.content.textconv_drivers)?
+            Headings::new(self, request.content.textconv_drivers, indexed_attributes)
         } else {
             Headings::default()
         };
@@ -1667,7 +1682,18 @@ pub(crate) fn classify_similarity(
     if additions.is_empty() {
         return Ok(());
     }
-    let pairs = rename::detect_diff(&sources, &additions, threshold, |entry| {
+    let eligible: Vec<_> = if copies.is_none() {
+        Vec::new()
+    } else if options.copies_harder {
+        before.values().copied().collect()
+    } else {
+        changes
+            .iter()
+            .filter_map(|row| before.get(row.path.as_slice()).copied())
+            .collect()
+    };
+    let copy_sources = copies.map(|_| eligible.as_slice());
+    let pairs = rename::detect_diff(&sources, &additions, threshold, copy_sources, |entry| {
         read(
             entry,
             before
@@ -1677,14 +1703,6 @@ pub(crate) fn classify_similarity(
     })?;
     let used: BTreeSet<_> = pairs.values().map(|pair| pair.from.as_slice()).collect();
     let copied = if let Some(threshold) = copies {
-        let eligible: Vec<_> = if options.copies_harder {
-            before.values().copied().collect()
-        } else {
-            changes
-                .iter()
-                .filter_map(|row| before.get(row.path.as_slice()).copied())
-                .collect()
-        };
         let unpaired: Vec<_> = additions
             .into_iter()
             .filter(|entry| !pairs.contains_key(&entry.path))
@@ -3450,26 +3468,38 @@ fn render_pair(
     if old_id == new_id && !dirty_gitlink {
         return Ok(());
     }
+    let old_data = old.map_or(&[][..], |version| version.data.as_slice());
+    let new_data = new.map_or(&[][..], |version| version.data.as_slice());
+    let binary = match text {
+        PatchText::Default(Some(binary)) => binary,
+        PatchText::Aligned(..) => false,
+        PatchText::Default(None) | PatchText::Traced(_) => options.is_binary(old_data, new_data),
+    };
     if old_id != new_id {
-        if let Some(ids) = abbreviations {
-            writeln_index(
+        // A binary patch names its blobs in full so that it can be applied.
+        let full = binary && options.binary;
+        match abbreviations {
+            Some(ids) if !full => writeln_index(
                 output,
                 &ids.diff_id(old_id)?,
                 &ids.diff_id(new_id)?,
                 old,
                 new,
-            )?;
-        } else {
-            let (old_id, new_id) = (old_id.to_string(), new_id.to_string());
-            let len = options
-                .abbreviation
-                .unwrap_or(old_id.len())
-                .clamp(4, old_id.len());
-            writeln_index(output, &old_id[..len], &new_id[..len], old, new)?;
+            )?,
+            _ => {
+                let (old_id, new_id) = (old_id.to_string(), new_id.to_string());
+                let len = if full {
+                    old_id.len()
+                } else {
+                    options
+                        .abbreviation
+                        .unwrap_or(old_id.len())
+                        .clamp(4, old_id.len())
+                };
+                writeln_index(output, &old_id[..len], &new_id[..len], old, new)?;
+            }
         }
     }
-    let old_data = old.map_or(&[][..], |version| version.data.as_slice());
-    let new_data = new.map_or(&[][..], |version| version.data.as_slice());
     if old_data == new_data || matches!(text, PatchText::Aligned(changes, _) if changes.is_empty())
     {
         return Ok(());
@@ -3483,11 +3513,6 @@ fn render_pair(
         b.as_slice()
     } else {
         b"/dev/null"
-    };
-    let binary = match text {
-        PatchText::Default(Some(binary)) => binary,
-        PatchText::Aligned(..) => false,
-        PatchText::Default(None) | PatchText::Traced(_) => options.is_binary(old_data, new_data),
     };
     if binary {
         if options.binary {

@@ -250,22 +250,35 @@ class Run:
             git(first, "--git-dir=.git", "config", "core.bare", "false")
             git(first, "config", "--remove-section", "remote.origin")
             git(first, "checkout", "-q", "--detach", base)
-            if mirror == "local" and sys.platform == "darwin":
-                # The second checkout can also share APFS extents, never inodes.
-                commands.check_output(
-                    ["cp", "-cR", str(first) + "/.", second], env=ENV, stderr=subprocess.PIPE
-                )
-            else:
-                shutil.copytree(first, second, symlinks=True, dirs_exist_ok=True)
-            for p in self.work:
-                if rev(p) != base or git(p, "status", "--porcelain"):
-                    raise Halt("dirty or incorrect window seed")
-            self.report["seed"] = dict(
+            # Read the seed facts before the copies exist. A probe that ran in
+            # one tool's copy alone would warm only that tool's page cache.
+            seed = dict(
                 mirror=mirror,
                 base=base,
                 refs=len(git(first, "for-each-ref").splitlines()),
                 packs=len(list((first / ".git/objects/pack").glob("*.pack"))),
             )
+            if mirror == "local" and sys.platform == "darwin":
+                # An APFS clone shares extents, never inodes or cached pages.
+                # The checkout and the probe above warmed the seed, so both
+                # tools get a clone of it and start equally cold.
+                origin = self.root / "seed"
+                first.rename(origin)
+                for p in self.work:
+                    p.mkdir(exist_ok=True)
+                    commands.check_output(
+                        ["cp", "-cR", str(origin) + "/.", p], env=ENV, stderr=subprocess.PIPE
+                    )
+                shutil.rmtree(origin)
+                seed["copies"] = "clone"
+            else:
+                # A byte copy reads the seed and writes the copy, caching both.
+                shutil.copytree(first, second, symlinks=True, dirs_exist_ok=True)
+                seed["copies"] = "bytes"
+            for p in self.work:
+                if rev(p) != base or git(p, "status", "--porcelain"):
+                    raise Halt("dirty or incorrect window seed")
+            self.report["seed"] = seed
         else:
             self.pair("init", "-q", "-b", "replay")
         for p in self.work:

@@ -1,3 +1,5 @@
 # Preserve the generated notice bytes on checkouts with core.autocrlf.
 licenses/about.hbs text eol=lf
 THIRD_PARTY_LICENSES text eol=lf whitespace=-blank-at-eol,-blank-at-eof
+# Probe rows are split on LF and tab. Keep them byte-stable everywhere.
+crates/rgit-core/src/diff_options/funcname_corpus/*.txt text eol=lf

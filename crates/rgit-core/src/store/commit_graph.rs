@@ -323,6 +323,34 @@ impl Graph {
         })
     }
 
+    /// Split off the trailer and compare it with the name a chain gives the
+    /// layer, without hashing the body.
+    fn split_checksum(
+        hash: HashKind,
+        raw: &[u8],
+        expected: Option<Oid>,
+    ) -> Result<(&[u8], Oid), Error> {
+        let end = raw
+            .len()
+            .checked_sub(hash.byte_len())
+            .ok_or(Error::Malformed("truncated commit-graph"))?;
+        let (body, trailer) = raw.split_at(end);
+        let checksum = Oid::from_bytes(hash, trailer)?;
+        if expected.is_some_and(|id| id != checksum) {
+            return Err(Error::Checksum("commit-graph chain layer"));
+        }
+        Ok((body, checksum))
+    }
+
+    fn verify_checksum(hash: HashKind, body: &[u8], checksum: Oid) -> Result<(), Error> {
+        let mut digest = loose::Checksum::new(hash);
+        digest.update(body);
+        if digest.finish()? != checksum {
+            return Err(Error::Checksum("commit-graph"));
+        }
+        Ok(())
+    }
+
     fn with_checksum<'a, T>(
         hash: HashKind,
         raw: &'a [u8],
@@ -337,11 +365,7 @@ impl Graph {
         let (body, trailer) = raw.split_at(end);
         let checksum = Oid::from_bytes(hash, trailer)?;
         let verify = || {
-            let mut digest = loose::Checksum::new(hash);
-            digest.update(body);
-            if digest.finish()? != checksum {
-                return Err(Error::Checksum("commit-graph"));
-            }
+            Self::verify_checksum(hash, body, checksum)?;
             if expected.is_some_and(|id| id != checksum) {
                 return Err(Error::Checksum("commit-graph chain layer"));
             }
@@ -1165,6 +1189,175 @@ mod tests {
                 assert_eq!(VERIFIED_IN_FILE_ORDER.get(), n);
             }
         }
+        Ok(())
+    }
+
+    /// Everything `load_deferred` postpones, `verify_deferred` must decide.
+    /// Together they accept exactly the files `load` accepts and expose the
+    /// same rows. Sweep bit flips and truncations over every layer of a
+    /// single file and of a chain, with a stale trailer and a recomputed one.
+    #[test]
+    fn deferred_verification_agrees_with_eager_loading_under_faults()
+    -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Debug, PartialEq)]
+        enum Verdict {
+            Absent,
+            Accepted(Vec<(Oid, Vec<u32>, i64)>),
+            Refused,
+            Failed(String),
+        }
+        fn judge(loaded: Result<Option<WalkGraph>, Error>, deferred: bool) -> Verdict {
+            let checked = loaded.and_then(|graph| match graph {
+                Some(graph) if deferred => graph.verify_deferred().map(|()| Some(graph)),
+                other => Ok(other),
+            });
+            match checked {
+                Ok(None) => Verdict::Absent,
+                Ok(Some(graph)) => Verdict::Accepted(
+                    (0..graph.len() as u32)
+                        .map(|pos| (graph.id(pos), graph.parents(pos).to_vec(), graph.time(pos)))
+                        .collect(),
+                ),
+                // Each of these selects the object walk in every caller.
+                Err(Error::Malformed(_) | Error::GenerationMismatch(_) | Error::Checksum(_)) => {
+                    Verdict::Refused
+                }
+                Err(error) => Verdict::Failed(error.to_string()),
+            }
+        }
+        let mut refused = 0;
+        let mut accepted = 0;
+        for (hash, stride) in [(HashKind::Sha1, 1), (HashKind::Sha256, 5)] {
+            let width = hash.byte_len();
+            let tree = oid(hash, 250)?;
+            let commit = |n: u8, parents: &[u8], time: u64| -> Result<Commit, Error> {
+                Ok(Commit {
+                    id: oid(hash, n)?,
+                    tree,
+                    parents: parents
+                        .iter()
+                        .map(|&parent| oid(hash, parent))
+                        .collect::<Result<_, _>>()?,
+                    time,
+                })
+            };
+            // Skewed dates, a merge and two octopus merges across the split.
+            let commits = [
+                commit(1, &[], 10)?,
+                commit(2, &[1], 20)?,
+                commit(3, &[1], 5)?,
+                commit(4, &[2, 3], 30)?,
+                commit(5, &[2, 3, 4], 30)?,
+                commit(6, &[5], 40)?,
+                commit(7, &[5, 6, 1], 41)?,
+                commit(8, &[7], 7)?,
+            ];
+            for split in [None, Some(5)] {
+                let dir = tempfile::tempdir()?;
+                let objects = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
+                let file = |relative: &[u8]| -> Result<std::path::PathBuf, Error> {
+                    let relative =
+                        std::str::from_utf8(relative).map_err(|_| Error::Malformed("test path"))?;
+                    Ok(dir.path().join(relative))
+                };
+                let name = |raw: &[u8]| -> Result<Oid, Error> {
+                    Ok(Oid::from_bytes(hash, &raw[raw.len() - width..])?)
+                };
+                std::fs::create_dir_all(file(CHAIN_DIR)?)?;
+                let mut layers = Vec::new();
+                if let Some(split) = split {
+                    let base =
+                        Graph::default().encode_layer(hash, &commits[..split], true, None)?;
+                    let top = decode_single(hash, &base)?.encode_layer(
+                        hash,
+                        &commits[split..],
+                        true,
+                        None,
+                    )?;
+                    for raw in [base, top] {
+                        layers.push((file(&layer_path(name(&raw)?))?, raw));
+                    }
+                } else {
+                    let raw = Graph::default().encode_layer(hash, &commits, true, None)?;
+                    layers.push((file(GRAPH)?, raw));
+                }
+                let chain = file(CHAIN)?;
+                let publish = |names: &[Oid]| -> std::io::Result<()> {
+                    if split.is_none() {
+                        return Ok(());
+                    }
+                    let text: String = names
+                        .iter()
+                        .map(|&id| format!("{}\n", crate::ObjectId::from(id)))
+                        .collect();
+                    std::fs::write(&chain, text)
+                };
+                let names = layers
+                    .iter()
+                    .map(|(_, raw)| name(raw))
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (path, raw) in &layers {
+                    std::fs::write(path, raw)?;
+                }
+                publish(&names)?;
+                let compare = |label: &str| -> (Verdict, bool) {
+                    let eager = judge(WalkGraph::load(&objects, hash), false);
+                    let deferred = judge(WalkGraph::load_deferred(&objects, hash), true);
+                    assert_eq!(eager, deferred, "{hash:?} split={split:?} {label}");
+                    let ok = matches!(eager, Verdict::Accepted(_));
+                    (eager, ok)
+                };
+                let (intact, ok) = compare("intact");
+                assert!(ok, "{intact:?}");
+                for (nth, (path, raw)) in layers.iter().enumerate() {
+                    for at in (0..raw.len() - width).step_by(stride) {
+                        let mut bad = raw.clone();
+                        bad[at] ^= 1 << (at % 8);
+                        // A stale trailer is refused without looking further.
+                        if at % 7 == 0 {
+                            std::fs::write(path, &bad)?;
+                            let (verdict, _) = compare(&format!("stale layer={nth} at={at}"));
+                            assert_eq!(verdict, Verdict::Refused, "stale layer={nth} at={at}");
+                        }
+                        // A recomputed one leaves the decision to the decoders.
+                        let end = bad.len() - width;
+                        let trailer = loose::checksum(hash, &bad[..end])?;
+                        bad[end..].copy_from_slice(trailer.as_bytes());
+                        let renamed = if split.is_some() {
+                            std::fs::remove_file(path)?;
+                            file(&layer_path(trailer))?
+                        } else {
+                            path.clone()
+                        };
+                        std::fs::write(&renamed, &bad)?;
+                        let mut listed = names.clone();
+                        listed[nth] = trailer;
+                        publish(&listed)?;
+                        let (verdict, ok) = compare(&format!("repaired layer={nth} at={at}"));
+                        if ok {
+                            accepted += 1;
+                        } else {
+                            refused += 1;
+                            assert_ne!(verdict, Verdict::Absent);
+                        }
+                        std::fs::remove_file(&renamed)?;
+                        std::fs::write(path, raw)?;
+                        publish(&names)?;
+                    }
+                    // An empty file is refused like any other truncation.
+                    for cut in (0..raw.len()).step_by(stride * 3).chain([raw.len() - 1]) {
+                        std::fs::write(path, &raw[..cut])?;
+                        let (verdict, _) = compare(&format!("cut layer={nth} at={cut}"));
+                        assert_eq!(verdict, Verdict::Refused, "cut layer={nth} at={cut}");
+                    }
+                    std::fs::write(path, raw)?;
+                }
+                assert_eq!(compare("restored").0, intact);
+            }
+        }
+        // The sweep reached both outcomes: damage the decoders refuse and
+        // damage only a trusted trailer can vouch for.
+        assert!(refused > 100 && accepted > 100, "{refused} {accepted}");
         Ok(())
     }
 

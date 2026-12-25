@@ -1,0 +1,148 @@
+@article{x,	@article{x
+@article{x	@article{x
+@article{ x y	@article{ x
+@article {x,	@article {x
+@a	@a
+@1
+  @book{key2020,	@book{key2020
+title = {A @b c}	@b c
+@article{{	@article{
+@article\\\\x{y	@article
+@article{x~y	@article{x
+@a b c	@a b
+@a{b}{c}	@a{b
+@@a	@a
+x@y.z	@y.z
+  @book(	@book(
+^\x0c
+@book=	@book=
+ @article)_	@article)_
+  '@}'
+*:
+foo:\x0b=@book\s	@book
+\t
+=\\
+:"~~
+@article->]=:{	@article->]=:
+key \r
+_
+x,@)
+](1{@a?)x	@a?)x
+ \t"\rtitle)x
+')title1@book@	@book
+ @
++\r
+.@article	@article
+%~~=\s
+ \t@article.@a\r	@article.
+%title\s
+,|
+@articlex=(	@articlex=(
+ =>
+#{/
+'~')\r
+:,.\x0b,
+_@\r@book-"	@book-
+key%key\\
+,
+ \t\r%titlex\r" \r
+})`}.
+`-
+====}=>*~@a.	@a.
+x\t
+*title)@book}\r {	@book
+%_-%
+1
+(@a]-"});	@a]-
+@article,	@article
+1@book1~,#\\@article	@book1
+<:'
+\\:}%
+\r^ \r
+\x0b@article	@article
+#
+\t~"-(
+key:;+,)\t_q
+\t:]*=x
+\r<
+}"{title}.
+\t\\
+'1@^title
+, @)
+@a{"-@a\\_^	@a{
+\x0b==(~
+@atitle\\\t #	@atitle
+@book\x0b@a!title@book\r@book	@book\x0b
+\t/*_@book\\ {	@book
+1:  {
+@article	@article
+-+(@book \r	@book
+'*/@\x0b\x0b'_*/
+-@book}'\x0b%	@book
+\\{
+'1[@
+.}:-
+@a{b}{c"}	@a{b
+@articl={ x y	@articl=
+@article{<,	@article{<
+@aricle{ x\s	@aricle{ x
+@a{{}{c\t}	@a{
+@
+@article{ x	@article{ x
+\r@@a	@a
+titl! = {A @b c}	@b c
+@ar,ticle{x,	@ar
+@artic e{x,	@artic e
+ttle = {A @b c}	@b c
+@&a
+  @bo@ok{key2020,	@bo
+a b c
+@article{	@article{
+@artile {x,	@artile {x
+  @book{key200$	@book{key200$
+@ @a	@a
+@art!icle{x,	@art!icle
+xx@[.z
+article{{
+  @boo'k{key2020,	@boo
+9@a	@a
+@{rticle{ x y
+A@article{'~y	@article{
+@arti"cle{x,	@arti
+@a{b{c}	@a{b
+@a .b c	@a .b
+@@/article{x,
+:article{{
+@aricle{x	@aricle{x
+@, b c
+@a\ricle{ x y	@a\ricle
+@article{~y	@article{
+,x@y.z	@y.z
+:a\r b c
+@rticle{x,	@rticle{x
+@artixAle{x,	@artixAle{x
+@article {@x,	@article {
+@articl/${x	@articl/$
+@a&b c	@a&b
+title = x{A @bc}	@bc
+@art:clex~y	@art:clex
+\t-@a	@a
+x@y,.z	@y
+@ab}$c}	@ab
+@#
+@ab}{c*}	@ab
+@axrticle{x~y	@axrticle{x
+a bc
+@aticle{x	@aticle{x
+  @book{key202,	@book{key202
+@@\ty.z
+@aticle'{x,	@aticle
+@a&ticl{x	@a&ticl
+ @;
+@ $ c
+@aAticle{x	@aAticle{x
+@artic-le{{	@artic-le
+@ar/icle {x,	@ar/icle
+@a b\s	@a b
+@art[icle{{	@art[icle
+@(

@@ -310,6 +310,10 @@ class Replay(unittest.TestCase):
             self.assertEqual(row["git_oracle"]["exit_code"], 0)
         if os.name == "posix":
             self.assertEqual(result["seed"]["mirror"], "local")
+            # Both tools must start from an equally cold copy on APFS.
+            self.assertEqual(
+                result["seed"]["copies"], "clone" if sys.platform == "darwin" else "bytes"
+            )
         self.assertEqual(before, self.snapshot())
 
     def test_window(self):

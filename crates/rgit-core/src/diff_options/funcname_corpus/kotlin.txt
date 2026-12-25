@@ -1,0 +1,158 @@
+fun foo() {	fun foo() {
+class Foo	class Foo
+interface Foo	interface Foo
+private fun foo()	private fun foo()
+    override fun bar(x: Int): Int {	override fun bar(x: Int): Int {
+data class P(val x: Int)	data class P(val x: Int)
+object Foo {
+companion object {
+val x = 1
+enum class E {	enum class E {
+sealed interface S	sealed interface S
+fun interface F	fun interface F
+@Test fun t()
+internal  suspend\tfun f()	internal  suspend\tfun f()
+funny x
+classy x
+fun
+fun\s	fun
+x.fun y
+abstract class A : B() {	abstract class A : B() {
+\x0b
+@<T>:
+publiccompanion foo
+suspend interface \x0bsuspend \r0x1f\xe9'	suspend interface \x0bsuspend \r0x1f
+?"
+\tfoo\x0b_->
+=\x0bfun\s
+class\s	class
+=
+val\s
+= fun
+{@/companion x
+&\xe9classcompanion @interface ,suspend\s
+Aval ,
+public*
+object\s
+@\s
+private private ?\t)companion\s
+fun {	fun {
+xprivate companion interface\s	xprivate companion interface
+public
+.
+:
+override\s
+interface
+::A_=A\xe9.override\s
+  1enum  \r1
+\t
+\x0b{
+\\-suspend )
+object inline\xc3\xa9\x0binterfaceclassvar \t {
+=>"
+ <T>foo
+enum =>%
+Foo<T>
+suspend val Bar9val .publicinterface$
+A
+:\r)
+*/\r
+enum\s
+-
+:xfoo
+suspend fun fun	suspend fun fun
+(data\s
+|.\t
+==suspend\s
+. 1=enum <T>*/{
+=interface suspend funenum object\s
+\t)
+class -	class -
+//
+Aenum \x0benum \x0bclassvar var\s
+x@
+1interface 1@ {
+\xe9fun suspend\s
+classoverride fun _9	classoverride fun _9
+]fun foo
+(enum\s
+  \xc3\xa9
+inline
+fun%=interface(\x0b
+ <\rFoo
+  _fun\s\s
+\\
+fun [(<T>private override\s	fun [(<T>private override
+  fun classfun object 1inline	fun classfun object 1inline
+ \txfoo1fun\s
+Acompanion );<T>
+$suspend ")class :private :
+enum la:s E {
+p:ivate fun f/o()
+sealed inte)face S
+interfa;ce Foo
+interface Fo	interface Fo
+companxion obj_ct {
+object &.oo {
+;priate fun foo()
+ojectFoo {
+inte.rnal  suspend\tfun f()
+pri*vate fun foo()
+abstract class A : B() .{	abstract class A : B() .{
+abstract class A : B($) {	abstract class A : B($) {
+companion bjec {
+sea!ed intrface S
+enum lassE {
+@-un\s
+fun foo(9)\s	fun foo(9)
+sealed interf=ace S
+@Test fun t#)
+c,lassy x
+fun{
+abstract class . : B() {	abstract class . : B() {
+enum class$E {
+int-rface Foo
+compan/on object {
+un foo() {
+companion o/ject {
+f!n
+val#x = 1
+val[x = 1
+data clas P(val x: Int)
+f@n[y x
+privat{ fun foo()
+@un
+fnny x
+inte!rnal\t  suspend\tfun f()
+fu' iterface F
+fun/ foo() {
+abs{ract class A : B() {
+.un y
+abstract class@ A : B() {
+class,Foo
+funnx x
+sealed i(terface S
+en@m class E {
+enum clas's E {
+inAerface @Foo
+class Fo	class Fo
+enum classE {
+object 'oo {
+f&nA
+class \roo	class \roo
+abstract class A : B&) {	abstract class A : B&) {
+cl ssy x
+f",n\s
+sealdinterface S
+fun foo() ${	fun foo() ${
+class Fo&	class Fo&
+$inerface Foo
+[lass Foo
+funnA x
+private fun  foo()	private fun  foo()
+ #=   override fun bar(x: Int): Int {
+clas Foo
+cla&ssy x
+fu"nny x
+c$ompanion object {
+companion obje ct {

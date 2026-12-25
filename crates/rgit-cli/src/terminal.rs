@@ -119,6 +119,14 @@ pub(crate) fn patch_moved(
             || line.starts_with(b"+++ ")
             || line.starts_with(b"old mode ")
             || line.starts_with(b"new mode ")
+            || line.starts_with(b"new file mode ")
+            || line.starts_with(b"deleted file mode ")
+            || line.starts_with(b"similarity index ")
+            || line.starts_with(b"dissimilarity index ")
+            || line.starts_with(b"rename from ")
+            || line.starts_with(b"rename to ")
+            || line.starts_with(b"copy from ")
+            || line.starts_with(b"copy to ")
         {
             b"\x1b[1m"
         } else if line.starts_with(b"@@") {

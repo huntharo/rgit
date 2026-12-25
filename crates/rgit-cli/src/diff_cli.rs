@@ -324,9 +324,11 @@ impl DiffArgs {
             || self.summaries.shortstat
             || self.summaries.summary
             || dirstat.is_some();
-        // Statistics replace the patch unless -p asks for both.
-        let also_patch =
-            summaries && self.summaries.patch && !self.output.quiet && !self.output.check;
+        // Statistics and raw rows replace the patch unless -p asks for both.
+        let also_patch = (summaries || self.output.raw)
+            && self.summaries.patch
+            && !self.output.quiet
+            && !self.output.check;
         let style = if self.output.quiet || self.output.check {
             HistoryDiff::None
         } else if summaries {
@@ -441,7 +443,7 @@ impl DiffArgs {
                         .transpose()?
                 },
                 auto_abbrev: self.output.abbrev.is_none() && !self.selection.no_index,
-                abbreviation: if self.output.full_index || self.content.binary {
+                abbreviation: if self.output.full_index {
                     None
                 } else {
                     Some(self.output.abbrev.unwrap_or(7))
@@ -832,6 +834,19 @@ impl DiffArgs {
                 return Ok(129);
             }
         };
+        let rules = crate::external_git::setting(&settings, b"core", None, b"whitespace")
+            .map(|setting| {
+                let spec = setting.entry.value.as_deref().unwrap_or_default();
+                for width in WhitespaceRules::ignored_tab_widths(spec) {
+                    diagnostic!(
+                        "warning: tabwidth {} out of range",
+                        String::from_utf8_lossy(width)
+                    );
+                }
+                WhitespaceRules::parse(spec)
+            })
+            .transpose()?
+            .unwrap_or_default();
         let moved_ws = match self.color_moved_ws(&settings) {
             Ok(ws) => ws,
             Err(error) => {
@@ -844,24 +859,27 @@ impl DiffArgs {
             crate::line_ending_warning(path, reason);
         }
         if !self.output.quiet {
-            let color = (!report.diff.patch.is_empty()
-                || patch_report
-                    .as_ref()
-                    .is_some_and(|p| !p.diff.patch.is_empty()))
-                && !self.output.nul
+            // Statistics are colored whether or not a patch follows.
+            let enabled = !self.output.nul
                 && self
                     .output
                     .color
                     .mode_from_settings(b"diff", &settings)?
                     .enabled();
-            let color = color && word_diff.is_none();
+            let color = enabled
+                && word_diff.is_none()
+                && (!report.diff.patch.is_empty()
+                    || patch_report
+                        .as_ref()
+                        .is_some_and(|p| !p.diff.patch.is_empty()));
             let moved = PatchColor {
                 mode: if color { moved } else { ColorMoved::No },
                 ws: moved_ws,
                 mask,
+                rules,
                 palette,
             };
-            self.print(&report, hash, repo.as_ref(), out, color, &moved)?;
+            self.print(&report, hash, repo.as_ref(), out, enabled, &moved)?;
             let patch = match &patch_report {
                 Some(patch) => Some(patch.diff.patch.as_slice()),
                 None if !summaries && report.diff.stats.is_empty() => {
@@ -876,8 +894,9 @@ impl DiffArgs {
                 write_summary(out, &report.raw)?;
             }
             if let Some(patch) = patch.filter(|patch| !patch.is_empty()) {
-                if summaries {
-                    out.write_all(b"\n")?;
+                if summaries || self.output.raw {
+                    // The line terminator separates the patch, as in Git.
+                    out.write_all(if self.output.nul { b"\0" } else { b"\n" })?;
                 }
                 match word_diff {
                     Some(mode) => {
@@ -1442,6 +1461,7 @@ struct PatchColor {
     mode: ColorMoved,
     ws: ColorMovedWs,
     mask: u8,
+    rules: WhitespaceRules,
     palette: MovedPalette,
 }
 
@@ -1453,6 +1473,7 @@ pub(crate) fn history_patch(out: &mut impl Write, patch: &[u8], mode: ColorMoved
             mode,
             ws: ColorMovedWs::default(),
             mask: 1,
+            rules: WhitespaceRules::default(),
             palette: MovedPalette::default(),
         },
     )
@@ -1508,19 +1529,79 @@ fn colored_patch(out: &mut impl Write, patch: &[u8], moved: &PatchColor) -> Resu
                 out.write_all(&content[text.len()..])?;
             } else {
                 paint(out, &[prefix])?;
-                let clean = body.trim_ascii_end();
-                if !clean.is_empty() {
-                    paint(out, clean)?;
-                }
-                if clean.len() < body.len() {
-                    crate::terminal::paint(out, Some(b"\x1b[41m"), &body[clean.len()..])?;
-                }
+                checked_line(out, body, &moved.rules, color)?;
             }
         }
         out.write_all(&line[content.len()..])?;
     }
     crate::terminal::patch(out, &patch[start..])?;
     Ok(())
+}
+
+/// Paint one line's text and mark its whitespace errors where Git marks
+/// them. Tabs of the indent stay outside every color.
+fn checked_line(
+    out: &mut dyn Write,
+    body: &[u8],
+    rules: &WhitespaceRules,
+    color: &[u8],
+) -> io::Result<()> {
+    let paint = |out: &mut dyn Write, text: &[u8]| -> io::Result<()> {
+        out.write_all(color)?;
+        out.write_all(text)?;
+        out.write_all(b"\x1b[m")
+    };
+    let error = |out: &mut dyn Write, text: &[u8]| -> io::Result<()> {
+        out.write_all(b"\x1b[41m")?;
+        out.write_all(text)?;
+        out.write_all(b"\x1b[m")
+    };
+    // An allowed carriage return is not part of the checked text.
+    let (body, ending): (_, &[u8]) = match body.split_last() {
+        Some((b'\r', rest)) if rules.cr_at_eol => (rest, b"\r"),
+        _ => (body, b""),
+    };
+    // Form feeds and vertical tabs are text to Git.
+    let blank = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\r' | b'\n');
+    let text = if rules.blank_at_eol {
+        body.len() - body.iter().rev().take_while(|byte| blank(byte)).count()
+    } else {
+        body.len()
+    };
+    let mut written = 0;
+    let mut at = 0;
+    while at < text {
+        match body[at] {
+            b' ' => {}
+            b'\t' if rules.space_before_tab && written < at => {
+                error(out, &body[written..at])?;
+                out.write_all(b"\t")?;
+                written = at + 1;
+            }
+            b'\t' if rules.tab_in_indent => {
+                out.write_all(&body[written..at])?;
+                error(out, b"\t")?;
+                written = at + 1;
+            }
+            b'\t' => {
+                out.write_all(&body[written..=at])?;
+                written = at + 1;
+            }
+            _ => break,
+        }
+        at += 1;
+    }
+    if rules.indent_with_non_tab && at - written >= rules.tab_width {
+        error(out, &body[written..at])?;
+        written = at;
+    }
+    if written < text {
+        paint(out, &body[written..text])?;
+    }
+    if text < body.len() {
+        error(out, &body[text..])?;
+    }
+    out.write_all(ending)
 }
 
 fn status(out: &mut impl Write, code: u8, score: Option<u8>, nul: bool) -> Result<()> {

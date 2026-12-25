@@ -57,13 +57,16 @@ mod cow_reflink_worktree;
 mod cow_sampled_repair;
 mod daily_workflows;
 mod diff;
+mod diff_alignment_parity;
 mod diff_cli;
 
 mod diff_blame_grep_encoding_p3_matrix;
 mod diff_blame_grep_p2_matrix;
+mod diff_builtin_funcname;
 mod diff_p1_batch1;
 mod diff_p1_batch2;
 mod diff_ranges_and_filter_transport;
+mod diff_rename_ties;
 #[cfg(debug_assertions)]
 mod dst_crash_quarantine_audit;
 mod eol_encoding_fuzz_matrix;
@@ -183,6 +186,7 @@ mod w42_inspection_formats;
 mod w42_plumbing_commands;
 mod w42_storage_maintenance;
 mod w43_plumbing_porcelain_parity;
+mod w50_read_hotspot_audit;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;

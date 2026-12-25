@@ -1,0 +1,263 @@
+foo() {	foo() {
+foo () {	foo () {
+foo ( ) {	foo ( ) {
+foo(){	foo(){
+foo()	foo()
+foo() (	foo() (
+foo() [[	foo() [[
+foo() ((	foo() ((
+function foo {	function foo {
+function foo() {	function foo() {
+function foo () {	function foo () {
+function foo
+function foo()	function foo()
+function foo(
+  foo() {	foo() {
+\tfoo() {	foo() {
+  function foo {	function foo {
+function
+function\s
+functionx
+function\tfoo {	function\tfoo {
+foo-bar() {
+foo.bar() {
+foo:bar() {
+foo_bar() {	foo_bar() {
+9foo() {
+foo9() {	foo9() {
+_foo() {	_foo() {
+foo@bar() {
+foo+bar() {
+foo/bar() {
+foo::bar() {
+function foo-bar {
+function foo.bar {
+function 9 {
+function foo bar {	function foo bar {
+foo() { echo; }	foo() { echo; }
+foo() { echo; }\s\s	foo() { echo; }
+foo() # c	foo() # c
+foo() { # c	foo() { # c
+function foo { # c	function foo { # c
+function foo # c	function foo # c
+foo ()	foo ()
+foo ( )	foo ( )
+foo (x)
+foo() x	foo() x
+foo() if	foo() if
+foo() while	foo() while
+foo() for	foo() for
+foo() case	foo() case
+foo() until	foo() until
+foo() select	foo() select
+foo()\t{	foo()\t{
+foo()  {	foo()  {
+foo() {\s\s	foo() {
+foo=bar
+foo
+foo {
+if x; then
+export -f foo
+alias foo=bar
+\xe9() {
+foo\xe9() {
+function \xe9 {
+function foo () (	function foo () (
+function foo [[ x	function foo [[ x
+function foo ((	function foo ((
+function foo if	function foo if
+function foo x	function foo x
+function foo{
+function foo;
+foo ( ) # c	foo ( ) # c
+foo() <<EOF	foo() <<EOF
+function foo\s	function foo
+function foo\s\s	function foo
+function foo \t	function foo
+function foo ;	function foo ;
+function foo  x	function foo  x
+function foo #	function foo #
+function foo (	function foo (
+function foo )	function foo )
+function foo ( )	function foo ( )
+function foo( )x	function foo( )x
+function foo()x	function foo()x
+function foo ()	function foo ()
+function  foo ()	function  foo ()
+foo()x	foo()x
+foo();	foo();
+foo() ;	foo() ;
+foo()}	foo()}
+foo(){}	foo(){}
+foo ()x	foo ()x
+foo ( \t ) \t x	foo ( \t ) \t x
+foo (
+foo )
+foo ( x )
+foo()\s	foo()
+function foo ()\s\s	function foo ()
+foo9_() {	foo9_() {
+F() {	F() {
+_() {	_() {
+9() {
+function _ {	function _ {
+function F9 {	function F9 {
+function 9a {
+function -a {
+function a-b {
+function a b	function a b
+functionfoo () {	functionfoo () {
+function\tfoo\t{	function\tfoo\t{
+function foo\tx	function foo\tx
+function foo() foo() {	function foo() foo() {
+foo() function	foo() function
+x foo() {
+x; foo() {
+foo() { x; }; bar() {	foo() { x; }; bar() {
+\xe9 foo() {
+foo\x0b() {
+foo(\x0b) {
+\x0bfoo() {
+foo()\r	foo()
+function\x0bfoo {
+function foo\x0b{
+function foo\x0cx
+function foo \r	function foo
+function foo  \r	function foo
+function foo \x0b	function foo \x0b
+foo()\x0b	foo()\x0b
+functionfunction->
+  _function \\}
+}->;%
+{
+9{function function(( )9\s
+-==foo
+;}{( )}9 {
+##
+functionfunction}()'
+9;function\s
+\t
+'
+function ->
+\t-
+*))
+# {_()
+{ function\s
+}_
+ ();--   foo\t \r
+\xe9\tfunction\s
+_()(-,	_()(-,
+#foo
+;/*-()function -( )( ){
+<function function()_#/*
+{foo'function  ]
+( )\x0bfunction(9( )
+->()\t~;\s
+\t{;==
+\\\t9 \r
+;)foo\t
+  {9{9 {
+_foo
+   _}
+( )#
+function ){( )\t{'
+@9( )
+ \tfoo;
+9)~:  -
+#function ( )function ( )function \r
+//\t)
+,
+ ]\t9#
+-=>
+{function ( )( )
+={) }foo
+#
+())\t\t/*:
+`;
+function  ()}\s\s	function  ()}
+-function \t.}(\t
+ \tfunction ()#()	function ()#()
+%$)function -\s
+~()->
+function function;
+function$ _
+\xe9;function
+_q
+# ( )\\::-,function
+_q=  }
+;"
+<{}
+)-
+  ( )
+()function _
+! :
+(( )
+funct!n
+function< foo ;
+foo () # c	foo () # c
+funtion F9 {
+functio
+foo(/)  {
+functio$n\s
+foo() { echo; _	foo() { echo; _
+fu-ction foo () {
+function foo /\s	function foo /
+fo() <<EOF	fo() <<EOF
+foo({}
+f<oo(){{
+(foo()
+fun-tion foo \r
+function foo($) f\too() {
+fo,o ()
+foo@; x
+functio foo\x0b{
+fuAnction _ {
+functon\too\t{
+function' 9a "
+functi@on foo ba {
+uncion foo { # c
+f;nction :oo #
+oo()&;	oo()&;
+fu<n)tion -a {
+funct_io foo\x0cx
+foo (x/=)
+foo() cse	foo() cse
+\tfo{o() {
+foo(9 "(
+oo ( {
+9oo {
+foo=ba/
+function foo ():\s	function foo ():
+fo(9 case
+fun9ction foo # c
+x fo() {
+f.o-bar() {
+foo() -ase	foo() -ase
+fu*nctionfoo{
+foo:ba() {
+functio _ {
+\x0bo"() {
+(foo(A) {
+foo\xe9) {
+functio foo ()\s\s
+ foo( {
+func*ion. foo ()
+fun/ction foo  x
+[oo();
+foo([ _x
+fo\r()}
+)function oo  \r
+f*o ( x )
+_@) {
+\x0bf#o() {
+f(unction foo \x0b
+foox\t for
+foo,A() {
+function_oo\s
+fun!ction foo ;
+fo() s<elect	fo() s<elect
+@unction a-b {
+foo/bar() -{
+;function\tfoo\t{
+foo() #xc	foo() #xc
+functon#foo(

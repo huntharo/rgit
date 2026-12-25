@@ -1,0 +1,330 @@
+sub foo {	sub foo {
+sub foo	sub foo
+sub foo($x) {	($x)
+sub foo : lvalue {	sub foo : lvalue {
+sub foo($$) {	($$)
+sub foo;
+sub foo { 1 }
+sub foo { 1; }
+sub foo {  # c	sub foo {  # c
+sub foo # c	sub foo # c
+sub foo # c {	sub foo # c {
+  sub foo {
+\tsub foo {
+sub
+sub\s
+subx
+sub\tx
+sub {
+sub foo::bar {	sub foo::bar {
+sub foo'bar {	sub foo'bar {
+sub 9foo {	sub 9foo {
+sub foo-bar {
+sub foo bar {
+sub foo{	sub foo{
+sub foo{\s	sub foo{
+sub foo{}
+sub foo {}
+sub foo { }
+sub foo { # ;	sub foo { # ;
+sub foo # ;	sub foo # ;
+sub foo (;$) {	(;$)
+sub foo($;$) {	($;$)
+sub foo : method {	sub foo : method {
+sub foo :lvalue :method {	sub foo :lvalue :method {
+sub foo() :lvalue {	()
+sub foo($x, $y) { ...
+sub foo(
+sub foo =
+sub foo }
+sub foo ; {
+my $x = sub {
+our sub foo {
+my sub foo {
+package Foo;	package Foo;
+package Foo::Bar;	package Foo::Bar;
+package Foo {	package Foo {
+package Foo 1.0;	package Foo 1.0;
+package Foo ;	package Foo ;
+  package Foo;
+package
+package\s	package
+package;
+packagex;
+package Foo	package Foo
+package Foo; # c	package Foo; # c
+package Foo;\s\s	package Foo;
+package Foo; x	package Foo; x
+package 9;	package 9;
+BEGIN {	BEGIN
+END {	END
+INIT {	INIT
+CHECK {	CHECK
+UNITCHECK {	UNITCHECK
+AUTOLOAD {	AUTOLOAD
+DESTROY {	DESTROY
+BEGIN	BEGIN
+BEGIN{	BEGIN
+BEGIN  {	BEGIN
+  BEGIN {
+BEGINx {
+BEGIN { x
+BEGIN { # c	BEGIN
+END	END
+ENDx
+=head1 NAME	=head1 NAME
+=head2 Foo	=head2 Foo
+=head3 Foo	=head3 Foo
+=head4 Foo	=head4 Foo
+=head5 Foo	=head5 Foo
+=head9 Foo	=head9 Foo
+=head Foo
+=head1
+=head1\s	=head1
+=head1x
+ =head1 X
+=item foo
+=pod
+=cut
+=over 4
+=begin html
+=encoding utf8
+__END__
+__DATA__
+use strict;
+our $VERSION = 1;
+format STDOUT =
+sub foo {\s\s	sub foo {
+=head1 NAME\s\s	=head1 NAME
+sub  foo {
+sub\tfoo {
+sub foo\t{	sub foo\t{
+sub foo  {	sub foo  {
+sub foo(){	()
+sub foo ()  {\s\s	()
+sub foo ( $x ) {	( $x )
+sub foo (()) {
+sub foo ($x) ($y) {
+sub foo ($x) : a {	($x)
+sub foo ($x) : a(b) {	($x)
+sub foo : a(b) {	sub foo : a(b) {
+sub foo : a(b;c) {
+sub foo : a{b	sub foo : a{b
+sub foo : a { b	sub foo : a { b
+sub foo : a # b	sub foo : a # b
+sub foo : a ;\s
+sub foo : a b c	sub foo : a b c
+sub foo : {	sub foo : {
+sub foo :	sub foo :
+sub foo:a	sub foo:a
+sub foo:a{	sub foo:a{
+sub foo::	sub foo::
+sub foo:: {	sub foo:: {
+sub foo:::a {	sub foo:::a {
+sub : a {
+sub ' {	sub ' {
+sub foo : a :b{#c	sub foo : a :b{#c
+sub foo : a=b {	sub foo : a=b {
+sub foo : a } {	sub foo : a } {
+sub foo : (a) {	sub foo : (a) {
+sub foo : a "b" {	sub foo : a "b" {
+sub foo { #	sub foo { #
+sub foo {#	sub foo {#
+sub foo #	sub foo #
+sub foo#	sub foo#
+sub foo# x	sub foo# x
+sub foo {x
+sub foo { x
+sub foo {{
+sub foo { {
+sub foo ($x) #	($x)
+sub foo ($x) x
+sub foo ($x){#x	($x)
+sub foo($x)	($x)
+sub foo($x)\s	($x)
+sub foo ($x;) # y	($x;)
+sub foo ()	()
+sub foo (
+sub foo )
+sub foo ($x # ) {	($x # )
+sub foo \xe9 {
+sub \xe9 {
+sub foo {\xe9
+sub foo #\xe9	sub foo #
+sub foo (\xe9) {	(
+sub foo ($x) : \xe9 {	($x)
+package\tFoo;
+package  Foo;	package  Foo;
+packageFoo;
+package Foo \xe9	package Foo\s
+=head1\tX
+=head1  X	=head1  X
+=head12 X
+=head1X
+=heada X
+BEGIN #c	BEGIN
+BEGIN#c	BEGIN
+BEGIN x
+BEGIN {{
+BEGIN { {
+BEGIN ;
+BEGIN\t{\t#	BEGIN
+END{#	END
+END{ # x	END
+ENDS
+INIT	INIT
+CHECK	CHECK
+UNITCHECK	UNITCHECK
+AUTOLOAD	AUTOLOAD
+DESTROY	DESTROY
+begin
+import {
+unimport {
+new {
+sub foo:a ($x) {	($x)
+sub foo:a($x)	($x)
+sub foo:a($x) : b {	($x)
+sub foo::($x)	($x)
+sub f:($x) # x	($x)
+sub f: ($x) {	($x)
+sub f:($x) ;\s
+sub f:($x) {}	sub f:($x) {}
+sub :f ($x) {	($x)
+sub ::	sub ::
+sub :	sub :
+sub a:	sub a:
+sub a:;
+sub a:b;
+sub a:b#;	sub a:b#;
+'#
+\t&
+foo;UNITCHECK\x0c{package $xUNITCHECK
+*/*1
+END//
+=head1 [}##9:(	=head1 [}##9:(
+)BEGIN?package::BEGIN^lvalue
+BEGINBEGINfoo  sub\\
+;\xe9=head
+  sub{1(#UNITCHECK=head1\s
+>}\t
+==END)#::\t:'
+ \t:UNITCHECK
+  DESTROYlvaluesub\s
+)->]
+sub BEGINpackage	sub BEGINpackage
+'\xe9:#sub \t
+subDESTROY$x=head
+::INITINIT
+=head1 lvalueEND->	=head1 lvalueEND->
+)#
++fooUNITCHECKpackage \t
+:&
+\tAUTOLOAD}\s
+ INITfoo
+!
+\t;)'{{
+\tINIT:
+BEGIN/package (#)
+AUTOLOAD  lvalue
+#CHECK:{foo{=head}
+UNITCHECK1{
+(BEGIN\t^\x0b
+#
+~$xlvalue\t
+\tBEGIN
+~
+'DESTROYEND=headDESTROY;^INIT
+foo
+ \tDESTROYsub\s
+\s
+END'
+ ,(sub
+  {0x1fBEGIN::; {
+  =head\r
+  |*}->foo sub}
+::)=head1 UNITCHECK=head\s\s
+UNITCHECK/}INIT
+(\s
+  9)'  ==
+END\s\s	END
+:\s
+;#sub::(
+{+
+lvalue }\xe9}  $foo
+lvalue'
+/*^\xe9
+ (CHECK::\x0b
+$xAUTOLOADsub Bar9DESTROY(1;
+\tBEGIN1)lvaluefoo11
+' \xe9:
+AUTOLOAD!1
+UNITCHECK\s	UNITCHECK
+sub foo9 ; {
+pacage Foo; x
+s[ubx
+B#EGI ;
+=head1-
+s$b foo {{
+sub fo&o::b[ar {
+n'w {
+su b
+=h@ead1  X
+sub foo:,	sub foo:,
+BEGN { # c
+package)Foo \xe9
+sub {foo (#
+sub foo : lva{lue {	sub foo : lva{lue {
+BEGN
+sub f)o:a/($x)
+su{b <:b;
+sub ab#;	sub ab#;
+su/b {
+pckage Foo 1.0;
+BEGI- ;
+su oo }
+DESTR[OY {
+su_b{ foo-bar {
+CHECK\s	CHECK
+=h=ad3"Foo
+su\r foo#
+sub fo{	sub fo{
+EN$
+ub  foo }
+package\tF\too;
+sub fo : a # b	sub fo : a # b
+sub9foo {
+  sub )foo {
+sub :f ($x)[{
+s$b fo o {#
+BEGIN <;
+sub foo : \ta b c	sub foo : \ta b c
+BEGINx
+sub xoo { # ;	sub xoo { # ;
+sub foo ($x;) # .y	($x;)
+sub foo :lvalue {	sub foo :lvalue {
+  sb fo {
+.  sub foo {
+BEGIN\s	BEGIN
+DESTRY
+sub foo$x)\s
+format ST!DOUT =
+s=b foo : a)(b) {
+n@ew\s
+pac#age;
+=hAead1
+#BEGIN { {
+import _
+sub f/oo bar {
+=had1  X
+BEG/ N #c
+{sub foo:a($x) : b {
+pack9ge Foo \xe9
+:sub foobar {
+s:ub foo : a(b)\s
+sub f*o { }
+ou sub fo(o {
+ub foo : a :b{#c
+sub f o }
+=head1 X	=head1 X
+sub#foo {\s\s
+sub foo ($x) x: \xe9 {

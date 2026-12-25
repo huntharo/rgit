@@ -55,6 +55,11 @@ impl Repository {
     pub fn references(&self) -> Result<Vec<Reference>, Error> {
         self.validate_reference_objects(self.reference_names_and_ids()?)
     }
+    /// `references` without symbolic references whose target is missing.
+    /// Git leaves those out of branch and tag listings.
+    pub(crate) fn listed_references(&self) -> Result<Vec<Reference>, Error> {
+        self.validate_reference_objects(self.query_refs(|_| true, true)?)
+    }
     pub(crate) fn transport_references(&self) -> Result<Vec<Reference>, Error> {
         let refs = self.enumerate_targets(
             |_| true,
@@ -125,6 +130,7 @@ impl Repository {
     ) -> Result<(Vec<Reference>, RefDefects), Error> {
         let mut names = BTreeSet::new();
         let mut invalid = Vec::new();
+        let mut captured = Some(&refs.packed);
         if include_root {
             let root =
                 |name: &[u8]| root_ref(name) && !matches!(name, b"FETCH_HEAD" | b"MERGE_HEAD");
@@ -171,7 +177,10 @@ impl Repository {
                 }
             }
             if let Some(latest) = refs.replaced_packed()? {
+                // The names above cover the newer file. A captured entry
+                // that it lacks was deleted.
                 names.extend(latest.keys().cloned());
+                captured = None;
             }
         }
         let mut defects: Vec<_> = invalid
@@ -181,7 +190,7 @@ impl Repository {
         let mut result = Vec::new();
         // Directory enumeration already tells us which names can have
         // loose overrides. Only those names need filesystem resolution.
-        for (name, target) in &refs.packed {
+        for (name, target) in captured.into_iter().flatten() {
             if !names.contains(name) {
                 result.push(Reference {
                     name: name.clone(),
@@ -226,6 +235,7 @@ impl Repository {
     ) -> Result<Vec<RefAndSymref>, Error> {
         let refs = RefView::open(self)?;
         let mut names = BTreeSet::new();
+        let mut captured = Some(&refs.packed);
         if let Some(table) = &refs.table {
             names.extend(
                 table
@@ -245,11 +255,14 @@ impl Repository {
                 collect_private(&self.git, &mut names)?;
             }
             if let Some(latest) = refs.replaced_packed()? {
+                // The names above cover the newer file. A captured entry
+                // that it lacks was deleted.
                 names.extend(latest.keys().cloned());
+                captured = None;
             }
         }
         let mut result = Vec::new();
-        for (name, target) in &refs.packed {
+        for (name, target) in captured.into_iter().flatten() {
             if !names.contains(name) && select(name) {
                 result.push((
                     Reference {
@@ -265,8 +278,11 @@ impl Repository {
             let mut symbolic = None;
             let target = match refs.follow_recording(&name, &mut symbolic) {
                 Ok(Some(target)) => target,
-                Ok(None) | Err(Error::MissingRef(_)) if skip(&name) => continue,
-                Ok(None) => return Err(Error::MissingRef(name)),
+                // Another process deleted the reference after its name was
+                // collected.
+                Ok(None) => continue,
+                // Git lists neither a dangling nor a cyclic symbolic ref.
+                Err(Error::MissingRef(_) | Error::RefCycle) if skip(&name) => continue,
                 Err(error) => return Err(error),
             };
             result.push((
@@ -920,19 +936,19 @@ impl<'a> RefView<'a> {
         let local = is_per_worktree(name);
         // Descending through a leaf or looking up a directory does not name a ref.
         let packed = || -> Result<Option<Value>, Error> {
-            if let Some(reference) = self.packed.get(name) {
-                return Ok(Some(Value::Direct(*reference)));
-            }
+            let captured = self.packed.get(name).copied();
             if local || !name.starts_with(b"refs/") {
-                return Ok(None);
+                return Ok(captured.map(Value::Direct));
             }
             // A pack-refs writer can remove the loose file after this view
-            // captured packed-refs. Check for its whole-file replacement.
-            Ok(self
-                .replaced_packed()?
-                .and_then(|latest| latest.get(name))
-                .copied()
-                .map(Value::Direct))
+            // captured packed-refs. The captured value can be older than
+            // the removed file, so a whole-file replacement decides alone.
+            // A name it lacks was deleted.
+            Ok(match self.replaced_packed()? {
+                Some(latest) => latest.get(name).copied(),
+                None => captured,
+            }
+            .map(Value::Direct))
         };
         match root.lstat(name) {
             Ok(Some(meta)) if meta.kind != Kind::Dir => {}
@@ -969,6 +985,22 @@ impl<'a> RefView<'a> {
             }
         }
         Ok(targets)
+    }
+
+    /// The name a symbolic chain from `name` ends at: the reference that
+    /// holds the value. Git reports this name, not the first hop, as a
+    /// listed reference's symbolic target and as the current branch. A
+    /// chain that is broken, cyclic or too deep stops wherever the walk
+    /// does. Listings leave such references out, so that name is not shown.
+    pub(crate) fn referent(&self, name: &[u8]) -> Vec<u8> {
+        let mut name = name.to_vec();
+        for _ in 0..=SYMREF_LIMIT {
+            match self.value(&name) {
+                Ok(Some(Value::Symbolic(target))) => name = target,
+                _ => break,
+            }
+        }
+        name
     }
 
     pub(crate) fn exact_ref_id(&self, name: &[u8]) -> Result<Option<Oid>, Error> {

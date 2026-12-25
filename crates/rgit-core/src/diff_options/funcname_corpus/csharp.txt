@@ -1,0 +1,658 @@
+public class Foo {	public class Foo {
+class Foo	class Foo
+class Foo {	class Foo {
+class
+class\s	class
+classx Foo	classx Foo
+  internal sealed class Foo : Bar {	internal sealed class Foo : Bar {
+public static class Foo<T> where T : new() {
+struct Foo {	struct Foo {
+interface IFoo {	interface IFoo {
+enum Foo {	enum Foo {
+record Foo(int X);	record Foo(int X);
+record struct Foo(int X);	record struct Foo(int X);
+namespace Foo {	namespace Foo {
+namespace Foo.Bar;	namespace Foo.Bar;
+namespace Foo	namespace Foo
+public partial class Foo	public partial class Foo
+x class Foo	x class Foo
+X class Foo	X class Foo
+9 class Foo	9 class Foo
+x.y class Foo	x.y class Foo
+a b c class Foo	a b c class Foo
+a-b class Foo
+class Foo;	class Foo;
+class Foo = 1	class Foo = 1
+delegate void Foo(int x);
+public delegate void Foo(int x);
+event EventHandler Foo;
+public void Foo() {	public void Foo() {
+void Foo() {	void Foo() {
+void Foo()	void Foo()
+void Foo();
+void Foo() {}	void Foo() {}
+void Foo() { x; }
+void Foo() => x;
+void Foo() => x	void Foo() => x
+void Foo(int a, int b)	void Foo(int a, int b)
+  void Foo() {	void Foo() {
+\tpublic static async Task<int> Foo(int x) {	public static async Task<int> Foo(int x) {
+public static void Main(string[] args)	public static void Main(string[] args)
+public Foo() {	public Foo() {
+Foo() {
+Foo()
+foo(x)
+foo(x);
+x = foo(y);
+x = foo(y)
+int x = foo(y);
+var x = foo(y)
+var x = new Foo(y)
+return foo(x);
+return foo(x)
+new Foo(x)
+throw new Foo(x)
+if (x) {
+if(x)
+else if (x) {
+else if (x)
+for (int i = 0;;) {
+foreach (var x in y) {
+while (x) {
+switch (x) {
+catch (Exception e) {
+do {
+try {
+lock (x) {
+using (x) {
+using var x = y()
+fixed (int* p = x) {
+case Foo(x):
+default(x)
+await Foo(x)	await Foo(x)
+await Foo(x);
+foo.Bar(x)
+foo.Bar(x);
+this.Foo(x)
+base.Foo(x)
+int x;
+int x = 1;
+private int x;
+public int X { get; set; }
+public int X { get; }
+public int X {	public int X {
+public int X	public int X
+public int X => 1;
+int X {	int X {
+int this[int i] {	int this[int i] {
+public static implicit operator Foo(int x) {	public static implicit operator Foo(int x) {
+public static Foo operator +(Foo a, Foo b) {
+[Attribute]
+[Attribute] void Foo() {	[Attribute] void Foo() {
+[Test] public void Foo() {	[Test] public void Foo() {
+void Foo<T>(T x) where T : class {	void Foo<T>(T x) where T : class {
+void Foo<T>(T x)	void Foo<T>(T x)
+List<string> Foo() {	List<string> Foo() {
+Dictionary<string, List<int>> Foo() {	Dictionary<string, List<int>> Foo() {
+string[] Foo() {	string[] Foo() {
+int? Foo() {
+(int, int) Foo() {
+int* Foo() {
+ref int Foo() {	ref int Foo() {
+System.String Foo() {	System.String Foo() {
+global::System.String Foo() {
+void IFoo.Bar() {	void IFoo.Bar() {
+void Foo (int x) {	void Foo (int x) {
+void Foo(	void Foo(
+void Foo	void Foo
+void
+~Foo() {
+static Foo() {	static Foo() {
+// void Foo() {
+/// void Foo() {
+* void Foo() {
+#region Foo
+#if DEBUG
+void @foo() {	void @foo() {
+void _foo() {	void _foo() {
+void foo9() {	void foo9() {
+void 9foo() {	void 9foo() {
+@void foo() {	@void foo() {
+void foo()\s\s	void foo()
+void foo() // c	void foo() // c
+void foo(\xe9)	void foo(
+void \xe9()
+get {
+set {
+get;
+add {
+init {
+void Foo(int new)	void Foo(int new)
+void Foo() // new
+void Foo() // new x
+void New()	void New()
+void Foo(x) new
+void Foo(x, new y)
+void renew()	void renew()
+void Foo(newx)	void Foo(newx)
+void Foo(new x)	void Foo(new x)
+void Foo(new(x))	void Foo(new(x))
+void new()
+void new ()
+void new
+void new x
+new void x
+new void Foo()
+public new void Foo()
+  new void Foo()
+void Foo(x) : new()
+void Foo() where T : new() {
+void Foo() where T:new() {	void Foo() where T:new() {
+void Foo() where T : new () {
+void Foo() where T : new {
+void Foo() { new }
+void Foo(x)new	void Foo(x)new
+void Foo(x).new	void Foo(x).new
+void Foo(x) new;
+void Foo(x) =new	void Foo(x) =new
+void Foo(x) if
+void Foo(x) if (
+void Foo(x) if y
+void Foo(x) else
+void if
+int if
+int if x
+int x if
+int x if y
+int xif y	int xif y
+int ifx y	int ifx y
+int x.if	int x.if
+int x .if	int x .if
+if x
+if int x
+x if
+class if
+class Foo if
+class Foo if x
+class Foo : if
+class if x
+namespace if
+namespace x if y
+class Foo // if x
+void Foo() // if (x)
+void Foo() // for x
+void Foo() // return x
+void Foo() // using x
+void Foo() // case x
+void Foo() // default x
+void Foo() // do x
+void Foo() // lock x
+void Foo() // fixed x
+void Foo() // throw x
+void Foo() // catch x
+void Foo() // switch x
+void Foo() // while x
+void Foo() // foreach x
+void Foo() // else x
+void Foo() // try x	void Foo() // try x
+void Foo() // finally x	void Foo() // finally x
+void Foo() // (if)	void Foo() // (if)
+void Foo() // .if.	void Foo() // .if.
+void Foo() // if
+void Foo() // if\tx
+void Foo() // if(
+void Foo() // ifx	void Foo() // ifx
+void Foo() // xif y	void Foo() // xif y
+void Foo() //if x	void Foo() //if x
+void Foo() // if.x	void Foo() // if.x
+void Foo(if x)	void Foo(if x)
+void Foo(int x, if y)
+void Foo(int x,if y)	void Foo(int x,if y)
+void Foo(int x\tif y)
+a<b> c()	a<b> c()
+a<b c> d()	a<b c> d()
+a<b<c>> d()	a<b<c>> d()
+a<> c()
+a <b> c()
+a< b > c()	a< b > c()
+a<b>c d()	a<b>c d()
+a<b>.c d()	a<b>.c d()
+a<b
+a<b>
+a<b> c	a<b> c
+a<b,c> d	a<b,c> d
+a<b, c> d	a<b, c> d
+a<b, c> d()	a<b, c> d()
+a<(b)> d()
+a<b;c> d()
+a<b=c> d()
+a<b>[] c()	a<b>[] c()
+a[]<b> c()	a[]<b> c()
+a<b><c> d()	a<b><c> d()
+a<b> <c> d()	a<b> <c> d()
+<a> b c()
+<a> b()
+a b<c>()	a b<c>()
+a b<c> ()	a b<c> ()
+a b <c>()
+a b<c, d>(x)	a b<c, d>(x)
+a b<c<d>>(x)	a b<c<d>>(x)
+a b<c	a b<c
+a b<c>	a b<c>
+a b<c> d	a b<c> d
+a b<c>{	a b<c>{
+a<b> class Foo	a<b> class Foo
+a<b>c class Foo	a<b>c class Foo
+a<b c> class Foo	a<b c> class Foo
+class\t	class
+ class X	class X
+\tclass X	class X
+classX
+xclass Y	xclass Y
+x.class Y	x.class Y
+class;
+class X;	class X;
+class X = 1;	class X = 1;
+class X(int y);	class X(int y);
+enum E	enum E
+interface I	interface I
+struct S	struct S
+record R	record R
+namespace N	namespace N
+namespace N;	namespace N;
+delegate D	delegate D
+event E	event E
+record struct P(int X);	record struct P(int X);
+public record R(int X);	public record R(int X);
+public class C : B	public class C : B
+public static class C {	public static class C {
+internal sealed class C<T> where T : class	internal sealed class C<T> where T : class
+X
+X()
+X ()
+public Foo()	public Foo()
+public Foo();
+public Foo() : base(x)	public Foo() : base(x)
+public Foo() : base(x);
+public int X = 1;
+public int X;
+public int X =>
+int X, Y
+a b, c
+a b c, d
+a b<c, d>	a b<c, d>
+a b<c, d> e	a b<c, d> e
+a<b, c> d, e
+a b: c
+a b {	a b {
+a b}	a b}
+a b)
+a b (	a b (
+a b ( ;
+a b() ;
+a b() {};
+void M() => X();
+void M() => X()	void M() => X()
+public override string ToString() => $"x";
+    public static void Main(string[] args) {	public static void Main(string[] args) {
+[Attr] void M()	[Attr] void M()
+[Attr]
+[Attr(1)] void M()
+@a b()	@a b()
+a.b c.d()	a.b c.d()
+a[] b()	a[] b()
+a[1] b()	a[1] b()
+a? b()
+a* b()
+a& b()
+a b?()
+int? X
+int* X
+a::b c()
+global::a b()
+~Foo()
+public ~Foo()
+a ~b()
+operator +(a b)
+public static A operator +(A a, A b)
+public static implicit operator A(B b)	public static implicit operator A(B b)
+this[int i]	this[int i]
+public int this[int i]	public int this[int i]
+public int this[int i] {	public int this[int i] {
+a b[c]	a b[c]
+a b[c](	a b[c](
+get { return x; }
+set { x = value; }
+} else {
+finally {
+var x = 1
+var x	var x
+await x	await x
+await Foo()	await Foo()
+await x.Foo()	await x.Foo()
+x.Foo()
+x.Foo(y)
+yield return x
+goto x	goto x
+break
+continue x	continue x
+a b\r	a b
+a b()\r	a b()
+a  b ()	a  b ()
+a\tb\t()	a\tb\t()
+a b ()x	a b ()x
+a b () ;
+a\x0bb()
+a b\x0b()
+a b()\x0b	a b()\x0b
+a<b>.c<d> e()	a<b>.c<d> e()
+a<b>.c<d>.f e()	a<b>.c<d>.f e()
+a b.c<d>.e<f>()	a b.c<d>.e<f>()
+a<b>.<c> d()	a<b>.<c> d()
+a.b<c> d()	a.b<c> d()
+a<b>.c d<e>.f<g>()	a<b>.c d<e>.f<g>()
+a<b>.c<d> e	a<b>.c<d> e
+a b<c>.d<e>	a b<c>.d<e>
+a<b> class Foo;
+a<b>.c<d> class Foo;
+<a> class Foo;
+a<b class Foo;
+a b> class Foo;
+x  class  Foo;
+x\tclass\tFoo;
+x class Foo;\r
+class Foo; // if x
+  if (x)
+\tif(x)
+if
+ if
+public class	public class
+public class;
+x y class Foo;
+x.y z[] class Foo;
+x, class Foo;
+(x) class Foo;
+x; class Foo;
+x= class Foo;
+x: class Foo;
+- class Foo;
+// class Foo;
+/* class Foo;
+x // class Foo;
+x y // class Foo;
+x y; // class Foo;
+public static class Foo;	public static class Foo;
+static public class Foo;	static public class Foo;
+public public class Foo;	public public class Foo;
+public  static\tclass  Foo;	public  static\tclass  Foo;
+PUBLIC class Foo;
+publicx class Foo;
+xpublic class Foo;
+public.static class Foo;
+public x class Foo;
+x public class Foo;
+public class class Foo;	public class class Foo;
+public record struct Foo;	public record struct Foo;
+public readonly record struct Foo;
+record struct Foo;	record struct Foo;
+record class Foo;	record class Foo;
+public partial class Foo;	public partial class Foo;
+new class Foo;
+public new class Foo;
+public unsafe struct Foo;	public unsafe struct Foo;
+public class Foo;\r	public class Foo;
+  public class Foo;	public class Foo;
+\tpublic\tclass\tFoo;	public\tclass\tFoo;
+public class\x0bFoo;
+public\x0bclass Foo;
+public class ;	public class ;
+public class\t	public class
+public class\s	public class
+using System;
+using System.Collections.Generic;
+namespace Acme.Widgets	namespace Acme.Widgets
+namespace Acme.Widgets;	namespace Acme.Widgets;
+{
+    public class Widget : IDisposable	public class Widget : IDisposable
+    public sealed partial class Widget<T> : Base<T>, IWidget where T : class, new()
+    internal static class Extensions	internal static class Extensions
+    public abstract class Shape	public abstract class Shape
+    public interface IWidget	public interface IWidget
+    public enum Color : byte	public enum Color : byte
+    public struct Point	public struct Point
+    public readonly struct Point	public readonly struct Point
+    public record Person(string Name, int Age);	public record Person(string Name, int Age);
+    public record struct Pair<T>(T Left, T Right);	public record struct Pair<T>(T Left, T Right);
+    file class Hidden	file class Hidden
+    [Serializable]
+    [Obsolete("use other")]
+    private readonly int _count;
+    private static readonly Dictionary<string, int> Map = new();
+    public int Count { get; private set; }
+    public string Name { get; set; } = "";
+    public int Count => _count;
+    public int Count	public int Count
+    public Widget()	public Widget()
+    public Widget(int count) : base(count)	public Widget(int count) : base(count)
+    public Widget(int count)	public Widget(int count)
+        : this(count, null)
+    ~Widget()
+    public void Dispose()	public void Dispose()
+    public static void Main(string[] args)	public static void Main(string[] args)
+    static async Task<int> Main(string[] args)	static async Task<int> Main(string[] args)
+    public async Task<IEnumerable<T>> LoadAsync<T>(CancellationToken token = default)	public async Task<IEnumerable<T>> LoadAsync<T>(CancellationToken token = default
+    public override string ToString() => Name;
+    public override bool Equals(object obj)	public override bool Equals(object obj)
+    protected virtual void OnChanged(EventArgs e)	protected virtual void OnChanged(EventArgs e)
+    private static IEnumerable<KeyValuePair<string, List<int>>> Pairs(Dictionary<string, List<int>> map)	private static IEnumerable<KeyValuePair<string, List<int>>> Pairs(Dictionary<str
+    public static bool operator ==(Point a, Point b)
+    public static implicit operator int(Point p)	public static implicit operator int(Point p)
+    public T this[int index]	public T this[int index]
+    public event EventHandler Changed;
+    public event EventHandler<EventArgs> Changed	public event EventHandler<EventArgs> Changed
+    public delegate void Handler(object sender, EventArgs e);
+    internal unsafe void Copy(byte* source, int length)	internal unsafe void Copy(byte* source, int length)
+    public void Add(T item) where T : notnull	public void Add(T item) where T : notnull
+    void IDisposable.Dispose()	void IDisposable.Dispose()
+    int IList<T>.IndexOf(T item)	int IList<T>.IndexOf(T item)
+    public (int, string) Split(string input)
+    public int? Find(string key)
+    public string[] Names()	public string[] Names()
+    public List<string> Names() {	public List<string> Names() {
+        if (count == 0)
+        else if (count == 1)
+        else
+        for (int i = 0; i < count; i++)
+        foreach (var item in items)
+        while (true)
+        do
+        switch (color)
+        case Color.Red:
+        default:
+        return count;
+        return new Widget(count);
+        throw new ArgumentNullException(nameof(count));
+        try
+        catch (Exception ex)
+        finally
+        lock (_gate)
+        using (var stream = File.OpenRead(path))
+        using var stream = File.OpenRead(path);
+        var widget = new Widget(1);
+        var total = Compute(a, b);
+        int total = 0;
+        int total	int total
+        string name	string name
+        Console.WriteLine("hi");
+        await Task.Delay(1);
+        await using var conn = Open();
+        yield return item;
+        yield break;
+        goto done;
+        done:
+        items.Add(item);
+        Compute(a, b)
+        x = y;
+        x += 1;
+        get { return _count; }
+        set { _count = value; }
+        get => _count;
+        get;
+        init;
+        #region Helpers
+        #if DEBUG
+        // comment about new things
+        /// <summary>Creates a new widget.</summary>
+        /* block */
+        public const int Max = 10;
+        public static int Total;
+        public static int Total = Compute();
+        public Func<int, int> Twice = x => x * 2;
+        public Func<int, int> Twice	public Func<int, int> Twice
+        Action<string> log	Action<string> log
+        extern alias Foo;
+        global using System.Linq;
+        static void Local() { }	static void Local() { }
+        static int Square(int x) => x * x;
+        int Square(int x) => x * x	int Square(int x) => x * x
+    }
+}
+ new(%else,namespace ;
+default,=,\t
+using @else
+else.
+ \tforreturn\s
+do x!\s
+do if ==\x0b[
+new  {T//new\s
+using Bar
+namespace if do\s
+x;
+?*
+ (*void\s
+void  new(struct :
+static <=>|
+@;<T>\r
+|
+-public <T, U>
+T
+ int\s
+{record interface\s
+=
+;(record\s\s
+*public\s
+<
+\xe9\s
+interface ==![=	interface ==![=
+while
+\xe9 ()
+else
+=partial {:}interface  \r
+new public\s
+List;class {]\x0b
+\s
+@/*\s
+:lockreturn Bar[while
+ \tpublic record ?	public record ?
+:else
+class \x0c\s	class \x0c
+ \tusing lock=>(foreachfoo
+\tpartial\s
+  enum if\s
+= // ,<T>]
+:\r0x1f
+default(while
+//9Listusing namespace ,
+\xe9
+ if >.<case {
+public  // ;internal [.
+)*lockrecord <T>void\s
+ new x
+new record ]
+using : case );
+ Listclass }:/
+[=List
+  defaultwhile
+<default*/struct ]<T, U>default=>
+record  new(?
+//if::
+Foo//.if\s
+void  if record //
+-if
+List
+   *()
+ \t,<T>
+ if case #\s
+.using\s
+(\xe9foreach
+-`
+void Foo() //finally x	void Foo() //finally x
+pulic int X;
+void Foo()&/ default x
+A b(.c<d>.e<f>()	A b(.c<d>.e<f>()
+a b<> ()
+voidFoo
+9
+       tems.Add(item);
+v\roid new ()
+a<b> clas(s Foo;
+lass X = 1;
+struct Fo {	struct Fo {
+void Foo() // (i\rf)	void Foo() // (i\rf)
+    publc async Task<IEnumerable<T(> LoadAsync<T>(CancellationToken token = default)
+a<b c ()
+void Foo() // if ()
+las
+void Foo() //i f x	void Foo() //i f x
+void oo(	void oo(
+a b[c['(
+        public Func<int, int> Twice = x => x * 2
+public stati: implicit operator Foo(int x) {
+a<b>.c<d> clas& Foo;
+      ; items.Add(item);
+it x .if	it x .if
+ar x	ar x
+a[]<b> )()
+   public int< Count	public int< Count
+$@void Foo(int new)
+void Foo() # using x
+clas if
+X )
+       @int Square(int x) => x * x	@int Square(int x) => x * x
+void Foo() // (#f)	void Foo() // (#f)
+=x = foo(y)
+int x9.if	int x9.if
+voidfoo()\s\s
+global:System.String Foo() {
+vid Foo(new(x))	vid Foo(new(x))
+public tatic implicit operator A(Bb)	public tatic implicit operator A(Bb)
+a" bA<c<d>>(x)
+        fin lly	fin lly
+List<)tring> Foo() {
+()
+public recor struct Foo;
+        lo=k (_gate)
+void= F<oo() { new }
+x y; // class Fo[;
+x = fo(y)
+event EvntHandler Foo;
+    [Serializ.ble]
+( .     : this(count, null)
+  n_w void Foo()	n_w void Foo()
+    [Obsoete("use other")]
+    public string[( Names()	public string[( Names()
+        public Fun[<int,# int> Twice
+int i=<f
+    publicstring Name { get; set; } = "";
+void Foo(x) !ew	void Foo(x) !ew
+       retur\tn new Widget(count);
+reion Foo	reion Foo
+ class Foo	class Foo
+9 if
+usig System;
+void Foo(x, new -y)
+a $b
+a@b<c>(.d<e>
+void Foo() "here T : new {
+Aa<b;c> d()
+v9id Foo() => x;

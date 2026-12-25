@@ -9946,6 +9946,156 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_ssh.rs::in_process_ssh_reuses_a_connection_or_replaces_a_refused_one"
+    },
+    "REQ-DAG-940": {
+      "statement": "A commit count that runs beside graph verification is returned only after every check passes; a wrong edge under a stale or recomputed checksum selects the object walk and a missing root is an error without output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::concurrent_count_verification_gates_the_answer"
+    },
+    "REQ-DAG-941": {
+      "statement": "Deferred graph loading with its postponed checks accepts exactly the graphs the eager reader accepts and exposes the same rows, under bit flips and truncation of every layer with stale and recomputed checksums.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/commit_graph.rs::deferred_verification_agrees_with_eager_loading_under_faults"
+    },
+    "REQ-DAG-942": {
+      "statement": "Seeded histories with merges, octopus merges, skewed dates, layered and partial graph coverage, shallow boundaries, grafts and damaged layers count the commits that an independent reachability model and C Git count.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::seeded_graph_counts_match_the_reachability_model"
+    },
+    "REQ-PARITY-941": {
+      "statement": "Reference listings name the end of a symbolic chain as the symbolic target and as the current branch, and omit symbolic references whose chain ends at a missing name or loops, as C Git does in files and reftable stores.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::symbolic_chains_and_dangling_targets_list_as_git"
+    },
+    "REQ-PARITY-942": {
+      "statement": "Seeded loose, packed, peeled, nested and symbolic references list as C Git lists them in every writer state, including stale lock files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::seeded_ref_listings_match_git_in_every_writer_state"
+    },
+    "REQ-PARITY-943": {
+      "statement": "A reference listing paused after its packed-refs snapshot lists every reference a concurrent writer left alone once with its value, and each touched reference in its old or new state.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::ref_listings_cross_concurrent_packing_and_updates"
+    },
+    "REQ-PARITY-944": {
+      "statement": "Seeded blame over nested and renamed paths with a merged side branch matches C Git with and without changed-path filters.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::seeded_blame_follows_nested_and_moved_paths"
+    },
+    "REQ-PARITY-945": {
+      "statement": "A single flipped pack bit makes blame, diff and rev-list fail or print exactly the intact output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::damaged_packs_fail_closed_for_diff_and_blame"
+    },
+    "REQ-PARITY-946": {
+      "statement": "Hunk headings selected by the built-in diff drivers match C Git on the recorded probes, with and without context, for index-reading and tree-to-tree comparisons.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_builtin_funcname.rs::corpus_headings_match_git"
+    },
+    "REQ-PARITY-947": {
+      "statement": "Heading attributes come from worktree .gitattributes files and info/attributes, from index entries only in comparisons that read the index, and never from a compared commit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_builtin_funcname.rs::attribute_sources_match_git"
+    },
+    "REQ-PERF-920": {
+      "statement": "A covered commit count reads no commit through the object database at 1,500, 3,000 and 6,000 commits, with and without commits above the graph.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w50_read_hotspot_scaling.rs::graph_count_reads_no_commit_at_any_size"
+    },
+    "REQ-PERF-921": {
+      "statement": "Blame of a nested file resolves a bounded number of trees per commit at 1,100, 2,200 and 4,400 commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w50_read_hotspot_scaling.rs::nested_blame_tree_scans_grow_linearly"
+    },
+    "REQ-PERF-922": {
+      "statement": "Listing packed or loose references opens the pack catalog a constant number of times and reads a bounded number of objects per reference at 40, 80 and 160 references.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w50_read_hotspot_scaling.rs::ref_listing_work_is_linear_in_refs"
+    },
+    "REQ-PERF-923": {
+      "statement": "A clean worktree diff stats each tracked file a bounded number of times and opens none, and a staged diff is independent of the worktree size, at 64, 128 and 256 files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::diff_stat_io_is_linear_in_tracked_files_and_never_reads_clean_ones"
+    },
+    "REQ-PARITY-948": {
+      "statement": "Sources that tie on similarity for one destination pair in the order of C Git's four candidate slots, for renames and copies, in raw, name-status and summary output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_rename_ties.rs::tied_sources_pair_in_slot_order"
+    },
+    "REQ-PARITY-949": {
+      "statement": "Seeded mixes of deleted, modified, unchanged and exactly renamed sources pair with each destination as C Git pairs them.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_rename_ties.rs::seeded_source_mixes_match_c_git"
+    },
+    "REQ-PARITY-961": {
+      "statement": "Seeded two-commit trees with additions, deletions, mode changes, symbolic links, binary and empty files, quoted paths, renames and copies print the same patch, stat, numstat, raw, name-status and summary output as C Git in SHA-1 and SHA-256 repositories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::seeded_tree_diffs_match_git"
+    },
+    "REQ-PARITY-962": {
+      "statement": "Colored diff output leaves indentation tabs uncolored and marks trailing blanks, spaces before a tab, space indentation and tabs in the indent as core.whitespace selects, for added, removed and context lines, byte for byte as C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::colored_whitespace_marks_match_git"
+    },
+    "REQ-PARITY-963": {
+      "statement": "Default and minimal text diffs of seeded file pairs mark the same lines as changed as C Git, with and without the indent heuristic, at every tested context width.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_alignment_parity.rs::seeded_pairs_align_like_git"
+    },
+    "REQ-PARITY-964": {
+      "statement": "File shapes that isolate one alignment rule each, including frequent lines, sliding groups and the indent heuristic, produce the same hunks as C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_alignment_parity.rs::distilled_shapes_align_like_git"
+    },
+    "REQ-PARITY-965": {
+      "statement": "Text comparisons that exceed the default search cost limit produce the same hunks as C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_alignment_parity.rs::costly_searches_align_like_git"
+    },
+    "REQ-PARITY-966": {
+      "statement": "Colored extended headers, colored statistics, the object IDs of text and binary patches under --binary, and a patch printed after raw rows match C Git byte for byte over additions, deletions, mode changes, renames, copies, rewrites, binary files and symbolic links.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::headers_statistics_and_combined_formats_match_git"
+    },
+    "REQ-PARITY-967": {
+      "statement": "Blame attributes repeated lines beside inserted, deleted, repeated and moved blocks to the same commits as C Git over seeded histories, by default, with -w and with --minimal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::seeded_blame_of_sliding_changes_matches_git"
+    },
+    "REQ-PARITY-968": {
+      "statement": "log -L places an added block that can slide through equal lines at the boundary C Git chooses by indentation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w50_read_hotspot_audit.rs::line_history_places_a_sliding_change_by_indentation"
+    },
+    "REQ-PARITY-969": {
+      "statement": "An attribute file that is a directory, a symbolic link, a dangling link or behind a linked directory, or a core.attributesFile setting, changes neither the patch text nor the exit status of a diff.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_builtin_funcname.rs::unreadable_attribute_sources_keep_the_patch"
     }
   }
 }

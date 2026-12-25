@@ -1,0 +1,336 @@
+int main(int argc, char **argv)	int main(int argc, char **argv)
+static int foo(void)	static int foo(void)
+static inline struct bar *baz(struct qux *q,	static inline struct bar *baz(struct qux *q,
+void foo(void);	void foo(void);
+struct foo {	struct foo {
+struct foo;	struct foo;
+typedef struct foo foo_t;	typedef struct foo foo_t;
+enum state {	enum state {
+union u {	union u {
+class Widget : public Base {	class Widget : public Base {
+template <typename T>	template <typename T>
+namespace ns {	namespace ns {
+extern "C" {	extern "C" {
+#define FOO(x) (x)
+#include <stdio.h>
+#ifdef CONFIG_FOO
+out:
+out:\s
+out:\t
+out:;	out:;
+out: ;	out: ;
+out: // done
+out: /* done */
+out: / * not a comment	out: / * not a comment
+out:/	out:/
+out:x	out:x
+out :	out :
+err_free_mem:
+default:
+default: break;	default: break;
+case 1:	case 1:
+case FOO: return 0;	case FOO: return 0;
+public:
+private:
+protected:
+public Q_SLOTS:	public Q_SLOTS:
+foo::bar()	foo::bar()
+Foo::Foo(int x) : x_(x)	Foo::Foo(int x) : x_(x)
+::global()	::global()
+:: spaced()	:: spaced()
+::\ttabbed()	::\ttabbed()
+::9
+::
+:::
+::::x
+::\s
+a::b:	a::b:
+a:b:	a:b:
+a:
+_:
+_x9:
+9x:
+x9y: z	x9y: z
+label: goto out;	label: goto out;
+\tindented_label:
+\treturn 0;
+ int indented(void)
+\tint tabbed(void)
+}
+{
+/* comment */
+// comment
+* bullet
+$dollar
+_underscore	_underscore
+__attribute__((unused))	__attribute__((unused))
+DEFINE_MUTEX(lock);	DEFINE_MUTEX(lock);
+EXPORT_SYMBOL_GPL(foo);	EXPORT_SYMBOL_GPL(foo);
+MODULE_LICENSE("GPL");	MODULE_LICENSE("GPL");
+static const struct file_operations fops = {	static const struct file_operations fops = {
+operator==(const A &a, const A &b)	operator==(const A &a, const A &b)
+x	x
+X	X
+z:
+A::B::C	A::B::C
+"string"
+0number
+a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d e f g h i j k l m n o p q r s t u v w x y z	a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d e f g h i j k l m n
+static int trailing(void)\s\s\s	static int trailing(void)
+static int crlf(void)\r	static int crlf(void)
+out:\r
+out: \r
+out:\x0b
+out:\x0c//
+static int caf\xc3\xa9(void)	static int caf\xc3\xa9(void)
+static int bad\xe9(void)	static int bad
+\xe9lan(void)
+foo:\xe9	foo:
+::\x0bvt()	::\x0bvt()
+::\r\rcr()	::\r\rcr()
+default:foo operator	default:foo operator
+  int ]private,foo:foo {#define\s
+~return\s
+operator\tstruct\s	operator\tstruct
+union static operatordefault:privatefoo\s	union static operatordefault:privatefoo
+*/else"C"int\s
+foo union #define {template) {	foo union #define {template) {
+footypedef\s	footypedef
+else\xe9 \r	else
+return using %	return using %
+namespace foo\s	namespace foo
+\xc3\xa9foo:
+ foo:case\s
+goto int\s	goto int
+!
+:namespace\s
+private,namespace \xe9using\s	private,namespace\s
+/
+typedef }foo @Bar9]	typedef }foo @Bar9]
+enum else	enum else
+foo:return\s	foo:return
+\tfoo struct using enum namespace enum |
+int 9	int 9
+"C"enum =
+_q	_q
+class "C"class typedef\s	class "C"class typedef
+|
+ operatorgoto extern `
+templateclass\s	templateclass
+using template	using template
+return privateusing foo:'=	return privateusing foo:'=
+$default:;class default:template#define struct\s
+int elsedefault:union #define extern footypedef  {	int elsedefault:union #define extern footypedef  {
+operatornamespace enum +typedef\s	operatornamespace enum +typedef
+,extern elsegoto }[
+typedef operator	typedef operator
+;foodefault:operator{\xe9}extern\s
+\tfoo:foogoto\s
+using typedef goto enum foo:#define\s	using typedef goto enum foo:#define
+\t\tunion public:return $goto  \r
+foo:#define \xe9extern default:extern foo:foo\s	foo:#define\s
+foo:#define #define  <enum\s	foo:#define #define  <enum
+default:struct private'struct\s	default:struct private'struct
+enum case ,	enum case ,
+\renum default:using case public:templatefoo:
+fooelseoperatorreturn \x0c\xe9	fooelseoperatorreturn \x0c
+\t[template&
+return typedef typedef ==\r	return typedef typedef ==
+default:enum template	default:enum template
+typedef elsepublic:_qunion  \r	typedef elsepublic:_qunion
+ \tclass enum :
+enum 'using else	enum 'using else
+ :operator
+templatedefault:foo	templatedefault:foo
+templateusing extern using\s	templateusing extern using
+`static  typedef\s
+ "C"]static namespace enum #define operator\s
+templateelsetypedef ==enum\s	templateelsetypedef ==enum
+struct fooreturn\s	struct fooreturn
+  static <
+default:templateclass 0x1f\r	default:templateclass 0x1f
+extern namespace foo:	extern namespace foo:
+foo:0x1f	foo:0x1f
+class #	class #
+static fooint\s	static fooint
+union struct class class templateclass\s	union struct class class templateclass
+\tstruct "C"/*
+struct goto return foo case #define\s	struct goto return foo case #define
+*static\s
+\xc3\xa9
+'default:namespace =\\"C"=>\\
+enum {case\s	enum {case
+enum goto union "C"*default:+namespace\s	enum goto union "C"*default:+namespace
+typedef elseextern enum\s	typedef elseextern enum
+struct class //	struct class //
+foo	foo
+namespace default:struct \\goto namespace\s	namespace default:struct \\goto namespace
+"C"int struct private#
+#define enum public:= \r
+namespace @foo default:foo\s	namespace @foo default:foo
+Bar9static default:static enum %	Bar9static default:static enum %
+else~\x0b<	else~\x0b<
+privatetemplatestruct  {	privatetemplatestruct  {
+foo:operator	foo:operator
+foo\x0coperatorelsenamespace namespace !#define\s	foo\x0coperatorelsenamespace namespace !#define
+  :operator
+default:return\s	default:return
+foo else\xe9foo:default:operator	foo else
+return default:foo|operator	return default:foo|operator
+private]"C""C"	private]"C""C"
+int  using\s	int  using
+int foo:@namespace return\s	int foo:@namespace return
+templateoperator;\s	templateoperator;
+union enum\s	union enum
+return enum goto ~	return enum goto ~
+default:elseusing "C"#union goto else	default:elseusing "C"#union goto else
+ #define elseenum goto\s
+public:static\s	public:static
+using }^	using }^
+enum foo:	enum foo:
+default:case foo:public:case private	default:case foo:public:case private
+template  struct\s	template  struct
+*/foo
+public:operatordefault:else	public:operatordefault:else
+case private	case private
+int !default:	int !default:
+enum foo namespace\s	enum foo namespace
+typedef\s	typedef
+static struct goto foo:foostruct\s	static struct goto foo:foostruct
++operator{
+foo: :: struct foo: *	foo: :: struct foo: *
+\tfoo:\s
+ \tx :: case default:public:(\t
+return class\s	return class
+ ::(\t
+class\s	class
+x+\x0b\r	x+\x0b
+ \t//
+.public::: struct "
+return )default:::	return )default:::
+\x0bpublic:\x0b\t \x0b
+;x
+ private
+::{#define  {
+//return xint\s
+=Bar9:struct  \r
+::(#define\s
+ \t//private
+ \t//=(struct :';
+::/*static <
+case ;foo: \t::	case ;foo: \t::
+  xstruct\s
+;//return\s
+]\s
+\tfoo
+//
+public:::\x0b//	public:::\x0b//
+foo:\s
+:: public:{::private\s	:: public:{::private
+-::^static x
+foo:://	foo:://
+({foo"struct \xe9 {
+static\s	static
+\rdefault:
+,:: case :: {
+::Bar9return  {	::Bar9return  {
+case\s	case
+ ::\s
+{):
+/*
+return :	return :
+x/*"+)(	x/*"+)(
+*/int int ;_q//foo: \r
+ static elsereturn\s
+ #define x/*)//\s
+ \r
+return -.	return -.
+:else elsex
+struct @:: x	struct @:: x
+fooprivate:
+int \x0c	int \x0c
+ foo: foo::)
+ \t:
+)
+\t9+
+//\t <
+.\x0b::x{
+\s
+;foo: */\x0b
+ \t{)\xc3\xa9$case \x0bprivate|
+:://\t
+struct case static \x0b)// \r	struct case static \x0b)//
+int else::	int else::
+~#define /*
+int  \rx\\;*	int  \rx\\;*
+foo==|int\s	foo==|int
+^- \r"
+class "C"clss9 typedef\s	class "C"clss9 typedef
+ fo/o:case\s
+int  using	int  using
+default:@oo operator	default:@oo operator
+:=
+oo::Foo(int x) : x_(x)	oo::Foo(int x) : x_(x)
+using typedef goto enu_ foo:#define\s	using typedef goto enu_ foo:#define
+\xe9la_(vo'id)
+{eum else
+=tatic int bad\xe9(vid)
+\t[t-emplate&
+`stati[xc  typedef\s
+template <typ\teame T>	template <typ\teame T>
+class Widget : public ;ase {	class Widget : public ;ase {
+o@ut:\x0c//	o@ut:\x0c//
+:: spac,d()	:: spac,d()
+default: brea k;	default: brea k;
+static fo'oint\s	static fo'oint
+@truct class //
+ #define elseenu9m goto\s
+/!
+DEFINEMUTEX(loc-k);	DEFINEMUTEX(loc-k);
+\xc3\r
+default:elseusing "C"#u'nion goto else	default:elseusing "C"#u'nion goto else
+int mai(int argc, char **argv)	int mai(int argc, char **argv)
+static (nt crlf(void)\r	static (nt crlf(void)
+Aperatornamespace enu/m +typedef\s	Aperatornamespace enu/m +typedef
+foo<::bar()	foo<::bar()
+:\x0bvt()
+#define enu#m public= \r
+#ifdef CONF:G_FO
+goto it\s	goto it
+\ts;truct "C"/*
+ou:;	ou:;
+'default:namespace =\\"C"=*>\\
+_/	_/
+defau!t:	defau!t:
+dfault:enum template	dfault:enum template
+uion e9num\s	uion e9num
+static con-t struct file_operation- fops = {	static con-t struct file_operation- fops = {
+o<u9:\x0b	o<u9:\x0b
+typdef opertor	typdef opertor
+return e um goto ~	return e um goto ~
+"oo:operator
+'enum else
+DEFINE_MUTX(lock)	DEFINE_MUTX(lock)
+prot@ected:	prot@ected:
+"out :
+:: spaced)	:: spaced)
+#out:
+foo:#define \xe9extern default:extern foo(foo\s	foo:#define\s
+_	_
+`statc  typ"def\s
+Bar9stati defaul:static enum %	Bar9stati defaul:static enum %
+retur(n enum goto ~	retur(n enum goto ~
+\tfoo:-foogoto\s
+namespace,default:struct \\goto namespace\s	namespace,default:struct \\goto namespace
+defaultreturn\s	defaultreturn
+~retu\tr\t\s
+foo else\xe9foo:default:operatr	foo else
+:MODULE_LICENSE("GP{L");
+ tatic int traiAing(void)\s\s\s
+namespace deault:struct \\goto namesace\s	namespace deault:struct \\goto namesace
+#i#def CONFIG_FOO
+out: /* @one <*/
+int foo:@namespae return\s	int foo:@namespae return
+out: /* done, */
+enum {c$se\s	enum {c$se
+,extern elsegoto /[

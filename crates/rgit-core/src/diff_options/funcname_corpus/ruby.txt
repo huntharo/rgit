@@ -1,0 +1,182 @@
+class Foo	class Foo
+class Foo < Bar	class Foo < Bar
+module Foo	module Foo
+def foo	def foo
+def foo(a, b)	def foo(a, b)
+  def foo	def foo
+\tdef foo	def foo
+def self.foo	def self.foo
+class
+class\s	class
+classx
+class\tx	class\tx
+module
+module\s	module
+modulex
+def
+def\s	def
+defx
+def\tx	def\tx
+def(x)
+def x; end	def x; end
+class << self	class << self
+  class << self	class << self
+Class Foo
+DEF foo
+x = class Foo
+attr_reader :foo
+describe "x" do
+it "x" do
+context "x" do
+begin
+if x
+unless x
+while x
+def \xe9	def\s
+def foo\s\s	def foo
+def foo # c	def foo # c
+class Foo; end	class Foo; end
+module Foo::Bar	module Foo::Bar
+private def foo
+  private def foo
+public def foo
+protected def foo
+private_class_method def foo
+define_method(:foo) do
+alias foo bar
+defend<self.|_q \xe9
+\t|self.@#
+<def^`
+self.'self.
+\xe9class;\t
+%
+ <self.def<//
+\x0bself.\t
+/*~\t\tclass/
+_q=>moduleclassfoo
+self.
+%;moduleend$
+module(;self."end\tfoo
+]<
+classendself.
+<>
+  << endfoo'
+end\xe9\t \tmodule
+fooclassself./*def
+<end:@+foo<class
+module\r
+Bar9
+:<
+end,
+self.class
+ /
+ self.endBar9
+ \t,\xc3\xa9
+\s\s
+! ::foo;
+;self.
+end;\x0c^x
+ self.\s
+ );foo~<self.\t;
+module\tdefself.\t\s	module\tdefself.
+self.`
+Bar9self.\s
+9\s
+<module ;;
+% \tfoomodule
+end\x0bself.
+< \r
+class;\t
+self.module def}*/classfoo
+self.\tendend foo
+\s
+end<
+;\s
+ end
+end
+classmoduleend;classself.;
+  self.;::end
+/";self.def
+\xe9"
+? ]
+\t;classmoduledef0x1f\x0cend
+-\tenddefend
+ <\tendfoo\tdef\t
+@;|x;
+ \tfoo
+ \tfoo<self.;"\tendmodule
+  endxfoodef//\tself.;
+module)
+\tclass;\t
+&+
+self.</*end
+modul#e Foo
+"f
+# 'def foo
+  def fo	def fo
+modlex
+def{ foo
+ <f
+[ef foo
+private_!lass_method def foo
+cla@s << self
+alias foo ba,r
+def x;\tend	def x;\tend
+module#x
+de$(x
+[Class F&o
+privae_class_method def foo
+Cl'ass Foo
+def fo(a, b)	def fo(a, b)
+de foo #\s
+def;
+clas<\s
+Class :Foo
+de"f foo\s\s
+class Fo A< Bar	class Fo A< Bar
+def fo$o # c	def fo$o # c
+d,f foo(a, &b)
+lassx
+attr_rea\rder :foo
+de scri[e "x" do
+  d\rf foo
+unles[s x
+modxulex
+de@x
+context "x" o
+d!efx
+ef
+def fo # c	def fo # c
+  rivate def foo
+clss
+de#9f\s
+mdule\s
+  priva{e def foo
+publ{c def foo
+rivate d*ef foo
+d,scribe "x" do
+class << se=lf	class << se=lf
+!module Foo::Bar
+conte(t "x" do
+whilex
+m_odue
+clas\t
+,d'ef(x)
+def\t\t	def
+lass Foo; end
+{ private def foo
+e(x)
+attr_rea=der :foo
+)def(x)
+\tde\t foo
+attr_read$er :foo
+defi(e_method(:foo) do
+def *foo	def *foo
+it "x" &
+class Foo < -Bar	class Foo < -Bar
+od"le
+p\trotected def foo
+def \rfoo\s\s	def \rfoo
+at\rr_reader :foo
+def x; ed	def x; ed
+attr_reader&:foo

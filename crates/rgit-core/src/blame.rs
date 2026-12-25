@@ -13,7 +13,7 @@ use similar::DiffOp;
 use crate::{
     BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
     diff::WorktreeRead,
-    diff_options::DiffAlgorithm,
+    diff_options::{DiffAlgorithm, alignment::align_text},
     inspection::{InspectionObjects, decode_tree, store_corrupt, validate_path},
     log_show::Commit,
     store::commit_graph::{BitSet, WalkGraph},
@@ -88,6 +88,9 @@ const IGNORED: u8 = 1;
 const UNBLAMABLE: u8 = 2;
 const MAX_COPY_SOURCES: usize = 4096;
 const BLOCK_WORK_LIMIT: usize = 64_000_000;
+/// Readers resolving one look-ahead batch of tree paths.
+#[cfg(unix)]
+const BATCH_WORKERS: usize = 4;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Source {
@@ -850,18 +853,16 @@ impl Repository {
                         }
                         if next_tree != current_tree {
                             #[cfg(unix)]
-                            if seen_commits >= next_batch
-                                && excluded.is_empty()
-                                && source.path == path
-                                && !path.contains(&b'/')
-                            {
+                            if seen_commits >= next_batch && excluded.is_empty() {
                                 next_batch = seen_commits + 4096;
                                 batch_tree_entries(
                                     &mut objects,
                                     &mut tree_components,
                                     graph,
                                     cur_pos,
-                                    path,
+                                    &source.path,
+                                    // Filters describe the requested path only.
+                                    use_bloom && source.path == path,
                                     hash,
                                 )?;
                             }
@@ -1113,6 +1114,8 @@ type TreeEntryCache = HashMap<Vec<u8>, HashMap<ObjectId, Option<(TreeMode, Objec
 // root or a negative Bloom filter ends the run. Workers only populate the
 // ordinary tree component cache. The serial walk still owns attribution,
 // limits and error ordering, retrying any uncached lookup in history order.
+// A nested path resolves one component per level. Each worker memoizes the
+// subtrees its own run shares, so only chunk boundaries repeat a read.
 #[cfg(unix)]
 fn batch_tree_entries(
     objects: &mut InspectionObjects,
@@ -1120,15 +1123,18 @@ fn batch_tree_entries(
     graph: &WalkGraph,
     mut pos: u32,
     path: &[u8],
+    filtered: bool,
     hash: crate::store::HashKind,
 ) -> Result<(), Error> {
+    let root = path.split(|&b| b == b'/').next().unwrap_or(path);
     let mut trees = Vec::new();
-    while trees.len() < 4096 && !graph.unchanged(pos) {
+    while trees.len() < 4096 && !(filtered && graph.unchanged(pos)) {
         let &[parent] = &graph.parents(pos)[..] else {
             break;
         };
         let tree = graph.tree(parent)?.into();
-        if cache.get(path).is_some_and(|rows| rows.contains_key(&tree)) {
+        // A root tree whose first component is known was already walked.
+        if cache.get(root).is_some_and(|rows| rows.contains_key(&tree)) {
             break;
         }
         trees.push(tree);
@@ -1137,7 +1143,7 @@ fn batch_tree_entries(
     if trees.len() < 1024 {
         return Ok(());
     }
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(BATCH_WORKERS));
     let io = crate::fsx::current_io_scope();
     std::thread::scope(|scope| {
         let mut jobs = Vec::new();
@@ -1652,87 +1658,6 @@ fn read_file(
     })
 }
 
-/// Record each edit by the number of matches preceding it. An insertion
-/// and deletion at the same index form a replacement, even when one side
-/// can slide past repeated lines without changing the matched text.
-fn compact_matches(mapping: &mut [Option<usize>], old: &[Cow<'_, [u8]>], new: &[Cow<'_, [u8]>]) {
-    let mut deleted = Vec::new();
-    let mut inserted = Vec::new();
-    let (mut x, mut y) = (0, 0);
-    for (j, i) in mapping.iter().enumerate() {
-        if let Some(i) = *i {
-            deleted.push(i - x);
-            inserted.push(j - y);
-            (x, y) = (i + 1, j + 1);
-        }
-    }
-    deleted.push(old.len() - x);
-    inserted.push(new.len() - y);
-
-    compact_gaps(&mut deleted, &inserted, old);
-    compact_gaps(&mut inserted, &deleted, new);
-    mapping.fill(None);
-    (x, y) = (0, 0);
-    for k in 0..deleted.len() - 1 {
-        x += deleted[k];
-        y += inserted[k];
-        mapping[y] = Some(x);
-        x += 1;
-        y += 1;
-    }
-}
-
-/// Moving a gap by one match exchanges its first and last boundary
-/// lines. Merge gaps that touch and reconsider the enlarged interval.
-/// Prefer the last position paired with an edit on the other side.
-fn compact_gaps(gaps: &mut [usize], other: &[usize], lines: &[Cow<'_, [u8]>]) {
-    let mut offset = 0;
-    let mut k = 0;
-    while k < gaps.len() {
-        if gaps[k] == 0 {
-            k += 1;
-            continue;
-        }
-        let mut size = std::mem::take(&mut gaps[k]);
-        let first = loop {
-            while k > 0 && lines[offset + k - 1] == lines[offset + k - 1 + size] {
-                k -= 1;
-                let merged = std::mem::take(&mut gaps[k]);
-                offset -= merged;
-                size += merged;
-            }
-            let first = k;
-            let before = size;
-            while k + 1 < gaps.len() && lines[offset + k] == lines[offset + k + size] {
-                k += 1;
-                size += std::mem::take(&mut gaps[k]);
-            }
-            if before == size {
-                break first;
-            }
-        };
-        // For an unpaired change, prefer EOF or a split following
-        // blank separators. max_by_key breaks ties downwards.
-        let after_blank = |i: usize| i > 0 && lines[i - 1].trim_ascii().is_empty();
-        let position = (first..=k)
-            .max_by_key(|&p| {
-                let start = offset + p;
-                let end = start + size;
-                if other[p] != 0 {
-                    4
-                } else if end == lines.len() {
-                    3
-                } else {
-                    u8::from(after_blank(start)) + u8::from(after_blank(end))
-                }
-            })
-            .unwrap_or(k);
-        gaps[position] = size;
-        offset += size;
-        k += 1;
-    }
-}
-
 /// Git's zero-context line comparison leaves complete matching tail
 /// blocks outside hunk compaction. Keep the block's first (possibly
 /// partial) line in the comparison. This matters for repeated separators.
@@ -1745,131 +1670,6 @@ fn fixed_tail(old: &File, new: &File) -> usize {
         .count();
     let boundary = new.data.len() - blocks * 1024;
     new.lines.len() - new.lines.partition_point(|l| l.start <= boundary)
-}
-
-/// Find the crossing of the two shortest edit frontiers. Each diagonal
-/// holds the furthest old-line coordinate reached at this edit distance.
-/// Visit deletions first, reversing diagonal order on the return walk.
-fn crossing(old: &[usize], new: &[usize]) -> Result<(usize, usize), Error> {
-    let (n, m) = (old.len(), new.len());
-    let (mut front, mut back) = (vec![None; n + m + 3], vec![None; n + m + 3]);
-    for depth in 0..=(n + m).div_ceil(2) {
-        for reverse in [false, true] {
-            let (here, other) = if reverse {
-                (&mut back, &front)
-            } else {
-                (&mut front, &back)
-            };
-            // Inserts and deletes cannot exceed their respective file lengths.
-            let lo = depth.saturating_sub(n);
-            let hi = depth.min(m);
-            for step in lo..=hi {
-                let inserts = if reverse { hi - (step - lo) } else { step };
-                let slot = m + 1 + depth - 2 * inserts;
-                let mut x = if depth == 0 {
-                    0
-                } else {
-                    let delete = here[slot - 1].map(|x: usize| x + 1);
-                    let Some(x) = delete.max(here[slot + 1]) else {
-                        continue;
-                    };
-                    x
-                };
-                let Some(mut y) = (x + m + 1).checked_sub(slot) else {
-                    continue;
-                };
-                if x > n || y > m {
-                    continue;
-                }
-                while x < n
-                    && y < m
-                    && if reverse {
-                        old[n - 1 - x] == new[m - 1 - y]
-                    } else {
-                        old[x] == new[y]
-                    }
-                {
-                    x += 1;
-                    y += 1;
-                }
-                here[slot] = Some(x);
-                let opposite = n + m + 2 - slot;
-                if (n + m) % 2 != usize::from(reverse)
-                    && other[opposite].is_some_and(|end| end + x >= n)
-                {
-                    return Ok(if reverse { (n - x, m - y) } else { (x, y) });
-                }
-            }
-        }
-    }
-    Err(store_corrupt("Blame alignment has no crossing"))
-}
-
-/// Remove lines with no possible partner before the Myers walk. Keep
-/// original line numbers so excluded lines remain part of each edit.
-fn match_middle(
-    old: &[Cow<'_, [u8]>],
-    new: &[Cow<'_, [u8]>],
-    front: usize,
-    back: usize,
-    mapping: &mut [Option<usize>],
-    minimal: bool,
-) -> Result<(), Error> {
-    if front + back == old.len().min(new.len()) {
-        return Ok(());
-    }
-    let mut ids = HashMap::new();
-    let mut freq = Vec::new();
-    let mut intern = |line, side: usize| {
-        let id = *ids.entry(line).or_insert_with(|| {
-            freq.push([0usize; 2]);
-            freq.len() - 1
-        });
-        freq[id][side] += 1;
-        id
-    };
-    let a: Vec<_> = old.iter().map(|l| intern(l.as_ref(), 0)).collect();
-    let b: Vec<_> = new.iter().map(|l| intern(l.as_ref(), 1)).collect();
-    drop(ids);
-    let candidates = |lines: &[usize], side: usize| {
-        let middle = &lines[front..lines.len() - back];
-        if minimal {
-            return (front..lines.len() - back)
-                .filter(|&i| freq[lines[i]][side] != 0)
-                .collect::<Vec<_>>();
-        }
-        crate::diff_options::counts::candidate_positions(middle, &freq, side, lines.len())
-            .map(|i| front + i)
-            .collect()
-    };
-    let left = candidates(&a, 1);
-    let right = candidates(&b, 0);
-    let x: Vec<_> = left.iter().map(|&i| a[i]).collect();
-    let y: Vec<_> = right.iter().map(|&i| b[i]).collect();
-    let mut stack = vec![(0..x.len(), 0..y.len())];
-    while let Some((mut u, mut v)) = stack.pop() {
-        while !u.is_empty() && !v.is_empty() && x[u.start] == y[v.start] {
-            mapping[right[v.start]] = Some(left[u.start]);
-            u.start += 1;
-            v.start += 1;
-        }
-        while !u.is_empty() && !v.is_empty() && x[u.end - 1] == y[v.end - 1] {
-            u.end -= 1;
-            v.end -= 1;
-            mapping[right[v.end]] = Some(left[u.end]);
-        }
-        if u.is_empty() || v.is_empty() {
-            continue;
-        }
-        let (p, q) = crossing(&x[u.clone()], &y[v.clone()])?;
-        if (p, q) == (0, 0) || (p, q) == (u.len(), v.len()) {
-            return Err(store_corrupt("Blame alignment made no progress"));
-        }
-        let (i, j) = (u.start + p, v.start + q);
-        stack.push((i..u.end, j..v.end));
-        stack.push((u.start..i, v.start..j));
-    }
-    Ok(())
 }
 
 fn line_matches(
@@ -1891,52 +1691,35 @@ fn line_matches(
         + (fixed..a.min(b) - front)
             .take_while(|&i| old_keys[a - i - 1] == new_keys[b - i - 1])
             .count();
-    for (i, slot) in mapping[..front].iter_mut().enumerate() {
-        *slot = Some(i);
-    }
-    for (i, slot) in mapping[b - back..].iter_mut().enumerate() {
-        *slot = Some(a - back + i);
-    }
     if (a - front - back).saturating_mul(b - front - back) > 16_000_000 {
         return Err(store_corrupt("Blame line alignment limit exceeded"));
     }
-    if matches!(
+    // Lines in the fixed tail cannot supply partners. Including their
+    // keys can change which lines the search considers.
+    let old_text: Vec<_> = (0..a - fixed).map(|i| old.line(i)).collect();
+    let new_text: Vec<_> = (0..b - fixed).map(|i| new.line(i)).collect();
+    let ops = align_text(
+        &old_keys[..a - fixed],
+        &new_keys[..b - fixed],
         algorithm,
-        DiffAlgorithm::Patience | DiffAlgorithm::Histogram
-    ) {
-        let ops = crate::diff_options::alignment::align(
-            &old_keys[front..a - back],
-            &new_keys[front..b - back],
-            algorithm,
-        );
-        for op in ops {
-            if let DiffOp::Equal {
-                old_index,
-                new_index,
-                len,
-            } = op
-            {
-                for offset in 0..len {
-                    mapping[front + new_index + offset] = Some(front + old_index + offset);
-                }
+        &[],
+        Some([&old_text, &new_text]),
+    );
+    for op in ops {
+        if let DiffOp::Equal {
+            old_index,
+            new_index,
+            len,
+        } = op
+        {
+            for offset in 0..len {
+                mapping[new_index + offset] = Some(old_index + offset);
             }
         }
-        compact_matches(&mut mapping, &old_keys, &new_keys);
-        return Ok(mapping);
     }
-    // Lines in the fixed tail cannot supply partners. Including their
-    // keys in candidate selection can change the Myers crossing.
-    let (old_head, new_head) = (&old_keys[..a - fixed], &new_keys[..b - fixed]);
-    let mapping_head = &mut mapping[..b - fixed];
-    match_middle(
-        old_head,
-        new_head,
-        front,
-        back - fixed,
-        mapping_head,
-        algorithm == DiffAlgorithm::Minimal,
-    )?;
-    compact_matches(mapping_head, old_head, new_head);
+    for (i, slot) in mapping[b - fixed..].iter_mut().enumerate() {
+        *slot = Some(a - fixed + i);
+    }
     Ok(mapping)
 }
 

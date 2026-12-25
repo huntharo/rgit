@@ -1,0 +1,315 @@
+fn main() {	fn main() {
+    fn inner() {	fn inner() {
+\tfn tab() {	fn tab() {
+pub fn foo() {	pub fn foo() {
+pub(crate) fn foo() {	pub(crate) fn foo() {
+pub(super) fn foo() {	pub(super) fn foo() {
+pub(in crate::a) fn foo() {	pub(in crate::a) fn foo() {
+pub (crate) fn foo() {
+pub  fn foo() {	pub  fn foo() {
+pub\tfn foo() {	pub\tfn foo() {
+const fn foo() {	const fn foo() {
+async fn foo() {	async fn foo() {
+unsafe fn foo() {	unsafe fn foo() {
+extern "C" fn foo() {	extern "C" fn foo() {
+pub extern "C" fn foo() {	pub extern "C" fn foo() {
+pub unsafe extern "C" fn foo() {
+pub const unsafe fn foo() {
+pub async unsafe fn foo() {
+unsafe extern fn foo() {
+default fn foo() {
+pub default fn foo() {
+static fn foo() {
+const async unsafe extern "C" fn foo() {
+async const fn foo() {
+extern "C" unsafe fn foo() {
+extern "Rust" fn x()	extern "Rust" fn x()
+extern "C-unwind" fn x()	extern "C-unwind" fn x()
+extern "C"fn x()
+extern  "C"  fn x()	extern  "C"  fn x()
+extern fn x()
+extern crate foo;
+extern "C" {
+unsafe extern "C" {
+struct Foo {	struct Foo {
+pub struct Foo;
+pub(crate) struct Foo<T> {	pub(crate) struct Foo<T> {
+enum E {	enum E {
+pub enum E {	pub enum E {
+union U {	union U {
+trait T {	trait T {
+pub trait T: Clone {	pub trait T: Clone {
+unsafe trait T {	unsafe trait T {
+pub unsafe trait T {	pub unsafe trait T {
+auto trait T {
+impl Foo {	impl Foo {
+impl<T> Foo<T> {	impl<T> Foo<T> {
+unsafe impl Send for Foo {}	unsafe impl Send for Foo {}
+pub unsafe impl Send for Foo {}	pub unsafe impl Send for Foo {}
+impl
+impl{
+implfoo
+impl<	impl<
+mod foo {	mod foo {
+pub mod foo;
+mod
+modx
+mod x	mod x
+type Foo = Bar;
+pub type Foo = Bar;
+const X: u32 = 1;
+static X: u32 = 1;
+pub const X: u32 = 1;
+use foo::bar;
+macro_rules! foo {	macro_rules! foo {
+macro foo() {
+#[derive(Debug)]
+// fn foo()
+/// fn foo()
+let x = fn foo
+fn
+fn\s	fn
+fn(
+fnx
+fn x	fn x
+fn\tx	fn\tx
+fn<	fn<
+ fn x	fn x
+  pub   fn x	pub   fn x
+pub fn
+pub
+pub struct
+structx
+struct x	struct x
+struct\tx	struct\tx
+struct<	struct<
+enumx
+enum x	enum x
+unionx
+union x	union x
+traitx
+trait x	trait x
+pub crate fn x
+crate fn x
+pub(crate)fn x
+pub(crate)  fn x	pub(crate)  fn x
+pub() fn x
+pub(a b) fn x	pub(a b) fn x
+pub(a(b)) fn x
+pub( fn x
+pub(crate) pub fn x
+pub pub fn x
+unsafe unsafe fn x
+const const fn x
+async async fn x
+unsafe const fn x
+fn x\s\s	fn x
+fn x\t	fn x
+fn x // c\s\s	fn x // c
+fn \xe9() {	fn\s
+Fn x
+FN x
+STRUCT x
+x fn y
+} fn y
+struct Foo;
+struct Foo; x
+fn foo(); x
+fn foo() { a; }
+fn x // ;
+fn foo(a: [u8; 4]) {
+fn foo();\s
+fn foo();\t
+fn foo() ;
+fn foo();}
+fn foo();;
+fn ;x
+fn ;
+macro_rules!foo
+macro_rules! x	macro_rules! x
+macro_rules !x
+macro_rules!
+macro_rules!(
+macro_rules!<	macro_rules!<
+macro_rules!\s	macro_rules!
+macro_rules x
+pub macro_rules! x	pub macro_rules! x
+unsafe macro_rules! x	unsafe macro_rules! x
+extern "" fn x
+extern "a b" fn x	extern "a b" fn x
+extern "a\\"b" fn x
+extern 'C' fn x
+extern C fn x
+extern "C" "D" fn x
+extern "C fn x
+extern "C" struct x	extern "C" struct x
+extern "\xe9" fn x	extern "
+fnxfn y
+pub(crate)\tfn x	pub(crate)\tfn x
+pub(\t) fn x	pub(\t) fn x
+pub( ) fn x	pub( ) fn x
+pub ( crate ) fn x
+pub unsafe fn x	pub unsafe fn x
+pub const fn x	pub const fn x
+pub async fn x	pub async fn x
+pub(x)unsafe fn x
+pub(x) unsafe  fn x	pub(x) unsafe  fn x
+unsafe\tfn x	unsafe\tfn x
+unsafefn x
+async  struct x	async  struct x
+const impl x	const impl x
+const mod x	const mod x
+pub(\xe9) fn x	pub(
+pub(a)(b) fn x
+pub(a)) fn x
+pub(a;b) fn x	pub(a;b) fn x
+pub(a"b) fn x	pub(a"b) fn x
+pubfn x
+impl x	impl x
+impl\tx	impl\tx
+impl(x
+impl!x
+fn  x	fn  x
+struct\s\s	struct
+enum<	enum<
+mod<	mod<
+trait<	trait<
+union<	union<
+macro_rules!<x	macro_rules!<x
+impl<'a> Foo<'a> {	impl<'a> Foo<'a> {
+    pub(crate) async fn bar(&self) -> u8 where T: X, {\s\s	pub(crate) async fn bar(&self) -> u8 where T: X, {
+("::unsafe async /async trait
+const \r<const x{
+{)
+%==;unsafe union {
+ (foostructpub(
+<\t->
+const struct\t	const struct
+enum
+foo)!:<macro_rules!):
+ (\t"C"
+"C"
+ >enum0x1f/async foo
+traitasync pub(crate)))
+::)mod"\tpub(crate)=>(;
+ {fn}
+ \t!<foo
+"
+macro_rules!")
+)&const extern extern\s
+footraitextern trait\t,)
+enumconst\s
+\s
+implasync <
+unsafe pub(crate);fn9pub(crate);
+async \tasync ==
+^impl\xe9
+"C"pub(crate)<\\
+$(foo
+,
+enumenumenum
+const unsafe\s
+ "async pub(crate)
+ \ttrait
+ \t)
+extern  !trait)macro_rules!;-
+ enumunsafe "
+enumimplmodBar9\tpub(crate)
+::
+\xe9footrait
+unsafe <extern foounsafe\s
+{
+macro_rules!pub(crate)
+\xe9"C"//)const ;\r
+\\ \r
+;"C"pub(crate)
+~async ;
+pub(crate)
+@unsafe extern ~foo  const !\t
+  extern\s
+foomacro_rules! {
+:"
+unsafe  %
+""C"fn
+=>%modmod"C"#enum"C"
+\tfooenum'{\t
+macro_rules!const struct
+"async\s
+unsafe \\
+foo:{
+impl{!
+&
+=>mod
+const struct+;impl)"x
+/*impl
+\ttrait[impl \r
+unionstruct
+"extern\s
+  /*fn":
+pub(a(b))$fn x
+stxru(ct<
+exte[n "C" unsafe fn foo() {
+pub(\t) f$ x
+m"od
+=md<
+macr#_rules!(
+let x = n foo
+extern "C" "D fn x
+ma(ro_rules!x
+&nion U {
+pub e-num E {
+unio[x
+pub mod foo9	pub mod foo9
+macrorules!
+extern "C":truct x
+imlx
+struc-t Foo;
+pub macro_ruls! x
+st/uct x
+=auto trait T {
+f"n \xe9() {
+pub tr\tait T: Clone {
+let x/= f' foo
+pub str uct Fo=;
+unsafe trat T {
+macro_r$les! x
+pub extern "C"# fn foo(*) {
+etern crate foo;
+macr\to_ruleAs !x
+constimApl x
+m)d<
+pub (crate)(@fn foo() {
+fn fo"o();\t
+const fn foo(/)< {	const fn foo(/)< {
+pub(crate) fn foo) {	pub(crate) fn foo) {
+pubxcrate) pub fn x
+struc) Foo;
+}; f_ y
+cons, Aconst fn x
+pub trait T: )lone {	pub trait T: )lone {
+pub(a;b f x
+pub\tf: foo() {
+st&tic fn foo() {
+type Foo = B:ar;
+use foo:bar;
+extern "Rus$"A fn x()
+pub xcrate) fn foo() {
+pub type Foo\r = Bar;
+const co*st fn x
+pub(x)un{safe  fn x
+pub)(a;b) n x
+str uct<
+extern "C" unsafe fn foo()
+\rn{x
+pub({)unsafe fn x
+extern "C-unw!nd" fn x()	extern "C-unw!nd" fn x()
+pub unsaf[e impl Send for Foo {}
+f foo();\t
+ pub   fn x	pub   fn x
+pub unsafe impl Send fr Foo {}	pub unsafe impl Send fr Foo {}
+fn xfoo(: [u8; 4]) {
+trait  {	trait  {
+unonx
+'ub(a)(b) fn x
+stati- fn foo() {
+p=ub(a)). fn x

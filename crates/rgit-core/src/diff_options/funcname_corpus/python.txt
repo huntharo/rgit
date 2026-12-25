@@ -1,0 +1,194 @@
+def foo():	def foo():
+class Foo:	class Foo:
+class Foo(Bar):	class Foo(Bar):
+    def method(self):	def method(self):
+\tdef tabbed(self):	def tabbed(self):
+async def foo():	async def foo():
+    async def foo():	async def foo():
+async  def foo():	async  def foo():
+async\tdef foo():	async\tdef foo():
+async def
+asyncdef foo():
+async class Foo:
+async
+def
+def\s	def
+def\tx	def\tx
+defx
+def(x)
+def:
+def foo	def foo
+def foo\s\s	def foo
+class
+class\s	class
+classx
+class:
+class(Foo)
+@decorator
+@decorator def foo():
+lambda x: x
+if x:
+x = def foo
+ def foo	def foo
+  class Foo	class Foo
+def foo(): # comment	def foo(): # comment
+def \xe9():	def\s
+DEF foo
+Class Foo
+async def foo(): pass	async def foo(): pass
+async async def foo
+async for x in y:
+async with x:
+def\tfoo	def\tfoo
+class\tFoo	class\tFoo
+def foo;	def foo;
+defer foo
+def\x0bx
+def\x0cx
+def\rx
+\x0bdef x
+\x0cdef x
+\rdef x
+async\x0bdef x
+async\x0cdef x
+async \x0cdef x
+def x\r	def x
+def \r	def
+class\x0bx
+\xc2\xa0def x
+)\s
+  def%/*?
+ (async defclass\t?\t
+#)foo  /*foo9!
+\tasync def  asyncdef:\t	async def  asyncdef:
+classfoofoo\tasync
+!\s
+def?<
+  foo
+  #\s\s
+-defxasync def\s\s
+ class\t	class
+\t/(   {
+$async defasync def:)/*
+    #
+9\t)
+:)# {
+)/)
+class)Bar9
+(( \tfoo0x1f
+\r((#:
+asyncasync
+asyncasync)def<
+class:\t#-\t
+async\xe9
+:async\t\tfoo)
+async defclass)
+%
+(9foofoo\tfoo;
+fooasync def\r
+)async def
+(def
+defasync def[def\s\s
+foo ## ,->(
+\tasync async
+def/*
+asyncasync def#defclass\\async:
+  foodefdef\t\s\s
+#
+  %:
+\t
+<
+\t\x0cclass
+ class9async def
+/.-async def(\s\s
+/*9
+ async(  \\ `class\t
+ \t:
+)#
+\xe9foodef
+)async\t
+ \t(  [#:def
+async (\s\s
+ \tasync::
+fooasync def#  async def?\s\s\s\s
+\tclass  \t	class
+foodef\t(
+foo::
+ classasync def#:\xc3\xa9
+async:(
+asyncfooasync {
+\t=\t
+   ,
+|)classasync def:class
+) foo  )
+0x1f#
+cass Foo(Bar):
+asyncd)ef foo():
+clas:s\x0bx
+axync\x0bdef x
+c!as{s\s
+defA\rx
+class Fo:	class Fo:
+\x0bd x
+de foo\s\s
+asyncxef foo(): pass
+asyncdef foo(){:
+def x@\r	def x@
+clas[ Foo:
+9def x
+@async\tdef foo():
+las\x0bx
+cas
+def foo/\s\s	def foo/
+cla!s
+class Foo(B)r):	class Foo(B)r):
+async.def!x
+d{ef=foo\s\s
+ayc
+de\s
+clas(
+    def method(sel):	def method(sel):
+/lass
+\rd.ef x
+.def\rx
+de\r foo(): # commnt
+df foo\s\s
+\x0cdef 9
+async\tdef oo():	async\tdef oo():
+asyn!c \x0cdef x
+deffoo():
+c$as"s Foo:
+def foo-\s\s	def foo-
+de' x\r
+asy=ncdef foo():
+Class F9oo
+ef(
+asyn& async def=foo
+ayn! def
+async\x0b:ef x
+d,$ef(x)
+d.f \rx
+d" \r
+,def tabbed(self):
+=clss\x0bx
+defe_ fAoo
+" def foo
+async&def foo(!:
+c#lass\tFoo
+def ;oo(): # )comment	def ;oo(): # )comment
+@f\rx
+asyn clas Foo:
+async \x0cdef$ x
+async def oo():	async def oo():
+de foo(){ # comment
+\xc2\xa0d=f x
+def&
+c&ss
+[clas Foo(Bar):
+def fo\s\s	def fo
+@dec(orator
+cl,ass Foo(Bar):
+def# x
+async with\r x:
+deffo():
+\x0bef x

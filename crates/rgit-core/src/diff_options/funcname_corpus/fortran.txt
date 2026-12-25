@@ -1,0 +1,187 @@
+program main	program main
+  program main	program main
+\tprogram main	program main
+PROGRAM MAIN	PROGRAM MAIN
+Program Main	Program Main
+end program main	end program main
+subroutine foo(a, b)	subroutine foo(a, b)
+      subroutine foo(a, b)	subroutine foo(a, b)
+      SUBROUTINE FOO(A, B)	SUBROUTINE FOO(A, B)
+function f(x)	function f(x)
+integer function f(x)	integer function f(x)
+real(kind=8) function f(x)	real(kind=8) function f(x)
+pure function f(x) result(y)	pure function f(x) result(y)
+recursive subroutine s()	recursive subroutine s()
+elemental pure function f(x)	elemental pure function f(x)
+module foo	module foo
+module procedure foo
+end module foo	end module foo
+end function
+end subroutine foo	end subroutine foo
+endfunction f
+block data foo	block data foo
+blockdata foo
+interface foo
+type foo
+type :: foo
+contains
+use foo
+implicit none
+call foo(x)
+x = function(y)
+! function f
+c function f
+C     function f
+*     function f
+character(len=*) function f(x)
+double precision function f(x)	double precision function f(x)
+function
+functionx
+module
+program
+programx
+module\tfoo	module\tfoo
+moduleprocedure foo
+submodule (a) b
+integer :: function_count
+print *, 'function f'
+      integer function f(x)	integer function f(x)
+1 function f()	1 function f()
+  10 function f()	10 function f()
+\t?
+block data END\s	block data END
+ [~<block data Function\s
+\t
+>
+ \t(
+\tEND ~\t=
+'//\x0bprogram
+\t\s
+(block end\r
+function \\&
+"{ Function '
+\t'
+"Function\s
+ \t.program procedure\s
+1end
+(END !\x0bfoo
+ \tprocedure \x0c
+  modulexfoo*data real*8 procedure data\s
+,\r
+ data *+)end "
+block data procedure (	block data procedure (
+END function =\x0b
+(
+ \t'~\\C,end
+ !"
+=end '*
+<?block \t1subroutine\s
+  block :,foo{\x0b
+[!pure Bar9\xc3\xa9\\module ,
+~xfunctionFunction\s
+foosubroutine programfoomodule\s
+procedure=*
+pure  %@(=function SUBROUTINE\s
+ \txreal*8\s
+[\s
+'
+module function\s	module function
+/"
+data ()=end\s\s
+subroutine block data SUBROUTINE procedureblock block ,procedure	subroutine block data SUBROUTINE procedureblock block ,procedure
+module+pure module= ;
+module =>[foomodule_
+program \xe9
+ ) c=block\s
+module\s
+\s
+program ?=
+= {
+END 1~
+\t#!procedureprocedure _
+data program > function =,SUBROUTINE\s
+!->Bar9_qpure block data\s
+module (:
+subroutine {1moduleC)
+\t/:
+\tmodule ,procedurepure integer {
+x
+subroutine block data program C	subroutine block data program C
+program cinteger )(real*8\s	program cinteger )(real*8
+subroutine\s
+\xe9,"!1function;
+ (
+\t}0x1f
+\tblock data\s
+fmodule pure\s
+f_
+,*/end pure\s
+\tprogr.m main
+progra main
+" program main
+x = function(y
+\tprog-ram main
+print *, 'fun@tion f'
+      integer function f(x))	integer function f(x))
+module fo$o	module fo$o
+endx subroutine f=o	endx subroutine f=o
+  1 function f()	1 function f()
+progra;"main
+moduxe
+block) data foo
+rogrammain
+type fo)
+elementalpure functio= f(x)
+mdule procedure fo
+endx program main
+pr/$ogram
+funtionx
+moduleprocedure fo-
+integer func\tion f(x)
+integer :: funct!ion_count
+;lemental pure function f(x)	;lemental pure function f(x)
+en)d program main
+      SUBROUTINE FOO($, B)	SUBROUTINE FOO($, B)
+en{ program main
+modu"e procedure foo
+x = f)unctiony)
+end modulefoo
+print *, 'functio f'
+fu\tnction f(x;
+program _ain
+charactr(ln=*) function f(x)
+      SUBROU\tTINE FOO(A, B)
+submodle (a)\s
+implicit9none
+modle
+pure functin f(x) result(y)
+prog(am
+re(cursive subroutine s()	re(cursive subroutine s()
+elemental pure unction f(x)
+end, fu ction
+mdul&e
+program m)i#	program m)i#
+submodule (a) '
+endfun,tion f
+     SUBROUTINE FOO(A, B)	SUBROUTINE FOO(A, B)
+Aunction f(x)
+funxtionx
+=rogramx
+endfuxnction f
+      intege function f(x)	intege function f(x)
+end moule foo
+functi:n f()
+inter9face;foo
+charater(len=*) function f(x)
+1 function f)	1 function f)
+block d.ata foo
+-recursive suboutine s()
+end subro$tine foo
+  progrm main
+endmodule foo
+print ., 'function f'
+      SUBROUTINE FOO(A B)	SUBROUTINE FOO(A B)
+*A    function f
+;rogAram main
+call foo(x#
+modul;e fo,

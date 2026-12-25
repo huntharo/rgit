@@ -9,6 +9,7 @@ use crate::{Error, log_show::FileStat};
 
 pub(crate) mod alignment;
 pub(crate) mod counts;
+pub(crate) mod funcname;
 pub(crate) mod heading;
 pub mod moved;
 
@@ -248,7 +249,27 @@ impl Default for WhitespaceRules {
     }
 }
 
+/// The leading digits of a `tabwidth` value, when they name a valid width.
+fn tab_width(value: &[u8]) -> Option<usize> {
+    let digits = value
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    std::str::from_utf8(&value[..digits])
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|width| (1..=63).contains(width))
+}
+
 impl WhitespaceRules {
+    /// The `tabwidth` values in `spec` that [`Self::parse`] ignores.
+    pub fn ignored_tab_widths(spec: &[u8]) -> impl Iterator<Item = &[u8]> {
+        spec.split(|&b| b == b',')
+            .filter_map(|word| word.trim_ascii().strip_prefix(b"tabwidth="))
+            .filter(|value| tab_width(value).is_none())
+    }
+
     /// Every class a set `whitespace` attribute enables.
     pub fn all(tab_width: usize) -> Self {
         Self {
@@ -269,7 +290,7 @@ impl WhitespaceRules {
     }
 
     /// Parse a comma-separated rule list starting from Git's defaults.
-    /// Unknown names are ignored, like C Git.
+    /// Unknown names and tab widths outside 1 to 63 are ignored, like C Git.
     pub fn parse(spec: &[u8]) -> Result<Self, Error> {
         let mut rules = Self::default();
         for word in spec.split(|&b| b == b',') {
@@ -278,14 +299,9 @@ impl WhitespaceRules {
                 continue;
             }
             if let Some(width) = word.strip_prefix(b"tabwidth=") {
-                let width = std::str::from_utf8(width)
-                    .ok()
-                    .and_then(|text| text.parse::<usize>().ok())
-                    .filter(|width| (1..=63).contains(width))
-                    .ok_or(Error::UnsupportedCapability(
-                        "invalid core.whitespace tabwidth",
-                    ))?;
-                rules.tab_width = width;
+                if let Some(width) = tab_width(width) {
+                    rules.tab_width = width;
+                }
                 continue;
             }
             let (enable, name) = match word.strip_prefix(b"-") {
@@ -341,13 +357,21 @@ pub(crate) struct TextChanges<'a> {
 
 impl<'a> TextChanges<'a> {
     pub(crate) fn new(old: &'a [u8], new: &'a [u8], options: &ContentDiff) -> Self {
+        // Without context Git aligns only the part before a common tail.
+        let tail = if options.context == 0 && !options.function_context {
+            alignment::common_tail_lines(old, new)
+        } else {
+            0
+        };
         let old: Vec<_> = old.split_inclusive(|&byte| byte == b'\n').collect();
         let new: Vec<_> = new.split_inclusive(|&byte| byte == b'\n').collect();
+        let (old_head, new_head) = (&old[..old.len() - tail], &new[..new.len() - tail]);
         let algorithm = options.algorithm.unwrap_or_default();
         let anchored: Vec<_> = if options.anchors.is_empty() {
             Vec::new()
         } else {
-            old.iter()
+            old_head
+                .iter()
                 .map(|line| {
                     options
                         .anchors
@@ -356,8 +380,15 @@ impl<'a> TextChanges<'a> {
                 })
                 .collect()
         };
+        // Git places a sliding change by indentation unless told not to.
+        let text = options
+            .indent_heuristic
+            .unwrap_or(true)
+            .then_some([old_head, new_head]);
         let mut ops = match options.whitespace {
-            Whitespace::Exact => alignment::align_with_anchors(&old, &new, algorithm, &anchored),
+            Whitespace::Exact => {
+                alignment::align_text(old_head, new_head, algorithm, &anchored, text)
+            }
             mode => {
                 let keys = |lines: &[&[u8]]| {
                     lines
@@ -365,14 +396,19 @@ impl<'a> TextChanges<'a> {
                         .map(|line| normalized(line, mode))
                         .collect::<Vec<_>>()
                 };
-                alignment::align_with_anchors(&keys(&old), &keys(&new), algorithm, &anchored)
+                alignment::align_text(&keys(old_head), &keys(new_head), algorithm, &anchored, text)
             }
         };
-        if let Some(enabled) = options
-            .indent_heuristic
-            .or((algorithm == DiffAlgorithm::Histogram).then_some(true))
-        {
-            alignment::shift_blocks(&mut ops, &old, &new, enabled);
+        if tail > 0 {
+            if let Some(DiffOp::Equal { len, .. }) = ops.last_mut() {
+                *len += tail;
+            } else {
+                ops.push(DiffOp::Equal {
+                    old_index: old_head.len(),
+                    new_index: new_head.len(),
+                    len: tail,
+                });
+            }
         }
         let mut hunks = group_diff_ops(ops, options.context.min(old.len().max(new.len())));
         if options.ignore_blank_lines {
@@ -542,14 +578,15 @@ impl<'a> TextChanges<'a> {
             // long file with no section headings is scanned only once.
             for &line in &self.old[scanned..old.start] {
                 let matches = title(line, pattern, &mut states, &mut budget)?;
+                // A selected line that shows nothing still ends the search.
                 if let Some(title) = matches {
-                    heading = Some(title.trim_ascii_end());
+                    heading = funcname::clip(title);
                 }
             }
             scanned = old.start;
             if let Some(heading) = heading {
                 out.push(b' ');
-                out.extend_from_slice(&heading[..heading.len().min(80)]);
+                out.extend_from_slice(heading);
             }
             out.push(b'\n');
             for op in hunk {
