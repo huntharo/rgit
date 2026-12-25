@@ -834,12 +834,17 @@ and refuses gitlinks.
 
 Merge-tree uses the kernel entry selection and text merge engine, and uses the
 shared rename detector. Automatic selection folds multiple best common
-ancestors as described under [history integration](#history-integration-experimental).
+ancestors as described under [history integration](#history-integration-experimental),
+and short-circuits identical left and right trees without writing objects.
 Supply `--merge-base` to select a base explicitly. Both commands accept
 `--allow-unrelated-histories` to use an empty base for unrelated tips.
-Both preserve the original stage for a split rename and merge competing
-additions at a shared destination. A split rename into an occupied path
-and concurrent edits on both versions of a rename/add source are refused. Similarity, conflict marker
+Both preserve the original stage for a split rename, resolve split renames
+into occupied destinations as add/add merges alongside the rename/rename
+conflict, and perform a nested three-way merge when both sides modify a
+renamed source whose destination collides with another path (using width-8
+inner markers when the nested merge conflicts, and keeping the destination
+unmerged whenever the inner merge conflicted even if the colliding side is
+empty or matches the conflict-marked bytes). Similarity, conflict marker
 placement, and messaging can differ for ambiguous changes. Custom merge drivers and conflict marker settings are refused when a
 content merge would use them.
 
@@ -1526,14 +1531,29 @@ overwritten is refused. Changed files keep their native path bytes within
 the checkout path policy. Rebase detaches HEAD for replay, then publishes the
 new branch tip and reattaches HEAD after the last step.
 
-For a two-head criss-cross merge, `merge` and `merge-tree --write-tree`
-fold the best common ancestors in reverse `merge-base --all` order. Each
-step uses the ancestry of all previously folded tips. A conflicted text
-base uses temporary branch labels and two extra marker characters per
-nesting level. Its blob can appear in stage 1. The fold allows eight
-levels, 64 virtual merges and 64 MiB of virtual blob data. Exceeding a
-limit stops planning before publication. Unrelated top-level histories
-remain unsupported.
+For criss-cross merges with multiple best common ancestors, `merge`,
+`merge-tree --write-tree`, and multi-head octopus `merge` fold the best common
+ancestors in memory in reverse `merge-base --all` order (and short-circuit
+identical two-head trees). Each step uses the ancestry of all previously folded
+tips and prunes unreferenced intermediate virtual blobs between fold levels. A
+conflicted text base uses temporary branch labels and two extra marker
+characters per nesting level under `merge.conflictStyle` (`merge`, `diff3`,
+`zdiff3`). Virtual-base conflict handling matches C Git's `ort`/`recursive`
+rules: `-X ours` and `-X theirs` apply only to the outer merge, while
+whitespace (`-X ignore-space-*`), `-X patience`, `-X renormalize`, and rename
+threshold options propagate into inner virtual merges; binary add/add uses an
+empty blob at the merged mode; same-content executable mode add/add keeps the
+first virtual branch's mode; symlink-vs-regular type splits and directory-rename
+relocations are suppressed inside inner virtual merges. Only virtual blobs
+referenced by the final tree or reported conflict stages are written to the
+object store. The fold allows eight levels, 64 virtual merges and 64 MiB of
+live virtual blob data; exceeding a limit stops planning before publication.
+`merge -s resolve` resolves multiple best common ancestors (up to 64 bases) by
+matching each side against any common ancestor per path without renames, falling
+back to the newest common ancestor containing that path for three-way merges. Linear `rebase` over
+criss-cross histories selects `upstream..HEAD` by reachability without requiring
+a unique merge base. Unrelated top-level histories remain refused unless
+`--allow-unrelated-histories` is given.
 
 A conflict exits 1 and leaves stage 1 (base), 2 (ours), and 3 (theirs) for
 the sides present. Text edits separated by unchanged lines are combined.
