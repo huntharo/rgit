@@ -3825,6 +3825,23 @@ Porcelain diff detects renames by default. `diff.renames`, `--no-renames`,
 `--break-rewrites[=<n>[/<m>]]` (`-B`). Similarity candidate work is bounded,
 so ambiguous or low-overlap pairs can differ from C Git.
 
+Sources that tie on similarity for one destination pair as C Git's candidate
+slots decide (PWR-917). Git keeps four candidates for each destination. It
+offers every source in path order, whatever its type or size, and a source
+takes the worst slot only when its score, or at an equal score a shared
+basename, is strictly better. Equal candidates pair in slot order, and equal
+scores across destinations pair in destination order. Scores rank on Git's
+60000-point scale, so two sources that print one percentage can still rank
+apart, and a source whose size alone rules out the threshold scores zero.
+rgit replays the slots only for a destination offered more than four sources
+whose candidates rank alike or share a blob. It never replays over more than
+1024 sources, and stops once one detection has spent 2^20 chunk lookups on
+replays. Past either cap, equal candidates keep path order. The rename pass
+offers deleted sources only, so with `-C` a modified or unchanged source that
+holds a slot in C Git can still change which of two tied sources pairs.
+`status`, `merge`, `diff --no-index` and the rename step of `log --follow`
+keep path order for ties.
+
 For patch output, `diff` refuses `diff.external` and `GIT_EXTERNAL_DIFF`
 before running any external command. Use `--no-ext-diff` to request the built-in
 renderer. Quiet and name-only comparisons stay internal.

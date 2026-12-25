@@ -6,6 +6,15 @@ use crate::{Error, IndexEntry, ObjectId};
 const SEEDS: usize = 32;
 const POSTINGS: usize = 8;
 const CANDIDATES: usize = 16;
+/// Git's similarity scale. The printed percentage is `score / 600`.
+const MAX_SCORE: u32 = 60_000;
+/// Git keeps this many candidate sources for each destination.
+const SLOTS: usize = 4;
+/// Candidate slots are not replayed over more sources than this, or once one
+/// detection has spent this many chunk lookups replaying them. Past either
+/// cap, equal candidates keep path order.
+const SLOT_SOURCES: usize = 1024;
+const SLOT_WORK: usize = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rename {
@@ -59,6 +68,43 @@ impl Signature {
         let size = self.size.max(other.size);
         (100 * self.common_bytes(other) as u128 / size.max(1) as u128) as u8
     }
+
+    /// Similarity on Git's scale. A pair whose sizes alone rule out
+    /// `minimum` scores zero, which ranks it below any pair sharing content.
+    fn score(&self, other: &Self, minimum: u32) -> u32 {
+        let larger = self.size.max(other.size) as u128;
+        let gap = self.size.abs_diff(other.size) as u128;
+        let scale = u128::from(MAX_SCORE);
+        if larger == 0 || gap * scale > larger * u128::from(MAX_SCORE.saturating_sub(minimum)) {
+            return 0;
+        }
+        (self.common_bytes(other) as u128 * scale / larger) as u32
+    }
+}
+
+/// One source in a destination's candidate slots: its score, whether it
+/// shares the destination's basename, and its position among the offers.
+type Slot = (u32, bool, usize);
+
+/// Replays Git's candidate slots for one destination. Sources are offered in
+/// path order. Each takes the worst slot, the first of equals with empty
+/// slots worst of all, only when it is strictly better. Git pairs equal
+/// candidates in slot order, so the result decides ties.
+fn candidate_slots(offers: impl IntoIterator<Item = (u32, bool)>) -> [Option<Slot>; SLOTS] {
+    let mut slots: [Option<Slot>; SLOTS] = [None; SLOTS];
+    let key = |slot: &Option<Slot>| slot.map(|(score, same_name, _)| (score, same_name));
+    for (offer, (score, same_name)) in offers.into_iter().enumerate() {
+        let mut worst = 0;
+        for index in 1..SLOTS {
+            if key(&slots[index]) < key(&slots[worst]) {
+                worst = index;
+            }
+        }
+        if key(&slots[worst]) < Some((score, same_name)) {
+            slots[worst] = Some((score, same_name, offer));
+        }
+    }
+    slots
 }
 
 fn basename(path: &[u8]) -> &[u8] {
@@ -75,7 +121,7 @@ pub(crate) fn detect(
     threshold: u8,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(removed, added, threshold, false, false, read_blob)?.0)
+    Ok(detect_with_work(removed, added, threshold, Mode::Plain, read_blob)?.0)
 }
 
 pub(crate) fn detect_diff(
@@ -84,7 +130,7 @@ pub(crate) fn detect_diff(
     threshold: u8,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(removed, added, threshold, false, true, read_blob)?.0)
+    Ok(detect_with_work(removed, added, threshold, Mode::Renames, read_blob)?.0)
 }
 
 pub(crate) fn copies(
@@ -93,7 +139,7 @@ pub(crate) fn copies(
     threshold: u8,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(sources, added, threshold, true, false, read_blob)?.0)
+    Ok(detect_with_work(sources, added, threshold, Mode::Copies, read_blob)?.0)
 }
 
 pub(crate) fn rewrite_scores(old: &[u8], new: &[u8]) -> Option<(u8, u8)> {
@@ -112,14 +158,26 @@ pub(crate) fn rewrite_scores(old: &[u8], new: &[u8]) -> Option<(u8, u8)> {
     ))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Pair each source once. Equal candidates keep path order.
+    Plain,
+    /// `diff` renames: pair each source once, with Git's candidate slots.
+    Renames,
+    /// `diff` copies: sources are reusable, with Git's candidate slots.
+    Copies,
+}
+
 fn detect_with_work(
     removed: &[&IndexEntry],
     added: &[&IndexEntry],
     threshold: u8,
-    reusable: bool,
-    diff_limit: bool,
+    mode: Mode,
     mut read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<(BTreeMap<Vec<u8>, Rename>, usize), Error> {
+    let reusable = mode == Mode::Copies;
+    let diff_limit = mode == Mode::Renames;
+    let slotted = mode != Mode::Plain;
     let mut exact: BTreeMap<(ObjectId, u32), VecDeque<usize>> = BTreeMap::new();
     let mut names: BTreeMap<_, VecDeque<usize>> = BTreeMap::new();
     for (index, entry) in removed.iter().enumerate() {
@@ -230,6 +288,21 @@ fn detect_with_work(
         }
         sources.insert(index, signature);
     }
+    // Git offers a destination every source still in play, whatever its
+    // type or size. Exact renames take their sources out of play only when
+    // sources pair once.
+    let offered: Vec<usize> = (0..removed.len())
+        .filter(|index| !used.contains(index))
+        .collect();
+    let mut twins: BTreeMap<ObjectId, usize> = BTreeMap::new();
+    for &index in &offered {
+        if sources.contains_key(&index) {
+            *twins.entry(removed[index].id).or_default() += 1;
+        }
+    }
+    let replay = slotted && offered.len() > SLOTS && offered.len() <= SLOT_SOURCES;
+    let minimum = u32::from(threshold) * (MAX_SCORE / 100);
+    let mut slot_work = SLOT_WORK;
     let mut matches = Vec::new();
     for (destination, entry) in added.iter().enumerate() {
         if paired.contains_key(&entry.path) || file_type(entry) != 0o100000 || sources.is_empty() {
@@ -254,22 +327,84 @@ fn detect_with_work(
                 source,
             )
         });
+        let other_name = |source: usize| basename(&removed[source].path) != basename(&entry.path);
+        if !slotted {
+            for (source, _) in shortlist.into_iter().take(CANDIDATES) {
+                let old = &sources[&source];
+                work += old.chunks.len().min(signature.chunks.len());
+                let score = old.similarity(&signature);
+                if score >= threshold {
+                    matches.push((
+                        std::cmp::Reverse(u32::from(score)),
+                        other_name(source),
+                        [source, destination],
+                        (source, destination, score),
+                    ));
+                }
+            }
+            continue;
+        }
+        let mut ranked = Vec::new();
         for (source, _) in shortlist.into_iter().take(CANDIDATES) {
             let old = &sources[&source];
             work += old.chunks.len().min(signature.chunks.len());
-            let score = old.similarity(&signature);
-            if score >= threshold {
-                matches.push((
-                    std::cmp::Reverse(score),
-                    basename(&removed[source].path) != basename(&entry.path),
-                    source,
-                    destination,
-                ));
+            let score = old.score(&signature, minimum);
+            if score >= minimum {
+                ranked.push((std::cmp::Reverse(score), other_name(source), source));
             }
+        }
+        ranked.sort_unstable();
+        // Distinct candidates fill the slots best first, so only equal ones
+        // need the replay: two shortlisted sources that rank alike, or one
+        // whose blob another offered source shares.
+        let tied = ranked
+            .windows(2)
+            .any(|pair| (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1))
+            || ranked
+                .iter()
+                .any(|&(_, _, source)| twins.get(&removed[source].id).is_some_and(|&n| n > 1));
+        if replay && tied && slot_work > 0 {
+            let cost: usize = offered
+                .iter()
+                .filter_map(|source| sources.get(source))
+                .map(|old| old.chunks.len().min(signature.chunks.len()) + 1)
+                .sum();
+            // Once one replay does not fit, later destinations skip theirs
+            // too, so the outcome never depends on what remains.
+            slot_work = slot_work.saturating_sub(cost);
+            if slot_work > 0 {
+                work += cost;
+                let slots = candidate_slots(offered.iter().map(|&source| {
+                    let score = sources
+                        .get(&source)
+                        .map_or(0, |old| old.score(&signature, minimum));
+                    (score, !other_name(source))
+                }));
+                ranked = slots
+                    .iter()
+                    .flatten()
+                    .filter(|&&(score, _, offer)| {
+                        score >= minimum && sources.contains_key(&offered[offer])
+                    })
+                    .map(|&(score, same_name, offer)| {
+                        (std::cmp::Reverse(score), !same_name, offered[offer])
+                    })
+                    .collect();
+            }
+        }
+        // Git orders equal scores by destination and then by slot.
+        for (rank, (score, other_name, source)) in ranked.into_iter().take(SLOTS).enumerate() {
+            let percent = (score.0 / (MAX_SCORE / 100)) as u8;
+            matches.push((
+                score,
+                other_name,
+                [destination, rank],
+                (source, destination, percent),
+            ));
         }
     }
     matches.sort_unstable();
-    for (std::cmp::Reverse(score), _, source, destination) in matches {
+    for (_, _, _, (source, destination, score)) in matches {
         let entry = added[destination];
         if !paired.contains_key(&entry.path) && (reusable || used.insert(source)) {
             paired.insert(
@@ -358,8 +493,7 @@ mod tests {
                 &removed.iter().collect::<Vec<_>>(),
                 &added.iter().collect::<Vec<_>>(),
                 50,
-                false,
-                false,
+                Mode::Plain,
                 |entry| {
                     Ok([
                         b"content shared by every candidate\n".as_slice(),
@@ -375,6 +509,175 @@ mod tests {
             }
             previous = Some(work);
         }
+        Ok(())
+    }
+
+    /// The source Git pairs: the best slot, the first of equals.
+    fn slot_winner(offers: &[(u32, bool)]) -> Option<usize> {
+        let mut best: Option<Slot> = None;
+        for slot in candidate_slots(offers.iter().copied())
+            .into_iter()
+            .flatten()
+        {
+            if best.is_none_or(|(score, name, _)| (score, name) < (slot.0, slot.1)) {
+                best = Some(slot);
+            }
+        }
+        best.map(|(_, _, offer)| offer)
+    }
+
+    #[test]
+    fn candidate_slots_reproduce_probed_git_choices() {
+        const X: u32 = 85;
+        // Similarity percentages in path order and the offer C Git 2.56.0
+        // paired with a destination 85% similar to each `X`.
+        let rows: &[(&[u32], usize)] = &[
+            (&[10, 20, X, 30, X], 4),
+            (&[30, 20, X, 10, X], 2),
+            (&[10, 10, X, 10, X], 4),
+            (&[X, 10, 20, 30, X], 0),
+            (&[10, 20, X, 30, 40, X], 5),
+            (&[10, X, 20, 30, X], 4),
+            (&[20, X, 10, 30, X], 1),
+            (&[10, X, X, 20, X], 4),
+            (&[10, 20, X, X], 2),
+            (&[0, 0, X, 0, X], 4),
+            (&[10, 20, 30, 40, X, 45, X], 4),
+            (&[X, X, 10, 20, 30], 0),
+            (&[10, 20, 30, X, X], 4),
+            (&[10, 20, 30, 40, X, X], 4),
+            (&[X, X, X, X, X], 0),
+            (&[X, X, X, X, X, X, X, X, X], 0),
+            (&[10, 10, X, 10, X, X], 4),
+        ];
+        for (scores, expected) in rows {
+            let offers: Vec<_> = scores.iter().map(|score| (score * 600, false)).collect();
+            assert_eq!(slot_winner(&offers), Some(*expected), "{scores:?}");
+        }
+        // A source sharing the destination's basename outranks its equals.
+        let named: &[(&[(u32, bool)], usize)] = &[
+            (&[(X, false), (X, true), (X, true)], 1),
+            (
+                &[(X, false), (X, false), (X, false), (X, true), (X, true)],
+                4,
+            ),
+            (
+                &[
+                    (X, false),
+                    (X, false),
+                    (X, false),
+                    (X, false),
+                    (X, false),
+                    (X, true),
+                    (X, true),
+                ],
+                5,
+            ),
+            (
+                &[(10, true), (10, true), (X, false), (10, false), (X, false)],
+                2,
+            ),
+        ];
+        for (offers, expected) in named {
+            assert_eq!(slot_winner(offers), Some(*expected), "{offers:?}");
+        }
+        assert_eq!(slot_winner(&[]), None);
+    }
+
+    #[test]
+    fn size_gap_scores_zero_only_past_the_threshold() {
+        let body = |lines: usize| -> Vec<u8> {
+            (0..lines)
+                .flat_map(|line| format!("shared line {line:04}\n").into_bytes())
+                .collect()
+        };
+        let small = Signature::new(&body(50));
+        let double = Signature::new(&body(100));
+        let more = Signature::new(&body(101));
+        assert_eq!(small.score(&double, 30_000), 30_000);
+        assert_eq!(small.score(&more, 30_000), 0);
+        assert_eq!(more.score(&small, 30_000), 0);
+        assert_eq!(small.score(&more, 29_400), 29_702);
+        assert_eq!(small.score(&small, 60_000), 60_000);
+        assert_eq!(Signature::new(b"").score(&Signature::new(b""), 0), 0);
+    }
+
+    fn tie_entries(scores: &[u32], extra: usize) -> Result<Vec<IndexEntry>, Error> {
+        (0..scores.len() + extra)
+            .map(|index| {
+                // Equal scores name one blob, as identical files do.
+                let score = scores.get(index).copied().unwrap_or(1000 + index as u32);
+                let mut id = [0_u8; 20];
+                id[..4].copy_from_slice(&score.to_be_bytes());
+                Ok(IndexEntry {
+                    path: format!("p{index:04}/f.c").into_bytes(),
+                    id: ObjectId::from(rgit_kernel::oid::Oid::from_bytes(HashKind::Sha1, &id)?),
+                    mode: 0o100644,
+                    stage: 0,
+                    intent_to_add: false,
+                    assume_unchanged: false,
+                    skip_worktree: false,
+                })
+            })
+            .collect()
+    }
+
+    fn tie_blob(entry: &IndexEntry) -> Vec<u8> {
+        let id = entry.id.as_bytes();
+        let shared = u32::from_be_bytes([id[0], id[1], id[2], id[3]]) as usize;
+        (0..100)
+            .flat_map(|line| {
+                if line < shared && shared <= 100 {
+                    format!("shared line {line:04}\n")
+                } else {
+                    format!("only in {shared} {line:04}\n")
+                }
+                .into_bytes()
+            })
+            .collect()
+    }
+
+    fn tie_source(mode: Mode, scores: &[u32], extra: usize) -> Result<Option<Vec<u8>>, Error> {
+        let removed = tie_entries(scores, extra)?;
+        let mut added = tie_entries(&[100], 0)?;
+        added[0].path = b"z/to.c".to_vec();
+        let (pairs, _) = detect_with_work(
+            &removed.iter().collect::<Vec<_>>(),
+            &added.iter().collect::<Vec<_>>(),
+            50,
+            mode,
+            |entry| Ok(tie_blob(entry)),
+        )?;
+        Ok(pairs
+            .get(added[0].path.as_slice())
+            .map(|pair| pair.from.clone()))
+    }
+
+    #[test]
+    fn diff_ties_follow_slots_and_other_callers_keep_path_order() -> Result<(), Error> {
+        let later = Some(b"p0004/f.c".to_vec());
+        let first = Some(b"p0002/f.c".to_vec());
+        for mode in [Mode::Renames, Mode::Copies] {
+            assert_eq!(tie_source(mode, &[10, 20, 85, 30, 85], 0)?, later);
+            assert_eq!(tie_source(mode, &[30, 20, 85, 10, 85], 0)?, first);
+            assert_eq!(tie_source(mode, &[10, 20, 85, 85], 0)?, first);
+        }
+        assert_eq!(tie_source(Mode::Plain, &[10, 20, 85, 30, 85], 0)?, first);
+        Ok(())
+    }
+
+    #[test]
+    fn slot_replay_stops_at_the_source_cap() -> Result<(), Error> {
+        let scores = [10, 20, 85, 30, 85];
+        let fits = SLOT_SOURCES - scores.len();
+        assert_eq!(
+            tie_source(Mode::Renames, &scores, fits)?,
+            Some(b"p0004/f.c".to_vec())
+        );
+        assert_eq!(
+            tie_source(Mode::Renames, &scores, fits + 1)?,
+            Some(b"p0002/f.c".to_vec())
+        );
         Ok(())
     }
 }
