@@ -36,6 +36,19 @@ pub struct Diagnose {
     mode: String,
 }
 
+impl Diagnose {
+    pub(crate) fn for_scalar(output_directory: PathBuf) -> Self {
+        Self {
+            output: Output {
+                output_directory,
+                suffix: None,
+                no_suffix: false,
+            },
+            mode: "stats".to_owned(),
+        }
+    }
+}
+
 pub fn run(
     directory: &Path,
     report: Option<&Bugreport>,

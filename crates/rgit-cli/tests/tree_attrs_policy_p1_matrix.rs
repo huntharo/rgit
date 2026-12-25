@@ -683,21 +683,29 @@ fn credential_approve_and_reject_stay_in_the_selected_store() -> Result {
 // upstream=t9210
 // upstream=t9211
 #[test]
-fn scalar_is_not_builtin() -> Result {
+fn scalar_is_builtin() -> Result {
     let tmp = init("sha1", "files")?;
     let root = tmp.path();
     git(root, &["config", "maintenance.repo", "sample"])?;
     same(root, &["config", "--get-all", "maintenance.repo"])?;
-    for args in [
-        &["scalar", "list"][..],
-        &["scalar", "clone", "--no-maintenance", ".", "copy"],
-    ] {
-        refused(
-            isolated(root).args(args).output()?,
-            "unknown Git command 'scalar'",
-        );
-    }
-    assert!(!root.join("copy").exists());
+    assert!(
+        success(isolated(root).args(["scalar", "list"]).output()?)?.is_empty(),
+        "isolated global config starts with no registered scalar enlistments"
+    );
+    let _ = success(
+        isolated(root)
+            .args(["scalar", "register", "--no-maintenance"])
+            .output()?,
+    )?;
+    let listed = String::from_utf8(success(isolated(root).args(["scalar", "list"]).output()?)?)?;
+    let name = root
+        .file_name()
+        .ok_or("missing root name")?
+        .to_string_lossy();
+    assert!(
+        listed.contains(name.as_ref()),
+        "scalar list should report registered repository: {listed}"
+    );
     Ok(())
 }
 

@@ -32,6 +32,12 @@ pub(crate) enum MetadataCommand {
         #[arg(long)]
         build_options: bool,
     },
+    /// Display help information about rgit.
+    Help(Box<crate::help_cli::HelpArgs>),
+    /// A tool for managing large Git repositories.
+    Scalar(Box<crate::scalar_cli::ScalarArgs>),
+    /// Validate and extract components from Git URLs.
+    UrlParse(Box<crate::url_parse_cli::UrlParseArgs>),
     /// Run a built-in command in each configured repository.
     ForEachRepo(Box<crate::global::ForEach>),
     #[command(hide = true)]
@@ -361,6 +367,13 @@ pub fn run(
             }
             0
         }
+        Command::Metadata(MetadataCommand::Help(args)) => {
+            crate::help_cli::run(args, directory, overrides, out)?
+        }
+        Command::Metadata(MetadataCommand::Scalar(args)) => {
+            crate::scalar_cli::run(args, directory, overrides, out, err)?
+        }
+        Command::Metadata(MetadataCommand::UrlParse(args)) => crate::url_parse_cli::run(args, out)?,
         Command::Metadata(MetadataCommand::ForEachRepo(args)) => {
             crate::global::for_each(args, directory, overrides, out, err)?
         }

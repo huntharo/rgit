@@ -60,6 +60,7 @@ mod restore;
 pub use restore::PathspecNoMatch;
 pub use rm_mv::{RemovalRefusal, RemoveOptions, RemoveOutcome};
 mod rm_mv;
+pub mod scalar;
 mod sharing;
 mod sparse_checkout;
 mod stash;
