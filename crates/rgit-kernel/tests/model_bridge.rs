@@ -1,6 +1,13 @@
 //! Expected values come from evaluating the Lean definitions in formal/spec/Bridge.lean.
 //! check_spec.py regenerates them. Cargo needs neither a Lean installation nor a network.
-use rgit_kernel::{KernelError, dag::Dag, index, pack, path, reftable as rt};
+use rgit_kernel::{
+    KernelError,
+    dag::Dag,
+    index,
+    oid::{HashKind, Oid},
+    pack, path, reftable as rt,
+    write_plan::{self, Effect, ObjectAction, Publication, Target},
+};
 use std::collections::BTreeMap;
 
 const VECTORS: &str = include_str!("../../../formal/spec/model-vectors.txt");
@@ -228,5 +235,141 @@ fn delta_base_matches_widened_arithmetic() {
                 "{offset}, {distance}"
             );
         }
+    }
+}
+
+#[test]
+fn write_plan_matches_lean_model() {
+    fn tag_oid(kind: HashKind, tag: u8) -> Oid {
+        match kind {
+            HashKind::Sha1 => Oid::Sha1([tag; 20]),
+            HashKind::Sha256 => Oid::Sha256([tag; 32]),
+        }
+    }
+    fn show_oid(oid: Oid) -> String {
+        oid.as_bytes()[0].to_string()
+    }
+    fn show_opt(oid: Option<Oid>) -> String {
+        oid.map_or_else(|| "-".to_string(), show_oid)
+    }
+    fn show_target(target: Target<'_>) -> &'static str {
+        match target {
+            Target::Index => "I",
+            Target::DetachedHead => "H",
+            Target::Ref(_) => "R",
+        }
+    }
+    fn show_effect(effect: Effect<'_>) -> String {
+        match effect {
+            Effect::Preflight => "PF".to_string(),
+            Effect::InstallObject(o) => format!("IO({})", show_oid(o)),
+            Effect::RequireDurableObject(o) => format!("RD({})", show_oid(o)),
+            Effect::AcquireHeadLock => "AH".to_string(),
+            Effect::ReadHeadTarget { require_match, .. } => {
+                if require_match { "RH1" } else { "RH0" }.to_string()
+            }
+            Effect::AcquireTargetLock(t) => format!("AT({})", show_target(t)),
+            Effect::CompareUnderLock { target, expected } => {
+                format!("CU({},{})", show_target(target), show_opt(expected))
+            }
+            Effect::WriteAndSyncLock { target, new } => {
+                format!("WS({},{})", show_target(target), show_opt(new))
+            }
+            Effect::ConfirmLockOwnership(t) => format!("CO({})", show_target(t)),
+            Effect::AppendAndSyncReflog { target, old, new } => {
+                format!(
+                    "AR({},{},{})",
+                    show_target(target),
+                    show_opt(old),
+                    show_oid(new)
+                )
+            }
+            Effect::AppendAndSyncHeadReflogIfMatched { old, new } => {
+                format!("AHR({},{})", show_opt(old), show_oid(new))
+            }
+            Effect::RenameOwnedLock(t) => format!("RN({})", show_target(t)),
+            Effect::SyncTargetDirectory(t) => format!("SD({})", show_target(t)),
+            Effect::ReleaseHeadLock => "RLH".to_string(),
+        }
+    }
+    fn show_plan(result: Result<Vec<Effect<'_>>, KernelError>) -> String {
+        match result {
+            Err(_) => "ERR".to_string(),
+            Ok(effects) => effects
+                .into_iter()
+                .map(show_effect)
+                .collect::<Vec<_>>()
+                .join(","),
+        }
+    }
+
+    let expected = answers("wplan ");
+    assert!(!expected.is_empty());
+    for kind in [HashKind::Sha1, HashKind::Sha256] {
+        let o1 = tag_oid(kind, 1);
+        let o2 = tag_oid(kind, 2);
+        let o3 = tag_oid(kind, 3);
+        let o4 = tag_oid(kind, 4);
+        let obj_sets: [Vec<ObjectAction>; 4] = [
+            vec![],
+            vec![ObjectAction::Install(o1)],
+            vec![ObjectAction::Require(o2)],
+            vec![ObjectAction::Install(o1), ObjectAction::Require(o2)],
+        ];
+        let mut actual = Vec::new();
+        for supp in [false, true] {
+            for objs in &obj_sets {
+                for exp in [None, Some(o3)] {
+                    actual.push(format!(
+                        "{supp} I {} {} {}",
+                        objs.len(),
+                        show_opt(exp),
+                        show_plan(write_plan::plan(
+                            supp,
+                            kind,
+                            objs,
+                            Publication::Index { expected: exp }
+                        ))
+                    ));
+                    for log in [false, true] {
+                        actual.push(format!(
+                            "{supp} H {} {} {log} {}",
+                            objs.len(),
+                            show_opt(exp),
+                            show_plan(write_plan::plan(
+                                supp,
+                                kind,
+                                objs,
+                                Publication::DetachedHead {
+                                    expected: exp,
+                                    new: o4,
+                                    log,
+                                }
+                            ))
+                        ));
+                        for req in [false, true] {
+                            actual.push(format!(
+                                "{supp} R {} {} {log} {req} {}",
+                                objs.len(),
+                                show_opt(exp),
+                                show_plan(write_plan::plan(
+                                    supp,
+                                    kind,
+                                    objs,
+                                    Publication::Ref {
+                                        name: b"refs/heads/main",
+                                        expected: exp,
+                                        new: o4,
+                                        log,
+                                        require_head_target: req,
+                                    }
+                                ))
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(actual, expected, "write_plan diverged for {kind:?}");
     }
 }

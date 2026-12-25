@@ -101,3 +101,115 @@ index 14 2 97009810982198309900
 index 14 3 97009810982098319900
 block 0 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 0 11 11 11 11 11 11 11 11 11 11 11 11 11 11 11 0
 compact 023444555666666666777777777
+wplan false I 0 - ERR
+wplan false H 0 - false ERR
+wplan false R 0 - false false ERR
+wplan false R 0 - false true ERR
+wplan false H 0 - true ERR
+wplan false R 0 - true false ERR
+wplan false R 0 - true true ERR
+wplan false I 0 3 ERR
+wplan false H 0 3 false ERR
+wplan false R 0 3 false false ERR
+wplan false R 0 3 false true ERR
+wplan false H 0 3 true ERR
+wplan false R 0 3 true false ERR
+wplan false R 0 3 true true ERR
+wplan false I 1 - ERR
+wplan false H 1 - false ERR
+wplan false R 1 - false false ERR
+wplan false R 1 - false true ERR
+wplan false H 1 - true ERR
+wplan false R 1 - true false ERR
+wplan false R 1 - true true ERR
+wplan false I 1 3 ERR
+wplan false H 1 3 false ERR
+wplan false R 1 3 false false ERR
+wplan false R 1 3 false true ERR
+wplan false H 1 3 true ERR
+wplan false R 1 3 true false ERR
+wplan false R 1 3 true true ERR
+wplan false I 1 - ERR
+wplan false H 1 - false ERR
+wplan false R 1 - false false ERR
+wplan false R 1 - false true ERR
+wplan false H 1 - true ERR
+wplan false R 1 - true false ERR
+wplan false R 1 - true true ERR
+wplan false I 1 3 ERR
+wplan false H 1 3 false ERR
+wplan false R 1 3 false false ERR
+wplan false R 1 3 false true ERR
+wplan false H 1 3 true ERR
+wplan false R 1 3 true false ERR
+wplan false R 1 3 true true ERR
+wplan false I 2 - ERR
+wplan false H 2 - false ERR
+wplan false R 2 - false false ERR
+wplan false R 2 - false true ERR
+wplan false H 2 - true ERR
+wplan false R 2 - true false ERR
+wplan false R 2 - true true ERR
+wplan false I 2 3 ERR
+wplan false H 2 3 false ERR
+wplan false R 2 3 false false ERR
+wplan false R 2 3 false true ERR
+wplan false H 2 3 true ERR
+wplan false R 2 3 true false ERR
+wplan false R 2 3 true true ERR
+wplan true I 0 - PF,AT(I),CU(I,-),WS(I,-),CO(I),RN(I),SD(I)
+wplan true H 0 - false PF,RD(4),AT(H),CU(H,-),WS(H,4),CO(H),RN(H),SD(H)
+wplan true R 0 - false false PF,RD(4),AT(R),CU(R,-),WS(R,4),CO(R),RN(R),SD(R)
+wplan true R 0 - false true PF,RD(4),AH,RH1,AT(R),CU(R,-),WS(R,4),CO(R),RN(R),SD(R),RLH
+wplan true H 0 - true PF,RD(4),AT(H),CU(H,-),WS(H,4),CO(H),AR(H,-,4),RN(H),SD(H)
+wplan true R 0 - true false PF,RD(4),AH,RH0,AT(R),CU(R,-),WS(R,4),CO(R),AR(R,-,4),AHR(-,4),RN(R),SD(R),RLH
+wplan true R 0 - true true PF,RD(4),AH,RH1,AT(R),CU(R,-),WS(R,4),CO(R),AR(R,-,4),AHR(-,4),RN(R),SD(R),RLH
+wplan true I 0 3 PF,AT(I),CU(I,3),WS(I,-),CO(I),RN(I),SD(I)
+wplan true H 0 3 false PF,RD(4),AT(H),CU(H,3),WS(H,4),CO(H),RN(H),SD(H)
+wplan true R 0 3 false false PF,RD(4),AT(R),CU(R,3),WS(R,4),CO(R),RN(R),SD(R)
+wplan true R 0 3 false true PF,RD(4),AH,RH1,AT(R),CU(R,3),WS(R,4),CO(R),RN(R),SD(R),RLH
+wplan true H 0 3 true PF,RD(4),AT(H),CU(H,3),WS(H,4),CO(H),AR(H,3,4),RN(H),SD(H)
+wplan true R 0 3 true false PF,RD(4),AH,RH0,AT(R),CU(R,3),WS(R,4),CO(R),AR(R,3,4),AHR(3,4),RN(R),SD(R),RLH
+wplan true R 0 3 true true PF,RD(4),AH,RH1,AT(R),CU(R,3),WS(R,4),CO(R),AR(R,3,4),AHR(3,4),RN(R),SD(R),RLH
+wplan true I 1 - PF,IO(1),RD(1),AT(I),CU(I,-),WS(I,-),CO(I),RN(I),SD(I)
+wplan true H 1 - false PF,IO(1),RD(1),RD(4),AT(H),CU(H,-),WS(H,4),CO(H),RN(H),SD(H)
+wplan true R 1 - false false PF,IO(1),RD(1),RD(4),AT(R),CU(R,-),WS(R,4),CO(R),RN(R),SD(R)
+wplan true R 1 - false true PF,IO(1),RD(1),RD(4),AH,RH1,AT(R),CU(R,-),WS(R,4),CO(R),RN(R),SD(R),RLH
+wplan true H 1 - true PF,IO(1),RD(1),RD(4),AT(H),CU(H,-),WS(H,4),CO(H),AR(H,-,4),RN(H),SD(H)
+wplan true R 1 - true false PF,IO(1),RD(1),RD(4),AH,RH0,AT(R),CU(R,-),WS(R,4),CO(R),AR(R,-,4),AHR(-,4),RN(R),SD(R),RLH
+wplan true R 1 - true true PF,IO(1),RD(1),RD(4),AH,RH1,AT(R),CU(R,-),WS(R,4),CO(R),AR(R,-,4),AHR(-,4),RN(R),SD(R),RLH
+wplan true I 1 3 PF,IO(1),RD(1),AT(I),CU(I,3),WS(I,-),CO(I),RN(I),SD(I)
+wplan true H 1 3 false PF,IO(1),RD(1),RD(4),AT(H),CU(H,3),WS(H,4),CO(H),RN(H),SD(H)
+wplan true R 1 3 false false PF,IO(1),RD(1),RD(4),AT(R),CU(R,3),WS(R,4),CO(R),RN(R),SD(R)
+wplan true R 1 3 false true PF,IO(1),RD(1),RD(4),AH,RH1,AT(R),CU(R,3),WS(R,4),CO(R),RN(R),SD(R),RLH
+wplan true H 1 3 true PF,IO(1),RD(1),RD(4),AT(H),CU(H,3),WS(H,4),CO(H),AR(H,3,4),RN(H),SD(H)
+wplan true R 1 3 true false PF,IO(1),RD(1),RD(4),AH,RH0,AT(R),CU(R,3),WS(R,4),CO(R),AR(R,3,4),AHR(3,4),RN(R),SD(R),RLH
+wplan true R 1 3 true true PF,IO(1),RD(1),RD(4),AH,RH1,AT(R),CU(R,3),WS(R,4),CO(R),AR(R,3,4),AHR(3,4),RN(R),SD(R),RLH
+wplan true I 1 - PF,RD(2),AT(I),CU(I,-),WS(I,-),CO(I),RN(I),SD(I)
+wplan true H 1 - false PF,RD(2),RD(4),AT(H),CU(H,-),WS(H,4),CO(H),RN(H),SD(H)
+wplan true R 1 - false false PF,RD(2),RD(4),AT(R),CU(R,-),WS(R,4),CO(R),RN(R),SD(R)
+wplan true R 1 - false true PF,RD(2),RD(4),AH,RH1,AT(R),CU(R,-),WS(R,4),CO(R),RN(R),SD(R),RLH
+wplan true H 1 - true PF,RD(2),RD(4),AT(H),CU(H,-),WS(H,4),CO(H),AR(H,-,4),RN(H),SD(H)
+wplan true R 1 - true false PF,RD(2),RD(4),AH,RH0,AT(R),CU(R,-),WS(R,4),CO(R),AR(R,-,4),AHR(-,4),RN(R),SD(R),RLH
+wplan true R 1 - true true PF,RD(2),RD(4),AH,RH1,AT(R),CU(R,-),WS(R,4),CO(R),AR(R,-,4),AHR(-,4),RN(R),SD(R),RLH
+wplan true I 1 3 PF,RD(2),AT(I),CU(I,3),WS(I,-),CO(I),RN(I),SD(I)
+wplan true H 1 3 false PF,RD(2),RD(4),AT(H),CU(H,3),WS(H,4),CO(H),RN(H),SD(H)
+wplan true R 1 3 false false PF,RD(2),RD(4),AT(R),CU(R,3),WS(R,4),CO(R),RN(R),SD(R)
+wplan true R 1 3 false true PF,RD(2),RD(4),AH,RH1,AT(R),CU(R,3),WS(R,4),CO(R),RN(R),SD(R),RLH
+wplan true H 1 3 true PF,RD(2),RD(4),AT(H),CU(H,3),WS(H,4),CO(H),AR(H,3,4),RN(H),SD(H)
+wplan true R 1 3 true false PF,RD(2),RD(4),AH,RH0,AT(R),CU(R,3),WS(R,4),CO(R),AR(R,3,4),AHR(3,4),RN(R),SD(R),RLH
+wplan true R 1 3 true true PF,RD(2),RD(4),AH,RH1,AT(R),CU(R,3),WS(R,4),CO(R),AR(R,3,4),AHR(3,4),RN(R),SD(R),RLH
+wplan true I 2 - PF,IO(1),RD(1),RD(2),AT(I),CU(I,-),WS(I,-),CO(I),RN(I),SD(I)
+wplan true H 2 - false PF,IO(1),RD(1),RD(2),RD(4),AT(H),CU(H,-),WS(H,4),CO(H),RN(H),SD(H)
+wplan true R 2 - false false PF,IO(1),RD(1),RD(2),RD(4),AT(R),CU(R,-),WS(R,4),CO(R),RN(R),SD(R)
+wplan true R 2 - false true PF,IO(1),RD(1),RD(2),RD(4),AH,RH1,AT(R),CU(R,-),WS(R,4),CO(R),RN(R),SD(R),RLH
+wplan true H 2 - true PF,IO(1),RD(1),RD(2),RD(4),AT(H),CU(H,-),WS(H,4),CO(H),AR(H,-,4),RN(H),SD(H)
+wplan true R 2 - true false PF,IO(1),RD(1),RD(2),RD(4),AH,RH0,AT(R),CU(R,-),WS(R,4),CO(R),AR(R,-,4),AHR(-,4),RN(R),SD(R),RLH
+wplan true R 2 - true true PF,IO(1),RD(1),RD(2),RD(4),AH,RH1,AT(R),CU(R,-),WS(R,4),CO(R),AR(R,-,4),AHR(-,4),RN(R),SD(R),RLH
+wplan true I 2 3 PF,IO(1),RD(1),RD(2),AT(I),CU(I,3),WS(I,-),CO(I),RN(I),SD(I)
+wplan true H 2 3 false PF,IO(1),RD(1),RD(2),RD(4),AT(H),CU(H,3),WS(H,4),CO(H),RN(H),SD(H)
+wplan true R 2 3 false false PF,IO(1),RD(1),RD(2),RD(4),AT(R),CU(R,3),WS(R,4),CO(R),RN(R),SD(R)
+wplan true R 2 3 false true PF,IO(1),RD(1),RD(2),RD(4),AH,RH1,AT(R),CU(R,3),WS(R,4),CO(R),RN(R),SD(R),RLH
+wplan true H 2 3 true PF,IO(1),RD(1),RD(2),RD(4),AT(H),CU(H,3),WS(H,4),CO(H),AR(H,3,4),RN(H),SD(H)
+wplan true R 2 3 true false PF,IO(1),RD(1),RD(2),RD(4),AH,RH0,AT(R),CU(R,3),WS(R,4),CO(R),AR(R,3,4),AHR(3,4),RN(R),SD(R),RLH
+wplan true R 2 3 true true PF,IO(1),RD(1),RD(2),RD(4),AH,RH1,AT(R),CU(R,3),WS(R,4),CO(R),AR(R,3,4),AHR(3,4),RN(R),SD(R),RLH

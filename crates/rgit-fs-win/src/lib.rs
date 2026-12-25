@@ -1,55 +1,104 @@
 //! The Windows syscall boundary for rgit's anchored filesystem backend.
 //! Each relative operation accepts one validated UTF-16 leaf and a held
 //! directory. Only opening the policy root accepts a path.
-#![cfg(windows)]
 
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pure;
+
+pub use pure::Kind;
+
+#[cfg(windows)]
+mod reparse;
+#[cfg(windows)]
+pub use reparse::read_symlink;
+
+#[cfg(windows)]
 use std::ffi::{OsStr, OsString};
+#[cfg(windows)]
 use std::fs::{File, OpenOptions};
+#[cfg(windows)]
 use std::io;
+#[cfg(windows)]
 use std::mem::{offset_of, size_of};
+#[cfg(windows)]
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+#[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
+#[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+#[cfg(windows)]
 use std::path::Path;
+#[cfg(windows)]
 use std::ptr::{null, null_mut};
+#[cfg(windows)]
 use std::sync::Mutex;
+#[cfg(windows)]
 use std::time::Duration;
 
+#[cfg(windows)]
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+#[cfg(windows)]
 use windows_sys::Wdk::Storage::FileSystem::*;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::*;
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::*;
+#[cfg(windows)]
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+#[cfg(windows)]
 use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_SYMLINK;
+#[cfg(windows)]
 use windows_sys::Win32::System::WindowsProgramming::{
     FILE_CREATED, FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
 };
 
-mod reparse;
+#[cfg(windows)]
+use pure::MAX_LEAF;
 
-pub use reparse::read_symlink;
+#[cfg(windows)]
+const _: () = {
+    assert!(pure::FILE_ATTRIBUTE_DIRECTORY == FILE_ATTRIBUTE_DIRECTORY);
+    assert!(pure::FILE_ATTRIBUTE_REPARSE_POINT == FILE_ATTRIBUTE_REPARSE_POINT);
+    assert!(pure::IO_REPARSE_TAG_SYMLINK == IO_REPARSE_TAG_SYMLINK);
+    assert!(pure::ERROR_INVALID_FUNCTION == ERROR_INVALID_FUNCTION);
+    assert!(pure::ERROR_ACCESS_DENIED == ERROR_ACCESS_DENIED);
+    assert!(pure::ERROR_SHARING_VIOLATION == ERROR_SHARING_VIOLATION);
+    assert!(pure::ERROR_NOT_SUPPORTED == ERROR_NOT_SUPPORTED);
+    assert!(pure::ERROR_INVALID_PARAMETER == ERROR_INVALID_PARAMETER);
+    assert!(pure::ERROR_BROKEN_PIPE == ERROR_BROKEN_PIPE);
+    assert!(pure::ERROR_CALL_NOT_IMPLEMENTED == ERROR_CALL_NOT_IMPLEMENTED);
+    assert!(pure::ERROR_INVALID_LEVEL == ERROR_INVALID_LEVEL);
+    assert!(pure::ERROR_NO_DATA == ERROR_NO_DATA);
+    assert!(pure::ERROR_DELETE_PENDING == ERROR_DELETE_PENDING);
+};
 
+#[cfg(windows)]
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+#[cfg(windows)]
 const DIRECTORY_ACCESS: u32 =
     FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL;
-const MAX_LEAF: usize = 255;
 // FileRenameInformationEx uses the same flag values as FILE_RENAME_INFO.
+#[cfg(windows)]
 const IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0040;
 
+#[cfg(windows)]
 pub struct Directory {
     file: File,
     enumeration: Mutex<()>,
 }
 
 /// Source opened synchronously with DELETE access.
+#[cfg(windows)]
 pub struct RenameSource(File);
 
+#[cfg(windows)]
 impl RenameSource {
     pub fn file(&self) -> &File {
         &self.0
     }
 }
 
+#[cfg(windows)]
 #[derive(Clone, Copy)]
 pub enum Open {
     Metadata,
@@ -59,6 +108,7 @@ pub enum Open {
     Delete,
 }
 
+#[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RenameMode {
     New,
@@ -67,14 +117,7 @@ pub enum RenameMode {
     ReplaceReadOnly,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    File,
-    Directory,
-    Symlink,
-    Other,
-}
-
+#[cfg(windows)]
 impl Directory {
     pub fn open_root(path: &Path) -> io::Result<Self> {
         let file = OpenOptions::new()
@@ -345,6 +388,7 @@ impl Directory {
     }
 }
 
+#[cfg(windows)]
 fn rename_entry(source: &RenameSource, info: &NameInformation, bytes: u32) -> io::Result<()> {
     // SAFETY: The source and destination handles stay alive. The aligned
     // input has the SDK layout with the counted UTF-16 tail inline.
@@ -368,36 +412,37 @@ fn rename_entry(source: &RenameSource, info: &NameInformation, bytes: u32) -> io
 
 /// Windows reports these codes for transient namespace contention. Access
 /// denied can also be a genuine denial and must survive exhausted retries.
+#[cfg(windows)]
 pub fn namespace_busy(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(code) if [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_DELETE_PENDING]
-            .contains(&(code as u32))
-    )
+    error
+        .raw_os_error()
+        .is_some_and(|code| pure::is_namespace_busy_code(code as u32))
 }
 
 /// Unlike access denied, these codes specifically indicate contention.
+#[cfg(windows)]
 pub fn deletion_deferred(error: &io::Error) -> bool {
-    deletion_pending(error) || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+    error
+        .raw_os_error()
+        .is_some_and(|code| pure::is_deletion_deferred_code(code as u32))
 }
 
+#[cfg(windows)]
 pub fn deletion_pending(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(ERROR_DELETE_PENDING as i32)
+    error
+        .raw_os_error()
+        .is_some_and(|code| pure::is_deletion_pending_code(code as u32))
 }
 
+#[cfg(windows)]
 pub fn retry_namespace<T, E>(
-    mut operation: impl FnMut() -> Result<T, E>,
+    operation: impl FnMut() -> Result<T, E>,
     busy: impl Fn(&E) -> bool,
 ) -> Result<T, E> {
-    for _ in 0..8 {
-        match operation() {
-            Err(error) if busy(&error) => std::thread::sleep(Duration::from_millis(1)),
-            result => return result,
-        }
-    }
-    operation()
+    pure::retry_namespace_with_sleep(operation, busy, std::thread::sleep)
 }
 
+#[cfg(windows)]
 fn set_name(
     source: &File,
     info: &NameInformation,
@@ -420,6 +465,7 @@ fn set_name(
     nt_result(status)
 }
 
+#[cfg(windows)]
 fn directory(file: File) -> io::Result<Directory> {
     if kind(&file)? == Kind::Directory {
         Ok(Directory {
@@ -434,6 +480,7 @@ fn directory(file: File) -> io::Result<Directory> {
     }
 }
 
+#[cfg(windows)]
 pub fn kind(file: &File) -> io::Result<Kind> {
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     // SAFETY: FileAttributeTagInfo writes one FILE_ATTRIBUTE_TAG_INFO to this
@@ -447,20 +494,10 @@ pub fn kind(file: &File) -> io::Result<Kind> {
         )
     };
     win_result(ok)?;
-    if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Ok(if info.ReparseTag == IO_REPARSE_TAG_SYMLINK {
-            Kind::Symlink
-        } else {
-            Kind::Other
-        });
-    }
-    if info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-        Ok(Kind::Directory)
-    } else {
-        Ok(Kind::File)
-    }
+    Ok(pure::classify_kind(info.FileAttributes, info.ReparseTag))
 }
 
+#[cfg(windows)]
 pub fn file_id(file: &File) -> io::Result<(u64, u128)> {
     let mut info = FILE_ID_INFO::default();
     // SAFETY: FileIdInfo writes one FILE_ID_INFO into the aligned output.
@@ -500,6 +537,7 @@ pub fn file_id(file: &File) -> io::Result<(u64, u128)> {
 
 /// Delete the entry represented by this DELETE-access handle. No name is
 /// re-opened and no other writer's replacement can be removed.
+#[cfg(windows)]
 pub fn delete(file: &File) -> io::Result<()> {
     // Loose-object temporaries are read-only and may already share their
     // attributes with the published hard link. Delete the selected name
@@ -522,21 +560,13 @@ pub fn delete(file: &File) -> io::Result<()> {
     win_result(ok)
 }
 
+#[cfg(windows)]
 pub fn unsupported(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::Unsupported
-        || matches!(
-            error.raw_os_error().map(|code| code as u32),
-            Some(
-                ERROR_INVALID_FUNCTION
-                    | ERROR_NOT_SUPPORTED
-                    | ERROR_INVALID_PARAMETER
-                    | ERROR_CALL_NOT_IMPLEMENTED
-                    | ERROR_INVALID_LEVEL
-            )
-        )
+    pure::is_unsupported_error(error.kind(), error.raw_os_error())
 }
 
-fn win_result(ok: i32) -> io::Result<()> {
+#[cfg(windows)]
+pub(crate) fn win_result(ok: i32) -> io::Result<()> {
     if ok == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -544,6 +574,7 @@ fn win_result(ok: i32) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
 fn nt_result(status: NTSTATUS) -> io::Result<()> {
     if status == STATUS_DELETE_PENDING {
         // Preserve the specific failure across the NTSTATUS-to-Win32 boundary.
@@ -558,24 +589,14 @@ fn nt_result(status: NTSTATUS) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
 fn leaf(name: &OsStr) -> io::Result<Vec<u16>> {
     let name: Vec<u16> = name.encode_wide().collect();
-    if name.is_empty()
-        || name.len() > MAX_LEAF
-        || name == [b'.'.into()]
-        || name == [b'.'.into(), b'.'.into()]
-        || name
-            .iter()
-            .any(|c| [0, b'/'.into(), b'\\'.into(), b':'.into()].contains(c))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected one NT file name",
-        ));
-    }
+    pure::validate_leaf_units(&name)?;
     Ok(name)
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct NameInformation {
     flags: u32,
@@ -584,6 +605,7 @@ struct NameInformation {
     name: [u16; MAX_LEAF + 1],
 }
 
+#[cfg(windows)]
 const _: () = {
     assert!(offset_of!(NameInformation, root) == offset_of!(FILE_RENAME_INFO, RootDirectory));
     assert!(offset_of!(NameInformation, root) == offset_of!(FILE_LINK_INFORMATION, RootDirectory));
@@ -599,6 +621,7 @@ const _: () = {
     assert!(offset_of!(NameInformation, name) == offset_of!(FILE_RENAME_INFORMATION, FileName));
 };
 
+#[cfg(windows)]
 impl NameInformation {
     fn new(directory: &Directory, name: &OsStr, flags: u32) -> io::Result<(Self, u32)> {
         let leaf = leaf(name)?;
@@ -617,50 +640,24 @@ impl NameInformation {
     }
 }
 
-fn directory_names(mut buffer: &[u8], output: &mut Vec<OsString>) -> io::Result<()> {
+#[cfg(windows)]
+fn directory_names(buffer: &[u8], output: &mut Vec<OsString>) -> io::Result<()> {
     const NAME: usize = offset_of!(FILE_FULL_DIR_INFO, FileName);
     const LENGTH: usize = offset_of!(FILE_FULL_DIR_INFO, FileNameLength);
-    let malformed = || io::Error::new(io::ErrorKind::InvalidData, "invalid NT directory record");
-    loop {
-        let next = u32::from_le_bytes(*buffer.first_chunk().ok_or_else(malformed)?) as usize;
-        let record = if next == 0 {
-            buffer
-        } else {
-            buffer.get(..next).ok_or_else(malformed)?
-        };
-        let bytes = u32::from_le_bytes(
-            *record
-                .get(LENGTH..)
-                .and_then(<[u8]>::first_chunk)
-                .ok_or_else(malformed)?,
-        ) as usize;
-        if bytes == 0 || !bytes.is_multiple_of(2) || bytes > MAX_LEAF * size_of::<u16>() {
-            return Err(malformed());
-        }
-        let wide: Vec<_> = record
-            .get(NAME..NAME + bytes)
-            .ok_or_else(malformed)?
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| u16::from_le_bytes(pair))
-            .collect();
-        if wide != [b'.'.into()] && wide != [b'.'.into(), b'.'.into()] {
-            output.push(OsString::from_wide(&wide));
-        }
-        if next == 0 {
-            return Ok(());
-        }
-        buffer = &buffer[next..];
+    for wide in pure::parse_directory_records(buffer, NAME, LENGTH)? {
+        output.push(OsString::from_wide(&wide));
     }
+    Ok(())
 }
 
 /// A bounded client of Git for Windows' byte-stream FSMonitor named pipe.
+#[cfg(windows)]
 pub struct MonitorPipe {
     file: File,
     end: std::time::Instant,
 }
 
+#[cfg(windows)]
 impl MonitorPipe {
     pub fn open(git_dir: &Path, timeout: Duration) -> io::Result<Self> {
         use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, SetNamedPipeHandleState};
@@ -688,45 +685,24 @@ impl MonitorPipe {
         &mut self,
         mut operation: impl FnMut(&mut File) -> io::Result<Option<usize>>,
     ) -> io::Result<usize> {
-        loop {
-            let now = std::time::Instant::now();
-            if now >= self.end {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            match operation(&mut self.file) {
-                Ok(Some(count)) => return Ok(count),
-                Ok(None) => {}
-                Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => {}
-                Err(error) => return Err(error),
-            }
-            std::thread::sleep((self.end - now).min(Duration::from_millis(2)));
-        }
+        let file = &mut self.file;
+        pure::poll_until_deadline(
+            self.end,
+            std::time::Instant::now,
+            || operation(file),
+            std::thread::sleep,
+        )
     }
 }
 
+#[cfg(windows)]
 fn monitor_pipe_name(git_dir: &Path) -> io::Result<Vec<u16>> {
-    let canonical = canonical_pipe_directory(git_dir)?;
-    let mut path: Vec<u16> = canonical.as_os_str().encode_wide().collect();
-    if path.get(1) != Some(&u16::from(b':')) || path.contains(&0) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    path[1] = u16::from(b'_');
-    let mut name: Vec<u16> = r"\\.\pipe\".encode_utf16().collect();
-    name.extend(path);
-    name.extend(r"\fsmonitor--daemon.ipc".encode_utf16());
-    Ok(name)
+    let canonical = std::fs::canonicalize(git_dir)?;
+    let units: Vec<u16> = canonical.as_os_str().encode_wide().collect();
+    pure::format_monitor_pipe_name(&units)
 }
 
-fn canonical_pipe_directory(path: &Path) -> io::Result<std::path::PathBuf> {
-    let canonical = std::fs::canonicalize(path)?;
-    let mut chars: Vec<u16> = canonical.as_os_str().encode_wide().collect();
-    let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
-    if chars.starts_with(&prefix) {
-        chars.drain(..prefix.len());
-    }
-    Ok(OsString::from_wide(&chars).into())
-}
-
+#[cfg(windows)]
 impl io::Read for MonitorPipe {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         if bytes.is_empty() {
@@ -746,21 +722,15 @@ impl io::Read for MonitorPipe {
                     null_mut(),
                 )
             };
-            if success != 0 {
-                return Ok((count != 0).then_some(count as usize));
-            }
             // File::read folds both ERROR_NO_DATA and ERROR_BROKEN_PIPE into EOF.
             // Preserve the raw error for the retry loop and translate peer closure here.
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
-                Ok(Some(0))
-            } else {
-                Err(error)
-            }
+            let last_error = (success == 0).then(io::Error::last_os_error);
+            pure::classify_pipe_read(success != 0, count, last_error)
         })
     }
 }
 
+#[cfg(windows)]
 impl io::Write for MonitorPipe {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.is_empty() {
@@ -775,5 +745,5 @@ impl io::Write for MonitorPipe {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests;
