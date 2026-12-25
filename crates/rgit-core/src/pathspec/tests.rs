@@ -542,6 +542,15 @@ fn leading_colon_patterns_survive_canonical_round_trip() -> Result<(), Error> {
         if !parsed.is_plain() {
             assert_eq!(reparsed.prefix_len, parsed.prefix_len, "{raw}");
         }
+        // Windows refuses `:` in plain literal repository paths (such as `dir/:foo`),
+        // whereas non-plain magic items (such as `:(literal):foo`) compile as unmatchable.
+        if cfg!(windows) && parsed.is_plain() && parsed.pattern.contains(&b':') {
+            assert!(
+                matches!(Pathspecs::new(&[canon]), Err(Error::InvalidPath(_))),
+                "{raw} plain colon path must be refused on Windows"
+            );
+            continue;
+        }
         let set = Pathspecs::new(&[canon])?;
         if !cfg!(windows) {
             assert!(
@@ -671,6 +680,20 @@ fn property_canonical_roundtrip_exclude_dominance_and_pruning_soundness() -> Res
             "case={case} raw={raw:?} prefix={prefix:?} canon={:?}",
             String::from_utf8_lossy(&canon)
         );
+
+        // Windows refuses `:` in plain literal repository paths (such as `dir/:foo`
+        // and `dir/:!bar`); non-plain magic items containing `:` still compile as
+        // unmatchable.
+        if cfg!(windows) && parsed.is_plain() && parsed.pattern.contains(&b':') {
+            assert!(
+                matches!(
+                    Pathspecs::new(std::slice::from_ref(&canon)),
+                    Err(Error::InvalidPath(_))
+                ),
+                "case={case} raw={raw:?} plain colon path must be refused on Windows"
+            );
+            continue;
+        }
 
         let set = Pathspecs::new(std::slice::from_ref(&canon))?;
         for &path in universe {
