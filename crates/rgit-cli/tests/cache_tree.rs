@@ -1,0 +1,318 @@
+//! PWR-1000. C Git builds the historical objects, drives a separate index
+//! and checks the candidate's published trees without refreshing its cache.
+use crate::support::{Result, git, git_command, in_process};
+use crate::wave6_support::{Driver, command, pipe};
+use rgit_core::store::{hotpath_counters, reset_hotpath_counters};
+use std::{fs, path::Path};
+
+fn input(root: &Path, args: &[&str], data: &[u8]) -> Result<String> {
+    let result = pipe(git_command(root).args(args), data)?;
+    assert!(result.status.success(), "{args:?} {result:?}");
+    Ok(String::from_utf8(result.stdout)?.trim().to_owned())
+}
+
+fn fixture(root: &Path, hash: &str) -> Result<String> {
+    git(root, &["init", "-qb", "main", "--object-format", hash])?;
+    git(root, &["config", "core.autocrlf", "false"])?;
+    let blob = input(root, &["hash-object", "-w", "--stdin"], b"initial\n")?;
+    let mut raw = b"100664 pci.h\0".to_vec();
+    for i in (0..blob.len()).step_by(2) {
+        raw.push(u8::from_str_radix(&blob[i..i + 2], 16)?);
+    }
+    let old = input(
+        root,
+        &["hash-object", "-w", "--literally", "-t", "tree", "--stdin"],
+        &raw,
+    )?;
+    let tree = input(
+        root,
+        &["mktree"],
+        format!("040000 tree {old}\tlegacy\n100644 blob {blob}\ttouch\n").as_bytes(),
+    )?;
+    let base = input(root, &["commit-tree", &tree], b"base\n")?;
+    git(root, &["update-ref", "HEAD", &base])?;
+    git(root, &["read-tree", "--reset", "-u", "HEAD"])?;
+    Ok(old)
+}
+
+fn candidate(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let output = in_process(command(Driver::Rgit, root).args(args), &[])?;
+    assert!(output.status.success(), "{args:?} {output:?}");
+    Ok(output.stdout)
+}
+
+#[test]
+fn legacy_mode_survives_sibling_edit_and_commit() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let oracle = tempfile::tempdir()?;
+        let actual = tempfile::tempdir()?;
+        let old = fixture(actual.path(), hash)?;
+        assert_eq!(old, fixture(oracle.path(), hash)?);
+        for root in [oracle.path(), actual.path()] {
+            fs::write(root.join("touch"), b"changed\n")?;
+        }
+        for args in [&["add", "touch"][..], &["commit", "-qm", "edit"]] {
+            git(oracle.path(), args)?;
+            candidate(actual.path(), args)?;
+        }
+        assert_eq!(
+            git(actual.path(), &["rev-parse", "HEAD:legacy"])?.stdout,
+            format!("{old}\n").as_bytes()
+        );
+        assert_eq!(
+            git(actual.path(), &["rev-parse", "HEAD"])?.stdout,
+            git(oracle.path(), &["rev-parse", "HEAD"])?.stdout
+        );
+        // The only strict diagnostic allowed in this intentionally noncanonical history.
+        git(
+            actual.path(),
+            &["-c", "fsck.badFilemode=ignore", "fsck", "--strict"],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn one_deep_change_only_builds_ancestors() -> Result {
+    for width in [8, 32, 128] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git(root, &["init", "-qb", "main"])?;
+        for n in 0..width {
+            let dir = root.join(format!("d{n}/a/b/c"));
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("file"), format!("{n}\n"))?;
+        }
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "base"])?;
+        fs::write(root.join("d0/a/b/c/file"), "edit\n")?;
+        candidate(root, &["add", "d0/a/b/c/file"])?;
+        reset_hotpath_counters();
+        candidate(root, &["commit", "-qm", "edit"])?;
+        let work = hotpath_counters();
+        assert_eq!(work.tree_hashes, 5, "width={width} {work:?}");
+        assert_eq!(work.tree_builds, 5, "width={width} {work:?}");
+        assert_eq!(work.tree_writes, 5, "width={width} {work:?}");
+        assert_eq!(work.commit_blob_candidates, 1, "width={width} {work:?}");
+        let before = fs::read(root.join(".git/index"))?;
+        assert_eq!(
+            git(root, &["write-tree"])?.stdout,
+            git(root, &["rev-parse", "HEAD^{tree}"])?.stdout
+        );
+        assert_eq!(
+            before,
+            fs::read(root.join(".git/index"))?,
+            "Git had to repair TREE"
+        );
+        git(root, &["fsck", "--strict"])?;
+    }
+    Ok(())
+}
+
+/// Compare independently staged branches at every transition. Reading the
+/// candidate index with git write-tree before the assertion would repair it.
+#[test]
+fn mixed_edits_preserve_only_untouched_directories() -> Result {
+    let runs = std::env::var("RGIT_MBT_RUNS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1usize);
+    for hash in ["sha1", "sha256"] {
+        for seed in 0..runs {
+            let left = tempfile::tempdir()?;
+            let right = tempfile::tempdir()?;
+            let (oracle, actual) = (left.path(), right.path());
+            let legacy = fixture(actual, hash)?;
+            fixture(oracle, hash)?;
+            let mut id = b"legacy\x001 0\n".to_vec();
+            for i in (0..legacy.len()).step_by(2) {
+                id.push(u8::from_str_radix(&legacy[i..i + 2], 16)?);
+            }
+            for root in [oracle, actual] {
+                git(root, &["branch", "base"])?;
+                fs::create_dir_all(root.join("src/deep"))?;
+                for file in ["src/deep/file", "src/deep/spare"] {
+                    fs::write(root.join(file), file)?;
+                }
+            }
+            let mut step = 0;
+            let mut check = |args: &[&str]| -> Result {
+                step += 1;
+                let msg = format!("{hash} seed={seed} step={step} {args:?}");
+                git(oracle, args)?;
+                candidate(actual, args)?;
+                let image = fs::read(actual.join(".git/index"))?;
+                assert!(
+                    image.windows(id.len()).any(|s| s == id),
+                    "{msg} lost legacy node"
+                );
+                assert_eq!(
+                    git(actual, &["ls-files", "-s", "-z"])?.stdout,
+                    git(oracle, &["ls-files", "-s", "-z"])?.stdout,
+                    "{msg}"
+                );
+                assert_eq!(
+                    candidate(actual, &["write-tree"])?,
+                    git(oracle, &["write-tree"])?.stdout,
+                    "{msg}"
+                );
+                assert_eq!(
+                    git(actual, &["rev-parse", "HEAD"])?.stdout,
+                    git(oracle, &["rev-parse", "HEAD"])?.stdout,
+                    "{msg}"
+                );
+                Ok(())
+            };
+            check(&["add", "src"])?;
+            check(&["commit", "-qm", "start"])?;
+            let mut state = seed as u64 + 1;
+            let mut path = "src/deep/file";
+            for n in 0..6 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                match if n < 2 {
+                    n
+                } else {
+                    ((state >> 32) % 4) as usize
+                } {
+                    0 => {
+                        let next = if path == "src/deep/file" {
+                            "src/moved"
+                        } else {
+                            "src/deep/file"
+                        };
+                        check(&["mv", path, next])?;
+                        path = next;
+                    }
+                    1 => {
+                        check(&["rm", "-f", path])?;
+                        for root in [oracle, actual] {
+                            fs::write(root.join(path), format!("{state}\n"))?;
+                        }
+                        check(&["add", path])?;
+                    }
+                    2 => check(&["update-index", "--chmod=+x", path])?,
+                    _ => {
+                        for root in [oracle, actual] {
+                            fs::write(root.join(path), format!("{state}\n"))?;
+                        }
+                        check(&["add", path])?;
+                    }
+                }
+            }
+            check(&["commit", "-qm", "finish"])?;
+            check(&["reset", "--hard", "HEAD^"])?;
+            check(&["checkout", "base"])?;
+            check(&["read-tree", "main"])?;
+            git(
+                actual,
+                &["-c", "fsck.badFilemode=ignore", "fsck", "--strict"],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn refresh_loses_to_concurrent_staging() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fixture(root, "sha1")?;
+    fs::write(root.join("touch"), "first")?;
+    candidate(root, &["add", "touch"])?;
+    let paused = crate::lifecycle_support::crash::Paused::spawn(
+        command(Driver::Rgit, root).args(["commit", "-qm", "first"]),
+        "commit.objects-written",
+    )?;
+    fs::write(root.join("touch"), "second")?;
+    git(root, &["add", "touch"])?;
+    let concurrent = fs::read(root.join(".git/index"))?;
+    let result = paused.release()?;
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::read(root.join(".git/index"))?, concurrent);
+    assert_eq!(git(root, &["show", ":touch"])?.stdout, b"second");
+    assert_eq!(git(root, &["show", "HEAD:touch"])?.stdout, b"first");
+    Ok(())
+}
+
+#[test]
+fn explicit_empty_subtree_and_conflict_follow_git() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git(root, &["init", "-qb", "main", "--object-format", hash])?;
+        let empty = input(root, &["mktree"], b"")?;
+        let tree = input(
+            root,
+            &["mktree"],
+            format!("040000 tree {empty}\tempty\n").as_bytes(),
+        )?;
+        candidate(root, &["read-tree", &tree])?;
+        assert_eq!(
+            candidate(root, &["write-tree"])?,
+            format!("{tree}\n").as_bytes()
+        );
+        fs::write(root.join("file"), "one\n")?;
+        candidate(root, &["add", "file"])?;
+        let expected = git(root, &["hash-object", "file"])?.stdout;
+        let oid = std::str::from_utf8(&expected)?.trim();
+        let want = input(
+            root,
+            &["mktree"],
+            format!("100644 blob {oid}\tfile\n").as_bytes(),
+        )?;
+        assert_eq!(
+            candidate(root, &["write-tree"])?,
+            format!("{want}\n").as_bytes()
+        );
+        let conflict = format!(
+            "0 {}\tfile\n100644 {oid} 2\tfile\n100644 {oid} 3\tfile\n",
+            "0".repeat(oid.len())
+        );
+        let update = in_process(
+            command(Driver::Rgit, root).args(["update-index", "--index-info"]),
+            conflict.as_bytes(),
+        )?;
+        assert!(update.status.success(), "{update:?}");
+        let before = fs::read(root.join(".git/index"))?;
+        for args in [&["write-tree"][..], &["commit", "-qm", "bad"]] {
+            assert!(
+                !in_process(command(Driver::Rgit, root).args(args), &[])?
+                    .status
+                    .success()
+            );
+            assert_eq!(before, fs::read(root.join(".git/index"))?);
+        }
+        git(root, &["fsck", "--strict"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_commit_keeps_unselected_parent_and_real_index_distinct() -> Result {
+    for extra in ["another", "legacy/pci.h"] {
+        for hash in ["sha1", "sha256"] {
+            let oracle = tempfile::tempdir()?;
+            let actual = tempfile::tempdir()?;
+            for root in [oracle.path(), actual.path()] {
+                fixture(root, hash)?;
+                fs::write(root.join(extra), "staged for later\n")?;
+                git(root, &["add", extra])?;
+                fs::write(root.join("touch"), "selected\n")?;
+            }
+            let args = ["commit", "-qm", "partial", "--", "touch"];
+            git(oracle.path(), &args)?;
+            candidate(actual.path(), &args)?;
+            for args in [["rev-parse", "HEAD"], ["ls-files", "-s"]] {
+                assert_eq!(
+                    git(actual.path(), &args)?.stdout,
+                    git(oracle.path(), &args)?.stdout
+                );
+            }
+            assert_eq!(
+                candidate(actual.path(), &["write-tree"])?,
+                git(oracle.path(), &["write-tree"])?.stdout
+            );
+        }
+    }
+    Ok(())
+}

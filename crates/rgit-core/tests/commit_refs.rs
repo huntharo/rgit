@@ -1814,3 +1814,56 @@ fn fast_forward_progress_requires_ancestry_and_preserves_missing_parents() -> Re
     assert_eq!(started, vec![(oid(&old)?, oid(&tip)?); 2]);
     fsck(dir)
 }
+
+#[test]
+fn valid_root_does_not_mask_missing_cached_child() -> Result {
+    for format in FORMATS {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        init(root, format)?;
+        write_file(root, "deep/nested/a", "one\n")?;
+        write_file(root, "deep/nested/b", "two\n")?;
+        write_file(root, "other/c", "three\n")?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "base"])?;
+        let expected = rev(root, "HEAD^{tree}")?;
+        let child = rev(root, "HEAD:deep/nested")?;
+        let loose = root
+            .join(".git/objects")
+            .join(&child[..2])
+            .join(&child[2..]);
+        std::fs::remove_file(&loose)?;
+        let repo = Repository::discover(root)?;
+        assert_eq!(repo.write_tree_from_index()?.to_string(), expected);
+        assert!(loose.is_file(), "{format} failed to restore {child}");
+        fsck(root)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn write_tree_preserves_foreign_lock_and_recovers_on_retry() -> Result {
+    for format in FORMATS {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        repo_with_commit(root, format)?;
+        write_file(root, "d/edit", "changed\n")?;
+        git(root, &["add", "."])?;
+        let repo = Repository::discover(root)?;
+        let index = root.join(".git/index");
+        let lock = root.join(".git/index.lock");
+        let before = read(&index)?;
+        std::fs::write(&lock, b"other writer")?;
+        let want = repo.write_tree_from_index()?;
+        assert_eq!(read(&index)?, before);
+        assert_eq!(read(&lock)?, b"other writer");
+        std::fs::remove_file(lock)?;
+        assert_eq!(repo.write_tree_from_index()?, want);
+        let after = read(&index)?;
+        assert_ne!(after, before);
+        assert_eq!(text(&git(root, &["write-tree"])?), want.to_string());
+        assert_eq!(read(index)?, after);
+        fsck(root)?;
+    }
+    Ok(())
+}

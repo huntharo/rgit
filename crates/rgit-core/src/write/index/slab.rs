@@ -76,12 +76,27 @@ pub(super) fn encode(
             return Some(row);
         }
     });
-    let tail = if state.cache_tree.is_empty() {
-        rows.by_ref().for_each(drop);
-        Vec::new()
-    } else {
-        tree_extension(state, &mut rows)?
-    };
+    let tail =
+        if let Some(mut cache) = crate::store::index::cache_tree::Cache::read(view, state.hash) {
+            cache.bind(&mut rows);
+            for (path, change) in changes {
+                match change {
+                    Change::RefreshStat { .. } => continue,
+                    Change::Stage { id, mode, .. }
+                        if view
+                            .stage_zero(path)
+                            .is_some_and(|row| row.mode == *mode && row.id == *id) =>
+                    {
+                        continue;
+                    }
+                    _ => cache.invalidate(path),
+                }
+            }
+            cache.extension()?
+        } else {
+            rows.by_ref().for_each(drop);
+            Vec::new()
+        };
     if let Some(error) = error {
         return Err(error);
     }

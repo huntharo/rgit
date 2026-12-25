@@ -38,7 +38,7 @@ use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 /// Maximum bytes cached per staged blob between preflight and installation.
 const SINGLE_BLOB_CACHE_LIMIT: usize = 4 * 1024 * 1024;
 /// Maximum total bytes cached across a staging batch before falling back to re-read.
-const TOTAL_BLOB_CACHE_LIMIT: usize = 16 * 1024 * 1024;
+const TOTAL_BLOB_CACHE_LIMIT: usize = 4 * 1024 * 1024;
 /// Minimum candidate count before spawning bounded verification workers.
 const PARALLEL_ADD_THRESHOLD: usize = 512;
 /// Worker limit for ordinary staging batches.
@@ -998,6 +998,7 @@ impl Repository {
         };
         let extensions = crate::index_ext::extensions(view.extension_bytes())?;
         let untracked = extensions.iter().any(|(tag, _)| tag == b"UNTR");
+        let extensions_have_tree = extensions.iter().any(|(tag, _)| tag == b"TREE");
         let borrowed = compact
             && !untracked
             && !extensions.iter().any(|(tag, _)| tag == b"REUC")
@@ -1020,10 +1021,9 @@ impl Repository {
                 hash,
                 &entries,
             )?,
-            cache_tree: view
-                .extension(b"TREE")
-                .and_then(|data| crate::status::cache_tree::CacheTree::parse(data, hash))
-                .map_or_else(Vec::new, |tree| tree.valid_ids()),
+            // The slab writer retains the actual directory hierarchy.
+            // The owned writer compares the two images at policy::finish.
+            cache_tree: Vec::new(),
             entries,
         };
         let (slab, snapshot) = if borrowed {
@@ -1035,7 +1035,7 @@ impl Repository {
             state,
             slab,
             snapshot,
-            policy_uses_snapshot: untracked,
+            policy_uses_snapshot: untracked || !borrowed && extensions_have_tree,
         })
     }
 
@@ -1391,7 +1391,7 @@ impl Repository {
         // Directory/file replacement, as `git add` does with OK_TO_REPLACE.
         let staged_paths: Vec<Vec<u8>> = changes
             .iter()
-            .filter(|(_, change)| matches!(change, Change::Stage { .. }))
+            .filter(|(_, change)| tracked.len() != 0 && matches!(change, Change::Stage { .. }))
             .map(|(path, _)| path.clone())
             .collect();
         for path in &staged_paths {
@@ -1563,8 +1563,9 @@ fn install_loose_batch(
     if blobs.is_empty() {
         return Ok(());
     }
-    // Resolve small payloads in memory. Only name the large plain files: the
-    // batch reads them in bounded chunks, and only if they are really new.
+    // Stream uncached regular files through the batch's existing verified
+    // compression path. Retaining every reread here would defeat the cache
+    // budget and keep almost the entire worktree live until publication.
     enum Content<'a> {
         Bytes(std::borrow::Cow<'a, [u8]>),
         File(&'a StagedBlob, Meta),
@@ -1580,9 +1581,7 @@ fn install_loose_batch(
             let before = if blob.symlink || blob.conversion.active() || blob.filtered.is_some() {
                 None
             } else {
-                worktree
-                    .lstat(&blob.path)?
-                    .filter(|meta| meta.len > super::object::STREAM_BLOB)
+                worktree.lstat(&blob.path)?
             };
             if let Some(before) = before {
                 Content::File(blob, before)
@@ -1720,14 +1719,7 @@ fn plain_index_edits(state: &IndexState, snapshot: &[u8], dirty: &[usize]) -> Op
         return None;
     }
     crate::store::count_work(|w| w.add_encoded_rows += rows.len());
-    IndexEdits::checksummed(
-        state.hash,
-        snapshot,
-        rows,
-        offset,
-        add_tree_extension(state).ok()?,
-    )
-    .ok()
+    IndexEdits::checksummed(state.hash, snapshot, rows, offset, Vec::new()).ok()
 }
 
 impl IndexEdits {
@@ -1757,27 +1749,6 @@ impl IndexEdits {
     }
 }
 
-fn add_tree_extension(state: &IndexState) -> Result<Vec<u8>, Error> {
-    tree_extension(state, state.entries.iter().map(stat_row))
-}
-
-fn tree_extension<'a>(
-    state: &IndexState,
-    entries: impl Iterator<Item = EntryRef<'a>>,
-) -> Result<Vec<u8>, Error> {
-    let mut image = Vec::new();
-    if !state.cache_tree.is_empty() {
-        let tree =
-            crate::status::cache_tree::CacheTree::retained(entries, &state.cache_tree, state.hash)?;
-        let length = u32::try_from(tree.len())
-            .map_err(|_| Error::UnsupportedCapability("cache-tree size"))?;
-        image.extend_from_slice(b"TREE");
-        image.extend_from_slice(&length.to_be_bytes());
-        image.extend_from_slice(&tree);
-    }
-    Ok(image)
-}
-
 fn encode_add_index(state: &IndexState) -> Result<Vec<u8>, Error> {
     crate::store::count_work(|w| w.add_encoded_rows += state.entries.len());
     let entries: Vec<_> = state
@@ -1789,7 +1760,6 @@ fn encode_add_index(state: &IndexState) -> Result<Vec<u8>, Error> {
     let mut image =
         super::switch::encode_index_body(state.hash, state.version, &entries, &records)?;
     drop(entries);
-    image.extend_from_slice(&add_tree_extension(state)?);
     image.extend_from_slice(crate::inspection::hash_bytes(state.hash, &image)?.as_slice());
     Ok(image)
 }
@@ -4613,7 +4583,7 @@ fn open_index(git: &Anchor) -> Result<Option<(fs::File, Meta)>, Error> {
     }
 }
 
-fn matches_index_snapshot(git: &Anchor, snapshot: Option<&[u8]>) -> Result<bool, Error> {
+pub(super) fn matches_index_snapshot(git: &Anchor, snapshot: Option<&[u8]>) -> Result<bool, Error> {
     let Some((mut file, _)) = open_index(git)? else {
         return Ok(snapshot.is_none());
     };

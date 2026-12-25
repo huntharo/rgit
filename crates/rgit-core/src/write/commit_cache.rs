@@ -1,0 +1,322 @@
+//! Incremental tree planning for an ordinary (non-split) index.
+use super::{RefAnchors, TreeBatch, TreePlan, check_index_entry};
+use crate::fsx::{Anchor, FsyncComponent};
+use crate::store::index::{IndexView, cache_tree::Cache};
+use crate::write::{LockFile, branch::WorkflowError, index, object, switch};
+use crate::{Error, ObjectId, ObjectKind, Repository};
+use rgit_kernel::tree::{TreeEntry, TreeMode};
+use std::collections::HashSet;
+
+pub(in crate::write) enum Input<'a> {
+    Commit {
+        parent: Option<ObjectId>,
+        staged: Option<&'a HashSet<ObjectId>>,
+    },
+    WriteTree {
+        prefix: Option<&'a [u8]>,
+        missing_ok: bool,
+    },
+    CachedImage,
+}
+
+pub(super) struct Refresh {
+    original: Vec<u8>,
+    pub(super) image: Vec<u8>,
+}
+
+impl Refresh {
+    // This is only an optimization. A concurrent staging operation wins,
+    // even after the commit has already been published.
+    pub(super) fn publish(self, git: &Anchor) -> Result<(), Error> {
+        let mut lock = LockFile::acquire_at(git, b"index", FsyncComponent::Index)?;
+        if !index::matches_index_snapshot(git, Some(&self.original))? {
+            return Ok(());
+        }
+        lock.write_all(&self.image)?;
+        lock.sync_content()?;
+        lock.publish_synced()
+    }
+}
+
+impl Repository {
+    pub(in crate::write) fn plan_index_view(
+        &self,
+        anchors: &RefAnchors,
+        view: IndexView,
+        input: Input<'_>,
+    ) -> Result<TreePlan, Error> {
+        let hash = self.object_hash();
+        if !view.fully_staged() && view.iter().any(|e| e.stage != 0) {
+            return Err(Error::UnmergedIndex);
+        }
+        let (parent, staged) = match input {
+            Input::Commit { parent, staged } => (parent, staged),
+            _ => (None, None),
+        };
+        let plumbing = matches!(input, Input::WriteTree { .. });
+        let missing_ok = matches!(
+            input,
+            Input::WriteTree {
+                missing_ok: true,
+                ..
+            }
+        );
+        if !plumbing {
+            for entry in view.iter() {
+                check_index_entry(entry, hash)?;
+            }
+        }
+        let mut cache = Cache::read(&view, hash).unwrap_or_default();
+        cache.bind(view.iter());
+        let mut root = 0;
+        if let Input::WriteTree {
+            prefix: Some(path), ..
+        } = input
+        {
+            for name in path.split(|&b| b == b'/') {
+                root = *cache.dirs[root]
+                    .children
+                    .get(name)
+                    .ok_or(WorkflowError::Malformed(
+                        "write-tree prefix does not name a directory",
+                    ))?;
+            }
+        }
+        let mut plan = TreePlan {
+            root: ObjectId::empty_tree(hash),
+            objects: Vec::new(),
+            seen: HashSet::new(),
+            refresh: None,
+        };
+        let mut batch = TreeBatch {
+            parallel: true,
+            ..TreeBatch::default()
+        };
+        let mut blobs = Vec::new();
+        let mut dirty = false;
+        let mut included = vec![root == 0; cache.dirs.len()];
+        if root != 0 {
+            included[root] = true;
+            for i in root..cache.dirs.len() {
+                if included[i] {
+                    for &child in cache.dirs[i].children.values() {
+                        included[child] = true;
+                    }
+                }
+            }
+        }
+        let covered = check_cache(anchors, &mut cache, hash, parent, &included)?;
+        for i in (root..cache.dirs.len()).rev() {
+            if !included[i] {
+                continue;
+            }
+            let node = &cache.dirs[i];
+            if i != 0 && node.rows.is_empty() {
+                if i == root && node.cached.is_none() {
+                    return Err(WorkflowError::Malformed(
+                        "write-tree prefix does not name a directory",
+                    )
+                    .into());
+                }
+                continue;
+            }
+            if node.cached.is_some() && (covered[i] || plumbing) {
+                continue;
+            }
+            let mut entries = Vec::new();
+            let mut p = node.rows.start;
+            while p < node.rows.end {
+                let row = view.get(p).ok_or(Error::Injected("missing tree row"))?;
+                let name = row
+                    .path
+                    .get(node.prefix_len..)
+                    .ok_or(Error::Injected("invalid cache-tree prefix"))?;
+                if let Some(slash) = name.iter().position(|&b| b == b'/') {
+                    let child = node
+                        .children
+                        .get(&name[..slash])
+                        .and_then(|&i| cache.dirs.get(i))
+                        .filter(|child| child.rows.start == p && child.rows.end > p)
+                        .ok_or(Error::Injected("invalid cache-tree child range"))?;
+                    let (_, id) = child
+                        .cached
+                        .ok_or(Error::Injected("unplanned child tree"))?;
+                    entries.push(TreeEntry {
+                        name: &name[..slash],
+                        mode: TreeMode::Tree,
+                        oid: id.oid(),
+                    });
+                    p = child.rows.end;
+                } else {
+                    if !missing_ok
+                        && row.mode != 0o160000
+                        && !staged.is_some_and(|ids| ids.contains(&row.id))
+                    {
+                        blobs.push((p, row.id));
+                    }
+                    entries.push(TreeEntry {
+                        name,
+                        mode: crate::inspection::tree_mode(row.mode)?,
+                        oid: row.id.oid(),
+                    });
+                    p += 1;
+                }
+            }
+            if node.cached.is_some() {
+                continue;
+            }
+            dirty = true;
+            let bytes = crate::inspection::encode_tree(&entries, hash)?;
+            crate::store::count_work(|w| w.tree_hashes += 1);
+            let id = object::hash_object(hash, ObjectKind::Tree, &bytes)?;
+            let count = node.rows.len();
+            // Rebuilding a parent drops directories with no index rows,
+            // including a last deletion and explicit empty subtrees.
+            let mut children = std::mem::take(&mut cache.dirs[i].children);
+            children.retain(|_, child| !cache.dirs[*child].rows.is_empty());
+            cache.dirs[i].children = children;
+            cache.dirs[i].cached = Some((count, id));
+            if plan.seen.insert(id) {
+                batch.bytes += bytes.len();
+                batch.rows.push((id, bytes));
+                if batch.bytes >= 4 * 1024 * 1024 || batch.rows.len() >= 8192 {
+                    batch.flush(hash, anchors, &mut plan)?;
+                }
+            }
+        }
+        batch.flush(hash, anchors, &mut plan)?;
+        plan.root = cache.dirs[root]
+            .cached
+            .ok_or(Error::Injected("missing root tree"))?
+            .1;
+        if dirty
+            && root == 0
+            && !missing_ok
+            && !matches!(input, Input::CachedImage)
+            && view.can_refresh()
+        {
+            let mut image = cache.replace(&view)?;
+            // Advancing the index timestamp must not turn racy rows clean.
+            let racy = index::stat::Racy::new(Some(view.modified()), hash, None);
+            let mut smudged = false;
+            for (position, row) in view.iter().enumerate() {
+                if row.mode != 0o160000 && racy.suspects(&row.stat) {
+                    let offset = view.record_offset(position) + 36;
+                    image[offset..offset + 4].fill(0);
+                    smudged = true;
+                }
+            }
+            if smudged {
+                let end = image.len() - hash.byte_len();
+                let sum = crate::inspection::hash_bytes(hash, &image[..end])?;
+                image[end..].copy_from_slice(sum.as_bytes());
+            }
+            plan.refresh = Some(Refresh {
+                original: view.into_image(),
+                image,
+            });
+        }
+        blobs.sort_unstable_by_key(|row| row.0);
+        self.verify_staged(anchors, blobs, || Ok(plan))
+    }
+}
+
+/// Check storage before planning a single write. Mark ranges whose leaves
+/// are covered by a packed tree or shared with the parent commit.
+fn check_cache(
+    anchors: &RefAnchors,
+    cache: &mut Cache,
+    hash: crate::HashKind,
+    parent: Option<ObjectId>,
+    included: &[bool],
+) -> Result<Vec<bool>, Error> {
+    let mut covered = vec![false; cache.dirs.len()];
+    let mut has_cached_descendants = vec![false; cache.dirs.len()];
+    let mut previous = vec![None; cache.dirs.len()];
+    previous[0] = parent;
+    // Check every named tree, including descendants of a cache hit.
+    // A missing child invalidates all ancestors before any are used.
+    {
+        let mut reader = anchors.reader.borrow_mut();
+        let session = reader.session(&anchors.common, hash)?;
+        let sync = crate::fsx::current_fsync_policy().should_sync(FsyncComponent::LooseObject);
+        let objects = anchors.objects()?;
+        let sync = sync || object::failpoint_active();
+        let loose = if !sync {
+            let ids = cache
+                .dirs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| included[*i])
+                .filter_map(|(_, node)| node.cached.map(|(_, id)| id.oid()))
+                .filter(|&oid| session.may_be_loose(oid))
+                .collect();
+            switch::loose_objects(objects, &ids)?
+        } else {
+            Default::default()
+        };
+        for i in (0..cache.dirs.len()).rev() {
+            if !included[i] {
+                continue;
+            }
+            let node = &cache.dirs[i];
+            has_cached_descendants[i] = node
+                .children
+                .values()
+                .any(|&c| cache.dirs[c].cached.is_some() || has_cached_descendants[c]);
+            let Some((_, id)) = node.cached else { continue };
+            if node
+                .children
+                .values()
+                .any(|&c| cache.dirs[c].cached.is_none())
+            {
+                cache.dirs[i].cached = None;
+                continue;
+            }
+            let local = if sync {
+                session.may_be_loose(id.oid()) && object::existing_loose(objects, &id)?
+            } else {
+                loose.contains(&id.oid())
+            };
+            if !local {
+                if session.is_packed(id.oid())? {
+                    covered[i] = true;
+                } else if !session.contains_local(id.oid())? {
+                    cache.dirs[i].cached = None;
+                }
+            }
+        }
+    }
+    // A subtree shared with the parent already covers its blobs. Walk
+    // only the changed frontier when Git has populated TREE just before
+    // commit (for example via write-tree).
+    if parent.is_some() {
+        let mut reader = anchors.reader.borrow_mut();
+        for (i, node) in cache.dirs.iter().enumerate() {
+            if let Some((_, id)) = node.cached
+                && (covered[i] || Some(id) == previous[i])
+            {
+                covered[i] = true;
+                for &child in node.children.values() {
+                    covered[child] = true;
+                }
+            } else if has_cached_descendants[i]
+                && let Some(id) = previous[i]
+            {
+                let object = match reader.read(&anchors.common, id) {
+                    Ok(tree) => tree,
+                    Err(Error::MissingObject(missing)) if missing == id => continue,
+                    Err(error) => return Err(error),
+                };
+                for entry in crate::inspection::decode_tree(&object.data, hash)? {
+                    if entry.mode == TreeMode::Tree
+                        && let Some(&child) = node.children.get(entry.name)
+                    {
+                        previous[child] = Some(entry.oid.into());
+                    }
+                }
+            }
+        }
+    }
+    Ok(covered)
+}

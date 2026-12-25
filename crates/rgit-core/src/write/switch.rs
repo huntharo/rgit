@@ -48,6 +48,17 @@ pub(super) struct TreeSnapshot {
 }
 
 impl TreeSnapshot {
+    pub(super) fn from_parts(leaves: Tree, directories: BTreeMap<Vec<u8>, Oid>) -> Self {
+        Self {
+            leaves,
+            directories,
+        }
+    }
+
+    pub(super) fn into_parts(self) -> (Tree, BTreeMap<Vec<u8>, Oid>) {
+        (self.leaves, self.directories)
+    }
+
     // Reconstruct the Merkle IDs from actual stage-zero entries, never from
     // the optional TREE extension. Descending path order closes children
     // before parents. Discard each directory's encoding immediately.
@@ -264,7 +275,7 @@ impl LocalRepository {
             .leaves)
     }
 
-    fn walk_checkout_tree(
+    pub(super) fn walk_checkout_tree(
         &self,
         reader: &mut ReadSession<&ObjectDatabase>,
         root: Oid,
@@ -284,9 +295,17 @@ impl LocalRepository {
             if let Some(old) = previous
                 && old.directories.get(&prefix) == Some(&oid)
             {
+                directories.insert(prefix.clone(), oid);
                 let mut start = prefix;
                 if !start.is_empty() {
                     start.push(b'/');
+                }
+                for (name, &id) in old
+                    .directories
+                    .range(start.clone()..)
+                    .take_while(|(name, _)| name.starts_with(&start))
+                {
+                    directories.insert(name.clone(), id);
                 }
                 for (name, leaf) in old
                     .leaves
@@ -813,7 +832,7 @@ pub(super) fn entry(path: &[u8], leaf: Leaf) -> Entry<'_> {
 
 /// The members of `ids` that have a loose file. Look up a large set from
 /// several threads: each lookup is one independent system call.
-fn loose_objects(objects: &Anchor, ids: &BTreeSet<Oid>) -> Result<BTreeSet<Oid>, Error> {
+pub(super) fn loose_objects(objects: &Anchor, ids: &BTreeSet<Oid>) -> Result<BTreeSet<Oid>, Error> {
     let find = |ids: &[Oid]| -> Result<Vec<Oid>, Error> {
         let mut found = Vec::new();
         for &id in ids {

@@ -318,6 +318,10 @@ fn finish_image(
     current: Option<&[u8]>,
     full: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
+    let full = match current {
+        Some(old) => crate::store::index::cache_tree::Cache::carry(hash, old, full)?,
+        None => full,
+    };
     let mentions = |bytes: &[u8], tag: &[u8]| bytes.windows(4).any(|window| window == tag);
     let present = current.and_then(|bytes| {
         // Most indexes carry neither extension; skip decoding them.

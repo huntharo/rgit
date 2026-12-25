@@ -9466,6 +9466,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_workflow_perf.rs::stale_ids_and_missing_trees_do_not_cover_staged_edits"
     },
+    "REQ-IDX-922": {
+      "statement": "Staging and committing a sibling edit preserves a historical 100664 subtree for both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cache_tree.rs::legacy_mode_survives_sibling_edit_and_commit"
+    },
+    "REQ-IDX-923": {
+      "statement": "A single deep edit hashes and installs one tree per ancestor across increasing directory widths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cache_tree.rs::one_deep_change_only_builds_ancestors"
+    },
+    "REQ-IDX-924": {
+      "statement": "Mixed index updates preserve untouched subtrees and agree with independently staged Git trees and commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cache_tree.rs::mixed_edits_preserve_only_untouched_directories"
+    },
+    "REQ-IDX-925": {
+      "statement": "An optional cache refresh cannot overwrite a concurrent index publication after commit object installation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cache_tree.rs::refresh_loses_to_concurrent_staging"
+    },
+    "REQ-IDX-926": {
+      "statement": "Explicit empty subtrees survive cache hits and conflicts refuse tree and commit publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cache_tree.rs::explicit_empty_subtree_and_conflict_follow_git"
+    },
+    "REQ-IDX-927": {
+      "statement": "A missing descendant beneath a valid cache-tree root is reconstructed before write-tree returns on either hash format.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/commit_refs.rs::valid_root_does_not_mask_missing_cached_child"
+    },
+    "REQ-IDX-928": {
+      "statement": "An existing foreign index lock prevents cache publication but leaves write-tree usable, and a later retry refreshes the index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/commit_refs.rs::write_tree_preserves_foreign_lock_and_recovers_on_retry"
+    },
+    "REQ-IDX-929": {
+      "statement": "A partial commit preserves eligible cached subtrees while keeping unrelated staged edits in the real index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cache_tree.rs::partial_commit_keeps_unselected_parent_and_real_index_distinct"
+    },
     "REQ-PARITY-840": {
       "statement": "Archive emits a gitlink as an empty directory beneath a directory prefix.",
       "tier": "os_oracle",

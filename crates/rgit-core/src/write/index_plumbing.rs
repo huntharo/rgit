@@ -97,15 +97,30 @@ impl Repository {
         let _fsync = self.enter_fsync_policy()?;
         let anchors = RefAnchors::open(self)?;
         check_object_store(&anchors.common)?;
+        let prefix = prefix
+            .filter(|path| !path.is_empty())
+            .map(tree_prefix)
+            .transpose()?;
+        if self.config_bool("core.sparsecheckout")? != Some(true)
+            && self.config_bool("index.sparse")? != Some(true)
+        {
+            let view = self.read_index_view(&anchors.git)?;
+            if view.fully_staged() {
+                let mut plan = self.plan_index_view(
+                    &anchors,
+                    view,
+                    super::commit::TreeInput::WriteTree { prefix, missing_ok },
+                )?;
+                self.write_planned_trees(&anchors.common, &plan)?;
+                plan.refresh_index(&anchors.git);
+                return Ok(plan.root);
+            }
+        }
         let (_, state) = snapshot(self, &anchors.git)?;
         if state.entries.iter().any(|row| row.stage != 0) {
             return Err(Error::UnmergedIndex);
         }
-        let prefix = prefix
-            .filter(|path| !path.is_empty())
-            .map(tree_prefix)
-            .transpose()?
-            .map(|path| [path, b"/"].concat());
+        let prefix = prefix.map(|path| [path, b"/"].concat());
         let mut files = Vec::new();
         let mut checked = BTreeSet::new();
         for row in &state.entries {
@@ -247,14 +262,25 @@ impl Repository {
             }
         }
         let mut objects = InspectionObjects::new(self, &anchors.common)?;
-        let mut reader = crate::store::odb::ReadSession::new(self.inner.object_database()?);
+        let db = self.inner.object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
+        let mut directories = None;
         let trees = revisions
             .iter()
             .map(|rev| {
                 let id = self.resolve(BStr::new(rev))?;
                 let (root, _) = reader.peel(id.oid(), Some(ObjectKind::Tree.kernel()))?;
                 local.sync_object(root)?;
-                tree_snapshot(self, &mut objects, root.into(), true, &[]).map(to_tree)
+                if revisions.len() == 1
+                    && matches!(mode, ReadTreeMode::Replace | ReadTreeMode::Reset)
+                {
+                    let target = local.walk_checkout_tree(&mut reader, root, false, None)?;
+                    let (leaves, dirs) = target.into_parts();
+                    directories = Some(dirs);
+                    Ok(leaves)
+                } else {
+                    tree_snapshot(self, &mut objects, root.into(), true, &[]).map(to_tree)
+                }
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let mut next = read_rows(&mode, &before, &trees, snapshot.bytes().is_none())?;
@@ -325,6 +351,11 @@ impl Repository {
         }
         // Like Git, rebuilding the index from trees discards resolve-undo data.
         let bytes = index_bytes(self, state.version, &next, &[])?;
+        let bytes = if let Some(dirs) = directories {
+            crate::store::index::cache_tree::Cache::prime(self.object_hash(), bytes, &dirs)?
+        } else {
+            bytes
+        };
         let checkout = if update_worktree {
             self.inspection_execution_policy()?;
             let wt = local.workdir()?;
