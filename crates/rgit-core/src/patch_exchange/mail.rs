@@ -387,13 +387,9 @@ pub fn mail_info(raw: &[u8], scissors: bool) -> Result<MailInfo, Error> {
         .rposition(|&b| b == b'>')
         .filter(|&index| index > open)
         .ok_or_else(invalid)?;
-    let name = sender[..open].trim_ascii();
-    let name = name
-        .strip_prefix(b"\"")
-        .and_then(|n| n.strip_suffix(b"\""))
-        .unwrap_or(name);
+    let name = unquote_phrase(sender[..open].trim_ascii());
     let mut author = Signature {
-        name: name.to_vec(),
+        name,
         email: sender[open + 1..close].to_vec(),
         seconds,
         offset_minutes,
@@ -488,12 +484,7 @@ fn in_body_headers<'a>(
                 .rposition(|&b| b == b'>')
                 .filter(|&index| index > open)
                 .ok_or_else(invalid)?;
-            let name = sender[..open].trim_ascii();
-            let name = name
-                .strip_prefix(b"\"")
-                .and_then(|n| n.strip_suffix(b"\""))
-                .unwrap_or(name);
-            author.name = name.to_vec();
+            author.name = unquote_phrase(sender[..open].trim_ascii());
             author.email = sender[open + 1..close].to_vec();
         } else if let Some(value) = line.strip_prefix(b"Date:") {
             *date = value.trim_ascii().to_vec();
@@ -508,6 +499,24 @@ fn in_body_headers<'a>(
         text = rest;
     }
     Ok(text)
+}
+
+fn unquote_phrase(name: &[u8]) -> Vec<u8> {
+    let Some(inner) = name.strip_prefix(b"\"").and_then(|n| n.strip_suffix(b"\"")) else {
+        return name.to_vec();
+    };
+    let mut out = Vec::with_capacity(inner.len());
+    let mut iter = inner.iter();
+    while let Some(&byte) = iter.next() {
+        if byte == b'\\'
+            && let Some(&escaped) = iter.next()
+        {
+            out.push(escaped);
+        } else {
+            out.push(byte);
+        }
+    }
+    out
 }
 
 fn decode_base64(bytes: &[u8]) -> Result<Vec<u8>, Error> {

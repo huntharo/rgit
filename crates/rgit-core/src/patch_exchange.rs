@@ -198,7 +198,9 @@ impl FilePatch {
         let keys = fuzzy
             .as_ref()
             .map(|lines| lines.iter().map(Vec::as_slice).collect::<Vec<_>>());
-        for hunk in &self.hunks {
+        let hunk_count = self.hunks.len();
+        let source_no_eof_nl = source.last().is_some_and(|line| !line.ends_with(b"\n"));
+        for (hunk_index, hunk) in self.hunks.iter().enumerate() {
             let old: Vec<_> = hunk
                 .lines
                 .iter()
@@ -220,8 +222,30 @@ impl FilePatch {
             } else {
                 cursor
             };
-            let position = find_context(haystack, needle, first, expected, &mut budget)?
+            let mut stripped_eof = false;
+            let mut position = find_context(haystack, needle, first, expected, &mut budget)?
                 .filter(|&p| !start || p == 0);
+            if position.is_none()
+                && self.options.inaccurate_eof
+                && hunk_index + 1 == hunk_count
+                && source_no_eof_nl
+                && old.last().is_some_and(|line| line.ends_with(b"\n"))
+            {
+                let mut eof_old = old.clone();
+                if let Some(last) = eof_old.last_mut() {
+                    *last = &last[..last.len() - 1];
+                }
+                let eof_norm = keys.as_ref().map(|_| normalize(&eof_old));
+                let eof_pat = eof_norm
+                    .as_ref()
+                    .map(|lines| lines.iter().map(Vec::as_slice).collect::<Vec<_>>());
+                let eof_needle = eof_pat.as_deref().unwrap_or(&eof_old);
+                let eof_first = cursor.max(source.len().saturating_sub(eof_old.len()));
+                position = find_context(haystack, eof_needle, eof_first, expected, &mut budget)?
+                    .filter(|&p| !start || p == 0)
+                    .filter(|&p| p + eof_old.len() == source.len());
+                stripped_eof = position.is_some();
+            }
             let Some(position) = position else {
                 if let Some(output) = rejected.as_deref_mut() {
                     if output.is_empty() {
@@ -249,10 +273,22 @@ impl FilePatch {
             // Git keeps an exact preimage unchanged. When matching required
             // whitespace repair, emit the corrected context from the match.
             let corrected = self.fix_eol.is_some() && source[position..position + old.len()] != old;
+            let strip_last_plus = stripped_eof
+                && hunk
+                    .lines
+                    .last()
+                    .is_some_and(|line| line.kind == b'+' && line.content.ends_with(b"\n"));
+            let last_line_index = hunk.lines.len().saturating_sub(1);
             let mut index = position;
-            for line in &hunk.lines {
+            for (line_idx, line) in hunk.lines.iter().enumerate() {
                 match line.kind {
-                    b'+' => output.extend_from_slice(&line.content),
+                    b'+' => {
+                        if strip_last_plus && line_idx == last_line_index {
+                            output.extend_from_slice(&line.content[..line.content.len() - 1]);
+                        } else {
+                            output.extend_from_slice(&line.content);
+                        }
+                    }
                     b' ' if corrected => output.extend_from_slice(haystack[index]),
                     b' ' => output.extend_from_slice(source[index]),
                     _ => {}
@@ -287,6 +323,35 @@ impl FilePatch {
                     _ => b' ',
                 };
             }
+            // Keep canonical `-` before `+` order within each edit block so
+            // rejected hunks and blank-at-eof whitespace checks see standard order.
+            let mut pos = 0;
+            while pos < hunk.lines.len() {
+                if hunk.lines[pos].kind == b' ' {
+                    pos += 1;
+                    continue;
+                }
+                let end = hunk.lines[pos..]
+                    .iter()
+                    .position(|line| line.kind == b' ')
+                    .map_or(hunk.lines.len(), |delta| pos + delta);
+                hunk.lines[pos..end].sort_by_key(|line| usize::from(line.kind == b'+'));
+                pos = end;
+            }
+            let old_count = hunk.lines.iter().filter(|line| line.kind != b'+').count();
+            let new_count = hunk.lines.iter().filter(|line| line.kind != b'-').count();
+            let old_start = if old_count == 0 {
+                hunk.old
+            } else {
+                hunk.old + 1
+            };
+            let new_start = if new_count == 0 {
+                hunk.new
+            } else {
+                hunk.new + 1
+            };
+            hunk.header =
+                format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@\n").into_bytes();
         }
     }
 }
@@ -627,22 +692,6 @@ pub fn parse_with(
                     content: data[..data.len() - usize::from(no_newline)].to_vec(),
                 });
             }
-            if options.inaccurate_eof {
-                let mut strip = [false; 2];
-                for line in hunk.lines.iter_mut().rev() {
-                    let side = usize::from(line.kind == b'+');
-                    if !strip[side] && line.content.ends_with(b"\n") {
-                        line.content.pop();
-                    }
-                    strip[side] = true;
-                    if line.kind == b' ' {
-                        break;
-                    }
-                    if strip == [true, true] {
-                        break;
-                    }
-                }
-            }
             hunks.push(hunk);
         }
         if binary.is_none() && hunks.is_empty() && old == new && old_mode == new_mode {
@@ -735,6 +784,9 @@ fn labels(old: &[u8], next: Option<&[u8]>, strip: usize) -> Result<Labels, Error
 fn rename_path(raw: &[u8], prefix: &[u8], strip: usize) -> Result<Vec<u8>, Error> {
     let path = raw_path(raw, false)?;
     validate_path(&path)?;
+    if strip == 0 {
+        return Ok(path);
+    }
     strip_path(&[prefix, &path].concat(), strip)
 }
 
@@ -851,10 +903,29 @@ impl Repository {
                 Some(resolve(revision.unwrap_or(b"HEAD^"))?),
             ),
         };
+        let stop = match base {
+            Some(base_id) if base_id == tip => Some(tip),
+            Some(base_id) => {
+                let left = base_id.to_string();
+                let right = tip.to_string();
+                let bases = self.merge_bases(
+                    left.as_bytes().as_bstr(),
+                    right.as_bytes().as_bstr(),
+                    crate::GraphLimits::default(),
+                )?;
+                if bases.is_empty() {
+                    return Err(Error::UnsupportedCapability(
+                        "format-patch base is not an ancestor",
+                    ));
+                }
+                bases.into_iter().next()
+            }
+            None => None,
+        };
         let limit = count.unwrap_or(10_000).min(10_000);
         let mut patches = Vec::new();
         let mut bytes = 0usize;
-        while Some(tip) != base && patches.len() < limit {
+        while Some(tip) != stop && patches.len() < limit {
             let object = reader.by_id(tip)?;
             if object.kind != crate::ObjectKind::Commit {
                 return Err(Error::UnexpectedKind {
@@ -897,7 +968,7 @@ impl Repository {
             });
             if let Some(parent) = parent {
                 tip = parent;
-            } else if base.is_some() {
+            } else if stop.is_some() {
                 return Err(Error::UnsupportedCapability(
                     "format-patch base is not an ancestor",
                 ));
@@ -905,7 +976,7 @@ impl Repository {
                 break;
             }
         }
-        if count.is_none() && patches.len() == limit && Some(tip) != base {
+        if count.is_none() && patches.len() == limit && Some(tip) != stop {
             return Err(Error::UnsupportedCapability("format-patch commit limit"));
         }
         patches.reverse();
@@ -1156,6 +1227,166 @@ mod tests {
                 forward[0].edit(wrong.as_bytes(), b"file").is_err(),
                 "seed {seed}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rename_path_p0_preserves_paths_without_synthetic_prefix() -> Result<(), Error> {
+        let patch = b"diff --git dir/old.txt dir/new.txt\n\
+similarity index 100%\n\
+rename from dir/old.txt\n\
+rename to dir/new.txt\n";
+        let parsed = parse(patch, 0, false)?;
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].old.as_deref(), Some(b"dir/old.txt".as_slice()));
+        assert_eq!(parsed[0].new.as_deref(), Some(b"dir/new.txt".as_slice()));
+
+        let reversed = parse(patch, 0, true)?;
+        assert_eq!(reversed[0].old.as_deref(), Some(b"dir/new.txt".as_slice()));
+        assert_eq!(reversed[0].new.as_deref(), Some(b"dir/old.txt".as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_patch_reorders_deletions_before_insertions_and_updates_headers() -> Result<(), Error>
+    {
+        let patch = concat!(
+            "diff --git a/f.txt b/f.txt\n",
+            "--- a/f.txt\n",
+            "+++ b/f.txt\n",
+            "@@ -1,4 +1,5 @@\n",
+            " keep1\n",
+            "-old1\n",
+            "-old2\n",
+            "+new1\n",
+            "+new2\n",
+            "+new3\n",
+            " keep2\n",
+        )
+        .as_bytes();
+        let reversed = parse(patch, 1, true)?;
+        assert_eq!(reversed.len(), 1);
+        let hunk = &reversed[0].hunks[0];
+        assert_eq!(hunk.header, b"@@ -1,5 +1,4 @@\n");
+        let kinds: Vec<u8> = hunk.lines.iter().map(|line| line.kind).collect();
+        assert_eq!(kinds, vec![b' ', b'-', b'-', b'-', b'+', b'+', b' ']);
+        let edited = reversed[0].edit(b"keep1\nnew1\nnew2\nnew3\nkeep2\n", b"f.txt")?;
+        assert_eq!(edited, b"keep1\nold1\nold2\nkeep2\n");
+        Ok(())
+    }
+
+    #[test]
+    fn inaccurate_eof_handles_multi_hunk_lf_and_missing_final_newline() -> Result<(), Error> {
+        let patch = concat!(
+            "diff --git a/f.txt b/f.txt\n",
+            "--- a/f.txt\n",
+            "+++ b/f.txt\n",
+            "@@ -1,3 +1,3 @@\n",
+            " a\n",
+            "-b\n",
+            "+B\n",
+            " c\n",
+            "@@ -7,3 +7,3 @@\n",
+            " g\n",
+            "-h\n",
+            "+H\n",
+            " i\n",
+        )
+        .as_bytes();
+        let options = ParseOptions {
+            inaccurate_eof: true,
+            ..ParseOptions::default()
+        };
+        let parsed = parse_with(patch, 1, false, options)?;
+        let lf_source = b"a\nb\nc\nd\ne\nf\ng\nh\ni\n";
+        let lf_out = parsed[0].edit(lf_source, b"f.txt")?;
+        assert_eq!(lf_out, b"a\nB\nc\nd\ne\nf\ng\nH\ni\n");
+
+        let no_eof_source = b"a\nb\nc\nd\ne\nf\ng\nh\ni";
+        let no_eof_out = parsed[0].edit(no_eof_source, b"f.txt")?;
+        assert_eq!(no_eof_out, b"a\nB\nc\nd\ne\nf\ng\nH\ni");
+        Ok(())
+    }
+
+    #[test]
+    fn mail_info_unescapes_quoted_author_and_in_body_from() -> Result<(), Error> {
+        let top = b"From: \"Jane \\\"J\\\" \\\\ Doe\" <jane@example.com>\n\
+Date: Mon, 1 Jan 2024 00:00:00 +0000\n\
+Subject: [PATCH] test\n\
+\n\
+body\n\
+---\n\
+diff --git a/a b/a\n\
+--- a/a\n\
++++ b/a\n\
+@@ -1 +1 @@\n\
+-old\n\
++new\n";
+        let info = mail_info(top, false)?;
+        assert_eq!(info.author.name, b"Jane \"J\" \\ Doe");
+        assert_eq!(info.author.email, b"jane@example.com");
+
+        let in_body = b"From: Sender <sender@example.com>\n\
+Date: Mon, 1 Jan 2024 00:00:00 +0000\n\
+Subject: [PATCH] override\n\
+\n\
+From: \"Ali \\\"A\\\" \\\\ B\" <ali@example.com>\n\
+\n\
+real body\n\
+---\n\
+diff --git a/a b/a\n\
+--- a/a\n\
++++ b/a\n\
+@@ -1 +1 @@\n\
+-old\n\
++new\n";
+        let info = mail_info(in_body, false)?;
+        assert_eq!(info.author.name, b"Ali \"A\" \\ B");
+        assert_eq!(info.author.email, b"ali@example.com");
+        Ok(())
+    }
+
+    #[test]
+    fn scaling_multi_hunk_forward_and_reverse_edit_stays_linear() -> Result<(), Error> {
+        let mut previous = None;
+        for hunks in [32usize, 64, 128] {
+            let mut source = Vec::new();
+            let mut expected = Vec::new();
+            let mut patch = b"diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n".to_vec();
+            for h in 0..hunks {
+                let start = h * 4 + 1;
+                writeln!(patch, "@@ -{start},4 +{start},4 @@")?;
+                let c0 = format!("ctx-{h}-0\n");
+                let old = format!("old-{h}\n");
+                let new = format!("new-{h}\n");
+                let c1 = format!("ctx-{h}-1\n");
+                let c2 = format!("ctx-{h}-2\n");
+                source.extend_from_slice(c0.as_bytes());
+                source.extend_from_slice(old.as_bytes());
+                source.extend_from_slice(c1.as_bytes());
+                source.extend_from_slice(c2.as_bytes());
+                expected.extend_from_slice(c0.as_bytes());
+                expected.extend_from_slice(new.as_bytes());
+                expected.extend_from_slice(c1.as_bytes());
+                expected.extend_from_slice(c2.as_bytes());
+                write!(patch, " {c0}-{old}+{new} {c1} {c2}")?;
+            }
+            let forward = parse(&patch, 1, false)?;
+            let (out, work_fwd) = forward[0].edit_with_work(&source, b"f.txt")?;
+            assert_eq!(out, expected);
+            let reverse = parse(&patch, 1, true)?;
+            let (back, work_rev) = reverse[0].edit_with_work(&expected, b"f.txt")?;
+            assert_eq!(back, source);
+            let total = work_fwd + work_rev;
+            if let Some(prev) = previous {
+                // Doubling hunk count must scale roughly linearly (<= 3x).
+                assert!(
+                    total <= prev * 3,
+                    "hunks={hunks}: prev={prev}, total={total}"
+                );
+            }
+            previous = Some(total);
         }
         Ok(())
     }

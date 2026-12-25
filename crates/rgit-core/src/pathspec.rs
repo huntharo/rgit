@@ -303,6 +303,7 @@ impl Pathspec {
             exclude,
         } = self.magic;
         !(literal || glob || icase || exclude || self.attr_source.is_some())
+            && !self.pattern.starts_with(b":")
             && (self.prefix_len == 0 || !has_wildcard(&self.pattern[self.prefix_len..]))
             && !has_wildcard(&self.pattern[..self.prefix_len])
     }
@@ -406,6 +407,8 @@ impl Pathspec {
 
     /// Match one file path, ignoring attribute requirements.
     fn match_path(&self, path: &[u8]) -> Option<MatchKind> {
+        #[cfg(test)]
+        record_match_work(1 + self.pattern.len().min(path.len()));
         if self.unmatchable {
             return None;
         }
@@ -419,6 +422,10 @@ impl Pathspec {
         if path.len() < prefix || path[..prefix] != self.pattern[..prefix] {
             return None;
         }
+        #[cfg(test)]
+        record_match_work(
+            (self.pattern.len() - prefix + 1).saturating_mul(path.len() - prefix + 1),
+        );
         store::glob::wild(
             &self.pattern[prefix..],
             &path[prefix..],
@@ -440,9 +447,20 @@ impl Pathspec {
             return None;
         }
         let pattern = &self.pattern;
+        if path.len() < self.prefix_len || path[..self.prefix_len] != pattern[..self.prefix_len] {
+            return None;
+        }
         for (at, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
             let end = at + 1;
-            if end <= self.prefix_len || end >= pattern.len() || path[..end] != pattern[..end] {
+            if end <= self.prefix_len || end >= pattern.len() {
+                continue;
+            }
+            let dir_matches = if self.magic.icase {
+                path[self.prefix_len..end].eq_ignore_ascii_case(&pattern[self.prefix_len..end])
+            } else {
+                path[self.prefix_len..end] == pattern[self.prefix_len..end]
+            };
+            if !dir_matches {
                 continue;
             }
             if store::glob::wild(
@@ -931,6 +949,9 @@ impl<'r> Pathspecs<'r> {
         let mut includes = false;
         for item in self.items.iter().filter(|item| !item.magic.exclude) {
             includes = true;
+            if !(item.may_match_below(dir) || item.match_directory(dir)) {
+                continue;
+            }
             if item.attrs.is_empty() || self.attrs_hold(item, dir)? {
                 return Ok(true);
             }
@@ -1050,6 +1071,26 @@ fn validate_item(item: &Pathspec) -> Result<bool, Error> {
         .collect();
     crate::inspection::validate_git_path(&portable)?;
     Ok(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    static MATCH_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_match_work(units: usize) {
+    MATCH_WORK.with(|work| work.set(work.get().saturating_add(units)));
+}
+
+#[cfg(test)]
+fn reset_match_work() {
+    MATCH_WORK.with(|work| work.set(0));
+}
+
+#[cfg(test)]
+fn take_match_work() -> usize {
+    MATCH_WORK.with(|work| work.replace(0))
 }
 
 #[cfg(test)]

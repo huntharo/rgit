@@ -298,6 +298,13 @@ impl Repository {
                 .unwrap_or(&reference.name)
                 .to_vec());
         }
+        let all_opts = DescribeOptions {
+            all: true,
+            ..Default::default()
+        };
+        if let Some(description) = self.try_describe(Some(BStr::new(hex.as_bytes())), &all_opts)? {
+            return Ok(description);
+        }
         Ok(self.abbreviate(id)?.into_bytes())
     }
 }
@@ -433,7 +440,26 @@ pub(crate) fn native_bytes(value: &std::ffi::OsStr) -> Result<&[u8], Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::module_paths;
+    use super::{
+        GitModules, IgnoreSubmodules, ModuleEntry, ModuleUpdate, active_value, module_paths,
+        validate_branch, validate_name, validate_path, validate_url,
+    };
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[(self.next() as usize) % items.len()]
+        }
+    }
 
     #[test]
     fn module_path_and_url_policy_matrix() {
@@ -484,5 +510,178 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn validate_url_blocks_host_injection_encoded_newlines_and_allows_case_schemes() {
+        // Security boundaries: option-like host after `@`, encoded CR/LF, helpers.
+        for bad in [
+            b"ssh://user@-oProxyCommand=evil/repo".as_slice(),
+            b"ssh://-oProxyCommand=evil/repo",
+            b"https://user@-host/repo",
+            b"https://user@-evil?@ok",
+            b"ssh://user@-oProxyCommand=evil?@ok",
+            b"ssh://user@-oProxyCommand=evil#@ok",
+            b"ssh://u@-oProxyCommand=evil@host/r",
+            b"u@-oProxyCommand=evil@host:repo",
+            b"https://user@/repo",
+            b"ssh://user@/repo",
+            b"user@-oProxyCommand=evil:repo",
+            b"https://example.invalid/a%0ab",
+            b"https://example.invalid/a%0Ab",
+            b"https://example.invalid/a%0db",
+            b"https://example.invalid/a%0Db",
+            b"../peer%0aevil",
+            b"ext::sh -c evil",
+            b"fd::3",
+            b"git::https://example.invalid/repo",
+            b"-oProxyCommand=evil",
+            b"https://example.invalid/\x7f",
+        ] {
+            assert!(
+                validate_url(bad).is_err(),
+                "URL must be refused: {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        // Valid URLs including uppercase schemes and local paths containing `::`.
+        for good in [
+            b"HTTPS://example.invalid/org/repo".as_slice(),
+            b"HTTP://example.invalid/org/repo",
+            b"SSH://git@example.invalid/org/repo",
+            b"FILE:///srv/repos/sub.git",
+            b"./dir/a::b",
+            b"../peer/sub",
+            b"git@example.invalid:org/repo.git",
+            b"https://example.invalid/a%20b",
+        ] {
+            assert!(
+                validate_url(good).is_ok(),
+                "URL must be accepted: {:?}",
+                String::from_utf8_lossy(good)
+            );
+        }
+    }
+
+    #[test]
+    fn validators_and_parsers_enforce_security_and_edge_cases() {
+        assert!(validate_branch(b".").is_ok());
+        assert!(validate_branch(b"main").is_ok());
+        assert!(validate_branch(b"feature/sub-1").is_ok());
+        assert!(validate_branch(b"-dash").is_err());
+        assert!(validate_branch(b"bad..name").is_err());
+        assert!(validate_branch(b"").is_err());
+
+        assert!(validate_path(b".gitmodules").is_err());
+        assert!(validate_path(b".GITMODULES/sub").is_err());
+        assert!(validate_path(b"vendor/lib").is_ok());
+        assert!(validate_name(b"vendor/lib").is_ok());
+        assert!(validate_name(b"vendor/-lib").is_err());
+        assert!(validate_name(b"vendor/..").is_err());
+
+        assert_eq!(
+            ModuleUpdate::parse(b"checkout").ok(),
+            Some(ModuleUpdate::Checkout)
+        );
+        assert_eq!(
+            ModuleUpdate::parse(b"merge").ok(),
+            Some(ModuleUpdate::Merge)
+        );
+        assert_eq!(
+            ModuleUpdate::parse(b"rebase").ok(),
+            Some(ModuleUpdate::Rebase)
+        );
+        assert_eq!(ModuleUpdate::parse(b"none").ok(), Some(ModuleUpdate::None));
+        assert!(ModuleUpdate::parse(b"!sh -c evil").is_err());
+        assert!(ModuleUpdate::parse(b"unknown").is_err());
+
+        assert_eq!(
+            IgnoreSubmodules::parse(b"NONE").ok(),
+            Some(IgnoreSubmodules::None)
+        );
+        assert_eq!(
+            IgnoreSubmodules::parse(b"Untracked").ok(),
+            Some(IgnoreSubmodules::Untracked)
+        );
+        assert_eq!(
+            IgnoreSubmodules::parse(b"dirty").ok(),
+            Some(IgnoreSubmodules::Dirty)
+        );
+        assert_eq!(
+            IgnoreSubmodules::parse(b"ALL").ok(),
+            Some(IgnoreSubmodules::All)
+        );
+        assert!(IgnoreSubmodules::parse(b"bogus").is_err());
+
+        assert_eq!(active_value(None).ok(), Some(true));
+        assert_eq!(active_value(Some(b"true")).ok(), Some(true));
+        assert_eq!(active_value(Some(b"false")).ok(), Some(false));
+        assert_eq!(active_value(Some(b"1")).ok(), Some(true));
+        assert_eq!(active_value(Some(b"0")).ok(), Some(false));
+        assert!(active_value(Some(b"maybe")).is_err());
+    }
+
+    #[test]
+    fn property_gitmodules_serialize_parse_roundtrip_lf_and_crlf() -> Result<(), crate::Error> {
+        let names = ["m0", "libs/core", "nested/space mod", "mod_alpha"];
+        let urls = [
+            "../peer",
+            "./local/sub",
+            "https://example.invalid/org/repo.git",
+            "HTTPS://example.invalid/Case/Repo",
+            "ssh://git@example.invalid/team/repo",
+            "git@example.invalid:org/sub.git",
+            "https://example.invalid/has#hash",
+            "https://example.invalid/has;semi",
+        ];
+        let branches: &[Option<&[u8]>] = &[None, Some(b"."), Some(b"main"), Some(b"release/v1")];
+        let updates = [
+            None,
+            Some(ModuleUpdate::Checkout),
+            Some(ModuleUpdate::Merge),
+            Some(ModuleUpdate::Rebase),
+            Some(ModuleUpdate::None),
+        ];
+        let ignores = [
+            None,
+            Some(IgnoreSubmodules::None),
+            Some(IgnoreSubmodules::Untracked),
+            Some(IgnoreSubmodules::Dirty),
+            Some(IgnoreSubmodules::All),
+        ];
+        let shallows = [None, Some(true), Some(false)];
+
+        let mut rng = SplitMix64(0x9892_50B0_0001);
+        for _ in 0..80 {
+            let count = 1 + (rng.next() as usize % names.len());
+            let mut modules = Vec::with_capacity(count);
+            for (idx, name) in names.iter().take(count).enumerate() {
+                modules.push(ModuleEntry {
+                    name: name.as_bytes().to_vec(),
+                    path: Some(format!("p{idx}/{name}").into_bytes()),
+                    url: Some(rng.pick(&urls).as_bytes().to_vec()),
+                    branch: rng.pick(branches).map(<[u8]>::to_vec),
+                    update: *rng.pick(&updates),
+                    ignore: *rng.pick(&ignores),
+                    shallow: *rng.pick(&shallows),
+                });
+            }
+            let gm = GitModules { modules };
+            let encoded = gm.serialize()?;
+            assert_eq!(GitModules::parse(&encoded)?, gm);
+            // CRLF variant must parse identically.
+            let crlf: Vec<u8> = encoded
+                .iter()
+                .flat_map(|&b| {
+                    if b == b'\n' {
+                        vec![b'\r', b'\n']
+                    } else {
+                        vec![b]
+                    }
+                })
+                .collect();
+            assert_eq!(GitModules::parse(&crlf)?, gm);
+        }
+        Ok(())
     }
 }

@@ -687,6 +687,11 @@ impl LocalRepository {
             });
         }
         admin_entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        if root.id()?.volume != self.common.id()?.volume {
+            return Err(Error::UnsupportedCapability(
+                "cross-filesystem worktree removal",
+            ));
+        }
         failpoint("worktree.before-remove")?;
         guard.confirm_ownership()?;
         head_lock.confirm_ownership()?;
@@ -745,9 +750,15 @@ impl LocalRepository {
                     return Err(WorkflowError::ChangedWorktree(path.clone()).into());
                 }
             }
-            root.rename_noreplace(&linked.name, &temporary)?;
+            let admin_temp = format!(".rgit-wt-remove-{}", unique_suffix()).into_bytes();
+            // Git and fsck enumerate every directory inside `.git/worktrees/`,
+            // including dot directories. Move the admin directory into
+            // `self.common` before erasing it so a crash never pollutes that scan.
+            root.rename_to(&linked.name, &self.common, &admin_temp)?;
             root.sync_component(crate::fsx::FsyncComponent::Reference)?;
-            let moved = root.sub(&temporary)?;
+            self.common
+                .sync_component(crate::fsx::FsyncComponent::Reference)?;
+            let moved = self.common.sub(&admin_temp)?;
             if moved.id()? != admin_id {
                 return Err(WorkflowError::ChangedWorktree(path.clone()).into());
             }
@@ -761,8 +772,9 @@ impl LocalRepository {
             #[cfg(windows)]
             let _claims = claim_guards(&moved, &admin_entries)?;
             erase(&moved, &admin_entries)?;
-            root.rmdir(&temporary)?;
-            root.sync_component(crate::fsx::FsyncComponent::Reference)
+            self.common.rmdir(&admin_temp)?;
+            self.common
+                .sync_component(crate::fsx::FsyncComponent::Reference)
         })();
         result.map_err(|source| WorkflowError::Interrupted {
             stage: "worktree removal interrupted; check the registration and private removal directory",

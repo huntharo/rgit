@@ -213,7 +213,7 @@ pub struct MailInfo {
 pub struct Am {
     #[arg(short = 'q', long)]
     quiet: bool,
-    #[arg(long, value_name = "fix|strip|error|error-all|nowarn")]
+    #[arg(long, value_name = "fix|strip|error|error-all|warn|nowarn")]
     whitespace: Option<String>,
     #[arg(short = 'n', long)]
     no_verify: bool,
@@ -497,6 +497,16 @@ fn format_patch(
     }
     let version = args.reroll_count.clone();
     if let Some(version) = &version {
+        if version.is_empty()
+            || version.contains('/')
+            || version.contains('\\')
+            || version.contains("..")
+            || version
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte == 0x7f)
+        {
+            return Err(format!("invalid reroll count '{version}'").into());
+        }
         prefix = if prefix.is_empty() {
             format!("v{version}")
         } else {
@@ -648,8 +658,9 @@ fn format_patch(
         for (name, bytes) in messages {
             publish_interchange_file(&target.join(&name), &bytes)?;
             if let Some(dir) = args.output.as_ref() {
-                out.write_all(os_bytes(dir.as_os_str())?)?;
-                out.write_all(b"/")?;
+                let raw = os_bytes(dir.as_os_str())?;
+                out.write_all(raw)?;
+                out.write_all(output_dir_separator(raw, cfg!(windows)))?;
             }
             writeln!(out, "{name}")?;
         }
@@ -741,8 +752,10 @@ impl Series {
             Some(version) => format!("v{version}-{number:04}-{slug}"),
             None => format!("{number:04}-{slug}"),
         };
-        if name.len() + ".patch".len() >= 64 {
-            name.truncate(64 - ".patch".len() - 1);
+        let max_stem = 64 - ".patch".len() - 1;
+        if name.len() > max_stem {
+            let cut = name.floor_char_boundary(max_stem);
+            name.truncate(cut);
         }
         name.push_str(".patch");
         name
@@ -869,6 +882,7 @@ struct FileHeader {
     old_path: Option<Vec<u8>>,
     new_path: Option<Vec<u8>>,
     old_mode: Option<Vec<u8>>,
+    new_mode: Option<Vec<u8>>,
     rename_from: Option<Vec<u8>>,
     rename_to: Option<Vec<u8>>,
     similarity: Option<Vec<u8>>,
@@ -876,12 +890,26 @@ struct FileHeader {
 
 impl FileHeader {
     fn finish(self, out: &mut Vec<u8>) {
-        if let (Some(from), Some(to)) = (&self.rename_from, &self.rename_to) {
+        let renamed = if let (Some(from), Some(to)) = (&self.rename_from, &self.rename_to) {
             out.extend_from_slice(b" rename ");
             out.extend_from_slice(&rgit_core::rename_stat_path(from, to));
             out.extend_from_slice(b" (");
             out.extend_from_slice(self.similarity.as_deref().unwrap_or(b"100%"));
             out.extend_from_slice(b")\n");
+            true
+        } else {
+            false
+        };
+        if let (Some(old), Some(new)) = (&self.old_mode, &self.new_mode) {
+            out.extend_from_slice(b" mode change ");
+            out.extend_from_slice(old);
+            out.extend_from_slice(b" => ");
+            out.extend_from_slice(new);
+            if !renamed {
+                out.push(b' ');
+                out.extend_from_slice(self.new_path.as_deref().unwrap_or_default());
+            }
+            out.push(b'\n');
         }
     }
 }
@@ -900,11 +928,20 @@ fn summary(patch: &[u8]) -> Vec<u8> {
     for line in patch.split(|&byte| byte == b'\n') {
         if let Some(rest) = line.strip_prefix(b"diff --git ") {
             std::mem::take(&mut header).finish(&mut out);
-            // Unquoted `a/<path> b/<path>` with equal halves for non-renames.
+            let strip_side = |raw: &[u8], prefix: &[u8]| -> Option<Vec<u8>> {
+                if let Some(inner) = raw.strip_prefix(b"\"").and_then(|s| s.strip_suffix(b"\"")) {
+                    inner
+                        .strip_prefix(prefix)
+                        .map(|tail| [b"\"".as_slice(), tail, b"\""].concat())
+                } else {
+                    raw.strip_prefix(prefix).map(<[u8]>::to_vec)
+                }
+            };
+            // Quoted or unquoted `a/<path> b/<path>` with equal halves for non-renames.
             let half = rest.len().saturating_sub(1) / 2;
             if rest.len() % 2 == 1 && rest.get(half) == Some(&b' ') {
-                header.old_path = rest[..half].strip_prefix(b"a/").map(<[u8]>::to_vec);
-                header.new_path = rest[half + 1..].strip_prefix(b"b/").map(<[u8]>::to_vec);
+                header.old_path = strip_side(&rest[..half], b"a/");
+                header.new_path = strip_side(&rest[half + 1..], b"b/");
             }
         } else if let Some(mode) = line.strip_prefix(b"new file mode ") {
             let path = header.new_path.clone().unwrap_or_default();
@@ -915,12 +952,7 @@ fn summary(patch: &[u8]) -> Vec<u8> {
         } else if let Some(mode) = line.strip_prefix(b"old mode ") {
             header.old_mode = Some(mode.to_vec());
         } else if let Some(mode) = line.strip_prefix(b"new mode ") {
-            let old = header.old_mode.clone().unwrap_or_default();
-            let path = header.new_path.clone().unwrap_or_default();
-            line_with(
-                &mut out,
-                &[b"mode change ", &old, b" => ", mode, b" ", &path],
-            );
+            header.new_mode = Some(mode.to_vec());
         } else if let Some(path) = line.strip_prefix(b"rename from ") {
             header.rename_from = Some(path.to_vec());
         } else if let Some(path) = line.strip_prefix(b"rename to ") {
@@ -1163,6 +1195,7 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
     let options = rgit_core::write::AmOptions {
         whitespace: match args.whitespace.as_deref() {
             None | Some("nowarn") => rgit_core::write::AmWhitespace::Preserve,
+            Some("warn") => rgit_core::write::AmWhitespace::Warn,
             Some("fix" | "strip") => rgit_core::write::AmWhitespace::Fix,
             Some("error" | "error-all") => rgit_core::write::AmWhitespace::Reject,
             Some(other) => {
@@ -1210,7 +1243,8 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
         )?)
     };
     let mut progress = Vec::new();
-    let result = repo.am_with_notifications(
+    let mut ws_issues = 0usize;
+    let result = repo.am_with_callbacks(
         action,
         &committer,
         hooks.as_ref().map(|runner| runner as &dyn HookRunner),
@@ -1227,8 +1261,73 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
                 "warning: Patch sent with format=flowed; space at the end of lines might be lost."
             )
         },
+        |issue| {
+            ws_issues += 1;
+            if ws_issues <= 5 {
+                let _ = apply::diagnostic(".git/rebase-apply/patch", issue);
+            }
+        },
     );
+    if ws_issues > 0 {
+        let noun = if ws_issues == 1 { "line" } else { "lines" };
+        let verb = if ws_issues == 1 { "adds" } else { "add" };
+        diagnostic!("warning: {ws_issues} {noun} {verb} whitespace errors.");
+    }
     out.write_all(&progress)?;
     result?;
     Ok(())
+}
+
+/// Separator between `-o <dir>` and the emitted patch filename: avoids
+/// doubling a trailing separator and uses `\` for Windows verbatim (`\\?\`)
+/// paths, where Win32 disables `/` normalization.
+fn output_dir_separator(dir: &[u8], windows: bool) -> &'static [u8] {
+    if windows && dir.starts_with(br"\\?\") {
+        if dir.ends_with(b"\\") { b"" } else { b"\\" }
+    } else if dir.ends_with(b"/") || (windows && dir.ends_with(b"\\")) {
+        b""
+    } else {
+        b"/"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{output_dir_separator, summary};
+
+    #[test]
+    fn output_dir_separator_handles_trailing_separators_and_windows_verbatim_paths() {
+        assert_eq!(output_dir_separator(b"out", false), b"/");
+        assert_eq!(output_dir_separator(b"out/", false), b"");
+        assert_eq!(output_dir_separator(br"C:\out", true), b"/");
+        assert_eq!(output_dir_separator(br"C:\out\", true), b"");
+        assert_eq!(output_dir_separator(br"\\?\C:\out", true), b"\\");
+        assert_eq!(output_dir_separator(br"\\?\C:\out\", true), b"");
+    }
+
+    #[test]
+    fn summary_handles_rename_with_mode_change_pure_chmod_and_quoted_paths() {
+        let patch = concat!(
+            "diff --git a/b.txt b/b.txt\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "diff --git a/a.txt b/longer_renamed_name.txt\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "similarity index 100%\n",
+            "rename from a.txt\n",
+            "rename to longer_renamed_name.txt\n",
+            "diff --git \"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\"\n",
+            "new file mode 100644\n",
+        )
+        .as_bytes();
+        let expected = concat!(
+            " mode change 100644 => 100755 b.txt\n",
+            " rename a.txt => longer_renamed_name.txt (100%)\n",
+            " mode change 100644 => 100755\n",
+            " create mode 100644 \"caf\\303\\251.txt\"\n",
+        )
+        .as_bytes();
+        assert_eq!(summary(patch), expected);
+    }
 }

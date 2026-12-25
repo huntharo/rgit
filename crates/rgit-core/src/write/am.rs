@@ -51,6 +51,7 @@ pub enum AmEmpty {
 pub enum AmWhitespace {
     #[default]
     Preserve,
+    Warn,
     Fix,
     Reject,
 }
@@ -91,6 +92,7 @@ impl AmOptions {
                 AmWhitespace::Preserve => 0,
                 AmWhitespace::Fix => 0x20,
                 AmWhitespace::Reject => 0x40,
+                AmWhitespace::Warn => 0x60,
             };
         let empty = match self.empty {
             AmEmpty::Stop => 0,
@@ -108,6 +110,7 @@ impl AmOptions {
             0 => AmWhitespace::Preserve,
             0x20 => AmWhitespace::Fix,
             0x40 => AmWhitespace::Reject,
+            0x60 => AmWhitespace::Warn,
             _ => return Err(invalid()),
         };
         Ok(Self {
@@ -153,6 +156,7 @@ struct Session<'a> {
     state: State,
     committer: &'a Signature,
     hooks: Option<&'a dyn HookRunner>,
+    whitespace_warn: &'a mut dyn FnMut(&crate::patch_exchange::WhitespaceIssue),
 }
 
 impl Repository {
@@ -212,8 +216,23 @@ impl Repository {
         committer: &Signature,
         hooks: Option<&dyn HookRunner>,
         options: AmOptions,
+        applying: impl FnMut(&[u8]),
+        warn: impl FnMut(),
+    ) -> Result<(), Error> {
+        self.am_with_callbacks(action, committer, hooks, options, applying, warn, |_| {})
+    }
+
+    /// Report replay progress, flowed-mail warnings, and whitespace diagnostics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn am_with_callbacks(
+        &self,
+        action: AmAction<'_>,
+        committer: &Signature,
+        hooks: Option<&dyn HookRunner>,
+        options: AmOptions,
         mut applying: impl FnMut(&[u8]),
         mut warn: impl FnMut(),
+        mut whitespace_warn: impl FnMut(&crate::patch_exchange::WhitespaceIssue),
     ) -> Result<(), Error> {
         let _fsync = self.enter_fsync_policy()?;
         let local = self.patch_repository()?;
@@ -282,6 +301,7 @@ impl Repository {
             state,
             committer,
             hooks,
+            whitespace_warn: &mut whitespace_warn,
         };
         session.current()?;
         guard.confirm_ownership()?;
@@ -360,18 +380,21 @@ impl Session<'_> {
             for patch in &mut mail.files {
                 // A real diff may become identical to its preimage after
                 // correction. Git still records the mail as a commit.
-                if !patch
-                    .whitespace(rules, policy == AmWhitespace::Fix)?
-                    .is_empty()
-                {
-                    if policy == AmWhitespace::Reject {
+                let issues = patch.whitespace(rules, policy == AmWhitespace::Fix)?;
+                if !issues.is_empty() {
+                    if policy == AmWhitespace::Warn {
+                        for issue in &issues {
+                            (self.whitespace_warn)(issue);
+                        }
+                    } else if policy == AmWhitespace::Reject {
                         self.state.phase = Phase::Stopped;
                         self.save()?;
                         return Err(Error::Other(Box::new(std::io::Error::other(
                             "patch adds whitespace errors",
                         ))));
+                    } else {
+                        request.allow_empty = true;
                     }
-                    request.allow_empty = true;
                 }
             }
         }
@@ -582,7 +605,12 @@ impl Session<'_> {
         if self.state.options.message_id
             && let Some(id) = &mail.message_id
         {
-            if !message.ends_with(b"\n") {
+            if !message.is_empty() && !message.ends_with(b"\n") {
+                message.push(b'\n');
+            }
+            // Subject-only commits have no body separator yet; insert a blank
+            // line so `Message-ID:` starts the body (matching `git am -m`).
+            if !message.is_empty() && !message.windows(2).any(|w| w == b"\n\n") {
                 message.push(b'\n');
             }
             message.extend_from_slice(b"Message-ID: ");

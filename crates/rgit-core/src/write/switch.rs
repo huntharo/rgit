@@ -308,7 +308,7 @@ impl LocalRepository {
             if object.kind != ObjectKind::Tree {
                 return Err(WorkflowError::Malformed("tree type").into());
             }
-            for entry in tree::decode(&object.data, self.hash())? {
+            for entry in crate::inspection::decode_tree(&object.data, self.hash())? {
                 count += 1;
                 let path = join(&prefix, entry.name);
                 path_bytes = path_bytes.saturating_add(path.len());

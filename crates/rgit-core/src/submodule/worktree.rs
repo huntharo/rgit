@@ -141,16 +141,21 @@ impl<'a> GitlinkProbe<'a> {
             )?;
             for row in &report.tracked {
                 match row.submodule {
-                    // Untracked files in a nested module are untracked content.
-                    Some(flags)
-                        if !flags.commit_changed
-                            && !flags.modified
-                            && flags.untracked
-                            && row.entry.index == b' ' =>
-                    {
-                        state.untracked = true;
+                    // Untracked and modified flags from nested submodules propagate
+                    // independently so `S.MU` matches C Git when both are present.
+                    Some(flags) => {
+                        if flags.untracked {
+                            state.untracked = true;
+                        }
+                        if flags.commit_changed
+                            || flags.modified
+                            || row.entry.index != b' '
+                            || !flags.untracked
+                        {
+                            state.modified = true;
+                        }
                     }
-                    _ => state.modified = true,
+                    None => state.modified = true,
                 }
             }
             state.untracked |= !report.untracked.is_empty();
