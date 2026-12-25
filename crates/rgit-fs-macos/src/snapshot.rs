@@ -66,17 +66,67 @@ impl Drop for Snapshot {
 
 #[cfg(test)]
 mod tests {
+    use super::Snapshot;
+    use std::io::{self, Seek, Write};
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
     #[test]
-    fn snapshot_survives_source_truncation() -> std::io::Result<()> {
+    fn snapshot_survives_source_truncation() -> io::Result<()> {
+        assert_send_sync::<Snapshot>();
         let path = std::env::temp_dir().join(format!("rgit-snapshot-{}", std::process::id()));
         let mut file = std::fs::File::create_new(&path)?;
         std::fs::remove_file(path)?;
-        use std::io::{Seek, Write};
         file.write_all(&[17; 8192])?;
         file.rewind()?;
-        let copy = super::Snapshot::read(file.try_clone()?, 8192)?;
+        let copy = Snapshot::read(file.try_clone()?, 8192)?;
         file.set_len(0)?;
         assert_eq!(&*copy, &[17; 8192]);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rejects_invalid_lengths_and_short_files_and_isolates_overwrites() -> io::Result<()>
+    {
+        let path = std::env::temp_dir().join(format!(
+            "rgit-snapshot-edge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let mut file = std::fs::File::create_new(&path)?;
+        std::fs::remove_file(path)?;
+        file.write_all(&[42; 512])?;
+        file.rewind()?;
+
+        // Zero and > isize::MAX lengths fail with InvalidData.
+        assert_eq!(
+            Snapshot::read(file.try_clone()?, 0).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        assert_eq!(
+            Snapshot::read(file.try_clone()?, (isize::MAX as usize) + 1)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+
+        // Requesting more bytes than present returns UnexpectedEof.
+        file.rewind()?;
+        assert_eq!(
+            Snapshot::read(file.try_clone()?, 1024)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::UnexpectedEof)
+        );
+
+        // Overwriting the live file after Snapshot::read does not mutate the snapshot bytes.
+        file.rewind()?;
+        let snap = Snapshot::read(file.try_clone()?, 512)?;
+        file.rewind()?;
+        file.write_all(&[99; 512])?;
+        assert_eq!(&*snap, &[42; 512]);
         Ok(())
     }
 }

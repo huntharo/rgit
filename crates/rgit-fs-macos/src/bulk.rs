@@ -176,27 +176,81 @@ fn time(fields: &mut &[u8]) -> Option<(i64, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    struct RecordSpec<'a> {
+        common: u32,
+        file_attr: u32,
+        obj_type: u32,
+        mtime: (i64, i64),
+        ctime: (i64, i64),
+        generation: Option<u32>,
+        size: Option<i64>,
+        raw_name: &'a [u8],
+    }
+
+    fn make_record(spec: RecordSpec<'_>) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&spec.common.to_ne_bytes());
+        body.extend_from_slice(&0u32.to_ne_bytes()); // vol
+        body.extend_from_slice(&0u32.to_ne_bytes()); // dir
+        body.extend_from_slice(&spec.file_attr.to_ne_bytes());
+        body.extend_from_slice(&0u32.to_ne_bytes()); // fork
+        // Placeholder for attrreference (offset, len) at byte 24..32 of record.
+        let ref_pos = body.len();
+        body.extend_from_slice(&0i32.to_ne_bytes());
+        body.extend_from_slice(&(spec.raw_name.len() as u32).to_ne_bytes());
+        body.extend_from_slice(&17i32.to_ne_bytes()); // device
+        body.extend_from_slice(&spec.obj_type.to_ne_bytes());
+        body.extend_from_slice(&spec.mtime.0.to_ne_bytes());
+        body.extend_from_slice(&spec.mtime.1.to_ne_bytes());
+        body.extend_from_slice(&spec.ctime.0.to_ne_bytes());
+        body.extend_from_slice(&spec.ctime.1.to_ne_bytes());
+        body.extend_from_slice(&0o755u32.to_ne_bytes()); // mode
+        if let Some(g) = spec.generation {
+            body.extend_from_slice(&g.to_ne_bytes());
+        }
+        body.extend_from_slice(&42u64.to_ne_bytes()); // file_id
+        if let Some(s) = spec.size {
+            body.extend_from_slice(&s.to_ne_bytes());
+        }
+        let name_rel = (body.len() - ref_pos) as i32;
+        body[ref_pos..ref_pos + 4].copy_from_slice(&name_rel.to_ne_bytes());
+        body.extend_from_slice(spec.raw_name);
+        while !(4 + body.len()).is_multiple_of(8) {
+            body.push(0);
+        }
+        let total = (4 + body.len()) as u32;
+        let mut record = Vec::with_capacity(total as usize);
+        record.extend_from_slice(&total.to_ne_bytes());
+        record.extend_from_slice(&body);
+        record
+    }
 
     #[test]
     fn incomplete_or_malformed_fields_supply_no_evidence() {
-        let mut record = Vec::new();
-        for word in [104u32, COMMON, 0, 0, SIZE, 0, 72, 3, 17, 1] {
-            record.extend_from_slice(&word.to_ne_bytes());
-        }
-        for word in [123i64, 456, 789, 321] {
-            record.extend_from_slice(&word.to_ne_bytes());
-        }
-        record.extend_from_slice(&0o755u32.to_ne_bytes());
-        record.extend_from_slice(&3u32.to_ne_bytes());
-        record.extend_from_slice(&42u64.to_ne_bytes());
-        record.extend_from_slice(&99i64.to_ne_bytes());
-        record.extend_from_slice(b"f\xff\0\0\0\0\0\0");
+        let record = make_record(RecordSpec {
+            common: COMMON,
+            file_attr: SIZE,
+            obj_type: 1,
+            mtime: (123, 456),
+            ctime: (789, 321),
+            generation: Some(3),
+            size: Some(99),
+            raw_name: b"f\xff\0",
+        });
         assert_eq!(record.len(), 104);
         let entry = decode(&record);
         assert!(entry.is_some_and(|entry| {
             entry.name == b"f\xff"
+                && entry.is_regular()
                 && entry.file_id == 42
                 && entry.size == Some(99)
+                && entry.mtime == (123, 456)
+                && entry.ctime == (789, 321)
                 && entry.generation == NonZeroU32::new(3)
         }));
         for end in 0..99 {
@@ -205,6 +259,9 @@ mod tests {
         for (offset, invalid) in [
             (4, COMMON & !libc::ATTR_CMN_FILEID),
             (8, 1),
+            (12, 1),
+            (16, 1),
+            (20, 1),
             (24, u32::MAX),
             (24, 0),
             (28, u32::MAX),
@@ -216,5 +273,161 @@ mod tests {
                 "invalid field at {offset}"
             );
         }
+    }
+
+    #[test]
+    fn decode_handles_optional_generation_directories_and_rejects_bad_names_and_timestamps() {
+        // Directory without ATTR_FILE_DATALENGTH and without ATTR_CMN_GEN_COUNT.
+        let dir_rec = make_record(RecordSpec {
+            common: COMMON & !GEN,
+            file_attr: 0,
+            obj_type: 2,
+            mtime: (10, 0),
+            ctime: (20, 999_999_999),
+            generation: None,
+            size: None,
+            raw_name: b"sub\0",
+        });
+        let dir = decode(&dir_rec);
+        assert!(dir.is_some_and(|e| {
+            e.name == b"sub"
+                && !e.is_regular()
+                && e.size.is_none()
+                && e.generation.is_none()
+                && e.ctime == (20, 999_999_999)
+        }));
+
+        // Zero generation decodes to None.
+        let zero_gen = make_record(RecordSpec {
+            common: COMMON,
+            file_attr: SIZE,
+            obj_type: 1,
+            mtime: (1, 0),
+            ctime: (1, 0),
+            generation: Some(0),
+            size: Some(0),
+            raw_name: b"a\0",
+        });
+        assert!(decode(&zero_gen).is_some_and(|e| e.generation.is_none() && e.size == Some(0)));
+
+        // Negative file size is rejected.
+        let neg_size = make_record(RecordSpec {
+            common: COMMON,
+            file_attr: SIZE,
+            obj_type: 1,
+            mtime: (1, 0),
+            ctime: (1, 0),
+            generation: Some(1),
+            size: Some(-1),
+            raw_name: b"a\0",
+        });
+        assert!(decode(&neg_size).is_none());
+
+        // Invalid nanoseconds (< 0 or >= 1e9) are rejected.
+        for bad_nsec in [-1i64, 1_000_000_000i64] {
+            let bad_mtime = make_record(RecordSpec {
+                common: COMMON,
+                file_attr: SIZE,
+                obj_type: 1,
+                mtime: (1, bad_nsec),
+                ctime: (1, 0),
+                generation: Some(1),
+                size: Some(1),
+                raw_name: b"a\0",
+            });
+            assert!(decode(&bad_mtime).is_none(), "mtime nsec {bad_nsec}");
+            let bad_ctime = make_record(RecordSpec {
+                common: COMMON,
+                file_attr: SIZE,
+                obj_type: 1,
+                mtime: (1, 0),
+                ctime: (1, bad_nsec),
+                generation: Some(1),
+                size: Some(1),
+                raw_name: b"a\0",
+            });
+            assert!(decode(&bad_ctime).is_none(), "ctime nsec {bad_nsec}");
+        }
+
+        // Forbidden names: empty, `.`, `..`, interior NUL, slash, or missing NUL terminator.
+        for bad_name in [
+            b"\0".as_slice(),
+            b".\0",
+            b"..\0",
+            b"a\0b\0",
+            b"a/b\0",
+            b"no-nul",
+        ] {
+            let rec = make_record(RecordSpec {
+                common: COMMON,
+                file_attr: SIZE,
+                obj_type: 1,
+                mtime: (1, 0),
+                ctime: (1, 0),
+                generation: Some(1),
+                size: Some(1),
+                raw_name: bad_name,
+            });
+            assert!(decode(&rec).is_none(), "bad name {bad_name:?}");
+        }
+    }
+
+    #[test]
+    fn read_directory_enumerates_apfs_entries_and_enforces_entry_budget() -> io::Result<()> {
+        let dir_path = std::env::temp_dir().join(format!(
+            "rgit-fs-macos-bulk-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir(&dir_path)?;
+        let res = (|| -> io::Result<()> {
+            let root_fd = File::open(&dir_path)?;
+            if !super::super::is_apfs(root_fd.as_fd())? {
+                return Ok(());
+            }
+            // Empty directory yields Some([]).
+            let empty = read_directory(root_fd.as_fd(), 16)?;
+            assert!(empty.is_some_and(|v| v.is_empty()));
+
+            // Populate with regular file, subdirectory, and symlink.
+            let file_path = dir_path.join("alpha.txt");
+            let mut f = File::create(&file_path)?;
+            f.write_all(b"hello apfs")?;
+            f.sync_all()?;
+            drop(f);
+            fs::create_dir(dir_path.join("nested"))?;
+            symlink("alpha.txt", dir_path.join("link"))?;
+
+            let fd_full = File::open(&dir_path)?;
+            let Some(entries) = read_directory(fd_full.as_fd(), 16)? else {
+                panic!("expected APFS bulk directory listing");
+            };
+            assert_eq!(entries.len(), 3);
+            let alpha = entries.iter().find(|e| e.name == b"alpha.txt");
+            let meta = fs::symlink_metadata(&file_path)?;
+            assert!(alpha.is_some_and(|e| {
+                e.is_regular()
+                    && e.size == Some(10)
+                    && e.file_id == meta.ino()
+                    && e.generation.is_some()
+            }));
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.name == b"nested" && !e.is_regular())
+            );
+            assert!(entries.iter().any(|e| e.name == b"link" && !e.is_regular()));
+
+            // Exceeding the entry budget returns Ok(None).
+            let fd_capped = File::open(&dir_path)?;
+            assert!(read_directory(fd_capped.as_fd(), 2)?.is_none());
+            let fd_zero = File::open(&dir_path)?;
+            assert!(read_directory(fd_zero.as_fd(), 0)?.is_none());
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir_path);
+        res
     }
 }

@@ -355,4 +355,260 @@ theorem no_displacement {id : Nat} (step : Step tx s t)
   | _ => exact Or.inl held
 
 end Checkout
+
+namespace Plan
+
+inductive ObjectAction (Oid : Type) where
+  | install (oid : Oid)
+  | require (oid : Oid)
+  deriving DecidableEq
+
+def ObjectAction.oid : ObjectAction Oid → Oid
+  | .install oid => oid
+  | .require oid => oid
+
+inductive Target where
+  | index
+  | detachedHead
+  | ref (name : List UInt8)
+  deriving DecidableEq
+
+inductive Publication (Oid : Type) where
+  | index (expected : Option Oid)
+  | detachedHead (expected : Option Oid) (new : Oid) (log : Bool)
+  | ref (name : List UInt8) (expected : Option Oid) (new : Oid) (log : Bool)
+      (requireHeadTarget : Bool)
+  deriving DecidableEq
+
+inductive Effect (Oid : Type) where
+  | preflight
+  | installObject (oid : Oid)
+  | requireDurableObject (oid : Oid)
+  | acquireHeadLock
+  | readHeadTarget (name : List UInt8) (requireMatch : Bool)
+  | acquireTargetLock (target : Target)
+  | compareUnderLock (target : Target) (expected : Option Oid)
+  | writeAndSyncLock (target : Target) (new : Option Oid)
+  | confirmLockOwnership (target : Target)
+  | appendAndSyncReflog (target : Target) (old : Option Oid) (new : Oid)
+  | appendAndSyncHeadReflogIfMatched (old : Option Oid) (new : Oid)
+  | renameOwnedLock (target : Target)
+  | syncTargetDirectory (target : Target)
+  | releaseHeadLock
+  deriving DecidableEq
+
+def Publication.target : Publication Oid → Target
+  | .index _ => .index
+  | .detachedHead _ _ _ => .detachedHead
+  | .ref name _ _ _ _ => .ref name
+
+def Publication.expected : Publication Oid → Option Oid
+  | .index expected => expected
+  | .detachedHead expected _ _ => expected
+  | .ref _ expected _ _ _ => expected
+
+def Publication.newOid : Publication Oid → Option Oid
+  | .index _ => none
+  | .detachedHead _ new _ => some new
+  | .ref _ _ new _ _ => some new
+
+def Publication.log : Publication Oid → Bool
+  | .index _ => false
+  | .detachedHead _ _ log => log
+  | .ref _ _ _ log _ => log
+
+def Publication.requireHeadTarget : Publication Oid → Bool
+  | .ref _ _ _ _ req => req
+  | _ => false
+
+def Publication.needsHeadLock : Publication Oid → Bool
+  | .ref _ _ _ log req => log || req
+  | _ => false
+
+def objectEffects : List (ObjectAction Oid) → List (Effect Oid)
+  | [] => []
+  | .install oid :: rest => .installObject oid :: .requireDurableObject oid :: objectEffects rest
+  | .require oid :: rest => .requireDurableObject oid :: objectEffects rest
+
+/-- Executable specification model of `rgit_kernel::write_plan::plan`. -/
+def plan (supported : Bool) (validRef : Bool) (objects : List (ObjectAction Oid))
+    (pub : Publication Oid) : Option (List (Effect Oid)) :=
+  if !supported then
+    none
+  else if match pub with | .ref _ _ _ _ _ => !validRef | _ => false then
+    none
+  else
+    let target := pub.target
+    let expected := pub.expected
+    let new := pub.newOid
+    let log := pub.log
+    let headLock := pub.needsHeadLock
+    let objs := objectEffects objects ++ match new with
+      | some oid => [.requireDurableObject oid]
+      | none => []
+    let headAcquire := match pub with
+      | .ref name _ _ _ req =>
+        if headLock then [.acquireHeadLock, .readHeadTarget name req] else []
+      | _ => []
+    let reflog := match log, new with
+      | true, some oid =>
+        .appendAndSyncReflog target expected oid ::
+          (if headLock then [.appendAndSyncHeadReflogIfMatched expected oid] else [])
+      | _, _ => []
+    let headRelease := if headLock then [.releaseHeadLock] else []
+    some (
+      [.preflight] ++
+      objs ++
+      headAcquire ++
+      [ .acquireTargetLock target
+      , .compareUnderLock target expected
+      , .writeAndSyncLock target new
+      , .confirmLockOwnership target
+      ] ++
+      reflog ++
+      [ .renameOwnedLock target
+      , .syncTargetDirectory target
+      ] ++
+      headRelease
+    )
+
+private theorem not_mem_objectEffects_head (objects : List (ObjectAction Oid)) :
+    Effect.acquireHeadLock ∉ objectEffects objects ∧
+    Effect.releaseHeadLock ∉ objectEffects objects := by
+  induction objects with
+  | nil => simp [objectEffects]
+  | cons a rest ih =>
+    cases a <;> simp [objectEffects, ih]
+
+/-- Unsupported writes refuse before emitting any effect, and HEAD lock
+acquisition/release occur iff the publication targets a named ref with
+reflog or HEAD-target matching enabled. -/
+theorem plan_head_lock_contract (validRef : Bool) (objects : List (ObjectAction Oid))
+    (pub : Publication Oid) :
+    plan false validRef objects pub = none ∧
+    ∀ effects, plan true true objects pub = some effects →
+      (Effect.acquireHeadLock ∈ effects ↔ pub.needsHeadLock = true) ∧
+      (Effect.releaseHeadLock ∈ effects ↔ pub.needsHeadLock = true) := by
+  refine ⟨rfl, fun effects hPlan => ?_⟩
+  have hObj := not_mem_objectEffects_head objects
+  cases pub with
+  | index expected =>
+    simp only [plan, Publication.target, Publication.expected, Publication.newOid,
+      Publication.log, Publication.needsHeadLock, Bool.not_true, Bool.false_eq_true,
+      ite_false, Option.some.injEq] at hPlan
+    subst hPlan
+    simp [Publication.needsHeadLock, hObj.1, hObj.2]
+  | detachedHead expected new log =>
+    cases log <;> (
+      simp only [plan, Publication.target, Publication.expected, Publication.newOid,
+        Publication.log, Publication.needsHeadLock, Bool.not_true, Bool.false_eq_true,
+        ite_false, Option.some.injEq] at hPlan
+      subst hPlan
+      simp [Publication.needsHeadLock, hObj.1, hObj.2])
+  | ref name expected new log req =>
+    cases log <;> cases req <;> (
+      simp only [plan, Publication.target, Publication.expected, Publication.newOid,
+        Publication.log, Publication.needsHeadLock, Bool.not_true, Bool.false_eq_true,
+        Bool.or_self, Bool.or_true, Bool.true_or, ite_false, ite_true,
+        Option.some.injEq] at hPlan
+      subst hPlan
+      simp [Publication.needsHeadLock, hObj.1, hObj.2])
+
+/-- Every emitted plan refines the `WriteLifecycle` state machine: executing
+the planned phases from a clean initial state yields a valid `Run` reaching
+`.synced`, with `visible = tx.new`, `logged = tx.logRef`, and every acquired
+lock published or released. -/
+theorem plan_refines_lifecycle {Oid : Type}
+    (tx : Transaction Oid) (durable durableNew : Oid → Prop)
+    (locks : Slot → Option Nat) (objects : List (ObjectAction Oid))
+    (pub : Publication Oid)
+    (hHead : tx.needsHead = pub.needsHeadLock)
+    (hLog : tx.logRef = pub.log)
+    (hExpected : tx.old.bytes = tx.expected)
+    (hVacantTarget : locks .target = none)
+    (hVacantHead : locks .headGuard = none)
+    (hGrows : ∀ oid, durable oid → durableNew oid)
+    (hNewDurable : Object.ObjectsBeforeNames tx.edge durableNew tx.new.roots) :
+    ∃ effects final,
+      plan true true objects pub = some effects ∧
+      Run tx (initial tx durable locks) final ∧
+      final.phase = .synced ∧
+      final.visible = tx.new ∧
+      final.logged = tx.logRef ∧
+      final.lock .target = none ∧
+      final.lock .headGuard = none := by
+  have hPlanEq : ∃ effects, plan true true objects pub = some effects := by
+    cases pub <;> simp [plan]
+  rcases hPlanEq with ⟨effects, hPlan⟩
+  let s0 := initial tx durable locks
+  let s1 : State Oid := { s0 with phase := .objectsWritten, durable := durableNew }
+  have r1 : Run tx s0 s1 :=
+    Run.step Run.start (Step.writeObjects rfl hGrows hNewDurable)
+  cases hNeed : tx.needsHead with
+  | false =>
+    let s2 : State Oid := { s1 with phase := .locksHeld, lock := setLock s1 .target (some (tx.token .target)) }
+    have hLocks2 : readyLocks tx s2 := by
+      refine ⟨by simp [owns, s2, setLock], fun h => by rw [hNeed] at h; exact Bool.noConfusion h⟩
+    have r2 : Run tx s0 s2 :=
+      Run.step r1 (Step.acquireTarget rfl hVacantTarget (fun h => by rw [hNeed] at h; exact Bool.noConfusion h))
+    let s3 : State Oid := { s2 with phase := .casVerified }
+    have r3 : Run tx s0 s3 :=
+      Run.step r2 (Step.compareAndSwap rfl hLocks2 hExpected)
+    let s4 : State Oid := { s3 with phase := .reflogAppended, logged := tx.logRef }
+    have r4 : Run tx s0 s4 :=
+      Run.step r3 (Step.appendReflog rfl hLocks2)
+    let s5 : State Oid := { s4 with
+      phase := .published
+      visible := tx.new
+      lock := setLock s4 .target none
+      used := ⟨.publish, .target, s4.lock .target⟩ :: s4.used }
+    have r5 : Run tx s0 s5 :=
+      Run.step r4 (Step.publish rfl hLocks2)
+    let s6 : State Oid := { s5 with phase := .synced }
+    have r6 : Run tx s0 s6 :=
+      Run.step r5 (Step.sync rfl)
+    refine ⟨effects, s6, hPlan, r6, rfl, rfl, rfl, ?_, ?_⟩
+    · simp [s6, s5, setLock]
+    · simp [s6, s5, s4, s3, s2, s1, s0, initial, setLock, hVacantHead]
+  | true =>
+    let s1h : State Oid := { s1 with lock := setLock s1 .headGuard (some (tx.token .headGuard)) }
+    have r1h : Run tx s0 s1h :=
+      Run.step r1 (Step.acquireHead rfl hNeed hVacantHead)
+    let s2 : State Oid := { s1h with phase := .locksHeld, lock := setLock s1h .target (some (tx.token .target)) }
+    have hTargetVacant : s1h.lock .target = none := by
+      simp [s1h, s1, s0, initial, setLock, hVacantTarget]
+    have hHeadOwned : owns tx s1h .headGuard := by
+      simp [owns, s1h, setLock]
+    have r2 : Run tx s0 s2 :=
+      Run.step r1h (Step.acquireTarget rfl hTargetVacant (fun _ => hHeadOwned))
+    have hLocks2 : readyLocks tx s2 := by
+      refine ⟨by simp [owns, s2, setLock], fun _ => by simp [owns, s2, s1h, setLock]⟩
+    let s3 : State Oid := { s2 with phase := .casVerified }
+    have r3 : Run tx s0 s3 :=
+      Run.step r2 (Step.compareAndSwap rfl hLocks2 hExpected)
+    let s4 : State Oid := { s3 with phase := .reflogAppended, logged := tx.logRef }
+    have r4 : Run tx s0 s4 :=
+      Run.step r3 (Step.appendReflog rfl hLocks2)
+    let s5 : State Oid := { s4 with
+      phase := .published
+      visible := tx.new
+      lock := setLock s4 .target none
+      used := ⟨.publish, .target, s4.lock .target⟩ :: s4.used }
+    have r5 : Run tx s0 s5 :=
+      Run.step r4 (Step.publish rfl hLocks2)
+    let s6 : State Oid := { s5 with phase := .synced }
+    have r6 : Run tx s0 s6 :=
+      Run.step r5 (Step.sync rfl)
+    let s7 : State Oid := { s6 with
+      lock := setLock s6 .headGuard none
+      used := ⟨.unlink, .headGuard, s6.lock .headGuard⟩ :: s6.used }
+    have hHeadStillOwned : owns tx s6 .headGuard := by
+      simp [owns, s6, s5, s4, s3, s2, s1h, setLock]
+    have r7 : Run tx s0 s7 :=
+      Run.step r6 (Step.cleanup (Or.inr (Or.inl rfl)) hHeadStillOwned)
+    refine ⟨effects, s7, hPlan, r7, rfl, rfl, rfl, ?_, ?_⟩
+    · simp [s7, s6, s5, setLock]
+    · simp [s7, setLock]
+
+end Plan
 end RgitSpec.WriteLifecycle

@@ -201,5 +201,73 @@ fn monitor_pipe_exchanges_bytes_and_bounds_a_silent_peer() -> io::Result<()> {
     drop(server);
     stream.end = std::time::Instant::now() + Duration::from_secs(1);
     assert_eq!(stream.read(&mut [0])?, 0, "closed peer must report EOF");
+    assert_eq!(stream.read(&mut [])?, 0, "zero-length read is a fast no-op");
+    assert_eq!(stream.write(&[])?, 0, "zero-length write is a fast no-op");
+    stream.flush()?;
+    Ok(())
+}
+
+#[test]
+fn open_entry_modes_replace_readonly_and_directory_enumeration_boundaries() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = Directory::open_root(temp.path())?;
+    let name = OsStr::new("log.txt");
+
+    // Append creates when missing and appends on subsequent opens.
+    let (mut f1, created) = root.open_entry(name, Open::Append)?;
+    assert!(created);
+    f1.write_all(b"first\n")?;
+    drop(f1);
+    let (mut f2, created) = root.open_entry(name, Open::Append)?;
+    assert!(!created);
+    f2.write_all(b"second\n")?;
+    drop(f2);
+    let (mut reader, _) = root.open_entry(name, Open::Read)?;
+    let mut text = Vec::new();
+    reader.read_to_end(&mut text)?;
+    assert_eq!(text, b"first\nsecond\n");
+    assert_eq!(kind(&reader)?, Kind::File);
+    drop(reader);
+
+    // Create fails with AlreadyExists; open_dir fails on regular file.
+    assert_eq!(
+        root.open_entry(name, Open::Create).err().map(|e| e.kind()),
+        Some(io::ErrorKind::AlreadyExists)
+    );
+    assert!(root.open_dir(name).is_err());
+
+    // ReplaceReadOnly atomically replaces a read-only target.
+    let mut perms = std::fs::metadata(temp.path().join(name))?.permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(temp.path().join(name), perms)?;
+    let lock = root.create_lock(OsStr::new("log.txt.lock"))?;
+    lock.file().write_all(b"replaced\n")?;
+    root.rename(&lock, name, RenameMode::ReplaceReadOnly)?;
+    drop(lock);
+    assert_eq!(std::fs::read(temp.path().join(name))?, b"replaced\n");
+
+    // Hard-linking a directory is refused with InvalidInput.
+    root.create_dir(OsStr::new("subdir"))?;
+    let sub = root.open_dir(OsStr::new("subdir"))?;
+    assert_eq!(
+        root.link(&root, OsStr::new("subdir"), OsStr::new("subdir-link"))
+            .err()
+            .map(|e| e.kind()),
+        Some(io::ErrorKind::InvalidInput)
+    );
+    assert_ne!(root.identity()?, sub.identity()?);
+
+    // Multi-buffer enumeration (> 16 KiB FILE_FULL_DIR_INFO) returns every entry cleanly.
+    for i in 0..320u32 {
+        let entry = format!("entry-{i:04}-padding-name");
+        let (file, created) = sub.open_entry(OsStr::new(&entry), Open::Create)?;
+        assert!(created);
+        drop(file);
+    }
+    let listed = sub.names()?;
+    assert_eq!(listed.len(), 320);
+
+    // Reading a non-symlink entry with read_symlink returns an error.
+    assert!(read_symlink(&root, name).is_err());
     Ok(())
 }

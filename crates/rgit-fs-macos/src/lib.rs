@@ -1,6 +1,6 @@
 //! Filesystem observations over held descriptors. Keep the Linux FIEMAP
 //! counterpart here alongside Darwin's extent probe so core stays safe Rust.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod fiemap;
 #[cfg(target_os = "linux")]
 pub use fiemap::shares_blocks;
@@ -65,7 +65,12 @@ pub fn write_generation(file: BorrowedFd<'_>) -> io::Result<Option<NonZeroU32>> 
 #[cfg(target_os = "macos")]
 pub fn private_size(file: BorrowedFd<'_>) -> Option<u64> {
     const PRIVATE: u32 = 0x00000008;
-    let words: [u32; 8] = attributes(file, 0, PRIVATE).ok()?;
+    decode_private_size(attributes(file, 0, PRIVATE).ok()?)
+}
+
+#[cfg(target_os = "macos")]
+fn decode_private_size(words: [u32; 8]) -> Option<u64> {
+    const PRIVATE: u32 = 0x00000008;
     let [
         32,
         libc::ATTR_CMN_RETURNED_ATTRS,
@@ -132,6 +137,9 @@ fn decode_generation(result: [u32; 7]) -> Option<NonZeroU32> {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::os::fd::AsFd;
 
     #[test]
     fn missing_invalid_and_malformed_generations_are_unavailable() {
@@ -150,6 +158,71 @@ mod tests {
         ] {
             assert_eq!(decode_generation(result), None, "{result:?}");
         }
+    }
+
+    #[test]
+    fn private_size_decoder_reassembles_64_bit_off_t_and_rejects_malformed_headers() {
+        const PRIVATE: u32 = 0x00000008;
+        let ret = libc::ATTR_CMN_RETURNED_ATTRS;
+        assert_eq!(
+            decode_private_size([32, ret, 0, 0, 0, PRIVATE, 0x1234_5678, 0x0000_0009]),
+            Some(0x0000_0009_1234_5678)
+        );
+        assert_eq!(
+            decode_private_size([32, ret, 0, 0, 0, PRIVATE, 0, 0]),
+            Some(0)
+        );
+        for bad in [
+            [28, ret, 0, 0, 0, PRIVATE, 1, 0],
+            [36, ret, 0, 0, 0, PRIVATE, 1, 0],
+            [32, 0, 0, 0, 0, PRIVATE, 1, 0],
+            [32, ret, 1, 0, 0, PRIVATE, 1, 0],
+            [32, ret, 0, 1, 0, PRIVATE, 1, 0],
+            [32, ret, 0, 0, 1, PRIVATE, 1, 0],
+            [32, ret, 0, 0, 0, 0, 1, 0],
+        ] {
+            assert_eq!(decode_private_size(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn apfs_write_generation_advances_on_write_and_descriptor_limit_is_positive() -> io::Result<()>
+    {
+        assert!(descriptor_limit() >= 16);
+        let path = std::env::temp_dir().join(format!(
+            "rgit-fs-macos-gen-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let res = (|| -> io::Result<()> {
+            file.write_all(&[b'a'; 4096])?;
+            file.sync_all()?;
+            if !is_apfs(file.as_fd())? {
+                return Ok(());
+            }
+            let gen1 = write_generation(file.as_fd())?;
+            assert!(gen1.is_some());
+            assert!(private_size(file.as_fd()).is_some_and(|n| n >= 4096));
+            file.write_all(&[b'b'; 4096])?;
+            file.sync_all()?;
+            let gen2 = write_generation(file.as_fd())?;
+            assert!(gen2.is_some());
+            assert_ne!(gen1, gen2, "APFS write generation must advance after write");
+
+            // A read-only handle on the same file observes the updated generation.
+            let reader = File::open(&path)?;
+            assert_eq!(write_generation(reader.as_fd())?, gen2);
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&path);
+        res
     }
 }
 

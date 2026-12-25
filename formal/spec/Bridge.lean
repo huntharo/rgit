@@ -34,6 +34,36 @@ def winner (code : Nat) : Nat :=
   | none => 0
   | some r => 2 * r.update + match r.value with | .tombstone => 1 | _ => 0
 
+def showTarget : WriteLifecycle.Plan.Target → String
+  | .index => "I"
+  | .detachedHead => "H"
+  | .ref _ => "R"
+
+def showOpt : Option Nat → String
+  | none => "-"
+  | some n => toString n
+
+def showEffect : WriteLifecycle.Plan.Effect Nat → String
+  | .preflight => "PF"
+  | .installObject o => s!"IO({o})"
+  | .requireDurableObject o => s!"RD({o})"
+  | .acquireHeadLock => "AH"
+  | .readHeadTarget _ req => if req then "RH1" else "RH0"
+  | .acquireTargetLock t => s!"AT({showTarget t})"
+  | .compareUnderLock t e => s!"CU({showTarget t},{showOpt e})"
+  | .writeAndSyncLock t n => s!"WS({showTarget t},{showOpt n})"
+  | .confirmLockOwnership t => s!"CO({showTarget t})"
+  | .appendAndSyncReflog t o n => s!"AR({showTarget t},{showOpt o},{n})"
+  | .appendAndSyncHeadReflogIfMatched o n => s!"AHR({showOpt o},{n})"
+  | .renameOwnedLock t => s!"RN({showTarget t})"
+  | .syncTargetDirectory t => s!"SD({showTarget t})"
+  | .releaseHeadLock => "RLH"
+
+def showPlan (p : Option (List (WriteLifecycle.Plan.Effect Nat))) : String :=
+  match p with
+  | none => "ERR"
+  | some es => String.intercalate "," (es.map showEffect)
+
 def main : IO Unit := do
   let samples := ["", ".", "..", "foo.", "foo ", "foo", ".GiT", "GIT~1", "git~10",
     ".g\u200cit", "git~\ufeff1", "\u200c", "..\u200c", "longname:"]
@@ -57,3 +87,14 @@ def main : IO Unit := do
   let lengths := (Reftable.encodeBlock [] keys).map fun p => toString p.2.prefixLength
   IO.println ("block " ++ String.intercalate " " lengths)
   IO.println ("compact " ++ String.join ((List.range 27).map fun n => toString (winner n)))
+  let refName := "refs/heads/main".toUTF8.data.toList
+  let objSets : List (List (WriteLifecycle.Plan.ObjectAction Nat)) :=
+    [[], [.install 1], [.require 2], [.install 1, .require 2]]
+  for supp in [false, true] do
+    for objs in objSets do
+      for exp in [none, some 3] do
+        IO.println s!"wplan {supp} I {objs.length} {showOpt exp} {showPlan (WriteLifecycle.Plan.plan supp true objs (.index exp))}"
+        for log in [false, true] do
+          IO.println s!"wplan {supp} H {objs.length} {showOpt exp} {log} {showPlan (WriteLifecycle.Plan.plan supp true objs (.detachedHead exp 4 log))}"
+          for req in [false, true] do
+            IO.println s!"wplan {supp} R {objs.length} {showOpt exp} {log} {req} {showPlan (WriteLifecycle.Plan.plan supp true objs (.ref refName exp 4 log req))}"

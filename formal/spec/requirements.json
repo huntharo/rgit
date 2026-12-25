@@ -144,7 +144,8 @@
       "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for oid-hex-byte-mutant.json.",
       "anneal_roots": [
         "oid::hex_byte"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.oid_hex_byte_roundtrip"
     },
     "REQ-ANNEAL-963": {
       "statement": "Path byte folding maps ASCII uppercase letters to lowercase and preserves every other byte.",
@@ -154,7 +155,8 @@
       "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for path-fold-ascii-mutant.json.",
       "anneal_roots": [
         "path::fold_ascii"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.path_fold_ascii_idempotent"
     },
     "REQ-ANNEAL-964": {
       "statement": "The refname byte classifier rejects controls, space, DEL, tilde, caret, colon, question mark, asterisk, left bracket and backslash.",
@@ -164,7 +166,8 @@
       "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for refname-forbidden-byte-mutant.json.",
       "anneal_roots": [
         "refname::forbidden_byte"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.refname_forbidden_byte_exact"
     },
     "REQ-PATH-950": {
       "statement": "Pathspec magic parsing partitions every long and short signature, honours global pathspec settings and refuses invalid, incompatible or unimplemented magic with C Git's wording before any read.",
@@ -445,8 +448,8 @@
     "REQ-FS-853": {
       "statement": "The Windows monitor client returns EOF for a closed peer and still bounds a silent connection.",
       "tier": "os_oracle",
-      "status": "specified",
-      "notes": "The native named-pipe oracle requires the Windows runner.",
+      "status": "tested",
+      "notes": "Native Windows named-pipe oracle runs in Windows CI, paired with cross-platform state-machine and pipe-naming tests in rgit-fs-win.",
       "rust_symbol": "crates/rgit-fs-win/src/tests.rs::monitor_pipe_exchanges_bytes_and_bounds_a_silent_peer"
     },
     "REQ-FS-443": {
@@ -456,7 +459,7 @@
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::diff_algorithms_copy_and_rewrite_outputs_match_git"
     },
     "REQ-FS-444": {
-      "statement": "Git and rgit apply each other’s forward and reverse binary patches across both hash and reference formats.",
+      "statement": "Git and rgit apply each other\u2019s forward and reverse binary patches across both hash and reference formats.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::binary_patches_apply_in_both_directions_across_formats"
@@ -468,7 +471,7 @@
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::octopus_parent_order_and_conflict_refusal_match_git"
     },
     "REQ-MERGE-443": {
-      "statement": "A directory move resolves or records the adding side’s conflict stage according to merge.directoryRenames.",
+      "statement": "A directory move resolves or records the adding side\u2019s conflict stage according to merge.directoryRenames.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::directory_rename_modes_match_git_index_and_worktree"
@@ -1744,7 +1747,7 @@
       "statement": "The Rust write planner refines the Lean lifecycle transitions.",
       "tier": "lean_spec",
       "status": "specified",
-      "notes": "Open refinement obligation. The effect planner is outside the selected unit. The lifecycle model alone cannot establish correspondence."
+      "notes": "Open MIR-level refinement obligation. RgitSpec.WriteLifecycle.Plan.plan_refines_lifecycle proves the executable Lean planner model refines WriteLifecycle.Run (REQ-WRITE-909) and model_bridge.rs::write_plan_matches_lean_model checks Rust write_plan::plan across the mode/flag/action matrix (REQ-WRITE-920), while whole-function Rust MIR refinement remains outside Anneal Profile v2's scalar selected unit."
     },
     "REQ-WRITE-006": {
       "statement": "Entering the verified phases of publication implies that the old snapshot matched the expected value under the locks.",
@@ -1784,7 +1787,8 @@
       "notes": "The selected-unit receipt and Rust mutation gate verify the scalar classifier over all 256 inputs.",
       "anneal_roots": [
         "pktline::hex_digit"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.pktline_hex_digit_roundtrip"
     },
     "REQ-TRANSPORT-006": {
       "statement": "The URL byte predicate excludes control bytes, whitespace, non-ASCII bytes and backslash.",
@@ -1794,7 +1798,8 @@
       "notes": "The selected-unit receipt and Rust mutation gate verify the scalar classifier over all 256 inputs.",
       "anneal_roots": [
         "transport::url_byte_allowed"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.transport_url_byte_exact"
     },
     "REQ-TRANSPORT-007": {
       "statement": "Execution capabilities refuse before Smart HTTP makes a network dial or mutates repository state.",
@@ -1948,7 +1953,8 @@
       "notes": "Anneal Profile v2 selected_unit in formal/anneal/request.json.",
       "anneal_roots": [
         "merge::select_entry"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.merge_select_entry_table"
     },
     "REQ-MERGE-008": {
       "statement": "For every input byte, detect NUL without changing caller memory.",
@@ -1958,7 +1964,8 @@
       "notes": "Anneal Profile v2 selected_unit in formal/anneal/request.json.",
       "anneal_roots": [
         "merge::binary_byte"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.merge_binary_byte_nul"
     },
     "REQ-MERGE-009": {
       "statement": "A fresh process can abort after stopped merge or rebase publication without losing the original tip, and preserves the interrupted writer's lock until it is explicitly removed.",
@@ -2067,7 +2074,8 @@
         "commit_graph::direct_parent",
         "commit_graph::index_high",
         "commit_graph::select_offset"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.commit_graph_split_helpers"
     },
     "REQ-DAG-887": {
       "statement": "A graph above one million rows supports indexed counts and generation-pruned merge-base selection.",
@@ -2095,7 +2103,8 @@
       "notes": "The selected-unit receipt and Rust mutation gate verify the flag over all 256 bytes.",
       "anneal_roots": [
         "commit_graph::last_edge"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.commit_graph_last_edge_bit"
     },
     "REQ-DAG-358": {
       "statement": "C Git and rgit round-trip commit-graph files with skewed dates and octopus parents across both hashes and ref backends.",
@@ -2176,7 +2185,7 @@
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_checkout_matches_c_git_index_and_worktree_projection"
     },
     "REQ-WRITE-362": {
-      "statement": "A fresh process recovers sparse projection publication and preserves an interrupted writer’s lock.",
+      "statement": "A fresh process recovers sparse projection publication and preserves an interrupted writer\u2019s lock.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_checkout_recovers_each_publication_boundary_from_fresh_process"
@@ -2309,7 +2318,8 @@
       "notes": "Requires the clean selected-unit receipt and proof-rejected mutation in the Anneal workflow.",
       "anneal_roots": [
         "sshsig::version_byte"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.sshsig_version_one"
     },
     "REQ-OBJ-377": {
       "statement": "The two unused low bits must be zero before a single base64 padding character.",
@@ -2319,7 +2329,8 @@
       "notes": "Requires the clean selected-unit receipt and proof-rejected mutation in the Anneal workflow.",
       "anneal_roots": [
         "sshsig::padding_bits"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.sshsig_single_padding"
     },
     "REQ-WRITE-375": {
       "statement": "Pruning preserves locked, present and unexpired worktrees.",
@@ -2365,7 +2376,8 @@
       "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI.",
       "anneal_roots": [
         "ssh_argv::name_byte"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.ssh_name_byte_exact"
     },
     "REQ-TRANSPORT-026": {
       "statement": "A leading hyphen is refused in each SSH destination atom and repository path.",
@@ -2375,7 +2387,8 @@
       "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI.",
       "anneal_roots": [
         "ssh_argv::first_byte_allowed"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.ssh_first_byte_no_hyphen"
     },
     "REQ-TRANSPORT-027": {
       "statement": "SSH repository paths exclude ASCII control bytes and DEL.",
@@ -2385,7 +2398,8 @@
       "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI.",
       "anneal_roots": [
         "ssh_argv::path_byte"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.ssh_path_byte_exact"
     },
     "REQ-TRANSPORT-028": {
       "statement": "The apostrophe is the only byte that needs escaping inside a POSIX single-quoted word.",
@@ -2395,7 +2409,8 @@
       "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI.",
       "anneal_roots": [
         "ssh_argv::quote_byte"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.ssh_quote_byte_apostrophe"
     },
     "REQ-TRANSPORT-029": {
       "statement": "A repository-local executable setting requires repository ownership or a protected directory allowance.",
@@ -2525,7 +2540,8 @@
       "notes": "Anneal checks all 256 inputs and the Rust mutation gate rejects a changed boundary.",
       "anneal_roots": [
         "transport::capability_key_byte"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.transport_capability_key_exact"
     },
     "REQ-TRANSPORT-036": {
       "statement": "Server and push options preserve arbitrary bytes except NUL and line feed.",
@@ -2535,7 +2551,8 @@
       "notes": "Anneal checks all 256 inputs and the Rust mutation gate rejects a changed boundary.",
       "anneal_roots": [
         "transport::server_option_byte"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.transport_server_option_exact"
     },
     "REQ-TRANSPORT-037": {
       "statement": "A shallow exclusion token contains no ASCII space, controls, or DEL. Non-ASCII bytes are preserved.",
@@ -2545,7 +2562,8 @@
       "notes": "Anneal checks all 256 inputs and the Rust mutation gate rejects a changed boundary.",
       "anneal_roots": [
         "transport::shallow_revision_byte"
-      ]
+      ],
+      "lean_theorem": "RgitSpec.AnnealBytes.transport_shallow_revision_exact"
     },
     "REQ-TRANSPORT-038": {
       "statement": "Relative, timestamp, and exclusion cuts preserve local C Git shallow history and boundary records across object and ref formats.",
@@ -5518,7 +5536,7 @@
       "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::stopped_merge_controls"
     },
     "REQ-MERGE-750": {
-      "statement": "Applying and reversing a rename with edits produces Git’s stdin reports and stage-zero entries.",
+      "statement": "Applying and reversing a rename with edits produces Git\u2019s stdin reports and stage-zero entries.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/apply_merge_rebase_stash_p3_matrix.rs::rename_reports_stdin_and_reverse_index",
@@ -7607,7 +7625,8 @@
         "reftable::varint_continues",
         "reftable::varint_digit"
       ],
-      "notes": "Only the per-byte decomposition is selected. The variable-length decoder remains outside the unit."
+      "notes": "Only the per-byte decomposition is selected. The variable-length decoder remains outside the unit.",
+      "lean_theorem": "RgitSpec.AnnealBytes.reftable_varint_byte_split"
     },
     "REQ-ANNEAL-700": {
       "statement": "For every u64 shift and raw word, return the low seven bits times two to the shift if the shift is below 64 and the product fits in u64. Otherwise return all ones.",
@@ -7617,7 +7636,8 @@
         "pack::checked_size_digit"
       ],
       "rust_symbol": "crates/rgit-kernel/src/pack.rs::checked_size_digit",
-      "notes": "Linux CI must inspect the v3 receipt and reject all three mutations of this root. Adapter oracle size_shifts_never_wrap_or_discard_bits is tracked by REQ-ANNEAL-702."
+      "notes": "Linux CI must inspect the v3 receipt and reject all three mutations of this root. Adapter oracle size_shifts_never_wrap_or_discard_bits is tracked by REQ-ANNEAL-702.",
+      "lean_theorem": "RgitSpec.AnnealBytes.pack_size_digit_exact"
     },
     "REQ-ANNEAL-701": {
       "statement": "For every u64 prefix and raw word, return 128 times the incremented prefix plus the low seven bits if the mathematical sum fits in u64, or zero on overflow.",
@@ -7627,7 +7647,8 @@
         "pack::checked_offset_digit"
       ],
       "rust_symbol": "crates/rgit-kernel/src/pack.rs::checked_offset_digit",
-      "notes": "Linux CI must inspect the v3 receipt and reject all three mutations of this root. Adapter oracle offset_digits_match_wide_arithmetic is tracked by REQ-ANNEAL-703."
+      "notes": "Linux CI must inspect the v3 receipt and reject all three mutations of this root. Adapter oracle offset_digits_match_wide_arithmetic is tracked by REQ-ANNEAL-703.",
+      "lean_theorem": "RgitSpec.AnnealBytes.pack_offset_digit_exact"
     },
     "REQ-ANNEAL-702": {
       "statement": "Appending a pack size byte preserves prior bits and rejects shifts or contributions outside the 64-bit accumulator.",
@@ -7655,7 +7676,8 @@
         "pktline::checked_length"
       ],
       "rust_symbol": "crates/rgit-kernel/src/pktline.rs::checked_length",
-      "notes": "The existing hex_digit root handles ASCII. REQ-ANNEAL-712 through 714 cover the typed composition. Linux CI checks the v3 receipt and three mutations."
+      "notes": "The existing hex_digit root handles ASCII. REQ-ANNEAL-712 through 714 cover the typed composition. Linux CI checks the v3 receipt and three mutations.",
+      "lean_theorem": "RgitSpec.AnnealBytes.pktline_checked_length_exact"
     },
     "REQ-ANNEAL-711": {
       "statement": "For every available byte count and restart count in u64, return two plus three times the count if the count fits a nonzero u16 and at least one byte remains. Otherwise return zero.",
@@ -7665,7 +7687,8 @@
         "reftable::checked_restart_bytes"
       ],
       "rust_symbol": "crates/rgit-kernel/src/reftable.rs::checked_restart_bytes",
-      "notes": "The caller removes the file and block headers before sizing the trailer. REQ-ANNEAL-715 through 717 cover arithmetic and block decoding. Linux CI checks the v3 receipt and four mutations."
+      "notes": "The caller removes the file and block headers before sizing the trailer. REQ-ANNEAL-715 through 717 cover arithmetic and block decoding. Linux CI checks the v3 receipt and four mutations.",
+      "lean_theorem": "RgitSpec.AnnealBytes.reftable_restart_bytes_exact"
     },
     "REQ-ANNEAL-712": {
       "statement": "Both uppercase and lowercase hexadecimal encodings of every 16-bit length decode to the required frame class and payload size or InvalidLength.",
@@ -7711,7 +7734,8 @@
         "index::checked_entry_span"
       ],
       "rust_symbol": "crates/rgit-kernel/src/index.rs::checked_entry_span",
-      "notes": "REQ-ANNEAL-722 and 723 cover native width conversion and v2/v3 framing. Linux CI checks the v3 receipt and four mutations."
+      "notes": "REQ-ANNEAL-722 and 723 cover native width conversion and v2/v3 framing. Linux CI checks the v3 receipt and four mutations.",
+      "lean_theorem": "RgitSpec.AnnealBytes.index_entry_span_exact"
     },
     "REQ-ANNEAL-721": {
       "statement": "For any u64 digit and accumulator, return 128 times their mathematical sum plus 128 if the digit is below 128 and the result fits u64. Otherwise return zero.",
@@ -7721,7 +7745,8 @@
         "reftable::checked_continuation"
       ],
       "rust_symbol": "crates/rgit-kernel/src/reftable.rs::checked_continuation",
-      "notes": "REQ-ANNEAL-724 through 726 cover arithmetic, decoding and error precedence. Linux CI checks the v3 receipt and four mutations."
+      "notes": "REQ-ANNEAL-724 through 726 cover arithmetic, decoding and error precedence. Linux CI checks the v3 receipt and four mutations.",
+      "lean_theorem": "RgitSpec.AnnealBytes.reftable_continuation_exact"
     },
     "REQ-ANNEAL-722": {
       "statement": "Index spans match u128 alignment after a mandatory terminator at every residue and near overflow. An unrepresentable native span returns Overflow.",
@@ -7761,7 +7786,8 @@
         "commit_graph::checked_chunk_span"
       ],
       "rust_symbol": "crates/rgit-kernel/src/commit_graph.rs::checked_chunk_span",
-      "notes": "REQ-ANNEAL-732 and 733 cover arithmetic and table decoding. Linux CI checks the v3 receipt and five mutations."
+      "notes": "REQ-ANNEAL-732 and 733 cover arithmetic and table decoding. Linux CI checks the v3 receipt and five mutations.",
+      "lean_theorem": "RgitSpec.AnnealBytes.commit_graph_chunk_span_exact"
     },
     "REQ-ANNEAL-731": {
       "statement": "For any u64 maximum parent date and commit time, return the least u64 at least as large as the time and strictly greater than the parent date, or zero if none exists.",
@@ -7771,7 +7797,8 @@
         "commit_graph::checked_corrected_date"
       ],
       "rust_symbol": "crates/rgit-kernel/src/commit_graph.rs::checked_corrected_date",
-      "notes": "REQ-ANNEAL-734 covers the date recurrence and typed overflow. Linux CI checks the v3 receipt and three mutations."
+      "notes": "REQ-ANNEAL-734 covers the date recurrence and typed overflow. Linux CI checks the v3 receipt and three mutations.",
+      "lean_theorem": "RgitSpec.AnnealBytes.commit_graph_corrected_date_exact"
     },
     "REQ-ANNEAL-732": {
       "statement": "Chunk widths agree with checked subtraction across cursor, ordering and body boundaries including the largest word.",
@@ -7799,7 +7826,8 @@
         "oid::checked_decimal_step"
       ],
       "rust_symbol": "crates/rgit-kernel/src/oid.rs::checked_decimal_step",
-      "notes": "REQ-ANNEAL-742 and 743 cover the arithmetic and parser, including valid zero. Linux CI checks the v3 receipt and four mutations."
+      "notes": "REQ-ANNEAL-742 and 743 cover the arithmetic and parser, including valid zero. Linux CI checks the v3 receipt and four mutations.",
+      "lean_theorem": "RgitSpec.AnnealBytes.oid_decimal_step_exact"
     },
     "REQ-ANNEAL-741": {
       "statement": "For all u64 fixed-field and name lengths, return their sum plus one space and one NUL if representable in u64, or zero otherwise.",
@@ -7809,7 +7837,8 @@
         "tree::checked_entry_len"
       ],
       "rust_symbol": "crates/rgit-kernel/src/tree.rs::checked_entry_len",
-      "notes": "REQ-ANNEAL-744 checks the arithmetic and both hash widths. Linux CI checks the v3 receipt and four mutations."
+      "notes": "REQ-ANNEAL-744 checks the arithmetic and both hash widths. Linux CI checks the v3 receipt and four mutations.",
+      "lean_theorem": "RgitSpec.AnnealBytes.tree_entry_len_exact"
     },
     "REQ-ANNEAL-742": {
       "statement": "Decimal size accumulation matches wide arithmetic at the last prefix for every digit and rejects nondecimal inputs.",
@@ -7837,7 +7866,8 @@
         "pack::checked_delta_base"
       ],
       "rust_symbol": "crates/rgit-kernel/src/pack.rs::checked_delta_base",
-      "notes": "The public adapter translates zero to InvalidPackOffset. The selected scalar routine owns all bounds and arithmetic."
+      "notes": "The public adapter translates zero to InvalidPackOffset. The selected scalar routine owns all bounds and arithmetic.",
+      "lean_theorem": "RgitSpec.AnnealBytes.pack_delta_base_exact"
     },
     "REQ-PATH-673": {
       "statement": "Component validation agrees with the Lean model for every interior and final byte in representative names and an alias corpus.",
@@ -10228,6 +10258,24 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/core_fsync_cli_parity.rs::cli_core_fsync_precedence_and_fail_closed_recovery"
+    },
+    "REQ-WRITE-909": {
+      "statement": "Every effect sequence emitted by the write planner model refines a valid WriteLifecycle run ending synced with all acquired locks published or released.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.WriteLifecycle.Plan.plan_refines_lifecycle"
+    },
+    "REQ-WRITE-919": {
+      "statement": "The write planner refuses unsupported writes before emitting effects and brackets HEAD lock acquisition and release iff a named ref requires logging or HEAD-target matching.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.WriteLifecycle.Plan.plan_head_lock_contract"
+    },
+    "REQ-WRITE-920": {
+      "statement": "Rust write_plan::plan matches the executable Lean WriteLifecycle.Plan model across all publication kinds, expected states, reflog and HEAD-match flags, object-action lists, and hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/model_bridge.rs::write_plan_matches_lean_model"
     }
   }
 }
