@@ -79,6 +79,7 @@ used to walk all history for them. The file is closed under parents. An
 indexed commit therefore never leads back to an unindexed one. Merge-base
 reads the unindexed commits from their objects, paints them children first,
 and hands the colors of their indexed parents to the generation-ordered walk.
-Any base found among them is final. More than 65,536 unindexed commits, and
+Any base found among them is final. Both phases count commits and parent
+links against the same caller limits. More than 65,536 unindexed commits, and
 every case that already declined the graph, still take the full walk.
 `merge_base_unindexed` compares random histories with C Git.

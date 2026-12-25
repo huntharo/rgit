@@ -299,10 +299,31 @@ impl<'a> Racy<'a> {
         }
         // Both clocks have subsecond precision and the file is strictly
         // older: any edit after the index was written has a later mtime.
-        if live == *stat && stat.mtime.nsecs != 0 && index.1 != 0 && meta.mtime < index {
+        if live == *stat
+            && stat.mtime.nsecs != 0
+            && index.1 != 0
+            && meta.mtime < index
+            && self.stat_is_evidence(path, &meta)
+        {
             return Ok(true);
         }
         self.holds(path, id, &meta)
+    }
+
+    /// ADR-0010: a live writable mapping on APFS changes bytes but no stat
+    /// field, and withholds the write generation. Without one, compare content.
+    fn stat_is_evidence(&self, path: &[u8], meta: &Meta) -> bool {
+        #[cfg(target_os = "macos")]
+        if matches!(meta.kind, Kind::File { .. }) {
+            return self.worktree.is_some_and(|(wt, _)| {
+                wt.open_read(path).is_ok_and(|(file, opened)| {
+                    opened == *meta
+                        && crate::status::apfs::BeforeRead::sample(&file, opened).is_some()
+                })
+            });
+        }
+        let _ = (path, meta);
+        true
     }
 
     /// Whether the file seen as `meta` has the content of blob `id`.

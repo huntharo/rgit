@@ -288,3 +288,54 @@ fn carried_rows_are_refreshed() -> Result {
     }
     Ok(())
 }
+
+/// ADR-0010: a write through a live shared mapping on APFS changes no stat
+/// field. A racy row that matches its file exactly is still not proven.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_live_mapping_never_makes_a_racy_row_look_clean() -> Result {
+    const SCRIPT: &str = r#"
+import mmap, os, subprocess, sys
+rgit, root = sys.argv[1:]
+os.chdir(root)
+second = 1_600_000_000
+def git(*args):
+    return subprocess.run(["git", "--no-optional-locks", *args], check=True, capture_output=True).stdout
+with open("mapped", "r+b") as file, mmap.mmap(file.fileno(), 0) as view:
+    # Dirty the page first: only later stores leave every timestamp alone.
+    view[:3] = b"old"
+    view.flush()
+    os.utime("mapped", ns=(second * 10**9 + 10**8,) * 2)
+    subprocess.run(["git", "update-index", "--refresh"], check=True)
+    os.utime(".git/index", ns=(second * 10**9 + 5 * 10**8,) * 2)
+    before = os.stat("mapped")
+    view[:3] = b"new"
+    after = os.stat("mapped")
+    if (before.st_mtime_ns, before.st_ctime_ns) != (after.st_mtime_ns, after.st_ctime_ns):
+        print("SKIP: the store updated the timestamps")
+        sys.exit()
+    open("other", "w").write("other\n")
+    subprocess.run([rgit, "add", "other"], check=True)
+    assert git("diff-files", "--name-only") == b"mapped\n", git("ls-files", "--debug")
+"#;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git(root, &["init", "-qb", "main"])?;
+    fs::write(root.join("mapped"), "old content\n")?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "base"])?;
+    let mut command = std::process::Command::new("python3");
+    for (key, value) in git_command(root).get_envs() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    let output = command
+        .args(["-c", SCRIPT, env!("CARGO_BIN_EXE_rgit")])
+        .arg(root)
+        .output()?;
+    eprint!("{}", String::from_utf8_lossy(&output.stdout));
+    assert!(output.status.success(), "{output:?}");
+    Ok(())
+}

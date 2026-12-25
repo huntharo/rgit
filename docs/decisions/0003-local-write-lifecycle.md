@@ -682,7 +682,9 @@ As in C Git, an edit that keeps the size and falls within the same timestamp
 tick as the installation cannot be told apart by stat data. Rows carried from
 an older index that share its second keep their stat data only if the file
 still matches it exactly and is older than the index, or its content matches.
-Any other such row has its size cleared to force a comparison.
+Any other such row has its size cleared to force a comparison. On macOS an
+exact match also needs a write generation, because a live mapping can change
+bytes without changing stat data (ADR-0010).
 
 Checkout and merge also refresh the rows they carry over, before they take
 the index lock. A row whose stat data is missing or out of date gets its

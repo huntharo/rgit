@@ -55,7 +55,30 @@ struct Paint {
 const BOTH: u8 = 3;
 const COVERED: u8 = 4;
 
+/// Count `more` retained items against a caller's budget.
+fn charge(
+    used: &mut usize,
+    more: usize,
+    resource: &'static str,
+    limit: usize,
+) -> Result<(), Error> {
+    *used = used.saturating_add(more);
+    if *used > limit {
+        return Err(Error::GraphLimit { resource, limit });
+    }
+    Ok(())
+}
+
 impl Paint {
+    fn charge_links(&mut self, more: usize, limits: GraphLimits) -> Result<(), Error> {
+        charge(
+            &mut self.links,
+            more,
+            "parent links",
+            limits.max_parent_links,
+        )
+    }
+
     fn mark(
         &mut self,
         graph: &WalkGraph,
@@ -70,13 +93,7 @@ impl Paint {
         let flags =
             &mut self.slabs[slab].get_or_insert_with(|| Box::new([0; 1024]))[pos as usize % 1024];
         if *flags == 0 {
-            self.rows += 1;
-            if self.rows > limits.max_commits {
-                return Err(Error::GraphLimit {
-                    resource: "commits",
-                    limit: limits.max_commits,
-                });
-            }
+            charge(&mut self.rows, 1, "commits", limits.max_commits)?;
             self.pending
                 .push((graph.generation(pos), graph.time(pos), pos));
             self.live += 1;
@@ -121,13 +138,7 @@ impl Paint {
                 break;
             }
             let parents = graph.parents(pos);
-            self.links = self.links.saturating_add(parents.len());
-            if self.links > limits.max_parent_links {
-                return Err(Error::GraphLimit {
-                    resource: "parent links",
-                    limit: limits.max_parent_links,
-                });
-            }
+            self.charge_links(parents.len(), limits)?;
             if !validate(pos, &parents)? {
                 return Ok(None);
             }
@@ -166,7 +177,10 @@ impl Repository {
         // An internally consistent cache can still disagree with the ODB.
         // Verify only edges contributing to the answer, including for merge.
         let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
-        let Some((mut found, seeds)) = self.paint_unindexed(&graph, roots, limits, &mut objects)?
+        // Both phases draw on the same budgets.
+        let mut paint = Paint::default();
+        let Some((mut found, seeds)) =
+            self.paint_unindexed(&graph, roots, limits, &mut paint, &mut objects)?
         else {
             return Ok(None);
         };
@@ -177,7 +191,6 @@ impl Repository {
         {
             return Ok(None);
         }
-        let mut paint = Paint::default();
         let Some(bases) = paint.bases(&graph, &seeds, limits, |pos, parents| {
             let (kind, data) = objects.read(graph.id(pos).into())?;
             Ok(kind == ObjectKind::Commit
@@ -224,6 +237,7 @@ impl Repository {
         graph: &WalkGraph,
         roots: &[ObjectId],
         limits: GraphLimits,
+        paint: &mut Paint,
         objects: &mut crate::inspection::InspectionObjects,
     ) -> Result<Option<(Vec<ObjectId>, Vec<(u32, u8)>)>, Error> {
         const LIMIT: usize = 1 << 16;
@@ -247,14 +261,16 @@ impl Repository {
                 node.flags |= color;
                 continue;
             }
-            if nodes.len() == LIMIT.min(limits.max_commits) {
+            if nodes.len() == LIMIT {
                 return Ok(None);
             }
+            charge(&mut paint.rows, 1, "commits", limits.max_commits)?;
             let (kind, data) = objects.read(id)?;
             if kind != ObjectKind::Commit {
                 return Ok(None);
             }
             let parents = commit_parents(&data, self.object_hash())?;
+            paint.charge_links(parents.len(), limits)?;
             pending.extend(
                 parents
                     .iter()

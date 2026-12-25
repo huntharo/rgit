@@ -110,3 +110,55 @@ fn merge_bases_match_git_when_the_graph_file_is_behind() -> Result {
     }
     Ok(())
 }
+
+/// Commits and links outside the graph file count against the same caller
+/// budgets as the indexed ones.
+#[test]
+fn unindexed_commits_share_the_graph_budgets() -> Result {
+    use rgit_core::{BStr, Error, GraphLimits, Repository};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git(root, &["init", "-qb", "main"])?;
+    let commit = |message| git(root, &["commit", "--allow-empty", "-qm", message]);
+    commit("base")?;
+    git(root, &["commit-graph", "write", "--reachable"])?;
+    git(root, &["checkout", "-qb", "side"])?;
+    commit("side")?;
+    git(root, &["checkout", "-q", "main"])?;
+    commit("main")?;
+    let repo = Repository::discover(root)?;
+    let bases = |left: &str, right: &str, max_commits, max_parent_links| {
+        let limits = GraphLimits {
+            max_commits,
+            max_parent_links,
+        };
+        repo.merge_bases(BStr::new(left), BStr::new(right), limits)
+    };
+    let expected = text(&git(root, &["rev-parse", "main~1"])?.stdout);
+    // Two unindexed tips with one link each, and their indexed parent.
+    let found = bases("main", "side", 3, 2)?;
+    assert_eq!(
+        found.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        [expected]
+    );
+    for (commits, links, limited) in [(2, 2, "commits"), (3, 1, "parent links")] {
+        assert!(
+            matches!(
+                bases("main", "side", commits, links),
+                Err(Error::GraphLimit { resource, .. }) if resource == limited
+            ),
+            "{commits} commits, {links} links"
+        );
+    }
+    // The answer is the other tip itself, so no indexed link is followed.
+    assert_eq!(bases("main", "main~1", 2, 1)?.len(), 1);
+    assert!(matches!(
+        bases("main", "main~1", 2, 0),
+        Err(Error::GraphLimit { .. })
+    ));
+    Ok(())
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).trim().to_owned()
+}
