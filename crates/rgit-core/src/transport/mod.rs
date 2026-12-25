@@ -742,7 +742,7 @@ fn approve_all_with(
                 }
                 executable = Some(entries[index].value.clone().unwrap_or_default());
             }
-            if executable.is_some() && !ssh::is_ssh(endpoint) {
+            if executable.is_some() && class != Some(policy::Scheme::Ssh) {
                 if allow_default_local_upload_pack
                     && service == SshService::Upload
                     && executable

@@ -27,6 +27,18 @@ fn path_str(path: &Path) -> Result<&str> {
         .ok_or_else(|| "non-UTF-8 test fixture path".into())
 }
 
+fn file_url(path: &Path) -> Result<String> {
+    let raw = path_str(path)?.replace('\\', "/");
+    let raw = raw.strip_prefix("//?/").unwrap_or(&raw);
+    let normalized = if raw.starts_with('/') {
+        raw.to_owned()
+    } else {
+        format!("/{raw}")
+    };
+    let encoded = normalized.replace(' ', "%20");
+    Ok(format!("file://{encoded}"))
+}
+
 fn init_repo(root: &Path, hash: &str, backend: &str, bare: bool) -> Result<bool> {
     fs::create_dir_all(root)?;
     let mut cmd = git_command(root);
@@ -788,7 +800,7 @@ fn fetch_pack_differential_interop_and_flags() -> Result {
         // 4. --filter=blob:none and --negotiation-tip and file:// URL.
         let dst_filt = case_dir.join("dst-filter");
         assert!(init_repo(&dst_filt, hash, backend, false)?);
-        let file_url = format!("file://{}", path_str(&src)?);
+        let file_url = file_url(&src)?;
         let out = rgit_subprocess(
             &dst_filt,
             &[
@@ -917,11 +929,15 @@ fn fetch_pack_differential_interop_and_flags() -> Result {
     let bad_src = root.join("fsck-bad-src");
     assert!(init_repo(&bad_src, "sha1", "files", false)?);
     // Write a literally malformed commit (missing author email brackets) via black-box git hash-object.
-    let tree = String::from_utf8(
-        git(&bad_src, &["hash-object", "-t", "tree", "-w", "/dev/null"])?.stdout,
-    )?
-    .trim()
-    .to_owned();
+    let mut tree_ho = git_command(&bad_src)
+        .args(["hash-object", "-t", "tree", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    drop(tree_ho.stdin.take());
+    let tree = String::from_utf8(tree_ho.wait_with_output()?.stdout)?
+        .trim()
+        .to_owned();
     let bad_commit_payload = format!(
         "tree {tree}\nauthor Bad Author 1700000000 +0000\ncommitter Bad Author 1700000000 +0000\n\nbad\n"
     );
