@@ -4231,8 +4231,13 @@ three suites. They do not run the upstream scripts.
 
 Protocol v2 upload-pack advertises `ref-in-want` when
 `uploadpack.allowRefInWant` is true. It resolves wanted names together from
-the fetch snapshot. The client refuses changed mappings between discovery
-and fetch so the original update plan cannot publish stale refs.
+the visible fetch snapshot (applying `transfer.hideRefs` and
+`uploadpack.hideRefs` rules in configuration order, including `!` negations,
+and validating refnames fail-closed), rejects unknown, hidden, duplicate or
+disabled `want-ref` lines before any `wanted-refs` or `packfile` section, and
+emits sorted `wanted-refs` before `packfile`. The client refuses changed
+mappings between discovery and fetch so the original update plan cannot
+publish stale refs.
 
 `uploadpack.advertisePromisorRemote` (or `promisor.advertise`) opts into
 advertising configured promisor names and URLs. Optional
@@ -4536,10 +4541,18 @@ These behaviors were found or confirmed by the clean-room audit in
   `gitmodulesSymlink` and `gitmodulesBlob`. An unparsable blob is the warning
   `gitmodulesParse`. NTFS and HFS spellings of `.gitmodules` other than ASCII
   case variants are not recognized.
-- **Incoming object checks.** rgit does not check fetched objects, so `fetch`,
-  `pull` and `clone` refuse an enabled `fetch.fsckObjects` (or, when that is
-  unset, `transfer.fsckObjects`) before any write. `receive-pack` and local
-  push already refuse `receive.*` and `transfer.*` configuration.
+- **Incoming object checks.** When `fetch.fsckObjects` (or, when unset,
+  `transfer.fsckObjects`) is enabled, `fetch`, `pull` and `clone` run strict
+  incoming object validation inside quarantine before any pack, index, ref or
+  `FETCH_HEAD` entry is published: malformed commit/tag headers and identities,
+  zero-padded or bad tree filemodes, unsorted or duplicate tree entries,
+  disallowed tree paths (`.git`, `.`, `..`, empty, `/`), and `.gitmodules`
+  symlink, non-blob, name, path, URL, update and parse findings are checked in
+  the existing quarantine pass without re-hashing objects. `fetch.fsck.<msg-id>`
+  (`ignore`, `warn`, `error`) overrides per-message severity without falling
+  back to `fsck.<msg-id>`, matching C Git; non-empty `fetch.fsck.skipList` is
+  refused explicitly. `receive-pack` and local push still refuse unsupported
+  `receive.*` and `transfer.*` configuration.
 - **`merge --abort`, `cherry-pick --abort` and `revert --abort`** keep unstaged
   edits to paths whose index entry already matches the restored tree, as
   `git reset --merge` does. An unstaged edit to a path the operation changed
@@ -4565,11 +4578,15 @@ These behaviors were found or confirmed by the clean-room audit in
   `--anonymize` and `--signed-commits` are refused.
 - **merge-base `--all`** lists the bases by object ID; Git lists them newest
   first.
-- **Protocol v2 server.** `upload-pack` never advertises `ref-in-want` or
-  `promisor-remote`, so it never exposes promisor metadata, and refuses
-  `want-ref`. Malformed packet lengths, unknown commands, arguments without a
-  delimiter, unknown arguments, a client response-end packet and unknown
-  wants fail before any response.
+- **Protocol v2 server.** `upload-pack` advertises `ref-in-want` when
+  `uploadpack.allowRefInWant` is true, resolves `want-ref` against visible refs
+  (honoring `transfer.hideRefs` and `uploadpack.hideRefs` with `!` negation and
+  fail-closed refname validation), emits sorted `wanted-refs` before `packfile`,
+  and rejects disabled, unknown, hidden or duplicate `want-ref` lines before
+  any response section. `uploadpack.advertisePromisorRemote` /
+  `promisor.advertise` remain opt-in. Malformed packet lengths, unknown
+  commands, arguments without a delimiter, unknown arguments, a client
+  response-end packet and unknown wants fail before any response.
 - **Octopus merge replay, history edits, stash conflict commits, and combined patch IDs (PWR-779).**
   - `rebase --rebase-merges` supports multi-parent octopus merge instructions
     (`merge -C/-c <commit> <label1> <label2> ...`), sequentially merging all

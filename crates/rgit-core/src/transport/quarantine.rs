@@ -2,19 +2,26 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read, Write},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use rgit_kernel::{
+    KernelError,
     oid::{HashKind, ObjectKind, Oid},
-    tree::TreeMode,
+    refname::validate_refname,
+    tree::{ModeAudit, TreeMode},
 };
 
 use crate::{
     ObjectId, Repository,
     fsx::{Anchor, FileId},
     graph::commit_parents,
-    inspection::decode_tree,
+    inspection::{decode_tree, decode_tree_entries},
     store::{
+        config::Config,
         odb::{Object, ObjectDatabase, ReadSession},
         pack::transfer::{IndexedPack, index_pack},
     },
@@ -127,6 +134,16 @@ impl<'a> Quarantine<'a> {
         validation: Validation<'_, 'r>,
         cancel: &Cancellation,
     ) -> Result<(Oid, Vec<&'r RemoteRef>), Error> {
+        self.validate_with_fsck(hash, validation, cancel, None)
+    }
+
+    pub(super) fn validate_with_fsck<'r>(
+        &self,
+        hash: HashKind,
+        validation: Validation<'_, 'r>,
+        cancel: &Cancellation,
+        fsck: Option<&IncomingFsck>,
+    ) -> Result<(Oid, Vec<&'r RemoteRef>), Error> {
         let dir = self.anchor()?;
         let bases = validation
             .destination
@@ -139,7 +156,7 @@ impl<'a> Quarantine<'a> {
                 Ok(())
             }
         })?;
-        self.validate_indexed(hash, pack.index, validation, cancel, false)?
+        self.validate_indexed_with_fsck(hash, pack.index, validation, cancel, false, fsck)?
             .ok_or(Error::Protocol("received pack was not staged"))
     }
 
@@ -151,16 +168,32 @@ impl<'a> Quarantine<'a> {
         cancel: &Cancellation,
         only_wants: bool,
     ) -> Result<Option<(Oid, Vec<&'r RemoteRef>)>, Error> {
+        self.validate_indexed_with_fsck(hash, index, validation, cancel, only_wants, None)
+    }
+
+    pub(super) fn validate_indexed_with_fsck<'r>(
+        &self,
+        hash: HashKind,
+        index: Vec<u8>,
+        validation: Validation<'_, 'r>,
+        cancel: &Cancellation,
+        only_wants: bool,
+        fsck: Option<&IncomingFsck>,
+    ) -> Result<Option<(Oid, Vec<&'r RemoteRef>)>, Error> {
         let anchor = self.directory.anchor()?;
         let mut followed = Vec::new();
         let boundaries = validation.boundaries;
-        let (pack, graph) = validate_with_links(
+        let lenient_trees = fsck.is_some_and(IncomingFsck::allows_zero_padded_filemode);
+        let gitmodules = Mutex::new(BTreeSet::new());
+        let fsck_count = AtomicUsize::new(0);
+        let (mut pack, graph) = validate_with_links_inner(
             hash,
             &validation,
             &mut followed,
             cancel,
+            lenient_trees,
             |visit| {
-                let graph = std::sync::Mutex::new(visit);
+                let graph = Mutex::new(visit);
                 ReadSession::<&ObjectDatabase>::inspect_indexed_pack(
                     &anchor,
                     hash,
@@ -177,20 +210,48 @@ impl<'a> Quarantine<'a> {
                         };
                         if object.data.len() > 1024 * 1024 {
                             let mut visit = lock()?;
-                            visit(
+                            let edges = extract_links_with_fsck(
+                                hash,
                                 oid,
-                                object.kind,
-                                scoped_links(hash, oid, object, boundaries)?,
-                            )
+                                object,
+                                boundaries,
+                                fsck,
+                                &gitmodules,
+                                &fsck_count,
+                            )?;
+                            visit(oid, object.kind, edges)
                         } else {
-                            let links = scoped_links(hash, oid, object, boundaries)?;
-                            lock()?(oid, object.kind, links)
+                            let edges = extract_links_with_fsck(
+                                hash,
+                                oid,
+                                object,
+                                boundaries,
+                                fsck,
+                                &gitmodules,
+                                &fsck_count,
+                            )?;
+                            lock()?(oid, object.kind, edges)
                         }
                     },
                 )
             },
             |pack, id| Ok(pack.read(id)?),
         )?;
+        if let Some(fsck) = fsck {
+            let checked = fsck_count.load(Ordering::Relaxed);
+            let gm_ids = gitmodules
+                .into_inner()
+                .map_err(|_| Error::Protocol("gitmodules collector poisoned"))?;
+            let gm_count = gm_ids.len();
+            bump(|counters| {
+                counters.fsck_objects += checked;
+                counters.fsck_gitmodules += gm_count;
+            });
+            validate_gitmodules_blobs(fsck, &gm_ids, &graph, &validation, cancel, |id| {
+                Ok(pack.read(id)?)
+            })?;
+            failpoint("transport.fsck-before-stage")?;
+        }
         // In a finite acyclic graph every node descends from a source.
         // A copied pack is exactly the requested closure iff each source
         // is wanted and no omitted object is needed.
@@ -492,6 +553,10 @@ pub struct ValidationCounters {
     pub existing_blob_checks: usize,
     /// Rows in the connectivity table, the validation's dominant allocation.
     pub rows: usize,
+    /// Incoming pack objects inspected by `fetch.fsckObjects` / `transfer.fsckObjects`.
+    pub fsck_objects: usize,
+    /// Incoming `.gitmodules` blobs validated by `fetch.fsckObjects` / `transfer.fsckObjects`.
+    pub fsck_gitmodules: usize,
 }
 
 std::thread_local! {
@@ -502,6 +567,8 @@ std::thread_local! {
             existing_reads: 0,
             existing_blob_checks: 0,
             rows: 0,
+            fsck_objects: 0,
+            fsck_gitmodules: 0,
         }) };
 }
 
@@ -703,6 +770,20 @@ pub(super) fn validate_with_links<'r, T>(
     read_pack: impl FnOnce(
         &mut (dyn FnMut(Oid, ObjectKind, Edges) -> Result<(), Error> + Send),
     ) -> Result<T, Error>,
+    reload: impl FnMut(&mut T, Oid) -> Result<Object, Error>,
+) -> Result<(T, Connectivity), Error> {
+    validate_with_links_inner(hash, validation, followed, cancel, false, read_pack, reload)
+}
+
+fn validate_with_links_inner<'r, T>(
+    hash: HashKind,
+    validation: &Validation<'_, 'r>,
+    followed: &mut Vec<&'r RemoteRef>,
+    cancel: &Cancellation,
+    lenient_trees: bool,
+    read_pack: impl FnOnce(
+        &mut (dyn FnMut(Oid, ObjectKind, Edges) -> Result<(), Error> + Send),
+    ) -> Result<T, Error>,
     mut reload: impl FnMut(&mut T, Oid) -> Result<Object, Error>,
 ) -> Result<(T, Connectivity), Error> {
     let mut graph = Connectivity::default();
@@ -724,9 +805,15 @@ pub(super) fn validate_with_links<'r, T>(
     for node in &mut graph.rows {
         node.received = node.present;
     }
-    let graph = validate_graph(hash, validation, followed, cancel, Some(graph), |id| {
-        reload(&mut result, id)
-    })?;
+    let graph = validate_graph(
+        hash,
+        validation,
+        followed,
+        cancel,
+        Some(graph),
+        lenient_trees,
+        |id| reload(&mut result, id),
+    )?;
     if let (Some(ancestry), Some(parents)) = (validation.ancestry, parents) {
         ancestry.borrow_mut().extend(parents);
     }
@@ -740,9 +827,15 @@ pub(super) fn destination_complete(
     validation: &Validation<'_, '_>,
     cancel: &Cancellation,
 ) -> Result<bool, Error> {
-    match validate_graph(hash, validation, &mut Vec::new(), cancel, None, |_| {
-        Err(Error::Protocol("unexpected received object"))
-    }) {
+    match validate_graph(
+        hash,
+        validation,
+        &mut Vec::new(),
+        cancel,
+        None,
+        false,
+        |_| Err(Error::Protocol("unexpected received object")),
+    ) {
         Ok(_) => Ok(true),
         Err(Error::Store(e)) if matches!(*e, crate::store::Error::MissingObject(_)) => Ok(false),
         Err(e) => Err(e),
@@ -1151,6 +1244,7 @@ fn validate_graph<'r>(
     followed: &mut Vec<&'r RemoteRef>,
     cancel: &Cancellation,
     pack: Option<Connectivity>,
+    lenient_trees: bool,
     mut reload: impl FnMut(Oid) -> Result<Object, Error>,
 ) -> Result<Connectivity, Error> {
     // Even an empty received pack must satisfy the negotiated closure.
@@ -1193,6 +1287,7 @@ fn validate_graph<'r>(
     }
     if let (Some(tips), Some(existing)) = (validation.common_tips, &mut existing)
         && validation.filter.is_none()
+        && !lenient_trees
     {
         accept_published(
             hash,
@@ -1391,9 +1486,814 @@ fn validate_graph<'r>(
                 .reader
                 .read(node.id)?
         };
-        scoped_links(hash, node.id, &object, validation.boundaries)
+        if lenient_trees && object.kind == ObjectKind::Tree {
+            let mut audit = ModeAudit::default();
+            Ok(decode_tree_entries(&object.data, hash, Some(&mut audit))?
+                .into_iter()
+                .filter_map(|entry| {
+                    let kind = match entry.mode {
+                        TreeMode::Tree => ObjectKind::Tree,
+                        TreeMode::Gitlink => return None,
+                        TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
+                            ObjectKind::Blob
+                        }
+                    };
+                    Some((entry.oid, kind))
+                })
+                .collect())
+        } else {
+            scoped_links(hash, node.id, &object, validation.boundaries)
+        }
     })?;
     Ok(graph)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FsckSeverity {
+    Ignore,
+    Warn,
+    Error,
+}
+
+/// Incoming object validation policy resolved from `fetch.fsckObjects`,
+/// `transfer.fsckObjects`, and `fetch.fsck.<msg-id>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct IncomingFsck {
+    overrides: BTreeMap<Vec<u8>, FsckSeverity>,
+}
+
+impl IncomingFsck {
+    /// Resolve incoming object checks using Git's precedence:
+    /// `fetch.fsckObjects` overrides `transfer.fsckObjects`, and
+    /// `fetch.fsck.<msg-id>` overrides per-message severity (without falling
+    /// back to `fsck.<msg-id>`).
+    pub(super) fn resolve<'a>(
+        entries: impl Iterator<Item = &'a crate::store::config::Entry>,
+    ) -> Result<Option<Self>, Error> {
+        let mut fetch_enabled = None;
+        let mut transfer_enabled = None;
+        let mut skip_list = None;
+        let mut raw_overrides = Vec::new();
+        for entry in entries {
+            if entry.section.as_ref() == b"fetch" && entry.subsection.is_none() {
+                if entry.name == b"fsckobjects" {
+                    fetch_enabled = Some(crate::store::config::boolean(entry)?);
+                }
+            } else if entry.section.as_ref() == b"transfer" && entry.subsection.is_none() {
+                if entry.name == b"fsckobjects" {
+                    transfer_enabled = Some(crate::store::config::boolean(entry)?);
+                }
+            } else if entry.section.as_ref() == b"fetch"
+                && entry.subsection.as_deref() == Some(b"fsck")
+            {
+                if entry.name == b"skiplist" {
+                    skip_list = entry.value.as_deref().map(<[u8]>::to_vec);
+                } else {
+                    raw_overrides.push((entry.name.to_ascii_lowercase(), entry.value.clone()));
+                }
+            }
+        }
+        if fetch_enabled.or(transfer_enabled) != Some(true) {
+            return Ok(None);
+        }
+        if skip_list.as_deref().is_some_and(|v| !v.is_empty()) {
+            return Err(Error::Protocol("fetch.fsck.skipList is unsupported"));
+        }
+        let mut overrides = BTreeMap::new();
+        for (name, value) in raw_overrides {
+            let severity = match value.as_deref().map(|v| v.to_ascii_lowercase()).as_deref() {
+                Some(b"ignore") => FsckSeverity::Ignore,
+                Some(b"warn") => FsckSeverity::Warn,
+                Some(b"error") => FsckSeverity::Error,
+                _ => return Err(Error::Protocol("invalid fetch.fsck severity")),
+            };
+            overrides.insert(name, severity);
+        }
+        Ok(Some(Self { overrides }))
+    }
+
+    fn severity(&self, msg_id: &str, default: FsckSeverity) -> FsckSeverity {
+        let key = msg_id.to_ascii_lowercase();
+        self.overrides
+            .get(key.as_bytes())
+            .copied()
+            .unwrap_or(default)
+    }
+
+    fn allows_zero_padded_filemode(&self) -> bool {
+        self.severity("zeroPaddedFilemode", FsckSeverity::Error) != FsckSeverity::Error
+    }
+
+    fn report(
+        &self,
+        oid: Oid,
+        msg_id: &'static str,
+        default: FsckSeverity,
+        detail: impl Into<String>,
+    ) -> Result<(), Error> {
+        if self.severity(msg_id, default) == FsckSeverity::Error {
+            Err(crate::Error::Other(Box::new(FsckObjectError {
+                id: oid.into(),
+                msg_id,
+                detail: detail.into(),
+            }))
+            .into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FsckObjectError {
+    id: ObjectId,
+    msg_id: &'static str,
+    detail: String,
+}
+
+impl std::fmt::Display for FsckObjectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "object {}: {}: {}", self.id, self.msg_id, self.detail)
+    }
+}
+
+impl std::error::Error for FsckObjectError {}
+
+fn extract_links_with_fsck(
+    hash: HashKind,
+    oid: Oid,
+    object: &Object,
+    boundaries: &Boundaries,
+    fsck: Option<&IncomingFsck>,
+    gitmodules: &Mutex<BTreeSet<Oid>>,
+    fsck_count: &AtomicUsize,
+) -> Result<Edges, Error> {
+    let Some(fsck) = fsck else {
+        return scoped_links(hash, oid, object, boundaries);
+    };
+    fsck_count.fetch_add(1, Ordering::Relaxed);
+    match object.kind {
+        ObjectKind::Blob => {
+            if boundaries.contains(&oid) {
+                return Err(Error::Protocol("shallow boundary must name a commit"));
+            }
+            Ok(Vec::new())
+        }
+        ObjectKind::Tree => {
+            if boundaries.contains(&oid) {
+                return Err(Error::Protocol("shallow boundary must name a commit"));
+            }
+            inspect_tree_fsck(hash, oid, &object.data, fsck, gitmodules)
+        }
+        ObjectKind::Commit => inspect_commit_fsck(hash, oid, &object.data, boundaries, fsck),
+        ObjectKind::Tag => {
+            if boundaries.contains(&oid) {
+                return Err(Error::Protocol("shallow boundary must name a commit"));
+            }
+            inspect_tag_fsck(hash, oid, &object.data, fsck)
+        }
+    }
+}
+
+fn inspect_tree_fsck(
+    hash: HashKind,
+    oid: Oid,
+    data: &[u8],
+    fsck: &IncomingFsck,
+    gitmodules: &Mutex<BTreeSet<Oid>>,
+) -> Result<Edges, Error> {
+    let mut audit = ModeAudit::default();
+    let entries = match decode_tree_entries(data, hash, Some(&mut audit)) {
+        Ok(entries) => entries,
+        Err(crate::Error::Kernel(KernelError::InvalidTreeOrder)) => {
+            let (msg_id, detail) = classify_tree_order_defect(data, hash);
+            return Err(crate::Error::Other(Box::new(FsckObjectError {
+                id: oid.into(),
+                msg_id,
+                detail: detail.to_owned(),
+            }))
+            .into());
+        }
+        Err(crate::Error::Kernel(KernelError::InvalidPath)) | Err(crate::Error::InvalidPath(_)) => {
+            let (msg_id, detail) = classify_tree_path_defect(data, hash);
+            return Err(crate::Error::Other(Box::new(FsckObjectError {
+                id: oid.into(),
+                msg_id,
+                detail: detail.to_owned(),
+            }))
+            .into());
+        }
+        Err(crate::Error::Kernel(KernelError::InvalidTreeMode)) => {
+            return Err(crate::Error::Other(Box::new(FsckObjectError {
+                id: oid.into(),
+                msg_id: "badFilemode",
+                detail: "contains bad file modes".to_owned(),
+            }))
+            .into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if audit.zero_padded {
+        fsck.report(
+            oid,
+            "zeroPaddedFilemode",
+            FsckSeverity::Error,
+            "contains zero-padded file modes",
+        )?;
+    }
+    if audit.bad_mode || audit.legacy_664 {
+        fsck.report(
+            oid,
+            "badFilemode",
+            FsckSeverity::Warn,
+            "contains bad file modes",
+        )?;
+    }
+    let mut edges = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.oid.as_bytes().iter().all(|&byte| byte == 0) {
+            fsck.report(
+                oid,
+                "nullSha1",
+                FsckSeverity::Warn,
+                "contains entries pointing to null sha1",
+            )?;
+        }
+        if entry.name.eq_ignore_ascii_case(b".gitmodules") {
+            match entry.mode {
+                TreeMode::Symlink => {
+                    fsck.report(
+                        oid,
+                        "gitmodulesSymlink",
+                        FsckSeverity::Error,
+                        ".gitmodules is a symbolic link",
+                    )?;
+                }
+                TreeMode::Tree => {
+                    fsck.report(
+                        oid,
+                        "gitmodulesBlob",
+                        FsckSeverity::Error,
+                        "non-blob found at .gitmodules",
+                    )?;
+                }
+                TreeMode::Gitlink => {}
+                TreeMode::File | TreeMode::Executable => {
+                    gitmodules
+                        .lock()
+                        .map_err(|_| Error::Protocol("gitmodules collector failed"))?
+                        .insert(entry.oid);
+                }
+            }
+        }
+        let kind = match entry.mode {
+            TreeMode::Tree => ObjectKind::Tree,
+            TreeMode::Gitlink => continue,
+            TreeMode::File | TreeMode::Executable | TreeMode::Symlink => ObjectKind::Blob,
+        };
+        edges.push((entry.oid, kind));
+    }
+    Ok(edges)
+}
+
+fn classify_tree_order_defect(mut rest: &[u8], hash: HashKind) -> (&'static str, &'static str) {
+    let mut names = BTreeSet::new();
+    let id_len = hash.byte_len();
+    while !rest.is_empty() {
+        let Some(space) = rest.iter().position(|&b| b == b' ') else {
+            break;
+        };
+        let after_mode = &rest[space + 1..];
+        let Some(nul) = after_mode.iter().position(|&b| b == 0) else {
+            break;
+        };
+        let name = &after_mode[..nul];
+        if !names.insert(name) {
+            return ("duplicateEntries", "contains duplicate file entries");
+        }
+        let Some(tail) = after_mode.get(nul + 1 + id_len..) else {
+            break;
+        };
+        rest = tail;
+    }
+    ("treeNotSorted", "not properly sorted")
+}
+
+fn classify_tree_path_defect(mut rest: &[u8], hash: HashKind) -> (&'static str, &'static str) {
+    let id_len = hash.byte_len();
+    while !rest.is_empty() {
+        let Some(space) = rest.iter().position(|&b| b == b' ') else {
+            break;
+        };
+        let after_mode = &rest[space + 1..];
+        let Some(nul) = after_mode.iter().position(|&b| b == 0) else {
+            break;
+        };
+        let name = &after_mode[..nul];
+        if name.is_empty() {
+            return ("emptyName", "empty filename in tree entry");
+        }
+        if name == b"." {
+            return ("hasDot", "contains '.'");
+        }
+        if name == b".." {
+            return ("hasDotdot", "contains '..'");
+        }
+        if name.contains(&b'/') {
+            return ("fullPathname", "contains full pathnames");
+        }
+        if rgit_kernel::path::validate_component(name).is_err() {
+            if name.eq_ignore_ascii_case(b".git")
+                || name.eq_ignore_ascii_case(b"git~1")
+                || name
+                    .iter()
+                    .filter(|&&b| b != b'.' && b != b' ')
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .eq_ignore_ascii_case(b".git")
+            {
+                return ("hasDotgit", "contains '.git'");
+            }
+            return ("badName", "contains invalid filename in tree entry");
+        }
+        let Some(tail) = after_mode.get(nul + 1 + id_len..) else {
+            break;
+        };
+        rest = tail;
+    }
+    ("hasDotgit", "contains disallowed tree path")
+}
+
+fn split_fsck_headers<'a>(
+    oid: Oid,
+    data: &'a [u8],
+    check_body_nul: bool,
+    fsck: &IncomingFsck,
+) -> Result<&'a [u8], Error> {
+    for (offset, &byte) in data.iter().enumerate() {
+        if byte == 0 {
+            fsck.report(
+                oid,
+                "nulInHeader",
+                FsckSeverity::Error,
+                format!("unterminated header: NUL at offset {offset}"),
+            )?;
+            return Ok(&data[..offset]);
+        }
+        if byte == b'\n' && data.get(offset + 1) == Some(&b'\n') {
+            if check_body_nul && data[offset + 2..].contains(&0) {
+                fsck.report(
+                    oid,
+                    "nulInCommit",
+                    FsckSeverity::Error,
+                    "NUL byte in the commit object body",
+                )?;
+            }
+            return Ok(&data[..offset]);
+        }
+    }
+    if let Some(headers) = data.strip_suffix(b"\n") {
+        Ok(headers)
+    } else {
+        fsck.report(
+            oid,
+            "unterminatedHeader",
+            FsckSeverity::Error,
+            "unterminated header",
+        )?;
+        Ok(data)
+    }
+}
+
+fn check_ident_fsck(oid: Oid, ident: &[u8], fsck: &IncomingFsck) -> Result<(), Error> {
+    let Some(open) = ident.iter().position(|&b| b == b'<') else {
+        return fsck.report(
+            oid,
+            "missingEmail",
+            FsckSeverity::Error,
+            "invalid author/committer line - missing email",
+        );
+    };
+    if ident[..open].contains(&b'>') {
+        fsck.report(
+            oid,
+            "badName",
+            FsckSeverity::Error,
+            "invalid author/committer line - bad name",
+        )?;
+    }
+    if open == 0 || ident[open - 1] != b' ' {
+        fsck.report(
+            oid,
+            "missingSpaceBeforeEmail",
+            FsckSeverity::Error,
+            "invalid author/committer line - missing space before email",
+        )?;
+    }
+    let after_open = &ident[open + 1..];
+    let Some(rel_close) = after_open.iter().position(|&b| b == b'>') else {
+        return fsck.report(
+            oid,
+            "badEmail",
+            FsckSeverity::Error,
+            "invalid author/committer line - bad email",
+        );
+    };
+    if after_open[..rel_close].contains(&b'<') {
+        fsck.report(
+            oid,
+            "badEmail",
+            FsckSeverity::Error,
+            "invalid author/committer line - bad email",
+        )?;
+    }
+    let rest = &after_open[rel_close + 1..];
+    let Some(after_space) = rest.strip_prefix(b" ") else {
+        return fsck.report(
+            oid,
+            "missingSpaceBeforeDate",
+            FsckSeverity::Error,
+            "invalid author/committer line - missing space before date",
+        );
+    };
+    let Some(space) = after_space.iter().position(|&b| b == b' ') else {
+        return fsck.report(
+            oid,
+            "badDate",
+            FsckSeverity::Error,
+            "invalid author/committer line - bad date",
+        );
+    };
+    let date = &after_space[..space];
+    let tz = &after_space[space + 1..];
+    if date.is_empty() || !date.iter().all(u8::is_ascii_digit) {
+        return fsck.report(
+            oid,
+            "badDate",
+            FsckSeverity::Error,
+            "invalid author/committer line - bad date",
+        );
+    }
+    if date.len() > 1 && date[0] == b'0' {
+        fsck.report(
+            oid,
+            "zeroPaddedDate",
+            FsckSeverity::Error,
+            "invalid author/committer line - zero-padded date",
+        )?;
+    }
+    if std::str::from_utf8(date)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_none()
+    {
+        fsck.report(
+            oid,
+            "badDateOverflow",
+            FsckSeverity::Error,
+            "invalid author/committer line - date causes integer overflow",
+        )?;
+    }
+    if tz.len() != 5 || !matches!(tz[0], b'+' | b'-') || !tz[1..].iter().all(u8::is_ascii_digit) {
+        fsck.report(
+            oid,
+            "badTimezone",
+            FsckSeverity::Error,
+            "invalid author/committer line - bad time zone",
+        )?;
+    }
+    Ok(())
+}
+
+fn inspect_commit_fsck(
+    hash: HashKind,
+    oid: Oid,
+    data: &[u8],
+    boundaries: &Boundaries,
+    fsck: &IncomingFsck,
+) -> Result<Edges, Error> {
+    let headers = split_fsck_headers(oid, data, true, fsck)?;
+    let mut lines = headers.split(|&b| b == b'\n').peekable();
+    let Some(tree_hex) = lines.next().and_then(|line| line.strip_prefix(b"tree ")) else {
+        return Err(crate::Error::Other(Box::new(FsckObjectError {
+            id: oid.into(),
+            msg_id: "missingTree",
+            detail: "invalid format - expected 'tree' line".to_owned(),
+        }))
+        .into());
+    };
+    let tree_oid = wire::id(hash, tree_hex).map_err(|_| {
+        Error::from(crate::Error::Other(Box::new(FsckObjectError {
+            id: oid.into(),
+            msg_id: "badTreeSha1",
+            detail: "invalid 'tree' line format - bad sha1".to_owned(),
+        })))
+    })?;
+    let mut edges = vec![(tree_oid, ObjectKind::Tree)];
+    let shallow = boundaries.contains(&oid);
+    while let Some(line) = lines.peek() {
+        let Some(parent_hex) = line.strip_prefix(b"parent ") else {
+            break;
+        };
+        lines.next();
+        let parent_oid = wire::id(hash, parent_hex).map_err(|_| {
+            Error::from(crate::Error::Other(Box::new(FsckObjectError {
+                id: oid.into(),
+                msg_id: "badParentSha1",
+                detail: "invalid 'parent' line format - bad sha1".to_owned(),
+            })))
+        })?;
+        if !shallow {
+            edges.push((parent_oid, ObjectKind::Commit));
+        }
+    }
+    match lines.peek().and_then(|line| line.strip_prefix(b"author ")) {
+        Some(author) => {
+            lines.next();
+            check_ident_fsck(oid, author, fsck)?;
+        }
+        None => {
+            fsck.report(
+                oid,
+                "missingAuthor",
+                FsckSeverity::Error,
+                "invalid format - expected 'author' line",
+            )?;
+        }
+    }
+    while let Some(author) = lines.peek().and_then(|line| line.strip_prefix(b"author ")) {
+        lines.next();
+        fsck.report(
+            oid,
+            "multipleAuthors",
+            FsckSeverity::Error,
+            "invalid format - multiple 'author' lines",
+        )?;
+        check_ident_fsck(oid, author, fsck)?;
+    }
+    match lines
+        .peek()
+        .and_then(|line| line.strip_prefix(b"committer "))
+    {
+        Some(committer) => {
+            lines.next();
+            check_ident_fsck(oid, committer, fsck)?;
+        }
+        None => {
+            fsck.report(
+                oid,
+                "missingCommitter",
+                FsckSeverity::Error,
+                "invalid format - expected 'committer' line",
+            )?;
+        }
+    }
+    for line in lines {
+        if line.starts_with(b" ") {
+            continue;
+        }
+        if let Some(author) = line.strip_prefix(b"author ") {
+            fsck.report(
+                oid,
+                "multipleAuthors",
+                FsckSeverity::Error,
+                "invalid format - multiple 'author' lines",
+            )?;
+            check_ident_fsck(oid, author, fsck)?;
+        }
+    }
+    Ok(edges)
+}
+
+fn inspect_tag_fsck(
+    hash: HashKind,
+    oid: Oid,
+    data: &[u8],
+    fsck: &IncomingFsck,
+) -> Result<Edges, Error> {
+    let headers = split_fsck_headers(oid, data, false, fsck)?;
+    let mut lines = headers.split(|&b| b == b'\n');
+    let Some(target_hex) = lines.next().and_then(|line| line.strip_prefix(b"object ")) else {
+        return Err(crate::Error::Other(Box::new(FsckObjectError {
+            id: oid.into(),
+            msg_id: "missingObject",
+            detail: "invalid format - expected 'object' line".to_owned(),
+        }))
+        .into());
+    };
+    let target_oid = wire::id(hash, target_hex).map_err(|_| {
+        Error::from(crate::Error::Other(Box::new(FsckObjectError {
+            id: oid.into(),
+            msg_id: "badObjectSha1",
+            detail: "invalid 'object' line format - bad sha1".to_owned(),
+        })))
+    })?;
+    let target_kind = match lines.next() {
+        Some(b"type commit") => ObjectKind::Commit,
+        Some(b"type tree") => ObjectKind::Tree,
+        Some(b"type tag") => ObjectKind::Tag,
+        Some(b"type blob") => ObjectKind::Blob,
+        Some(line) if line.starts_with(b"type ") => {
+            return Err(crate::Error::Other(Box::new(FsckObjectError {
+                id: oid.into(),
+                msg_id: "badType",
+                detail: "invalid 'type' value".to_owned(),
+            }))
+            .into());
+        }
+        _ => {
+            return Err(crate::Error::Other(Box::new(FsckObjectError {
+                id: oid.into(),
+                msg_id: "missingTypeEntry",
+                detail: "invalid format - expected 'type' line".to_owned(),
+            }))
+            .into());
+        }
+    };
+    let Some(tag_name) = lines
+        .next()
+        .and_then(|line| line.strip_prefix(b"tag "))
+        .filter(|name| !name.is_empty())
+    else {
+        return Err(crate::Error::Other(Box::new(FsckObjectError {
+            id: oid.into(),
+            msg_id: "missingTagEntry",
+            detail: "invalid format - expected 'tag' line".to_owned(),
+        }))
+        .into());
+    };
+    if validate_refname(&[b"refs/tags/", tag_name].concat()).is_err() {
+        fsck.report(
+            oid,
+            "badTagName",
+            FsckSeverity::Warn,
+            format!("invalid 'tag' name: {}", crate::BStr::new(tag_name)),
+        )?;
+    }
+    match lines.next().and_then(|line| line.strip_prefix(b"tagger ")) {
+        Some(tagger) => check_ident_fsck(oid, tagger, fsck)?,
+        None => {
+            fsck.report(
+                oid,
+                "missingTaggerEntry",
+                FsckSeverity::Warn,
+                "invalid format - expected 'tagger' line",
+            )?;
+        }
+    }
+    Ok(vec![(target_oid, target_kind)])
+}
+
+fn validate_gitmodules_blobs(
+    fsck: &IncomingFsck,
+    ids: &BTreeSet<Oid>,
+    graph: &Connectivity,
+    validation: &Validation<'_, '_>,
+    cancel: &Cancellation,
+    mut reload: impl FnMut(Oid) -> Result<Object, Error>,
+) -> Result<(), Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let may_omit_blob = validation
+        .filter
+        .is_some_and(|filter| filter.may_omit(ObjectKind::Blob));
+    let mut reader = validation.destination.map(ReadSession::new);
+    for &oid in ids {
+        cancel.check()?;
+        let object = if graph.get(&oid).is_some_and(|node| node.received) {
+            reload(oid)?
+        } else if let Some(reader) = &mut reader {
+            match reader.read(oid) {
+                Ok(object) => object,
+                Err(crate::store::Error::MissingObject(missing))
+                    if missing == oid && may_omit_blob =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else if may_omit_blob {
+            continue;
+        } else {
+            return Err(crate::Error::MissingObject(oid.into()).into());
+        };
+        if object.kind != ObjectKind::Blob {
+            fsck.report(
+                oid,
+                "gitmodulesBlob",
+                FsckSeverity::Error,
+                "non-blob found at .gitmodules",
+            )?;
+            continue;
+        }
+        check_gitmodules_blob_fsck(fsck, oid, &object.data)?;
+    }
+    Ok(())
+}
+
+fn check_gitmodules_blob_fsck(fsck: &IncomingFsck, oid: Oid, data: &[u8]) -> Result<(), Error> {
+    let Ok(config) = Config::parse(data.to_vec()) else {
+        return fsck.report(
+            oid,
+            "gitmodulesParse",
+            FsckSeverity::Warn,
+            "could not parse gitmodules blob",
+        );
+    };
+    for entry in config.entries() {
+        if entry.section.as_ref() != b"submodule" {
+            continue;
+        }
+        let Some(name) = entry.subsection.as_deref() else {
+            continue;
+        };
+        if !valid_gitmodules_name(name) {
+            fsck.report(
+                oid,
+                "gitmodulesName",
+                FsckSeverity::Error,
+                format!("disallowed submodule name: {}", crate::BStr::new(name)),
+            )?;
+        }
+        let Some(value) = entry.value.as_deref() else {
+            continue;
+        };
+        match entry.name.as_slice() {
+            b"url" if !valid_gitmodules_url(value) => {
+                fsck.report(
+                    oid,
+                    "gitmodulesUrl",
+                    FsckSeverity::Error,
+                    format!("disallowed submodule url: {}", crate::BStr::new(value)),
+                )?;
+            }
+            b"path" if value.starts_with(b"-") => {
+                fsck.report(
+                    oid,
+                    "gitmodulesPath",
+                    FsckSeverity::Error,
+                    format!("disallowed submodule path: {}", crate::BStr::new(value)),
+                )?;
+            }
+            b"update" if value.starts_with(b"!") => {
+                fsck.report(
+                    oid,
+                    "gitmodulesUpdate",
+                    FsckSeverity::Error,
+                    format!(
+                        "disallowed submodule update setting: {}",
+                        crate::BStr::new(value)
+                    ),
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn valid_gitmodules_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && !name
+            .split(|&byte| byte == b'/' || byte == b'\\')
+            .any(|part| part == b"..")
+}
+
+fn valid_gitmodules_url(url: &[u8]) -> bool {
+    if url.starts_with(b"-") {
+        return false;
+    }
+    let decoded_by_transport = url.starts_with(b"./")
+        || url.starts_with(b"../")
+        || [b"http://".as_slice(), b"https://", b"ftp://", b"ftps://"]
+            .iter()
+            .any(|scheme| {
+                url.get(..scheme.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            });
+    !decoded_by_transport || !percent_decode_url(url).contains(&b'\n')
+}
+
+fn percent_decode_url(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let digit = |offset: usize| {
+            text.get(index + offset)
+                .and_then(|&byte| char::from(byte).to_digit(16))
+        };
+        if text[index] == b'%'
+            && let (Some(high), Some(low)) = (digit(1), digit(2))
+        {
+            out.push(u8::try_from(high * 16 + low).unwrap_or_default());
+            index += 3;
+        } else {
+            out.push(text[index]);
+            index += 1;
+        }
+    }
+    out
 }
 
 pub(super) fn check_store(repo: &Repository) -> Result<(), Error> {
@@ -1912,6 +2812,627 @@ mod boundary_policy_matrix_audit {
         );
         assert!(!temp.path().join("pack").exists());
         assert_eq!(std::fs::read(path.join("other"))?, b"foreign");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod incoming_fsck_audit {
+    use super::*;
+    use crate::{
+        store::loose::checksum,
+        write::{InitOptions, ObjectFormat, object::compress_at},
+    };
+
+    fn oid_for(hash: HashKind, kind: &str, bytes: &[u8]) -> Result<Oid, Error> {
+        let header = format!("{kind} {}\0", bytes.len());
+        Ok(checksum(hash, header.as_bytes().chain(bytes))?)
+    }
+
+    fn build_pack(hash: HashKind, objects: &[(ObjectKind, &[u8])]) -> Result<Vec<u8>, Error> {
+        let mut out = b"PACK\0\0\0\x02".to_vec();
+        out.extend_from_slice(&(objects.len() as u32).to_be_bytes());
+        for &(kind, bytes) in objects {
+            let tag: u8 = match kind {
+                ObjectKind::Commit => 1,
+                ObjectKind::Tree => 2,
+                ObjectKind::Blob => 3,
+                ObjectKind::Tag => 4,
+            };
+            let mut size = bytes.len();
+            let mut head = (tag << 4) | ((size & 0x0f) as u8);
+            size >>= 4;
+            while size > 0 {
+                out.push(head | 0x80);
+                head = (size & 0x7f) as u8;
+                size >>= 7;
+            }
+            out.push(head);
+            compress_at(&mut out, &[], bytes, 1)?;
+        }
+        let digest = checksum(hash, out.as_slice())?;
+        out.extend_from_slice(digest.as_bytes());
+        Ok(out)
+    }
+
+    fn validate_pack_fsck(
+        hash: HashKind,
+        objects: &[(ObjectKind, &[u8])],
+        want: Oid,
+        fsck: &IncomingFsck,
+    ) -> Result<(), Error> {
+        let temp = tempfile::tempdir()?;
+        let format = match hash {
+            HashKind::Sha1 => ObjectFormat::Sha1,
+            HashKind::Sha256 => ObjectFormat::Sha256,
+        };
+        let repo = crate::write::init(
+            temp.path(),
+            &InitOptions {
+                object_format: format,
+                ..Default::default()
+            },
+        )?;
+        let root = preflight(&repo)?;
+        let raw = build_pack(hash, objects)?;
+        let result = {
+            let q = Quarantine::new(&root)?;
+            q.create_pack()?.write_all(&raw)?;
+            let wants = BTreeSet::from([want]);
+            let empty = BTreeSet::new();
+            q.validate_with_fsck(
+                hash,
+                Validation {
+                    required: &[],
+                    optional: &[],
+                    boundaries: &empty,
+                    previous: &empty,
+                    destination: None,
+                    filter: None,
+                    follow_seed_tags: false,
+                    common_tips: None,
+                    wants: &wants,
+                    ancestry: None,
+                },
+                &Cancellation::default(),
+                Some(fsck),
+            )
+            .map(drop)
+        };
+        // Quarantine drop must leave zero published packs and zero staging dirs.
+        assert!(root.read_dir(b"pack")?.is_empty());
+        assert!(
+            !root
+                .read_dir(b"")?
+                .into_iter()
+                .any(|(name, _)| name.starts_with(b".rgit-quarantine-"))
+        );
+        result
+    }
+
+    fn parse_cfg(text: &str) -> Result<Option<IncomingFsck>, Error> {
+        let cfg = Config::parse(text.as_bytes().to_vec())?;
+        IncomingFsck::resolve(cfg.entries().iter())
+    }
+
+    #[test]
+    fn incoming_fsck_config_precedence_and_severity_matrix() -> Result<(), Error> {
+        assert!(parse_cfg("")?.is_none());
+        assert!(parse_cfg("[transfer]\n\tfsckObjects = false\n")?.is_none());
+        assert!(parse_cfg("[transfer]\n\tfsckObjects = true\n")?.is_some());
+        assert!(parse_cfg("[fetch]\n\tfsckObjects = true\n")?.is_some());
+        // fetch.fsckObjects overrides transfer.fsckObjects in both directions.
+        assert!(
+            parse_cfg("[transfer]\n\tfsckObjects = true\n[fetch]\n\tfsckObjects = false\n")?
+                .is_none()
+        );
+        assert!(
+            parse_cfg("[transfer]\n\tfsckObjects = false\n[fetch]\n\tfsckObjects = true\n")?
+                .is_some()
+        );
+        // fsck.<msg-id> does not bleed into fetch.fsck.<msg-id>.
+        let policy = parse_cfg(
+            "[fetch]\n\tfsckObjects = true\n[fsck]\n\tmissingEmail = ignore\n[fetch \"fsck\"]\n\tgitmodulesName = warn\n\tzeroPaddedFilemode = IGNORE\n\tbadFilemode = error\n",
+        )?
+        .ok_or(Error::Protocol("expected enabled policy"))?;
+        assert_eq!(
+            policy.severity("missingEmail", FsckSeverity::Error),
+            FsckSeverity::Error
+        );
+        assert_eq!(
+            policy.severity("gitmodulesName", FsckSeverity::Error),
+            FsckSeverity::Warn
+        );
+        assert_eq!(
+            policy.severity("zeroPaddedFilemode", FsckSeverity::Error),
+            FsckSeverity::Ignore
+        );
+        assert_eq!(
+            policy.severity("badFilemode", FsckSeverity::Warn),
+            FsckSeverity::Error
+        );
+        // fetch.fsck.skipList refuses fail-closed when non-empty.
+        assert!(
+            parse_cfg("[fetch]\n\tfsckObjects = true\n[fetch \"fsck\"]\n\tskipList = /tmp/skip\n")
+                .is_err()
+        );
+        // Empty skipList is accepted as unset.
+        assert!(
+            parse_cfg("[fetch]\n\tfsckObjects = true\n[fetch \"fsck\"]\n\tskipList =\n")?.is_some()
+        );
+        // Invalid severity refuses fail-closed.
+        assert!(
+            parse_cfg("[fetch]\n\tfsckObjects = true\n[fetch \"fsck\"]\n\tmissingEmail = bogus\n")
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incoming_fsck_dst_adversarial_corpus_leaves_zero_published_state() -> Result<(), Error> {
+        let strict = IncomingFsck::default();
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let blob = b"hello\n";
+            let blob_oid = oid_for(hash, "blob", blob)?;
+            let mut valid_tree = b"100644 a\0".to_vec();
+            valid_tree.extend_from_slice(blob_oid.as_bytes());
+            let valid_tree_oid = oid_for(hash, "tree", &valid_tree)?;
+            let valid_tree_hex = ObjectId::from(valid_tree_oid).to_string();
+            let valid_commit = format!(
+                "tree {valid_tree_hex}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nok\n"
+            );
+            let valid_commit_oid = oid_for(hash, "commit", valid_commit.as_bytes())?;
+            let valid_commit_hex = ObjectId::from(valid_commit_oid).to_string();
+
+            // Healthy pack passes cleanly.
+            validate_pack_fsck(
+                hash,
+                &[
+                    (ObjectKind::Commit, valid_commit.as_bytes()),
+                    (ObjectKind::Tree, &valid_tree),
+                    (ObjectKind::Blob, blob),
+                ],
+                valid_commit_oid,
+                &strict,
+            )?;
+
+            // Commit adversarial corpus.
+            for (expected_id, body) in [
+                (
+                    "missingEmail",
+                    format!(
+                        "tree {valid_tree_hex}\nauthor A a@b.c 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nm\n"
+                    ),
+                ),
+                (
+                    "missingSpaceBeforeEmail",
+                    format!(
+                        "tree {valid_tree_hex}\nauthor A<a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nm\n"
+                    ),
+                ),
+                (
+                    "badEmail",
+                    format!(
+                        "tree {valid_tree_hex}\nauthor A <a<b@c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nm\n"
+                    ),
+                ),
+                (
+                    "missingSpaceBeforeDate",
+                    format!(
+                        "tree {valid_tree_hex}\nauthor A <a@b.c>1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nm\n"
+                    ),
+                ),
+                (
+                    "badDate",
+                    format!(
+                        "tree {valid_tree_hex}\nauthor A <a@b.c> -5 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nm\n"
+                    ),
+                ),
+                (
+                    "zeroPaddedDate",
+                    format!(
+                        "tree {valid_tree_hex}\nauthor A <a@b.c> 01700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nm\n"
+                    ),
+                ),
+                (
+                    "badDateOverflow",
+                    format!(
+                        "tree {valid_tree_hex}\nauthor A <a@b.c> 99999999999999999999999 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nm\n"
+                    ),
+                ),
+                (
+                    "badTimezone",
+                    format!(
+                        "tree {valid_tree_hex}\nauthor A <a@b.c> 1700000000 +000\ncommitter A <a@b.c> 1700000000 +0000\n\nm\n"
+                    ),
+                ),
+                (
+                    "multipleAuthors",
+                    format!(
+                        "tree {valid_tree_hex}\nauthor A <a@b.c> 1700000000 +0000\nauthor B <b@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nm\n"
+                    ),
+                ),
+                (
+                    "missingCommitter",
+                    format!("tree {valid_tree_hex}\nauthor A <a@b.c> 1700000000 +0000\n\nm\n"),
+                ),
+                (
+                    "nulInHeader",
+                    format!(
+                        "tree {valid_tree_hex}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\nx\0y\n\nm\n"
+                    ),
+                ),
+                (
+                    "unterminatedHeader",
+                    format!(
+                        "tree {valid_tree_hex}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000"
+                    ),
+                ),
+                (
+                    "nulInCommit",
+                    format!(
+                        "tree {valid_tree_hex}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nhi\0bye\n"
+                    ),
+                ),
+            ] {
+                let cid = oid_for(hash, "commit", body.as_bytes())?;
+                let err = validate_pack_fsck(
+                    hash,
+                    &[
+                        (ObjectKind::Commit, body.as_bytes()),
+                        (ObjectKind::Tree, &valid_tree),
+                        (ObjectKind::Blob, blob),
+                    ],
+                    cid,
+                    &strict,
+                )
+                .err()
+                .ok_or(Error::Protocol("expected commit fsck failure"))?;
+                assert!(
+                    err.to_string().contains(expected_id),
+                    "hash={hash:?} expected={expected_id} got={err}"
+                );
+                // Ignoring that exact msg-id admits the object.
+                let ignore = parse_cfg(&format!(
+                    "[fetch]\n\tfsckObjects = true\n[fetch \"fsck\"]\n\t{expected_id} = ignore\n"
+                ))?
+                .ok_or(Error::Protocol("expected policy"))?;
+                validate_pack_fsck(
+                    hash,
+                    &[
+                        (ObjectKind::Commit, body.as_bytes()),
+                        (ObjectKind::Tree, &valid_tree),
+                        (ObjectKind::Blob, blob),
+                    ],
+                    cid,
+                    &ignore,
+                )?;
+            }
+
+            // Tree adversarial corpus.
+            let mk_entry = |mode: &[u8], name: &[u8], id: Oid| -> Vec<u8> {
+                [mode, b" ", name, b"\0", id.as_bytes()].concat()
+            };
+            let zero_padded = mk_entry(b"0100644", b"a", blob_oid);
+            let legacy_664 = mk_entry(b"100664", b"a", blob_oid);
+            let unsorted = [
+                mk_entry(b"100644", b"b", blob_oid),
+                mk_entry(b"100644", b"a", blob_oid),
+            ]
+            .concat();
+            let dup = [
+                mk_entry(b"100644", b"a", blob_oid),
+                mk_entry(b"100644", b"a", blob_oid),
+            ]
+            .concat();
+            let dotgit = mk_entry(b"100644", b".git", blob_oid);
+            let gm_symlink = mk_entry(b"120000", b".gitmodules", blob_oid);
+            let gm_tree = mk_entry(b"40000", b".gitmodules", valid_tree_oid);
+            for (expected_id, tree_bytes, include_sub) in [
+                ("zeroPaddedFilemode", zero_padded.as_slice(), false),
+                ("treeNotSorted", unsorted.as_slice(), false),
+                ("duplicateEntries", dup.as_slice(), false),
+                ("hasDotgit", dotgit.as_slice(), false),
+                ("gitmodulesSymlink", gm_symlink.as_slice(), false),
+                ("gitmodulesBlob", gm_tree.as_slice(), true),
+            ] {
+                let tid = oid_for(hash, "tree", tree_bytes)?;
+                let commit = format!(
+                    "tree {}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nt\n",
+                    ObjectId::from(tid)
+                );
+                let cid = oid_for(hash, "commit", commit.as_bytes())?;
+                let mut objs = vec![
+                    (ObjectKind::Commit, commit.as_bytes()),
+                    (ObjectKind::Tree, tree_bytes),
+                    (ObjectKind::Blob, blob),
+                ];
+                if include_sub {
+                    objs.push((ObjectKind::Tree, valid_tree.as_slice()));
+                }
+                let err = validate_pack_fsck(hash, &objs, cid, &strict)
+                    .err()
+                    .ok_or(Error::Protocol("expected tree fsck failure"))?;
+                assert!(
+                    err.to_string().contains(expected_id),
+                    "hash={hash:?} expected={expected_id} got={err}"
+                );
+            }
+            // Legacy 100664 warns by default, errors with fetch.fsck.badFilemode=error.
+            let legacy_tid = oid_for(hash, "tree", &legacy_664)?;
+            let legacy_commit = format!(
+                "tree {}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nl\n",
+                ObjectId::from(legacy_tid)
+            );
+            let legacy_cid = oid_for(hash, "commit", legacy_commit.as_bytes())?;
+            validate_pack_fsck(
+                hash,
+                &[
+                    (ObjectKind::Commit, legacy_commit.as_bytes()),
+                    (ObjectKind::Tree, &legacy_664),
+                    (ObjectKind::Blob, blob),
+                ],
+                legacy_cid,
+                &strict,
+            )?;
+            let err_bad_mode = parse_cfg(
+                "[fetch]\n\tfsckObjects = true\n[fetch \"fsck\"]\n\tbadFilemode = error\n",
+            )?
+            .ok_or(Error::Protocol("expected policy"))?;
+            let err = validate_pack_fsck(
+                hash,
+                &[
+                    (ObjectKind::Commit, legacy_commit.as_bytes()),
+                    (ObjectKind::Tree, &legacy_664),
+                    (ObjectKind::Blob, blob),
+                ],
+                legacy_cid,
+                &err_bad_mode,
+            )
+            .err()
+            .ok_or(Error::Protocol("expected badFilemode error"))?;
+            assert!(err.to_string().contains("badFilemode"), "{err}");
+
+            // Tag adversarial corpus (warn vs error).
+            let missing_tagger =
+                format!("object {valid_commit_hex}\ntype commit\ntag v1\n\nno tagger\n");
+            let mt_oid = oid_for(hash, "tag", missing_tagger.as_bytes())?;
+            validate_pack_fsck(
+                hash,
+                &[
+                    (ObjectKind::Tag, missing_tagger.as_bytes()),
+                    (ObjectKind::Commit, valid_commit.as_bytes()),
+                    (ObjectKind::Tree, &valid_tree),
+                    (ObjectKind::Blob, blob),
+                ],
+                mt_oid,
+                &strict,
+            )?;
+            let bad_tagger = format!(
+                "object {valid_commit_hex}\ntype commit\ntag v1\ntagger A <a@b.c> -1 +0000\n\nbad\n"
+            );
+            let bt_oid = oid_for(hash, "tag", bad_tagger.as_bytes())?;
+            let err = validate_pack_fsck(
+                hash,
+                &[
+                    (ObjectKind::Tag, bad_tagger.as_bytes()),
+                    (ObjectKind::Commit, valid_commit.as_bytes()),
+                    (ObjectKind::Tree, &valid_tree),
+                    (ObjectKind::Blob, blob),
+                ],
+                bt_oid,
+                &strict,
+            )
+            .err()
+            .ok_or(Error::Protocol("expected badDate on tagger"))?;
+            assert!(err.to_string().contains("badDate"), "{err}");
+
+            // .gitmodules blob-before-tree AND tree-before-blob ordering!
+            for (expected_id, gm_body) in [
+                (
+                    "gitmodulesName",
+                    b"[submodule \"../evil\"]\n\tpath = a\n".as_slice(),
+                ),
+                ("gitmodulesPath", b"[submodule \"s\"]\n\tpath = -evil\n"),
+                (
+                    "gitmodulesUrl",
+                    b"[submodule \"s\"]\n\turl = https://h/%0a\n",
+                ),
+                ("gitmodulesUpdate", b"[submodule \"s\"]\n\tupdate = !sh\n"),
+            ] {
+                let gm_oid = oid_for(hash, "blob", gm_body)?;
+                let tree = mk_entry(b"100644", b".GITMODULES", gm_oid);
+                let tid = oid_for(hash, "tree", &tree)?;
+                let commit = format!(
+                    "tree {}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\ngm\n",
+                    ObjectId::from(tid)
+                );
+                let cid = oid_for(hash, "commit", commit.as_bytes())?;
+                for blob_first in [false, true] {
+                    let objs = if blob_first {
+                        vec![
+                            (ObjectKind::Blob, gm_body),
+                            (ObjectKind::Commit, commit.as_bytes()),
+                            (ObjectKind::Tree, tree.as_slice()),
+                        ]
+                    } else {
+                        vec![
+                            (ObjectKind::Commit, commit.as_bytes()),
+                            (ObjectKind::Tree, tree.as_slice()),
+                            (ObjectKind::Blob, gm_body),
+                        ]
+                    };
+                    let err = validate_pack_fsck(hash, &objs, cid, &strict)
+                        .err()
+                        .ok_or(Error::Protocol("expected gitmodules failure"))?;
+                    assert!(
+                        err.to_string().contains(expected_id),
+                        "blob_first={blob_first} expected={expected_id} got={err}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incoming_fsck_seeded_mbt_oracle() -> Result<(), Error> {
+        let runs: u64 = std::env::var("RGIT_MBT_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(48);
+        let mut accepted = 0usize;
+        let mut rejected = 0usize;
+        for seed in 1..=runs {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut next = || -> u64 {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            };
+            let hash = if next() & 1 == 0 {
+                HashKind::Sha1
+            } else {
+                HashKind::Sha256
+            };
+            // Pick one defect class (0 = clean, 1..=6 = defect with msg-id)
+            let defect_kind = (next() % 7) as usize;
+            let override_mode = (next() % 4) as usize; // 0=none, 1=ignore, 2=warn, 3=error
+            let (msg_id, default_err) = match defect_kind {
+                0 => ("", false),
+                1 => ("missingEmail", true),
+                2 => ("badTimezone", true),
+                3 => ("zeroPaddedDate", true),
+                4 => ("gitmodulesName", true),
+                5 => ("gitmodulesUrl", true),
+                _ => ("gitmodulesParse", false),
+            };
+            let mut cfg = String::from("[fetch]\n\tfsckObjects = true\n");
+            if !msg_id.is_empty() && override_mode != 0 {
+                let sev = match override_mode {
+                    1 => "ignore",
+                    2 => "warn",
+                    _ => "error",
+                };
+                cfg.push_str(&format!("[fetch \"fsck\"]\n\t{msg_id} = {sev}\n"));
+            }
+            let expected_accept = match (defect_kind, override_mode) {
+                (0, _) => true,
+                (_, 1 | 2) => true,
+                (_, 3) => false,
+                (_, 0) => !default_err,
+                _ => unreachable!(),
+            };
+            let fsck = parse_cfg(&cfg)?.ok_or(Error::Protocol("expected fsck"))?;
+            let (gm_bytes, author_line): (&[u8], &str) = match defect_kind {
+                1 => (
+                    b"[submodule \"ok\"]\n\tpath = a\n",
+                    "A a@b.c 1700000000 +0000",
+                ),
+                2 => (
+                    b"[submodule \"ok\"]\n\tpath = a\n",
+                    "A <a@b.c> 1700000000 +badz",
+                ),
+                3 => (
+                    b"[submodule \"ok\"]\n\tpath = a\n",
+                    "A <a@b.c> 01700000000 +0000",
+                ),
+                4 => (
+                    b"[submodule \"../bad\"]\n\tpath = a\n",
+                    "A <a@b.c> 1700000000 +0000",
+                ),
+                5 => (
+                    b"[submodule \"s\"]\n\turl = -evil\n",
+                    "A <a@b.c> 1700000000 +0000",
+                ),
+                6 => (b"[submodule \"broken\"\n", "A <a@b.c> 1700000000 +0000"),
+                _ => (
+                    b"[submodule \"ok\"]\n\tpath = a\n\turl = https://e.invalid/a\n",
+                    "A <a@b.c> 1700000000 +0000",
+                ),
+            };
+            let gm_oid = oid_for(hash, "blob", gm_bytes)?;
+            let mut tree = b"100644 .gitmodules\0".to_vec();
+            tree.extend_from_slice(gm_oid.as_bytes());
+            let tid = oid_for(hash, "tree", &tree)?;
+            let commit = format!(
+                "tree {}\nauthor {author_line}\ncommitter A <a@b.c> 1700000000 +0000\n\nseed {seed}\n",
+                ObjectId::from(tid)
+            );
+            let cid = oid_for(hash, "commit", commit.as_bytes())?;
+            let res = validate_pack_fsck(
+                hash,
+                &[
+                    (ObjectKind::Commit, commit.as_bytes()),
+                    (ObjectKind::Tree, &tree),
+                    (ObjectKind::Blob, gm_bytes),
+                ],
+                cid,
+                &fsck,
+            );
+            assert_eq!(
+                res.is_ok(),
+                expected_accept,
+                "seed={seed} hash={hash:?} defect={defect_kind} override={override_mode} res={res:?}"
+            );
+            if res.is_ok() {
+                accepted += 1;
+            } else {
+                rejected += 1;
+            }
+        }
+        assert!(accepted >= 10 && rejected >= 10, "{accepted} {rejected}");
+        Ok(())
+    }
+
+    #[test]
+    fn incoming_fsck_scaling_linear_work_and_zero_rehash() -> Result<(), Error> {
+        let strict = IncomingFsck::default();
+        let measure = |n: usize| -> Result<ValidationCounters, Error> {
+            let mut blobs = Vec::with_capacity(n);
+            let mut tree = Vec::new();
+            for i in 0..n {
+                let data = format!("payload-{i:06}\n").into_bytes();
+                let oid = oid_for(HashKind::Sha1, "blob", &data)?;
+                tree.extend_from_slice(format!("100644 f{i:06}\0").as_bytes());
+                tree.extend_from_slice(oid.as_bytes());
+                blobs.push(data);
+            }
+            let tid = oid_for(HashKind::Sha1, "tree", &tree)?;
+            let commit = format!(
+                "tree {}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nscale {n}\n",
+                ObjectId::from(tid)
+            );
+            let cid = oid_for(HashKind::Sha1, "commit", commit.as_bytes())?;
+            let mut objs: Vec<(ObjectKind, &[u8])> = Vec::with_capacity(n + 2);
+            objs.push((ObjectKind::Commit, commit.as_bytes()));
+            objs.push((ObjectKind::Tree, &tree));
+            for b in &blobs {
+                objs.push((ObjectKind::Blob, b.as_slice()));
+            }
+            reset_validation_counters();
+            validate_pack_fsck(HashKind::Sha1, &objs, cid, &strict)?;
+            Ok(validation_counters())
+        };
+        let c10 = measure(10)?;
+        let c20 = measure(20)?;
+        let c40 = measure(40)?;
+        let c100 = measure(100)?;
+        // Every incoming object is inspected strictly once (n blobs + 1 tree + 1 commit).
+        assert_eq!(c10.fsck_objects, 12);
+        assert_eq!(c20.fsck_objects, 22);
+        assert_eq!(c40.fsck_objects, 42);
+        assert_eq!(c100.fsck_objects, 102);
+        assert_eq!(c10.fsck_gitmodules, 0);
+        assert_eq!(c100.fsck_gitmodules, 0);
+        crate::tenfold_budget(
+            "incoming fsck objects",
+            c10.fsck_objects,
+            c100.fsck_objects,
+            12,
+        );
         Ok(())
     }
 }

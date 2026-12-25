@@ -210,7 +210,7 @@ fn strict_fetch_refuses_malformed_commit_before_publication() -> Result {
         assert!(!control.status.success(), "{control:?}");
         let out = reject(&ours, &args)?;
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("fsckObjects"),
+            String::from_utf8_lossy(&out.stderr).contains("missingEmail"),
             "{out:?}"
         );
         assert_eq!(before, refs(&ours)?);

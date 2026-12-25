@@ -9154,6 +9154,36 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cli_suite/pack_transfer_perf.rs::indexed_transfer_bounds_memory_and_rejects_swapped_blob_rows"
     },
+    "REQ-TRANSPORT-951": {
+      "statement": "Fetch, pull and clone with fetch.fsckObjects or transfer.fsckObjects enabled validate incoming commits, trees, tags and .gitmodules blobs inside quarantine with fetch.fsck.<msg-id> severity overrides, matching C Git accept/reject parity over local, Smart HTTP and SSH across SHA-1/SHA-256 and files/reftable while publishing zero packs, refs or FETCH_HEAD on rejection.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w53_fsck_and_ref_in_want.rs::incoming_fsck_adversarial_corpus_matches_c_git_across_transports_hashes_and_backends"
+    },
+    "REQ-TRANSPORT-952": {
+      "statement": "Mid-quarantine incoming fsck rejections and failpoint aborts leave zero published packs, indexes, refs or clone destinations and converge cleanly on retry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w53_fsck_and_ref_in_want.rs::incoming_fsck_failpoint_crashes_leave_zero_published_packs_or_refs"
+    },
+    "REQ-TRANSPORT-953": {
+      "statement": "Protocol v2 upload-pack enforces uploadpack.hideRefs and transfer.hideRefs (including negated rules and CLI overrides) across ls-refs and ref-in-want, rejecting hidden, missing, duplicate or invalid want-ref lines before any wanted-refs or packfile section and interoperating with C Git across SHA-1/SHA-256 and files/reftable (upstream t5703).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w53_fsck_and_ref_in_want.rs::protocol_v2_ref_in_want_and_hide_refs_differential_oracle"
+    },
+    "REQ-TRANSPORT-954": {
+      "statement": "Incoming quarantine fsck inspects each incoming pack object exactly once in linear O(n) work without redundant re-hashing or full-pack rescans.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/quarantine.rs::incoming_fsck_scaling_linear_work_and_zero_rehash"
+    },
+    "REQ-TRANSPORT-955": {
+      "statement": "Randomized upload-pack v2 ref-in-want and hideRefs visibility rules match the independent specification oracle across SHA-1/SHA-256 and files/reftable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w53_fsck_ref_in_want.rs::upload_pack_v2_ref_in_want_and_hide_refs_mbt"
+    },
     "REQ-TRANSPORT-960": {
       "statement": "Incremental local push and fetch validation does identical work, reads three stored objects (the common commit, its root tree and the changed subtree) and rehashes no stored blob while the unchanged snapshot grows from 64 to 4,096 files in both object formats.",
       "tier": "os_oracle",
