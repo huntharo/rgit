@@ -40,4 +40,5 @@ mod w42_plumbing_commands;
 mod w50_read_hotspot_scaling;
 mod w53_fsck_ref_in_want;
 mod w53_maintenance_push_parity;
+mod w54_scalar_url_parse;
 mod wave26_28_mbt;

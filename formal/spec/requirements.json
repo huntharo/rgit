@@ -10384,6 +10384,24 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/virtual_merge_base_scaling.rs::remerge_patch_octopus_avoids_quadratic_dag_walks"
+    },
+    "REQ-PARITY-917": {
+      "statement": "Native rgit url-parse validates explicit scheme:// and SCP-like Git URLs and extracts normalized scheme, user, password, host, port, and path components matching black-box C Git byte-for-byte across seeded MBT inputs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w54_scalar_url_parse.rs::url_parse_seeded_mbt_matches_black_box_cgit"
+    },
+    "REQ-PARITY-918": {
+      "statement": "Native rgit help renders top-level usage, categorized built-in command listings aligned with list-cmds, concept guides, sorted config keys, and per-command help while explicitly refusing external viewers (--man, --web, --info) per ADR-0007.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w54_scalar_help_url_parse.rs::help_cli_modes_guides_and_adr0007_viewer_refusals"
+    },
+    "REQ-WRITE-979": {
+      "statement": "Native rgit scalar clone, register, unregister, list, reconfigure, diagnose, delete, and run execute across SHA-1/SHA-256 and files/reftable with locked config publication, fail-closed non-symlink-following deletion, and failpoint crash recovery without external schedulers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w54_scalar_help_url_parse.rs::scalar_full_lifecycle_across_sha1_sha256_and_files_reftable"
     }
   }
 }

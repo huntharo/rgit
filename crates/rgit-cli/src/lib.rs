@@ -48,6 +48,7 @@ mod external_git;
 mod external_ssh;
 mod fast_io;
 mod global;
+mod help_cli;
 mod history_cli;
 mod interactive;
 mod investigation;
@@ -64,6 +65,7 @@ mod power_cli;
 mod pretty;
 mod query_cli;
 mod ref_format;
+mod scalar_cli;
 mod server_cli;
 mod signing_cli;
 mod sparse_cli;
@@ -71,6 +73,7 @@ mod status_cli;
 mod submodule_cli;
 mod terminal;
 mod tree_plumbing_cli;
+mod url_parse_cli;
 mod worktree_cli;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -79,7 +82,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[command(
     name = "rgit",
     version,
-    about = "An experimental rewrite of Git using Rust."
+    about = "An experimental rewrite of Git using Rust.",
+    disable_help_subcommand = true
 )]
 struct Cli {
     #[command(flatten)]
@@ -1649,8 +1653,8 @@ fn dispatch(
         selection.query_layout = matches!(name, "rev-parse" | "repo");
         if name == "config" {
             config_cli::normalize(&mut argv, index);
-        } else if name == "help" {
-            global::normalize_help(&mut argv, index);
+        } else if name == "scalar" {
+            scalar_cli::normalize(&mut argv, index, &mut selection.start)?;
         } else if matches!(name, "init" | "init-db")
             && (selection.git_dir.is_some() || selection.work_tree.is_some())
         {
@@ -1727,6 +1731,8 @@ fn dispatch_args(
                                         | "version"
                                         | "var"
                                         | "help"
+                                        | "scalar"
+                                        | "url-parse"
                                         | "repo"
                                         | "bugreport"
                                         | "diagnose"
@@ -1788,7 +1794,15 @@ fn dispatch_args(
         };
         if !matches!(
             subcommand.as_str(),
-            "init" | "init-db" | "clone" | "version" | "show-index" | "get-tar-commit-id"
+            "init"
+                | "init-db"
+                | "clone"
+                | "version"
+                | "show-index"
+                | "get-tar-commit-id"
+                | "help"
+                | "scalar"
+                | "url-parse"
         ) {
             if let Some(initial) = settings.take()
                 && cli.options.config_overrides.is_empty()
@@ -1871,7 +1885,7 @@ fn dispatch_args(
             }
             // These commands require an alias or extension. Preserve their
             // documented refusal instead of treating them as typos.
-            if let Some(command @ ("hook" | "scalar" | "completion" | "prompt")) = name.to_str() {
+            if let Some(command @ ("hook" | "completion" | "prompt")) = name.to_str() {
                 return Err(format!("unknown Git command '{command}'").into());
             }
             if let Some(correction) = name.to_str().and_then(|s| global::correction(s, &settings))
@@ -1946,8 +1960,9 @@ fn dispatch_args(
         argv.extend(rest.iter().cloned());
         if argv[index] == "config" {
             config_cli::normalize(&mut argv, index);
-        } else if argv[index] == "help" {
-            global::normalize_help(&mut argv, index);
+        } else if argv[index] == "scalar" {
+            let mut alias_start = start.to_path_buf();
+            scalar_cli::normalize(&mut argv, index, &mut alias_start)?;
         }
         argv = normalize_args(argv);
     }
@@ -6203,6 +6218,34 @@ mod tests {
                 &["rgit", "name-rev", "--tags", "--name-only", "HEAD"],
                 &["rgit", "reflog", "expire", "--dry-run", "--all"],
                 &["rgit", "interpret-trailers", "--parse"],
+                &["rgit", "help", "-a", "--no-aliases"],
+                &["rgit", "help", "-g"],
+                &["rgit", "help", "status"],
+                &[
+                    "rgit",
+                    "scalar",
+                    "clone",
+                    "--no-maintenance",
+                    "--full-clone",
+                    "--no-src",
+                    "./source",
+                    "enlist",
+                ],
+                &[
+                    "rgit",
+                    "scalar",
+                    "reconfigure",
+                    "-a",
+                    "--maintenance=disable",
+                ],
+                &["rgit", "scalar", "run", "commit-graph"],
+                &[
+                    "rgit",
+                    "url-parse",
+                    "-c",
+                    "host",
+                    "https://example.com/repo.git",
+                ],
                 &["rgit", "shortlog", "--group=trailer:Acked-by", "HEAD"],
                 &["rgit", "check-mailmap", "--stdin"],
                 &["rgit", "var", "-l"],

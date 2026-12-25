@@ -27,6 +27,7 @@ pub struct RunOutput {
 }
 
 struct Capture {
+    cwd: PathBuf,
     args: Vec<OsString>,
     input: Rc<Input>,
     stderr: Vec<u8>,
@@ -59,6 +60,7 @@ pub fn run_in_process(request: RunRequest) -> RunOutput {
         };
     }
     let capture = Capture {
+        cwd: request.cwd.clone(),
         args: request.args.clone(),
         input: Rc::new(Input {
             bytes: request.stdin,
@@ -86,6 +88,16 @@ pub fn run_in_process(request: RunRequest) -> RunOutput {
 
 pub(crate) fn captured() -> bool {
     CAPTURE.with_borrow(Option::is_some)
+}
+
+pub(crate) fn current_dir() -> io::Result<PathBuf> {
+    CAPTURE.with_borrow(|context| {
+        if let Some(capture) = context {
+            Ok(capture.cwd.clone())
+        } else {
+            std::env::current_dir()
+        }
+    })
 }
 
 pub(crate) fn require_process() -> io::Result<()> {

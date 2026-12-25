@@ -231,6 +231,7 @@ pub mod submodule;
 pub mod text_plumbing;
 pub mod trailers;
 pub mod transport;
+pub mod url_parse;
 pub mod write;
 
 /// Operation errors retain their underlying causes.

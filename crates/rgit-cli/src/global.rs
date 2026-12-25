@@ -417,15 +417,17 @@ pub(super) fn unknown_option(globals: &[OsString]) -> bool {
 }
 
 // Completion vocabulary for the supported repository and CLI settings.
-const CONFIG_KEYS: &[&str] = &[
+pub(crate) const CONFIG_KEYS: &[&str] = &[
     "advice.addEmptyPathspec",
     "advice.detachedHead",
     "advice.statusHints",
     "alias.<name>.command",
+    "am.keepCR",
     "branch.<name>.merge",
     "branch.<name>.remote",
     "color.ui",
     "commit.gpgSign",
+    "commitGraph.changedPaths",
     "core.attributesFile",
     "core.autocrlf",
     "core.bare",
@@ -434,15 +436,20 @@ const CONFIG_KEYS: &[&str] = &[
     "core.editor",
     "core.fileMode",
     "core.fsmonitor",
+    "core.fsync",
+    "core.fsyncMethod",
     "core.hooksPath",
     "core.ignoreCase",
     "core.logAllRefUpdates",
     "core.pager",
     "core.quotePath",
     "core.repositoryFormatVersion",
+    "core.safecrlf",
     "core.sharedRepository",
     "core.sparseCheckout",
+    "core.sparseCheckoutCone",
     "core.symlinks",
+    "core.untrackedCache",
     "core.worktree",
     "diff.algorithm",
     "extensions.objectFormat",
@@ -451,64 +458,34 @@ const CONFIG_KEYS: &[&str] = &[
     "extensions.refStorage",
     "extensions.relativeWorktrees",
     "extensions.worktreeConfig",
+    "feature.manyFiles",
+    "fetch.showForcedUpdates",
+    "fetch.unpackLimit",
+    "fetch.writeCommitGraph",
+    "gc.auto",
     "help.autoCorrect",
     "include.path",
     "includeIf.<condition>.path",
+    "index.skipHash",
+    "index.sparse",
+    "index.threads",
+    "index.version",
     "init.defaultBranch",
     "init.defaultObjectFormat",
     "init.defaultRefFormat",
+    "log.excludeDecoration",
+    "maintenance.repo",
+    "merge.renames",
+    "merge.stat",
+    "pack.useBitmaps",
+    "receive.autoGC",
     "remote.<name>.url",
     "safe.bareRepository",
     "safe.directory",
+    "scalar.repo",
     "sequence.editor",
+    "status.aheadBehind",
     "status.relativePaths",
     "user.email",
     "user.name",
 ];
-
-pub(super) fn normalize_help(args: &mut Vec<OsString>, index: usize) {
-    let Some(mode) = args.get(index + 1).and_then(|arg| arg.to_str()) else {
-        return;
-    };
-    let rest = &args[index + 2..];
-    if mode == "--exclude-guides" && rest.is_empty() {
-        args.truncate(index + 1);
-        return;
-    }
-    let kind = match mode {
-        "-a" | "--all"
-            if rest.iter().all(|v| {
-                matches!(
-                    v.to_str(),
-                    Some(
-                        "--no-verbose"
-                            | "--verbose"
-                            | "--no-aliases"
-                            | "--no-external-commands"
-                            | "--exclude-guides"
-                    )
-                )
-            }) =>
-        {
-            let verbose = rest
-                .iter()
-                .rev()
-                .find(|v| *v == "--verbose" || *v == "--no-verbose")
-                .is_none_or(|v| v == "--verbose");
-            match (verbose, rest.iter().any(|v| v == "--no-aliases")) {
-                (true, true) => "help-all",
-                (true, false) => "help-all,alias",
-                (false, true) => "builtins",
-                (false, false) => "builtins,alias",
-            }
-        }
-        _ if !rest.is_empty() => return,
-        "-g" | "--guides" => "guides",
-        "--user-interfaces" => "interfaces",
-        "-c" | "--config" | "--config-for-completion" => "config",
-        "--config-sections-for-completion" => "config-sections",
-        _ => return,
-    };
-    args.truncate(index);
-    args.extend(["list-cmds".into(), kind.into()]);
-}

@@ -62,6 +62,9 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit fsck [--[no-]dangling] [--unreachable] [--lost-found] [--name-objects] [--cache] [--no-reflogs] [--connectivity-only] [--[no-]full] [--strict] [--verbose] [--tags] [--root]` | Report corrupt, missing, unreachable and dangling objects and validate repository metadata, the commit-graph, the MIDX and reachability bitmaps. Full scans are the default. As in C Git, an absent object is missing only when reachable and not promised by an object in a `.promisor` pack; a ref naming an absent object reports `<ref>: invalid sha1 pointer`; an unreadable loose ref (`badRefContent`, status 10) or invalid loose name (`badRefName`, status 8) is reported without dropping the roots of the other refs. Blobs that a tree names `.gitmodules` (in any ASCII case) are checked as described in [upstream matrix batch 2](#upstream-matrix-batch-2-pwr-598). |
 | `rgit clean (-n\|--dry-run\|-f) [-d] [-x\|-X] [-e <pattern>...]` | Preview or remove untracked entries with explicit intent. Command-line exclusions take precedence and remain active with `-x`. Scope starts at the `-C` directory. |
 | `rgit push [-u\|--set-upstream] [--all\|--mirror] [--force] [--force-with-lease[=<ref>[:<expect>]]] [--[no-]force-if-includes] [--delete] [--tags] [--atomic] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. A leading `+` on a refspec forces that destination alone. Rejected or unacknowledged updates exit 1. `--atomic` updates every ref or none. |
+| `rgit help [-a\|--all] [--[no-]verbose] [--[no-]aliases] [-g\|--guides] [-c\|--config] [--user-interfaces\|--developer-interfaces] [<command>\|<guide>]` | Built-in top-level usage, categorized command listings aligned with `list-cmds`, built-in concept guides, sorted config keys, and per-command help. External viewers (`-m`/`--man`, `-w`/`--web`, `-i`/`--info`) are explicitly refused per ADR-0007. |
+| `rgit scalar [-C <dir>] [-c <k>=<v>] clone\|list\|register\|unregister\|reconfigure\|diagnose\|delete\|run\|version\|help` | Native monorepo enlistment manager with cone sparse-checkout, single-lock atomic config publication, `scalar.repo` registration, fail-closed non-symlink-following deletion, and native maintenance tasks without OS background schedulers (ADR-0003, ADR-0007). |
+| `rgit url-parse [-c <component>] [--] <url>...` | Validate Git URLs (explicit `scheme://` and SCP-like `[user@]host:path`) and extract normalized `scheme`, `user`, `password`, `host`, `port`, or `path` components matching C Git 2.56.0 byte-for-byte. |
 
 `-C` accepts one directory. A rev-parse invocation can combine queries. Other
 commands/options fail explicitly. JSON output and full Git
@@ -4753,3 +4756,52 @@ worktree hashing and strict C Git fsck are outside the timed commands. The
 comparison checks raw stdout, worktree contents and modes, logical stage
 entries (excluding checkout-specific inode and timestamp data), and direct
 and symbolic refs. Any mismatch fails the replay.
+
+## Native `scalar`, `help`, and `url-parse` (PWR-996)
+
+- **`rgit scalar`** implements `clone`, `list`, `register`, `unregister`,
+  `reconfigure`, `diagnose`, `delete`, `run`, `version`, and `help` with
+  leading `-C <dir>` and `-c <key>=<value>` overrides.
+  - `scalar clone` creates `<enlistment>/src` by default (or `<enlistment>`
+    with `--no-src`), initializes cone sparse-checkout unless `--full-clone`,
+    applies recommended monorepo settings (`core.fsmonitor = false` per
+    ADR-0006/ADR-0007 so native transport/prefetch stays admitted without an
+    external fsmonitor daemon, `core.untrackedCache = true`,
+    `feature.manyFiles = true`, `index.threads = true`, `index.version = 4`,
+    `index.skipHash = true`, `pack.useBitmaps = false`, etc.) in one locked
+    repository config update, and registers the canonicalized worktree path in
+    global `scalar.repo` via lock-then-rename CAS.
+  - `--maintenance=enabled|disabled` and `reconfigure --maintenance=enable|disable|keep`
+    update global `maintenance.repo` only; rgit never installs or invokes OS
+    background schedulers (`cron`, `launchd`, `systemd`, `schtasks`) per ADR-0007.
+  - `scalar delete <enlistment>` fails closed if the target is a symlink
+    (including trailing-slash symlink spellings), missing, not an enlistment,
+    or contains the current working directory. It never auto-ascends to a
+    parent directory when deleting a standalone repository named `src`, and
+    removes the enlistment exclusively through handle-anchored `fsx::Anchor`
+    operations without descending through symlinks.
+  - `scalar register`, `reconfigure`, `diagnose`, and `run` enforce repository
+    ownership and `safe.directory` / `safe.bareRepository` admission before
+    reading or modifying repository state.
+  - `scalar clone --no-tags` omits local tag refs and persists
+    `remote.origin.tagOpt = --no-tags` for subsequent fetches.
+  - `scalar run <task>` executes native `rgit-core` maintenance tasks
+    (`config`, `commit-graph`, `loose-objects`, `incremental-repack`/`pack-files`,
+    `pack-refs`, `prefetch`/`fetch`, `all`).
+  - Crash-cut failpoints (`--features failpoints`): `scalar.clone-before-config`,
+    `scalar.clone-before-register`, `scalar.register-before-publish`,
+    `scalar.unregister-before-publish`, `scalar.reconfigure-before-write`,
+    `scalar.delete-before-unregister`, `scalar.delete-before-remove`.
+- **`rgit help`** provides native top-level usage, categorized `-a`/`--all`
+  command listings aligned with `list-cmds` (including `--[no-]verbose` and
+  `--[no-]aliases`), `-g`/`--guides` plus built-in concept guides (`attributes`,
+  `glossary`, `ignore`, `pathspec`, `revisions`, `rgit-compatibility`,
+  `workflows`), `-c`/`--config` sorted configuration keys,
+  `--user-interfaces`, `--developer-interfaces`, and per-command help for every
+  built-in command. External viewers (`-m`/`--man`, `-w`/`--web`, `-i`/`--info`)
+  are explicitly refused per ADR-0007.
+- **`rgit url-parse`** validates explicit `scheme://` and SCP-like
+  `[user@]host:path` URLs and extracts normalized `scheme`, `user`, `password`,
+  `host`, `port`, and `path` components via `-c`/`--component` (cleared by
+  `--no-component`), matching black-box C Git 2.56.0 exit codes, stdout, and
+  error classifications byte-for-byte.
