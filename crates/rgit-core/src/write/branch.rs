@@ -925,7 +925,7 @@ impl LocalRepository {
         let path = join(b"logs", name);
         let (mut file, created) = anchor.open_append(&path, 0o666)?;
         file.write_all(&log_line(self.hash(), old, new, signature, message)?)?;
-        file.sync_all()?;
+        crate::fsx::write_through(&file)?;
         if created {
             sync_parent(anchor, &path)?;
         }
@@ -941,7 +941,7 @@ impl LocalRepository {
                 // Windows needs write access to flush; packed/external writers
                 // retain their own durability guarantees there.
                 if cfg!(unix) {
-                    file.sync_all()?;
+                    crate::fsx::write_through(&file)?;
                     sync_parent(&objects, &path)?;
                 }
             }

@@ -86,6 +86,11 @@ impl TreeSnapshot {
         Ok(ids)
     }
 
+    /// Trees read (and synced if loose) while taking this snapshot.
+    pub(super) fn tree_ids(&self) -> impl Iterator<Item = crate::ObjectId> + '_ {
+        self.directories.values().map(|&oid| oid.into())
+    }
+
     pub(super) fn discard_existing(&self, plan: &mut super::commit::TreePlan) {
         let known: BTreeSet<_> = self.directories.values().copied().collect();
         plan.objects.retain(|(id, _)| !known.contains(&id.oid()));
@@ -187,14 +192,29 @@ impl LocalRepository {
                 validate_names(self, staged.keys().map(Vec::as_slice))?;
                 let objects = self.common.sub(b"objects")?;
                 let mut sync = BTreeSet::new();
-                for oid in directories.values().copied().collect::<BTreeSet<_>>() {
+                let trees: BTreeSet<_> = directories.values().copied().collect();
+                // Listing all 256 loose shards costs more than looking up
+                // a moderate number of names.
+                let list_shards = trees.len() > 4096 && !super::object::failpoint_active();
+                let loose = if list_shards {
+                    None
+                } else {
+                    Some(loose_objects(&objects, &trees)?)
+                };
+                for oid in trees {
                     if reader.replacement_oid(oid).map_err(boxed)? != oid {
                         return self.walk_checkout_tree(reader, root, false, None);
                     }
-                    if ((!super::object::failpoint_active() && !reader.may_be_loose(oid))
-                        || super::object::check_loose_path(&objects, &oid.into())?.is_none())
-                        && reader.packed_kind(oid).map_err(boxed)? == Some(ObjectKind::Tree)
-                    {
+                    let absent = match &loose {
+                        Some(loose) => !loose.contains(&oid),
+                        None => {
+                            !reader.may_be_loose(oid)
+                                || super::object::check_loose_path(&objects, &oid.into())?.is_none()
+                        }
+                    };
+                    // Each ID was hashed above as a tree, so an object with
+                    // that name is one. Its delta chain needs no reading.
+                    if absent && reader.is_packed(oid).map_err(boxed)? {
                         continue;
                     }
                     let (object, loose) = reader.read_with_origin(oid).map_err(boxed)?;
@@ -686,6 +706,40 @@ pub(super) fn encode_index_with(
     Ok(body)
 }
 
+/// Encode an index whose `TREE` extension names each directory that hashes to
+/// one of the `known` trees, all of which must already be durable. Later
+/// commands can then skip those directories, as after a C Git checkout.
+pub(super) fn encode_index_with_trees(
+    hash: HashKind,
+    requested: u8,
+    entries: &[Entry<'_>],
+    known: &[crate::ObjectId],
+) -> Result<Vec<u8>, Error> {
+    let mut body = encode_index_body(hash, requested, entries, &[])?;
+    if !known.is_empty() {
+        let rows = entries.iter().map(|entry| crate::store::index::EntryRef {
+            path: entry.path,
+            mode: entry.stat[6],
+            id: entry.oid.into(),
+            stat: crate::inspection::Stat::default(),
+            stage: entry.stage,
+            assume_valid: entry.assume_valid,
+            skip_worktree: entry.skip_worktree,
+            intent_to_add: entry.intent_to_add,
+        });
+        let trees = crate::status::cache_tree::CacheTree::retained(rows, known, hash)?;
+        body.extend_from_slice(b"TREE");
+        body.extend_from_slice(
+            &u32::try_from(trees.len())
+                .map_err(|_| Error::UnsupportedCapability("cache-tree size"))?
+                .to_be_bytes(),
+        );
+        body.extend_from_slice(&trees);
+    }
+    body.extend_from_slice(crate::inspection::hash_bytes(hash, &body)?.as_slice());
+    Ok(body)
+}
+
 pub(super) fn encode_index_body(
     hash: HashKind,
     requested: u8,
@@ -754,6 +808,51 @@ pub(super) fn entry(path: &[u8], leaf: Leaf) -> Entry<'_> {
         intent_to_add: false,
         path,
     }
+}
+
+/// The members of `ids` that have a loose file. Look up a large set from
+/// several threads: each lookup is one independent system call.
+fn loose_objects(objects: &Anchor, ids: &BTreeSet<Oid>) -> Result<BTreeSet<Oid>, Error> {
+    let find = |ids: &[Oid]| -> Result<Vec<Oid>, Error> {
+        let mut found = Vec::new();
+        for &id in ids {
+            if super::object::check_loose_path(objects, &id.into())?.is_some() {
+                found.push(id);
+            }
+        }
+        Ok(found)
+    };
+    let ids: Vec<_> = ids.iter().copied().collect();
+    let lanes = if super::object::failpoint_active() {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(4))
+            .min(ids.len() / 128)
+            .max(1)
+    };
+    let mut chunks = ids.chunks(ids.len().div_ceil(lanes).max(1));
+    let first = chunks.next().unwrap_or_default();
+    let io = crate::fsx::current_io_scope();
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for chunk in chunks {
+            let io = io.clone();
+            workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _guard = crate::fsx::enter_io_scope(io);
+                find(chunk)
+            })?);
+        }
+        let mut found = BTreeSet::from_iter(find(first)?);
+        for worker in workers {
+            found.extend(
+                worker
+                    .join()
+                    .map_err(|_| Error::UnsupportedCapability("object lookup worker panicked"))??,
+            );
+        }
+        Ok(found)
+    })
 }
 
 pub(super) fn validate_names<'a>(
@@ -859,6 +958,9 @@ struct Change {
     leaf: Leaf,
     clean_worktree: Option<(Oid, u64)>,
     smudged: bool,
+    /// The bytes are a local merge or a kept local edit, not a projection of
+    /// `leaf.oid`. Its index row must never look clean.
+    diverged: bool,
     // Keep the logical mode for index and patch consumers while writing a
     // regular target-text file on worktrees with link emulation enabled.
     emulate_link: bool,
@@ -922,6 +1024,7 @@ impl Change {
             leaf,
             clean_worktree: None,
             smudged: false,
+            diverged: false,
             emulate_link: false,
         }
     }
@@ -960,6 +1063,9 @@ pub(super) struct Checkout {
     replaced_modules: BTreeMap<Vec<u8>, (Anchor, Oid)>,
     observed: BTreeMap<Vec<u8>, Option<Meta>>,
     clean: BTreeMap<Vec<u8>, Change>,
+    /// Stat data of the leaves this checkout installed, taken from the
+    /// published inode. Filled by `apply`, possibly from several lanes.
+    installed: std::sync::Mutex<BTreeMap<Vec<u8>, Meta>>,
     trust_mode: bool,
     filter_attributes: bool,
 }
@@ -1345,6 +1451,7 @@ impl Checkout {
                     self.remove.remove(path);
                     let mut keep = Change::new(local, data.clone());
                     keep.smudged = true;
+                    keep.diverged = true;
                     keep.spool(repo, &mut self.images)?;
                     self.write.insert(path.clone(), keep);
                     let mut preimage = Change::new(local, data);
@@ -1409,6 +1516,7 @@ impl Checkout {
                     // Journal the physical worktree result separately from the
                     // destination blob, which remains in the index for clean merges.
                     change.smudged = true;
+                    change.diverged = true;
                 }
                 // No base and no staged conflict to reconcile.
                 (None, _, _, _) => continue,
@@ -1526,6 +1634,7 @@ impl Checkout {
             gitlinks,
             observed: BTreeMap::new(),
             clean: BTreeMap::new(),
+            installed: std::sync::Mutex::default(),
             filter_attributes: false,
             trust_mode: config
                 .boolean(b"core", b"filemode")
@@ -1976,100 +2085,67 @@ impl Checkout {
             .transpose()
     }
 
-    /// Only refresh entries for which the installed, unconverted bytes
-    /// still hash to the stage-zero object. Never bless a racing edit.
-    /// Preserve extension-bearing and noncanonical images byte for byte.
+    /// `bytes` with the stat data of every leaf `apply` installed, so that a
+    /// raw stat comparison (`git diff-files`) finds them clean without
+    /// reading them. As in C Git this includes symlinks and converted files,
+    /// whose recorded size is that of the worktree file. The stat comes from
+    /// the inode whose content was authenticated while it was written, so a
+    /// later edit or replacement no longer matches it. Rows that stand for
+    /// other content (conflict stages, local merges) are left alone.
     pub(super) fn refreshed_index(
         &self,
         repo: &LocalRepository,
         bytes: &[u8],
     ) -> Result<Option<Vec<u8>>, Error> {
-        if self.write.is_empty() {
+        let installed = self
+            .installed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if installed.is_empty() {
             return Ok(None);
         }
-        let Ok(mut index) = index::decode(bytes, repo.hash()) else {
-            return Ok(None);
-        };
-        if !index.extensions.is_empty() {
-            return Ok(None);
-        }
-        let wt = repo.workdir()?;
-        let mut changed = false;
-        #[cfg(unix)]
-        let mut parents = crate::fsx::DirCache::new(wt);
-        for row in &mut index.entries {
+        super::index::stat::patch(bytes, repo.hash(), |row| {
             if row.stage != 0 || row.skip_worktree {
-                continue;
+                return None;
             }
-            let Some(change) = self.write.get(row.path) else {
-                continue;
-            };
-            if change.smudged
-                || change.leaf.mode == 0o120000
-                || change.leaf.mode != row.stat[6]
-                || change.clean_worktree.map(|(id, _)| id) != Some(row.oid)
-            {
-                continue;
+            let change = self.write.get(row.path)?;
+            if change.diverged || change.leaf.mode != row.mode || change.leaf.oid != row.id.oid() {
+                return None;
             }
-            #[cfg(unix)]
-            let (parent, name) = {
-                let (dir, name) = split_leaf(row.path);
-                (parents.get_held(dir)?, name)
-            };
-            #[cfg(not(unix))]
-            let (parent, name) = (wt, row.path);
-            let crate::fsx::OpenRegular::File(file, meta) = parent.open_regular(name)? else {
-                continue;
-            };
-            if !matches_regular(file, meta, change, true, Some(&self.images))? {
-                continue;
-            }
-            #[cfg(unix)]
-            let current = parents.lstat(row.path)?;
-            #[cfg(not(unix))]
-            let current = wt.lstat(row.path)?;
-            if current != Some(meta) {
-                continue;
-            }
-            let stat = super::index::stat_of_meta(&meta);
-            row.stat = [
-                stat.ctime.secs,
-                stat.ctime.nsecs,
-                stat.mtime.secs,
-                stat.mtime.nsecs,
-                stat.dev,
-                stat.ino,
-                change.leaf.mode,
-                stat.uid,
-                stat.gid,
-                stat.size,
-            ];
-            changed = true;
-        }
-        if !changed {
-            return Ok(None);
-        }
-        let mut body = index::encode_body(&index.entries, index.version, repo.hash())?;
-        body.extend_from_slice(crate::inspection::hash_bytes(repo.hash(), &body)?.as_slice());
-        Ok(Some(body))
+            installed.get(row.path).map(super::index::stat_of_meta)
+        })
     }
 
-    /// The journal pins exact pre/post index bytes across every crash cut.
-    /// After clearing it, a stat-only refresh can race another writer. An
-    /// unsuccessful refresh must leave that writer's index untouched.
-    pub(super) fn refresh_published(
+    /// [`Self::refreshed_index`] for an index that is otherwise unchanged.
+    /// Publishing it makes the file newer, so rows that were racy against the
+    /// old one must be proven or cleared here.
+    pub(super) fn restamped_index(
         &self,
         repo: &LocalRepository,
+        wt: &Anchor,
         bytes: &[u8],
-    ) -> Result<(), Error> {
-        if let Some(refreshed) = self.refreshed_index(repo, bytes)? {
-            let mut lock = super::LockFile::acquire_at(&repo.git, b"index")?;
-            if read(&repo.git, b"index", INDEX_LIMIT)?.as_deref() == Some(bytes) {
-                lock.write_all(&refreshed)?;
-                lock.commit()?;
-            }
-        }
-        Ok(())
+        modified: std::time::SystemTime,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let Some(image) = self.refreshed_index(repo, bytes)? else {
+            return Ok(None);
+        };
+        let mut racy =
+            super::index::stat::Racy::new(Some(modified), repo.hash(), Some((wt, &repo.store)));
+        let cleared = super::index::stat::patch(&image, repo.hash(), |row| {
+            let carried = row.stage == 0
+                && row.mode != 0o160000
+                && !row.assume_valid
+                && !row.skip_worktree
+                && !row.intent_to_add
+                && !self.write.contains_key(row.path);
+            (carried && racy.must_smudge(row.path, &row.id, &row.stat)).then_some(
+                crate::inspection::Stat {
+                    size: 0,
+                    ..row.stat
+                },
+            )
+        })?;
+        Ok(Some(cleared.unwrap_or(image)))
     }
 
     pub(super) fn projected_files(&self) -> impl Iterator<Item = (&[u8], Leaf, u64)> {
@@ -2534,7 +2610,23 @@ impl Checkout {
             && !super::object::failpoint_active()
             && self.case_moves.is_empty()
             && donors.is_none_or(|d| !d.has_donor());
-        if parallel {
+        // A small checkout gains nothing from extra lanes, and donors are not
+        // shared between threads. Either way a separate drive flush per file
+        // would dominate, so stage bounded batches in one lane.
+        #[cfg(target_os = "macos")]
+        let one_lane = !self.write.is_empty()
+            && !super::object::failpoint_active()
+            && self.case_moves.is_empty()
+            && (self.write.len() < 64 || donors.is_some_and(Donors::has_donor));
+        #[cfg(not(target_os = "macos"))]
+        let one_lane = false;
+        if one_lane {
+            #[cfg(target_os = "macos")]
+            {
+                let files: Vec<_> = self.write.iter().collect();
+                self.write_batches(wt, &files, donors, BTreeMap::new(), 1)?;
+            }
+        } else if parallel {
             let files: Vec<_> = self.write.iter().collect();
             let lanes = checkout_lanes();
             let size = files.len().div_ceil(lanes);
@@ -2552,7 +2644,7 @@ impl Checkout {
                         let _guard = crate::fsx::enter_io_scope(io);
                         #[cfg(target_os = "macos")]
                         if chunk.len() >= 16 {
-                            return self.write_batches(wt, chunk, created, lanes);
+                            return self.write_batches(wt, chunk, None, created, lanes);
                         }
                         self.write_files(wt, chunk.iter().copied(), None, created)
                     })?);
@@ -2578,13 +2670,17 @@ impl Checkout {
         &self,
         wt: &Anchor,
         files: &[(&Vec<u8>, &Change)],
+        donors: Option<&Donors>,
         mut created: BTreeMap<Vec<u8>, Meta>,
         lanes: usize,
     ) -> Result<(), Error> {
         // Bound live temp files and parent descriptors across lanes.
         let mut handles = Vec::new();
         let mut reader = ReadSession::new(&self.db);
-        for batch in files.chunks(checkout_batch(crate::fsx::descriptor_limit(), lanes)) {
+        let cloning = donors.filter(|donors| donors.has_donor());
+        // A staged clone also keeps its donor open.
+        let budget = lanes * if cloning.is_some() { 2 } else { 1 };
+        for batch in files.chunks(checkout_batch(crate::fsx::descriptor_limit(), budget)) {
             let mut staged = Vec::with_capacity(batch.len());
             for &(path, change) in batch {
                 let (parent, leaf) = cached_publication_parent(
@@ -2604,7 +2700,9 @@ impl Checkout {
                 require_identity(&parent, leaf, expected)?;
                 if change.is_symlink() {
                     self.confirm_leaf(path, &parent, leaf)?;
-                    publish_file(&parent, leaf, change, expected, None, None, None)?;
+                    let (_, meta) =
+                        publish_file(&parent, leaf, change, expected, None, None, None)?;
+                    self.record_installed(path, meta);
                     continue;
                 }
                 let name = format!(".rgit-checkout-{}", unique_suffix()).into_bytes();
@@ -2613,6 +2711,44 @@ impl Checkout {
                 } else {
                     0o666
                 };
+                // A clone needs the whole blob for its byte comparison.
+                let buffered;
+                let change = if change.deferred && cloning.is_some() {
+                    buffered = Change {
+                        emulate_link: change.emulate_link,
+                        ..Change::new(change.leaf, change.resolve(&mut reader, &self.images)?)
+                    };
+                    &buffered
+                } else {
+                    change
+                };
+                // The batch sync below covers the clone like any other leaf.
+                if let Some(donors) = cloning
+                    && let Some(donor) = donors.materialize(
+                        &parent,
+                        &name,
+                        path,
+                        change.leaf,
+                        &change.data,
+                        false,
+                    )?
+                {
+                    let file = match parent.open_read(&name) {
+                        Ok((file, _)) => file,
+                        Err(error) => {
+                            let _ = parent.unlink(&name);
+                            return Err(error);
+                        }
+                    };
+                    let temp = StagedLeaf {
+                        parent,
+                        file,
+                        name,
+                        published: false,
+                    };
+                    staged.push((path, expected, temp, Some(donor)));
+                    continue;
+                }
                 let file = parent.create_new(&name, mode)?;
                 let mut temp = StagedLeaf {
                     parent,
@@ -2636,11 +2772,11 @@ impl Checkout {
                         .map_err(boxed)?;
                     writer.flush()?;
                 }
-                staged.push((path, expected, temp));
+                staged.push((path, expected, temp, None));
             }
-            crate::fsx::sync_checkout_files(staged.iter().map(|(_, _, temp)| &temp.file))?;
+            crate::fsx::sync_files(staged.iter().map(|(_, _, temp, _)| &temp.file))?;
             let mut dirty = HashMap::new();
-            for (path, expected, mut temp) in staged {
+            for (path, expected, mut temp, donor) in staged {
                 // Revalidate both bindings after the batch barrier.
                 let (parent, leaf) = cached_publication_parent(
                     wt,
@@ -2656,12 +2792,17 @@ impl Checkout {
                 }
                 self.confirm_leaf(path, parent, leaf)?;
                 require_identity(parent, leaf, expected)?;
+                let before = temp.parent.lstat(&temp.name)?;
                 if expected.is_some() {
                     parent.replace_worktree(&temp.name, leaf)?;
                 } else {
                     parent.rename_noreplace(&temp.name, leaf)?;
                 }
                 temp.published = true;
+                self.record_installed(path, installed_meta(before, parent.lstat(leaf)?));
+                if let (Some(donors), Some(donor)) = (donors, donor) {
+                    donors.record(parent, leaf, &donor);
+                }
                 dirty.entry(parent_id).or_insert_with(|| parent.clone());
             }
             for parent in dirty.values() {
@@ -2707,7 +2848,7 @@ impl Checkout {
                 stream = Some(&mut reader);
                 change
             };
-            if let Some(donor) = publish_file(
+            let (donor, meta) = publish_file(
                 parent,
                 leaf,
                 change,
@@ -2715,13 +2856,25 @@ impl Checkout {
                 stream,
                 donors.map(|d| (d, path.as_slice())),
                 None,
-            )? && let Some(donors) = donors
+            )?;
+            self.record_installed(path, meta);
+            if let Some(donor) = donor
+                && let Some(donors) = donors
             {
                 donors.record(parent, leaf, &donor);
             }
             failpoint("checkout.after-leaf")?;
         }
         Ok(())
+    }
+
+    fn record_installed(&self, path: &[u8], meta: Option<Meta>) {
+        if let Some(meta) = meta {
+            self.installed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(path.to_vec(), meta);
+        }
     }
 
     fn confirm_leaf(&self, path: &[u8], parent: &Anchor, leaf: &[u8]) -> Result<(), Error> {
@@ -3268,7 +3421,7 @@ pub(super) fn replace_regular(
         None,
         Some(previous),
     )
-    .map(|_| ())
+    .map(drop)
 }
 
 #[cfg(target_os = "macos")]
@@ -3306,7 +3459,7 @@ fn publish_file(
     stream: Option<&mut ReadSession<&ObjectDatabase>>,
     clone: Option<(&Donors, &[u8])>,
     previous: Option<&[u8]>,
-) -> Result<Option<DonorFile>, Error> {
+) -> Result<(Option<DonorFile>, Option<Meta>), Error> {
     let temp = format!(".rgit-checkout-{}", unique_suffix());
     let temp = temp.as_bytes();
     let cloned = if change.is_symlink() {
@@ -3323,17 +3476,27 @@ fn publish_file(
             }
             require_identity(parent, leaf, expected)?;
         }
+        let staged = parent.lstat(temp)?;
         if expected.is_some() {
             parent.replace_worktree(temp, leaf)?;
         } else {
             parent.rename_noreplace(temp, leaf)?;
         }
-        parent.sync()
+        parent.sync()?;
+        Ok(installed_meta(staged, parent.lstat(leaf)?))
     })();
     if result.is_err() {
         let _ = parent.unlink(temp);
     }
-    result.map(|()| cloned)
+    result.map(|meta| (cloned, meta))
+}
+
+/// Stat data that may describe a leaf we just installed: the private file
+/// before its rename and the published one must be the same inode with the
+/// same size and content time. A rename changes only the status time.
+fn installed_meta(staged: Option<Meta>, published: Option<Meta>) -> Option<Meta> {
+    let key = |meta: Meta| (meta.id, meta.kind, meta.len, meta.mtime);
+    published.filter(|&now| staged.map(key) == Some(key(now)))
 }
 
 enum Publication<'a, 'db> {
@@ -3583,6 +3746,7 @@ fn checkout_observations_share_ancestors_within_each_barrier() -> Result<(), Err
             clean: BTreeMap::new(),
             trust_mode: true,
             filter_attributes: false,
+            installed: std::sync::Mutex::default(),
         };
         let (result, io) = crate::fsx::measure_io(|| {
             plan.observe(&root, &Tree::new(), true, None, false)?;
@@ -3633,6 +3797,7 @@ mod directory_replacement_tests {
             clean: BTreeMap::new(),
             trust_mode: true,
             filter_attributes: false,
+            installed: std::sync::Mutex::default(),
         })
     }
 

@@ -624,7 +624,11 @@ impl Repository {
         } else {
             None
         };
-        super::index::smudge_racy_entries(&mut state, snapshot.bytes().is_some());
+        super::index::smudge_racy_entries(
+            &mut state,
+            snapshot.bytes().is_some(),
+            local.workdir().ok().map(|wt| (wt, &local.store)),
+        );
         let mut resolve_undo = std::mem::take(&mut state.resolve_undo);
         let mut rows: IndexRows = state
             .entries
@@ -1384,7 +1388,11 @@ impl Repository {
             && let Some(policy) = index_policy
             && !stats.is_empty()
         {
-            super::index::smudge_racy_entries(&mut state, snapshot.bytes().is_some());
+            super::index::smudge_racy_entries(
+                &mut state,
+                snapshot.bytes().is_some(),
+                local.workdir().ok().map(|wt| (wt, &local.store)),
+            );
             for row in &mut state.entries {
                 if let Some(stat) = stats.remove(&(row.path.clone(), row.stage)) {
                     row.stat = stat;

@@ -210,7 +210,8 @@ observed after publication, plus a lineage, which is the inode of the
 original donor. A record is fresh while the file still matches it. Content
 writes change `ctime`. Fresh records with the same lineage share extents, so
 reshare skips them and a repeated dry run reports nothing. Checkout merges
-its clone records best-effort under the ledger lock. Reshare rewrites the
+its clone records best-effort under the ledger lock, without a drive flush
+of its own. Reshare rewrites the
 ledger with the records it proved. The ledger never justifies a write. It
 only lets reshare skip work: a lost, stale or damaged ledger means verified
 work is repeated, and nothing else.

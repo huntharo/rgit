@@ -412,6 +412,7 @@ impl Anchor {
     /// Create a new file exclusively (fails if anything exists, including a
     /// dangling symlink) with Unix permission bits `mode`.
     pub(crate) fn create_new(&self, rel: &[u8], mode: u32) -> Result<File, Error> {
+        crash_cut();
         #[cfg(all(feature = "failpoints", debug_assertions))]
         observe_io("create_new", 1);
         self.inner.create_new(rel, mode)
@@ -419,12 +420,14 @@ impl Anchor {
 
     /// Create a directory; `Ok(false)` if a directory already exists there.
     pub(crate) fn mkdir(&self, rel: &[u8]) -> Result<bool, Error> {
+        crash_cut();
         self.inner.mkdir(rel)
     }
 
     /// Atomic rename that never replaces an existing entry
     /// ([`Error::AlreadyExists`]) or refuses ([`Error::UnsupportedCapability`]).
     pub(crate) fn rename_noreplace(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
+        crash_cut();
         self.inner.rename_noreplace(from, to)
     }
 
@@ -435,12 +438,14 @@ impl Anchor {
         destination: &Self,
         to: &[u8],
     ) -> Result<(), Error> {
+        crash_cut();
         self.inner.rename_to(from, &destination.inner, to)
     }
 
     /// Create a Windows lock with DELETE access and deny delete sharing.
     #[cfg(windows)]
     pub(crate) fn create_lock(&self, rel: &[u8]) -> Result<rgit_fs_win::RenameSource, Error> {
+        crash_cut();
         self.inner.create_lock(rel)
     }
 
@@ -451,6 +456,7 @@ impl Anchor {
         to: &[u8],
         mode: rgit_fs_win::RenameMode,
     ) -> Result<(), Error> {
+        crash_cut();
         self.inner.rename_lock(file, to, mode)
     }
 
@@ -462,26 +468,31 @@ impl Anchor {
     /// Atomic rename replacing `to` (lock publication only).
     #[cfg(not(windows))]
     pub(crate) fn rename_replace(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
+        crash_cut();
         self.inner.rename_replace(from, to)
     }
 
     /// Replace a checked worktree leaf with a complete temporary entry.
     pub(crate) fn replace_worktree(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
+        crash_cut();
         self.inner.rename_replace(from, to)
     }
 
     /// Hard link `to` to `from`; never replaces an existing `to`.
     pub(crate) fn hard_link(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
+        crash_cut();
         self.inner.hard_link(from, to)
     }
 
     /// Link a leaf between two held directories without following it.
     #[cfg(any(unix, windows))]
     pub(crate) fn hard_link_to(&self, from: &[u8], target: &Self, to: &[u8]) -> Result<(), Error> {
+        crash_cut();
         self.inner.hard_link_to(from, &target.inner, to)
     }
 
     pub(crate) fn unlink(&self, rel: &[u8]) -> Result<(), Error> {
+        crash_cut();
         self.inner.unlink(rel)
     }
 
@@ -490,17 +501,20 @@ impl Anchor {
     /// never blocks, and anything but a regular file (as seen on the handle)
     /// is refused. Returns the file and whether it was created.
     pub(crate) fn open_append(&self, rel: &[u8], mode: u32) -> Result<(File, bool), Error> {
+        crash_cut();
         self.inner.open_append(rel, mode)
     }
 
     /// Remove an empty directory; never follows a final symlink.
     pub(crate) fn rmdir(&self, rel: &[u8]) -> Result<(), Error> {
+        crash_cut();
         self.inner.rmdir(rel)
     }
 
     /// Create a symbolic link `rel` with target bytes `target`; never
     /// replaces an existing entry.
     pub(crate) fn symlink(&self, target: &[u8], rel: &[u8]) -> Result<(), Error> {
+        crash_cut();
         self.inner.symlink(target, rel)
     }
 
@@ -508,12 +522,14 @@ impl Anchor {
     /// filesystem has no atomic exchange.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn exchange(&self, a: &[u8], b: &[u8]) -> Result<bool, Error> {
+        crash_cut();
         self.inner.exchange(a, b)
     }
 
     /// Try cloning into a new entry on a macOS filesystem.
     #[cfg(target_os = "macos")]
     pub(crate) fn try_clone_new_file(&self, source: &File, to: &[u8]) -> Result<bool, Error> {
+        crash_cut();
         self.inner.try_clone_new_file(source, to)
     }
 
@@ -542,21 +558,108 @@ impl Anchor {
     }
 }
 
-/// Issue a file barrier for every temporary leaf, then a full drive
-/// flush per volume before any rename. On Darwin File::sync_all requests
-/// F_FULLFSYNC, which also flushes earlier writes to that device.
+/// Volumes holding data that reached the drive but may still sit in its
+/// volatile cache, each with a descriptor that can flush it. Process-wide on
+/// purpose: a publication must wait for every write that preceded it, even
+/// one made by a worker thread or on behalf of a different file.
 #[cfg(target_os = "macos")]
-pub(crate) fn sync_checkout_files<'a>(files: impl Iterator<Item = &'a File>) -> Result<(), Error> {
-    let mut volumes = std::collections::BTreeMap::new();
-    for file in files {
+static UNFLUSHED: std::sync::Mutex<std::collections::BTreeMap<u64, File>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Hand a file's data and metadata to its drive, leaving the flush of the
+/// drive's own cache to the next [`settle`]. `LockFile` settles before every
+/// rename, so no Git name is published ahead of the data it depends on.
+/// Publications that bypass `LockFile` must use [`sync_files`] instead.
+///
+/// Only Darwin separates the two steps (`fsync`, then `F_FULLFSYNC`). A
+/// complete sync happens here on every other platform.
+pub(crate) fn write_through(file: &File) -> Result<(), Error> {
+    trace_write("handoff", b"-");
+    #[cfg(target_os = "macos")]
+    {
         rustix::fs::fsync(file).map_err(std::io::Error::from)?;
-        volumes.insert(file_id(file)?.volume, file);
+        let volume = file_id(file)?.volume;
+        let mut unflushed = UNFLUSHED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let std::collections::btree_map::Entry::Vacant(entry) = unflushed.entry(volume) {
+            entry.insert(file.try_clone()?);
+        }
     }
-    for file in volumes.values() {
-        file.sync_all()?;
+    #[cfg(not(target_os = "macos"))]
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Flush every drive that still owes durability for earlier
+/// [`write_through`] calls. One `F_FULLFSYNC` covers all prior writes to its
+/// device, however many files they touched.
+///
+/// The lock is held across the flush. A concurrent publisher that finds no
+/// debt therefore knows the flush covering its own writes has finished. A
+/// failed flush keeps the debt, so a retry cannot skip it.
+pub(crate) fn settle() -> Result<(), Error> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut unflushed = UNFLUSHED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(entry) = unflushed.first_entry() {
+            trace_write("flush", b"-");
+            entry.get().sync_all()?;
+            entry.remove();
+        }
     }
     Ok(())
 }
+
+/// Make every file durable before the caller publishes any of them.
+pub(crate) fn sync_files<'a>(files: impl IntoIterator<Item = &'a File>) -> Result<(), Error> {
+    for file in files {
+        write_through(file)?;
+    }
+    settle()
+}
+
+/// Debug integration tests budget durability work and lock hold spans per
+/// command from the order of these events. `name` is at most the leaf of a
+/// lock target, never a path.
+#[cfg(debug_assertions)]
+pub(crate) fn trace_write(event: &str, name: &[u8]) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("RGIT_TEST_TRACE_WRITES").is_some()) {
+        eprintln!("rgit-test-write {event} {}", String::from_utf8_lossy(name));
+    }
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub(crate) fn trace_write(_event: &str, _name: &[u8]) {}
+
+/// Crash simulation: `RGIT_TEST_CRASH_AT=<n>` aborts the process before its
+/// `n`th change to any directory entry, counted from one. Sweeping `n` covers
+/// every on-disk state a killed command can leave, including those between
+/// named failpoints. Compiled out like `write::failpoint`.
+#[cfg(all(feature = "failpoints", debug_assertions))]
+fn crash_cut() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static TARGET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    static CHANGES: AtomicUsize = AtomicUsize::new(0);
+    let target = TARGET.get_or_init(|| {
+        std::env::var("RGIT_TEST_CRASH_AT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    });
+    if let Some(target) = *target
+        && CHANGES.fetch_add(1, Ordering::Relaxed) + 1 == target
+    {
+        std::process::abort();
+    }
+}
+
+#[cfg(not(all(feature = "failpoints", debug_assertions)))]
+#[inline(always)]
+fn crash_cut() {}
 
 /// Identity of an open file handle.
 pub(crate) fn file_id(file: &File) -> Result<FileId, Error> {

@@ -208,7 +208,8 @@ pub(super) struct Donors {
     #[cfg(target_os = "macos")]
     permissions: OnceCell<u32>,
     common: Anchor,
-    records: RefCell<Vec<ledger::Record>>,
+    /// Each donor with the leaf cloned from it.
+    records: RefCell<Vec<(Meta, Meta)>>,
     ledger: OnceCell<BTreeMap<(u64, u128), ledger::Record>>,
 }
 
@@ -479,16 +480,7 @@ impl Donors {
     /// Remember that the published `parent/leaf` shares extents with `donor`.
     pub(super) fn record(&self, parent: &Anchor, leaf: &[u8], donor: &DonorFile) {
         if let Ok(Some(meta)) = parent.lstat(leaf) {
-            let known = self
-                .ledger
-                .get_or_init(|| ledger::load(&self.common).unwrap_or_default());
-            let lineage = known
-                .get(&ledger::key(donor.meta.id))
-                .filter(|record| record.fresh(&donor.meta))
-                .map_or(donor.meta.id, |record| record.lineage);
-            let mut records = self.records.borrow_mut();
-            records.push(ledger::Record::of(&donor.meta, lineage));
-            records.push(ledger::Record::of(&meta, lineage));
+            self.records.borrow_mut().push((donor.meta, meta));
         }
     }
 
@@ -738,16 +730,24 @@ pub(super) mod ledger {
         lock.commit()
     }
 
-    pub(super) fn merge(common: &Anchor, records: &[Record]) -> Result<(), Error> {
-        let lock = LockFile::private(common, LEDGER)?;
+    /// Record `(donor, clone)` pairs. A clone joins its donor's lineage.
+    pub(super) fn merge(common: &Anchor, clones: &[(Meta, Meta)]) -> Result<(), Error> {
+        let mut lock = LockFile::private(common, LEDGER)?;
         let mut all = load(common)?;
-        for record in records {
-            all.insert(key(record.id), *record);
+        for (donor, clone) in clones {
+            let lineage = all
+                .get(&key(donor.id))
+                .filter(|record| record.fresh(donor))
+                .map_or(donor.id, |record| record.lineage);
+            for meta in [donor, clone] {
+                all.insert(key(meta.id), Record::of(meta, lineage));
+            }
         }
         while all.len() > RECORDS {
             all.pop_first();
         }
-        publish(lock, &all)
+        lock.write_all(&encode(&all))?;
+        lock.commit_hint()
     }
 
     #[cfg(test)]

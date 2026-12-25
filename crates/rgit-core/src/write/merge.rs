@@ -25,7 +25,7 @@ use super::{
     sparse_checkout::{SparsePaths, SparseWorking},
     switch::{
         BlobSource, Checkout, Images, IndexSnapshot, Leaf, Tree, TreeSnapshot, changed_paths,
-        encode_index, entry, indexed_gitlinks, validate_names,
+        encode_index, encode_index_with_trees, entry, indexed_gitlinks, validate_names,
     },
 };
 
@@ -2409,7 +2409,8 @@ impl<'a> History<'a> {
         let snapshot = IndexSnapshot::read(&self.local.git)?;
         let mut input = self.decode(&snapshot)?;
         let staged = indexed_gitlinks(&input.entries, self.sparse.is_some())?;
-        super::index::smudge_racy_entries(&mut input, snapshot.bytes().is_some());
+        let files = (self.local.workdir()?, &self.local.store);
+        let refresh = super::index::Refresh::start(&input, files);
         let mut reader = crate::store::odb::ReadSession::new(&self.db);
         let current = if state.kind == HistoryKind::Merge {
             self.local
@@ -2451,6 +2452,7 @@ impl<'a> History<'a> {
             || (state.kind == HistoryKind::Rebase && state.position == 0)
             || matches!(state.control(), Some(Control::Reset(_)));
         let mut other = TreeSnapshot::default();
+        let mut known_trees: Vec<_> = current.tree_ids().collect();
         let (plan, request, merge_heads) =
             if state.kind == HistoryKind::Merge && state.ours_strategy {
                 let mut request = self.request.clone();
@@ -2497,12 +2499,12 @@ impl<'a> History<'a> {
                     heads,
                 )
             } else if moving {
+                let moved = self
+                    .local
+                    .snapshot_tree(&mut reader, target, Some(&current))?;
+                known_trees.extend(moved.tree_ids());
                 (
-                    IntegrationPlan::clean(
-                        self.local
-                            .snapshot_tree(&mut reader, target, Some(&current))?
-                            .leaves,
-                    ),
+                    IntegrationPlan::clean(moved.leaves),
                     if state.replaying_root() && !reuse_pick {
                         let change = replay_change(&self.db, state.kind, target, state.mainline)?;
                         Some(self.replay_request(state, change)?)
@@ -2614,6 +2616,7 @@ impl<'a> History<'a> {
                 (plan, Some(request), merge_heads)
             };
         drop(reader);
+        known_trees.extend(other.tree_ids());
         let mut paths = changed_paths(ours, &plan.worktree);
         let planned_trees = if state.kind == HistoryKind::Merge && !state.fast_forward {
             let mut trees = current.plan_result(self.local.hash(), &plan.worktree, &paths)?;
@@ -2654,7 +2657,9 @@ impl<'a> History<'a> {
         } else {
             SparsePaths::default()
         };
-        let bytes = index_plan.index(self.local.hash(), &input, &projection.skipped)?;
+        refresh.finish(&mut input, files);
+        let bytes =
+            index_plan.index(self.local.hash(), &input, &projection.skipped, &known_trees)?;
         // As in a fast-forward, a clean two-head merge only replaces
         // the planned delta. Keep whole-tree checks for conflicts, replay,
         // sparse projection and squash, whose recovery sets differ.
@@ -2979,13 +2984,26 @@ impl<'a> History<'a> {
         snapshot.confirm(&self.local.git)?;
         checkout.confirm(wt)?;
         self.local.check_head(&expected, Some(state.current))?;
-        if starting {
+        // Only a rebase leaves markers that need the journal to exist first.
+        // Otherwise the journal starts at `Applying`, which abort undoes
+        // whether or not ORIG_HEAD was replaced yet.
+        let rebasing = state.kind == HistoryKind::Rebase;
+        if starting && rebasing {
             self.write_state(state)?;
             self.write_original(state.original)?;
             self.start_rebase_markers(state)?;
         }
         state.phase = Phase::Applying(worktree);
-        self.write_state(state)?;
+        if starting && !rebasing {
+            // Staged before the journal publication, whose drive flush then
+            // covers both files. The journal becomes visible before the loose
+            // file. A reftable record may precede it, but moves no branch.
+            let original = self.stage_original(state.original)?;
+            self.write_state(state)?;
+            original.publish_synced()?;
+        } else {
+            self.write_state(state)?;
+        }
         let pending_revert = state.kind == HistoryKind::Revert
             && state.no_commit
             && state.position + 1 == state.todo.len();
@@ -3012,9 +3030,9 @@ impl<'a> History<'a> {
         let refreshed = checkout.refreshed_index(&self.local, &bytes)?;
         index_lock.write_all(refreshed.as_deref().unwrap_or(&bytes))?;
         index_lock.sync_content()?;
-        snapshot.confirm(&self.local.git)?;
-        index_lock.publish_synced()?;
         if state.no_commit && !conflict && !pending_revert {
+            snapshot.confirm(&self.local.git)?;
+            index_lock.publish_synced()?;
             // The staged tree is the next step's base; HEAD never moves.
             state.staged = Some(worktree);
             self.advance(state, None)?;
@@ -3023,7 +3041,12 @@ impl<'a> History<'a> {
                 worktree,
                 result,
             });
-            self.write_state(state)?;
+            // One drive flush covers both files. The index is still renamed
+            // before the journal claims it was.
+            let journal = stage_file(&self.local.git, JOURNAL, &state.encode()?)?;
+            snapshot.confirm(&self.local.git)?;
+            index_lock.publish_synced()?;
+            journal.publish_synced()?;
         }
         drop(branch_lock);
         drop(packed_guard);
@@ -3257,6 +3280,27 @@ impl<'a> History<'a> {
         Ok(())
     }
 
+    /// Check the resolved index and plan its trees. Reads only.
+    fn plan_resolution(
+        &self,
+        snapshot: &IndexSnapshot,
+        tree: &Tree,
+        parent: Oid,
+    ) -> Result<super::commit::TreePlan, Error> {
+        // As for an ordinary commit, trees named by the index and present in
+        // the store vouch for their blobs. The full check reports errors and
+        // fetches promised blobs.
+        if self.sparse.is_none()
+            && let Some(image) = snapshot.bytes()
+            && let Ok(Some(plan)) = self.repo.plan_cached_image(image)
+        {
+            self.sync_resolution(tree)?;
+            return Ok(plan);
+        }
+        self.check_resolution(tree)?;
+        self.plan_tree(tree, parent)
+    }
+
     fn check_resolution(&self, tree: &Tree) -> Result<(), Error> {
         let mut seen = std::collections::HashSet::with_capacity(tree.len());
         let mut blobs: Vec<_> = tree
@@ -3275,17 +3319,27 @@ impl<'a> History<'a> {
         let mut reader = crate::store::odb::ReadSession::new(&self.db);
         super::commit::check_blob_headers(&blobs, |id| Ok(reader.read_header(id.oid())?.0.into()))
             .map_err(|(_, error)| error)?;
+        drop(reader);
+        self.sync_resolution(tree)
+    }
+
+    /// Make loose blobs durable before a commit names them.
+    fn sync_resolution(&self, tree: &Tree) -> Result<(), Error> {
         // Take the loose inventory after any promisor fetch. A Bloom hit
         // is only a candidate. Never skip a loose copy shadowing a pack.
-        drop(reader);
+        let blobs: BTreeSet<_> = tree
+            .values()
+            .filter(|leaf| leaf.mode != 0o160000)
+            .map(|leaf| leaf.oid)
+            .collect();
         let objects = self.local.common.sub(b"objects")?;
         let mut inventory = crate::store::odb::ReadSession::new(&self.db);
         let mut loose = BTreeSet::new();
-        for (_, id) in blobs {
-            if inventory.may_be_loose(id.oid())
-                && super::object::check_loose_path(&objects, &id)?.is_some()
+        for id in blobs {
+            if inventory.may_be_loose(id)
+                && super::object::check_loose_path(&objects, &id.into())?.is_some()
             {
-                loose.insert(id.oid());
+                loose.insert(id);
             }
         }
         self.local.sync_checkout_objects(loose)?;
@@ -3305,10 +3359,10 @@ impl<'a> History<'a> {
         if read(&self.local.git, state.kind.marker(), LIMIT)? != Some(state.marker_contents()?) {
             return Err(WorkflowError::Conflict(state.kind.marker().to_vec()).into());
         }
-        let lock = LockFile::acquire_at(&self.local.git, b"index")?;
+        // Everything up to the lock only reads, signs and adds objects.
+        // The index must still be the one planned from once it is locked.
         let snapshot = IndexSnapshot::read(&self.local.git)?;
         let tree = self.indexed(&snapshot)?;
-        self.repo.rerere_automatic()?;
         let merging = matches!(state.control(), Some(Control::Merge { .. }));
         let mut request = if state.kind == HistoryKind::Merge || merging {
             self.request.clone()
@@ -3345,8 +3399,7 @@ impl<'a> History<'a> {
         } else {
             Vec::new()
         };
-        self.check_resolution(&tree)?;
-        let plan = self.plan_tree(&tree, state.current)?;
+        let plan = self.plan_resolution(&snapshot, &tree, state.current)?;
         if matches!(state.kind, HistoryKind::CherryPick | HistoryKind::Revert)
             && !self.request.allow_empty
             && plan.root.oid() == tree_id(&self.db, state.current)?
@@ -3361,6 +3414,9 @@ impl<'a> History<'a> {
         self.repo.write_planned_trees(&self.local.common, &plan)?;
         let outcome = self.install_commit(state, plan.root.oid(), parent, &data)?;
         let result = outcome.id.oid();
+        let lock = LockFile::acquire_at(&self.local.git, b"index")?;
+        snapshot.confirm(&self.local.git)?;
+        self.repo.rerere_automatic()?;
         lock.confirm_ownership()?;
         snapshot.confirm(&self.local.git)?;
         state.phase = Phase::Publishing { worktree, result };
@@ -3597,25 +3653,39 @@ impl<'a> History<'a> {
     fn stop_markers(&self, state: &State, message: &[u8]) -> Result<(), Error> {
         let git = &self.local.git;
         let commit = state.todo[state.position];
-        write_file(git, MESSAGE, message)?;
+        // Stage every file before renaming the first, so that one drive flush
+        // covers them all. They still appear in this order.
+        let mut staged = vec![stage_file(git, MESSAGE, message)?];
         if state.kind == HistoryKind::Merge {
             // Like C Git, only an explicit --no-ff is recorded.
             let no_ff = state.no_fast_forward && !state.ours_strategy;
-            write_file(git, MODE, if no_ff { b"no-ff" } else { b"" })?;
+            staged.push(stage_file(git, MODE, if no_ff { b"no-ff" } else { b"" })?);
         }
         if state.kind == HistoryKind::Rebase {
+            for file in staged.drain(..) {
+                file.publish_synced()?;
+            }
             let dir = git.sub(REBASE)?;
             write_file(&dir, b"msgnum", format!("{}\n", state.position).as_bytes())?;
             write_file(&dir, b"stopped-sha", &direct(commit)?)?;
             write_file(&dir, b"message", message)?;
             self.rebase_todo(state, &dir)?;
         }
+        if !state.unmarked_pick() {
+            // The loose copy belongs to the recovery journal. Reftable readers
+            // resolve replay pseudorefs through the per-worktree stack.
+            staged.push(stage_file(
+                git,
+                state.kind.marker(),
+                &state.marker_contents()?,
+            )?);
+        }
+        for file in staged {
+            file.publish_synced()?;
+        }
         if state.unmarked_pick() {
             return Ok(());
         }
-        // The loose copy belongs to the recovery journal. Reftable readers
-        // resolve replay pseudorefs through the per-worktree stack.
-        write_file(git, state.kind.marker(), &state.marker_contents()?)?;
         failpoint("integration.marker-written")?;
         replay_marker(&self.local, state, true)
     }
@@ -3688,6 +3758,11 @@ impl<'a> History<'a> {
     }
 
     fn write_original(&self, original: Oid) -> Result<(), Error> {
+        self.stage_original(original)?.publish_synced()
+    }
+
+    /// Publish `ORIG_HEAD` for reftable readers and stage its loose copy.
+    fn stage_original(&self, original: Oid) -> Result<LockFile<'_>, Error> {
         if let Some(stack) = self.local.store.transport_reftable().map_err(boxed)? {
             use crate::reftable::{Change, RefValue};
             let expected = stack.reference(ORIG).map_err(boxed)?;
@@ -3702,7 +3777,7 @@ impl<'a> History<'a> {
                 )
                 .map_err(boxed)?;
         }
-        write_file(&self.local.git, ORIG, &direct(original)?)
+        stage_file(&self.local.git, ORIG, &direct(original)?)
     }
 
     fn write_state(&self, state: &State) -> Result<(), Error> {
@@ -3754,6 +3829,12 @@ impl<'a> History<'a> {
         }
         state.position = next;
         state.phase = pause.map_or(Phase::Ready, Phase::Paused);
+        // A finished merge removes the journal next. Until then its last
+        // `Publishing` record already describes the published HEAD, and
+        // `--continue` completes from it.
+        if state.kind == HistoryKind::Merge && result.is_some() && state.phase == Phase::Ready {
+            return Ok(());
+        }
         self.write_state(state)?;
         if state.interactive.is_some() {
             if matches!(pause, Some(Pause::Break | Pause::Edit)) {
@@ -3955,8 +4036,16 @@ impl<'a> History<'a> {
             | Phase::Stopped(tree)
             | Phase::Publishing { worktree: tree, .. } => Some(tree),
         };
+        // Files the interrupted projection may already have replaced. Until
+        // its index is published, the index alone cannot tell them from
+        // unstaged edits.
+        let mut projected = BTreeSet::new();
         if let Some(tree) = planned {
-            source.extend(self.local.flatten_tree(&self.db, tree)?);
+            let planned = self.local.flatten_tree(&self.db, tree)?;
+            if matches!(state.phase, Phase::Applying(_)) {
+                projected = changed_paths(&source, &planned);
+            }
+            source.extend(planned);
         }
         // Before and after index publication, entries outside the
         // fast-forward delta still hold the original staged state. Never
@@ -3988,12 +4077,19 @@ impl<'a> History<'a> {
             };
             if entry.stage != 0 {
                 conflicts.insert(entry.path.clone());
-            } else if keep_unstaged {
+            } else if keep_unstaged && !projected.contains(entry.path.as_slice()) {
                 if target.get(entry.path.as_slice()) == Some(&leaf) {
                     unchanged.insert(entry.path.to_vec());
                 } else {
                     touched.insert(entry.path.to_vec(), leaf);
                 }
+            }
+            // Such a file holds either version. Expect the projected one.
+            // The restored one is accepted anyway, and all else refused.
+            if projected.contains(entry.path.as_slice())
+                && source.contains_key(entry.path.as_slice())
+            {
+                continue;
             }
             source.insert(
                 entry.path.to_vec(),
@@ -4424,6 +4520,7 @@ impl IntegrationPlan {
         hash: rgit_kernel::oid::HashKind,
         input: &crate::inspection::IndexState,
         skipped: &BTreeSet<Vec<u8>>,
+        known_trees: &[crate::ObjectId],
     ) -> Result<Vec<u8>, Error> {
         let mut entries = Vec::with_capacity(self.worktree.len());
         // A split rename retains a stage-1 entry at the source even
@@ -4459,7 +4556,7 @@ impl IntegrationPlan {
         if !self.stages.is_empty() {
             entries.sort_by(|a, b| a.path.cmp(b.path).then(a.stage.cmp(&b.stage)));
         }
-        encode_index(hash, input.version, &entries)
+        encode_index_with_trees(hash, input.version, &entries, known_trees)
     }
 }
 
@@ -4834,13 +4931,19 @@ fn lock_state<'a>(root: &'a Anchor, name: &[u8]) -> Result<LockFile<'a>, Error> 
 }
 
 fn write_file(root: &Anchor, name: &[u8], bytes: &[u8]) -> Result<(), Error> {
+    stage_file(root, name, bytes)?.publish_synced()
+}
+
+/// Everything of [`write_file`] except the publication.
+fn stage_file<'a>(root: &'a Anchor, name: &[u8], bytes: &[u8]) -> Result<LockFile<'a>, Error> {
     let previous = read(root, name, LIMIT)?;
     let mut lock = lock_state(root, name)?;
     if read(root, name, LIMIT)? != previous {
         return Err(WorkflowError::Conflict(name.to_vec()).into());
     }
     lock.write_all(bytes)?;
-    lock.commit()
+    lock.sync_content()?;
+    Ok(lock)
 }
 
 fn remove_file(root: &Anchor, name: &[u8]) -> Result<(), Error> {

@@ -24,7 +24,8 @@ use super::{
     restore::select_paths,
     sparse_checkout::{SparsePaths, SparseWorking},
     switch::{
-        Checkout, IndexSnapshot, Leaf, Tree, encode_index, encode_index_with, entry, validate_names,
+        Checkout, IndexSnapshot, Leaf, Tree, encode_index_with, encode_index_with_trees, entry,
+        validate_names,
     },
 };
 
@@ -98,6 +99,21 @@ struct Destination {
     label: Vec<u8>,
 }
 
+/// What a requested `switch` or `checkout` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switched {
+    /// Recovery replayed the saved images of an interrupted checkout.
+    /// Callers must not run conversion or report changes for the request
+    /// that did not run.
+    Recovered,
+    /// The request ran.
+    Done {
+        /// Index and worktree are proven to equal the new HEAD, so there are
+        /// no local changes to list. `false` proves nothing.
+        clean: bool,
+    },
+}
+
 struct ReceiveCheckout<'a> {
     branch: &'a [u8],
     expected: Option<Oid>,
@@ -136,7 +152,8 @@ impl Repository {
                 branch: reference,
                 expected: (!old.is_null()).then(|| old.oid()),
             }),
-        )
+        )?;
+        Ok(())
     }
 }
 
@@ -170,10 +187,9 @@ impl LocalRepository {
         &self,
         request: SwitchTarget<'_>,
         options: CheckoutOptions,
-    ) -> Result<bool, Error> {
+    ) -> Result<Switched, Error> {
         if !request.is_orphan() && !options.merge {
-            self.switch_checkout(request, options, false, None)?;
-            return Ok(true);
+            return self.switch_checkout(request, options, false, None);
         }
         self.journaled_checkout(request, options, false)
     }
@@ -223,13 +239,11 @@ impl LocalRepository {
         self.checkout_requested(request, options).map(drop)
     }
 
-    /// False means recovery replayed saved images. Callers must not run
-    /// conversion or report changes for the request that did not run.
     pub fn checkout_requested(
         &self,
         request: SwitchTarget<'_>,
         options: CheckoutOptions,
-    ) -> Result<bool, Error> {
+    ) -> Result<Switched, Error> {
         self.journaled_checkout(request, options, true)
     }
 
@@ -238,23 +252,23 @@ impl LocalRepository {
         request: SwitchTarget<'_>,
         options: CheckoutOptions,
         allow_revision: bool,
-    ) -> Result<bool, Error> {
+    ) -> Result<Switched, Error> {
         let _operation = crate::write::Advisory::acquire(&self.git, journal::GUARD)?;
         if journal::recover(self)? {
-            return Ok(false);
+            return Ok(Switched::Recovered);
         }
-        self.switch_checkout(request, options, allow_revision, None)?;
-        Ok(true)
+        self.switch_checkout(request, options, allow_revision, None)
     }
 
     /// Journaled `checkout -b <name> <start>` for `stash branch`. Returns
     /// false when it recovered an interrupted checkout instead, so the caller
     /// must not continue against the state it planned for.
     pub(super) fn checkout_new_branch(&self, name: &[u8], start: &[u8]) -> Result<bool, Error> {
-        self.checkout_requested(
+        let outcome = self.checkout_requested(
             SwitchTarget::New { name, start },
             CheckoutOptions::default(),
-        )
+        )?;
+        Ok(outcome != Switched::Recovered)
     }
 
     fn can_guess(&self, guess: Option<bool>) -> Result<bool, Error> {
@@ -438,7 +452,7 @@ impl LocalRepository {
         options: CheckoutOptions,
         allow_revision: bool,
         receive: Option<ReceiveCheckout<'_>>,
-    ) -> Result<(), Error> {
+    ) -> Result<Switched, Error> {
         let CheckoutOptions {
             force,
             overwrite_ignored,
@@ -463,7 +477,8 @@ impl LocalRepository {
             && let SwitchTarget::New { name, start } | SwitchTarget::Reset { name, start } = request
             && matches!(start, b"HEAD" | b"@")
         {
-            return self.checkout_unborn(&old, name, stack.as_ref());
+            self.checkout_unborn(&old, name, stack.as_ref())?;
+            return Ok(Switched::Done { clean: false });
         }
         let orphan = request.is_orphan();
         let journaled = allow_revision || orphan || options.merge;
@@ -483,7 +498,7 @@ impl LocalRepository {
                     state.entries[i].kernel_entry()
                 });
             }
-            return Ok(());
+            return Ok(Switched::Done { clean: false });
         }
         if let Head::Branch(name) = &destination.head {
             if destination.write_branch == Some(None) && stack.is_none() {
@@ -495,54 +510,72 @@ impl LocalRepository {
             }
         }
         let snapshot = IndexSnapshot::read(&self.git)?;
-        let input = snapshot.decode_for_projection(self, sparse.is_some())?;
-        let mut source = Tree::new();
-        for entry in input
-            .entries
-            .iter()
-            .map(crate::inspection::StoredEntry::kernel_entry)
-        {
-            check_checkout_entry(&entry, sparse.is_some(), true)?;
-            if entry.stage != 0 && !force {
-                return Err(Error::UnmergedIndex);
-            }
-            source
-                .entry(entry.path.to_vec())
-                .or_insert_with(|| index_leaf(&entry));
-        }
-
+        let mut input = snapshot.decode_for_projection(self, sparse.is_some())?;
         let db = self.store.object_database()?;
-        let mut reader = crate::store::odb::ReadSession::new(&db);
-        let previous = old_id
-            .map(|id| {
-                if force {
-                    self.snapshot_tree(&mut reader, id, None)
-                } else {
-                    self.indexed_snapshot(&mut reader, id, &source)
+        // Look at the files while this thread reads trees.
+        let io = crate::fsx::current_io_scope();
+        let judge = || super::index::stale_entries(&input, (wt, &self.store));
+        let (stale, trees) = std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || {
+                let _guard = crate::fsx::enter_io_scope(io);
+                judge()
+            });
+            let trees = (|| {
+                let mut source = Tree::new();
+                for entry in input
+                    .entries
+                    .iter()
+                    .map(crate::inspection::StoredEntry::kernel_entry)
+                {
+                    check_checkout_entry(&entry, sparse.is_some(), true)?;
+                    if entry.stage != 0 && !force {
+                        return Err(Error::UnmergedIndex);
+                    }
+                    source
+                        .entry(entry.path.to_vec())
+                        .or_insert_with(|| index_leaf(&entry));
                 }
-            })
-            .transpose();
-        // A missing detached HEAD has no base tree. Keep the actual old
-        // object name for the HEAD compare-and-swap and reflog.
-        let previous = match previous {
-            Err(Error::Other(error))
-                if allow_revision
-                    && matches!(old, Head::Detached(_))
-                    && matches!(error.downcast_ref::<crate::store::Error>(), Some(crate::store::Error::MissingObject(id)) if Some(*id)==old_id) =>
-            {
-                None
-            }
-            result => result?,
-        };
-        let target = match destination.tree {
-            Some(id) => {
-                self.snapshot_tree(&mut reader, id, previous.as_ref())?
-                    .leaves
-            }
-            None => Tree::new(),
-        };
-        drop(reader);
-        let old_tree = previous.map(|snapshot| snapshot.leaves).unwrap_or_default();
+
+                let mut reader = crate::store::odb::ReadSession::new(&db);
+                let previous = old_id
+                    .map(|id| {
+                        if force {
+                            self.snapshot_tree(&mut reader, id, None)
+                        } else {
+                            self.indexed_snapshot(&mut reader, id, &source)
+                        }
+                    })
+                    .transpose();
+                // A missing detached HEAD has no base tree. Keep the actual old
+                // object name for the HEAD compare-and-swap and reflog.
+                let previous = match previous {
+                    Err(Error::Other(error))
+                        if allow_revision
+                            && matches!(old, Head::Detached(_))
+                            && matches!(error.downcast_ref::<crate::store::Error>(), Some(crate::store::Error::MissingObject(id)) if Some(*id)==old_id) =>
+                    {
+                        None
+                    }
+                    result => result?,
+                };
+                let mut known_trees: Vec<_> =
+                    previous.iter().flat_map(|tree| tree.tree_ids()).collect();
+                let target = match destination.tree {
+                    Some(id) => {
+                        let snapshot = self.snapshot_tree(&mut reader, id, previous.as_ref())?;
+                        known_trees.extend(snapshot.tree_ids());
+                        snapshot.leaves
+                    }
+                    None => Tree::new(),
+                };
+                let old_tree = previous.map(|snapshot| snapshot.leaves).unwrap_or_default();
+                Ok::<_, Error>((source, old_tree, target, known_trees))
+            })();
+            let stale = worker.ok().and_then(|worker| worker.join().ok());
+            (stale.unwrap_or_else(judge), trees)
+        });
+        let (source, old_tree, target, known_trees) = trees?;
+        super::index::apply_stats(&mut input, stale);
         let staged_overlay = source != old_tree;
         if receive.is_some() && staged_overlay {
             return Err(Error::UnsupportedCapability(
@@ -661,7 +694,7 @@ impl LocalRepository {
             &self.store,
             &self.git,
             snapshot.bytes(),
-            encode_index(self.hash(), input.version, &next)?,
+            encode_index_with_trees(self.hash(), input.version, &next, &known_trees)?,
             crate::SplitRequest::Config,
             crate::UntrackedRequest::Config,
         )?;
@@ -703,53 +736,87 @@ impl LocalRepository {
         let guard = self.worktrees_lock()?;
         let mut index_lock = LockFile::acquire_at(&self.git, b"index")?;
         snapshot.confirm(&self.git)?;
-        if journaled {
-            index_lock.write_all(&bytes)?;
-            index_lock.sync_content()?;
-        }
-        let apply = || {
-            failpoint("switch.before-worktree")?;
-            guard.confirm_ownership()?;
-            snapshot.confirm(&self.git)?;
-            index_lock.confirm_ownership()?;
-            super::submodule::project_children(&children, force)?;
-            if journaled {
-                checkout.confirm(wt)?;
-                journal::save(
-                    self,
-                    (!detached_same).then_some((&old, old_id, &destination, message.as_slice())),
-                    &paths,
-                    (journal_target.as_ref().unwrap_or(&target), &checkout),
-                    &snapshot,
-                    Some(&bytes),
-                )?;
-            }
-            checkout.apply(wt, donors.as_ref())?;
-            failpoint("switch.after-worktree")?;
-            if !journaled {
+        // The new index equals the new HEAD unless something was carried
+        // over, left out, or merged. Then only the files are in question.
+        let provable = (force || !staged_overlay)
+            && sparse.is_none()
+            && !options.merge
+            && receive.is_none()
+            && !db.has_replacements()
+            && !crate::write::object::failpoint_active();
+        let clean = std::thread::scope(|scope| -> Result<bool, Error> {
+            let proof = std::cell::Cell::new(None);
+            let apply = || {
+                failpoint("switch.before-worktree")?;
+                guard.confirm_ownership()?;
+                snapshot.confirm(&self.git)?;
+                index_lock.confirm_ownership()?;
+                super::submodule::project_children(&children, force)?;
+                if journaled {
+                    checkout.confirm(wt)?;
+                    journal::save(
+                        self,
+                        (!detached_same).then_some((
+                            &old,
+                            old_id,
+                            &destination,
+                            message.as_slice(),
+                        )),
+                        &paths,
+                        (journal_target.as_ref().unwrap_or(&target), &checkout),
+                        &snapshot,
+                        Some(&bytes),
+                    )?;
+                }
+                checkout.apply(wt, donors.as_ref())?;
+                failpoint("switch.after-worktree")?;
+                // The journal pins `bytes`. Recovery accepts this image as its
+                // postimage because only stat fields differ.
                 let refreshed = checkout.refreshed_index(self, &bytes)?;
                 index_lock.write_all(refreshed.as_deref().unwrap_or(&bytes))?;
                 index_lock.sync_content()?;
-            }
-            snapshot.confirm(&self.git)?;
-            index_lock.publish_synced()?;
-            failpoint("switch.after-index")
-        };
-        if detached_same {
-            apply()?;
-        } else {
-            let publish = || {
-                if let Some(stack) = &stack {
-                    self.publish_checkout_table(stack, &old, old_id, &destination, &message, apply)
-                } else {
-                    self.publish_checkout_files(&old, old_id, &destination, &message, apply)
+                // The worktree is final. Compare it while this thread waits for
+                // the drive to flush the index and HEAD.
+                if provable && let Ok(modified) = index_lock.modified() {
+                    let image = refreshed.as_ref().unwrap_or(&bytes).clone();
+                    proof.set(
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, move || {
+                                super::carried::proven_clean(self, image, modified)
+                            })
+                            .ok(),
+                    );
                 }
+                snapshot.confirm(&self.git)?;
+                index_lock.publish_synced()?;
+                failpoint("switch.after-index")
             };
-            self.publish_tracking(&destination, publish)?;
-        }
+            if detached_same {
+                apply()?;
+            } else {
+                let publish = || {
+                    if let Some(stack) = &stack {
+                        self.publish_checkout_table(
+                            stack,
+                            &old,
+                            old_id,
+                            &destination,
+                            &message,
+                            apply,
+                        )
+                    } else {
+                        self.publish_checkout_files(&old, old_id, &destination, &message, apply)
+                    }
+                };
+                self.publish_tracking(&destination, publish)?;
+            }
+            // A failed or lost comparison proves nothing. Status reports why.
+            Ok(proof
+                .take()
+                .is_some_and(|check| matches!(check.join(), Ok(Ok(true)))))
+        })?;
         if journaled {
             journal::clear(self)?;
-            let _ = checkout.refresh_published(self, &bytes);
         }
         // Projection is committed. Optional maintenance cannot change its result.
         drop(guard);
@@ -766,7 +833,7 @@ impl LocalRepository {
                 let _ = session.sampled_repair(self, next.len(), |i| next[i]);
             }
         }
-        Ok(())
+        Ok(Switched::Done { clean })
     }
 
     fn checkout_unborn(&self, old: &Head, name: &[u8], stack: Option<&Stack>) -> Result<(), Error> {
@@ -1257,10 +1324,6 @@ impl LocalRepository {
         checkout.refuse_untracked_overwrites(&source)?;
         let mut lock = LockFile::acquire_at(&self.git, b"index")?;
         snapshot.confirm(&self.git)?;
-        if let Some(bytes) = &bytes {
-            lock.write_all(bytes)?;
-            lock.sync_content()?;
-        }
         failpoint("checkout.paths-before-worktree")?;
         snapshot.confirm(&self.git)?;
         lock.confirm_ownership()?;
@@ -1275,13 +1338,18 @@ impl LocalRepository {
         )?;
         checkout.apply(wt, None)?;
         failpoint("checkout.paths-after-worktree")?;
-        if bytes.is_some() {
+        let refreshed = match (&bytes, snapshot.bytes()) {
+            (Some(bytes), _) => checkout.refreshed_index(self, bytes)?,
+            // Files restored from the index still need their new stat data.
+            (None, Some(bytes)) => checkout.restamped_index(self, wt, bytes, input.modified)?,
+            (None, None) => None,
+        };
+        if let Some(bytes) = refreshed.as_ref().or(bytes.as_ref()) {
+            lock.write_all(bytes)?;
+            lock.sync_content()?;
             lock.publish_synced()?;
         }
         journal::clear(self)?;
-        if let Some(bytes) = &bytes {
-            let _ = checkout.refresh_published(self, bytes);
-        }
         Ok(count)
     }
 }

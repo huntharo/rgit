@@ -177,6 +177,10 @@ mod transport_submodule_p2_matrix;
 mod transport_submodule_refs_p3_matrix;
 mod tree_plumbing;
 
+#[path = "cli_suite/merge_base_unindexed.rs"]
+mod merge_base_unindexed;
+#[path = "cli_suite/stat_cache_parity.rs"]
+mod stat_cache_parity;
 mod tree_attrs_policy_p1_matrix;
 mod w42_history_merge_depth;
 mod w42_inspection_formats;
@@ -198,5 +202,11 @@ mod wave8b_audit;
 mod workflow_ergonomics;
 mod worktree_checkout_p0_matrix;
 mod write_cli;
+#[path = "cli_suite/write_crash_cuts.rs"]
+mod write_crash_cuts;
+#[path = "cli_suite/write_lock_budget.rs"]
+mod write_lock_budget;
+#[path = "cli_suite/write_state_mbt.rs"]
+mod write_state_mbt;
 #[path = "cli_suite/write_workflow_perf.rs"]
 mod write_workflow_perf;

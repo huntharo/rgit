@@ -84,9 +84,19 @@ fn four_private_matches_wait_five_repair_unsampled_files() -> Result {
         let (main, linked, probe) = fixture(&root, false)?;
         let tool = linked.join("tool.sh");
         let before = fs::metadata(&tool)?.ino();
-        // Identical bytes, new inode. The stale stat row must not vote.
-        unshare(&linked.join("f08"))?;
-        fs::File::open(linked.join("f08"))?.sync_all()?;
+        // An edited file must not vote.
+        let voter = linked.join("f08");
+        let content = fs::read(&voter)?;
+        fs::write(&voter, payload(99, 16384))?;
+        fs::File::open(&voter)?.sync_all()?;
+        run(&linked, op, 50)?;
+        assert_eq!(fs::metadata(&tool)?.ino(), before);
+        probe.assert_sharing(&main.join("tool.sh"), &tool, false);
+        // Identical bytes, new inode. HEAD is already there, so the command
+        // leaves the index alone and the stale stat row must not vote.
+        fs::write(&voter, content)?;
+        unshare(&voter)?;
+        fs::File::open(&voter)?.sync_all()?;
         run(&linked, op, 50)?;
         assert_eq!(fs::metadata(&tool)?.ino(), before);
         probe.assert_sharing(&main.join("tool.sh"), &tool, false);

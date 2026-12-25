@@ -978,7 +978,8 @@ pub(super) fn append_reflog(anchor: &Anchor, rel: &[u8], line: &[u8]) -> std::io
     let (mut file, created) = anchor.open_append(rel, 0o666).map_err(io)?;
     // One write call so concurrent appenders do not interleave within a line.
     file.write_all(line)?;
-    file.sync_all()?;
+    // The reference lock's publication flushes the drive before its rename.
+    crate::fsx::write_through(&file).map_err(io)?;
     if created {
         sync_parent_dir(anchor, rel).map_err(io)?;
     }

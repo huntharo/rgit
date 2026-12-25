@@ -311,6 +311,33 @@ impl Repository {
         self.plan_tree_from_entries(anchors, index.iter(), &HashSet::new(), reuse)
     }
 
+    /// Plan the trees of an index image that has usable `TREE` data, with
+    /// every blob outside its cached trees checked. `None` proves nothing.
+    pub(super) fn plan_cached_image(&self, image: &[u8]) -> Result<Option<TreePlan>, Error> {
+        use crate::store::index::{Decoded, IndexView};
+        let hash = self.object_hash();
+        let view =
+            IndexView::decode_unchecked(image.to_vec(), hash, std::time::SystemTime::UNIX_EPOCH)?;
+        let Decoded::View(index) = view else {
+            return Ok(None);
+        };
+        let Some(cache) = index
+            .extension(b"TREE")
+            .and_then(|data| crate::status::cache_tree::CacheTree::parse(data, hash))
+        else {
+            return Ok(None);
+        };
+        if super::object::failpoint_active()
+            || !index
+                .iter()
+                .all(|entry| entry.stage == 0 && check_index_entry(entry, hash).is_ok())
+        {
+            return Ok(None);
+        }
+        self.plan_cached_index(&RefAnchors::open(self)?, &index, cache)
+            .map(Some)
+    }
+
     /// A TREE record can propose an identity, never a path range or
     /// availability. Derive both the ID and range from validated rows. An
     /// existing packed tree needs no write or durability barrier. Loose
@@ -1371,7 +1398,9 @@ fn tree_checks(
         if !id.is_empty_tree() {
             let loose = (super::object::failpoint_active() || session.may_be_loose(id.oid()))
                 && super::object::check_loose_path(objects, &id)?.is_some();
-            if !loose && session.packed_kind(id.oid())? == Some(crate::store::ObjectKind::Tree) {
+            // The ID was computed by hashing a tree, so a packed object with
+            // that name is one.
+            if !loose && session.is_packed(id.oid())? {
                 continue;
             }
             match session.read_with_origin(id.oid()).map_err(Error::from) {

@@ -16,7 +16,7 @@
 use super::sharing::Sharing;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -56,10 +56,26 @@ pub(super) fn failpoint_active() -> bool {
     }
 }
 
+/// Blobs above this size are streamed through staging and never buffered.
+pub(super) const STREAM_BLOB: u64 = 256 * 1024;
+
+/// The content of one object in an installation batch.
+#[derive(Clone, Copy)]
+pub(super) enum Payload<'a> {
+    /// Bytes already verified against the object ID.
+    Bytes(&'a [u8]),
+    /// A blob of `size` bytes, read (and verified against the object ID)
+    /// only if the repository does not have it yet.
+    Stream {
+        size: usize,
+        open: &'a dyn Fn() -> Result<File, Error>,
+    },
+}
+
 pub(super) struct BatchObject<'a> {
     pub(super) id: ObjectId,
     pub(super) kind: ObjectKind,
-    pub(super) data: &'a [u8],
+    pub(super) data: Payload<'a>,
 }
 
 impl Repository {
@@ -91,14 +107,17 @@ impl Repository {
         kind: ObjectKind,
         data: &[u8],
     ) -> Result<ObjectId, Error> {
-        install_shared(
+        let id = install_shared(
             &mut WriteReader::default(),
             common,
             self.object_hash(),
             kind,
             data,
             Sharing::configured(&self.inner)?,
-        )
+        )?;
+        // The caller may report this ID without publishing anything.
+        crate::fsx::settle()?;
+        Ok(id)
     }
 }
 
@@ -108,7 +127,9 @@ pub(super) fn install_object(
     kind: ObjectKind,
     data: &[u8],
 ) -> Result<ObjectId, Error> {
-    install_shared(&mut WriteReader::default(), common, hash, kind, data, None)
+    let id = install_shared(&mut WriteReader::default(), common, hash, kind, data, None)?;
+    crate::fsx::settle()?;
+    Ok(id)
 }
 
 fn install_shared(
@@ -157,7 +178,7 @@ pub(super) fn install_batch_shared(
     struct Pending<'a> {
         id: ObjectId,
         kind: ObjectKind,
-        data: &'a [u8],
+        data: Payload<'a>,
         fanout: [u8; 2],
         name: Vec<u8>,
     }
@@ -169,7 +190,7 @@ pub(super) fn install_batch_shared(
     let mut existing = Vec::new();
     let mut sync_existing = |file: File| -> Result<(), Error> {
         if !allow_parallel {
-            return sync_read_only(&file);
+            return hand_over(&file);
         }
         existing.push(file);
         if existing.len() == BATCH_CHUNK_SIZE {
@@ -245,8 +266,13 @@ pub(super) fn install_batch_shared(
                     odb.insert(ReadSession::for_writes(ObjectDatabase::open(common, hash)?))
                 }
             };
-            match db.read(item.id.oid()) {
-                Ok(_) => continue, // Packed/alternate object is already durable.
+            // Authenticate a large packed copy without keeping its content.
+            let packed = match item.data {
+                Payload::Bytes(_) => db.read(item.id.oid()).map(drop),
+                Payload::Stream { .. } => db.authenticate_large_blob(item.id.oid()),
+            };
+            match packed {
+                Ok(()) => continue, // Packed/alternate object is already durable.
                 Err(crate::store::Error::MissingObject(missing)) if missing == item.id.oid() => {}
                 Err(error) => return Err(error.into()),
             }
@@ -266,6 +292,11 @@ pub(super) fn install_batch_shared(
 
     sync_existing_batch(&existing)?;
     drop(existing);
+    // New objects flush the drive before they are linked. Without any, the
+    // existing copies still have to be durable when this returns.
+    if to_write.is_empty() {
+        crate::fsx::settle()?;
+    }
 
     // Group objects sharing a fan-out directory into adjacent slots so chunking
     // keeps fan-out descriptor reuse maximal.
@@ -321,6 +352,7 @@ pub(super) fn install_batch_shared(
                 .ok_or_else(|| Error::UnsupportedCapability("missing fan-out directory handle"))?;
             match write_temporary_unsynced(
                 fan,
+                &item.id,
                 item.kind,
                 item.data,
                 sharing,
@@ -342,13 +374,10 @@ pub(super) fn install_batch_shared(
         }
 
         // Phase 2: sync every temporary file in the chunk before publishing.
-        let sync_result = sync_batch(&written, allow_parallel, |item| {
-            if let Some(file) = item.file.as_ref() {
-                observe_io("obj-file-sync", 1);
-                file.sync_all()?;
-            }
-            Ok(())
-        });
+        let files: Vec<&File> = written.iter().filter_map(|t| t.file.as_ref()).collect();
+        observe_io("obj-file-sync", files.len());
+        let sync_result = sync_file_batch(&files, allow_parallel);
+        drop(files);
         // Close all temporary file handles promptly once synced.
         for temp in &mut written {
             temp.file.take();
@@ -433,7 +462,17 @@ fn sync_existing_batch(files: &[File]) -> Result<(), Error> {
         return Ok(());
     }
     observe_io("obj-reuse-batch", 1);
-    sync_batch(files, true, sync_read_only)
+    sync_batch(files, true, hand_over)
+}
+
+/// Make every file durable before any of them is linked. One drive flush
+/// covers a whole batch on Darwin. Elsewhere each file needs its own sync,
+/// issued in parallel so the kernel can coalesce the flushes.
+fn sync_file_batch(files: &[&File], parallel: bool) -> Result<(), Error> {
+    if cfg!(target_os = "macos") {
+        return crate::fsx::sync_files(files.iter().copied());
+    }
+    sync_batch(files, parallel, |file| crate::fsx::write_through(file))
 }
 
 fn sync_dirs_batch(dirs: &[(bool, Anchor)], parallel: bool) -> Result<(), Error> {
@@ -512,10 +551,10 @@ pub(crate) fn materialize_verified(
     kind: ObjectKind,
     data: &[u8],
 ) -> Result<(), Error> {
-    if !existing_loose(objects, &id)? {
-        install_loose(common, objects, id, kind, data, None)?;
+    if existing_loose(objects, &id)? {
+        return crate::fsx::settle();
     }
-    Ok(())
+    install_loose(common, objects, id, kind, data, None).map(drop)
 }
 
 fn install_loose(
@@ -538,7 +577,7 @@ fn install_loose(
         observe_io("obj-objects-sync", 1);
         objects.sync()?;
     }
-    let temporary = write_temporary(&fan, kind, data, sharing)?;
+    let temporary = write_temporary(&fan, &id, kind, data, sharing)?;
     let published = publish(&fan, &temporary, &name, &id);
     // Remove only our own temporary file (absent after a rename). A
     // competitor's entry at the object name is never touched.
@@ -562,6 +601,8 @@ fn install_loose(
 pub(super) struct WriteReader(Option<Box<ReadSession<Arc<ObjectDatabase>>>>);
 
 impl WriteReader {
+    /// Every caller publishes the ID through a `LockFile`, which flushes the
+    /// drive once for all copies that already existed.
     pub(super) fn install(
         &mut self,
         common: &Anchor,
@@ -634,7 +675,11 @@ impl Repository {
             if hash_object(self.object_hash(), kind, data)? != id {
                 return Err(super::refs::corrupt("prepared object hash mismatch"));
             }
-            batch.push(BatchObject { id, kind, data });
+            batch.push(BatchObject {
+                id,
+                kind,
+                data: Payload::Bytes(data),
+            });
         }
         if batch.is_empty() {
             return Ok(());
@@ -704,8 +749,9 @@ pub(super) fn existing_loose(objects: &Anchor, id: &ObjectId) -> Result<bool, Er
     match objects.lstat(&rel)? {
         None => Ok(false),
         Some(meta) if matches!(meta.kind, Kind::File { .. }) => {
-            // Another writer may have published it without syncing yet.
-            sync_read_only(&verify_loose_object(objects, &rel, id)?)?;
+            // Another writer may have published it without syncing yet. The
+            // publication that names this object flushes the drive.
+            hand_over(&verify_loose_object(objects, &rel, id)?)?;
             observe_io("obj-fan-sync", 1);
             objects.sub(&loose_names(id)?.0)?.sync()?;
             Ok(true)
@@ -732,6 +778,17 @@ fn same_entry(common: &Anchor, fan: &Anchor, id: &ObjectId) -> Result<(), Error>
             "object directory was replaced while the object was written",
         ))
     }
+}
+
+/// [`sync_read_only`] without the drive flush, for callers that publish
+/// through a `LockFile` or call [`crate::fsx::settle`] themselves.
+fn hand_over(file: &File) -> Result<(), Error> {
+    observe_io("obj-file-sync", 1);
+    #[cfg(unix)]
+    crate::fsx::write_through(file)?;
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
 }
 
 /// Flush a file another writer created, through our read-only handle. On
@@ -952,14 +1009,22 @@ pub(crate) fn unique_suffix() -> String {
 /// and read-only; returns its name. The file is removed on any failure.
 fn write_temporary(
     fan: &Anchor,
+    id: &ObjectId,
     kind: ObjectKind,
     data: &[u8],
     sharing: Option<Sharing>,
 ) -> Result<Vec<u8>, Error> {
     let mut deflate = Deflate::new(1, true, 15);
     let mut output = vec![0; 64 * 1024];
-    let (name, file) =
-        write_temporary_unsynced(fan, kind, data, sharing, &mut deflate, &mut output)?;
+    let (name, file) = write_temporary_unsynced(
+        fan,
+        id,
+        kind,
+        Payload::Bytes(data),
+        sharing,
+        &mut deflate,
+        &mut output,
+    )?;
     observe_io("obj-file-sync", 1);
     if let Err(error) = file.sync_all() {
         let _ = fan.unlink(&name);
@@ -972,8 +1037,9 @@ fn write_temporary(
 /// compression state; the caller must sync the returned `File` before publish.
 fn write_temporary_unsynced(
     fan: &Anchor,
+    id: &ObjectId,
     kind: ObjectKind,
-    data: &[u8],
+    data: Payload<'_>,
     sharing: Option<Sharing>,
     deflate: &mut Deflate,
     output: &mut [u8],
@@ -993,9 +1059,18 @@ fn write_temporary_unsynced(
         }
     };
     let result = (|| -> Result<(), Error> {
-        let header = object_header(kind, data.len()).encode()?;
         deflate.reset();
-        compress_with(&mut file, &header, data, deflate, output)?;
+        match data {
+            Payload::Bytes(data) => {
+                let header = object_header(kind, data.len()).encode()?;
+                compress_with(&mut file, &header, data, deflate, output)?;
+            }
+            Payload::Stream { size, open } => {
+                let header = object_header(kind, size).encode()?;
+                let mut source = open()?;
+                compress_stream(&mut file, &header, &mut source, size, id, deflate, output)?;
+            }
+        }
         set_read_only(&file, sharing)?;
         Ok(())
     })();
@@ -1033,29 +1108,74 @@ pub(crate) fn compress_with(
     deflate: &mut Deflate,
     output: &mut [u8],
 ) -> Result<(), Error> {
-    for (mut input, flush) in [
-        (header, DeflateFlush::NoFlush),
-        (data, DeflateFlush::Finish),
-    ] {
-        loop {
-            let before_in = deflate.total_in();
-            let before_out = deflate.total_out();
-            let status = deflate
-                .compress(input, output, flush)
-                .map_err(|error| store_corrupt(error.as_str()))?;
-            let read = (deflate.total_in() - before_in) as usize;
-            let written = (deflate.total_out() - before_out) as usize;
-            file.write_all(&output[..written])?;
-            input = &input[read..];
-            if status == Status::StreamEnd || (input.is_empty() && flush == DeflateFlush::NoFlush) {
-                break;
-            }
-            if read == 0 && written == 0 {
-                return Err(store_corrupt("incomplete zlib object write"));
-            }
+    compress_part(file, header, DeflateFlush::NoFlush, deflate, output)?;
+    compress_part(file, data, DeflateFlush::Finish, deflate, output)
+}
+
+fn compress_part(
+    file: &mut impl Write,
+    mut input: &[u8],
+    flush: DeflateFlush,
+    deflate: &mut Deflate,
+    output: &mut [u8],
+) -> Result<(), Error> {
+    loop {
+        let before_in = deflate.total_in();
+        let before_out = deflate.total_out();
+        let status = deflate
+            .compress(input, output, flush)
+            .map_err(|error| store_corrupt(error.as_str()))?;
+        let read = (deflate.total_in() - before_in) as usize;
+        let written = (deflate.total_out() - before_out) as usize;
+        file.write_all(&output[..written])?;
+        input = &input[read..];
+        if status == Status::StreamEnd || (input.is_empty() && flush == DeflateFlush::NoFlush) {
+            return Ok(());
+        }
+        if read == 0 && written == 0 {
+            return Err(store_corrupt("incomplete zlib object write"));
         }
     }
-    Ok(())
+}
+
+/// Compress exactly `size` bytes of `source` and require that they hash to
+/// `id`, so content that changed since it was identified is never installed.
+fn compress_stream(
+    file: &mut impl Write,
+    header: &[u8],
+    source: &mut impl Read,
+    size: usize,
+    id: &ObjectId,
+    deflate: &mut Deflate,
+    output: &mut [u8],
+) -> Result<(), Error> {
+    let changed = || Error::UnsupportedCapability("file changed while it was being staged");
+    let mut digest = crate::store::loose::Checksum::new(id.kind());
+    digest.update(header);
+    compress_part(file, header, DeflateFlush::NoFlush, deflate, output)?;
+    let mut input = vec![0; 64 * 1024];
+    let mut left = size;
+    while left != 0 {
+        let count = match source.read(&mut input[..left.min(64 * 1024)]) {
+            Ok(0) => return Err(changed()),
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        left -= count;
+        digest.update(&input[..count]);
+        compress_part(
+            file,
+            &input[..count],
+            DeflateFlush::NoFlush,
+            deflate,
+            output,
+        )?;
+    }
+    if source.read(&mut input[..1])? != 0 || digest.finish()? != id.oid() {
+        return Err(changed());
+    }
+    compress_part(file, &[], DeflateFlush::Finish, deflate, output)
 }
 
 #[cfg(unix)]

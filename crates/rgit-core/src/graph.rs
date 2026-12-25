@@ -94,12 +94,12 @@ impl Paint {
     fn bases(
         &mut self,
         graph: &WalkGraph,
-        roots: &[u32],
+        seeds: &[(u32, u8)],
         limits: GraphLimits,
         mut validate: impl FnMut(u32, &[u32]) -> Result<bool, Error>,
     ) -> Result<Option<Vec<u32>>, Error> {
-        for (i, &root) in roots.iter().enumerate() {
-            self.mark(graph, root, if i == 0 { 1 } else { 2 }, limits)?;
+        for &(pos, bits) in seeds {
+            self.mark(graph, pos, bits, limits)?;
         }
         let mut bases = Vec::new();
         while self.live != 0 {
@@ -163,25 +163,22 @@ impl Repository {
             ) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let Some(tips) = roots
-            .iter()
-            .map(|id| graph.position(id.oid()))
-            .collect::<Option<Vec<_>>>()
+        // An internally consistent cache can still disagree with the ODB.
+        // Verify only edges contributing to the answer, including for merge.
+        let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+        let Some((mut found, seeds)) = self.paint_unindexed(&graph, roots, limits, &mut objects)?
         else {
             return Ok(None);
         };
         if !graph.uses_v2()
-            && tips
+            && seeds
                 .iter()
-                .any(|&p| graph.generation(p) == crate::store::commit_graph::MAX_LEVEL)
+                .any(|&(p, _)| graph.generation(p) == crate::store::commit_graph::MAX_LEVEL)
         {
             return Ok(None);
         }
-        // An internally consistent cache can still disagree with the ODB.
-        // Verify only edges contributing to the answer, including for merge.
-        let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
         let mut paint = Paint::default();
-        let Some(bases) = paint.bases(&graph, &tips, limits, |pos, parents| {
+        let Some(bases) = paint.bases(&graph, &seeds, limits, |pos, parents| {
             let (kind, data) = objects.read(graph.id(pos).into())?;
             Ok(kind == ObjectKind::Commit
                 && commit_parents(&data, self.object_hash())?
@@ -192,9 +189,9 @@ impl Repository {
         else {
             return Ok(None);
         };
+        found.extend(bases.into_iter().map(|pos| ObjectId::from(graph.id(pos))));
         let mut dated = Vec::new();
-        for pos in bases {
-            let id = ObjectId::from(graph.id(pos));
+        for id in found {
             let (_, data) = objects.read(id)?;
             dated.push((
                 Reverse(
@@ -211,6 +208,105 @@ impl Repository {
             return Ok(None);
         }
         Ok(Some(dated.into_iter().map(|(_, id)| id).collect()))
+    }
+
+    /// Paint the commits newer than the graph file: the bases among them,
+    /// and the colors their parents pass on to indexed commits.
+    ///
+    /// The file is closed under parents, so an indexed commit never leads
+    /// back to an unindexed one. Visiting the unindexed commits first,
+    /// children before parents, therefore keeps the order that
+    /// [`Paint::bases`] relies on. `None` leaves an unusual number of them to
+    /// the full walk.
+    #[allow(clippy::type_complexity)]
+    fn paint_unindexed(
+        &self,
+        graph: &WalkGraph,
+        roots: &[ObjectId],
+        limits: GraphLimits,
+        objects: &mut crate::inspection::InspectionObjects,
+    ) -> Result<Option<(Vec<ObjectId>, Vec<(u32, u8)>)>, Error> {
+        const LIMIT: usize = 1 << 16;
+        struct Node {
+            parents: Vec<ObjectId>,
+            children: usize,
+            flags: u8,
+        }
+        let mut nodes = HashMap::<ObjectId, Node>::new();
+        let mut seeds = Vec::new();
+        let mut pending = Vec::new();
+        for (i, &root) in roots.iter().enumerate() {
+            let color = if i == 0 { 1 } else { 2 };
+            match graph.position(root.oid()) {
+                Some(pos) => seeds.push((pos, color)),
+                None => pending.push((root, color)),
+            }
+        }
+        while let Some((id, color)) = pending.pop() {
+            if let Some(node) = nodes.get_mut(&id) {
+                node.flags |= color;
+                continue;
+            }
+            if nodes.len() == LIMIT.min(limits.max_commits) {
+                return Ok(None);
+            }
+            let (kind, data) = objects.read(id)?;
+            if kind != ObjectKind::Commit {
+                return Ok(None);
+            }
+            let parents = commit_parents(&data, self.object_hash())?;
+            pending.extend(
+                parents
+                    .iter()
+                    .filter(|parent| graph.position(parent.oid()).is_none())
+                    .map(|&parent| (parent, 0)),
+            );
+            nodes.insert(
+                id,
+                Node {
+                    parents,
+                    children: 0,
+                    flags: color,
+                },
+            );
+        }
+        let links: Vec<_> = nodes
+            .values()
+            .flat_map(|node| node.parents.iter().copied())
+            .collect();
+        for parent in links {
+            if let Some(node) = nodes.get_mut(&parent) {
+                node.children += 1;
+            }
+        }
+        let mut ready: Vec<_> = nodes
+            .iter()
+            .filter(|(_, node)| node.children == 0)
+            .map(|(&id, _)| id)
+            .collect();
+        let mut bases = Vec::new();
+        while let Some(id) = ready.pop() {
+            let Some(node) = nodes.remove(&id) else {
+                return Ok(None);
+            };
+            let mut flags = node.flags;
+            if flags == BOTH {
+                bases.push(id);
+                flags |= COVERED;
+            }
+            for parent in node.parents {
+                if let Some(pos) = graph.position(parent.oid()) {
+                    seeds.push((pos, flags));
+                } else if let Some(next) = nodes.get_mut(&parent) {
+                    next.flags |= flags;
+                    next.children -= 1;
+                    if next.children == 0 {
+                        ready.push(parent);
+                    }
+                }
+            }
+        }
+        Ok(nodes.is_empty().then_some((bases, seeds)))
     }
 }
 
@@ -1576,7 +1672,7 @@ mod tests {
         for end in [N / 4, N / 2, N - 1] {
             let mut paint = Paint::default();
             assert_eq!(
-                paint.bases(&graph, &[end, end - 2], limits, |_, _| Ok(true))?,
+                paint.bases(&graph, &[(end, 1), (end - 2, 2)], limits, |_, _| Ok(true))?,
                 Some(vec![end - 2])
             );
             assert_eq!(paint.rows, 3);
@@ -1584,7 +1680,7 @@ mod tests {
         }
         let mut paint = Paint::default();
         assert_eq!(
-            paint.bases(&graph, &[N - 1, 0], limits, |_, _| Ok(true))?,
+            paint.bases(&graph, &[(N - 1, 1), (0, 2)], limits, |_, _| Ok(true))?,
             Some(vec![0])
         );
         assert_eq!(paint.rows, N as usize);

@@ -7,6 +7,8 @@ pub(super) fn encode(
     view: &IndexView,
     state: &IndexState,
     changes: &BTreeMap<Vec<u8>, Change>,
+    proven: &[usize],
+    worktree: stat::Worktree<'_>,
 ) -> Result<AddImage, Error> {
     let mut output = Image::new(view);
     let mut pending = changes.iter().peekable();
@@ -14,10 +16,7 @@ pub(super) fn encode(
     let mut count = 0usize;
     let mut encoded = 0;
     let mut error = None;
-    let second = state
-        .modified
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let mut racy = stat::Racy::new(Some(state.modified), state.hash, Some(worktree));
     let mut rows = std::iter::from_fn(|| {
         loop {
             let old = view.get(position);
@@ -25,11 +24,11 @@ pub(super) fn encode(
                 pending.next_if(|(path, _)| old.is_none_or(|row| path.as_slice() <= row.path))
             else {
                 let row = old?;
-                // Same conservative whole-second rule as smudge_with. Only the
-                // four-byte stat size changes. The cached tree ignores stat data.
+                // Same rule as smudge_with. Only the four-byte stat size
+                // changes. The cached tree ignores stat data.
                 if row.mode != crate::submodule::GITLINK
-                    && u64::from(row.stat.mtime.secs) >= second
-                    && row.stat.size != 0
+                    && proven.binary_search(&position).is_err()
+                    && racy.must_smudge(row.path, &row.id, &row.stat)
                 {
                     output.replace(view.record_offset(position) + 36, 4, &[0; 4]);
                     encoded += 1;

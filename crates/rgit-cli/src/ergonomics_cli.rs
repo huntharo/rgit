@@ -1518,10 +1518,11 @@ pub(crate) fn checkout(
         } else {
             SwitchTarget::Existing(start)
         };
-        if local.checkout_requested(request, options)? {
+        let outcome = local.checkout_requested(request, options)?;
+        if let rgit_core::write::Switched::Done { clean } = outcome {
             if let Some(name) = &args.orphan {
                 diagnostic!("Switched to a new branch '{}'", name.to_string_lossy());
-            } else if !args.force {
+            } else if !args.force && !clean {
                 crate::write_carried_changes(repo, out)?;
             }
         }
