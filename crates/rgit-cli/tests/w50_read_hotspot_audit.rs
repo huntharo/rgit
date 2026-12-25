@@ -1381,3 +1381,90 @@ fn seeded_tree_diffs_match_git() -> Result {
     }
     Ok(())
 }
+
+/// One line made of indentation, a unique word and a tail, any of which
+/// can hold the blanks Git checks.
+fn blank_line(rng: &mut SplitMix64, word: &str) -> Vec<u8> {
+    const BLANKS: [&[u8]; 7] = [b" ", b"  ", b"\t", b"\t\t", b"        ", b"    ", b"\x0c"];
+    let mut line = Vec::new();
+    for _ in 0..rng.below(5) {
+        line.extend_from_slice(BLANKS[rng.below(BLANKS.len())]);
+    }
+    line.extend_from_slice(word.as_bytes());
+    if rng.chance(30) {
+        line.extend_from_slice(b" mid\tdle");
+    }
+    for _ in 0..rng.below(3) {
+        line.extend_from_slice(BLANKS[rng.below(BLANKS.len())]);
+    }
+    if rng.chance(20) {
+        line.push(b'\r');
+    }
+    line.push(b'\n');
+    line
+}
+
+#[test]
+fn colored_whitespace_marks_match_git() -> Result {
+    for seed in 0..runs(4)? {
+        let mut rng = SplitMix64(seed ^ 0x5050_0004_c010_0007);
+        let dir = init("sha1")?;
+        let root = dir.path();
+        // Unique words leave one alignment. The shared first and last
+        // lines are context with errors of their own.
+        let mut sides = [b"\tfirst \n".to_vec(), b"\tfirst \n".to_vec()];
+        for (side, text) in sides.iter_mut().enumerate() {
+            for line in 0..24 {
+                let word = if rng.chance(12) {
+                    String::new()
+                } else {
+                    format!("w{side}x{line}")
+                };
+                // Lines of blanks alone could pair across the sides.
+                let word = if word.is_empty() && side == 0 {
+                    "only".to_owned()
+                } else {
+                    word
+                };
+                text.extend(blank_line(&mut rng, &word));
+            }
+            text.extend_from_slice(b"  \tlast\t\n");
+        }
+        fs::write(root.join("f.txt"), &sides[0])?;
+        git(root, &["add", "f.txt"])?;
+        git(root, &["commit", "-qm", "base"])?;
+        fs::write(root.join("f.txt"), &sides[1])?;
+        for rules in [
+            "blank-at-eol",
+            "-space-before-tab",
+            "indent-with-non-tab",
+            "indent-with-non-tab,tabwidth=4",
+            "tab-in-indent",
+            "tab-in-indent,-space-before-tab",
+            "-trailing-space",
+            "cr-at-eol",
+            "cr-at-eol,-trailing-space",
+            "-blank-at-eol,-space-before-tab",
+        ] {
+            let rules = format!("core.whitespace={rules}");
+            for extra in [
+                &[][..],
+                &["--ws-error-highlight=all"],
+                &["--ws-error-highlight=old,context"],
+                &["--ws-error-highlight=none"],
+                &["-R", "--ws-error-highlight=new,old"],
+            ] {
+                let args = [&["-c", rules.as_str(), "diff", "--color=always"][..], extra].concat();
+                let expected = git_command(root).args(&args).output()?;
+                let out = rgit(root, &args)?;
+                assert!(
+                    out.status.code() == expected.status.code() && out.stdout == expected.stdout,
+                    "seed={seed} {args:?}\n--- git\n{}--- rgit\n{}",
+                    expected.stdout.escape_ascii(),
+                    out.stdout.escape_ascii()
+                );
+            }
+        }
+    }
+    Ok(())
+}

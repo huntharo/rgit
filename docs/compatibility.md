@@ -3971,8 +3971,14 @@ default, including automatic sizing from packed object counts. The indent
 heuristic is on by default. Use `--no-indent-heuristic` to disable scoring.
 Ambiguous blocks can still align differently. `--stat` accepts width,
 name width and count limits. `--ws-error-highlight` selects old, new
-and context lines for trailing whitespace coloring. Standalone comparisons
+and context lines for whitespace error coloring. Standalone comparisons
 support `-R` and `--stat -p`.
+
+On the selected lines, colored `diff` output marks the errors that
+`core.whitespace` enables and leaves the tabs of an indent uncolored, byte
+for byte as Git 2.56 (PWR-917). The `whitespace` attribute does not change
+the coloring yet, and new blank lines at the end of a file are not marked.
+`log -p` and `show` color whole lines.
 
 `diff-tree`, `diff-index` and `diff-files` support patch output and raw
 ID abbreviation. Read-only tree listings preserve duplicate file entries
