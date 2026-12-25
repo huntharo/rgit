@@ -1031,7 +1031,9 @@ fn plant(root: &Path, fault: &str, seed: u64) -> Result {
     let head = text(&git(root, &["rev-parse", "main"])?)?;
     let tree = text(&git(root, &["rev-parse", "main^{tree}"])?)?;
     let blob = literal(root, "blob", format!("blob {fault} {seed}\n").as_bytes())?;
-    let absent = format!("{:0width$x}", 0xabc0 + seed, width = head.len());
+    // One absent object must not be wanted as two kinds.
+    let family = if fault == "absent blob" { 0xb } else { 0xc };
+    let absent = format!("{family:x}{seed:0width$x}", width = head.len() - 1);
     let person = "A <a@b> 1700000000 +0000";
     let commit = |tree: &str, parent: &str, end: &str| {
         format!("tree {tree}\nparent {parent}\nauthor {person}\ncommitter {person}{end}")
