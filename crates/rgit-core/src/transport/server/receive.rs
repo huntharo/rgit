@@ -179,6 +179,7 @@ pub fn receive_pack(
     } else {
         None
     };
+    failpoint("transport.receive-before-unpack")?;
     let result = unpack(repo, mode, &updates, input, &cancel);
     let unpacked = match result {
         Ok(pack) => pack,
@@ -202,6 +203,7 @@ pub fn receive_pack(
         hooks,
         push_options.as_deref(),
     )?;
+    failpoint("transport.receive-before-report")?;
     report(out, capabilities, &updates, None, &statuses)?;
     Ok(())
 }
@@ -709,4 +711,254 @@ fn report(
     }
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::write::{self, CommitRequest, InitOptions, Signature};
+
+    fn sig(sec: i64) -> Signature {
+        Signature {
+            name: b"RecvTest".to_vec(),
+            email: b"recv@example.invalid".to_vec(),
+            seconds: sec,
+            offset_minutes: 0,
+        }
+    }
+
+    fn build_source_and_bare(
+        dir: &Path,
+    ) -> Result<(Repository, Repository, ObjectId, ObjectId), Box<dyn std::error::Error>> {
+        let src = dir.join("src");
+        let dst = dir.join("dst.git");
+        let work = write::init(&src, &InitOptions::default())?;
+        fs::write(src.join("f.txt"), b"v1\n")?;
+        work.add(&[crate::BStr::new(b"f.txt")])?;
+        let c1 = work
+            .commit(&CommitRequest {
+                message: b"c1\n".to_vec(),
+                author: sig(1_700_000_000),
+                committer: sig(1_700_000_000),
+                allow_empty: false,
+            })?
+            .id;
+        fs::write(src.join("f.txt"), b"v2\n")?;
+        work.add(&[crate::BStr::new(b"f.txt")])?;
+        let c2 = work
+            .commit(&CommitRequest {
+                message: b"c2\n".to_vec(),
+                author: sig(1_700_000_100),
+                committer: sig(1_700_000_100),
+                allow_empty: false,
+            })?
+            .id;
+        write::init(
+            &dst,
+            &InitOptions {
+                bare: true,
+                ..InitOptions::default()
+            },
+        )?;
+        Ok((super::super::open(&src)?, super::super::open(&dst)?, c1, c2))
+    }
+
+    #[test]
+    fn receive_commands_validation_rejects_malformed_and_duplicate_updates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let policy = Policy {
+            deny_non_fast_forwards: false,
+            deny_deletes: false,
+            push_options: false,
+            update_instead: false,
+        };
+        let zero = ObjectId::null(HashKind::Sha1).to_string();
+        let tip = "1".repeat(40);
+
+        // Missing capability separator fails.
+        assert!(
+            commands(
+                &[format!("{zero} {tip} refs/heads/main").into_bytes()],
+                HashKind::Sha1,
+                &policy
+            )
+            .is_err()
+        );
+
+        // Unsupported push-options when disabled fails.
+        assert!(
+            commands(
+                &[
+                    format!("{zero} {tip} refs/heads/main\0report-status push-options")
+                        .into_bytes()
+                ],
+                HashKind::Sha1,
+                &policy,
+            )
+            .is_err()
+        );
+
+        // Duplicate destination ref fails.
+        let dup = vec![
+            format!("{zero} {tip} refs/heads/main\0report-status").into_bytes(),
+            format!("{zero} {tip} refs/heads/main").into_bytes(),
+        ];
+        assert!(commands(&dup, HashKind::Sha1, &policy).is_err());
+
+        // Null-to-null no-op fails.
+        assert!(
+            commands(
+                &[format!("{zero} {zero} refs/heads/main\0report-status").into_bytes()],
+                HashKind::Sha1,
+                &policy,
+            )
+            .is_err()
+        );
+
+        // Valid command with report-status + atomic + side-band-64k parses cleanly.
+        let (caps, updates) = commands(
+            &[
+                format!("{zero} {tip} refs/heads/main\0report-status atomic side-band-64k")
+                    .into_bytes(),
+            ],
+            HashKind::Sha1,
+            &policy,
+        )?;
+        assert!(caps.report && caps.atomic && caps.sideband);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].edit.name, b"refs/heads/main");
+        Ok(())
+    }
+
+    struct DeclineHook;
+    impl ReceiveHooks for DeclineHook {
+        fn enabled(&self, hook: ReceiveHook) -> bool {
+            matches!(hook, ReceiveHook::PreReceive)
+        }
+        fn run(&self, _hook: ReceiveHook, _call: ReceiveHookCall<'_>) -> io::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn receive_pack_end_to_end_publish_and_hook_decline() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let (src, dst, c1, c2) = build_source_and_bare(dir.path())?;
+        let cancel = Cancellation::default();
+        let pack = crate::transport::push::encode_pack(
+            &src,
+            [c2.oid()].into_iter(),
+            &BTreeSet::new(),
+            &[],
+            crate::transport::push::PackSelection {
+                bitmap: false,
+                ofs_delta: true,
+                filter: None,
+                haves: &BTreeSet::new(),
+                promisor_options: None,
+            },
+            &cancel,
+        )?;
+        let zero = ObjectId::null(HashKind::Sha1);
+        let mut req = Vec::new();
+        pktline::append(
+            &mut req,
+            format!("{zero} {c2} refs/heads/main\0report-status ofs-delta\n").as_bytes(),
+        )
+        .map_err(Error::from)?;
+        req.extend_from_slice(b"0000");
+        req.extend_from_slice(&pack);
+
+        // Declining pre-receive hook leaves destination refs untouched.
+        let mut declined_out = Vec::new();
+        receive_pack(
+            &dst,
+            Protocol::V0,
+            ServiceMode::Stateless,
+            Some(&DeclineHook),
+            &mut req.as_slice(),
+            &mut declined_out,
+        )?;
+        let declined_text = String::from_utf8_lossy(&declined_out);
+        assert!(declined_text.contains("ng refs/heads/main pre-receive hook declined"));
+        assert!(dst.inner.exact_ref_id(b"refs/heads/main")?.is_none());
+
+        // Without declining hook, push succeeds and publishes ref + objects.
+        let mut out = Vec::new();
+        receive_pack(
+            &dst,
+            Protocol::V0,
+            ServiceMode::Stateless,
+            None,
+            &mut req.as_slice(),
+            &mut out,
+        )?;
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("unpack ok\n"));
+        assert!(text.contains("ok refs/heads/main\n"));
+        assert_eq!(dst.inner.exact_ref_id(b"refs/heads/main")?, Some(c2.oid()));
+
+        // Non-fast-forward rejection when receive.denyNonFastForwards=true.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("dst.git/config"))?
+            .write_all(b"\n[receive]\n\tdenyNonFastForwards = true\n")?;
+        let dst = super::super::open(&dir.path().join("dst.git"))?;
+        let mut nff = Vec::new();
+        pktline::append(
+            &mut nff,
+            format!("{c2} {c1} refs/heads/main\0report-status\n").as_bytes(),
+        )
+        .map_err(Error::from)?;
+        nff.extend_from_slice(b"0000");
+        nff.extend_from_slice(&pack);
+        let mut nff_out = Vec::new();
+        receive_pack(
+            &dst,
+            Protocol::V0,
+            ServiceMode::Stateless,
+            None,
+            &mut nff.as_slice(),
+            &mut nff_out,
+        )?;
+        assert!(String::from_utf8_lossy(&nff_out).contains("ng refs/heads/main non-fast-forward"));
+        assert_eq!(dst.inner.exact_ref_id(b"refs/heads/main")?, Some(c2.oid()));
+        Ok(())
+    }
+
+    #[test]
+    fn receive_pack_corrupt_pack_reports_unpacker_error_and_leaves_zero_refs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let (_src, dst, _c1, c2) = build_source_and_bare(dir.path())?;
+        let zero = ObjectId::null(HashKind::Sha1);
+        let mut req = Vec::new();
+        pktline::append(
+            &mut req,
+            format!("{zero} {c2} refs/heads/main\0report-status\n").as_bytes(),
+        )
+        .map_err(Error::from)?;
+        req.extend_from_slice(b"0000");
+        req.extend_from_slice(b"PACK\0\0\0\x02\0\0\0\x01truncated-garbage");
+        let mut out = Vec::new();
+        assert!(
+            receive_pack(
+                &dst,
+                Protocol::V0,
+                ServiceMode::Stateless,
+                None,
+                &mut req.as_slice(),
+                &mut out,
+            )
+            .is_err()
+        );
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("unpack invalid pack or connectivity"));
+        assert!(text.contains("ng refs/heads/main unpacker error"));
+        assert!(dst.inner.exact_ref_id(b"refs/heads/main")?.is_none());
+        Ok(())
+    }
 }

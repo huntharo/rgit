@@ -404,3 +404,233 @@ fn partial_push_report_and_redirect_downgrade_cannot_publish() -> Result {
     assert!(!tracking.join("two").exists());
     Ok(())
 }
+
+#[test]
+fn faulted_thin_pack_missing_base_and_fetch_pack_mid_pack_truncation() -> Result {
+    use super::{FetchPackOptions, KeepMode, fetch_pack};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let repo = fixture(root)?;
+    let before = snapshot(root)?;
+    let (tip, valid) = history(3)?;
+
+    // Build a thin pack containing only a REF_DELTA against a missing base OID.
+    let missing_base = object_id("blob", b"not-present-anywhere")?;
+    let mut thin_missing = pack(1);
+    thin_missing.push(0x74); // OBJ_REF_DELTA, size 4
+    thin_missing.extend(missing_base.as_bytes());
+    compress_at(&mut thin_missing, &[], &[1, 1, 1, 42], 1)?;
+    let thin_missing = seal(thin_missing)?;
+
+    // Wrap in v2 ls-refs + fetch response for fetch-pack over in-memory SSH script.
+    let mut v2_ad = Vec::new();
+    pkt(&mut v2_ad, b"version 2\n");
+    pkt(&mut v2_ad, b"ls-refs=unborn\n");
+    pkt(&mut v2_ad, b"fetch=shallow wait-for-done\n");
+    pkt(&mut v2_ad, b"object-format=sha1\n");
+    v2_ad.extend(b"0000");
+
+    let mut v2_ls = Vec::new();
+    pkt(
+        &mut v2_ls,
+        format!("{tip} refs/heads/incoming\n").as_bytes(),
+    );
+    v2_ls.extend(b"0000");
+
+    let make_v2_fetch = |pack_bytes: &[u8], truncate_at: Option<usize>| -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend(&v2_ad);
+        buf.extend(&v2_ls);
+        pkt(&mut buf, b"packfile\n");
+        let mid = pack_bytes.len().min(16);
+        pkt(&mut buf, &[&[1], &pack_bytes[..mid]].concat());
+        pkt(&mut buf, &[&[1], &pack_bytes[mid..]].concat());
+        buf.extend(b"0000");
+        if let Some(end) = truncate_at {
+            buf.truncate(end);
+        }
+        buf
+    };
+
+    // 1. Thin pack with missing base must fail and leave zero quarantine or pack artifacts.
+    let thin_stream = make_v2_fetch(&thin_missing, None);
+    let err = fetch_pack(
+        &repo,
+        b"ssh://example.invalid/repo",
+        &FetchPackOptions {
+            refs: &[b"refs/heads/incoming".to_vec()],
+            thin: true,
+            keep: KeepMode::Keep,
+            ..FetchPackOptions::default()
+        },
+        &options(thin_stream, None),
+    )
+    .err()
+    .ok_or("thin pack with missing base must fail")?;
+    assert_eq!(
+        snapshot(root)?,
+        before,
+        "leaked state after thin-pack error: {err:?}"
+    );
+
+    // 2. Mid-pack truncation and early EOF during fetch-pack leave zero artifacts.
+    let full_v2 = make_v2_fetch(&valid, None);
+    for cut in [
+        v2_ad.len() - 2,
+        v2_ad.len() + v2_ls.len() + 6,
+        full_v2.len() - 15,
+        full_v2.len() - 2,
+    ] {
+        let truncated = full_v2[..cut].to_vec();
+        assert!(
+            fetch_pack(
+                &repo,
+                b"ssh://example.invalid/repo",
+                &FetchPackOptions {
+                    refs: &[b"refs/heads/incoming".to_vec()],
+                    keep: KeepMode::LockPack,
+                    ..FetchPackOptions::default()
+                },
+                &options(truncated, None),
+            )
+            .is_err(),
+            "cut at {cut} must fail"
+        );
+        assert_eq!(snapshot(root)?, before, "leaked state after cut at {cut}");
+    }
+
+    // 3. Corrupt pkt-line header mid-packfile section leaves zero artifacts.
+    let mut corrupt_pkt = Vec::new();
+    corrupt_pkt.extend(&v2_ad);
+    corrupt_pkt.extend(&v2_ls);
+    pkt(&mut corrupt_pkt, b"packfile\n");
+    corrupt_pkt.extend(b"ZZZZ");
+    assert!(matches!(
+        fetch_pack(
+            &repo,
+            b"ssh://example.invalid/repo",
+            &FetchPackOptions {
+                refs: &[b"refs/heads/incoming".to_vec()],
+                keep: KeepMode::Keep,
+                ..FetchPackOptions::default()
+            },
+            &options(corrupt_pkt, None),
+        ),
+        Err(Error::Framing(_))
+    ));
+    assert_eq!(snapshot(root)?, before);
+
+    // 4. Uncorrupted stream succeeds, installs pack + .keep, and leaves refs untouched.
+    let outcome = fetch_pack(
+        &repo,
+        b"ssh://example.invalid/repo",
+        &FetchPackOptions {
+            refs: &[b"refs/heads/incoming".to_vec()],
+            keep: KeepMode::LockPack,
+            ..FetchPackOptions::default()
+        },
+        &options(full_v2, None),
+    )?;
+    assert_eq!(outcome.refs, vec![(tip, b"refs/heads/incoming".to_vec())]);
+    assert!(outcome.keep_path.as_ref().is_some_and(|p| p.exists()));
+    assert!(!root.join(".git/refs/heads/incoming").exists());
+    Ok(())
+}
+
+#[test]
+fn server_scaling_n_2n_4n_linear_probe() -> Result {
+    use super::server::{
+        HttpBackendEnv, Protocol, ReceiveHook, ReceiveHookCall, ReceiveHooks, ServiceMode,
+        http_backend, upload_pack,
+    };
+
+    struct NoHooks;
+    impl ReceiveHooks for NoHooks {
+        fn enabled(&self, _: ReceiveHook) -> bool {
+            false
+        }
+        fn run(&self, _: ReceiveHook, _: ReceiveHookCall<'_>) -> io::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    let measure = |n: usize| -> Result<usize> {
+        let dir = tempfile::tempdir()?;
+        let srv = dir.path().join("srv");
+        fs::create_dir_all(&srv)?;
+        let repo_path = srv.join("scale.git");
+        let work = write::init(&dir.path().join("work"), &Default::default())?;
+        let sig = Signature {
+            name: b"Scale".to_vec(),
+            email: b"scale@example.invalid".to_vec(),
+            seconds: 1_700_000_000,
+            offset_minutes: 0,
+        };
+        let tip = work
+            .commit(&CommitRequest {
+                message: b"seed\n".to_vec(),
+                author: sig.clone(),
+                committer: sig,
+                allow_empty: true,
+            })?
+            .id;
+        super::clone(
+            dir.path().join("work").as_os_str().as_encoded_bytes(),
+            &repo_path,
+            true,
+            false,
+            &Options::default(),
+        )?;
+        let repo = super::server::open(&repo_path)?;
+        // Create n branches in the bare repo.
+        let edits: Vec<_> = (0..n)
+            .map(|i| write::RefEdit {
+                name: format!("refs/heads/b{i:04}").into_bytes(),
+                action: write::RefAction::Set(tip),
+                expected: write::RefExpectation::MustNotExist,
+            })
+            .collect();
+        repo.publish_transport_refs(&edits, false, || Ok(()))?;
+
+        // Measure deterministic output bytes across GET /info/refs (v0) + v2 ls-refs.
+        let mut out = Vec::new();
+        let resp = http_backend(
+            &HttpBackendEnv {
+                request_method: Some(b"GET".to_vec()),
+                project_root: Some(srv),
+                export_all: true,
+                path_info: Some(b"/scale.git/info/refs".to_vec()),
+                query_string: Some(b"service=git-upload-pack".to_vec()),
+                ..HttpBackendEnv::default()
+            },
+            &mut io::empty(),
+            &mut out,
+            |_| Ok(Some(NoHooks)),
+        )?;
+        assert_eq!(resp.status, 200);
+        let mut v2_req = Vec::new();
+        pkt(&mut v2_req, b"command=ls-refs\n");
+        v2_req.extend(b"0001");
+        pkt(&mut v2_req, b"symrefs\n");
+        v2_req.extend(b"0000");
+        let mut v2_out = Vec::new();
+        upload_pack(
+            &repo,
+            Protocol::V2,
+            ServiceMode::Stateless,
+            &mut v2_req.as_slice(),
+            &mut v2_out,
+        )?;
+        Ok(out.len() + v2_out.len())
+    };
+
+    let w1 = measure(25)?;
+    let w2 = measure(50)?;
+    let w4 = measure(100)?;
+    // Verify linear growth across n / 2n / 4n (strictly subquadratic: ratio w4/w1 < 5.0).
+    assert!(
+        w2 > w1 && w4 > w2 && w4 < w1 * 5,
+        "unexpected non-linear scaling: n={w1}, 2n={w2}, 4n={w4}"
+    );
+    Ok(())
+}

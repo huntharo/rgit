@@ -41,4 +41,5 @@ mod w50_read_hotspot_scaling;
 mod w53_fsck_ref_in_want;
 mod w53_maintenance_push_parity;
 mod w54_scalar_url_parse;
+mod w54_transport_dst_mbt;
 mod wave26_28_mbt;

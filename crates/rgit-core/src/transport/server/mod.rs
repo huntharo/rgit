@@ -1,10 +1,14 @@
 //! Git services on caller-provided byte streams.
 
 mod archive;
+mod http_backend;
 mod receive;
 mod upload;
 
 pub use archive::{archive_remote, upload_archive};
+pub use http_backend::{
+    DEFAULT_MAX_REQUEST_BYTES, HttpBackendEnv, HttpBackendResponse, http_backend,
+};
 pub use receive::{ReceiveHook, ReceiveHookCall, ReceiveHooks, receive_pack};
 pub use upload::{Protocol, ServiceMode, upload_pack};
 

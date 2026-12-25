@@ -523,7 +523,7 @@ fn cgi_without_server_context_never_falls_through_to_a_plugin() -> Result {
         .arg("http-backend")
         .output()?;
     assert!(out.stdout.is_empty());
-    refused(out, "unsupported");
+    refused(out, "No REQUEST_METHOD");
     Ok(())
 }
 

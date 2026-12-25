@@ -272,7 +272,7 @@ fn prefetch_ref(name: &[u8]) -> Vec<u8> {
 /// Resolve incoming object fsck settings (`fetch.fsckObjects`,
 /// `transfer.fsckObjects`, and `fetch.fsck.<msg-id>`) from the active config
 /// stack before any write or pack publication.
-fn resolve_incoming_fsck(
+pub(super) fn resolve_incoming_fsck(
     repo: Option<&Repository>,
     options: &Options,
 ) -> Result<Option<IncomingFsck>, Error> {
@@ -1227,7 +1227,7 @@ fn descends_with<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
     Ok(false)
 }
 
-fn depth_request<'a>(
+pub(super) fn depth_request<'a>(
     depth: Option<NonZeroU32>,
     deepen: Option<NonZeroU32>,
     cut: shallow::ShallowCut<'a>,
@@ -2722,6 +2722,7 @@ fn receive(
             }
             crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
             drop(file);
+            write::failpoint("transport.fetch-before-validate")?;
             let validation = Validation {
                 required: &plan.refs,
                 optional: &plan.optional_tags,
@@ -3158,4 +3159,282 @@ fn submodule_tip<'a>(refs: &'a RemoteRefs, branch: Option<&[u8]>) -> Result<&'a 
         .ok_or(Error::Protocol(
             "requested submodule branch was not advertised",
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::write::{self, CommitRequest, InitOptions, Signature};
+
+    fn sig(sec: i64) -> Signature {
+        Signature {
+            name: b"TransferTest".to_vec(),
+            email: b"transfer@example.invalid".to_vec(),
+            seconds: sec,
+            offset_minutes: 0,
+        }
+    }
+
+    #[test]
+    fn fetch_spec_parsing_wildcards_and_exclusions() -> Result<(), Box<dyn std::error::Error>> {
+        let wild = FetchSpec::parse(b"+refs/heads/*:refs/remotes/origin/*", HashKind::Sha1)?;
+        assert!(wild.force && !wild.negative);
+        assert_eq!(
+            wild.capture(b"refs/heads/feat/x"),
+            Some(b"feat/x".as_slice())
+        );
+        assert_eq!(wild.capture(b"refs/tags/v1"), None);
+        assert_eq!(
+            substitute(wild.target.ok_or("target")?, b"feat/x"),
+            b"refs/remotes/origin/feat/x"
+        );
+
+        let neg = FetchSpec::parse(b"^refs/heads/wip/*", HashKind::Sha1)?;
+        assert!(neg.negative && !neg.force && neg.target.is_none());
+        assert_eq!(neg.capture(b"refs/heads/wip/a"), Some(b"a".as_slice()));
+
+        // Negative refspec with destination or raw OID must fail.
+        assert!(FetchSpec::parse(b"^refs/heads/a:refs/remotes/o/a", HashKind::Sha1).is_err());
+        assert!(
+            FetchSpec::parse(
+                &[b"^".as_slice(), b"1".repeat(40).as_slice()].concat(),
+                HashKind::Sha1
+            )
+            .is_err()
+        );
+        // Mismatched wildcard between source and target must fail.
+        assert!(
+            FetchSpec::parse(b"refs/heads/*:refs/remotes/origin/main", HashKind::Sha1).is_err()
+        );
+        // Empty source or invalid destination namespace must fail.
+        assert!(FetchSpec::parse(b":refs/remotes/origin/main", HashKind::Sha1).is_err());
+        assert!(FetchSpec::parse(b"refs/heads/main:refs/evil/main", HashKind::Sha1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn depth_request_validates_conflicts_bounds_and_cuts() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let five = NonZeroU32::new(5).ok_or("5")?;
+        let two = NonZeroU32::new(2).ok_or("2")?;
+        assert_eq!(
+            depth_request(Some(five), None, shallow::ShallowCut::default(), false)?,
+            Depth::Limit(five)
+        );
+        assert_eq!(
+            depth_request(None, Some(two), shallow::ShallowCut::default(), false)?,
+            Depth::Relative(two)
+        );
+        assert_eq!(
+            depth_request(None, None, shallow::ShallowCut::default(), true)?,
+            Depth::Complete
+        );
+        // Conflicting shallow options rejected.
+        assert!(
+            depth_request(
+                NonZeroU32::new(1),
+                NonZeroU32::new(1),
+                shallow::ShallowCut::default(),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            depth_request(
+                NonZeroU32::new(1),
+                None,
+                shallow::ShallowCut::default(),
+                true
+            )
+            .is_err()
+        );
+        // Out-of-range finite depth rejected.
+        assert!(
+            depth_request(
+                NonZeroU32::new(i32::MAX as u32),
+                None,
+                shallow::ShallowCut::default(),
+                false
+            )
+            .is_err()
+        );
+        // Negative timestamp or invalid exclude revision rejected.
+        assert!(
+            depth_request(
+                None,
+                None,
+                shallow::ShallowCut {
+                    since: Some(-1),
+                    exclude: &[]
+                },
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            depth_request(
+                None,
+                None,
+                shallow::ShallowCut {
+                    since: None,
+                    exclude: &[b""]
+                },
+                false
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_head_formatting_and_url_normalization() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            fetch_head_url(b"https://example.invalid/repo.git/"),
+            b"https://example.invalid/repo"
+        );
+        assert_eq!(fetch_head_url(b"/tmp/foo.git///"), b"/tmp/foo");
+        assert_eq!(fetch_head_url(b"/"), b"/");
+
+        let oid = ObjectId::from_hex(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?;
+        let formatted = format_fetch_head(
+            &[
+                FetchHeadEntry {
+                    id: oid,
+                    name: b"refs/heads/main".to_vec(),
+                    for_merge: true,
+                },
+                FetchHeadEntry {
+                    id: oid,
+                    name: b"refs/tags/v1".to_vec(),
+                    for_merge: false,
+                },
+                FetchHeadEntry {
+                    id: oid,
+                    name: b"HEAD".to_vec(),
+                    for_merge: true,
+                },
+            ],
+            b"https://example.invalid/org/repo.git/",
+        );
+        let text = String::from_utf8(formatted)?;
+        assert_eq!(
+            text,
+            format!(
+                "{oid}\t\tbranch 'main' of https://example.invalid/org/repo\n\
+                 {oid}\tnot-for-merge\ttag 'v1' of https://example.invalid/org/repo\n\
+                 {oid}\t\thttps://example.invalid/org/repo\n"
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clone_config_refuses_unsafe_overrides_and_tracking_spec_prune_logic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pair = |raw: &[u8]| crate::store::config_stack::pair(raw);
+        assert!(clone_config(&[pair(b"user.name=Alice")?]).is_ok());
+        for bad in [
+            b"core.bare=true".as_slice(),
+            b"extensions.objectformat=sha256",
+            b"remote.origin.url=https://evil.invalid/r",
+            b"core.sshCommand=sh -c evil",
+        ] {
+            assert!(
+                clone_config(&[pair(bad)?]).is_err(),
+                "{:?} should be refused",
+                bad.escape_ascii()
+            );
+        }
+
+        let oid1 = ObjectId::from_hex(b"1111111111111111111111111111111111111111")?;
+        let oid2 = ObjectId::from_hex(b"2222222222222222222222222222222222222222")?;
+        let local = BTreeMap::from([
+            (b"refs/remotes/origin/keep".to_vec(), oid1),
+            (b"refs/remotes/origin/stale".to_vec(), oid2),
+            (b"refs/remotes/origin/HEAD".to_vec(), oid1),
+        ]);
+        let announced = RemoteRefs {
+            object_format: HashKind::Sha1,
+            refs: vec![RemoteRef {
+                name: b"refs/heads/keep".to_vec(),
+                id: Some(oid1),
+                symref_target: None,
+                peeled: None,
+            }],
+        };
+        let specs = [TrackingSpec {
+            source: b"refs/heads/*",
+            target: b"refs/remotes/origin/*",
+            excluded: std::sync::Arc::from([]),
+        }];
+        let mut edits = BTreeMap::new();
+        plan_prune(&local, &announced, &specs, &mut edits, false);
+        assert_eq!(edits.len(), 1);
+        assert!(edits.contains_key(b"refs/remotes/origin/stale".as_slice()));
+        assert!(matches!(
+            edits[b"refs/remotes/origin/stale".as_slice()].action,
+            RefAction::Delete
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn local_clone_fetch_and_prune_roundtrip_with_ancestry_checks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("src");
+        let work = write::init(&src, &InitOptions::default())?;
+        fs::write(src.join("a.txt"), b"v1\n")?;
+        work.add(&[crate::BStr::new(b"a.txt")])?;
+        let c1 = work
+            .commit(&CommitRequest {
+                message: b"c1\n".to_vec(),
+                author: sig(1_700_000_000),
+                committer: sig(1_700_000_000),
+                allow_empty: false,
+            })?
+            .id;
+
+        let dst = dir.path().join("dst");
+        clone(
+            src.as_os_str().as_encoded_bytes(),
+            &dst,
+            false,
+            true,
+            &Options::default(),
+        )?;
+
+        // Advance source with a second commit and fetch incrementally.
+        fs::write(src.join("a.txt"), b"v2\n")?;
+        work.add(&[crate::BStr::new(b"a.txt")])?;
+        let c2 = work
+            .commit(&CommitRequest {
+                message: b"c2\n".to_vec(),
+                author: sig(1_700_000_100),
+                committer: sig(1_700_000_100),
+                allow_empty: false,
+            })?
+            .id;
+
+        let dst_repo = super::super::TransportRepository::discover(&dst)?;
+        let outcome = fetch(&dst_repo, b"origin", &Options::default())?;
+        assert!(
+            outcome
+                .updated
+                .iter()
+                .any(|r| r == b"refs/remotes/origin/master")
+        );
+        assert!(outcome.changes.iter().any(|c| {
+            c.name == b"refs/remotes/origin/master"
+                && c.old == c1
+                && c.new == c2
+                && matches!(c.kind, FetchChangeKind::FastForward)
+        }));
+        let db = dst_repo.0.inner.local_object_database()?;
+        assert!(descends(&db, &Default::default(), c1.oid(), c2.oid())?);
+        assert!(!descends(&db, &Default::default(), c2.oid(), c1.oid())?);
+        Ok(())
+    }
 }

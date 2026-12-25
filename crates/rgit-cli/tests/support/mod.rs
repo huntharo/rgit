@@ -146,6 +146,7 @@ pub fn can_run_in_process(command: &Command) -> bool {
                 | "upload-archive"
                 | "daemon"
                 | "http-backend"
+                | "fetch-pack"
                 | "credential"
                 | "credential-cache"
                 | "credential-store"
