@@ -129,14 +129,14 @@ A symbolic reference whose chain ends at a missing name or loops is left
 out of `for-each-ref`, `show-ref` and `branch` listings and of
 `branch --format` and `tag --format` (PWR-917). A plain `tag -l` still
 refuses a repository that holds one, where C Git lists the other tags.
+When `HEAD` names a branch that is itself symbolic, `status`,
+`branch --show-current` and `log` decorations still report the first hop,
+where C Git reports the end of the chain.
 
 A listing that read `packed-refs` before another process packed and pruned
 loose references reports each of them with the value the newer
 `packed-refs` holds. It never falls back to the older packed value that the
-pruned loose file had replaced (PWR-917). When `HEAD` names a branch
-that is itself symbolic, `status`, `branch --show-current` and `log`
-decorations still report the first hop, where C Git reports the end of the
-chain.
+pruned loose file had replaced (PWR-917).
 
 ## Checkout, branch and revision aliases
 
