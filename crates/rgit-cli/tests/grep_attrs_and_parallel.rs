@@ -246,7 +246,10 @@ fn random_searches_match_git_across_sources() -> Result {
                 args.extend(["-e".into(), pattern(&mut random, kind)]);
             }
             for (flag, share) in [("-i", 3), ("-w", 3), ("-v", 7), ("-I", 9)] {
-                if random.below(share) == 0 {
+                // Git leaves the extent of a regex match to the platform
+                // library, and macOS can miss a longest match with `{1,3}`.
+                let portable = flag != "-w" || kind == "-F" || cfg!(target_os = "linux");
+                if random.below(share) == 0 && portable {
                     args.push(flag.into());
                 }
             }
@@ -269,9 +272,19 @@ fn random_searches_match_git_across_sources() -> Result {
                 "seed {seed} query {query} {args:?}: {}",
                 String::from_utf8_lossy(&actual.stderr)
             );
+            let mut lines = actual
+                .stdout
+                .split(|&b| b == b'\n')
+                .zip(expected.stdout.split(|&b| b == b'\n'));
             assert!(
                 actual.stdout == expected.stdout,
-                "seed {seed} query {query} {args:?}"
+                "seed {seed} query {query} {args:?}: {:?}",
+                lines
+                    .find(|(ours, theirs)| ours != theirs)
+                    .map(|(ours, theirs)| (
+                        String::from_utf8_lossy(ours),
+                        String::from_utf8_lossy(theirs)
+                    ))
             );
         }
     }

@@ -8068,7 +8068,7 @@
       "rust_symbol": "crates/rgit-cli/tests/grep_attrs_and_parallel.rs::parallel_object_searches_match_git_in_order_and_cancel"
     },
     "REQ-AUDIT-957": {
-      "statement": "Seeded fixed, basic and extended searches match C Git output and exit codes across the worktree, index and commits.",
+      "statement": "Seeded fixed, basic and extended searches match C Git output and exit codes across the worktree, index and commits, with whole-word regex searches compared on Linux.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/grep_attrs_and_parallel.rs::random_searches_match_git_across_sources"

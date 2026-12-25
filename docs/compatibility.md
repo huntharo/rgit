@@ -771,7 +771,10 @@ budget for the whole operation.
 Grep counts lines present in the file. Some C Git regex searches can also
 report a zero-length match after the final newline. In text containing NUL
 bytes, dot and negated classes match a NUL in rgit. C Git's result depends
-on the platform regex library, and glibc does not match one.
+on the platform regex library, and glibc does not match one. With `-w`, rgit
+always tests the longest match from each start. C Git also leaves that to the
+platform library, and on macOS it can miss a longest match of a group with a
+bounded repetition such as `(.){1,3}`.
 Escapes whose meaning depends on the platform regex library (`\w`, `\s`,
 `\b`, `\<`, `\>`, `\d`, backreferences and other backslash-letter or digit
 escapes) are refused with exit 128 in basic and extended patterns, including

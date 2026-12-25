@@ -544,6 +544,8 @@ fn graph_matches_git(root: &Path, label: &str) -> Result {
         eprintln!("SKIP {label} filter bytes: Git wrote v1 filters");
         assert!(actual[..data] == expected[..data], "{label}: chunks differ");
     }
+    // Git's file is read-only, which Windows does not rename over.
+    fs::remove_file(&path)?;
     fs::rename(path.with_extension("rgit"), path)?;
     Ok(())
 }
