@@ -750,22 +750,28 @@ Git 2.54 and 2.56, raw tree IDs use content detection alone.
 text. As an extension, `--binary-files=binary|without-match|text` selects
 the default, `-I` or `-a` behavior respectively. The last option wins.
 Positive `--threads` and `grep.threads` values select up to four workers.
-Zero asks for automatic sizing, up to 16 workers. Large worktree searches
-stream path batches in input order. Each worker queues at most three
-batches while building the next, targeting 2 MiB each. A single file's matches stay together and may exceed
-the target. Large individual files can instead split at line boundaries
-and combine matches before constructing context. `-L` disables this
-intra-file split for early termination. With redirected output, bare `-O`
-prints matches. Requests that require an external file pager are refused.
+Zero asks for automatic sizing, up to eight workers. Searches of the
+worktree, `--cached` and commits stream path batches in input order.
+Object searches use one worker per 1,024 paths, and a single worker in a
+repository with alternates, a promisor remote or replacement refs. Each worker
+queues at most three batches while building the next, targeting 2 MiB each. A
+single file's matches stay together and may exceed the target. With redirected
+output, bare `-O` prints matches. Requests that require an external file pager
+are refused.
 
 Basic grep expressions support literals, dot, brackets and ASCII classes,
 anchors, and repetition with `*`. Extended expressions add grouping,
 alternation and bounded repetition. Word boundaries and case folding are
 ASCII. Repeated `-e` patterns form alternatives. Backreferences and Boolean
 pattern operators are unsupported. Paths accept literal names, directory
-prefixes and globs. Search and patch context matching have fixed work budgets.
+prefixes and globs. Grep bounds regex construction, word-boundary retries and
+retained lines separately for each file, so repository size does not exhaust
+the budget. Other regex searches and patch context matching keep a fixed work
+budget for the whole operation.
 Grep counts lines present in the file. Some C Git regex searches can also
-report a zero-length match after the final newline.
+report a zero-length match after the final newline. In text containing NUL
+bytes, dot and negated classes match a NUL in rgit. C Git's result depends
+on the platform regex library, and glibc does not match one.
 Escapes whose meaning depends on the platform regex library (`\w`, `\s`,
 `\b`, `\<`, `\>`, `\d`, backreferences and other backslash-letter or digit
 escapes) are refused with exit 128 in basic and extended patterns, including
@@ -2598,7 +2604,8 @@ another worktree's private refs; rgit retains them.
   graph converts it into the base layer. A non-split write replaces a
   chain with a single file. Layer files are published before the chain file;
   superseded files are removed afterwards. Results are byte-identical to C
-  Git for the same commits and options. The maintenance commit-graph task
+  Git for the same commits and options. For `--changed-paths` this needs
+  `commitGraph.changedPathsVersion=2` in C Git. The maintenance commit-graph task
   writes a split chain; GC writes a single file. Verification checks every
   layer's layout, chain checksums and commit objects, including corrected
   dates and Bloom filter bounds. MIDX chains and promisor packs are outside

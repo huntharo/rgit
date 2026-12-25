@@ -105,6 +105,9 @@ fn reachable(
     known: &Graph,
 ) -> Result<BTreeMap<Oid, Commit>, Error> {
     let mut read = ReadSession::new(&storage.db);
+    // Commits are scattered over the pack index. Keep it resident after
+    // enough lookups instead of rereading its pages for each one.
+    read.long_walk = true;
     let mut pending = Vec::new();
     let mut peeled = BTreeMap::new();
     for (tip, expected) in storage.refs()? {
@@ -391,6 +394,7 @@ pub(super) fn verify(storage: &Storage<'_>, shallow: bool) -> Result<(), Error> 
         graphs.push((graph, from));
     }
     let mut read = ReadSession::new(&storage.db);
+    read.long_walk = true;
     for (graph, from) in graphs {
         for commit in &graph.commits[from..] {
             if read_commit(&mut read, commit.id)? != *commit {

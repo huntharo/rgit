@@ -8061,6 +8061,24 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/write/hooks.rs::special_message_leaves_are_refused_before_locking"
     },
+    "REQ-AUDIT-957": {
+      "statement": "Seeded fixed, basic and extended searches match C Git output and exit codes across the worktree, index and commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/grep_attrs_and_parallel.rs::random_searches_match_git_across_sources"
+    },
+    "REQ-AUDIT-958": {
+      "statement": "Whole-buffer grep with literals, tables and folding windows selects the same lines as matching each line by itself.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/grep/lines.rs::whole_buffer_search_agrees_with_one_line_at_a_time"
+    },
+    "REQ-AUDIT-959": {
+      "statement": "Charged grep work grows linearly with the text for one long line and for many short lines.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/grep/lines.rs::search_work_is_linear_in_the_text"
+    },
     "REQ-AUDIT-767": {
       "statement": "An anchored Unix writer refuses ownership and publication after lock replacement and leaves the replacement intact.",
       "tier": "os_oracle",
@@ -8612,6 +8630,48 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/shallow_graft_parity.rs::grafted_log_root_suppresses_stored_merge_header_but_preserves_raw"
+    },
+    "REQ-DAG-953": {
+      "statement": "Seeded histories with merges, renames, mode changes, deep directories and files and directories trading places produce the same commit-graph bytes as C Git, with and without reusable filters, for both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::written_changed_paths_match_git_over_random_histories"
+    },
+    "REQ-DAG-954": {
+      "statement": "Changed-path filters match C Git on both sides of the 512 path limit, counting directories above a changed file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::filters_at_the_path_limit_match_git"
+    },
+    "REQ-DAG-955": {
+      "statement": "Tree rows which differ only in legacy permission bits add no changed path.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::equal_rows_with_other_permission_bits_are_not_changes"
+    },
+    "REQ-DAG-956": {
+      "statement": "Writing changed paths for 50 to 400 packed commits reads at most six pack records per commit when each commit changes four directories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::changed_path_tree_reads_grow_linearly"
+    },
+    "REQ-DAG-957": {
+      "statement": "A damaged commit-graph is replaced by a correct one or refused unchanged, so its changed-path filters are never reused.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::damaged_prior_filters_are_not_reused"
+    },
+    "REQ-DAG-958": {
+      "statement": "Aborting a changed-path graph write before publication, before the chain or before expiry leaves history results unchanged and lets a retry succeed.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::interrupted_changed_path_writes_leave_a_valid_graph"
+    },
+    "REQ-DAG-959": {
+      "statement": "Checking an edited tree against a verified neighbor accepts and rejects the same bytes, with the same row offsets, as a full check.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/commit_graph/bloom.rs::trees_checked_against_a_neighbor_match_a_full_check"
     },
     "REQ-DAG-843": {
       "statement": "Malformed graft records stop log and commit show with exit 128 and no partial output, including limited and graph walks.",
