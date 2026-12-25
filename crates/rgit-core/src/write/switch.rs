@@ -2614,15 +2614,15 @@ impl Checkout {
         // A small checkout gains nothing from extra lanes, and donors are not
         // shared between threads. Either way a separate drive flush per file
         // would dominate, so stage bounded batches in one lane.
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         let one_lane = !self.write.is_empty()
             && !super::object::failpoint_active()
             && self.case_moves.is_empty()
             && (self.write.len() < 64 || donors.is_some_and(Donors::has_donor));
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(unix))]
         let one_lane = false;
         if one_lane {
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             {
                 let files: Vec<_> = self.write.iter().collect();
                 self.write_batches(wt, &files, donors, BTreeMap::new(), 1)?;
@@ -2648,7 +2648,7 @@ impl Checkout {
                         let _guard = crate::fsx::enter_io_scope(io);
                         let _policy = crate::fsx::enter_fsync_policy(fsync_policy);
                         let _fscope = crate::fsx::enter_fsync_scope(fsync_scope);
-                        #[cfg(target_os = "macos")]
+                        #[cfg(unix)]
                         if chunk.len() >= 16 {
                             return self.write_batches(wt, chunk, None, created, lanes);
                         }
@@ -2671,7 +2671,7 @@ impl Checkout {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn write_batches(
         &self,
         wt: &Anchor,
@@ -3433,7 +3433,7 @@ pub(super) fn replace_regular(
     .map(drop)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 struct StagedLeaf {
     parent: Anchor,
     file: File,
@@ -3441,7 +3441,7 @@ struct StagedLeaf {
     published: bool,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 impl StagedLeaf {
     fn owned(&self) -> Result<bool, Error> {
         let id = crate::fsx::file_id(&self.file)?;
@@ -3449,7 +3449,7 @@ impl StagedLeaf {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 impl Drop for StagedLeaf {
     fn drop(&mut self) {
         if !self.published && matches!(self.owned(), Ok(true)) {
@@ -3586,7 +3586,7 @@ fn checkout_workers<T: Sync>(
 
 // A staged file can pin a distinct parent too. Keep at least half
 // the limit for directory walks, readers, repository anchors and locks.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(unix, test))]
 fn checkout_batch(limit: usize, lanes: usize) -> usize {
     (limit / lanes / 4).clamp(1, 512)
 }
