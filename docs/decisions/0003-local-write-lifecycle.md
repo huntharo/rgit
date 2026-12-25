@@ -338,12 +338,9 @@ Readers still accept v1 and v2 journals. Recovery needs enough disk space
 for these images. Existing object and per-filter limits are unchanged.
 
 Index and HEAD or integration markers each have their own rename boundary.
-A crash can expose a whole new index with a whole old HEAD. Journaled
-checkout keeps its exact index postimage until journal removal, then may
-refresh stat fields under a fresh byte comparison and lock. Ordinary switch
-and merge can refresh plain index entries before publication. Only verified
-stage-zero regular files are refreshed. Unsupported index layouts and
-converted files retain conservative stat information.
+A crash can expose a whole new index with a whole old HEAD. The stat data
+of installed files is part of that one index publication (see "One flush per
+publication" below).
 
 Octopus merge plans every step against its in-memory result before creating
 the integration journal or writing merge objects. Conflict refusal leaves
@@ -648,3 +645,83 @@ installs immutable objects before taking the projection locks. Where a
 worktree mutation depends on several names, the locks still span the
 mutation and its corresponding publication to prevent partial projections
 on contention. A process death can still leave those Git locks.
+
+## One flush per publication (PWR-855, PWR-918)
+
+On Darwin a complete sync has two steps. `fsync` hands a file to the drive,
+and `F_FULLFSYNC` empties the drive's cache, which covers every earlier
+write to that device. The second step costs about a hundred times the
+first. A writer hands over each object, lock and reflog line as it is
+written, and flushes once before the next rename that depends on them.
+`LockFile` flushes all outstanding writes of the process before it renames
+any lock, so invariants 1 and 2 don't depend on callers. Loose objects are
+flushed before they get their names, and worktree files before they replace
+a leaf. A failed flush publishes nothing and stays owed. Elsewhere a file is
+synced completely when it is written, as before. Directory syncs are unchanged.
+
+The copy-on-write sharing ledger (ADR-0011) is the one exception. It is
+handed over and renamed, and the next publication flushes it. A lost or
+damaged ledger is treated as absent and only repeats verified work.
+
+In the tables above "synced" for a lock or reflog line that precedes a
+rename means handed to the drive. A process crash cannot tell the difference.
+After a power loss at `ref.logged` or earlier, the new reflog line may be
+missing. The reference still has its old value.
+
+Checkout and merge take the index lock once. The journal pins the planned
+index. The published image adds the stat data of the files this checkout
+installed, read from the inode whose bytes were authenticated as they were
+written. Its size and content time must be the same before and after the
+rename. Symlinks and converted files are included, as in C Git. Conflict
+stages and local merges are not. Checkout recovery accepts an index that
+matches the journal except for stat fields (never modes) and has a valid
+checksum. An older rgit refuses that state instead of completing it, so
+finish an interrupted checkout with the version that started it.
+
+As in C Git, an edit that keeps the size and falls within the same timestamp
+tick as the installation cannot be told apart by stat data. Rows carried from
+an older index that share its second keep their stat data only if the file
+still matches it exactly and is older than the index, or its content matches.
+Any other such row has its size cleared to force a comparison. On macOS an
+exact match also needs a write generation, because a live mapping can change
+bytes without changing stat data (ADR-0010).
+
+Checkout and merge also refresh the rows they carry over, before they take
+the index lock. A row whose stat data is missing or out of date gets its
+file's if the file has the row's mode and content. The lookup and the content
+check see the same inode and timestamps, or the row is left alone. The index
+is compared again under the lock, as before.
+
+Restoring paths from the index records their new stat data too. It changes
+no ID, mode or stage. The index lock already covered the whole restore, and
+an interrupted one leaves the previous index.
+
+The published index also carries Git's `TREE` extension, as after a C Git
+checkout. A directory gets an ID only if hashing its index rows gives a tree
+that this command read, and synced if loose, from the object store. Trees a
+merge is about to write are never named early. A later commit can skip the
+objects below such a directory.
+
+`merge --abort` after a crash during the projection restores every file the
+merge had planned to replace. Such a file may hold either version, and
+content that is neither is refused.
+
+Committing a stopped merge plans its trees, checks blobs, signs, and writes
+its objects before it locks the index. It then requires the index to be the
+one it planned from. A refused commit can leave unreferenced objects behind.
+Trees that the index's `TREE` extension names and the store contains vouch for
+their blobs, as for an ordinary commit. `MERGE_MSG`, `MERGE_MODE` and
+`MERGE_HEAD` are staged together, flushed once, and renamed in that order.
+
+A merge journal starts at `Applying`, published before `ORIG_HEAD`. A
+finished merge removes the journal without recording `Ready`. Until then it
+says `Publishing`, and `merge --continue` completes from there.
+
+Staging streams plain files above 256 KiB. It authenticates an existing
+packed copy without retaining it, and hashes the file again while writing a
+new object. A mismatch publishes nothing.
+
+`RGIT_TEST_CRASH_AT=<n>` (debug builds with `failpoints` only) kills the
+process before its nth directory change. `write_crash_cuts` sweeps it over
+add, commit, checkout, switch and merge, checks every state with C Git and
+recovers it from a fresh process.

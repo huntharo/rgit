@@ -1040,9 +1040,14 @@ and control bytes. NUL output always preserves the original bytes.
   menu and combining patch mode with other selection modes are unsupported.
   Non-quiet commits report the shortstat and mode summary of the published
   tree relative to the first parent or the empty tree.
-- Branch checkout and switch record the projected file size after checkout
-  conversion. The journal plans the index before installing files, so new
-  entries leave inode and timestamps unset until refresh.
+- Branch checkout, switch and merge record the stat data of every file they
+  install, including symlinks and converted files, so `git diff-files` finds
+  them clean without a refresh. The journal plans the index without it.
+  They also record the cached trees. As in C Git, they first refresh the
+  rows they carry over: a file that was touched or copied but not edited
+  gets its new stat data. The list of carried changes is skipped when the
+  new index equals HEAD and all stat data still matches.
+  Split and sparse indexes leave inode and timestamps unset until refresh.
 - Stash patch selection
   uses the tracked-file capture and publication lifecycle described below.
 
@@ -1263,7 +1268,9 @@ Differences from C Git:
   filter stream into a pack. Files at the threshold, smaller files and
   converted content use the buffered path. Repository diffs classify
   content above the threshold as binary. Existing object reader size
-  limits still apply. Racily clean entries are smudged as C Git does.
+  limits still apply. Racily clean entries are smudged unless the
+  worktree file is proven unchanged, as C Git does. Plain files above
+  256 KiB are streamed into loose objects.
   Resolve-undo and fsmonitor extensions are dropped when the
   index is rewritten (after an rgit `add`, `git update-index --unresolve` and
   `git checkout -m` can no longer restore a resolved conflict). No `safecrlf` warnings are printed.

@@ -210,6 +210,16 @@ const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+/// Darwin's `O_NOFOLLOW_ANY` and `AT_SYMLINK_NOFOLLOW_ANY` from
+/// `<sys/fcntl.h>`. Kernels without them report `EINVAL`.
+#[cfg(target_os = "macos")]
+const NOFOLLOW_ANY: u32 = 0x2000_0000;
+#[cfg(target_os = "macos")]
+const AT_NOFOLLOW_ANY: u32 = 0x0800;
+/// Longer names, including NUL, must be walked by component.
+#[cfg(target_os = "macos")]
+const DARWIN_PATH_MAX: usize = 1024;
+
 /// Split `rel` into components, refusing empty, `.` and `..` components and
 /// NUL bytes. The empty path is not a valid entry name.
 fn components(rel: &[u8]) -> Result<Vec<&[u8]>, Error> {
@@ -342,6 +352,8 @@ impl Dir {
     }
 
     /// Open the validated relative ancestry without following a symlink.
+    /// Linux and Darwin can refuse symlinks in every component of a single
+    /// call. Older kernels, and other systems, walk one component at a time.
     fn descend(&self, parts: &[&[u8]]) -> Result<Option<OwnedFd>, Error> {
         #[cfg(test)]
         DESCENTS.set(DESCENTS.get() + 1);
@@ -357,6 +369,22 @@ impl Dir {
                     // The component walk classifies a symlink in a directory
                     // position as ENOTDIR. Keep that classification for callers
                     // such as reflog preflight that distinguish it from other I/O.
+                    Err(Errno::LOOP) => return Err(io(Errno::NOTDIR)),
+                    Err(error) => return Err(io(error)),
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if parts.len() > 1 {
+            let name = parts.join(&b'/');
+            if name.len() < DARWIN_PATH_MAX {
+                let flags = OFlags::RDONLY
+                    | OFlags::DIRECTORY
+                    | OFlags::CLOEXEC
+                    | OFlags::from_bits_retain(NOFOLLOW_ANY);
+                match rustix::fs::openat(&self.fd, name, flags, Mode::empty()) {
+                    Ok(fd) => return Ok(Some(fd)),
+                    Err(Errno::INVAL) => {}
                     Err(Errno::LOOP) => return Err(io(Errno::NOTDIR)),
                     Err(error) => return Err(io(error)),
                 }
@@ -427,6 +455,20 @@ impl Dir {
     }
 
     pub(crate) fn lstat(&self, rel: &[u8]) -> Result<Option<Meta>, Error> {
+        // One call instead of opening the parent. A symlink is still reported
+        // as itself in the last position and refused in any other.
+        #[cfg(target_os = "macos")]
+        if rel.contains(&b'/') && rel.len() < DARWIN_PATH_MAX {
+            components(rel)?;
+            let flags = AtFlags::from_bits_retain(AT_NOFOLLOW_ANY);
+            match rustix::fs::statat(&self.fd, rel, flags) {
+                Ok(stat) => return Ok(Some(meta_of(&stat))),
+                Err(Errno::NOENT) => return Ok(None),
+                Err(Errno::INVAL) => {}
+                Err(Errno::LOOP) => return Err(io(Errno::NOTDIR)),
+                Err(error) => return Err(io(error)),
+            }
+        }
         let parent = match self.parent(rel) {
             Ok(parent) => parent,
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -990,7 +1032,9 @@ mod tests {
                 root.lstat(b"a/b/one/file")?;
                 root.open_read(b"a/b/one/file")?;
             }
-            assert_eq!(DESCENTS.get(), 2 * siblings);
+            // Darwin looks up a nested name without opening its parent.
+            let opens = if cfg!(target_os = "macos") { 1 } else { 2 };
+            assert_eq!(DESCENTS.get(), opens * siblings);
         }
         Ok(())
     }

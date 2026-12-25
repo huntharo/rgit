@@ -69,5 +69,17 @@ lists against object storage before relying on the result for a merge.
 Use corrected dates only when every layer has them. Saturated v1 levels
 permit equality along an edge, so ancestor cutoffs remain strict and
 painting falls back to the iterative object walk for saturated v1 tips.
-Also retain that walk for unindexed tips, overrides, inconsistent parent
+Also retain that walk for overrides, inconsistent parent
 lists and equal-date bases requiring discovery order.
+
+## Amendment: tips newer than the graph file (PWR-918)
+
+New commits are not in the graph file until it is written again, so merge
+used to walk all history for them. The file is closed under parents. An
+indexed commit therefore never leads back to an unindexed one. Merge-base
+reads the unindexed commits from their objects, paints them children first,
+and hands the colors of their indexed parents to the generation-ordered walk.
+Any base found among them is final. Both phases count commits and parent
+links against the same caller limits. More than 65,536 unindexed commits, and
+every case that already declined the graph, still take the full walk.
+`merge_base_unindexed` compares random histories with C Git.

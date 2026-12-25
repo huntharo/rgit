@@ -416,6 +416,7 @@ impl<'a> LockFile<'a> {
                 released: false,
                 private,
             };
+            lock.trace("acquire");
             super::failpoint("lock.acquired")?;
             Ok(lock)
         }
@@ -473,6 +474,16 @@ impl<'a> LockFile<'a> {
         Ok(lock)
     }
 
+    fn trace(&self, event: &str) {
+        match &self.location {
+            Location::Anchored { target, .. } => crate::fsx::trace_write(event, target),
+            Location::Path { target, .. } => crate::fsx::trace_write(
+                event,
+                target.file_name().unwrap_or_default().as_encoded_bytes(),
+            ),
+        }
+    }
+
     pub(crate) fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
         let mut file = self
             .file
@@ -492,6 +503,9 @@ impl<'a> LockFile<'a> {
             .set_permissions(permissions)?)
     }
 
+    /// Hand the lock's content to the drive. [`Self::publish_synced`] and the
+    /// other publishing calls flush the drive before they rename, together
+    /// with every other write that preceded them.
     pub(crate) fn sync_content(&self) -> Result<(), Error> {
         let mut file = self
             .file
@@ -499,8 +513,18 @@ impl<'a> LockFile<'a> {
             .ok_or(Error::Injected("lock reused"))?
             .file();
         file.flush()?;
-        file.sync_all()?;
-        Ok(())
+        crate::fsx::write_through(file)
+    }
+
+    /// When the content was last written. Publication keeps this time.
+    pub(super) fn modified(&self) -> Result<std::time::SystemTime, Error> {
+        Ok(self
+            .file
+            .as_ref()
+            .ok_or(Error::Injected("lock is closed"))?
+            .file()
+            .metadata()?
+            .modified()?)
     }
 
     pub(crate) fn confirm_ownership(&self) -> Result<(), Error> {
@@ -551,7 +575,23 @@ impl<'a> LockFile<'a> {
         self.publish(Publication::New)
     }
 
-    fn publish(mut self, publication: Publication) -> Result<(), Error> {
+    /// Publish a file that may be lost or damaged without consequence. Its
+    /// flush is left to the next durable publication, so a power cut can
+    /// expose the new name with old or missing content. The reader must
+    /// treat such content as absent, and nothing may depend on it.
+    pub(crate) fn commit_hint(self) -> Result<(), Error> {
+        self.sync_content()?;
+        self.install(Publication::Replace)
+    }
+
+    fn publish(self, publication: Publication) -> Result<(), Error> {
+        // Nothing may be named while content it depends on (objects, this
+        // lock, reflog lines) could still be lost from a drive cache.
+        crate::fsx::settle()?;
+        self.install(publication)
+    }
+
+    fn install(mut self, publication: Publication) -> Result<(), Error> {
         super::failpoint("lock.before-rename")?;
         if let Some(guard) = &self.private {
             guard.confirm_ownership()?;
@@ -600,6 +640,7 @@ impl<'a> LockFile<'a> {
                     },
                 )?;
                 self.released = true;
+                self.trace("publish");
                 #[cfg(test)]
                 tests::after_rename_hook();
                 #[cfg(not(windows))]
@@ -733,6 +774,7 @@ impl Drop for LockFile<'_> {
             }
             return;
         }
+        self.trace("release");
         // Decided while our descriptor is open.
         let ours = self.still_ours();
         drop(self.file.take());

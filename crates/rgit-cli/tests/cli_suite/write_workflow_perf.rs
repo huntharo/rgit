@@ -108,7 +108,9 @@ fn small_delta_and_post_merge_commit() -> Result {
             git(root, &["rev-parse", "main"])?.stdout
         );
         assert_eq!(commit.odb_blob_reads, 0, "{commit:?}");
-        assert_eq!(commit.header_lookups, n);
+        // Trees named by the index and present in the store vouch for their
+        // blobs, so the cost does not grow with the repository.
+        assert_eq!(commit.header_lookups, 0, "{n} files");
         assert!(commit.odb_tree_reads <= 4 && commit.tree_builds <= 2 && commit.tree_writes <= 2);
         git(root, &["reset", "--hard", "HEAD^1"])?;
         let pull = measure(root, &["pull", "--ff-only", "origin", "main"])?;
@@ -418,6 +420,48 @@ fn incremental_rss_excludes_common_payload() -> Result {
             git(root, &["rev-parse", "HEAD"])?.stdout
         );
     }
+    Ok(())
+}
+
+/// Staging holds neither the batch nor a decoded packed copy of a large file.
+/// All blobs together are 40 MiB. The same files are then staged again
+/// after an edit and a repack, as a commit touching big assets does.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn staging_large_files_has_bounded_memory() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    git(root, &["init", "-qb", "main"])?;
+    let mut state = 1u32;
+    let mut noise = |len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                b'a' + ((state >> 24) % 26) as u8
+            })
+            .collect()
+    };
+    for i in 0..10 {
+        fs::write(root.join(format!("large{i}")), noise(4 * 1024 * 1024))?;
+    }
+    assert_rss_below(root, &["add", "."], 56)?;
+    git(root, &["commit", "-qm", "base"])?;
+    git(root, &["repack", "-adq"])?;
+    // Same content, but with timestamps that force a read of every file.
+    for i in 0..10 {
+        let path = root.join(format!("large{i}"));
+        let mut data = fs::read(&path)?;
+        if i % 2 == 0 {
+            data.extend_from_slice(b"edited\n");
+        }
+        fs::write(&path, data)?;
+    }
+    assert_rss_below(root, &["add", "."], 56)?;
+    git(root, &["fsck", "--strict", "--no-dangling"])?;
+    assert_eq!(
+        git(root, &["diff-files", "--name-only"])?.stdout,
+        Vec::<u8>::new()
+    );
     Ok(())
 }
 

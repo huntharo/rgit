@@ -53,6 +53,12 @@ worktree `GitDir` and `CommonDir` differ and are anchored separately. Relative
 paths are `/`-separated native bytes; empty, `.` and `..` components are
 refused; every component is resolved without following symlinks.
 
+Where the kernel can refuse symlinks in every component itself, a multi-part
+path takes one call: `openat2` on Linux, and `O_NOFOLLOW_ANY` for directories
+and `AT_SYMLINK_NOFOLLOW_ANY` for `lstat` on Darwin. A symlink in the last
+position is still reported by `lstat` as itself. Kernels without support walk
+the components one by one with the same result.
+
 ## Frozen API (`crates/rgit-core/src/fsx/mod.rs`)
 
 `Anchor::{open, sub, lstat, open_read, read_link, read_dir, create_new, mkdir,

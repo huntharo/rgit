@@ -1434,6 +1434,17 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     /// Delta records inherit their base type. For type-only formatting
     /// follow offset headers without inflating payloads. Reference deltas
     /// can cross packs, so leave them to the full resolver.
+    /// Whether a local pack lists `oid`. Unlike [`Self::packed_kind`] this
+    /// reads no pack data, so it suits only IDs whose kind is known.
+    pub(crate) fn is_packed(&mut self, oid: Oid) -> Result<bool, Error> {
+        self.with_points(|_, catalog| {
+            Ok(match catalog {
+                Some(catalog) => catalog.lookup(oid)?.is_some(),
+                None => false,
+            })
+        })
+    }
+
     pub(crate) fn packed_kind(&mut self, oid: Oid) -> Result<Option<ObjectKind>, Error> {
         self.with_points(|_, catalog| {
             let Some(catalog) = catalog else {
@@ -1535,6 +1546,27 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         }
         out.write_all(&object.data)?;
         Ok(loose)
+    }
+
+    /// Authenticate a stored blob without returning its content. A file's
+    /// delta chain rarely serves another file, so large images of it are
+    /// not kept: they would dominate the memory of an otherwise streamed add.
+    pub(crate) fn authenticate_large_blob(&mut self, oid: Oid) -> Result<(), Error> {
+        self.limit_delta_cache()?;
+        self.checkout_blob(oid, &mut std::io::sink()).map(drop)
+    }
+
+    fn limit_delta_cache(&mut self) -> Result<(), Error> {
+        self.with_points(|_, catalog| {
+            if let Some(catalog) = catalog {
+                catalog.delta_cache.max_bytes = SHARED_BASE_MIN;
+            }
+            Ok(())
+        })?;
+        for alternate in &mut self.alternates {
+            alternate.limit_delta_cache()?;
+        }
+        Ok(())
     }
 
     fn stream_packed_blob(

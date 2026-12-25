@@ -885,7 +885,14 @@ impl PatchPlan {
         if let Some((before, after)) = &self.index {
             let mut lock = LockFile::acquire_at(&local.git, b"index")?;
             let current = read(&local.git, b"index", INDEX_LIMIT)?;
-            if current.as_deref() != Some(after) {
+            // Checkout publishes its planned index with the stat data of the
+            // files it installed, so its own postimage may differ there.
+            let published = current.as_deref().is_some_and(|current| {
+                current == after.as_slice()
+                    || checkout_recovery
+                        && super::index::stat::same_except_stats(current, after, local.hash())
+            });
+            if !published {
                 if &current != before {
                     return Err(changed(b"index"));
                 }

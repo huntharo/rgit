@@ -251,6 +251,25 @@ impl<'a> Inspection<'a> {
         Some(self.matches_observation(policy, entry, monitor_clean, stat, *generation))
     }
 
+    /// Every recorded field except the owner equals the live one, and no
+    /// writable mapping can be changing the file. A changed owner or a past
+    /// mapped write advances ctime, which is compared unconditionally, so no
+    /// baseline is needed. The caller rules out racy timestamps.
+    pub(crate) fn exact_match(&mut self, entry: &EntryRef<'_>) -> bool {
+        let permit = self.permit_apfs_stat;
+        self.observed(entry.path).is_some_and(|(live, generation)| {
+            let row = &entry.stat;
+            permit
+                && generation.is_some()
+                && entry.mode == if live.executable { 0o100755 } else { 0o100644 }
+                && row.size == live.size as u32
+                && row.dev == live.dev as u32
+                && row.ino == live.ino as u32
+                && (row.mtime.secs, row.mtime.nsecs) == (live.mtime.0 as u32, live.mtime.1)
+                && (row.ctime.secs, row.ctime.nsecs) == (live.ctime.0 as u32, live.ctime.1)
+        })
+    }
+
     /// Consume a single directory's observations before dropping the names.
     /// Use precisely the same eligibility checks as a retained walk batch.
     pub(crate) fn stage_match(

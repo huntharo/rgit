@@ -15,13 +15,14 @@
 //! Racy-git protection: stat data is taken from the descriptor the content
 //! was read from and verified unchanged across the read. Entries this call
 //! does not restage whose mtime is not older than the previous index file
-//! are "smudged" (size 0), forcing C Git to compare content, which is a
-//! conservative form of Git's `ce_smudge_racily_clean_entry`.
+//! are compared with the worktree and "smudged" (size 0) unless they are
+//! proven unchanged, which forces C Git to compare their content.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 mod large;
 mod slab;
+pub(super) mod stat;
 use crate::store::index::{EntryRef, IndexView};
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -181,13 +182,19 @@ pub(super) fn skip_stat_clean(
     )?;
     #[cfg(target_os = "macos")]
     let mut apfs = crate::status::apfs::Inspection::new(&repo, wt, &local.git, state.modified);
+    let mut racy = stat::Racy::new(Some(state.modified), state.hash, Some((wt, &local.store)));
     for entry in &state.entries {
-        if !paths.contains(&entry.path)
-            || !matches!(entry.mode, 0o100644 | 0o100755)
-            || !policy.candidate(&stat_row(entry))
-            || !lstat_absent(wt, &entry.path)?
-                .is_some_and(|meta| policy.unchanged(&stat_row(entry), &meta))
-        {
+        if !paths.contains(&entry.path) || !matches!(entry.mode, 0o100644 | 0o100755) {
+            continue;
+        }
+        let row = stat_row(entry);
+        let clean = if policy.candidate(&row) {
+            lstat_absent(wt, &entry.path)?.is_some_and(|meta| policy.unchanged(&row, &meta))
+        } else {
+            // C Git compares the content of a racy file before replacing it.
+            racy.proven(&row)
+        };
+        if !clean {
             continue;
         }
         #[cfg(target_os = "macos")]
@@ -1207,6 +1214,7 @@ impl Repository {
         // Read, check and hash everything that will be staged.
         let mut outcome = AddOutcome::default();
         let mut changes: BTreeMap<Vec<u8>, Change> = BTreeMap::new();
+        let mut proven = Vec::new();
         let big_file_threshold = self.big_file_threshold()?;
         let candidates: Vec<(&[u8], bool)> = selected
             .iter()
@@ -1346,12 +1354,14 @@ impl Repository {
                     outcome.skipped.extend(worker.skipped);
                     outcome.warnings.extend(worker.warnings);
                     changes.extend(worker.changes);
+                    proven.extend(worker.proven);
                 }
             } else {
                 let worker = verify_candidates_chunk(&verify_ctx, &candidates, None)?;
                 outcome.embedded = worker.embedded;
                 outcome.skipped = worker.skipped;
                 outcome.warnings = worker.warnings;
+                proven = worker.proven;
                 for (path, change) in worker.changes {
                     changes.insert(path, change);
                 }
@@ -1361,6 +1371,7 @@ impl Repository {
             outcome.embedded = worker.embedded;
             outcome.skipped = worker.skipped;
             outcome.warnings = worker.warnings;
+            proven = worker.proven;
             for (path, change) in worker.changes {
                 changes.insert(path, change);
             }
@@ -1452,7 +1463,13 @@ impl Repository {
         let mut slab_image = None;
         let snapshot = if let Some(view) = slab {
             if changed {
-                slab_image = Some(slab::encode(&view, &state, &changes)?);
+                slab_image = Some(slab::encode(
+                    &view,
+                    &state,
+                    &changes,
+                    &proven,
+                    (anchors.worktree, &self.inner),
+                )?);
             }
             Some(view.into_image())
         } else {
@@ -1462,8 +1479,10 @@ impl Repository {
             apply_changes(
                 &mut state,
                 &changes,
+                &proven,
                 snapshot.is_some(),
                 config.intent_to_add,
+                (anchors.worktree, &self.inner),
             )
         } else {
             None
@@ -1542,45 +1561,64 @@ fn install_loose_batch(
     if blobs.is_empty() {
         return Ok(());
     }
-    enum Payload<'a> {
-        Borrowed(&'a [u8]),
-        Owned(Vec<u8>),
+    // Resolve small payloads in memory. Only name the large plain files: the
+    // batch reads them in bounded chunks, and only if they are really new.
+    enum Content<'a> {
+        Bytes(std::borrow::Cow<'a, [u8]>),
+        File(&'a StagedBlob, Meta),
     }
-    impl Payload<'_> {
-        fn as_slice(&self) -> &[u8] {
-            match self {
-                Self::Borrowed(bytes) => bytes,
-                Self::Owned(bytes) => bytes,
-            }
-        }
-    }
-    let mut payloads: Vec<(ObjectId, Payload<'_>)> = Vec::with_capacity(blobs.len());
+    let changed = |blob: &StagedBlob| refuse(AddRefusal::ChangedWhileReading(blob.path.clone()));
+    let mut contents = Vec::with_capacity(blobs.len());
     for &blob in blobs {
-        let payload = if intent_to_add {
-            Payload::Borrowed(&[])
+        let content = if intent_to_add {
+            Content::Bytes(std::borrow::Cow::Borrowed(&[]))
         } else if let Some(cached) = blob.cached.as_deref() {
-            Payload::Borrowed(cached)
+            Content::Bytes(std::borrow::Cow::Borrowed(cached))
         } else {
-            let data = blob.read(worktree, hash)?;
-            observe_io("add-blob-hash", 1);
-            if super::hash_object(hash, ObjectKind::Blob, &data)? != blob.id {
-                return Err(refuse(AddRefusal::ChangedWhileReading(blob.path.clone())));
-            }
-            match data {
-                std::borrow::Cow::Borrowed(bytes) => Payload::Borrowed(bytes),
-                std::borrow::Cow::Owned(bytes) => Payload::Owned(bytes),
+            let before = if blob.symlink || blob.conversion.active() || blob.filtered.is_some() {
+                None
+            } else {
+                worktree
+                    .lstat(&blob.path)?
+                    .filter(|meta| meta.len > super::object::STREAM_BLOB)
+            };
+            if let Some(before) = before {
+                Content::File(blob, before)
+            } else {
+                let data = blob.read(worktree, hash)?;
+                observe_io("add-blob-hash", 1);
+                if super::hash_object(hash, ObjectKind::Blob, &data)? != blob.id {
+                    return Err(changed(blob));
+                }
+                Content::Bytes(data)
             }
         };
-        payloads.push((blob.id, payload));
+        contents.push((blob.id, content));
     }
-    let batch: Vec<super::object::BatchObject<'_>> = payloads
+    let openers: Vec<_> = contents
         .iter()
-        .map(|(id, payload)| super::object::BatchObject {
-            id: *id,
-            kind: ObjectKind::Blob,
-            data: payload.as_slice(),
+        .map(|(_, content)| match content {
+            Content::Bytes(_) => None,
+            Content::File(blob, before) => {
+                Some(move || open_regular(worktree, &blob.path, *before))
+            }
         })
         .collect();
+    let mut batch = Vec::with_capacity(contents.len());
+    for ((id, content), opener) in contents.iter().zip(&openers) {
+        batch.push(super::object::BatchObject {
+            id: *id,
+            kind: ObjectKind::Blob,
+            data: match (content, opener) {
+                (Content::File(blob, before), Some(open)) => super::object::Payload::Stream {
+                    size: usize::try_from(before.len).map_err(|_| changed(blob))?,
+                    open,
+                },
+                (Content::Bytes(bytes), _) => super::object::Payload::Bytes(bytes),
+                (Content::File(blob, _), None) => return Err(changed(blob)),
+            },
+        });
+    }
     super::object::install_batch_shared(common, hash, &batch, sharing)
 }
 
@@ -1822,11 +1860,16 @@ impl Repository {
 fn apply_changes(
     state: &mut IndexState,
     changes: &BTreeMap<Vec<u8>, Change>,
+    proven: &[usize],
     had_index: bool,
     intent_to_add: bool,
+    worktree: stat::Worktree<'_>,
 ) -> Option<Vec<usize>> {
     let mut dirty = Vec::new();
-    smudge_with(state, had_index, |i| {
+    // This call already compared `proven`, and replaces the changed rows.
+    let settled =
+        |i: usize, path: &[u8]| proven.binary_search(&i).is_ok() || changes.contains_key(path);
+    smudge_with(state, had_index, Some(worktree), settled, |i| {
         if dirty.len() <= 4096 {
             dirty.push(i);
         }
@@ -1905,39 +1948,211 @@ fn apply_changes(
     None
 }
 
-pub(super) fn smudge_racy_entries(state: &mut IndexState, had_index: bool) {
-    smudge_with(state, had_index, |_| {});
+pub(super) fn smudge_racy_entries(
+    state: &mut IndexState,
+    had_index: bool,
+    worktree: Option<stat::Worktree<'_>>,
+) {
+    smudge_with(state, had_index, worktree, |_, _| false, |_| {});
 }
 
-fn smudge_with(state: &mut IndexState, had_index: bool, mut changed: impl FnMut(usize)) {
-    // Racy-git: entries we keep but did not restage, modified in the same
-    // second as (or after) the old index was written, must not look clean
-    // against the newer index file. Size 0 forces a content comparison.
-    let racy_second =
-        had_index.then(
-            || match state.modified.duration_since(std::time::UNIX_EPOCH) {
-                Ok(duration) => duration.as_secs() as i64,
-                Err(error) => {
-                    -(error.duration().as_secs() as i64)
-                        - i64::from(error.duration().subsec_nanos() != 0)
-                }
-            },
-        );
-    for (i, entry) in state.entries.iter_mut().enumerate() {
-        if let Some(second) = racy_second
-            && entry.stage == 0
-            && entry.mode != 0o160000
-            && !entry.assume_valid
-            && !entry.skip_worktree
-            && !entry.intent_to_add
-            && i64::from(entry.stat.mtime.secs) >= second
-        {
-            if entry.stat.size != 0 {
-                changed(i);
-            }
-            entry.stat.size = 0;
+/// [`smudge_racy_entries`] for commands that refresh the index first, as C
+/// Git's checkout and merge do. A row whose stat data is missing or out of
+/// date gets its file's if the content is unmodified. Otherwise every later
+/// command would have to compare that file again.
+///
+/// The files are examined on another thread while the caller plans from the
+/// same rows, whose IDs and modes this never changes.
+pub(super) struct Refresh(Option<std::thread::JoinHandle<Vec<(usize, Stat)>>>);
+
+impl Refresh {
+    /// Copying more rows than this costs more memory than the overlap saves.
+    const LIMIT: usize = 1 << 18;
+
+    pub(super) fn start(state: &IndexState, (wt, store): stat::Worktree<'_>) -> Self {
+        if state.entries.len() > Self::LIMIT {
+            return Self(None);
+        }
+        let (entries, hash, modified) = (state.entries.clone(), state.hash, state.modified);
+        let (wt, store) = (wt.clone(), store.clone());
+        let io = crate::fsx::current_io_scope();
+        let worker = std::thread::Builder::new().spawn(move || {
+            let _guard = crate::fsx::enter_io_scope(io);
+            judge_entries(
+                &entries,
+                hash,
+                Some(modified),
+                Some((&wt, &store)),
+                true,
+                |_, _| false,
+            )
+        });
+        Self(worker.ok())
+    }
+
+    pub(super) fn finish(mut self, state: &mut IndexState, worktree: stat::Worktree<'_>) {
+        let judged = self.0.take().and_then(|worker| worker.join().ok());
+        let judged = judged.unwrap_or_else(|| stale_entries(state, worktree));
+        apply_stats(state, judged);
+    }
+}
+
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            let _ = worker.join();
         }
     }
+}
+
+/// The rows a refresh would change, for [`apply_stats`]. Only reads.
+pub(super) fn stale_entries(
+    state: &IndexState,
+    worktree: stat::Worktree<'_>,
+) -> Vec<(usize, Stat)> {
+    let modified = Some(state.modified);
+    judge_entries(
+        &state.entries,
+        state.hash,
+        modified,
+        Some(worktree),
+        true,
+        |_, _| false,
+    )
+}
+
+pub(super) fn apply_stats(state: &mut IndexState, judged: Vec<(usize, Stat)>) {
+    for (i, stat) in judged {
+        state.entries[i].stat = stat;
+    }
+}
+
+/// Racy-git: entries we keep but did not restage, modified in the same
+/// second as (or after) the old index was written, must not look clean
+/// against the newer index file unless they really are unchanged. Size 0
+/// forces a content comparison.
+fn smudge_with(
+    state: &mut IndexState,
+    had_index: bool,
+    worktree: Option<stat::Worktree<'_>>,
+    settled: impl Fn(usize, &[u8]) -> bool + Sync,
+    mut changed: impl FnMut(usize),
+) {
+    let modified = had_index.then_some(state.modified);
+    let judged = judge_entries(
+        &state.entries,
+        state.hash,
+        modified,
+        worktree,
+        false,
+        settled,
+    );
+    for &(i, _) in &judged {
+        changed(i);
+    }
+    apply_stats(state, judged);
+}
+
+/// New stat data for the rows that cannot keep what they have. `refresh`
+/// looks at every file, otherwise only at those of racy rows. `settled` rows
+/// need no answer.
+fn judge_entries(
+    entries: &[StoredEntry],
+    hash: crate::store::HashKind,
+    modified: Option<std::time::SystemTime>,
+    worktree: Option<stat::Worktree<'_>>,
+    refresh: bool,
+    settled: impl Fn(usize, &[u8]) -> bool + Sync,
+) -> Vec<(usize, Stat)> {
+    let new = || stat::Racy::new(modified, hash, worktree);
+    let positions: Vec<usize> = (0..entries.len()).collect();
+    // One lookup per file is cheap, and more threads mostly contend for the
+    // same directories.
+    let suspects = in_lanes(
+        &positions,
+        if refresh { 2048 } else { usize::MAX },
+        4,
+        |rows| {
+            let mut racy = new();
+            rows.iter()
+                .copied()
+                .filter(|&i| {
+                    let entry = &entries[i];
+                    entry.stage == 0
+                        && entry.mode != 0o160000
+                        && !entry.assume_valid
+                        && !entry.skip_worktree
+                        && !entry.intent_to_add
+                        && (racy.suspects(&entry.stat)
+                            || (refresh && racy.outdated(&entry.path, entry.mode, &entry.stat)))
+                        && !settled(i, &entry.path)
+                })
+                .collect()
+        },
+    );
+    // Each of these may have to be read and hashed. After a clone or a large
+    // checkout most rows can share the index's second.
+    in_lanes(&suspects, 32, 8, |rows| {
+        let mut racy = new();
+        rows.iter()
+            .filter_map(|&i| {
+                let entry = &entries[i];
+                if refresh
+                    && let Ok(Some(stat)) =
+                        racy.refreshed(&entry.path, &entry.id, entry.mode, &entry.stat)
+                {
+                    return Some((i, stat));
+                }
+                racy.must_smudge(&entry.path, &entry.id, &entry.stat)
+                    .then_some((
+                        i,
+                        Stat {
+                            size: 0,
+                            ..entry.stat
+                        },
+                    ))
+            })
+            .collect()
+    })
+}
+
+/// Map `items` in order, giving each of at most `limit` threads no fewer
+/// than `least` of them.
+fn in_lanes<T: Sync, R: Send>(
+    items: &[T],
+    least: usize,
+    limit: usize,
+    work: impl Fn(&[T]) -> Vec<R> + Sync,
+) -> Vec<R> {
+    let lanes = std::thread::available_parallelism()
+        .map_or(1, |n| n.get().min(limit))
+        .min(items.len() / least)
+        .max(1);
+    if lanes == 1 {
+        return work(items);
+    }
+    let io = crate::fsx::current_io_scope();
+    std::thread::scope(|scope| {
+        let mut chunks = items.chunks(items.len().div_ceil(lanes));
+        let first = chunks.next().unwrap_or_default();
+        let workers: Vec<_> = chunks
+            .map(|chunk| {
+                let (io, work) = (io.clone(), &work);
+                let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    work(chunk)
+                });
+                (chunk, worker)
+            })
+            .collect();
+        let mut out = work(first);
+        for (chunk, worker) in workers {
+            // Without a result from the worker, do its share here.
+            let result = worker.ok().and_then(|worker| worker.join().ok());
+            out.extend(result.unwrap_or_else(|| work(chunk)));
+        }
+        out
+    })
 }
 
 /// With `core.ignorecase`/`core.precomposeUnicode`, refuse a new path whose
@@ -2033,6 +2248,8 @@ struct VerifyContext<'a> {
 #[derive(Default)]
 struct WorkerOutput {
     changes: Vec<(Vec<u8>, Change)>,
+    /// Index rows whose file was read and found to match them exactly.
+    proven: Vec<usize>,
     embedded: Vec<Vec<u8>>,
     skipped: Vec<(Vec<u8>, String)>,
     warnings: Vec<(Vec<u8>, &'static str)>,
@@ -2327,7 +2544,8 @@ fn verify_candidates_chunk(
         } else {
             ctx.tracked.get(path)
         };
-        next_row = slot.and_then(|s| s.stage0).map_or(0, |i| i + 1);
+        let row = slot.and_then(|s| s.stage0);
+        next_row = row.map_or(0, |i| i + 1);
         let existing_entry = slot
             .and_then(|s| s.stage0)
             .and_then(|position| ctx.tracked.entry(ctx.state, position));
@@ -2522,7 +2740,10 @@ fn verify_candidates_chunk(
             && !config.resolved
             && !conversion.active()
             && !has_filter
-            && (pack || (is_tracked && before.len > 256 * 1024 && !config.ignore_errors))
+            && (pack
+                || (before.len > super::object::STREAM_BLOB
+                    && !config.ignore_errors
+                    && (is_tracked || !config.intent_to_add)))
         {
             let file = match opened_file {
                 Some(file) if !pack => file,
@@ -2541,6 +2762,8 @@ fn verify_candidates_chunk(
                     output
                         .changes
                         .push((path.to_vec(), Change::RefreshStat { stat }));
+                } else {
+                    output.proven.extend(row);
                 }
                 continue;
             }
@@ -2625,6 +2848,7 @@ fn verify_candidates_chunk(
                     && entry.mode == index_mode(exec)
                     && entry.stat == stat_of_meta(&before)
                 {
+                    output.proven.extend(row);
                     continue;
                 }
                 observe_io("add-post-read-stat", 1);
@@ -2645,6 +2869,8 @@ fn verify_candidates_chunk(
                         output
                             .changes
                             .push((path.to_vec(), Change::RefreshStat { stat }));
+                    } else {
+                        output.proven.extend(row);
                     }
                     continue;
                 }
@@ -2727,6 +2953,8 @@ fn verify_candidates_chunk(
                     output
                         .changes
                         .push((path.to_vec(), Change::RefreshStat { stat }));
+                } else {
+                    output.proven.extend(row);
                 }
                 continue;
             }
@@ -2806,6 +3034,8 @@ fn verify_candidates_chunk(
                 output
                     .changes
                     .push((path.to_vec(), Change::RefreshStat { stat }));
+            } else {
+                output.proven.extend(row);
             }
             continue;
         }
@@ -3498,7 +3728,7 @@ fn read_worktree_into(
             return Err(changed());
         }
         buf.extend_from_slice(&target);
-        return Ok((stat_of_link(&before), false));
+        return Ok((stat_of_meta(&before), false));
     }
     let mut file = open_regular_with(dirs, path, before)?;
     let opened = before;
@@ -3681,28 +3911,6 @@ pub(super) fn stat_of_meta(meta: &Meta) -> Stat {
         },
         size: meta.len as u32,
         ..Stat::default()
-    }
-}
-
-/// Stat data for a symlink entry from its no-follow `lstat` through the
-/// anchor. Ownership is not part of [`Meta`]; it is recorded as 0, which only
-/// makes C Git re-check the link's content.
-fn stat_of_link(meta: &Meta) -> Stat {
-    // Truncation to 32 bits matches Git's on-disk index fields.
-    Stat {
-        mtime: Time {
-            secs: meta.mtime.0 as u32,
-            nsecs: meta.mtime.1,
-        },
-        ctime: Time {
-            secs: meta.ctime.0 as u32,
-            nsecs: meta.ctime.1,
-        },
-        dev: meta.id.volume as u32,
-        ino: meta.id.index as u32,
-        uid: 0,
-        gid: 0,
-        size: meta.len as u32,
     }
 }
 

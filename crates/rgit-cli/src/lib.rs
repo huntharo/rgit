@@ -3676,10 +3676,13 @@ fn run_local(
             };
             let discovered = Repository::discover_history(directory)?;
             let hook = CheckoutHook::new(&discovered, directory, overrides)?;
-            if repo.switch_requested(request, options)? && !quiet {
+            let outcome = repo.switch_requested(request, options)?;
+            if let rgit_core::write::Switched::Done { clean } = outcome
+                && !quiet
+            {
                 if let Some(branch) = orphan {
                     diagnostic!("Switched to a new branch '{}'", branch.to_string_lossy());
-                } else if !discard_changes {
+                } else if !discard_changes && !clean {
                     write_carried_changes(&discovered, out)?;
                 }
             }

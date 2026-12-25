@@ -23,6 +23,7 @@ mod branch_copy;
 pub(crate) use branch::native_bytes;
 mod branch_tracking;
 pub use branch_tracking::{BranchUpstreamOutcome, CheckoutTracking};
+mod carried;
 mod checkout;
 mod commit;
 mod commit_all;
@@ -79,7 +80,7 @@ mod worktree;
 pub use crate::fsx::Hardening as FilesystemHardening;
 pub use bisect::{BisectAction, BisectMark, BisectOutcome, BisectRunner, BisectTerms};
 pub use branch::{LocalBranch, LocalRepository, ReftableBranches, Transfer as BranchTransfer};
-pub use checkout::{CheckoutOptions, CheckoutStage, SwitchTarget};
+pub use checkout::{CheckoutOptions, CheckoutStage, SwitchTarget, Switched};
 pub use commit::{
     AmendRequest, CommitHooks, CommitOutcome, CommitRequest, CommitSelection, Signature,
 };
