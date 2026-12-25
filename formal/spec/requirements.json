@@ -10096,6 +10096,48 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/diff_builtin_funcname.rs::unreadable_attribute_sources_keep_the_patch"
+    },
+    "REQ-AUDIT-980": {
+      "statement": "Full fsck over seeded pack layouts, delta encodings, duplicate objects, defects and damaged files agrees with C Git on exit status, object reports and strict findings, and repeats the serial scan's diagnostics exactly.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::parallel_fsck_agrees_with_c_git_and_the_serial_scan"
+    },
+    "REQ-AUDIT-981": {
+      "statement": "Fsck accepts commits and tags that end after their last header line and rejects unterminated or NUL-bearing headers with or without strict mode, matching C Git on SHA-1 and SHA-256 repositories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::strict_fsck_agrees_with_c_git_on_where_headers_end"
+    },
+    "REQ-AUDIT-982": {
+      "statement": "Fsck reachability, root and name reports follow trees with zero-padded and historic modes, matching C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::fsck_follows_links_through_trees_with_historic_modes"
+    },
+    "REQ-AUDIT-983": {
+      "statement": "A parallel fsck scan decodes work linear in the stored objects across one, four and sixteen packs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/odb.rs::fsck_scan_work_is_linear_across_pack_layouts"
+    },
+    "REQ-AUDIT-984": {
+      "statement": "A parallel fsck scan reports the fatal error that a serial scan would meet first in pack order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/odb.rs::fsck_scan_reports_the_first_error_in_pack_order"
+    },
+    "REQ-AUDIT-985": {
+      "statement": "A credential-cache client reads the daemon's reply when the daemon closes before the client's half-close, including the macOS ENOTCONN result.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/credential/cache.rs::a_reply_survives_a_peer_that_closed_before_the_shutdown"
+    },
+    "REQ-AUDIT-986": {
+      "statement": "Racing credential-cache clients and daemon exits lose no reply and return no socket error.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/server_services.rs::credential_cache_survives_racing_clients_and_daemon_exits"
     }
   }
 }

@@ -1,4 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+mod registry;
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+};
 
 use rgit_kernel::oid::{ObjectKind, Oid};
 
@@ -20,7 +28,9 @@ use crate::{
     write::{LockFile, failpoint},
 };
 
-use super::{MAX_METADATA, MAX_OBJECTS, Storage, boxed, expect_kind, loose_path};
+use registry::{Registry, State};
+
+use super::{MAX_METADATA, Storage, boxed, expect_kind, loose_path};
 
 /// `git fsck` options. The default checks packs, counts reflogs as roots
 /// and reports dangling objects.
@@ -112,6 +122,25 @@ impl FsckReport {
         self.errors.push(error);
     }
 
+    /// Whether inspecting objects found nothing wrong.
+    fn is_empty(&self) -> bool {
+        self.status == 0
+            && self.errors.is_empty()
+            && self.missing_taggers.is_empty()
+            && self.tree_modes.is_empty()
+            && self.gitmodules.is_empty()
+    }
+
+    /// Add what inspecting other objects found.
+    fn append(&mut self, other: Self) {
+        self.status |= other.status;
+        self.errors.extend(other.errors);
+        self.checked.extend(other.checked);
+        self.missing_taggers.extend(other.missing_taggers);
+        self.tree_modes.extend(other.tree_modes);
+        self.gitmodules.extend(other.gitmodules);
+    }
+
     fn gitmodules(&mut self, kind: ObjectKind, id: Oid, problem: super::GitmodulesProblem) {
         if problem.error {
             self.status |= 1;
@@ -129,111 +158,50 @@ impl FsckReport {
     }
 }
 
-// A forward reference and its eventual definition share one record.
-// Preserve conflicting expectations even if the definition arrives last.
-#[derive(Default)]
-struct State {
+fn check_kind(state: State, report: &mut FsckReport) {
+    for (expected, actual) in state.conflicts() {
+        if let Err(error) = expect_kind(Some(expected), actual) {
+            report.error(2, error);
+        }
+    }
+}
+
+/// Mark an object reachable and queue it if it has links to follow.
+fn discover(scan: &Registry, id: Oid, pending: &mut VecDeque<Oid>) -> Result<bool, Error> {
+    let old = scan.set(id, State::REACHABLE)?;
+    if old == State::default() {
+        return Err(super::changed("object links"));
+    }
+    if old.has(State::REACHABLE) {
+        return Ok(false);
+    }
+    if old.has(State::WALKABLE) {
+        pending.push_back(id);
+    }
+    Ok(true)
+}
+
+/// Record a reference and queue its target the first time it is named.
+fn reference(
+    scan: &Registry,
+    id: Oid,
     kind: Option<ObjectKind>,
-    expected: u8,
-    first: Option<ObjectKind>,
-    referenced: bool,
-    examined: bool,
-    walkable: bool,
-    reachable: bool,
-    promised: bool,
-    packed: bool,
-    promisor: bool,
+    from: Option<ObjectId>,
+    queue: Option<&mut Vec<Oid>>,
+) -> Result<(), Error> {
+    let old = scan.reference(id, kind, from)?;
+    if !old.has(State::REFERENCED)
+        && !old.has(State::EXAMINED)
+        && let Some(queue) = queue
+    {
+        queue.push(id);
+    }
+    Ok(())
 }
 
-impl State {
-    fn reference(&mut self, kind: Option<ObjectKind>) {
-        self.referenced = true;
-        if let Some(kind) = kind {
-            self.expected |= 1 << kind as u8;
-            self.first.get_or_insert(kind);
-        }
-    }
-
-    fn check_kind(&self, report: &mut FsckReport) {
-        let Some(actual) = self.kind else { return };
-        if self.expected & !(1 << actual as u8) == 0 {
-            return;
-        }
-        for kind in [
-            ObjectKind::Blob,
-            ObjectKind::Tree,
-            ObjectKind::Commit,
-            ObjectKind::Tag,
-        ] {
-            if self.expected & (1 << kind as u8) != 0
-                && let Err(error) = expect_kind(Some(kind), actual)
-            {
-                report.error(2, error);
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct Scan {
-    objects: HashMap<ObjectId, State>,
-    #[cfg(test)]
-    references: u64,
-}
-
-impl Scan {
-    fn record(&mut self, id: ObjectId) -> Result<&mut State, Error> {
-        let count = self.objects.len();
-        match self.objects.entry(id) {
-            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                if count >= MAX_OBJECTS {
-                    return Err(store::Error::Limit("fsck object count").into());
-                }
-                Ok(entry.insert(State::default()))
-            }
-        }
-    }
-
-    fn kind(&self, id: &ObjectId) -> Option<ObjectKind> {
-        self.objects.get(id)?.kind
-    }
-
-    fn reference(
-        &mut self,
-        id: Oid,
-        kind: Option<ObjectKind>,
-        queue: Option<&mut Vec<Oid>>,
-    ) -> Result<(), Error> {
-        #[cfg(test)]
-        {
-            self.references += 1;
-        }
-        let state = self.record(id.into())?;
-        if !state.referenced
-            && !state.examined
-            && let Some(queue) = queue
-        {
-            queue.push(id);
-        }
-        state.reference(kind);
-        Ok(())
-    }
-
-    fn discover(&mut self, id: ObjectId, pending: &mut VecDeque<ObjectId>) -> Result<bool, Error> {
-        let state = self
-            .objects
-            .get_mut(&id)
-            .ok_or_else(|| super::changed("object links"))?;
-        if state.reachable {
-            return Ok(false);
-        }
-        state.reachable = true;
-        if state.walkable {
-            pending.push_back(id);
-        }
-        Ok(true)
-    }
+fn hold<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panicking worker fails the whole scan, so nothing reads this later.
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -241,6 +209,24 @@ pub enum TreeModeProblem {
     ZeroPadded { strict: bool },
     BadFilemode,
     Malformed,
+}
+
+/// Decode a tree that the scan already accepted, whatever its modes.
+fn tree_rows(
+    data: &[u8],
+    hash: rgit_kernel::oid::HashKind,
+) -> Result<Vec<rgit_kernel::tree::TreeEntry<'_>>, Error> {
+    let mut audit = rgit_kernel::tree::ModeAudit::default();
+    crate::inspection::decode_tree_entries(data, hash, Some(&mut audit))
+}
+
+/// The kind a tree entry must name, or none for a submodule commit.
+fn linked_kind(mode: rgit_kernel::tree::TreeMode) -> Option<ObjectKind> {
+    match mode {
+        rgit_kernel::tree::TreeMode::Tree => Some(ObjectKind::Tree),
+        rgit_kernel::tree::TreeMode::Gitlink => None,
+        _ => Some(ObjectKind::Blob),
+    }
 }
 
 fn inspect_tree<'a>(
@@ -271,73 +257,146 @@ fn inspect_tree<'a>(
 
 type DecodedCommits = HashMap<ObjectId, Result<rgit_kernel::commit_graph::Commit, Error>>;
 
-#[allow(clippy::too_many_arguments)]
-fn inspect_object(
-    id: Oid,
-    object: &Object,
+/// What one pass over the objects collects. Workers share it. The registry
+/// takes the traffic; the locks guard values few objects contribute to.
+struct Inspector<'a> {
     hash: rgit_kernel::oid::HashKind,
     options: FsckOptions,
-    shallow: &BTreeSet<Oid>,
-    retain_commit: bool,
-    scan: &mut Scan,
-    mut queue: Option<&mut Vec<Oid>>,
-    gitmodules: &mut BTreeSet<Oid>,
-    commits: &mut DecodedCommits,
-    report: &mut FsckReport,
-) -> Result<(), Error> {
-    let key = ObjectId::from(id);
-    let state = scan.record(key)?;
-    state.kind = Some(object.kind);
-    state.examined = true;
-    if options.verbose {
-        report.checked.push((object.kind.into(), key));
+    shallow: &'a BTreeSet<Oid>,
+    retain_commits: bool,
+    scan: Registry,
+    gitmodules: Mutex<BTreeSet<Oid>>,
+    commits: Mutex<DecodedCommits>,
+    findings: Mutex<Vec<(Oid, FsckReport)>>,
+    /// Packed objects in scan order, with `verbose`.
+    checked: Mutex<Vec<(crate::ObjectKind, ObjectId)>>,
+}
+
+impl<'a> Inspector<'a> {
+    fn new(
+        hash: rgit_kernel::oid::HashKind,
+        options: FsckOptions,
+        shallow: &'a BTreeSet<Oid>,
+        retain_commits: bool,
+        scan: Registry,
+    ) -> Self {
+        Self {
+            hash,
+            options,
+            shallow,
+            retain_commits,
+            scan,
+            gitmodules: Mutex::default(),
+            commits: Mutex::default(),
+            findings: Mutex::default(),
+            checked: Mutex::default(),
+        }
     }
-    match object.kind {
-        ObjectKind::Blob => return Ok(()),
-        ObjectKind::Tree => match inspect_tree(key, &object.data, hash, options, report) {
-            Ok(entries) => {
-                if !options.connectivity_only {
-                    for entry in &entries {
-                        if !super::gitmodules::is_gitmodules(entry.name) {
-                            continue;
+
+    /// Inspect the first physical copy of an object that no loose copy
+    /// shadows. Its findings wait for [`Self::packed_findings`].
+    fn visit_packed(&self, id: Oid, object: &Object) -> Result<(), Error> {
+        if !self.scan.claim(id)? {
+            return Ok(());
+        }
+        let mut report = FsckReport::default();
+        self.inspect(id, object, None, &mut report)?;
+        if self.options.verbose {
+            // One thread scans, so these arrive in pack order.
+            hold(&self.checked).append(&mut report.checked);
+        }
+        if !report.is_empty() {
+            hold(&self.findings).push((id, report));
+        }
+        Ok(())
+    }
+
+    /// Workers finish out of order. Report in physical pack order.
+    fn packed_findings(
+        &self,
+        packs: &store::odb::FsckIndexes,
+        report: &mut FsckReport,
+    ) -> Result<(), Error> {
+        report.checked.append(&mut hold(&self.checked));
+        let mut findings = Vec::new();
+        for (id, found) in std::mem::take(&mut *hold(&self.findings)) {
+            let mut position = None;
+            for (pack, index) in packs.values().enumerate() {
+                if let Some(offset) = index.offset(id)? {
+                    position = Some((pack, offset));
+                    break;
+                }
+            }
+            findings.push((position, id, found));
+        }
+        findings.sort_by_key(|&(position, id, _)| (position, id));
+        for (_, _, found) in findings {
+            report.append(found);
+        }
+        Ok(())
+    }
+
+    fn inspect(
+        &self,
+        id: Oid,
+        object: &Object,
+        mut queue: Option<&mut Vec<Oid>>,
+        report: &mut FsckReport,
+    ) -> Result<(), Error> {
+        let (hash, options, scan) = (self.hash, self.options, &self.scan);
+        let key = ObjectId::from(id);
+        scan.decoded(id, object.kind)?;
+        if options.verbose {
+            report.checked.push((object.kind.into(), key));
+        }
+        let mut link =
+            |target, kind| reference(scan, target, Some(kind), Some(key), queue.as_deref_mut());
+        if !options.connectivity_only
+            && matches!(object.kind, ObjectKind::Commit | ObjectKind::Tag)
+            && let Err(error) = check_header(&object.data)
+        {
+            report.error(1, object_error(id, error));
+        }
+        match object.kind {
+            ObjectKind::Blob => return Ok(()),
+            ObjectKind::Tree => match inspect_tree(key, &object.data, hash, options, report) {
+                Ok(entries) => {
+                    for entry in entries {
+                        if !options.connectivity_only
+                            && super::gitmodules::is_gitmodules(entry.name)
+                        {
+                            if entry.mode == rgit_kernel::tree::TreeMode::Symlink {
+                                let problem = super::gitmodules::symlink();
+                                report.gitmodules(ObjectKind::Tree, id, problem);
+                            } else {
+                                hold(&self.gitmodules).insert(entry.oid);
+                            }
                         }
-                        if entry.mode == rgit_kernel::tree::TreeMode::Symlink {
-                            report.gitmodules(ObjectKind::Tree, id, super::gitmodules::symlink());
-                        } else {
-                            gitmodules.insert(entry.oid);
+                        if let Some(kind) = linked_kind(entry.mode) {
+                            link(entry.oid, kind)?;
                         }
                     }
+                    scan.set(id, State::WALKABLE)?;
+                    return Ok(());
                 }
-                for entry in entries {
-                    let kind = match entry.mode {
-                        rgit_kernel::tree::TreeMode::Tree => ObjectKind::Tree,
-                        rgit_kernel::tree::TreeMode::Gitlink => continue,
-                        _ => ObjectKind::Blob,
-                    };
-                    scan.reference(entry.oid, Some(kind), queue.as_deref_mut())?;
+                Err(Error::Kernel(rgit_kernel::KernelError::InvalidTreeMode)) => {
+                    report.tree_modes.push((key, TreeModeProblem::Malformed));
+                    if !options.connectivity_only {
+                        report.status |= 1;
+                    }
+                    return Ok(());
                 }
-                scan.record(key)?.walkable = true;
-                return Ok(());
-            }
-            Err(Error::Kernel(rgit_kernel::KernelError::InvalidTreeMode)) => {
-                report.tree_modes.push((key, TreeModeProblem::Malformed));
-                if !options.connectivity_only {
-                    report.status |= 1;
+                Err(err) => {
+                    report.error(1, object_error(id, err));
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            Err(err) => {
-                report.error(1, object_error(id, err));
-                return Ok(());
-            }
-        },
-        ObjectKind::Commit => {
-            if options.strict || retain_commit {
-                match log_show::Commit::parse(&object.data, hash) {
+            },
+            ObjectKind::Commit if options.strict || self.retain_commits => {
+                match log_show::Commit::parse(&terminated(&object.data), hash) {
                     Ok(commit) => {
                         // Wide octopus commits are reloaded on demand by
                         // verify_commit_graph_cached instead of caching every parent.
-                        if retain_commit && commit.parents.len() <= 16 {
+                        if self.retain_commits && commit.parents.len() <= 16 {
                             let converted = u64::try_from(commit.committer.seconds)
                                 .map_err(|_| {
                                     Error::UnsupportedCapability("negative commit-graph timestamp")
@@ -352,72 +411,160 @@ fn inspect_object(
                                         .collect(),
                                     time,
                                 });
-                            commits.insert(key, converted);
+                            hold(&self.commits).insert(key, converted);
                         }
                         // Confirm strict LF termination on the `tree ` line to
                         // match `object_links`'s exact wire-ID header rules.
                         let tree_lf = object.data.starts_with(b"tree ")
                             && object.data.get(5 + hash.byte_len() * 2) == Some(&b'\n');
                         if tree_lf {
-                            scan.reference(
-                                commit.tree.oid(),
-                                Some(ObjectKind::Tree),
-                                queue.as_deref_mut(),
-                            )?;
-                            if !shallow.contains(&id) {
+                            link(commit.tree.oid(), ObjectKind::Tree)?;
+                            if !self.shallow.contains(&id) {
                                 for parent in commit.parents {
-                                    scan.reference(
-                                        parent.oid(),
-                                        Some(ObjectKind::Commit),
-                                        queue.as_deref_mut(),
-                                    )?;
+                                    link(parent.oid(), ObjectKind::Commit)?;
                                 }
                             }
-                            scan.record(key)?.walkable = true;
+                            scan.set(id, State::WALKABLE)?;
                             return Ok(());
                         }
                     }
-                    Err(error) => {
-                        if options.strict {
-                            report.error(1, object_error(id, error));
+                    // An unterminated header is already reported.
+                    Err(error) if options.strict && check_header(&object.data).is_ok() => {
+                        report.error(1, object_error(id, error));
+                    }
+                    Err(_) => {}
+                }
+            }
+            ObjectKind::Commit | ObjectKind::Tag => {}
+        }
+        match object_links(hash, object) {
+            Ok(links) => {
+                if options.strict
+                    && object.kind == ObjectKind::Tag
+                    && object
+                        .data
+                        .split(|&b| b == b'\n')
+                        .nth(3)
+                        .is_none_or(|line| !line.starts_with(b"tagger "))
+                {
+                    report.missing_taggers.push(key);
+                }
+                for (target, kind) in links {
+                    if kind != ObjectKind::Commit
+                        || object.kind != ObjectKind::Commit
+                        || !self.shallow.contains(&id)
+                    {
+                        link(target, kind)?;
+                    }
+                }
+                scan.set(id, State::WALKABLE)?;
+            }
+            Err(error) => report.error(1, object_error(id, boxed(error))),
+        }
+        Ok(())
+    }
+
+    /// Verify regular loose objects with a few workers and report in name
+    /// order. `broken` receives the objects that could not be read.
+    fn scan_loose(
+        &self,
+        objects: &Anchor,
+        ids: &[Oid],
+        report: &mut FsckReport,
+        broken: &mut HashSet<ObjectId>,
+    ) -> Result<(), Error> {
+        const BATCH: usize = 64;
+        #[derive(Default)]
+        struct Found {
+            batch: usize,
+            report: FsckReport,
+            broken: Vec<ObjectId>,
+        }
+        let next = AtomicUsize::new(0);
+        let batches = ids.len().div_ceil(BATCH);
+        let work = || {
+            let mut results = Vec::new();
+            loop {
+                let batch = next.fetch_add(1, Relaxed);
+                if batch >= batches {
+                    break;
+                }
+                let mut found = Found {
+                    batch,
+                    ..Default::default()
+                };
+                for &id in ids.iter().skip(batch * BATCH).take(BATCH) {
+                    match store::loose::inspect(objects, &loose_path(id), id) {
+                        Ok(object) => self
+                            .inspect(id, &object, None, &mut found.report)
+                            .inspect_err(|_| next.store(batches, Relaxed))?,
+                        // The queue looks for another copy, as it does for
+                        // an object that was never loose.
+                        Err(store::Error::MissingObject(_)) => {}
+                        Err(error) => {
+                            self.scan.set(id, State::EXAMINED)?;
+                            found.report.error(1, object_error(id, error.into()));
+                            found.broken.push(id.into());
                         }
                     }
                 }
+                results.push(found);
             }
+            Ok::<_, Error>((results, store::hotpath_counters()))
+        };
+        let workers = if self.options.verbose {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(12))
+        };
+        // The calling thread drains the same queue as its helpers.
+        let mut results = std::thread::scope(|scope| {
+            let helpers: Vec<_> = (1..workers.min(batches))
+                .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+                .collect();
+            let (mut results, _) = work()?;
+            for helper in helpers {
+                let (found, counters) = helper
+                    .join()
+                    .map_err(|_| store_corrupt("loose object worker failed"))??;
+                results.extend(found);
+                store::add_scan_work(&counters);
+            }
+            Ok::<_, Error>(results)
+        })?;
+        results.sort_unstable_by_key(|found| found.batch);
+        for found in results {
+            report.append(found.report);
+            broken.extend(found.broken);
         }
-        ObjectKind::Tag => {
-            if options.strict
-                && let Err(error) = log_show::split_message(&object.data)
-            {
-                report.error(1, object_error(id, error));
-            }
+        Ok(())
+    }
+}
+
+/// C Git accepts a commit or tag that ends after its headers without the
+/// blank line, provided the last header is terminated.
+fn check_header(data: &[u8]) -> Result<(), Error> {
+    for (offset, &byte) in data.iter().enumerate() {
+        if byte == 0 {
+            return Err(boxed(HeaderError(Some(offset))));
+        }
+        if byte == b'\n' && data.get(offset + 1) == Some(&b'\n') {
+            return Ok(());
         }
     }
-    match object_links(hash, object) {
-        Ok(links) => {
-            if options.strict
-                && object.kind == ObjectKind::Tag
-                && object
-                    .data
-                    .split(|&b| b == b'\n')
-                    .nth(3)
-                    .is_none_or(|line| !line.starts_with(b"tagger "))
-            {
-                report.missing_taggers.push(key);
-            }
-            for (target, kind) in links {
-                if kind != ObjectKind::Commit
-                    || object.kind != ObjectKind::Commit
-                    || !shallow.contains(&id)
-                {
-                    scan.reference(target, Some(kind), queue.as_deref_mut())?;
-                }
-            }
-            scan.record(key)?.walkable = true;
-        }
-        Err(error) => report.error(1, object_error(id, boxed(error))),
+    if data.ends_with(b"\n") {
+        return Ok(());
     }
-    Ok(())
+    Err(boxed(HeaderError(None)))
+}
+
+/// The body with the separator that a header-only commit omits.
+fn terminated(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if data.ends_with(b"\n") && log_show::split_message(data).is_err() {
+        [data, b"\n"].concat().into()
+    } else {
+        data.into()
+    }
 }
 
 // Only successfully parsed, non-blob objects are reloaded. Keep the
@@ -428,7 +575,15 @@ fn reload_links(
     shallow: &BTreeSet<Oid>,
 ) -> Result<(Object, Vec<(Oid, ObjectKind)>), Error> {
     let object = reader.read(id)?;
-    let mut links = object_links(id.kind(), &object).map_err(boxed)?;
+    let mut links = if object.kind == ObjectKind::Tree {
+        // Accept the historic modes that the scan reported but could read.
+        tree_rows(&object.data, id.kind())?
+            .into_iter()
+            .filter_map(|entry| Some((entry.oid, linked_kind(entry.mode)?)))
+            .collect()
+    } else {
+        object_links(id.kind(), &object).map_err(boxed)?
+    };
     if object.kind == ObjectKind::Commit && shallow.contains(&id) {
         links.retain(|&(_, kind)| kind != ObjectKind::Commit);
     }
@@ -453,31 +608,24 @@ impl Repository {
                 .any(|path| storage.objects.lstat(path).is_ok_and(|meta| meta.is_some()));
         let retain_commits = graph_present && shallow.is_empty();
         let mut inventory_complete = true;
-        let mut pack_scan = Scan::default();
-        let mut pack_report = FsckReport::default();
-        let mut pack_gitmodules = BTreeSet::new();
-        let mut pack_commits = DecodedCommits::new();
-        let packs = match reader.fsck_inventory(verify_packs, !options.verbose, |id, object| {
-            let key = ObjectId::from(id);
-            // Loose objects shadow packed copies; leave them for the main walk.
-            if loose.contains_key(&id) || pack_scan.kind(&key).is_some() {
-                return Ok(());
-            }
-            inspect_object(
-                id,
-                object,
+        let inspector = |packs: &store::odb::FsckIndexes| {
+            let scan = Registry::new(storage.hash, packs.values(), loose.keys().copied())?;
+            Ok::<_, Error>(Inspector::new(
                 storage.hash,
                 options,
                 &shallow,
                 retain_commits,
-                &mut pack_scan,
-                None,
-                &mut pack_gitmodules,
-                &mut pack_commits,
-                &mut pack_report,
-            )
-        }) {
-            Ok(packs) => packs,
+                scan,
+            ))
+        };
+        let scanned = reader.fsck_inventory(
+            verify_packs,
+            !options.verbose,
+            inspector,
+            Inspector::visit_packed,
+        );
+        let (packs, mut inspector) = match scanned {
+            Ok(scanned) => scanned,
             Err(Err(limit_error)) => return Err(limit_error),
             Err(Ok(error)) => {
                 let bit = if options.connectivity_only {
@@ -489,66 +637,28 @@ impl Repository {
                 };
                 report.error(bit, error.into());
                 inventory_complete = false;
-                pack_scan = Scan::default();
-                pack_report = FsckReport::default();
-                pack_gitmodules.clear();
-                pack_commits.clear();
                 // The catalog may already contain the affected pack. Still
                 // check the refs, loose objects and independent metadata.
-                BTreeMap::new()
+                let packs = store::odb::FsckIndexes::new();
+                let inspector = inspector(&packs)?;
+                (packs, inspector)
             }
         };
         if inventory_complete && !options.connectivity_only {
             reader.verify_reverse_indexes(|error| report.error(1, error.into()));
             reader.verify_mtimes_files(|error| report.error(1, error.into()));
         }
-        let pre_scanned = verify_packs && inventory_complete;
-        if pre_scanned {
-            report.status |= pack_report.status;
-            report.errors.extend(pack_report.errors);
-            // Parallel visitors finish out of order. Emit historical tag
-            // and mode warnings in physical pack order.
-            let mut positions = HashMap::new();
-            for &id in pack_report
-                .missing_taggers
-                .iter()
-                .chain(pack_report.tree_modes.iter().map(|(id, _)| id))
-            {
-                for (pack, index) in packs.values().enumerate() {
-                    if let Some(offset) = index.offset(id.oid())? {
-                        positions.insert(id, (pack, offset));
-                        break;
-                    }
-                }
-            }
-            pack_report
-                .tree_modes
-                .sort_by_key(|(id, _)| positions.get(id));
-            pack_report
-                .missing_taggers
-                .sort_by_key(|id| positions.get(id));
-            report.missing_taggers.extend(pack_report.missing_taggers);
-            report.tree_modes.extend(pack_report.tree_modes);
-            report.gitmodules.extend(pack_report.gitmodules);
-            report.checked.extend(pack_report.checked);
-        }
+        inspector.packed_findings(&packs, &mut report)?;
         // Objects in a pack with a `.promisor` marker came from a promisor
         // remote; the objects they name may be absent by design.
         for (name, index) in &packs {
-            let promisor = if let Some(stem) = name.strip_suffix(b".idx") {
-                storage
+            if let Some(stem) = name.strip_suffix(b".idx")
+                && storage
                     .objects
                     .lstat(&[b"pack/".as_slice(), stem, b".promisor"].concat())?
                     .is_some()
-            } else {
-                false
-            };
-            if promisor || !pre_scanned {
-                for row in index.rows() {
-                    let state = pack_scan.record(row?.0.into())?;
-                    state.packed = true;
-                    state.promisor |= promisor;
-                }
+            {
+                inspector.scan.mark_pack(index, State::PROMISOR)?;
             }
         }
 
@@ -586,11 +696,8 @@ impl Repository {
         for id in self.read_index_raw_anchored(&storage.git)?.cache_tree {
             // Without a complete pack inventory a packed node only looks
             // absent; the walk below reports it if it cannot be read.
-            let known = loose.contains_key(&id.oid())
-                || pack_scan
-                    .objects
-                    .get(&id)
-                    .is_some_and(|state| state.packed || state.kind.is_some());
+            let state = inspector.scan.get(id.oid());
+            let known = state.has(State::LOOSE) || state.has(State::PACKED);
             if known || !inventory_complete {
                 roots.push((id.oid(), Some(ObjectKind::Tree)));
             } else {
@@ -600,57 +707,59 @@ impl Repository {
         if let Err(error) = storage.log_and_linked_roots(&mut roots, reflogs) {
             report.error(8, error);
         }
+        let commits = std::mem::take(&mut *hold(&inspector.commits));
         if !options.connectivity_only {
             self.fsck_auxiliary(
                 &storage,
                 &shallow,
                 graph_present,
-                &pack_commits,
+                &commits,
                 &mut reader,
                 &mut report,
             );
         }
-        drop(pack_commits);
+        drop(commits);
+        inspector.retain_commits = false;
 
-        let mut scan = pack_scan;
+        let scan = &inspector.scan;
         let mut absent = BTreeSet::new();
         let mut broken: HashSet<ObjectId> = HashSet::new();
-        let mut gitmodules = pack_gitmodules;
-        // Defer enqueuing forward references until all physical pack
-        // copies have been verified. Most placeholders are now resolved.
+        // Connectivity checks can skip the payload of a loose blob.
+        if !options.connectivity_only {
+            let files: Vec<_> = loose
+                .iter()
+                .filter(|(_, meta)| matches!(meta.kind, Kind::File { .. }))
+                .map(|(&id, _)| id)
+                .collect();
+            inspector.scan_loose(&storage.objects, &files, &mut report, &mut broken)?;
+        }
+        // Defer enqueuing forward references until all physical copies
+        // have been verified. Most placeholders are now resolved.
         let mut queue: Vec<_> = scan
-            .objects
-            .iter()
-            .filter(|(_, state)| !state.examined)
-            .map(|(id, _)| id.oid())
+            .select(|state| !state.has(State::EXAMINED))?
+            .into_iter()
+            .map(|(id, _)| id)
             .collect();
         for &(id, kind) in &roots {
-            scan.reference(id, kind, Some(&mut queue))?;
+            reference(scan, id, kind, None, Some(&mut queue))?;
         }
-        let mut inventory = loose.keys().copied();
-        let mut dummy_commits = DecodedCommits::new();
-        while let Some(id) = queue.pop().or_else(|| inventory.next()) {
+        while let Some(id) = queue.pop() {
+            let state = scan.set(id, State::EXAMINED)?;
+            if state.has(State::EXAMINED) {
+                continue;
+            }
             let key = ObjectId::from(id);
-            let state = scan.record(key)?;
-            if state.examined {
-                continue;
-            }
-            state.examined = true;
-            let expected = state.first;
-            if options.connectivity_only
-                && expected == Some(ObjectKind::Blob)
-                && (loose
-                    .get(&id)
-                    .is_some_and(|meta| matches!(meta.kind, Kind::File { .. }))
-                    || state.packed)
-            {
-                state.kind = Some(ObjectKind::Blob);
-                continue;
-            }
-            let loaded = if loose
+            let loose_file = loose
                 .get(&id)
-                .is_some_and(|meta| matches!(meta.kind, Kind::File { .. }))
+                .is_some_and(|meta| matches!(meta.kind, Kind::File { .. }));
+            if options.connectivity_only
+                && state.first() == Some(ObjectKind::Blob)
+                && (loose_file || state.has(State::PACKED))
             {
+                scan.decoded(id, ObjectKind::Blob)?;
+                continue;
+            }
+            let loaded = if loose_file {
                 store::loose::inspect(&storage.objects, &loose_path(id), id)
             } else {
                 reader.read(id)
@@ -665,7 +774,7 @@ impl Repository {
                     // If the catalog already reported this index checksum,
                     // keep its storage bit and avoid a second diagnostic per ref.
                     if !matches!(error, store::Error::Checksum("object index")) {
-                        let bit = if loose.contains_key(&id) || !state.referenced {
+                        let bit = if state.has(State::LOOSE) || !state.has(State::REFERENCED) {
                             1
                         } else {
                             3
@@ -676,25 +785,14 @@ impl Repository {
                     continue;
                 }
             };
-            inspect_object(
-                id,
-                &object,
-                storage.hash,
-                options,
-                &shallow,
-                false,
-                &mut scan,
-                Some(&mut queue),
-                &mut gitmodules,
-                &mut dummy_commits,
-                &mut report,
-            )?;
+            inspector.inspect(id, &object, Some(&mut queue), &mut report)?;
         }
-        for state in scan.objects.values() {
-            state.check_kind(&mut report);
+        for (_, state) in scan.select(|state| state.conflicts().next().is_some())? {
+            check_kind(state, &mut report);
         }
+        let gitmodules = std::mem::take(&mut *hold(&inspector.gitmodules));
         for id in gitmodules {
-            match scan.kind(&ObjectId::from(id)) {
+            match scan.get(id).kind() {
                 Some(ObjectKind::Blob) => {
                     if let Ok(object) = reader.read(id) {
                         for problem in super::gitmodules::check_blob(&object.data) {
@@ -741,16 +839,17 @@ impl Repository {
         let mut pending = VecDeque::new();
         if need_reach {
             for &(id, _) in &roots {
-                scan.discover(id.into(), &mut pending)?;
+                discover(scan, id, &mut pending)?;
             }
         }
-        while let Some(key) = pending.pop_front() {
-            let (object, links) = reload_links(&mut reader, key.oid(), &shallow)?;
+        while let Some(id) = pending.pop_front() {
+            let key = ObjectId::from(id);
+            let (object, links) = reload_links(&mut reader, id, &shallow)?;
             let kind = object.kind;
             if options.root
                 && kind == ObjectKind::Commit
                 && !links.iter().any(|&(_, kind)| kind == ObjectKind::Commit)
-                && !shallow.contains(&key.oid())
+                && !shallow.contains(&id)
             {
                 report.roots.push(key);
             }
@@ -773,16 +872,15 @@ impl Repository {
                 });
             }
             for (target, expected) in links {
-                let target_key = ObjectId::from(target);
-                if !scan.discover(target_key, &mut pending)? || !absent.contains(&target) {
+                if !discover(scan, target, &mut pending)? || !absent.contains(&target) {
                     continue;
                 }
-                if scan.objects[&key].promisor {
-                    scan.record(target_key)?.promised = true;
+                if scan.get(id).has(State::PROMISOR) {
+                    scan.set(target, State::PROMISED)?;
                 } else {
                     report.broken.push(BrokenLink {
                         from: (kind.into(), key),
-                        to: (Some(expected.into()), target_key),
+                        to: (Some(expected.into()), target.into()),
                     });
                 }
             }
@@ -792,7 +890,7 @@ impl Repository {
             report.tagged.sort_unstable_by_key(|tagged| tagged.tag);
         }
         if options.name_objects {
-            report.names = self.object_names(&storage, &scan, reflogs, &mut reader, &shallow)?;
+            report.names = self.object_names(&storage, scan, reflogs, &mut reader, &shallow)?;
         }
         // As in C Git, only an absent object reachable from the selected
         // roots is missing; one named only by unreachable objects, or
@@ -801,8 +899,8 @@ impl Repository {
         // reference, as C Git's "invalid sha1 pointer".
         for id in absent {
             let key = ObjectId::from(id);
-            let state = &scan.objects[&key];
-            if !state.reachable || state.promised {
+            let state = scan.get(id);
+            if !state.has(State::REACHABLE) || state.has(State::PROMISED) {
                 continue;
             }
             match named.get(&id) {
@@ -817,27 +915,30 @@ impl Repository {
                         );
                     }
                 }
-                None => report.missing(state.first, id),
+                None => report.missing(state.first(), id),
             }
         }
         report.missing.sort_unstable_by_key(|&(_, id)| id);
         report.missing.dedup_by_key(|&mut (_, id)| id);
-        let mut dangling: Vec<_> = scan
-            .objects
-            .iter()
-            .filter(|(_, state)| (options.dangling || options.lost_found) && !state.referenced)
-            .filter_map(|(&id, state)| Some((state.kind?, id.oid())))
-            .collect();
-        dangling.sort_unstable_by_key(|&(_, id)| id);
-        if options.unreachable {
-            let mut unreachable: Vec<_> = scan
-                .objects
-                .iter()
-                .filter(|(_, state)| !state.reachable)
-                .filter_map(|(&id, state)| Some((state.kind?.into(), id)))
+        let stored = |keep: &dyn Fn(State) -> bool| -> Result<Vec<(ObjectKind, Oid)>, Error> {
+            let mut found: Vec<_> = scan
+                .select(|state| state.kind().is_some() && keep(state))?
+                .into_iter()
+                .filter_map(|(id, state)| Some((state.kind()?, id)))
                 .collect();
-            unreachable.sort_unstable_by_key(|&(_, id)| id);
-            report.unreachable = unreachable;
+            found.sort_unstable_by_key(|&(_, id)| id);
+            Ok(found)
+        };
+        let dangling = if options.dangling || options.lost_found {
+            stored(&|state| !state.has(State::REFERENCED))?
+        } else {
+            Vec::new()
+        };
+        if options.unreachable {
+            report.unreachable = stored(&|state| !state.has(State::REACHABLE))?
+                .into_iter()
+                .map(|(kind, id)| (kind.into(), id.into()))
+                .collect();
         }
         if options.lost_found {
             report.lost_found = self.write_lost_found(&storage, &mut reader, &dangling)?;
@@ -895,7 +996,7 @@ impl Repository {
     fn object_names(
         &self,
         storage: &Storage<'_>,
-        scan: &Scan,
+        scan: &Registry,
         reflogs: bool,
         reader: &mut ReadSession<&store::odb::ObjectDatabase>,
         shallow: &BTreeSet<Oid>,
@@ -933,7 +1034,7 @@ impl Repository {
         }
         // C Git names every stored cache-tree node `:` before the walk.
         for id in index.cache_tree {
-            if scan.kind(&id).is_some() {
+            if scan.get(id.oid()).kind().is_some() {
                 name_root(id.oid(), b":".to_vec(), &mut queue);
             }
         }
@@ -941,8 +1042,8 @@ impl Repository {
             let Some(name) = names.get(&id).cloned() else {
                 continue;
             };
-            let key = ObjectId::from(id);
-            if !scan.objects.get(&key).is_some_and(|state| state.walkable) {
+            let state = scan.get(id);
+            if !state.has(State::WALKABLE) {
                 continue;
             }
             let mut discover = |target, path| {
@@ -951,7 +1052,7 @@ impl Repository {
                     queue.push_back(target);
                 }
             };
-            match scan.kind(&key) {
+            match state.kind() {
                 Some(ObjectKind::Commit) => {
                     let (_, links) = reload_links(reader, id, shallow)?;
                     let mut parent = 0;
@@ -966,9 +1067,7 @@ impl Repository {
                 }
                 Some(ObjectKind::Tree) => {
                     let object = reader.read(id)?;
-                    for entry in
-                        crate::inspection::decode_tree_entries(&object.data, storage.hash, None)?
-                    {
+                    for entry in tree_rows(&object.data, storage.hash)? {
                         if entry.mode == rgit_kernel::tree::TreeMode::Gitlink {
                             continue;
                         }
@@ -1221,6 +1320,24 @@ impl std::error::Error for AuxiliaryError {
     }
 }
 
+/// A header that a NUL (at this offset) or the end of the object cut short.
+#[derive(Debug)]
+struct HeaderError(Option<usize>);
+
+impl std::fmt::Display for HeaderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(offset) => write!(
+                f,
+                "nulInHeader: unterminated header: NUL at offset {offset}"
+            ),
+            None => write!(f, "unterminatedHeader: unterminated header"),
+        }
+    }
+}
+
+impl std::error::Error for HeaderError {}
+
 #[derive(Debug)]
 struct ObjectError {
     id: ObjectId,
@@ -1261,28 +1378,61 @@ mod tests {
         assert_eq!(parent_name(b"HEAD@{1700000000}", 0), b"HEAD@{1700000000}^");
     }
 
+    /// `verbose` lists every object, but only defects need a report each.
+    #[test]
+    fn verbose_scans_keep_no_report_for_healthy_objects() -> Result<(), Error> {
+        let options = FsckOptions {
+            verbose: true,
+            ..Default::default()
+        };
+        let shallow = BTreeSet::new();
+        let scan = registry(&[])?;
+        let hash = rgit_kernel::oid::HashKind::Sha1;
+        let inspector = Inspector::new(hash, options, &shallow, false, scan);
+        let mut expected = Vec::new();
+        for (byte, kind) in [
+            (3, ObjectKind::Blob),
+            (1, ObjectKind::Blob),
+            (2, ObjectKind::Tree),
+        ] {
+            let id = Oid::from_bytes(hash, &[byte; 20])?;
+            let data = Vec::new();
+            inspector.visit_packed(id, &Object { kind, data })?;
+            expected.push((kind.into(), id.into()));
+        }
+        assert!(hold(&inspector.findings).is_empty());
+        let mut report = FsckReport::default();
+        inspector.packed_findings(&store::odb::FsckIndexes::new(), &mut report)?;
+        assert!(report.is_empty());
+        assert_eq!(report.checked, expected);
+        Ok(())
+    }
+
+    fn registry(ids: &[Oid]) -> Result<Registry, Error> {
+        let hash = rgit_kernel::oid::HashKind::Sha1;
+        Registry::new(hash, [].iter(), ids.iter().copied())
+    }
+
     #[test]
     fn forward_references_keep_kind_conflicts_and_schedule_once() -> Result<(), Error> {
-        for forward in [true, false] {
-            let mut scan = Scan::default();
-            let id = ObjectId::Sha1([2; 20]);
+        let id = Oid::Sha1([2; 20]);
+        let ids = [id];
+        for (forward, stored) in [(true, true), (true, false), (false, true), (false, false)] {
+            let scan = registry(&ids[..usize::from(stored)])?;
             let mut queue = Vec::new();
             if !forward {
-                let state = scan.record(id)?;
-                state.kind = Some(ObjectKind::Blob);
-                state.examined = true;
+                scan.decoded(id, ObjectKind::Blob)?;
             }
             for kind in [ObjectKind::Blob, ObjectKind::Tree, ObjectKind::Blob] {
-                scan.reference(id.oid(), Some(kind), Some(&mut queue))?;
+                reference(&scan, id, Some(kind), None, Some(&mut queue))?;
             }
             assert_eq!(queue.len(), usize::from(forward));
-            let state = scan.record(id)?;
-            state.kind = Some(ObjectKind::Blob);
+            scan.decoded(id, ObjectKind::Blob)?;
             let mut report = FsckReport::default();
-            state.check_kind(&mut report);
+            check_kind(scan.get(id), &mut report);
             assert_eq!((report.status, report.errors.len()), (2, 1));
-            assert!(state.referenced);
-            assert_eq!(scan.objects.len(), 1);
+            assert!(scan.get(id).has(State::REFERENCED));
+            assert_eq!(scan.len(), 1);
         }
         Ok(())
     }
@@ -1327,7 +1477,6 @@ mod tests {
     }
 
     fn fanout(trees: usize, width: usize) -> Result<(u64, usize), Error> {
-        let mut scan = Scan::default();
         let mut queue = Vec::new();
         let mut report = FsckReport::default();
         let mut tree = Object {
@@ -1339,46 +1488,44 @@ mod tests {
                 .extend_from_slice(format!("100644 row-{i:06}\0").as_bytes());
             tree.data.extend_from_slice(&[42; 20]);
         }
-        for i in 0..trees {
-            let mut id = [0; 20];
-            id[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
-            inspect_object(
-                Oid::Sha1(id),
-                &tree,
-                rgit_kernel::oid::HashKind::Sha1,
-                FsckOptions {
-                    strict: true,
-                    ..Default::default()
-                },
-                &BTreeSet::new(),
-                false,
-                &mut scan,
-                Some(&mut queue),
-                &mut BTreeSet::new(),
-                &mut DecodedCommits::new(),
-                &mut report,
-            )?;
+        let ids: Vec<_> = (1..=trees as u64)
+            .map(|i| {
+                let mut id = [0; 20];
+                id[..8].copy_from_slice(&i.to_be_bytes());
+                Oid::Sha1(id)
+            })
+            .collect();
+        let shallow = BTreeSet::new();
+        let options = FsckOptions {
+            strict: true,
+            ..Default::default()
+        };
+        let hash = rgit_kernel::oid::HashKind::Sha1;
+        let inspector = Inspector::new(hash, options, &shallow, false, registry(&ids)?);
+        for &id in &ids {
+            inspector.inspect(id, &tree, Some(&mut queue), &mut report)?;
         }
+        let scan = &inspector.scan;
         assert_eq!(report.status, 0);
-        assert_eq!(scan.objects.len(), trees + 1);
+        assert_eq!(scan.len(), trees + 1);
         assert_eq!(queue, [Oid::Sha1([42; 20])]);
         let mut pending = VecDeque::new();
-        for id in scan.objects.keys().copied().collect::<Vec<_>>() {
-            assert!(scan.discover(id, &mut pending)?);
-            assert!(!scan.discover(id, &mut pending)?);
+        for (id, _) in scan.select(|_| true)? {
+            assert!(discover(scan, id, &mut pending)?);
+            assert!(!discover(scan, id, &mut pending)?);
         }
         assert_eq!(pending.len(), trees);
-        Ok((scan.references, scan.objects.capacity()))
+        Ok((scan.references.load(Relaxed), scan.len()))
     }
 
     #[test]
     fn repeated_tree_rows_scale_work_but_not_registry_storage() -> Result<(), Error> {
-        let (small, capacity) = fanout(64, 10)?;
+        let (small, objects) = fanout(64, 10)?;
         assert_eq!(small, 640);
         for scale in [2, 4, 10, 100] {
             let (work, slots) = fanout(64, 10 * scale)?;
             assert_eq!(work, small * scale as u64);
-            assert_eq!(slots, capacity);
+            assert_eq!(slots, objects);
         }
         Ok(())
     }

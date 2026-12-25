@@ -1488,6 +1488,28 @@ impl Pack {
         if !self.verified {
             return Err(Error::Malformed("unverified pack scan"));
         }
+        self.concurrent_reader()
+    }
+
+    pub(super) fn len(&self) -> u64 {
+        self.windows.file_len
+    }
+
+    /// Check the pack checksum on another cursor, beside its readers.
+    pub(super) fn check_trailer(&self) -> Result<(), Error> {
+        let mut pack = self.concurrent_reader()?;
+        pack.verified = self.verified;
+        pack.verify()
+    }
+
+    /// Record a `check_trailer` that succeeded.
+    pub(super) fn mark_verified(&mut self) {
+        self.verified = true;
+    }
+
+    /// A scan reader for a caller that runs `check_trailer` itself and
+    /// discards everything read here if that fails.
+    pub(super) fn concurrent_reader(&self) -> Result<Self, Error> {
         let mut reader = Self::from_verified_file(
             self.file.try_clone()?,
             self.windows.file_len,

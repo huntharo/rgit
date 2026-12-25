@@ -941,3 +941,365 @@ fn native_apfs_live_and_final_unmap_graph_bitmap_and_lost_found() -> Result {
     }
     Ok(())
 }
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % n
+    }
+}
+
+fn piped(root: &Path, args: &[&str], input: &[u8]) -> Result<Output> {
+    use std::io::Write;
+    let mut child = git_command(root)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let sent = child.stdin.take().ok_or("stdin")?.write_all(input);
+    let output = child.wait_with_output()?;
+    assert!(sent.is_ok(), "{args:?}: {sent:?} {output:?}");
+    Ok(output)
+}
+
+/// Import linear history as one pack, or as loose objects. Each commit
+/// adds four objects and its trees and blobs delta against earlier ones.
+fn import(root: &Path, commits: std::ops::Range<usize>, loose: bool) -> Result {
+    let mut script = String::new();
+    let first = commits.start;
+    for i in commits {
+        let body = format!("{i}\n").repeat(20 + i % 7);
+        script += "commit refs/heads/main\n";
+        script += &format!("committer A <a@b> {} +0000\n", 1_700_000_000 + i);
+        script += "data 2\nc\n";
+        if i > 0 && i == first {
+            script += "from refs/heads/main^0\n";
+        }
+        let path = format!("d{}/f{}", i % 16, i % 97);
+        script += &format!("M 100644 inline {path}\ndata {}\n{body}\n", body.len());
+    }
+    let limit = format!("fastimport.unpackLimit={}", if loose { 1 << 30 } else { 1 });
+    let out = piped(
+        root,
+        &["-c", &limit, "fast-import", "--quiet"],
+        script.as_bytes(),
+    )?;
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+    Ok(())
+}
+
+fn literal(root: &Path, kind: &str, body: &[u8]) -> Result<String> {
+    let args = ["hash-object", "-t", kind, "-w", "--literally", "--stdin"];
+    let out = piped(root, &args, body)?;
+    assert!(out.status.success(), "{kind}: {out:?}");
+    text(&out)
+}
+
+fn raw_id(hex: &str) -> Result<Vec<u8>> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| Ok(u8::from_str_radix(&hex[i..i + 2], 16)?))
+        .collect()
+}
+
+fn tree_entry(mode: &str, name: &str, id: &str) -> Result<Vec<u8>> {
+    Ok([format!("{mode} {name}\0").into_bytes(), raw_id(id)?].concat())
+}
+
+const LOGICAL_FAULTS: [&str; 10] = [
+    "historic modes",
+    "zero-padded mode",
+    "header-only tag",
+    "tag without tagger",
+    "absent blob",
+    "absent parent",
+    "wrong kind",
+    "dangling objects",
+    "bad gitmodules",
+    "unterminated commit",
+];
+
+/// Store one defect and a ref that reaches it.
+fn plant(root: &Path, fault: &str, seed: u64) -> Result {
+    let head = text(&git(root, &["rev-parse", "main"])?)?;
+    let tree = text(&git(root, &["rev-parse", "main^{tree}"])?)?;
+    let blob = literal(root, "blob", format!("blob {fault} {seed}\n").as_bytes())?;
+    // One absent object must not be wanted as two kinds.
+    let family = if fault == "absent blob" { 0xb } else { 0xc };
+    let absent = format!("{family:x}{seed:0width$x}", width = head.len() - 1);
+    let person = "A <a@b> 1700000000 +0000";
+    let commit = |tree: &str, parent: &str, end: &str| {
+        format!("tree {tree}\nparent {parent}\nauthor {person}\ncommitter {person}{end}")
+            .into_bytes()
+    };
+    let tag = |end: &str| format!("object {head}\ntype commit\ntag t{end}").into_bytes();
+    let of_tree = |entries: Vec<u8>| -> Result<String> {
+        let tree = literal(root, "tree", &entries)?;
+        literal(root, "commit", &commit(&tree, &head, "\n\nm\n"))
+    };
+    let id = match fault {
+        "historic modes" => of_tree(tree_entry("100664", "old", &blob)?)?,
+        "zero-padded mode" => of_tree(tree_entry("040000", "sub", &tree)?)?,
+        "header-only tag" => literal(root, "tag", &tag(&format!("\ntagger {person}\n")))?,
+        "tag without tagger" => literal(root, "tag", &tag("\n\nm\n"))?,
+        "absent blob" => of_tree(tree_entry("100644", "gone", &absent)?)?,
+        "absent parent" => literal(root, "commit", &commit(&tree, &absent, "\n\nm\n"))?,
+        "wrong kind" => of_tree(tree_entry("100644", "tree", &tree)?)?,
+        "dangling objects" => {
+            literal(root, "tree", &tree_entry("100644", "x", &blob)?)?;
+            literal(root, "blob", format!("lonely {seed}\n").as_bytes())?;
+            return Ok(());
+        }
+        "bad gitmodules" => {
+            let config = b"[submodule \"../x\"]\n\tpath = x\n\turl = -u\n";
+            let config = literal(root, "blob", config)?;
+            of_tree(tree_entry("100644", ".gitmodules", &config)?)?
+        }
+        "unterminated commit" => literal(root, "commit", &commit(&tree, &head, ""))?,
+        _ => return Err(fault.into()),
+    };
+    // update-ref refuses to name a defective commit.
+    let refs = root.join(".git/refs/tags");
+    fs::create_dir_all(&refs)?;
+    fs::write(refs.join(fault.replace(' ', "-")), id + "\n")?;
+    Ok(())
+}
+
+fn files_in(dir: &Path, suffix: &str) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<_> = fs::read_dir(dir)?
+        .map(|entry| Ok(entry?.path()))
+        .collect::<Result<Vec<_>>>()?;
+    files.retain(|path| path.to_string_lossy().ends_with(suffix));
+    files.sort();
+    Ok(files)
+}
+
+/// Damage stored bytes. C Git and rgit then differ in wording, not verdict.
+fn damage(root: &Path, kind: u64, rng: &mut Rng) -> Result<String> {
+    let suffix = if kind == 2 { ".idx" } else { ".pack" };
+    let files = files_in(&root.join(".git/objects/pack"), suffix)?;
+    let path = &files[rng.below(files.len() as u64) as usize];
+    let mut bytes = fs::read(path)?;
+    let at = 1100 + rng.below(bytes.len() as u64 - 1200) as usize;
+    if kind == 1 {
+        bytes.truncate(at);
+    } else {
+        bytes[at] ^= 1 << rng.below(8);
+    }
+    make_writable(path)?;
+    fs::write(path, bytes)?;
+    Ok(format!("damage {kind} at {at} of {}", path.display()))
+}
+
+/// Diagnostics without the progress records that `--verbose` adds.
+fn diagnostics(out: &Output) -> String {
+    let text = [&out.stderr[..], &out.stdout].concat();
+    String::from_utf8_lossy(&text)
+        .lines()
+        .filter(|line| !line.starts_with("Checking ") && !line.starts_with("Verifying "))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+/// Object findings that both implementations spell the same way.
+fn findings(out: &Output) -> BTreeSet<String> {
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|line| line.contains(" in tree ") || line.contains(" in tag "))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn check_seeded_store(seed: u64) -> Result {
+    let mut rng = Rng(seed);
+    let hash = ["sha1", "sha256"][rng.below(2) as usize];
+    let Some(temp) = init(hash, "files")? else {
+        return Ok(());
+    };
+    let root = temp.path();
+    // Enough objects for the shared workers, in one pack or in several
+    // that are each too small to have their own.
+    const COMMITS: usize = 280;
+    let packs = [1, 3, 7][rng.below(3) as usize];
+    let step = COMMITS.div_ceil(packs);
+    for first in (0..COMMITS).step_by(step) {
+        import(root, first..COMMITS.min(first + step), false)?;
+    }
+    if rng.below(2) == 0 {
+        import(root, COMMITS..COMMITS + 20, true)?;
+    }
+    let mut label = format!("seed {seed} {hash} packs {packs}");
+    let mut wrong_kind = false;
+    match rng.below(4) {
+        // Every object twice, so visitors compete for each one.
+        0 => {
+            let all = git(root, &["rev-list", "--objects", "--all"])?;
+            let out = piped(
+                root,
+                &["pack-objects", "-q", ".git/objects/pack/pack"],
+                &all.stdout,
+            )?;
+            assert!(out.status.success(), "{out:?}");
+            label += " duplicated";
+        }
+        1 => {
+            let offsets = "repack.useDeltaBaseOffset=false";
+            git(root, &["-c", offsets, "repack", "-adfq"])?;
+            label += " ref-delta";
+        }
+        2 => {
+            git(root, &["multi-pack-index", "write"])?;
+            git(root, &["commit-graph", "write", "--reachable"])?;
+            label += " midx";
+        }
+        _ => {}
+    }
+    for _ in 0..rng.below(4) {
+        let fault = LOGICAL_FAULTS[rng.below(LOGICAL_FAULTS.len() as u64) as usize];
+        plant(root, fault, seed)?;
+        // C Git's report then depends on which reference it meets first.
+        wrong_kind |= fault == "wrong kind";
+        label += &format!(", {fault}");
+    }
+    let damaged = rng.below(3) == 0;
+    if damaged {
+        let kind = rng.below(3);
+        label += &format!(", {}", damage(root, kind, &mut rng)?);
+    }
+    // Shown for a failure or with --nocapture, to replay or time one seed.
+    eprintln!("{label}");
+    for flags in [&["--strict"][..], &["--strict", "--unreachable", "--root"]] {
+        let args = [&["fsck"], flags].concat();
+        let expected = git_command(root).args(&args).output()?;
+        let actual = rgit(root, &args)?;
+        let context = format!(
+            "{label} {flags:?}\nC Git: {}\nrgit: {}",
+            diagnostics(&expected),
+            diagnostics(&actual)
+        );
+        assert_eq!(
+            actual.status.success(),
+            expected.status.success(),
+            "{context}"
+        );
+        if !damaged && !wrong_kind {
+            assert_eq!(actual.status.code(), expected.status.code(), "{context}");
+            // C Git repeats `root` for each physical copy of a commit.
+            let mut lines = sorted_lines(&expected)?;
+            lines.dedup();
+            assert_eq!(sorted_lines(&actual)?, lines, "{context}");
+            assert_eq!(findings(&actual), findings(&expected), "{context}");
+        }
+        // Neither timing nor the number of workers may show.
+        for _ in 0..2 {
+            let again = rgit(root, &args)?;
+            assert_eq!(diagnostics(&again), diagnostics(&actual), "{context}");
+        }
+        let serial = rgit(root, &[&args[..], &["--verbose"]].concat())?;
+        assert_eq!(serial.status.code(), actual.status.code(), "{context}");
+        assert_eq!(diagnostics(&serial), diagnostics(&actual), "{context}");
+    }
+    Ok(())
+}
+
+/// Compare C Git, the shared workers and the serial scan over random pack
+/// layouts and defects. `RGIT_FSCK_MBT_SEEDS=first..last` widens the search.
+#[test]
+fn parallel_fsck_agrees_with_c_git_and_the_serial_scan() -> Result {
+    let seeds = std::env::var("RGIT_FSCK_MBT_SEEDS").unwrap_or_else(|_| "0..4".into());
+    let (first, last) = seeds.split_once("..").ok_or("seed range")?;
+    for seed in first.parse()?..last.parse()? {
+        check_seeded_store(seed)?;
+    }
+    Ok(())
+}
+
+/// A commit or tag may end after its last header line. C Git wants a blank
+/// line or a final line feed, and no NUL before either.
+#[test]
+fn strict_fsck_agrees_with_c_git_on_where_headers_end() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let Some(temp) = init(hash, "files")? else {
+            continue;
+        };
+        let root = temp.path();
+        import(root, 0..1, true)?;
+        let head = text(&git(root, &["rev-parse", "main"])?)?;
+        let tree = text(&git(root, &["rev-parse", "main^{tree}"])?)?;
+        let person = "A <a@b> 1700000000 +0000";
+        let commit = format!("tree {tree}\nauthor {person}\ncommitter {person}");
+        let tag = format!("object {head}\ntype commit\ntag t\ntagger {person}");
+        for (kind, header) in [("commit", commit), ("tag", tag)] {
+            for (end, valid) in [
+                ("\n\nm\n", true),
+                ("\n\n", true),
+                ("\n", true),
+                ("", false),
+                ("\nx\0y\n", false),
+                ("\n\nm\0m\n", true),
+            ] {
+                // rgit does not implement the separate `nulInCommit` check.
+                if kind == "commit" && end.contains("m\0") {
+                    continue;
+                }
+                let id = literal(root, kind, format!("{header}{end}").as_bytes())?;
+                for flags in [
+                    &["fsck"][..],
+                    &["fsck", "--strict"],
+                    &["fsck", "--strict", "--connectivity-only"],
+                ] {
+                    let expected = git_command(root).args(flags).output()?;
+                    let actual = rgit(root, flags)?;
+                    let context =
+                        format!("{hash} {kind} {end:?} {flags:?}\n{expected:?}\n{actual:?}");
+                    let valid = valid || flags.len() == 3;
+                    assert_eq!(expected.status.success(), valid, "{context}");
+                    assert_eq!(actual.status.code(), expected.status.code(), "{context}");
+                }
+                let path = root.join(".git/objects").join(&id[..2]).join(&id[2..]);
+                make_writable(&path)?;
+                fs::remove_file(path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `--unreachable` and `--root` read each tree again for its links. Modes
+/// that the scan only warns about must not stop them.
+#[test]
+fn fsck_follows_links_through_trees_with_historic_modes() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let Some(temp) = init(hash, "files")? else {
+            continue;
+        };
+        let root = temp.path();
+        import(root, 0..2, true)?;
+        for fault in ["zero-padded mode", "historic modes", "dangling objects"] {
+            plant(root, fault, 1)?;
+        }
+        for flags in [
+            &["fsck", "--strict", "--unreachable", "--root"][..],
+            &["fsck", "--unreachable", "--name-objects"],
+        ] {
+            let expected = git_command(root).args(flags).output()?;
+            let actual = rgit(root, flags)?;
+            let context = format!("{hash} {flags:?}\n{expected:?}\n{actual:?}");
+            assert_eq!(actual.status.code(), expected.status.code(), "{context}");
+            assert_eq!(
+                sorted_lines(&actual)?,
+                sorted_lines(&expected)?,
+                "{context}"
+            );
+            assert_eq!(findings(&actual), findings(&expected), "{context}");
+        }
+    }
+    Ok(())
+}

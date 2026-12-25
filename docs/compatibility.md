@@ -1825,7 +1825,11 @@ single indexed pack when all its objects belong to the selected history.
   puts each accepted socket in blocking mode (BSD systems inherit the
   listener's non-blocking flag), and both sides retry `EAGAIN`, `EINTR`
   and per-call timeouts with exponential backoff capped at 250 ms inside a
-  10-second exchange deadline. Windows
+  10-second exchange deadline. A daemon that has read a whole request may
+  reply and close first; macOS then answers the client's half-close with
+  `ENOTCONN`, and the client still reads the reply. A daemon that exits
+  before it replies counts as absent: a store starts another, up to three
+  times. Windows
   reports that credential-cache is unsupported. A Unix cache miss on
   get, erase or exit does not start a daemon. External helpers, when
   enabled, run only through the CLI execution boundary.
@@ -2488,10 +2492,25 @@ another worktree's private refs; rgit retains them.
   reverse order. Forward indexes share a 2 GiB catalog budget. Large files
   undergo header and length checks before the reader allocates their tables.
   Bitmaps are capped at 256 MiB including optional name hashes and trailers.
-  Full `fsck` tracks distinct objects and forward references in one table.
+  Full `fsck` tracks distinct objects and forward references in one table,
+  sorted by object ID, with one 32-bit state for each stored object.
   The 16,777,216-object resource limit includes unresolved targets. Repeated
   tree entries do not consume additional slots. There is no aggregate link
   limit. Reports that need reachability or paths reread non-blob objects.
+  On Unix, stores with at least 1,024 packed objects or 16 MiB of packs are
+  checked by up to 12 threads. Each takes a run of neighbouring records and
+  keeps its own delta bases. Findings appear in pack order and loose-object
+  name order, and a fatal error is the one that a single thread would meet
+  first. `--verbose` uses one thread.
+  Commits and tags may end after their last header line, as in C Git. An
+  unterminated header or a NUL in one is an error with or without
+  `--strict`; `--connectivity-only` does not check headers. A NUL in a
+  commit message, Git's `nulInCommit`, is not reported.
+  A link to an object of another kind exits 2 with the expected and actual
+  kinds. C Git's message and exit bits depend on which reference it reads
+  first.
+  `--unreachable`, `--root` and `--name-objects` follow trees whose modes
+  the scan only warns about.
   Loose blobs and large direct pack blobs are hashed in chunks. Delta
   reconstruction and checks of `.gitmodules` still need bounded payloads.
   Strict checks warn about historic tags that lack a tagger.
