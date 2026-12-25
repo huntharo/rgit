@@ -156,29 +156,7 @@ pub struct DiffReport {
 /// Bytes not carried from `old` to `new`, counted in newline- or 64-byte-
 /// delimited chunks so reordered lines cost nothing.
 pub fn change_damage(old: &[u8], new: &[u8]) -> usize {
-    fn chunks(data: &[u8]) -> BTreeMap<&[u8], usize> {
-        let mut counts = BTreeMap::new();
-        let mut start = 0;
-        for (index, &byte) in data.iter().enumerate() {
-            if byte == b'\n' || index + 1 - start == 64 {
-                *counts.entry(&data[start..=index]).or_default() += 1;
-                start = index + 1;
-            }
-        }
-        if start < data.len() {
-            *counts.entry(&data[start..]).or_default() += 1;
-        }
-        counts
-    }
-    let source = chunks(old);
-    let destination = chunks(new);
-    let copied: usize = source
-        .iter()
-        .map(|(chunk, &count)| {
-            destination.get(chunk).map_or(0, |&other| count.min(other)) * chunk.len()
-        })
-        .sum();
-    (old.len() - copied) + (new.len() - copied)
+    crate::rename::changed_bytes(old, new).max(1)
 }
 
 impl Repository {
@@ -561,6 +539,7 @@ impl Repository {
             rename: None,
             copy: false,
             dissimilarity: None,
+            unhashed: false,
         };
         let mut abbreviations = request
             .content
@@ -607,6 +586,24 @@ impl Repository {
         request: &DiffRequest<'_>,
         interactive: bool,
         prefix: &[u8],
+    ) -> Result<DiffReport, Error> {
+        let mut pending = crate::store::index::PendingChecksum::default();
+        let report =
+            self.diff_report_unverified(source, paths, request, interactive, prefix, &mut pending);
+        // A damaged index outranks whatever it led to.
+        pending.finish()?;
+        report
+    }
+
+    /// The report, before the index checksum in `pending` is known to match.
+    fn diff_report_unverified(
+        &self,
+        source: DiffSource<'_>,
+        paths: &[Vec<u8>],
+        request: &DiffRequest<'_>,
+        interactive: bool,
+        prefix: &[u8],
+        pending: &mut crate::store::index::PendingChecksum,
     ) -> Result<DiffReport, Error> {
         use crate::submodule::{
             GITLINK, GitlinkChange, IgnoreSubmodules, SubmoduleFormat,
@@ -655,6 +652,8 @@ impl Repository {
         };
         let mut old;
         let new;
+        // Paths whose file differs from the index. Git has no ID for those.
+        let mut touched = BTreeSet::new();
         let mut versions = BTreeMap::new();
         let mut unmerged_worktree = BTreeMap::<Vec<u8>, Option<Version>>::new();
         let mut legacy = None;
@@ -710,23 +709,26 @@ impl Repository {
             self.inspection_execution_policy()?;
             // Keep tree-to-worktree expansion overlapped with index decoding.
             // Cached diffs need only the root until the index is available.
-            let (view, baseline) = self.read_index_view_with(&git, || -> Result<_, Error> {
-                let id = match source {
-                    IndexToWorktree => None,
-                    TreeToWorktree(rev) => {
-                        return Ok((self.tree_entries_at(&common, resolve(rev, None)?)?, None));
-                    }
-                    HeadToIndex => self.inner.head_id()?.map(ObjectId::from),
-                    TreeToIndex(rev) => Some(resolve(rev, None)?),
-                    Trees(..) | TreesById(..) => unreachable!("handled before reading the index"),
-                };
-                let Some(id) = id else {
-                    return Ok((Vec::new(), None));
-                };
-                let mut objects = InspectionObjects::new(self, &common)?;
-                let root = objects.tree_id(id, hash)?;
-                Ok((Vec::new(), Some((objects, root))))
-            })?;
+            let (view, baseline) =
+                self.read_index_view_deferred(&git, pending, || -> Result<_, Error> {
+                    let id = match source {
+                        IndexToWorktree => None,
+                        TreeToWorktree(rev) => {
+                            return Ok((self.tree_entries_at(&common, resolve(rev, None)?)?, None));
+                        }
+                        HeadToIndex => self.inner.head_id()?.map(ObjectId::from),
+                        TreeToIndex(rev) => Some(resolve(rev, None)?),
+                        Trees(..) | TreesById(..) => {
+                            unreachable!("handled before reading the index")
+                        }
+                    };
+                    let Some(id) = id else {
+                        return Ok((Vec::new(), None));
+                    };
+                    let mut objects = InspectionObjects::new(self, &common)?;
+                    let root = objects.tree_id(id, hash)?;
+                    Ok((Vec::new(), Some((objects, root))))
+                })?;
             let (entries, baseline) = baseline?;
             if style == HistoryDiff::Patch {
                 indexed_attributes.extend(
@@ -773,21 +775,24 @@ impl Repository {
                 let mut checks = ContentChecks::new(&view, &trust, paths.is_empty());
                 let parallel_stat = checks.parallel_stat();
                 for pos in 0..view.len() {
-                    let path = view.path(pos);
-                    if !selected(path) {
-                        continue;
-                    }
                     // A guarded row is plain, regular, and already verified
                     // against this index. There is no baseline tree to merge
                     // for index-to-worktree comparisons.
-                    #[cfg(target_os = "macos")]
                     if from_index && parallel_stat {
+                        #[cfg(target_os = "macos")]
+                        const PROVEN: StatCheck = StatCheck::Guarded;
+                        #[cfg(not(target_os = "macos"))]
+                        const PROVEN: StatCheck = StatCheck::Match;
                         checks.prefetch_stats(&mut worktree, pos);
-                        if matches!(checks.stats[pos - checks.stat_start], StatCheck::Guarded)
-                            && !worktree.monitor.contains(path)
+                        if checks.stats[pos - checks.stat_start] == PROVEN
+                            && !worktree.monitor.contains(view.path(pos))
                         {
                             continue;
                         }
+                    }
+                    let path = view.path(pos);
+                    if !selected(path) {
+                        continue;
                     }
                     let Some(entry) = view.get(pos) else { continue };
                     while baseline
@@ -911,6 +916,7 @@ impl Repository {
                         if from_index {
                             old.push(entry.to_index_entry());
                         }
+                        touched.insert(entry.path.to_vec());
                         if let Some(version) = version {
                             let mut current = entry.to_index_entry();
                             current.mode = version.mode;
@@ -945,7 +951,11 @@ impl Repository {
                     legacy = Some(unstaged);
                 }
                 #[cfg(target_os = "macos")]
-                worktree.finish_apfs_cache();
+                {
+                    // The cache records what the index proved.
+                    pending.finish()?;
+                    worktree.finish_apfs_cache();
+                }
                 conversion_warnings = worktree.warnings.unwrap_or_default();
                 new = working;
             } else {
@@ -1112,12 +1122,13 @@ impl Repository {
             .filter(|entry| entry.stage == 0 && !entry.intent_to_add)
             .map(|entry| (entry.path.as_slice(), entry))
             .collect();
-        classify_similarity(
+        let hashed = classify_similarity(
             &mut changes,
             &before,
             &after,
             renames,
             request.similarity,
+            |path| touched.contains(path),
             |entry, old| match (!old).then(|| versions.get(&entry.path)).flatten() {
                 Some(version) => Ok(version.data.clone()),
                 None => Ok(diff_blob(&mut objects, entry)?.data),
@@ -1285,6 +1296,8 @@ impl Repository {
                     rename: change.rename.as_ref(),
                     copy: change.code == b'C',
                     dissimilarity: change.dissimilarity,
+                    // Rename detection hashes the files it offers.
+                    unhashed: before.contains_key(path) && touched.contains(path),
                 };
                 if request.check {
                     report.check_rules = whitespace.rules(path)?;
@@ -1340,6 +1353,7 @@ impl Repository {
                                 rename: None,
                                 copy: false,
                                 dissimilarity: None,
+                                unhashed: false,
                             },
                             shown.clone(),
                             b'M',
@@ -1365,7 +1379,7 @@ impl Repository {
                     &change,
                     old_entry,
                     new_entry,
-                    worktree,
+                    touched.contains(path) && !hashed.contains(path),
                     interactive,
                     stat,
                 ));
@@ -1402,7 +1416,7 @@ fn raw_row(
     change: &DiffChange,
     old_entry: Option<&&IndexEntry>,
     new_entry: Option<&&IndexEntry>,
-    worktree: bool,
+    unhashed: bool,
     interactive: bool,
     stat: Option<crate::log_show::FileStat>,
 ) -> RawDiff {
@@ -1422,7 +1436,7 @@ fn raw_row(
         new: new_entry.map(|entry| {
             let same_gitlink = entry.mode == crate::submodule::GITLINK
                 && old_entry.is_some_and(|old| old.mode == entry.mode && old.id == entry.id);
-            endpoint(entry, worktree && !interactive && !same_gitlink)
+            endpoint(entry, unhashed && !interactive && !same_gitlink)
         }),
         status: change.code,
         similarity: change
@@ -1442,6 +1456,8 @@ pub(crate) struct DiffPair<'a> {
     pub(crate) rename: Option<&'a Rename>,
     pub(crate) copy: bool,
     pub(crate) dissimilarity: Option<u8>,
+    /// Git has not hashed the new side, so it cannot tell equal content.
+    pub(crate) unhashed: bool,
 }
 
 /// Resolves `core.whitespace` and the `whitespace` attribute per path.
@@ -1536,9 +1552,13 @@ pub(crate) fn report_pair(
     } else {
         None
     };
-    let text = (counts.is_none() && old != new && !binary).then(|| match pair.dissimilarity {
-        Some(_) => TextChanges::rewrite(old, new),
-        None => TextChanges::new(old, new, &request.content),
+    // CRLF lines alone can make `-B` rewrite a file whose mode changed.
+    let rewritten = status == b'M' && pair.unhashed && pair.dissimilarity.is_some();
+    let text = (counts.is_none() && (old != new || rewritten) && !binary).then(|| {
+        match pair.dissimilarity {
+            Some(_) => TextChanges::rewrite(old, new),
+            None => TextChanges::new(old, new, &request.content),
+        }
     });
     let visible = counts.is_some()
         || status != b'M'
@@ -1550,8 +1570,16 @@ pub(crate) fn report_pair(
         || text.as_ref().is_some_and(|text| !text.is_empty());
     report.different |= visible;
     let mut stat = None;
+    let stats = matches!(request.style, HistoryDiff::Stat | HistoryDiff::StatPatch);
+    // Damage ignores the whitespace options, which can hide the pair itself.
+    let one_sided = pair.old.is_none() || pair.new.is_none();
+    if stats && request.dirstat_changes && (one_sided || pair.unhashed || old != new) {
+        // Adding or deleting an empty file still counts.
+        let bytes = change_damage(old, new);
+        report.damage.push((pair.to.to_vec(), bytes));
+    }
     if visible {
-        if matches!(request.style, HistoryDiff::Stat | HistoryDiff::StatPatch) {
+        if stats {
             let mut row = crate::log_show::FileStat {
                 path: if pair.rename.is_some() {
                     pair.to.to_vec()
@@ -1562,18 +1590,13 @@ pub(crate) fn report_pair(
                 insertions: 0,
                 deletions: 0,
                 binary_sizes: binary.then_some((old.len(), new.len())),
-                unchanged_binary: binary && old == new,
+                unchanged_binary: binary && old == new && !pair.unhashed,
             };
             if let Some((insertions, deletions)) = counts {
                 row.insertions = insertions;
                 row.deletions = deletions;
             } else if let Some(text) = &text {
                 text.count(&mut row);
-            }
-            if request.dirstat_changes {
-                report
-                    .damage
-                    .push((pair.to.to_vec(), change_damage(old, new)));
             }
             report.diff.stats.push(row.clone());
             stat = Some(row);
@@ -1636,12 +1659,21 @@ pub(crate) fn classify_similarity(
     after: &BTreeMap<&[u8], &IndexEntry>,
     renames: Option<u8>,
     options: SimilarityOptions,
+    unhashed: impl Fn(&[u8]) -> bool,
     mut read: impl FnMut(&IndexEntry, bool) -> Result<Vec<u8>, Error>,
-) -> Result<(), Error> {
+) -> Result<BTreeSet<Vec<u8>>, Error> {
     let copies = options.copies.or(options.copies_harder.then_some(50));
     let mut broken = BTreeSet::new();
     if let Some((rename_threshold, rewrite_threshold)) = options.rewrites {
-        for change in changes.iter_mut().filter(|row| row.code == b'M') {
+        for change in changes.iter_mut() {
+            // Nothing survives a change of type, whatever the size.
+            if change.code == b'T' {
+                change.dissimilarity = Some(100);
+                broken.insert(change.path.clone());
+            }
+            if change.code != b'M' {
+                continue;
+            }
             let Some((old, new)) = before
                 .get(change.path.as_slice())
                 .zip(after.get(change.path.as_slice()))
@@ -1650,37 +1682,41 @@ pub(crate) fn classify_similarity(
             };
             if old.mode & 0o170000 != 0o100000
                 || new.mode & 0o170000 != 0o100000
-                || old.id == new.id
+                || old.id == new.id && !unhashed(&change.path)
             {
                 continue;
             }
             if let Some((change_score, deletion_score)) =
                 rename::rewrite_scores(&read(old, true)?, &read(new, false)?)
             {
-                if deletion_score >= rewrite_threshold && deletion_score > 0 {
-                    change.dissimilarity = Some(deletion_score);
-                }
+                // A file that changed enough can take its new content from
+                // another file. Its old content is a source only when enough
+                // of it is also gone.
                 if change_score >= rename_threshold {
                     broken.insert(change.path.clone());
+                    if deletion_score >= rewrite_threshold && deletion_score > 0 {
+                        change.dissimilarity = Some(deletion_score);
+                    }
                 }
             }
         }
     }
     let Some(threshold) = renames.or(copies) else {
-        return Ok(());
+        return Ok(broken);
     };
     let sources: Vec<_> = changes
         .iter()
-        .filter(|row| row.code == b'D' || broken.contains(&row.path))
+        .filter(|row| row.code == b'D' || row.dissimilarity.is_some())
         .filter_map(|row| before.get(row.path.as_slice()).copied())
         .collect();
+    // A broken file's new content can come from elsewhere, as in a swap.
     let additions: Vec<_> = changes
         .iter()
-        .filter(|row| row.code == b'A')
+        .filter(|row| row.code == b'A' || broken.contains(&row.path))
         .filter_map(|row| after.get(row.path.as_slice()).copied())
         .collect();
     if additions.is_empty() {
-        return Ok(());
+        return Ok(broken);
     }
     let eligible: Vec<_> = if copies.is_none() {
         Vec::new()
@@ -1692,8 +1728,24 @@ pub(crate) fn classify_similarity(
             .filter_map(|row| before.get(row.path.as_slice()).copied())
             .collect()
     };
-    let copy_sources = copies.map(|_| eligible.as_slice());
-    let pairs = rename::detect_diff(&sources, &additions, threshold, copy_sources, |entry| {
+    // Git hashes every file that it offers a source.
+    let mut hashed = broken.clone();
+    if !sources.is_empty() || !eligible.is_empty() {
+        hashed.extend(additions.iter().map(|entry| entry.path.clone()));
+    }
+    let offered: Vec<_> = changes
+        .iter()
+        .filter(|row| row.code == b'D' || broken.contains(&row.path))
+        .filter_map(|row| before.get(row.path.as_slice()).copied())
+        .collect();
+    let mode = if copies.is_some() {
+        rename::Mode::WithCopies(&eligible)
+    } else if broken.is_empty() {
+        rename::Mode::Renames
+    } else {
+        rename::Mode::Rewrites(&offered)
+    };
+    let pairs = rename::detect_diff(&sources, &additions, threshold, mode, |entry| {
         read(
             entry,
             before
@@ -1701,7 +1753,6 @@ pub(crate) fn classify_similarity(
                 .is_some_and(|prior| prior.id == entry.id),
         )
     })?;
-    let used: BTreeSet<_> = pairs.values().map(|pair| pair.from.as_slice()).collect();
     let copied = if let Some(threshold) = copies {
         let unpaired: Vec<_> = additions
             .into_iter()
@@ -1718,16 +1769,35 @@ pub(crate) fn classify_similarity(
     } else {
         BTreeMap::new()
     };
-    changes.retain(|change| change.code != b'D' || !used.contains(change.path.as_slice()));
+    let used: BTreeSet<_> = pairs
+        .values()
+        .chain(copied.values())
+        .map(|pair| pair.from.as_slice())
+        .collect();
+    let origin = |path: &[u8]| pairs.get(path).or_else(|| copied.get(path));
     // A deleted source may feed several destinations under -C. Only its
     // final destination consumes the source, even if the matcher found an
     // exact rename first. Classify before filtering by status.
     // A rewritten file still exists at its original path. Reusing
-    // its former contents creates a copy and leaves the rewrite intact.
-    let mut remaining = used;
-    remaining.retain(|path| !broken.contains(*path));
+    // its former contents creates a copy and leaves the rewrite intact,
+    // unless its new contents came from another file.
+    let mut remaining: BTreeSet<_> = changes
+        .iter()
+        .filter(|change| {
+            change.code == b'D'
+                || broken.contains(&change.path)
+                    && origin(&change.path).is_some_and(|pair| pair.from != change.path)
+        })
+        .map(|change| change.path.clone())
+        .collect();
+    changes.retain(|change| change.code != b'D' || !used.contains(change.path.as_slice()));
     for change in changes.iter_mut().rev() {
-        if let Some(pair) = pairs.get(&change.path).or_else(|| copied.get(&change.path)) {
+        if let Some(pair) = origin(&change.path) {
+            // Halves that pair with each other are one modified file.
+            if pair.from == change.path {
+                continue;
+            }
+            change.dissimilarity = None;
             change.code = if remaining.remove(pair.from.as_slice()) {
                 b'R'
             } else {
@@ -1736,7 +1806,7 @@ pub(crate) fn classify_similarity(
             change.rename = Some(pair.clone());
         }
     }
-    Ok(())
+    Ok(hashed)
 }
 
 pub(crate) fn detect_renames(
@@ -1759,10 +1829,11 @@ pub(crate) fn detect_renames(
             .filter(|entry| entry.mode != crate::submodule::GITLINK)
             .collect::<Vec<_>>()
     }
-    rename::detect(
+    rename::detect_diff(
         &candidates(changes, b'D', before),
         &candidates(changes, b'A', after),
         threshold,
+        rename::Mode::Renames,
         read_blob,
     )
 }
@@ -1898,7 +1969,7 @@ fn blob_version(entry: EntryRef<'_>, actual: ObjectKind, data: Vec<u8>) -> Resul
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum StatCheck {
     Read,
     Match,
@@ -2173,23 +2244,31 @@ impl<'a> ContentChecks<'a> {
             );
             &*apfs
         });
-        let ranges = partition_index_by_dir(index, start, count, self.workers);
+        // Directories cost very different amounts, so workers take small
+        // ranges as they finish.
+        let ranges = partition_index_by_dir(index, start, count, self.workers * 8);
         if ranges.len() > 1 {
             crate::status::record_parallel_stat_batch();
         }
         let mut result = vec![StatCheck::Read; count];
         let io_scope = crate::fsx::current_io_scope();
+        let mut tail = result.as_mut_slice();
+        let mut work = Vec::with_capacity(ranges.len());
+        for (lo, hi) in ranges {
+            let (chunk, rest) = tail.split_at_mut(hi - lo);
+            tail = rest;
+            work.push((start + lo, chunk));
+        }
+        let workers = self.workers.min(work.len());
+        let work = &std::sync::Mutex::new(work.into_iter());
         std::thread::scope(|scope| {
-            let mut tail = result.as_mut_slice();
-            for (lo, hi) in ranges {
-                let (chunk, rest) = tail.split_at_mut(hi - lo);
-                tail = rest;
-                let io_scope = io_scope.clone();
-                let run = move || {
-                    let _guard = crate::fsx::enter_io_scope(io_scope);
-                    let mut dirs = crate::status::DirCache::new(anchor);
-                    for (i, clean) in chunk.iter_mut().enumerate() {
-                        let pos = start + lo + i;
+            let run = move |io_scope| {
+                let _guard = crate::fsx::enter_io_scope(io_scope);
+                let mut dirs = crate::status::DirCache::new(anchor);
+                loop {
+                    let next = work.lock().ok().and_then(|mut work| work.next());
+                    let Some((first, chunk)) = next else { break };
+                    for (pos, clean) in (first..).zip(chunk) {
                         if index.plain(pos)
                             && matches!(index.mode(pos), 0o100644 | 0o100755)
                             && let Some(entry) = index.get(pos)
@@ -2208,14 +2287,14 @@ impl<'a> ContentChecks<'a> {
                             }
                         }
                     }
-                };
-                if hi == count {
-                    run()
-                } else {
-                    // A failed spawn just leaves this range untrusted.
-                    let _ = std::thread::Builder::new().spawn_scoped(scope, run);
                 }
+            };
+            for _ in 1..workers {
+                let io_scope = io_scope.clone();
+                // This thread does the work of a thread that cannot start.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, move || run(io_scope));
             }
+            run(io_scope);
         });
         result
     }
@@ -3293,6 +3372,7 @@ pub(crate) fn render_change(
         rename,
         copy,
         dissimilarity: None,
+        unhashed: false,
     };
     render_pair(
         output,
@@ -3322,6 +3402,7 @@ pub(crate) fn render_line_trace(
             rename: None,
             copy: false,
             dissimilarity: None,
+            unhashed: false,
         },
         &ContentDiff {
             abbreviation: Some(abbreviation),
@@ -3356,6 +3437,7 @@ pub(crate) fn render_classified(
         rename: change.rename.as_ref(),
         copy: change.code == b'C',
         dissimilarity: change.dissimilarity,
+        unhashed: false,
     };
     let display = change.rename.as_ref().map_or_else(
         || change.path.clone(),
@@ -3405,6 +3487,7 @@ fn render_pair(
         rename,
         copy,
         dissimilarity,
+        unhashed: _,
     } = *pair;
     if old.is_none() && new.is_none() {
         return Ok(());

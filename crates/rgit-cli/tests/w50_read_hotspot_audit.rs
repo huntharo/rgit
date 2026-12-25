@@ -10,7 +10,7 @@ use std::{
     process::Stdio,
 };
 
-struct SplitMix64(u64);
+pub(crate) struct SplitMix64(pub(crate) u64);
 
 impl SplitMix64 {
     fn next(&mut self) -> u64 {
@@ -21,16 +21,16 @@ impl SplitMix64 {
         value ^ (value >> 31)
     }
 
-    fn below(&mut self, bound: usize) -> usize {
+    pub(crate) fn below(&mut self, bound: usize) -> usize {
         (self.next() % bound.max(1) as u64) as usize
     }
 
-    fn chance(&mut self, percent: usize) -> bool {
+    pub(crate) fn chance(&mut self, percent: usize) -> bool {
         self.below(100) < percent
     }
 }
 
-fn runs(default: u64) -> Result<u64> {
+pub(crate) fn runs(default: u64) -> Result<u64> {
     Ok(std::env::var("RGIT_MBT_RUNS")
         .ok()
         .map(|value| value.parse())
@@ -38,7 +38,7 @@ fn runs(default: u64) -> Result<u64> {
         .unwrap_or(default))
 }
 
-fn init(hash: &str) -> Result<tempfile::TempDir> {
+pub(crate) fn init(hash: &str) -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     git(
         dir.path(),
@@ -49,7 +49,7 @@ fn init(hash: &str) -> Result<tempfile::TempDir> {
 }
 
 /// Run one fast-import stream and return the ID of every mark, in order.
-fn import(root: &Path, stream: &[u8]) -> Result<Vec<String>> {
+pub(crate) fn import(root: &Path, stream: &[u8]) -> Result<Vec<String>> {
     let marks = root.join(".git/marks");
     let mut child = git_command(root)
         .arg("fast-import")
@@ -1230,7 +1230,7 @@ type Version = (&'static str, Vec<u8>);
 
 /// Lines drawn from a small pool, so files repeat lines and blocks the way
 /// source code does. Repeats are what make hunk boundaries ambiguous.
-fn text(rng: &mut SplitMix64, lines: usize, fresh: &mut usize) -> Vec<String> {
+pub(crate) fn text(rng: &mut SplitMix64, lines: usize, fresh: &mut usize) -> Vec<String> {
     const POOL: [&str; 12] = [
         "",
         "}",
@@ -1257,7 +1257,7 @@ fn text(rng: &mut SplitMix64, lines: usize, fresh: &mut usize) -> Vec<String> {
         .collect()
 }
 
-fn edit(rng: &mut SplitMix64, lines: &mut Vec<String>, fresh: &mut usize) {
+pub(crate) fn edit(rng: &mut SplitMix64, lines: &mut Vec<String>, fresh: &mut usize) {
     for _ in 0..1 + rng.below(5) {
         let at = rng.below(lines.len() + 1);
         match rng.below(6) {
@@ -1292,7 +1292,7 @@ fn edit(rng: &mut SplitMix64, lines: &mut Vec<String>, fresh: &mut usize) {
     }
 }
 
-fn bytes(lines: &[String], ending: &str, final_newline: bool) -> Vec<u8> {
+pub(crate) fn bytes(lines: &[String], ending: &str, final_newline: bool) -> Vec<u8> {
     let mut out = lines.join(ending).into_bytes();
     if final_newline && !lines.is_empty() {
         out.extend_from_slice(ending.as_bytes());

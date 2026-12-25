@@ -69,7 +69,11 @@ fn file_read_at(file: &mut File, buf: &mut [u8], offset: u64) -> std::io::Result
     }
 }
 
-fn file_read_exact_at(file: &mut File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+pub(super) fn file_read_exact_at(
+    file: &mut File,
+    mut buf: &mut [u8],
+    mut offset: u64,
+) -> std::io::Result<()> {
     while !buf.is_empty() {
         let n = file_read_at(file, buf, offset)?;
         if n == 0 {

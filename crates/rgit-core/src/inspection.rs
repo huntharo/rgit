@@ -780,6 +780,34 @@ pub(crate) fn encode_native_index_with_sparse(
     Ok(bytes)
 }
 
+/// Object names are uniformly distributed already. Mixing them again only
+/// slows the lookups that a long walk repeats for every commit.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(word) = bytes.first_chunk::<8>() {
+            self.0 ^= u64::from_ne_bytes(*word);
+        } else {
+            for &byte in bytes {
+                self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+            }
+        }
+    }
+
+    // The kind and the length are the same for every key of a map.
+    fn write_isize(&mut self, _: isize) {}
+    fn write_usize(&mut self, _: usize) {}
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub(crate) type IdMap<V> =
+    std::collections::HashMap<ObjectId, V, std::hash::BuildHasherDefault<IdHasher>>;
+
 pub(crate) struct InspectionObjects {
     objects: Anchor,
     packed: ReadSession<ObjectDatabase>,
@@ -945,7 +973,7 @@ impl InspectionObjects {
     pub(crate) fn batch_headers(
         &mut self,
         ids: &[ObjectId],
-        headers: &mut std::collections::HashMap<ObjectId, (ObjectKind, u64)>,
+        headers: &mut IdMap<(ObjectKind, u64)>,
     ) -> Result<(), Error> {
         let db = self.packed.database();
         if ids.len() < 4096 || !db.parallel_headers() {

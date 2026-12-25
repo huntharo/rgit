@@ -1,6 +1,6 @@
 //! Revision selection and date-ordered history traversal.
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use crate::history_filter::{Filter, FilterOptions};
 use crate::inspection::{InspectionObjects, decode_tree, object_link, store_corrupt};
@@ -1009,12 +1009,12 @@ impl QueryWalk {
 
     /// Keep commits that are a target, have a parent chain inside `list`
     /// that reaches a target, or are in `ancestors` (of explicit targets).
+    /// Every parent joins a path, even when --first-parent picked the list.
     fn ancestry_path(
         &mut self,
         list: Vec<ListedCommit>,
         bottoms: &HashSet<ObjectId>,
         ancestors: &HashSet<ObjectId>,
-        first_parent: bool,
     ) -> Result<Vec<ListedCommit>, Error> {
         let members: HashSet<ObjectId> = list.iter().map(|entry| entry.id).collect();
         let mut kept = HashMap::<ObjectId, bool>::new();
@@ -1024,7 +1024,7 @@ impl QueryWalk {
                 if kept.contains_key(&id) {
                     continue;
                 }
-                let mut parents = self.parents_of(id, first_parent)?;
+                let mut parents = self.parents_of(id, false)?;
                 if expanded {
                     let value = bottoms.contains(&id)
                         || parents.any(|parent| {
@@ -1806,7 +1806,7 @@ impl Repository {
         let refs = if revisions.iter().all(|r| *r == b"HEAD".as_slice()) {
             self.inner.head_view()?
         } else {
-            self.inner.open_ref_view()?
+            self.inner.lookup_view()?
         };
         let resolve_id = |raw: &[u8]| -> Result<Option<ObjectId>, Error> {
             let name = if raw.is_empty() {
@@ -2346,6 +2346,7 @@ impl Repository {
             }
         }
         let explicit_exclusions = exclusions.clone();
+        let ranged = !exclusions.is_empty();
         let excluded = walk.reachable_set(exclusions, options.exclude_first_parent_only)?;
         let equivalent = if options.cherry != PatchEquivalence::Ignore
             && tips.iter().any(|tip| tip.side == Side::Left)
@@ -2366,9 +2367,10 @@ impl Repository {
             first_parent: options.first_parent,
             ..RevListOptions::default()
         };
-        let simplify = options.rewrite_merges() || !options.paths.is_empty();
+        let simplify = options.simplify_by_decoration || !options.paths.is_empty();
         let reordered = options.maximal_only
             || simplify
+            || options.rewrite_merges()
             || options.order != Order::Default
             || options.ancestry_path;
         let candidates = if reordered || options.objects {
@@ -2382,12 +2384,12 @@ impl Repository {
                 candidates.retain(|entry| !nonmaximal.contains(&entry.id));
             }
             if options.ancestry_path {
-                candidates = walk.ancestry_path(
-                    candidates,
-                    &bottoms,
-                    &target_ancestors,
-                    options.first_parent,
-                )?;
+                // `--since` ends the walk, so no path leads through what it
+                // leaves out.
+                if let Some((filter, _)) = &filter {
+                    candidates.retain(|entry| !filter.too_old(entry.time));
+                }
+                candidates = walk.ancestry_path(candidates, &bottoms, &target_ancestors)?;
             }
             candidates
         } else {
@@ -2407,7 +2409,7 @@ impl Repository {
                 }
             }
             if options.objects_edge_aggressive {
-                for id in explicit_exclusions {
+                for &id in &explicit_exclusions {
                     if shown.insert(id) {
                         edges.push(id);
                     }
@@ -2431,17 +2433,29 @@ impl Repository {
             let mut ordered = if options.order == Order::Default && !options.rewrite_merges() {
                 candidates
             } else {
-                walk.sort_order(candidates, options.order, options.first_parent)?
+                let first_parent = options.orders_first_parents(walk.graph.len() > 0);
+                walk.sort_order(candidates, options.order, first_parent)?
             };
             if simplify {
                 let roots = tips.iter().map(|tip| tip.id);
                 let excluded_set = excluded.to_hash_set(&walk.graph);
+                let named = explicit_exclusions.iter().copied().collect();
+                let on_path: Option<HashSet<_>> = options
+                    .ancestry_path
+                    .then(|| ordered.iter().map(|entry| entry.id).collect());
+                let range = history_simplify::Range {
+                    excluded: &|id| {
+                        excluded_set.contains(&id)
+                            || on_path.as_ref().is_some_and(|kept| !kept.contains(&id))
+                    },
+                    bottoms: &named,
+                };
                 let decisions = history_simplify::simplify(
                     self,
                     options,
                     &options.paths,
                     roots.clone(),
-                    &excluded_set,
+                    &range,
                     |id| {
                         if let Some(pos) = walk.graph.position(id.oid()) {
                             walk.visit_row(pos)?;
@@ -2462,15 +2476,59 @@ impl Repository {
                     },
                     options.include_parents,
                 )?;
-                let shown = history_simplify::selected(roots, &decisions);
+                let shown = history_simplify::selected(roots.clone(), &decisions);
+                if options.order == Order::Default
+                    && !options.rewrite_merges()
+                    && !options.include_parents
+                    && !options.boundary
+                    && !options.ancestry_path
+                    && !ranged
+                {
+                    // Nothing limits this walk, so Git reaches each commit
+                    // through the parents that simplification kept.
+                    let mut waiting: HashMap<_, _> = std::mem::take(&mut ordered)
+                        .into_iter()
+                        .map(|entry| (entry.id, entry))
+                        .collect();
+                    let mut queue = BTreeMap::new();
+                    let mut next: Vec<_> = roots.collect();
+                    loop {
+                        // Newest first, then in the order they were reached.
+                        for id in next.drain(..) {
+                            if let Some(entry) = waiting.remove(&id) {
+                                queue.insert((Reverse(entry.time), Reverse(waiting.len())), entry);
+                            }
+                        }
+                        let Some((_, entry)) = queue.pop_first() else {
+                            break;
+                        };
+                        if let Some(step) = decisions.get(&entry.id) {
+                            next.extend(&step.parents);
+                        }
+                        ordered.push(entry);
+                    }
+                }
                 ordered.retain(|entry| shown.contains(&entry.id));
                 if options.include_parents || options.boundary {
-                    parents.extend(
-                        decisions
-                            .into_iter()
-                            .filter(|(_, step)| step.show)
-                            .map(|(id, step)| (id, step.parents)),
-                    );
+                    for (&id, step) in decisions.iter().filter(|(_, step)| step.show) {
+                        let mut kept = step.parents.clone();
+                        if options.first_parent && options.include_parents && !options.boundary {
+                            // The other parents of a merge stay, even if only
+                            // another tip reaches them.
+                            for mut parent in walk.parents_of(id, false)?.skip(1) {
+                                while let Some(step) = decisions.get(&parent)
+                                    && !step.show
+                                    && let [next] = step.parents[..]
+                                {
+                                    parent = next;
+                                }
+                                if !kept.contains(&parent) {
+                                    kept.push(parent);
+                                }
+                            }
+                        }
+                        parents.insert(id, kept);
+                    }
                 }
             }
             walk.finish(ordered, selection, filter, &equivalent)?

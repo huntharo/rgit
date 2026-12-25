@@ -12,7 +12,7 @@ use rgit_core::{
     date_format::Date,
     log_show::{
         Abbreviations, Commit, CommitDiff, Decorate, DecorationKind, Encoding, FileStat,
-        HistoryEntry, Person, ShowObject, split_message,
+        HistoryEntry, Person, ShowObject, split_message, subject_lines, trim_line,
     },
     mailmap::Mailmap,
     plumbing::ObjectReader,
@@ -697,22 +697,23 @@ fn metadata(
                     }
                 }
             }
-            let message = if matches!(other, Layout::Short) {
-                subject.as_slice()
-            } else {
-                commit.message.trim_ascii_end()
-            };
-            let mut lines = message
-                .split(|&byte| byte == b'\n')
-                .skip_while(|line| line.trim_ascii().is_empty())
-                .peekable();
-            if lines.peek().is_some() {
-                out.write_all(b"\n")?;
-                for line in lines {
-                    out.write_all(b"    ")?;
-                    write_message_line(out, line, format.tab_width)?;
+            let mut separate = true;
+            let mut write_line = |line: &[u8]| -> Result<()> {
+                if std::mem::take(&mut separate) {
                     out.write_all(b"\n")?;
                 }
+                out.write_all(b"    ")?;
+                write_message_line(out, line, format.tab_width)?;
+                Ok(out.write_all(b"\n")?)
+            };
+            if matches!(other, Layout::Short) {
+                subject_lines(commit.message).try_for_each(write_line)?;
+            } else {
+                trim_line(commit.message)
+                    .split(|&byte| byte == b'\n')
+                    .map(trim_line)
+                    .skip_while(|line| line.is_empty())
+                    .try_for_each(&mut write_line)?;
             }
         }
     }
@@ -728,7 +729,7 @@ fn write_message_line(out: &mut impl Write, line: &[u8], width: usize) -> Result
     while let Some(part) = parts.next() {
         out.write_all(part)?;
         if parts.peek().is_some() {
-            let columns = std::str::from_utf8(part).map_or(part.len(), |s| s.chars().count());
+            let columns = rgit_core::ref_format::display_width(part);
             write!(out, "{:spaces$}", "", spaces = width - columns % width)?;
         }
     }
@@ -823,7 +824,9 @@ fn template(
                 1
             }
             [b'f', ..] => {
-                out.write_all(&sanitized_subject(subject))?;
+                // Only the first line, even when the subject wraps.
+                let line = subject_lines(commit.message).next();
+                out.write_all(&sanitized_subject(line.unwrap_or_default()))?;
                 1
             }
             [b'b', ..] => {
@@ -928,7 +931,7 @@ fn body(mut message: &[u8]) -> &[u8] {
             .iter()
             .position(|&byte| byte == b'\n')
             .unwrap_or(message.len());
-        let blank = message[..end].trim_ascii().is_empty();
+        let blank = trim_line(&message[..end]).is_empty();
         if blank && in_subject {
             break;
         }
@@ -936,7 +939,7 @@ fn body(mut message: &[u8]) -> &[u8] {
         message = message.get(end + 1..).unwrap_or_default();
     }
     while let Some(end) = message.iter().position(|&byte| byte == b'\n') {
-        if !message[..end].trim_ascii().is_empty() {
+        if !trim_line(&message[..end]).is_empty() {
             break;
         }
         message = &message[end + 1..];

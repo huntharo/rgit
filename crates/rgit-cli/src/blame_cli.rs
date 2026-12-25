@@ -16,14 +16,13 @@ use rgit_core::{
     blame::{Blame, BlameOptions, Contents, DEFAULT_COPY_SCORE, DEFAULT_MOVE_SCORE, Line, Origin},
     date_format::Date,
     diff_options::DiffAlgorithm,
-    log_show::{Commit, Person},
+    log_show::{Commit, Person, trim_line},
     mailmap::Mailmap,
+    ref_format::display_width,
     store::config_stack::{self, Setting},
 };
 
-use crate::{
-    Result, investigation::paths, native_path, os_bytes, pretty::subject, write_entry_path,
-};
+use crate::{Result, investigation::paths, native_path, os_bytes, write_entry_path};
 
 #[derive(Args)]
 pub struct BlameArgs {
@@ -95,33 +94,48 @@ pub struct BlameArgs {
     path: Option<OsString>,
 }
 
+/// `first,last` in either order, `first,+count` or `first,-count`. An
+/// omitted end is open.
 fn line_range(spec: &str) -> std::result::Result<RangeInclusive<usize>, &'static str> {
-    let (first, last) = spec
-        .split_once(',')
-        .ok_or("use a numeric start,end range")?;
-    let first: usize = first.parse().map_err(|_| "invalid start line")?;
+    let (first, last) = spec.split_once(',').unwrap_or((spec, ""));
+    let start: usize = match first {
+        "" => 1,
+        first => first.parse().map_err(|_| "invalid start line")?,
+    };
     let (first, last) = match last.as_bytes().first() {
-        Some(b'+' | b'-') => {
+        None if spec.is_empty() => return Err("use a numeric start,end range"),
+        None => (start, usize::MAX),
+        Some(b'+' | b'-') if first.is_empty() => return Err("invalid start line"),
+        Some(sign @ (b'+' | b'-')) => {
             let distance = last[1..]
                 .parse::<usize>()
                 .ok()
                 .and_then(|n| n.checked_sub(1))
                 .ok_or("invalid line count")?;
-            if last.starts_with('+') {
-                (
-                    first,
-                    first.checked_add(distance).ok_or("line range overflow")?,
-                )
+            if *sign == b'+' {
+                (start, start.saturating_add(distance))
             } else {
-                (first.saturating_sub(distance).max(1), first)
+                (start.saturating_sub(distance).max(1), start)
             }
         }
-        _ => (first, last.parse().map_err(|_| "invalid end line")?),
+        Some(_) => {
+            let last: usize = last.parse().map_err(|_| "invalid end line")?;
+            (start.min(last), start.max(last))
+        }
     };
-    if first == 0 || first > last {
-        return Err("line ranges start at 1 and end at or after the start");
+    if first == 0 {
+        return Err("line ranges start at 1");
     }
     Ok(first..=last)
+}
+
+/// The first line of a message that is not blank, as written, or the commit
+/// ID when there is none.
+fn summary(message: &[u8], id: rgit_core::ObjectId) -> std::borrow::Cow<'_, [u8]> {
+    message
+        .split(|&byte| byte == b'\n')
+        .find(|line| !trim_line(line).is_empty())
+        .map_or_else(|| format!("({id})").into_bytes().into(), Into::into)
 }
 
 fn score(value: &str, default: usize) -> Result<usize> {
@@ -370,8 +384,14 @@ fn porcelain(
     layout: Layout,
 ) -> Result<()> {
     let mut seen = HashSet::new();
-    // The file name last reported for each commit.
-    let mut named: std::collections::HashMap<_, &[u8]> = std::collections::HashMap::new();
+    // A commit that supplied lines from several files names one on each group.
+    let mut first_path = std::collections::HashMap::new();
+    let mut several = HashSet::new();
+    for origin in &blame.origins {
+        if *first_path.entry(origin.id).or_insert(&origin.path) != &origin.path {
+            several.insert(origin.id);
+        }
+    }
     // Line porcelain repeats the same metadata for each origin. Refer
     // back to the first rendered bytes, including its exact path identity.
     let mut metadata: Vec<Option<std::ops::Range<usize>>> = if layout == Layout::Lines {
@@ -407,16 +427,14 @@ fn porcelain(
         } else {
             let start = out.len();
             let first = layout == Layout::Lines || seen.insert(origin.id);
-            let renamed = layout != Layout::Lines
-                && starts
-                && named.insert(origin.id, &origin.path) != Some(&origin.path);
+            let ambiguous = starts && several.contains(&origin.id);
             if first {
                 if let Some(data) = &origin.commit {
                     let commit = Commit::parse(data, origin.id.kind())?;
                     person(out, "author", &mailmap.map_person(&commit.author))?;
                     person(out, "committer", &mailmap.map_person(&commit.committer))?;
                     out.write_all(b"summary ")?;
-                    out.write_all(&subject(commit.message))?;
+                    out.write_all(&summary(commit.message, origin.id))?;
                     out.write_all(b"\n")?;
                 } else {
                     let (name, email) = uncommitted(origin);
@@ -437,7 +455,7 @@ fn porcelain(
                     out.write_all(b"boundary\n")?;
                 }
             }
-            if layout == Layout::Incremental || first || renamed {
+            if layout == Layout::Incremental || first || ambiguous {
                 if let Some((parent, path)) = &origin.previous {
                     write!(out, "previous {parent} ")?;
                     write_entry_path(out, path, false, false)?;
@@ -605,7 +623,7 @@ fn human(
     let lines = &blame.lines;
     let author_width = lines
         .iter()
-        .map(|line| identities[line.origin].0.chars().count())
+        .map(|line| display_width(identities[line.origin].0.as_bytes()))
         .max()
         .unwrap_or(0);
     let final_width = lines
@@ -661,7 +679,7 @@ fn human(
                 write!(out, "{:>original_width$} ", line.original)?;
             }
             if !args.suppress_author {
-                let pad = author_width - author.chars().count();
+                let pad = author_width - display_width(author.as_bytes());
                 write!(out, "({author}{:pad$} {} ", "", date_column(date, display))?;
             }
             write!(out, "{:>final_width$}) ", line.final_number)?;

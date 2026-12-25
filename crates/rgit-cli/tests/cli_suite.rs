@@ -196,6 +196,8 @@ mod w42_plumbing_commands;
 mod w42_storage_maintenance;
 mod w43_plumbing_porcelain_parity;
 mod w50_read_hotspot_audit;
+mod w52_read_hotspot_mbt;
+mod w52_read_parity;
 mod w53_fsck_and_ref_in_want;
 mod w53_maintenance_push_parity;
 mod w54_http_backend_fetch_pack;

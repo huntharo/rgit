@@ -79,13 +79,28 @@ pub(crate) fn align_text<T: Eq + Hash>(
             .collect::<Vec<_>>()
     });
     drop(intern);
+    let mut counts = vec![[0; 2]; next as usize];
+    align_ids(&old, &new, &mut counts, kind, preferred, text)
+}
+
+/// [`align_text`] for lines that already have small integer keys. `counts`
+/// is a zeroed table with a slot for every key. It is zeroed again on
+/// return, so aligning many versions of one file reuses a single table.
+pub(crate) fn align_ids(
+    old: &[u32],
+    new: &[u32],
+    counts: &mut [[u32; 2]],
+    kind: DiffAlgorithm,
+    preferred: &[bool],
+    text: Option<[&[&[u8]]; 2]>,
+) -> Vec<DiffOp> {
     let mut changed = Changed::new(old.len(), new.len());
     match kind {
         DiffAlgorithm::Myers | DiffAlgorithm::Minimal => {
             search(
-                &old,
-                &new,
-                Some(next as usize),
+                old,
+                new,
+                Some(counts),
                 (kind == DiffAlgorithm::Minimal).then_some(MINIMAL_STEPS),
                 &mut changed.old,
                 &mut changed.new,
@@ -97,12 +112,13 @@ pub(crate) fn align_text<T: Eq + Hash>(
             align_range(
                 Lines {
                     preferred,
-                    old: &old,
-                    new: &new,
+                    old,
+                    new,
                     a: 0,
                     b: 0,
                 },
                 kind,
+                [false; 2],
                 0,
                 &mut scan_budget,
                 &mut ops,
@@ -115,7 +131,7 @@ pub(crate) fn align_text<T: Eq + Hash>(
             }
         }
     }
-    changed.into_ops(&old, &new, text)
+    changed.into_ops(old, new, text)
 }
 
 /// Number of whole trailing lines Git ignores before a zero-context diff.
@@ -245,13 +261,13 @@ fn root_bound(mut n: usize) -> usize {
 }
 
 /// Mark the changed lines of `old` and `new` the way Git's default
-/// algorithm does. `distinct` is one more than the largest key when the
+/// algorithm does. `counts` is a zeroed table covering every key when the
 /// keys are dense. `minimal` asks for a shortest edit script and holds
 /// the number of steps to spend on it. Returns the number of search steps.
 fn search(
     old: &[u32],
     new: &[u32],
-    distinct: Option<usize>,
+    counts: Option<&mut [[u32; 2]]>,
     minimal: Option<usize>,
     old_changed: &mut [bool],
     new_changed: &mut [bool],
@@ -273,7 +289,7 @@ fn search(
         return 0;
     }
     // Occurrences count the whole file, including the common ends.
-    let (in_new, in_old) = occurrences(old, new, prefix..old_end, prefix..new_end, distinct);
+    let (in_new, in_old) = occurrences(old, new, prefix..old_end, prefix..new_end, counts);
     let frequent = minimal.is_none();
     let old_kept = candidates(&in_new, old.len(), frequent);
     let new_kept = candidates(&in_old, new.len(), frequent);
@@ -354,26 +370,25 @@ fn occurrences(
     new: &[u32],
     old_mid: std::ops::Range<usize>,
     new_mid: std::ops::Range<usize>,
-    distinct: Option<usize>,
+    counts: Option<&mut [[u32; 2]]>,
 ) -> (Vec<u32>, Vec<u32>) {
-    if let Some(distinct) = distinct {
-        let mut counts = vec![[0u32; 2]; distinct];
+    if let Some(counts) = counts {
         for &id in old {
             counts[id as usize][0] += 1;
         }
         for &id in new {
             counts[id as usize][1] += 1;
         }
-        (
-            old[old_mid]
-                .iter()
-                .map(|&id| counts[id as usize][1])
-                .collect(),
-            new[new_mid]
-                .iter()
-                .map(|&id| counts[id as usize][0])
-                .collect(),
-        )
+        let of = |ids: &[u32], side: usize| {
+            ids.iter()
+                .map(|&id| counts[id as usize][side])
+                .collect::<Vec<_>>()
+        };
+        let result = (of(&old[old_mid], 1), of(&new[new_mid], 0));
+        for &id in old.iter().chain(new) {
+            counts[id as usize] = [0; 2];
+        }
+        result
     } else {
         let mut counts: HashMap<u32, [u32; 2]> = HashMap::new();
         for &id in old {
@@ -949,6 +964,7 @@ impl Lines<'_> {
 fn align_range(
     lines: Lines<'_>,
     kind: DiffAlgorithm,
+    [trim_head, trim_tail]: [bool; 2],
     depth: usize,
     budget: &mut usize,
     ops: &mut Vec<DiffOp>,
@@ -963,24 +979,28 @@ fn align_range(
         return;
     }
     *budget -= work;
-    let equal = |pair: (&u32, &u32)| pair.0 == pair.1;
-    let prefix = lines
-        .old
-        .iter()
-        .zip(lines.new)
-        .take_while(|&(a, b)| equal((a, b)))
-        .count();
-    if prefix != 0 {
-        ops.push(lines.equal(prefix));
-    }
-    let lines = lines.tail(prefix, prefix);
+    // Beside patience anchors, common lines join the anchor. Elsewhere they
+    // count towards what is unique or rare. A line that could join either
+    // anchor joins the later one.
     let suffix = lines
         .old
         .iter()
         .rev()
         .zip(lines.new.iter().rev())
-        .take_while(|&(a, b)| equal((a, b)))
+        .take_while(|(a, b)| trim_tail && a == b)
         .count();
+    let shorter = lines.old.len().min(lines.new.len()) - suffix;
+    let prefix = lines
+        .old
+        .iter()
+        .zip(lines.new)
+        .take(shorter)
+        .take_while(|(a, b)| trim_head && a == b)
+        .count();
+    if prefix != 0 {
+        ops.push(lines.equal(prefix));
+    }
+    let lines = lines.tail(prefix, prefix);
     let center = lines.sub(0, 0, lines.old.len() - suffix, lines.new.len() - suffix);
     if center.old.is_empty() || center.new.is_empty() {
         ops.extend(center.replacement());
@@ -993,13 +1013,16 @@ fn align_range(
         if anchors.is_empty() {
             myers(center, ops);
         } else {
+            let patience = kind == DiffAlgorithm::Patience;
             let (mut a, mut b) = (0, 0);
             for (x, y, length) in anchors {
-                align_range(center.sub(a, b, x, y), kind, depth + 1, budget, ops);
+                let beside = [patience, patience];
+                align_range(center.sub(a, b, x, y), kind, beside, depth + 1, budget, ops);
                 ops.push(center.tail(x, y).equal(length));
                 (a, b) = (x + length, y + length);
             }
-            align_range(center.tail(a, b), kind, depth + 1, budget, ops);
+            let beside = [patience, false];
+            align_range(center.tail(a, b), kind, beside, depth + 1, budget, ops);
         }
     }
     if suffix != 0 {
@@ -1146,11 +1169,20 @@ fn histogram(lines: Lines<'_>, budget: &mut usize) -> Option<(usize, usize, usiz
         }
     }
     let (mut best, mut rarity, mut length) = (None, HISTOGRAM_OCCURRENCES, 0);
-    for (b, id) in lines.new.iter().enumerate() {
-        let Some((count, indices)) = positions.get(id).filter(|(count, _)| *count <= rarity) else {
+    // Neither side is searched again inside a region that already matched.
+    let mut next = 0;
+    while next < lines.new.len() {
+        let b = next;
+        next += 1;
+        let found = positions.get(&lines.new[b]);
+        let Some((count, indices)) = found.filter(|(count, _)| *count <= rarity) else {
             continue;
         };
+        let mut matched = 0;
         for &a in indices {
+            if a < matched {
+                continue;
+            }
             *budget = budget.checked_sub(1)?;
             let mut start = 0;
             let mut end = 1;
@@ -1167,6 +1199,8 @@ fn histogram(lines: Lines<'_>, budget: &mut usize) -> Option<(usize, usize, usiz
                 rare = rare.min(positions[&lines.old[a + end]].0);
                 end += 1;
             }
+            matched = a + end;
+            next = next.max(b + end);
             if rare < rarity || start + end > length {
                 length = start + end;
                 rarity = rare;
@@ -1566,6 +1600,7 @@ mod tests {
                         b: 0,
                     },
                     policy,
+                    [false; 2],
                     0,
                     &mut remaining,
                     &mut ops,
@@ -1597,7 +1632,7 @@ mod tests {
             let work = search(
                 &old,
                 &new,
-                Some(3),
+                Some(&mut [[0; 2]; 3]),
                 None,
                 &mut changed.old,
                 &mut changed.new,

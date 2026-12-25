@@ -126,16 +126,14 @@ fn blame_reflog_shortlog_and_revision_diff_match_c_git() -> Result {
             ] {
                 compare(root, args)?;
             }
-            let invalid = invoke(root, &["blame", "-L", "1,999", "HEAD", "renamed"], 128)?;
+            // A range may end past the file, but not start there.
+            compare(root, &["blame", "-L", "1,999", "HEAD", "renamed"])?;
+            let invalid = invoke(root, &["blame", "-L", "999", "HEAD", "renamed"], 128)?;
             assert!(invalid.stdout.is_empty());
             let missing = invoke(root, &["blame", "HEAD", "misspelled"], 128)?;
             assert!(missing.stdout.is_empty());
             fs::write(root.join("renamed"), b"\0binary")?;
-            assert!(
-                invoke(root, &["blame", "--", "renamed"], 128)?
-                    .stdout
-                    .is_empty()
-            );
+            compare(root, &["blame", "-s", "-l", "--", "renamed"])?;
             fs::write(root.join("renamed"), b"worktree\n")?;
             fs::write(root.join("dir/a"), b"staged a\n")?;
             git(root, &["add", "dir/a"])?;

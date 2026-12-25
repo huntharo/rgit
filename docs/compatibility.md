@@ -109,8 +109,11 @@ matching any named commit. These filters peel tags and skip refs that do not
 resolve to commits. `--points-at` matches a ref or any tag it peels through.
 `--sort` keys are atoms, optionally `-` for descending and `version:` or `v:`
 for numeric-aware comparison; the last key is primary and refname breaks
-ties. Dates, sizes and parent counts sort numerically. `--ignore-case` (`-i`
-for `branch` and `tag`) folds ASCII case for patterns and sorting. Use
+ties. Digits after a leading zero compare as a fraction, so `v1.009` sorts
+before `v1.09` and `v1.9`. Dates, sizes and parent counts sort numerically.
+`--ignore-case` (`-i` for `branch` and `tag`) folds ASCII case for sorting and
+for patterns that match a whole name. A pattern that names a directory of
+refs keeps its case. Use
 `%(ahead-behind:<base>)` for the two commit counts and `%(worktreepath)`
 for a checked-out branch. `%(describe)` supports `:tags[=<bool>]`,
 `:abbrev=<n>`, `:match=<pattern>`, and `:exclude=<pattern>` with tag/walk
@@ -141,6 +144,11 @@ loose references reports each of them with the value the newer
 `packed-refs` holds. It never falls back to the older packed value that the
 pruned loose file had replaced (PWR-917). A reference that the newer file
 lacks was deleted, and the listing leaves it out.
+
+A listing limited to literal prefixes reads only those references. A
+`packed-refs` file that declares name order is searched in place, so damage
+in lines outside the prefixes goes unreported. Resolving a revision by name
+searches such a file the same way. `fsck` reads every line.
 
 ## Checkout, branch and revision aliases
 
@@ -567,8 +575,11 @@ phrases (`now`, `today`, `yesterday`, `last week|month|year`,
 
 Both walkers accept `--first-parent`, `--merges`, `--no-merges`, `--skip`,
 `--reverse`, and the ref selectors `--all`, `--branches`, `--tags`, and
-`--remotes`. Pagination applies after filtering and before reversing. Older
-commits at a `--since` boundary stop traversal on that parent line.
+`--remotes`. Pagination applies after commit filters and before reversing.
+`-S`, `-G`, `--follow` and `--diff-filter` test the commits that remain, so
+`--skip=<n>` can pass over commits they would not show. Older commits at a
+`--since` boundary stop traversal on that parent line, and `--ancestry-path`
+finds no path through them.
 
 `log -S <string>` counts nonoverlapping literal byte matches in changed blobs.
 With `-i`, it folds ASCII case before comparing.
@@ -579,8 +590,10 @@ each distinct candidate blob is counted once per walk. `log --follow -- <path>`
 tracks one literal file starting at one commit. When an addition has no
 rename match, the walker checks the parent tree for copy sources, including
 unchanged files. The scan counts against the history tree budget.
-With merges and ambiguous matches, the followed lineage or similarity
-score can differ from C Git. Explicit `--decorate[=short|full|no]` displays
+Across merges each commit is compared at the path that a listed child passed
+to it, and otherwise at the path followed most recently, as in C Git.
+Similar candidates can still pair differently (see
+[known read differences](#known-read-differences-pwr-988)). Explicit `--decorate[=short|full|no]` displays
 branch, remote-tracking, tag, stash and HEAD labels. Colored headers and
 `%C(auto)%d` use the corresponding `color.decorate` slots even for short
 names. Ordinary log and show patches abbreviate index IDs with the repository
@@ -604,7 +617,7 @@ signature contract.
 
 | Invocation | Contract |
 | --- | --- |
-| `blame [--reverse] [-L <first>,<last>] [-p\|--porcelain\|--line-porcelain\|--incremental] [-s] [-w] [-M[<num>]] [-C[<num>]]... [--ignore-rev <rev>]... [--ignore-revs-file <file>]... [--contents <file>] [-b] [--root] [-e] [-f] [-n] [-l] [-t] [-c] [--abbrev=<n>] [--date=<format>] [<revision>] [--] <path>` | Attribute regular text lines to reachable commits across all parents. With no revision, attribute tracked worktree changes to a synthetic uncommitted revision. `--contents` replaces the final contents with a file or standard input. Bounds are positive, inclusive line numbers. Refuse missing files, NUL-containing content, symlinks and external text conversion. |
+| `blame [--reverse] [-L <first>,<last>] [-p\|--porcelain\|--line-porcelain\|--incremental] [-s] [-w] [-M[<num>]] [-C[<num>]]... [--ignore-rev <rev>]... [--ignore-revs-file <file>]... [--contents <file>] [-b] [--root] [-e] [-f] [-n] [-l] [-t] [-c] [--abbrev=<n>] [--date=<format>] [<revision>] [--] <path>` | Attribute regular text lines to reachable commits across all parents. With no revision, attribute tracked worktree changes to a synthetic uncommitted revision. `--contents` replaces the final contents with a file or standard input. Bounds are positive, inclusive line numbers. An end past the last line stops there. Files with NUL bytes are blamed like any other. Refuse missing files, symlinks and external text conversion. |
 | `bisect start [--no-checkout] [--first-parent] [--term-old=<old>] [--term-new=<new>] [<new-rev> [<old-rev>...]] [-- <pathspec>...]`, `bisect <term>\|skip [<revision>]`, `bisect terms`, `bisect run <command> [<args>...]`, `bisect reset [<commit>]`, `bisect log`, `bisect replay <file>` | Maintain a session with files or reftable refs under SHA-1 or SHA-256. The terms file has the new term on its first line and the old term on its second. `--term-good` and `--term-bad` are aliases for the old and new options. Start options are logged in the order given. `--no-checkout` records each candidate in `BISECT_HEAD` (a reftable pseudo-ref under reftable) and leaves HEAD, the index and the worktree alone; marks without a revision then name `BISECT_HEAD`. `--first-parent` (`BISECT_FIRST_PARENT`) follows only first parents. Pathspecs are stored shell-quoted in `BISECT_NAMES` and must be given from the top of the worktree. Checkout sessions refuse dirty worktrees and indexes; every session refuses concurrent locks. See [bisect modes and replay](#bisect-modes-and-replay-pwr-553). |
 | `reflog [show] [-n <count>] [--oneline] [--format=<format>] [<ref>]` and `log -g` / `log --walk-reflogs` | Walk one reflog newest first, defaulting to HEAD. Accept an ordinal starting selector and render `%gd`, `%gD`, `%gs`, `%gn` and `%ge` alongside commit fields. Graph selection, multiple refs and path filtering are outside this walk. |
 | `reflog delete [--dry-run] [--verbose] [--rewrite] [--updateref] <ref>@{<ordinal>}...` | Select by newest-first ordinal, independent of age. Uses the expiry publication protocol. Selectors apply sequentially. After an interruption check the retained log before repeating a selector because ordinals shift. |
@@ -623,16 +636,19 @@ each line. A single A implies B is HEAD. The starting revision must be an
 ancestor of B. This mode requires committed contents.
 
 Blame aligns raw byte lines with the alignment that text patches use
-(PWR-917), with deterministic ordering of merge parents. Matching 1024-byte
+(PWR-917). The first parent that has the file unchanged takes every line.
+Otherwise parents explain lines in order, by line diff, then by moves within
+the file (`-M`), then by copies (`-C`). Matching 1024-byte
 tail blocks are left out of the comparison. Repeated lines beside a change go
 to the same commit as in C Git, by default and with `--minimal`. Attribution
 can still differ with the patience and histogram algorithms. Blame always
 applies the indent heuristic, also with `diff.indentHeuristic=false`.
-`-w` compares lines with all whitespace removed. `-M` moves the unexplained
-lines of a commit onto identical blocks anywhere in the parent's version
-when a block has at least the given number of alphanumeric bytes (default
-20). `-C` also searches the parent versions of files changed by the commit
-(default 40). Given twice, it searches every parent file when the commit
+`-w` compares lines with all whitespace removed. `-M` compares each run of
+unexplained lines with the parent's whole version. The matching block with
+the most alphanumeric bytes moves there if it has at least the given number
+(default 20), the last one on a tie, and the lines around it are compared
+again. Runs that reached a version separately stay separate. `-C` also searches the parent versions of files changed by the commit,
+including by mode alone (default 40), and takes the best block of any file. Given twice, it searches every parent file when the commit
 creates the blamed file. Given three times, it always searches every parent
 file. Copy detection does not apply to the uncommitted revision.
 Ignored revisions come from `blame.ignoreRevsFile`, `--ignore-revs-file` and
@@ -1089,8 +1105,9 @@ Read-only commands decode the index into one contiguous byte image with
 fixed-size row offsets ([ADR-0009](decisions/0009-slab-index-reader.md)).
 That reader accepts exactly what the owned reader accepts. For indexes of
 4 MiB or more it verifies the checksum alongside row decoding while status
-and diff resolve their comparison trees. Analysis begins only after both
-checks succeed. Index-to-worktree diff borrows paths
+and diff resolve their comparison trees. Status analysis begins only after
+both checks succeed. Diff compares beside the checksum and returns nothing
+until it matches. Index-to-worktree diff borrows paths
 from the slab and keeps owned rows for changed paths, conflict stages and
 explicit copy searches. Large unrestricted worktree diffs use up to 12
 workers for no-follow stat checks and content verification. APFS directory
@@ -2433,6 +2450,9 @@ For path-limited `log` and `rev-list`, `--full-history` walks all merge
 parents. `--simplify-merges` rewrites parents through unchanged commits,
 then removes redundant ancestry. `--simplify-by-decoration` also preserves
 commits named by HEAD, branches, tags, remote-tracking refs or the stash.
+The commits keep the order of the unsimplified history. A rewritten parent
+outside the range stays a parent, and `--first-parent` leaves the other
+parents of a merge unchanged.
 Separate paths from revisions with `--`. Merge simplification with line
 history or rename following is unsupported.
 
@@ -2780,6 +2800,10 @@ reported, and the commits are counted from the object store instead. The
 checks accept exactly the graphs the ordinary reader accepts. Smaller graphs
 are verified before the walk.
 
+Blame walks a graph of that size beside its verification too. It also checks
+the Bloom layout of the requested path before the first row. Damage outranks
+any result or error of the walk and is reported.
+
 Shallow boundaries and grafts disable commit-graph acceleration for
 ancestry queries, including `merge-base --is-ancestor` and `--independent`.
 The full walk uses the effective parents described below. A plain
@@ -2963,7 +2987,7 @@ through anchored file handles. If all packs in a large standalone MIDX
 have physical indexes, these reads can use the latter directly. They
 check the selected pack trailer, record CRC and reconstructed object ID.
 Whole-index checksum, ordering, and reverse-map validation remain part of
-inventory and verification. Long blame walks can retain up to 80 MiB
+inventory and verification. Long blame walks can retain up to 128 MiB
 of hot positional index tables per catalog after repeated page misses.
 Ref listings that request only names and direct IDs do not load objects.
 Type-only formatting can follow packed delta headers without reading
@@ -3961,18 +3985,22 @@ basename, is strictly better. Equal candidates pair in slot order, and equal
 scores across destinations pair in destination order. Scores rank on Git's
 60000-point scale, so two sources that print one percentage can still rank
 apart, and a source whose size alone rules out the threshold scores zero.
-rgit replays the slots only for a destination offered more than four sources
+rgit replays the slots for a destination offered more than four sources
 whose candidates rank alike or share a blob. It never replays over more than
 1024 sources, and stops once one detection has spent 2^20 chunk lookups on
 replays. Past either cap, equal candidates keep path order. With `-C`,
 modified, unchanged and exactly renamed sources hold slots too, and a replay
-reads them within the same caps. Without a tie, a source that only a copy
-could use does not displace a rename candidate as it can in C Git.
-`-C --find-copies-harder` can still credit another of several identical
-sources, or label the pair a copy where Git labels it a rename: 42 of 300
-seeded tree pairs differ from Git 2.56.1 this way.
-`status`, `merge`, `diff --no-index` and the rename step of `log --follow`
-keep path order for ties.
+reads them within the same caps. `merge` and `diff --no-index` keep path order
+for ties.
+
+Exact matches pair first, in destination order, and prefer a source with the
+same basename. Then a deleted and an added file that alone share a basename
+pair at half the usual distance from the threshold. `-B` skips this step once
+it has broken a file. `-B<n>/<m>` breaks a file of at least 400 bytes when it
+changed by `n`. The new half can then come from another file, and the old
+half becomes a source if `m` of it is gone. In CRLF text the counted side
+ignores each CR, as in C Git, so a mode change alone can count as an edit of
+an unstaged CRLF file.
 
 For patch output, `diff` refuses `diff.external` and `GIT_EXTERNAL_DIFF`
 before running any external command. Use `--no-ext-diff` to request the built-in
@@ -4016,7 +4044,9 @@ consulted, and `--attr-source` is refused. Only `diff` applies drivers:
 `format-patch` print no heading text.
 
 `--ignore-cr-at-eol` ignores one CR before LF and preserves other
-whitespace and unterminated lines.
+whitespace and unterminated lines. `--ignore-blank-lines` drops a change of
+blank lines unless it lies within the context of a change that stays. The
+whitespace options and `--check` treat space, tab, CR and LF as whitespace.
 
 `diff` selects line alignment with `--diff-algorithm` (`myers`,
 `minimal`, `patience`, or `histogram`), the aliases `--minimal`,
@@ -4038,6 +4068,31 @@ follows symlink entries. Files larger than 64 MiB and special files are
 refused. Empty directories have no diff entries. Unix path and content bytes
 are preserved. Inside a repository, blob IDs and rename candidates use its
 object format. Outside a repository they use SHA-1.
+
+### Known read differences (PWR-988)
+
+Seeded comparisons with Git 2.56.0 and 2.56.1 leave these differences:
+
+- `--histogram` can align files that repeat many lines differently. This
+  affects about 0.6% of adversarial file pairs, and none in the tests whose
+  lines are mostly distinct.
+- C Git's similarity hash can collide, and rgit's does not. Scores then differ
+  slightly, most visibly for long runs of one byte, and can change which of
+  several near-equal files pair. This affected 3 of 1,200 random trees with
+  `-M` and 17 of 1,200 with `-B`.
+- `rev-list A..B -- <path>`, also with `--full-history`, `--boundary` or
+  `--ancestry-path`, can list or omit a merge, or keep a parent, that C Git
+  treats otherwise. This needs a merge in the range with an excluded parent
+  other than `A`, or commits dated before their parents. It affected up to
+  3 of 100 random ranges over small, merge-heavy histories.
+- `log --graph` can draw other lanes for octopus merges beside ranges and for
+  `--first-parent` with several tips, where C Git leaves some lanes
+  unconnected.
+- `--first-parent --full-history -- <path>` can omit a merge.
+- `--boundary` with `--topo-order` or `--simplify-merges` can list boundary
+  commits in another order.
+- `--first-parent --topo-order A...B C` can order commits differently. This
+  affected 1 of 2,560 random queries that combined ordering options.
 
 ### Diff and history selection (PWR-712)
 
@@ -4221,9 +4276,8 @@ permille. A directory below the limit (3% by default) is folded into its
 parent unless `cumulative` is given, and files in the root directory count
 toward the total but are never listed. `lines` and `files` follow C Git.
 The default `changes` estimate counts bytes of newline-delimited chunks that
-are not carried across, with at least one per changed path. It matches C Git
-for ordinary line edits, but can differ for lines longer than 64 bytes,
-CRLF text and binary files. Statistics replace the patch unless `-p` is
+are not carried across, with at least one per changed path. It ignores the
+whitespace options, as in C Git. Lines longer than 64 bytes count in pieces. Statistics replace the patch unless `-p` is
 also given. As for line patches, word alignment can differ on ambiguous
 reorderings.
 

@@ -1,6 +1,8 @@
 //! Keep wire-format chunks in a private snapshot. The full graph decoder
 //! remains available for maintenance and verification.
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rgit_kernel::commit_graph::{
     checked_layer_end, clamp_level, direct_parent, index_high, select_offset,
 };
@@ -14,6 +16,35 @@ fn snapshot(objects: &Anchor, path: &[u8]) -> Result<Option<crate::fsx::Snapshot
         }
         other => Ok(other?),
     }
+}
+
+/// Run `work` on consecutive ranges of `rows`, on several threads when there
+/// are many. Results are in row order.
+fn in_order<R: Send, T: Send>(
+    rows: &mut [R],
+    work: impl Fn(usize, &mut [R]) -> Result<T, Error> + Sync,
+) -> Vec<Result<T, Error>> {
+    const ROWS: usize = 32 * 1024;
+    const WORKERS: usize = 4;
+    let size = rows.len().div_ceil(WORKERS).max(ROWS);
+    if rows.len() <= size {
+        return vec![work(0, rows)];
+    }
+    let work = &work;
+    std::thread::scope(|scope| {
+        let tasks: Vec<_> = rows
+            .chunks_mut(size)
+            .enumerate()
+            .map(|(n, chunk)| scope.spawn(move || work(n * size, chunk)))
+            .collect();
+        tasks
+            .into_iter()
+            .map(|task| {
+                task.join()
+                    .unwrap_or(Err(Error::Malformed("commit-graph check failed")))
+            })
+            .collect()
+    })
 }
 
 #[derive(Default)]
@@ -34,9 +65,19 @@ struct WalkLayer {
     offsets: Option<usize>,
     wide: Range<usize>,
     octopus: std::collections::HashMap<usize, Vec<u32>>,
-    unchanged: BitSet,
+    /// Keys of the requested paths, when this layer can answer for them.
+    probe: Option<PathProbe>,
     /// `BIDX` and `BDAT`, kept so a deferred check can replay them.
     bloom: (Option<Range<usize>>, Option<Range<usize>>),
+}
+
+/// Positive paths prepared for this layer's Bloom filters. `verify_bloom`
+/// has accepted the chunks, so every row's filter range is in bounds.
+struct PathProbe {
+    index: usize,
+    filters: usize,
+    hashes: u32,
+    keys: Vec<(u32, u32)>,
 }
 
 /// Ordinary commits need at most two words on the stack.
@@ -121,6 +162,38 @@ impl WalkLayer {
         Parents::Pair([a, b], usize::from(a != NONE) + usize::from(b != NONE))
     }
 
+    /// Compare the stored generation data of `range` with what the parents'
+    /// values in `known` imply. True when saturated levels leave a tie.
+    fn check_generations(
+        &self,
+        range: std::ops::Range<usize>,
+        known: &[(u64, u64)],
+    ) -> Result<bool, Error> {
+        for i in range {
+            let mut level = 0;
+            let mut date = 0;
+            for &parent in self.parents(i).iter() {
+                let (parent_level, parent_date) = known[parent as usize];
+                level = level.max(parent_level);
+                date = date.max(parent_date);
+            }
+            let (stored_level, stored_date) = known[self.start + i];
+            if stored_level != clamp_level(level + 1, MAX_LEVEL) {
+                return Err(Error::GenerationMismatch("commit-graph generation number"));
+            }
+            if self.offsets.is_some() {
+                if corrected_date(date, self.time(i)).ok() != Some(stored_date) {
+                    return Err(Error::GenerationMismatch(
+                        "commit-graph corrected commit date",
+                    ));
+                }
+            } else if level == MAX_LEVEL {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn level(&self, row: usize) -> u64 {
         u64::from(be(&self.raw, self.record(row) + 8) >> 2)
     }
@@ -138,16 +211,30 @@ impl WalkLayer {
         let overflow = if value & EDGE != 0 {
             let at = index(value)
                 .checked_mul(8)
-                .ok_or(Error::Malformed("commit-graph GDO2 position"))?;
+                .ok_or_else(|| Error::Malformed("commit-graph GDO2 position"))?;
             wide(&self.raw[self.wide.clone()], at)?
         } else {
             0
         };
         self.time(row)
             .checked_add(select_offset(value.into(), overflow))
-            .ok_or(Error::GenerationMismatch(
-                "commit-graph corrected commit date",
-            ))
+            .ok_or_else(|| Error::GenerationMismatch("commit-graph corrected commit date"))
+    }
+
+    /// Whether every requested path misses this row's non-empty filter.
+    /// Evaluated per visited row, so a bounded walk reads few filters.
+    fn unchanged(&self, row: usize) -> bool {
+        let Some(probe) = &self.probe else {
+            return false;
+        };
+        let end = |row: usize| be(&self.raw, probe.index + 4 * row) as usize;
+        let begin = row.checked_sub(1).map_or(0, end);
+        let filter = &self.raw[probe.filters + begin..probe.filters + end(row)];
+        !filter.is_empty()
+            && probe
+                .keys
+                .iter()
+                .all(|&key| bloom_misses(filter, probe.hashes, key))
     }
 
     fn check_edges(&mut self, extra: Range<usize>) -> Result<(), Error> {
@@ -223,25 +310,29 @@ impl WalkGraph {
         Self::load_for_paths(objects, hash, &[])
     }
 
-    /// Evaluate one path while each layer is in memory. Ordinary history
-    /// walks need no per-row Bloom result.
-    pub(crate) fn load_for_path(
-        objects: &Anchor,
-        hash: HashKind,
-        path: Option<&[u8]>,
-    ) -> Result<Option<Self>, Error> {
-        Self::load_for_paths(objects, hash, path.as_slice())
-    }
-
-    /// Evaluate a small set of literal positive paths while each layer is in
-    /// memory. A row is marked `unchanged` iff every requested path misses its
-    /// non-empty Bloom filter.
+    /// Prepare a small set of literal positive paths. A row is `unchanged` iff
+    /// every requested path misses its non-empty Bloom filter.
     pub(crate) fn load_for_paths(
         objects: &Anchor,
         hash: HashKind,
         paths: &[&[u8]],
     ) -> Result<Option<Self>, Error> {
         Self::load_layers(objects, hash, paths, false)
+    }
+
+    /// [`Self::load_deferred`] for a walk limited to literal paths.
+    pub(crate) fn load_deferred_for_paths(
+        objects: &Anchor,
+        hash: HashKind,
+        paths: &[&[u8]],
+    ) -> Result<Option<Self>, Error> {
+        match Self::load_layers(objects, hash, paths, true) {
+            // The eager order checks each trailer before it decodes. Load
+            // again in that order so damage under a stale trailer stays a
+            // checksum failure, which selects the object walk.
+            Err(_) => Self::load_layers(objects, hash, paths, false),
+            loaded => loaded,
+        }
     }
 
     fn load_layers(
@@ -274,13 +365,7 @@ impl WalkGraph {
     /// The answer of a query over this graph may be used only after
     /// [`Self::verify_deferred`] accepts the same snapshot.
     pub(crate) fn load_deferred(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
-        match Self::load_layers(objects, hash, &[], true) {
-            // The eager order checks each trailer before it decodes. Load
-            // again in that order so damage under a stale trailer stays a
-            // checksum failure, which selects the object walk.
-            Err(_) => Self::load_layers(objects, hash, &[], false),
-            loaded => loaded,
-        }
+        Self::load_deferred_for_paths(objects, hash, &[])
     }
 
     /// The checks `load_deferred` postponed: trailer checksums, duplicate
@@ -317,6 +402,38 @@ impl WalkGraph {
                 sums = sums.and(sum);
             }
             sums.and(structure)
+        })
+    }
+
+    /// Run `walk` over a graph from [`Self::load_deferred`] and verify the
+    /// graph: beside the walk when it is large, before it otherwise. Damage
+    /// outranks whatever the walk returned. The flag is set when damage is
+    /// found, so that a walk which damaged edges could lead in circles can
+    /// stop.
+    pub(crate) fn verified_beside<T>(
+        &self,
+        walk: impl FnOnce(&AtomicBool) -> T,
+    ) -> Result<T, Error> {
+        const CONCURRENT: usize = 4096;
+        let damaged = AtomicBool::new(false);
+        if self.len() < CONCURRENT {
+            self.verify_deferred()?;
+            return Ok(walk(&damaged));
+        }
+        std::thread::scope(|scope| {
+            let task = std::thread::Builder::new().spawn_scoped(scope, || {
+                let checked = self.verify_deferred();
+                damaged.store(checked.is_err(), Ordering::Relaxed);
+                checked
+            });
+            let Ok(task) = task else {
+                self.verify_deferred()?;
+                return Ok(walk(&damaged));
+            };
+            let result = walk(&damaged);
+            task.join()
+                .map_err(|_| Error::Malformed("commit-graph check failed"))??;
+            Ok(result)
         })
     }
 
@@ -421,12 +538,24 @@ impl WalkGraph {
         let bloom_ranges = (get(b"BIDX"), get(b"BDAT"));
         let idx = bloom_ranges.0.clone().map(|r| &raw[r]);
         let bloom = bloom_ranges.1.clone().map(|r| &raw[r]);
-        if !deferred {
+        // Filter probes index by these offsets, so a path walk needs them
+        // checked before its first row.
+        if !deferred || !paths.is_empty() {
             verify_bloom(idx, bloom, count)?;
         }
-        let unchanged = match (paths.is_empty(), idx, bloom) {
-            (false, Some(i), Some(b)) => bloom_misses_all(paths, i, b)?,
-            _ => BitSet::default(),
+        let probe = match (&bloom_ranges, bloom) {
+            ((Some(i), Some(b)), Some(data)) if !paths.is_empty() => {
+                let hashes = word(data, 4)?;
+                let answers =
+                    hashes <= 32 && (word(data, 0)? != 1 || paths.iter().all(|p| p.is_ascii()));
+                answers.then(|| PathProbe {
+                    index: i.start,
+                    filters: b.start + 12,
+                    hashes,
+                    keys: paths.iter().map(|path| bloom_hashes(path)).collect(),
+                })
+            }
+            _ => None,
         };
         let mut layer = WalkLayer {
             raw,
@@ -440,7 +569,7 @@ impl WalkGraph {
             offsets: offsets.map(|r| r.start),
             wide: wide.unwrap_or_default(),
             octopus: Default::default(),
-            unchanged,
+            probe,
             bloom: bloom_ranges,
         };
         layer.check_edges(get(b"EDGE").unwrap_or_default())?;
@@ -452,37 +581,30 @@ impl WalkGraph {
     // lacking lower dates and v1 saturation ties need iterative evaluation.
     fn validate_generations(&self) -> Result<(), Error> {
         let mut missing_dates = false;
+        // Levels and dates by position. Decoding a layer in file order first
+        // keeps the scattered parent lookups below to one dense table.
+        let mut rows: Vec<(u64, u64)> = vec![(0, 0); self.len()];
         for layer in &self.layers {
             if layer.offsets.is_none() {
                 missing_dates = true;
             } else if missing_dates {
                 return self.validate_iteratively();
             }
-            for i in 0..layer.end - layer.start {
-                let mut level = 0;
-                let mut date = 0;
-                for &parent in layer.parents(i).iter() {
-                    // Edges within the current layer need no chain search.
-                    let (p, j) = if (parent as usize) >= layer.start {
-                        (layer, parent as usize - layer.start)
-                    } else {
-                        self.local(parent)
-                    };
-                    level = level.max(p.level(j));
-                    if layer.offsets.is_some() {
-                        date = date.max(p.date(j)?);
-                    }
+            in_order(&mut rows[layer.start..layer.end], |first, chunk| {
+                for (row, slot) in (first..).zip(chunk) {
+                    *slot = (layer.level(row), layer.date(row)?);
                 }
-                if layer.level(i) != clamp_level(level + 1, MAX_LEVEL) {
-                    return Err(Error::GenerationMismatch("commit-graph generation number"));
-                }
-                if layer.offsets.is_some() {
-                    if corrected_date(date, layer.time(i)).ok() != Some(layer.date(i)?) {
-                        return Err(Error::GenerationMismatch(
-                            "commit-graph corrected commit date",
-                        ));
-                    }
-                } else if level == MAX_LEVEL {
+                Ok(())
+            })
+            .into_iter()
+            .collect::<Result<(), _>>()?;
+            let known = &rows[..layer.end];
+            // Each row depends only on stored values, so ranges are
+            // independent. The first finding in file order decides.
+            for tied in in_order(&mut vec![(); layer.end - layer.start], |first, chunk| {
+                layer.check_generations(first..first + chunk.len(), known)
+            }) {
+                if tied? {
                     return self.validate_iteratively();
                 }
             }
@@ -553,7 +675,13 @@ impl WalkGraph {
     }
     pub(crate) fn unchanged(&self, pos: u32) -> bool {
         let (l, i) = self.local(pos);
-        l.unchanged.contains(i as u32)
+        l.unchanged(i)
+    }
+    /// Topological level. Unlike [`Self::generation`], this is only a table
+    /// read, so a walk beside [`Self::verify_deferred`] may use it.
+    pub(crate) fn level(&self, pos: u32) -> u64 {
+        let (l, i) = self.local(pos);
+        l.level(i)
     }
     pub(crate) fn time(&self, pos: u32) -> i64 {
         let (l, i) = self.local(pos);

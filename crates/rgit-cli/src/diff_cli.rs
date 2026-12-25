@@ -365,7 +365,7 @@ impl DiffArgs {
         let mut request = DiffRequest {
             dirstat_changes: dirstat
                 .as_ref()
-                .is_some_and(|d| d.mode == DirstatMode::Changes),
+                .is_some_and(|d| d.mode != DirstatMode::Lines),
             relative: b"",
             pickaxe: rgit_core::history_filter::PickaxeOptions {
                 needle: self
@@ -1690,9 +1690,8 @@ pub(crate) fn write_summary(out: &mut impl Write, rows: &[RawDiff]) -> Result<()
                 }
             }
             _ => {
-                if row.status == b'M'
-                    && let Some(score) = row.similarity
-                {
+                let rewrite = row.similarity;
+                if let Some(score) = rewrite {
                     out.write_all(b" rewrite ")?;
                     write_quoted_path(out, &row.path, false, false)?;
                     writeln!(out, " ({score}%)")?;
@@ -1700,8 +1699,12 @@ pub(crate) fn write_summary(out: &mut impl Write, rows: &[RawDiff]) -> Result<()
                 if let (Some(old), Some(new)) = (old_mode, new_mode)
                     && old != new
                 {
-                    write!(out, " mode change {old:06o} => {new:06o} ")?;
-                    write_quoted_path(out, &row.path, false, false)?;
+                    write!(out, " mode change {old:06o} => {new:06o}")?;
+                    // A rewrite has just named the path.
+                    if rewrite.is_none() {
+                        out.write_all(b" ")?;
+                        write_quoted_path(out, &row.path, false, false)?;
+                    }
                     out.write_all(b"\n")?;
                 }
             }
@@ -1765,22 +1768,27 @@ impl Dirstat {
             DirstatMode::Changes => report
                 .damage
                 .iter()
-                // A changed path never counts as undamaged (mode-only or
-                // reordered content still counts once).
-                .map(|(path, damage)| (path.as_slice(), (*damage).max(1)))
+                .map(|(path, damage)| (path.as_slice(), *damage))
                 .collect(),
             DirstatMode::Lines => report
                 .raw
                 .iter()
                 .filter_map(|row| {
                     let stat = row.stat.as_ref()?;
-                    Some((row.path.as_slice(), stat.insertions + stat.deletions))
+                    // Git counts 64 bytes of a binary file as one line.
+                    let lines = match stat.binary_sizes {
+                        Some(_) if stat.unchanged_binary => 0,
+                        Some((old, new)) => old.saturating_add(new).div_ceil(64),
+                        None => stat.insertions + stat.deletions,
+                    };
+                    Some((row.path.as_slice(), lines))
                 })
                 .collect(),
+            // Only changed content counts: neither a new mode nor a new name.
             DirstatMode::Files => report
-                .raw
+                .damage
                 .iter()
-                .map(|row| (row.path.as_slice(), 1))
+                .map(|(path, _)| (path.as_slice(), 1))
                 .collect(),
         };
         let total: usize = entries.iter().map(|(_, damage)| damage).sum();

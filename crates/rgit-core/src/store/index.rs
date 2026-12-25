@@ -18,7 +18,10 @@
 //! reported as [`Decoded::Sparse`] so the caller expands them with the owned
 //! reader. Every bound is checked; nothing here panics on malformed input.
 
-use std::sync::OnceLock;
+use std::fs::File;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
 use std::time::SystemTime;
 
 use rgit_kernel::KernelError;
@@ -26,7 +29,9 @@ use rgit_kernel::oid::HashKind;
 use rgit_kernel::resolve_undo;
 
 use crate::inspection::{IndexEntry, Stat, StoredEntry, Time, native_component_ok, store_corrupt};
-use crate::{Error, ObjectId};
+use crate::store::loose::Checksum;
+use crate::store::pack::file_read_exact_at;
+use crate::{Error, ObjectId, fsx::Anchor};
 
 const HEADER: usize = 12;
 const STAT_LEN: usize = 40;
@@ -39,6 +44,8 @@ const SPARSE_DIRECTORY: u32 = 0o040000;
 /// Bytes hashed on a helper thread only above this size; smaller indexes
 /// finish faster inline than a thread can start.
 const PARALLEL_CHECKSUM: usize = 4 * 1024 * 1024;
+/// Threads that check the paths of a large index.
+const PATH_WORKERS: usize = 3;
 
 /// Where one row lies. `record` is the offset of the row's fixed fields in
 /// the file bytes; `path` indexes the file bytes (v2/v3) or the expanded
@@ -121,8 +128,9 @@ pub(crate) struct IndexView {
     /// The layout of `data`: version 4 rows keep their paths in `v4_paths`.
     version: u8,
     modified: SystemTime,
-    /// The index file, including its trailing checksum.
-    data: Vec<u8>,
+    /// The index file, including its trailing checksum. A thread that still
+    /// verifies the checksum shares it.
+    data: Arc<Vec<u8>>,
     /// Expanded version 4 paths; empty otherwise.
     v4_paths: Vec<u8>,
     rows: Vec<Row>,
@@ -203,6 +211,162 @@ pub(crate) fn verify_checksum(data: &[u8], hash: HashKind) -> Result<(), Error> 
     Ok(())
 }
 
+/// The checksum of an index that is already in use. Nothing derived from the
+/// index may leave the operation before `finish` succeeds.
+#[derive(Default)]
+pub(crate) struct PendingChecksum(Option<JoinHandle<Result<(), Error>>>);
+
+impl PendingChecksum {
+    /// Wait for the verification. Later calls succeed at once.
+    pub(crate) fn finish(&mut self) -> Result<(), Error> {
+        self.0.take().map_or(Ok(()), |handle| {
+            handle
+                .join()
+                .unwrap_or_else(|_| Err(store_corrupt("index checksum thread failed")))
+        })
+    }
+
+    /// Hash the rest of `data`, whose first `done` bytes `hasher` has seen.
+    fn start(
+        data: &Arc<Vec<u8>>,
+        hash: HashKind,
+        mut hasher: Checksum,
+        done: usize,
+    ) -> Result<Self, Error> {
+        let shared = Arc::clone(data);
+        let verify = move || -> Result<(), Error> {
+            let (body, stored) = rgit_kernel::index::split_checksum(&shared, hash)?;
+            if stored.as_bytes().iter().any(|&byte| byte != 0) {
+                hasher.update(&body[done..]);
+                rgit_kernel::index::verify_checksum(stored, hasher.finish()?)?;
+            }
+            Ok(())
+        };
+        let thread = std::thread::Builder::new().name("rgit-index-checksum".into());
+        match thread.spawn(verify) {
+            Ok(handle) => Ok(Self(Some(handle))),
+            // Without a thread, verify before the index is used.
+            Err(_) => verify_checksum(data, hash).map(|()| Self(None)),
+        }
+    }
+}
+
+/// Fill `data` from the start of `file`, hashing what has arrived on another
+/// thread. Returns the hasher and how many bytes it has seen: hashing is
+/// slower than reading, so the caller hashes the rest beside its own work.
+fn read_and_hash(
+    file: &mut File,
+    data: &mut [u8],
+    hash: HashKind,
+) -> std::io::Result<(Checksum, usize)> {
+    const CHUNK: usize = 256 * 1024;
+    let body = data.len() - hash.byte_len();
+    let half = data.len().div_ceil(2 * CHUNK) * CHUNK;
+    let mut second = file.try_clone()?;
+    let (head, tail) = data.split_at_mut(half.min(data.len()));
+    let read = move |file: &mut File, bytes: &mut [u8], start: usize| {
+        file_read_exact_at(file, bytes, start as u64)
+    };
+    let arrived = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::channel::<&[u8]>();
+        let arrived = &arrived;
+        let hashing = std::thread::Builder::new()
+            .name("rgit-index-checksum".into())
+            .spawn_scoped(scope, move || {
+                let mut hasher = Checksum::new(hash);
+                let mut done = 0;
+                for chunk in receiver {
+                    let chunk = &chunk[..chunk.len().min(body - done)];
+                    hasher.update(chunk);
+                    done += chunk.len();
+                    if arrived.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+                (hasher, done)
+            });
+        // Filling fresh memory costs more than the copy, and it scales.
+        let reading =
+            std::thread::Builder::new().spawn_scoped(scope, move || read(&mut second, tail, half));
+        let mut result = Ok(());
+        for (n, chunk) in head.chunks_mut(CHUNK).enumerate() {
+            result = read(file, chunk, n * CHUNK);
+            if result.is_err() {
+                break;
+            }
+            // The hasher may be gone when its thread failed.
+            let _ = sender.send(chunk);
+        }
+        let rest = reading.and_then(|handle| {
+            handle
+                .join()
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::Other.into()))
+        });
+        arrived.store(true, Ordering::Relaxed);
+        drop(sender);
+        let hashed = hashing.ok().and_then(|handle| handle.join().ok());
+        result.and(rest)?;
+        Ok(hashed.unwrap_or_else(|| (Checksum::new(hash), 0)))
+    })
+}
+
+impl crate::Repository {
+    /// `read_index_view_with`, except that a large index is returned while
+    /// its checksum is still being verified. The caller must finish
+    /// `pending` before it returns anything derived from the view, and an
+    /// invalid checksum outranks every error the view led to.
+    pub(crate) fn read_index_view_deferred<R>(
+        &self,
+        git: &Anchor,
+        pending: &mut PendingChecksum,
+        overlap: impl FnOnce() -> R,
+    ) -> Result<(IndexView, R), Error> {
+        let hash = self.object_hash();
+        let Some((data, modified, hasher, done)) = read_large(git, hash) else {
+            return self.read_index_view_with(git, overlap);
+        };
+        crate::write::failpoint("inspect.before-index-read")?;
+        let data = Arc::new(data);
+        *pending = PendingChecksum::start(&data, hash, hasher, done)?;
+        let decode = || IndexView::decode_parts(&data, hash, usize::MAX);
+        let (parts, overlapped) = std::thread::scope(|scope| {
+            let helper = std::thread::Builder::new()
+                .name("rgit-index-decode".into())
+                .spawn_scoped(scope, decode);
+            let overlapped = overlap();
+            let parts = match helper {
+                Ok(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| Err(store_corrupt("index reader thread failed"))),
+                Err(_) => decode(),
+            };
+            (parts, overlapped)
+        });
+        let view = match parts?.finish(data, hash, modified) {
+            Decoded::View(view) => view,
+            Decoded::Sparse(bytes) => IndexView::from_state(self.decode_index(&bytes, modified)?)?,
+        };
+        Ok((view, overlapped))
+    }
+}
+
+/// An index worth verifying beside other work, with the hash of its start.
+/// Anything unusual is left to the ordinary reader.
+fn read_large(git: &Anchor, hash: HashKind) -> Option<(Vec<u8>, SystemTime, Checksum, usize)> {
+    let Ok(crate::fsx::OpenRegular::File(mut file, meta)) = git.open_regular(b"index") else {
+        return None;
+    };
+    let len = usize::try_from(meta.len).ok()?;
+    if !(PARALLEL_CHECKSUM..=u32::MAX as usize).contains(&len) {
+        return None;
+    }
+    let since_epoch = std::time::Duration::new(u64::try_from(meta.mtime.0).ok()?, meta.mtime.1);
+    let mut data = vec![0; len];
+    let (hasher, done) = read_and_hash(&mut file, &mut data, hash).ok()?;
+    Some((data, SystemTime::UNIX_EPOCH + since_epoch, hasher, done))
+}
+
 impl IndexView {
     /// A view of the absent index.
     pub(crate) fn empty(hash: HashKind) -> Self {
@@ -210,7 +374,7 @@ impl IndexView {
             hash,
             version: 2,
             modified: SystemTime::UNIX_EPOCH,
-            data: Vec::new(),
+            data: Arc::default(),
             v4_paths: Vec::new(),
             rows: Vec::new(),
             fully_staged: true,
@@ -291,7 +455,7 @@ impl IndexView {
             }
             parts
         })?;
-        match parts.finish(data, hash, modified) {
+        match parts.finish(Arc::new(data), hash, modified) {
             Decoded::View(view) => Ok(Loaded::View(analyze(publish(slot, view)?))),
             Decoded::Sparse(bytes) => Ok(Loaded::Sparse(bytes, analyze)),
         }
@@ -321,7 +485,7 @@ impl IndexView {
         modified: SystemTime,
     ) -> Result<Decoded, Error> {
         let parts = Self::decode_parts(&data, hash, usize::MAX)?;
-        Ok(parts.finish(data, hash, modified))
+        Ok(parts.finish(Arc::new(data), hash, modified))
     }
 
     /// Donor lookups need only plain rows. Bound the allocations before
@@ -339,7 +503,12 @@ impl IndexView {
         if parts.sparse {
             return Ok(None);
         }
-        Ok(Some(parts.view(data, hash, SystemTime::UNIX_EPOCH, None)))
+        Ok(Some(parts.view(
+            Arc::new(data),
+            hash,
+            SystemTime::UNIX_EPOCH,
+            None,
+        )))
     }
 
     fn decode_parts(data: &[u8], hash: HashKind, budget: usize) -> Result<Parts, Error> {
@@ -531,7 +700,7 @@ impl IndexView {
 
     /// Return the original, checksummed image for byte-for-byte write CAS.
     pub(crate) fn into_image(self) -> Vec<u8> {
-        self.data
+        Arc::unwrap_or_clone(self.data)
     }
 
     pub(crate) fn modified(&self) -> SystemTime {
@@ -728,9 +897,9 @@ struct Parts {
 }
 
 impl Parts {
-    fn finish(self, data: Vec<u8>, hash: HashKind, modified: SystemTime) -> Decoded {
+    fn finish(self, data: Arc<Vec<u8>>, hash: HashKind, modified: SystemTime) -> Decoded {
         if self.sparse {
-            return Decoded::Sparse(data);
+            return Decoded::Sparse(Arc::unwrap_or_clone(data));
         }
         let fsmonitor = crate::fsmonitor::index_token(
             data.get(self.extensions.0..self.extensions.1)
@@ -741,7 +910,7 @@ impl Parts {
 
     fn view(
         self,
-        data: Vec<u8>,
+        data: Arc<Vec<u8>>,
         hash: HashKind,
         modified: SystemTime,
         fsmonitor: Option<crate::fsmonitor::Token>,
@@ -828,9 +997,9 @@ impl Parts {
         if self.sparse {
             return order().map(|_| ());
         }
-        let paths = || -> Result<(), Error> {
+        let paths = |rows: &[Row]| -> Result<(), Error> {
             let mut components = ComponentCache::default();
-            for &row in &self.rows {
+            for &row in rows {
                 if !matches!(
                     word(data, row.record as usize + 24),
                     0o100644 | 0o100755 | 0o120000 | 0o160000
@@ -856,20 +1025,31 @@ impl Parts {
         // serial error precedence. Conflict detection requires sorted rows.
         if self.rows.len() >= 16_384 {
             std::thread::scope(|scope| {
-                let worker = std::thread::Builder::new().spawn_scoped(scope, paths);
+                let paths = &paths;
+                let workers: Vec<_> = self
+                    .rows
+                    .chunks(self.rows.len().div_ceil(PATH_WORKERS))
+                    .map(|rows| {
+                        let worker = std::thread::Builder::new();
+                        (rows, worker.spawn_scoped(scope, move || paths(rows)))
+                    })
+                    .collect();
                 let checked = if order()? { conflicts() } else { Ok(()) };
-                let valid = match worker {
-                    Ok(handle) => handle
-                        .join()
-                        .unwrap_or_else(|_| Err(store_corrupt("index validation thread failed"))),
-                    Err(_) => paths(),
-                };
+                // The first failure in row order is the one to report.
+                let valid = workers
+                    .into_iter()
+                    .try_for_each(|(rows, worker)| match worker {
+                        Ok(handle) => handle.join().unwrap_or_else(|_| {
+                            Err(store_corrupt("index validation thread failed"))
+                        }),
+                        Err(_) => paths(rows),
+                    });
                 valid?;
                 checked
             })?;
         } else {
             let check_conflicts = order()?;
-            paths()?;
+            paths(&self.rows)?;
             if check_conflicts {
                 conflicts()?;
             }
@@ -892,6 +1072,35 @@ impl Parts {
     }
 }
 
+/// Whether a component holds only letters, digits, `_`, `-` and inner dots.
+/// Every such name passes the rules on Unix.
+#[cfg(unix)]
+fn plain_component(component: &[u8]) -> bool {
+    const PLAIN: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut byte = 0;
+        while byte < 256 {
+            table[byte] =
+                (byte as u8).is_ascii_alphanumeric() || matches!(byte as u8, b'_' | b'-' | b'.');
+            byte += 1;
+        }
+        table
+    };
+    component.first().is_some_and(|&byte| byte != b'.')
+        && component.last() != Some(&b'.')
+        && component
+            .iter()
+            .fold(true, |plain, &byte| plain & PLAIN[usize::from(byte)])
+}
+
+fn component_ok(component: &[u8]) -> bool {
+    #[cfg(unix)]
+    if plain_component(component) {
+        return true;
+    }
+    native_component_ok(component)
+}
+
 /// Validates sorted paths component by component, skipping the leading
 /// directory components already accepted for the previous path. Path rules
 /// are per component, so a component accepted once stays accepted.
@@ -906,7 +1115,7 @@ impl<'a> ComponentCache<'a> {
             Some(slash) => (Some(&path[..slash]), &path[slash + 1..]),
             None => (None, path),
         };
-        if !native_component_ok(name) {
+        if !component_ok(name) {
             return false;
         }
         let Some(directory) = directory else {
@@ -934,9 +1143,7 @@ impl<'a> ComponentCache<'a> {
             None => Some(directory),
         };
         if let Some(unchecked) = unchecked
-            && !unchecked
-                .split(|&byte| byte == b'/')
-                .all(native_component_ok)
+            && !unchecked.split(|&byte| byte == b'/').all(component_ok)
         {
             return false;
         }
