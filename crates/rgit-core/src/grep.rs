@@ -5,6 +5,7 @@ use std::{
     collections::BTreeSet,
     fs::File,
     io::Read,
+    ops::Range,
     path::Path,
     sync::{
         Arc,
@@ -17,7 +18,7 @@ use bstr::ByteSlice;
 use crate::{
     Error, ObjectKind, Repository,
     fsx::{Anchor, Kind, Root},
-    inspection::InspectionObjects,
+    inspection::{IndexEntry, InspectionObjects},
     status::{UntrackedMode, untracked_paths, walk_worktree},
     store::{
         attributes::{Attribute, AttributeCache},
@@ -26,7 +27,11 @@ use crate::{
     },
 };
 
+mod dfa;
 pub(crate) mod extended;
+mod lines;
+
+use lines::Matcher;
 
 const FILE_LIMIT: usize = 512 * 1024 * 1024;
 const SINGLE_READ_CAP: usize = 16 * 1024 * 1024;
@@ -34,6 +39,13 @@ const SCRATCH_RETAIN_CAP: usize = 4 * 1024 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
 const DIR_CACHE_LIMIT: usize = 12;
 const PARALLEL_FILE_MIN: usize = 64;
+/// Automatic lanes, and the files which justify each. The kernel serializes
+/// much of opening a file, so further lanes mostly add processor time.
+const MAX_LANES: usize = 8;
+const LANE_FILES: usize = 256;
+const LANE_OBJECTS: usize = 1024;
+/// Objects read by one lane before the others share its pack index.
+const WARM_OBJECTS: usize = 256;
 const WORKER_RETAIN_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,6 +84,7 @@ pub struct Matches {
     pub revision: Vec<u8>,
     pub path: Vec<u8>,
     pub binary: bool,
+    /// Selected lines. Reporting a binary file stops at its first.
     pub count: usize,
     pub lines: Vec<Line>,
 }
@@ -82,19 +95,30 @@ impl Matches {
             .saturating_add(self.revision.capacity())
             .saturating_add(self.path.capacity())
             .saturating_add(self.lines.capacity().saturating_mul(size_of::<Line>()))
-            .saturating_add(
-                self.lines
-                    .iter()
-                    .map(|line| line.bytes.capacity())
-                    .sum::<usize>(),
-            )
+            // All lines of one file share a buffer.
+            .saturating_add(self.lines.first().map_or(0, |line| line.bytes.data.len()))
     }
 }
 
 pub struct Line {
     pub number: usize,
     pub selected: bool,
-    pub bytes: Vec<u8>,
+    pub bytes: LineBytes,
+}
+
+/// The contents of one line, in a buffer shared by the lines of its file.
+#[derive(Clone)]
+pub struct LineBytes {
+    data: Arc<Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl std::ops::Deref for LineBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.data[self.range.clone()]
+    }
 }
 
 /// Deterministic worktree I/O and scan counters recorded during `grep`.
@@ -141,6 +165,14 @@ struct AtomicStats {
 }
 
 impl AtomicStats {
+    /// Only the calling thread installs ACTIVE_STATS. Workers receive the
+    /// same counters explicitly, so paths read by the caller do not count.
+    fn count_worker_path(&self) {
+        if ACTIVE_STATS.with_borrow(Option::is_none) {
+            self.worker_paths.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn snapshot(&self) -> WorktreeStats {
         WorktreeStats {
             dir_opens: self.dir_opens.load(Ordering::Relaxed),
@@ -262,7 +294,7 @@ fn blob(objects: &mut InspectionObjects, id: crate::ObjectId) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-fn worker_count(query: &Query<'_>) -> usize {
+fn worker_count(query: &Query<'_>, files: usize) -> usize {
     if query.threads == 1 {
         return 1;
     }
@@ -272,9 +304,8 @@ fn worker_count(query: &Query<'_>) -> usize {
         query.threads
     };
     // Each lane retains its own directory chain and bounded output queue.
-    // Extra lanes hide blocking worktree reads on wide checkouts.
     if query.threads == 0 {
-        threads.min(12)
+        threads.min(MAX_LANES).min(files.div_ceil(LANE_FILES))
     } else {
         threads.min(4)
     }
@@ -404,22 +435,6 @@ impl<'a> PortableDirCache<'a> {
     }
 }
 
-/// Scratch buffers reused across files within a single thread.
-#[derive(Default)]
-struct FileScratch {
-    data: Vec<u8>,
-    folded: Vec<u8>,
-    states: Vec<bool>,
-}
-
-impl FileScratch {
-    fn trim_large_buffer(&mut self) {
-        if self.data.capacity() > SCRATCH_RETAIN_CAP {
-            self.data = Vec::new();
-        }
-    }
-}
-
 /// Open a regular worktree file through its cached parent anchor without a
 /// pre-open `lstat`, and read its contents into `scratch` using `meta.len + 1`
 /// so normal regular files complete in one `read()` syscall.
@@ -446,11 +461,7 @@ fn open_and_read_worktree_file(
     };
     if let Some(stats) = stats {
         stats.file_opens.fetch_add(1, Ordering::Relaxed);
-        // Only the calling thread installs ACTIVE_STATS. Workers receive the
-        // same counters explicitly, so caller-side rescans cannot count here.
-        if ACTIVE_STATS.with_borrow(Option::is_none) {
-            stats.worker_paths.fetch_add(1, Ordering::Relaxed);
-        }
+        stats.count_worker_path();
     }
     let (mut file, meta) = match parent.open_read(leaf) {
         Ok(opened) => opened,
@@ -566,26 +577,32 @@ fn read_rest_to_limit(
     }
 }
 
-/// Partition sorted paths into small contiguous batches, snapping boundaries
-/// to parent-directory transitions when nearby so workers rarely open the same
-/// directory twice.
-fn partition_by_dir<'a>(mut paths: &'a [&'a [u8]]) -> Vec<&'a [&'a [u8]]> {
-    const TARGET: usize = PARALLEL_FILE_MIN / 4;
-    let mut batches = Vec::with_capacity(paths.len().div_ceil(TARGET));
-    while paths.len() >= PARALLEL_FILE_MIN {
-        // Keep medium-sized siblings together even with the smaller target.
-        let split = (0..=PARALLEL_FILE_MIN * 5 / 8 - TARGET)
-            .flat_map(|d| [TARGET.saturating_sub(d), TARGET + d])
+/// One file to search, by path and, unless in the worktree, by blob.
+struct Item<'a> {
+    path: &'a [u8],
+    id: Option<crate::ObjectId>,
+}
+
+/// Partition sorted paths into contiguous batches of about `target`, snapping
+/// boundaries to parent-directory transitions when nearby so workers rarely
+/// open the same directory twice.
+fn partition_by_dir<'a, 'p>(mut items: &'a [Item<'p>], target: usize) -> Vec<&'a [Item<'p>]> {
+    let limit = target * 5 / 2;
+    let mut batches = Vec::with_capacity(items.len().div_ceil(target));
+    while items.len() > limit {
+        // Keep medium-sized siblings together even with a smaller target.
+        let split = (0..=limit - target)
+            .flat_map(|d| [target.saturating_sub(d), target + d])
             .find(|&i| {
-                (TARGET * 3 / 4..=PARALLEL_FILE_MIN * 5 / 8).contains(&i)
-                    && parent_dir(paths[i]) != parent_dir(paths[i - 1])
+                (target * 3 / 4..=limit).contains(&i)
+                    && parent_dir(items[i].path) != parent_dir(items[i - 1].path)
             })
-            .unwrap_or(TARGET);
-        let (batch, rest) = paths.split_at(split);
+            .unwrap_or(target);
+        let (batch, rest) = items.split_at(split);
         batches.push(batch);
-        paths = rest;
+        items = rest;
     }
-    batches.push(paths);
+    batches.push(items);
     batches
 }
 
@@ -648,7 +665,6 @@ impl DiffAttributes<'_> {
 
 struct WorkerBatch {
     matched: Vec<Matches>,
-    work_used: usize,
     last: bool,
     error: Option<Error>,
 }
@@ -656,7 +672,7 @@ struct WorkerBatch {
 struct Search<'a, 'visit, F> {
     query: &'a Query<'a>,
     visit: &'visit mut F,
-    patterns: Vec<Pattern>,
+    patterns: Vec<lines::Search>,
     found: bool,
     budget: usize,
     specs: crate::pathspec::Pathspecs<'static>,
@@ -680,22 +696,7 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
         let patterns = query
             .patterns
             .iter()
-            .map(|raw| {
-                if query.extended && !query.fixed {
-                    Ok(Pattern::Extended(extended::Regex::compile(
-                        raw,
-                        query.ignore_case,
-                    )?))
-                } else {
-                    let pattern = Pattern::compile(raw, query.fixed, query.ignore_case)?;
-                    match pattern {
-                        Pattern::Basic { start, end, atoms } if query.word => Ok(
-                            Pattern::Extended(extended::Regex::from_basic(start, end, atoms)?),
-                        ),
-                        pattern => Ok(pattern),
-                    }
-                }
-            })
+            .map(|raw| lines::Search::compile(raw, query))
             .collect::<Result<Vec<_>, Error>>()?;
         Ok(Self {
             query,
@@ -735,206 +736,117 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
         if depth > 64 {
             return Err(crate::store::Error::Limit("nested submodules").into());
         }
+        let common = repo.common_anchor()?;
         let worktree = tree.is_none() && source == Source::Worktree;
-        if worktree {
-            let git = repo.git_dir_anchor()?;
-            let index = repo.read_index_view(&git)?;
-            let root = repo.worktree_anchor()?;
-            let source_attrs = AttributeSource {
+        let root = worktree.then(|| repo.worktree_anchor()).transpose()?;
+        let entries;
+        let index;
+        let mut attributes = AttributeSource::default();
+        let mut reader = match &root {
+            Some(root) => Reader::Worktree(root, WorktreeDirCache::new(root)),
+            None => {
+                let mut objects = InspectionObjects::new(repo, &common)?;
+                objects.expect_long_walk();
+                Reader::Objects(repo, Box::new(objects))
+            }
+        };
+        let rows = if let Some(id) = tree {
+            entries = repo.tree_entries_at(&common, id)?;
+            // Git supplies a path for driver selection on commit walks, but
+            // treats raw tree operands as anonymous blobs. Neither loads the index.
+            if let Reader::Objects(_, objects) = &mut reader
+                && self.query.binary != Binary::Text
+                && objects.header(id)?.0 != ObjectKind::Tree
+            {
+                attributes.repo = Some(repo);
+            }
+            Rows::Tree(&entries)
+        } else {
+            index = repo.read_index_view(&repo.git_dir_anchor()?)?;
+            attributes = AttributeSource {
                 repo: Some(repo),
                 index: Some(&index),
             };
-            let mut common: Option<Anchor> = None;
-            let mut modules = None;
-            let mut batch: Vec<&[u8]> = Vec::new();
-            let mut prev_path: Option<&[u8]> = None;
-            let mut prefixed = Vec::new();
-            for pos in 0..index.len() {
-                let path = index.path(pos);
-                if prev_path == Some(path) {
-                    continue;
-                }
-                prev_path = Some(path);
-                let full_path: &[u8] = if prefix.is_empty() {
-                    path
-                } else {
-                    prefixed.clear();
-                    prefixed.extend_from_slice(prefix);
-                    prefixed.extend_from_slice(path);
-                    &prefixed
-                };
-                if index.mode(pos) == GITLINK
-                    && index.stage(pos) == 0
-                    && self.query.recurse_submodules
-                    && self.specs.may_select_within(full_path)
-                {
-                    if !batch.is_empty() {
-                        self.search_worktree_paths(&root, prefix, &batch, source_attrs)?;
-                        batch.clear();
-                    }
-                    let modules = match &modules {
-                        Some(modules) => modules,
-                        None => {
-                            let data = repo.gitmodules_bytes(GitModulesSource::Worktree)?;
-                            modules
-                                .insert(crate::submodule::module_paths(data.unwrap_or_default())?)
-                        }
-                    };
-                    let Some(name) = modules.get(path) else {
-                        continue;
-                    };
-                    if !repo.submodule_active(name, path)? {
-                        continue;
-                    }
-                    let common_anchor = match &common {
-                        Some(anchor) => anchor,
-                        None => common.insert(repo.common_anchor()?),
-                    };
-                    if let Some(child) = open_child(&root, common_anchor, path)? {
-                        let child_prefix = [full_path, b"/"].concat();
-                        self.repository(&child, source, revision, None, &child_prefix, depth + 1)?;
-                    }
-                } else if regular(index.mode(pos)) && self.includes(full_path)? {
-                    batch.push(path);
-                }
-            }
-            if !batch.is_empty() {
-                self.search_worktree_paths(&root, prefix, &batch, source_attrs)?;
-            }
-            return Ok(());
-        }
-
-        let common = repo.common_anchor()?;
-        let mut objects = InspectionObjects::new(repo, &common)?;
-        let mut modules = None;
-        let mut scratch = FileScratch::default();
-        if let Some(id) = tree {
-            let entries = repo.tree_entries_at(&common, id)?;
-            // Git supplies a path for driver selection on commit walks, but
-            // treats raw tree operands as anonymous blobs. Neither loads the index.
-            let mut attrs = DiffAttributes::default();
-            if self.query.binary != Binary::Text && objects.header(id)?.0 != ObjectKind::Tree {
-                attrs.source.repo = Some(repo);
-            }
-            for group in entries.chunk_by(|a, b| a.path == b.path) {
-                let entry = &group[0];
-                let path = [prefix, &entry.path].concat();
-                if entry.mode == GITLINK
-                    && entry.stage == 0
-                    && self.query.recurse_submodules
-                    && self.specs.may_select_within(&path)
-                {
-                    // A tree walk visits gitlinks as leaves. A pathspec rooted
-                    // strictly inside the link cannot select it; wildcards that
-                    // span the boundary still match the prefixed child paths.
-                    let mut includes = self
-                        .specs
-                        .items()
-                        .iter()
-                        .filter(|item| !item.magic.exclude)
-                        .peekable();
-                    if includes.peek().is_some()
-                        && includes.all(|item| {
-                            item.pattern
-                                .strip_prefix(path.as_slice())
-                                .is_some_and(|rest| rest.starts_with(b"/") && rest.len() > 1)
-                        })
-                    {
-                        continue;
-                    }
-                    let modules = match &modules {
-                        Some(modules) => modules,
-                        None => {
-                            let hex = id.to_string();
-                            let data = repo
-                                .gitmodules_bytes(GitModulesSource::Revision(
-                                    hex.as_bytes().as_bstr(),
-                                ))?
-                                .unwrap_or_default();
-                            modules.insert(crate::submodule::module_paths(data)?)
-                        }
-                    };
-                    let Some(name) = modules.get(&entry.path) else {
-                        continue;
-                    };
-                    if !repo.submodule_active(name, &entry.path)? {
-                        continue;
-                    }
-                    if let Some(child) = open_child(&repo.worktree_anchor()?, &common, &entry.path)?
-                    {
-                        self.repository(
-                            &child,
-                            source,
-                            revision,
-                            Some(entry.id),
-                            &[path.as_slice(), b"/"].concat(),
-                            depth + 1,
-                        )?;
-                    }
-                } else if regular(entry.mode) && entry.stage == 0 && self.includes(&path)? {
-                    let bytes = blob(&mut objects, entry.id)?;
-                    let binary = attrs.binary(self.query, &entry.path, &bytes, None)?;
-                    self.file_with_scratch(revision, &path, &bytes, binary, &mut scratch)?;
-                }
-            }
-            return Ok(());
-        }
-
-        // Index (`--cached`) search using zero-copy IndexView.
-        let git = repo.git_dir_anchor()?;
-        let index = repo.read_index_view(&git)?;
-        let mut attrs = DiffAttributes {
-            source: AttributeSource {
-                repo: Some(repo),
-                index: Some(&index),
-            },
-            ..Default::default()
+            Rows::Index(&index)
         };
-        let mut prev_path: Option<&[u8]> = None;
+        let mut modules = None;
+        let mut batch: Vec<Item<'_>> = Vec::new();
+        let mut previous: Option<&[u8]> = None;
         let mut prefixed = Vec::new();
-        for entry in index.iter() {
-            if prev_path == Some(entry.path) {
+        for position in 0..rows.len() {
+            let path = rows.path(position);
+            if previous == Some(path) {
                 continue;
             }
-            prev_path = Some(entry.path);
+            previous = Some(path);
+            let (mode, stage) = rows.mode_and_stage(position);
             let full_path: &[u8] = if prefix.is_empty() {
-                entry.path
+                path
             } else {
                 prefixed.clear();
                 prefixed.extend_from_slice(prefix);
-                prefixed.extend_from_slice(entry.path);
+                prefixed.extend_from_slice(path);
                 &prefixed
             };
-            if entry.mode == GITLINK
-                && entry.stage == 0
+            if mode == GITLINK
+                && stage == 0
                 && self.query.recurse_submodules
                 && self.specs.may_select_within(full_path)
             {
+                // A tree walk visits gitlinks as leaves. A pathspec rooted
+                // strictly inside the link cannot select it; wildcards that
+                // span the boundary still match the prefixed child paths.
+                let mut includes = self
+                    .specs
+                    .items()
+                    .iter()
+                    .filter(|item| !item.magic.exclude)
+                    .peekable();
+                if tree.is_some()
+                    && includes.peek().is_some()
+                    && includes.all(|item| {
+                        item.pattern
+                            .strip_prefix(full_path)
+                            .is_some_and(|rest| rest.starts_with(b"/") && rest.len() > 1)
+                    })
+                {
+                    continue;
+                }
                 let modules = match &modules {
                     Some(modules) => modules,
                     None => {
-                        let data = repo
-                            .gitmodules_bytes(GitModulesSource::Worktree)?
-                            .unwrap_or_default();
+                        let hex = tree.map(|id| id.to_string());
+                        let from = match &hex {
+                            Some(hex) => GitModulesSource::Revision(hex.as_bytes().as_bstr()),
+                            None => GitModulesSource::Worktree,
+                        };
+                        let data = repo.gitmodules_bytes(from)?.unwrap_or_default();
                         modules.insert(crate::submodule::module_paths(data)?)
                     }
                 };
-                let Some(name) = modules.get(entry.path) else {
+                let Some(name) = modules.get(path) else {
                     continue;
                 };
-                if !repo.submodule_active(name, entry.path)? {
+                if !repo.submodule_active(name, path)? {
                     continue;
                 }
-                if let Some(child) = open_child(&repo.worktree_anchor()?, &common, entry.path)? {
+                let child = match &root {
+                    Some(root) => open_child(root, &common, path)?,
+                    None => open_child(&repo.worktree_anchor()?, &common, path)?,
+                };
+                if let Some(child) = child {
+                    reader = self.search_items(reader, revision, prefix, &batch, attributes)?;
+                    batch.clear();
+                    let pin = tree.is_some().then(|| rows.id(position)).flatten();
                     let child_prefix = [full_path, b"/"].concat();
-                    self.repository(&child, source, revision, None, &child_prefix, depth + 1)?;
+                    self.repository(&child, source, revision, pin, &child_prefix, depth + 1)?;
                 }
-            } else if regular(entry.mode) && entry.stage == 0 && self.includes(full_path)? {
-                let bytes = blob(&mut objects, entry.id)?;
-                let binary = attrs.binary(self.query, entry.path, &bytes, None)?;
-                self.file_with_scratch(revision, full_path, &bytes, binary, &mut scratch)?;
+            } else if regular(mode) && (worktree || stage == 0) && self.includes(full_path)? {
+                let id = if worktree { None } else { rows.id(position) };
+                batch.push(Item { path, id });
             }
         }
+        self.search_items(reader, revision, prefix, &batch, attributes)?;
         Ok(())
     }
 
@@ -944,45 +856,69 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
         paths: BTreeSet<Vec<u8>>,
         repo: Option<&Repository>,
     ) -> Result<(), Error> {
-        let mut selected: Vec<&[u8]> = Vec::new();
+        let mut selected = Vec::new();
         for path in &paths {
             if self.includes(path)? {
-                selected.push(path.as_slice());
+                selected.push(Item { path, id: None });
             }
         }
-        self.search_worktree_paths(root, &[], &selected, AttributeSource { repo, index: None })
+        let reader = Reader::Worktree(root, WorktreeDirCache::new(root));
+        let attributes = AttributeSource { repo, index: None };
+        self.search_items(reader, &[], &[], &selected, attributes)?;
+        Ok(())
     }
 
-    fn search_worktree_paths(
+    /// Search `items` in order and return the reader for a later call.
+    fn search_items<'r>(
         &mut self,
-        root: &Anchor,
+        reader: Reader<'r>,
+        revision: &[u8],
         prefix: &[u8],
-        paths: &[&[u8]],
-        source: AttributeSource<'_>,
-    ) -> Result<(), Error> {
-        crate::store::count_work(|work| work.grep_paths += paths.len());
-        let scan = WorktreeScan {
-            root,
+        items: &[Item<'_>],
+        attributes: AttributeSource<'_>,
+    ) -> Result<Reader<'r>, Error> {
+        if items.is_empty() {
+            return Ok(reader);
+        }
+        crate::store::count_work(|work| work.grep_paths += items.len());
+        let scan = Scan {
+            revision,
             prefix,
-            source,
+            attributes,
             query: self.query,
             patterns: &self.patterns,
             stats: self.stats.as_deref(),
         };
-        let workers = worker_count(self.query);
-        if paths.len() < PARALLEL_FILE_MIN || workers <= 1 {
-            let mut scanner = scan.scanner();
-            for &rel in paths {
-                if let Some(matched) = scanner.file(rel, &mut self.budget, true)? {
-                    (self.visit)(matched)?;
-                    self.found = true;
-                }
-            }
-            return Ok(());
+        let mut workers = worker_count(self.query, items.len());
+        if items.len() < PARALLEL_FILE_MIN || !reader.concurrent()? {
+            workers = 1;
         }
-        let batches = partition_by_dir(paths);
+        if matches!(reader, Reader::Objects(..)) {
+            // Every lane holds its own object caches.
+            workers = workers.min(items.len().div_ceil(LANE_OBJECTS));
+        }
+        let serial = match &reader {
+            _ if workers <= 1 => items.len(),
+            Reader::Worktree(..) => 0,
+            Reader::Objects(..) => items.len().min(WARM_OBJECTS),
+        };
+        let (first, items) = items.split_at(serial);
+        let mut scanner = scan.scanner(reader);
+        for item in first {
+            if let Some(matched) = scanner.file(item)? {
+                (self.visit)(matched)?;
+                self.found = true;
+            }
+        }
+        let reader = scanner.reader;
+        if items.is_empty() {
+            return Ok(reader);
+        }
+        // Larger batches reopen fewer shared ancestors. Keep enough of them
+        // for lanes of uneven speed to stay busy.
+        let target = (items.len() / (workers * 16)).clamp(PARALLEL_FILE_MIN / 4, 128);
+        let batches = partition_by_dir(items, target);
         let workers = workers.min(batches.len());
-        let initial_budget = self.budget;
         let failed = || Error::UnsupportedCapability("grep worker failed");
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
@@ -992,11 +928,12 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
                 receivers.push(rx);
                 let io = crate::fsx::current_io_scope();
                 let assigned = batches.iter().skip(lane).step_by(workers);
+                let lane = reader.fork()?;
                 handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                     let _guard = crate::fsx::enter_io_scope(io);
-                    let mut scanner = scan.scanner();
+                    let mut scanner = scan.scanner(lane.open());
                     for batch in assigned {
-                        if !scanner.send_batch(batch, initial_budget, &tx) {
+                        if !scanner.send_batch(batch, &tx) {
                             break;
                         }
                     }
@@ -1008,7 +945,6 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
                 for lane in (0..workers).cycle().take(batches.len()) {
                     loop {
                         let batch = receivers[lane].recv().map_err(|_| failed())?;
-                        charge(&mut self.budget, batch.work_used)?;
                         for matched in batch.matched {
                             (self.visit)(matched)?;
                             self.found = true;
@@ -1029,121 +965,175 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
                 result = result.and(handle.join().map_err(|_| failed()));
             }
             result
-        })
+        })?;
+        Ok(reader)
+    }
+}
+
+/// Paths of an index or a listed tree, in order.
+enum Rows<'a> {
+    Index(&'a IndexView),
+    Tree(&'a [IndexEntry]),
+}
+
+impl<'a> Rows<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Index(index) => index.len(),
+            Self::Tree(entries) => entries.len(),
+        }
     }
 
-    fn file_with_scratch(
-        &mut self,
-        revision: &[u8],
-        path: &[u8],
-        data: &[u8],
-        binary: bool,
-        scratch: &mut FileScratch,
-    ) -> Result<(), Error> {
-        let stats = self.stats.as_deref();
-        if let Some(matched) = match_file(
-            self.query,
-            &self.patterns,
-            revision,
-            &[],
-            path,
-            data,
-            binary,
-            &mut scratch.folded,
-            &mut scratch.states,
-            &mut self.budget,
-            true,
-            stats,
-        )? {
-            (self.visit)(matched)?;
-            self.found = true;
+    fn path(&self, position: usize) -> &'a [u8] {
+        match self {
+            Self::Index(index) => index.path(position),
+            Self::Tree(entries) => &entries[position].path,
         }
-        Ok(())
+    }
+
+    fn mode_and_stage(&self, position: usize) -> (u32, u32) {
+        match self {
+            Self::Index(index) => (index.mode(position), index.stage(position).into()),
+            Self::Tree(entries) => (entries[position].mode, entries[position].stage),
+        }
+    }
+
+    fn id(&self, position: usize) -> Option<crate::ObjectId> {
+        match self {
+            Self::Index(index) => index.get(position).map(|entry| entry.id),
+            Self::Tree(entries) => Some(entries[position].id),
+        }
+    }
+}
+
+/// Where file contents come from.
+enum Reader<'a> {
+    Worktree(&'a Anchor, WorktreeDirCache<'a>),
+    Objects(&'a Repository, Box<InspectionObjects>),
+}
+
+/// What a lane needs to open its own [`Reader`].
+enum Fork<'a> {
+    Worktree(&'a Anchor),
+    Objects(&'a Repository, Box<InspectionObjects>),
+}
+
+impl<'a> Fork<'a> {
+    fn open(self) -> Reader<'a> {
+        match self {
+            Self::Worktree(root) => Reader::Worktree(root, WorktreeDirCache::new(root)),
+            Self::Objects(repo, objects) => Reader::Objects(repo, objects),
+        }
+    }
+}
+
+impl<'a> Reader<'a> {
+    /// Lanes must not each fetch a promised blob or follow a replacement
+    /// whose object database is not local to the repository.
+    fn concurrent(&self) -> Result<bool, Error> {
+        match self {
+            Self::Worktree(..) => Ok(true),
+            Self::Objects(repo, _) => Ok(repo.inner.object_database()?.local_only()),
+        }
+    }
+
+    fn fork(&self) -> Result<Fork<'a>, Error> {
+        match self {
+            Self::Worktree(root, _) => Ok(Fork::Worktree(root)),
+            Self::Objects(repo, _objects) => {
+                #[cfg(unix)]
+                if let Some(reader) = _objects.history_reader() {
+                    return Ok(Fork::Objects(repo, Box::new(reader)));
+                }
+                let objects = InspectionObjects::new(repo, &repo.common_anchor()?)?;
+                Ok(Fork::Objects(repo, Box::new(objects)))
+            }
+        }
     }
 }
 
 #[derive(Clone, Copy)]
-struct WorktreeScan<'a> {
-    root: &'a Anchor,
+struct Scan<'a> {
+    revision: &'a [u8],
     prefix: &'a [u8],
-    source: AttributeSource<'a>,
+    attributes: AttributeSource<'a>,
     query: &'a Query<'a>,
-    patterns: &'a [Pattern],
+    patterns: &'a [lines::Search],
     stats: Option<&'a AtomicStats>,
 }
 
-impl<'a> WorktreeScan<'a> {
-    fn scanner(self) -> Scanner<'a> {
+impl<'a> Scan<'a> {
+    fn scanner<'r>(self, reader: Reader<'r>) -> Scanner<'a, 'r> {
         Scanner {
             scan: self,
-            dirs: WorktreeDirCache::new(self.root),
-            scratch: FileScratch::default(),
-            attrs: DiffAttributes {
-                source: self.source,
+            reader,
+            data: Vec::new(),
+            attributes: DiffAttributes {
+                source: self.attributes,
                 ..Default::default()
             },
+            matcher: Matcher::new(self.query, self.patterns),
         }
     }
 }
 
-struct Scanner<'a> {
-    scan: WorktreeScan<'a>,
-    dirs: WorktreeDirCache<'a>,
-    scratch: FileScratch,
-    attrs: DiffAttributes<'a>,
+struct Scanner<'a, 'r> {
+    scan: Scan<'a>,
+    reader: Reader<'r>,
+    data: Vec<u8>,
+    attributes: DiffAttributes<'a>,
+    matcher: Matcher<'a>,
 }
 
-impl Scanner<'_> {
-    fn file(
-        &mut self,
-        rel: &[u8],
-        budget: &mut usize,
-        intra_file: bool,
-    ) -> Result<Option<Matches>, Error> {
+impl Scanner<'_, '_> {
+    fn file(&mut self, item: &Item<'_>) -> Result<Option<Matches>, Error> {
         let scan = self.scan;
-        let scratch = &mut self.scratch;
-        let Some((len, parent)) = open_and_read_worktree_file(
-            scan.root,
-            &mut self.dirs,
-            rel,
-            &mut scratch.data,
-            scan.stats,
-        )?
-        else {
-            return Ok(None);
+        let parent;
+        let len = match (&mut self.reader, item.id) {
+            (Reader::Worktree(root, dirs), _) => {
+                let file =
+                    open_and_read_worktree_file(root, dirs, item.path, &mut self.data, scan.stats)?;
+                let Some((len, held)) = file else {
+                    return Ok(None);
+                };
+                parent = Some(held);
+                len
+            }
+            (Reader::Objects(_, objects), Some(id)) => {
+                if let Some(stats) = scan.stats {
+                    stats.count_worker_path();
+                }
+                self.data = blob(objects, id)?;
+                parent = None;
+                self.data.len()
+            }
+            (Reader::Objects(..), None) => return Ok(None),
         };
-        let data = &scratch.data[..len];
-        let binary = self.attrs.binary(scan.query, rel, data, Some(&parent))?;
+        let attributes = &mut self.attributes;
         let result = match_file(
-            scan.query,
-            scan.patterns,
-            &[],
-            scan.prefix,
-            rel,
-            data,
-            binary,
-            &mut scratch.folded,
-            &mut scratch.states,
-            budget,
-            intra_file,
-            scan.stats,
+            &scan,
+            &mut self.matcher,
+            item.path,
+            &self.data[..len],
+            |data| attributes.binary(scan.query, item.path, data, parent.as_ref()),
         );
-        scratch.trim_large_buffer();
+        if self.data.capacity() > SCRATCH_RETAIN_CAP {
+            self.data = Vec::new();
+        }
+        self.matcher.trim(SCRATCH_RETAIN_CAP);
         result
     }
 
     fn send_batch(
         &mut self,
-        paths: &[&[u8]],
-        initial_budget: usize,
+        items: &[Item<'_>],
         tx: &std::sync::mpsc::SyncSender<WorkerBatch>,
     ) -> bool {
-        let mut remaining = initial_budget;
         let mut matched = Vec::new();
         let mut retained = 0usize;
-        for (i, &rel) in paths.iter().enumerate() {
+        for (i, item) in items.iter().enumerate() {
             let mut error = None;
-            match self.file(rel, &mut remaining, false) {
+            match self.file(item) {
                 Ok(Some(entry)) => {
                     retained = retained.saturating_add(entry.estimated_bytes());
                     matched.push(entry);
@@ -1151,7 +1141,7 @@ impl Scanner<'_> {
                 Ok(None) => {}
                 Err(err) => error = Some(err),
             }
-            let last = i + 1 == paths.len();
+            let last = i + 1 == items.len();
             // Three queued and one in progress. Matches for a single file are
             // indivisible and may exceed the target on their own.
             if !last && error.is_none() && retained < WORKER_RETAIN_BYTES / 4 {
@@ -1164,489 +1154,161 @@ impl Scanner<'_> {
                 stats.worker_flushes.fetch_add(1, Ordering::Relaxed);
             }
             let stop = error.is_some();
-            if tx
-                .send(WorkerBatch {
-                    matched: std::mem::take(&mut matched),
-                    work_used: initial_budget - remaining,
-                    last,
-                    error,
-                })
-                .is_err()
-                || stop
-            {
+            let batch = WorkerBatch {
+                matched: std::mem::take(&mut matched),
+                last,
+                error,
+            };
+            if tx.send(batch).is_err() || stop {
                 return false;
             }
             retained = 0;
-            remaining = initial_budget;
         }
         true
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn match_file(
-    query: &Query<'_>,
-    patterns: &[Pattern],
-    revision: &[u8],
-    prefix: &[u8],
-    rel: &[u8],
+    scan: &Scan<'_>,
+    matcher: &mut Matcher<'_>,
+    path: &[u8],
     data: &[u8],
-    binary: bool,
-    folded: &mut Vec<u8>,
-    states: &mut Vec<bool>,
-    budget: &mut usize,
-    allow_intra_file_threads: bool,
-    stats: Option<&AtomicStats>,
+    binary: impl FnOnce(&[u8]) -> Result<bool, Error>,
 ) -> Result<Option<Matches>, Error> {
+    let query = scan.query;
     if data.len() > FILE_LIMIT {
         return Err(Error::UnsupportedCapability(
             "grep input exceeds file size limit",
         ));
     }
+    // Bounds pattern backtracking and retained lines, not bytes scanned.
+    let mut budget = FILE_LIMIT;
+    let mut lines = matcher.lines(data, &mut budget)?;
+    let mut next = lines.next(&mut budget)?;
+    if !data.is_empty()
+        && lines.literals_absent()
+        && let Some(stats) = scan.stats
+    {
+        stats.prefilter_skips.fetch_add(1, Ordering::Relaxed);
+    }
+    if next.is_none() != query.without_match {
+        return Ok(None);
+    }
+    // Attributes only matter for a file which would be reported.
+    let binary = binary(data)?;
     if binary && query.binary == Binary::Skip {
         return Ok(None);
     }
-    let mut selected_lines = Vec::new();
-    let hits = if !allow_intra_file_threads
-        && query.before == 0
-        && query.after == 0
-        && let Some((needle, finder)) = single_literal(query, patterns)
-    {
-        scan_single_fixed(
-            query,
-            needle,
-            finder,
-            data,
-            binary,
-            false,
-            budget,
-            stats,
-            Some(&mut selected_lines),
-        )?
-    } else {
-        matches_in_file(
-            query,
-            patterns,
-            data,
-            binary,
-            folded,
-            states,
-            budget,
-            allow_intra_file_threads,
-            stats,
-        )?
-    };
-    let count = hits.count;
-    if (count == 0) != query.without_match {
-        return Ok(None);
-    }
-    if !hits.indices.is_empty() {
-        let mut spans = Vec::<(usize, usize)>::new();
-        for &index in &hits.indices {
-            let start = index.saturating_sub(query.before);
-            let end = index.saturating_add(query.after);
-            if let Some(last) = spans
-                .last_mut()
-                .filter(|last| start <= last.1.saturating_add(1))
-            {
-                last.1 = end;
-            } else {
-                charge(budget, size_of::<(usize, usize)>())?;
-                spans.push((start, end));
-            }
+    let mut count = 0;
+    let mut selected = Vec::new();
+    let (mut number, mut counted) = (0, 0);
+    while let Some(line) = next {
+        count += 1;
+        if binary && !query.summary {
+            break;
         }
-        let mut spans = spans.into_iter().peekable();
-        let mut hit_indices = hits.indices.into_iter().peekable();
-        for (index, bytes) in lines(data).enumerate() {
-            while spans.peek().is_some_and(|&(_, end)| end < index) {
-                spans.next();
-            }
-            let Some(&(start, _)) = spans.peek() else {
-                break;
-            };
-            if start <= index {
-                charge(budget, size_of::<Line>().saturating_add(bytes.len()))?;
-                selected_lines.push(Line {
-                    number: index + 1,
-                    selected: hit_indices.next_if_eq(&index).is_some(),
-                    bytes: bytes.to_vec(),
-                });
-            }
+        if !query.summary {
+            charge(&mut budget, size_of::<Line>())?;
+            number += count_newlines(&data[counted..line.start]);
+            counted = line.start;
+            selected.push((number, line));
         }
+        next = lines.next(&mut budget)?;
     }
-    let path = if prefix.is_empty() {
-        rel.to_vec()
+    let lines = if query.before == 0 && query.after == 0 {
+        if lines.literal()
+            && let Some(stats) = scan.stats
+        {
+            stats
+                .direct_lines
+                .fetch_add(selected.len(), Ordering::Relaxed);
+        }
+        selected
+            .into_iter()
+            .map(|(n, line)| (n, true, line))
+            .collect()
     } else {
-        [prefix, rel].concat()
+        with_context(query, data, &selected, &mut budget)?
     };
+    let mut bytes = Vec::with_capacity(lines.iter().map(|(_, _, line)| line.len()).sum());
+    for (_, _, line) in &lines {
+        bytes.extend_from_slice(&data[line.clone()]);
+    }
+    let shared = Arc::new(bytes);
+    let mut end = 0;
+    let lines = lines.into_iter().map(|(number, selected, line)| {
+        let start = end;
+        end += line.len();
+        Line {
+            number: number + 1,
+            selected,
+            bytes: LineBytes {
+                data: Arc::clone(&shared),
+                range: start..end,
+            },
+        }
+    });
     Ok(Some(Matches {
-        revision: revision.to_vec(),
-        path,
+        revision: scan.revision.to_vec(),
+        path: [scan.prefix, path].concat(),
         binary,
         count,
-        lines: selected_lines,
+        lines: lines.collect(),
     }))
 }
 
-#[derive(Default)]
-struct Hits {
-    indices: Vec<usize>,
-    count: usize,
-    lines: usize,
-}
-
-fn count_newlines(mut slice: &[u8]) -> usize {
-    let mut count = 0;
-    while let Some(pos) = slice.find_byte(b'\n') {
-        count += 1;
-        slice = &slice[pos + 1..];
-    }
-    count
-}
-
-fn count_lines(data: &[u8]) -> usize {
-    if data.is_empty() {
-        return 0;
-    }
-    count_newlines(data) + usize::from(!data.ends_with(b"\n"))
-}
-
-/// Whole-buffer SIMD `memmem` fast path for a single case-sensitive non-empty
-/// literal pattern without `-v`. Skips non-matching files with zero line
-/// splitting and jumps directly to matches when present.
-#[allow(clippy::too_many_arguments)]
-fn scan_single_fixed(
+/// Add the lines around each selected one, once each and in order.
+fn with_context(
     query: &Query<'_>,
-    needle: &[u8],
-    finder: &bstr::Finder<'static>,
     data: &[u8],
-    binary: bool,
-    need_lines: bool,
+    selected: &[(usize, Range<usize>)],
     budget: &mut usize,
-    stats: Option<&AtomicStats>,
-    mut direct: Option<&mut Vec<Line>>,
-) -> Result<Hits, Error> {
-    if data.is_empty() {
-        return Ok(Hits::default());
-    }
-    charge(budget, data.len().saturating_add(needle.len()).max(1))?;
-    let Some(first) = finder.find(data) else {
-        if let Some(stats) = stats {
-            stats.prefilter_skips.fetch_add(1, Ordering::Relaxed);
-        }
-        return Ok(Hits {
-            lines: if need_lines { count_lines(data) } else { 0 },
-            ..Hits::default()
-        });
+) -> Result<Vec<(usize, bool, Range<usize>)>, Error> {
+    let mut lines = Vec::new();
+    // The first line not yet emitted, by number and offset.
+    let (mut number, mut at) = (0usize, 0usize);
+    let line_from = |at: usize| {
+        let rest = &data[at..];
+        at..at + rest.find_byte(b'\n').unwrap_or(rest.len())
     };
-    if query.without_match && !query.word {
-        return Ok(Hits {
-            count: 1,
-            lines: if need_lines { count_lines(data) } else { 0 },
-            ..Hits::default()
-        });
-    }
-    let need_indices = !(query.summary || binary);
-    let mut hits = Hits::default();
-    let mut m = first;
-    let mut line_start = 0usize;
-    let mut line_idx = 0usize;
-    let mut previous = None;
-    loop {
-        let ls = data[line_start..m]
-            .rfind_byte(b'\n')
-            .map_or(line_start, |i| line_start + i + 1);
-        let le = data[m..].find_byte(b'\n').map_or(data.len(), |i| m + i);
-        if need_indices && ls > line_start {
-            line_idx += count_newlines(&data[line_start..ls]);
+    for (i, (hit, line)) in selected.iter().enumerate() {
+        // Step back over whole lines, but not past those already emitted.
+        let mut first = line.start;
+        let mut before = hit.saturating_sub(number).min(query.before);
+        let mut from = hit - before;
+        while before > 0 {
+            first = data[at..first - 1]
+                .rfind_byte(b'\n')
+                .map_or(at, |i| at + i + 1);
+            before -= 1;
         }
-        line_start = ls;
-        let line = &data[ls..le];
-        let matched =
-            !query.word || (word_start(line, m - ls) && word_end(line, m - ls + needle.len()));
-        if matched {
-            hits.count += 1;
-            if query.without_match {
-                break;
-            }
-            if need_indices {
-                charge(budget, size_of::<usize>())?;
-                if let Some(output) = direct.as_deref_mut() {
-                    // The finder already identified the exact line. Preserve
-                    // the same work charges as the context span builder.
-                    if previous != Some(line_idx) {
-                        charge(budget, size_of::<(usize, usize)>())?;
-                    }
-                    previous = Some(line_idx + 1);
-                    if let Some(stats) = stats {
-                        stats.direct_lines.fetch_add(1, Ordering::Relaxed);
-                    }
-                    charge(budget, size_of::<Line>().saturating_add(line.len()))?;
-                    output.push(Line {
-                        number: line_idx + 1,
-                        selected: true,
-                        bytes: line.to_vec(),
-                    });
-                } else {
-                    hits.indices.push(line_idx);
-                }
-            }
-            if le == data.len() {
-                break;
-            }
-            let next_pos = le + 1;
-            line_start = next_pos;
-            line_idx += 1;
-            match finder.find(&data[next_pos..]) {
-                Some(rel) => m = next_pos + rel,
-                None => break,
-            }
-        } else {
-            charge(budget, needle.len())?;
-            let next_pos = m + 1;
-            match finder.find(&data[next_pos..]) {
-                Some(rel) => m = next_pos + rel,
-                None => break,
-            }
+        while first < line.start {
+            charge(budget, size_of::<Line>())?;
+            let context = line_from(first);
+            first = context.end + 1;
+            lines.push((from, false, context));
+            from += 1;
+        }
+        lines.push((*hit, true, line.clone()));
+        (number, at) = (hit + 1, line.end + 1);
+        let limit = selected.get(i + 1).map_or(usize::MAX, |(next, _)| *next);
+        let limit = limit.min(hit.saturating_add(query.after).saturating_add(1));
+        while number < limit && at < data.len() {
+            charge(budget, size_of::<Line>())?;
+            let context = line_from(at);
+            at = context.end + 1;
+            lines.push((number, false, context));
+            number += 1;
         }
     }
-    if need_lines {
-        hits.lines = count_lines(data);
-    }
-    Ok(hits)
+    Ok(lines)
 }
 
-/// Whole-buffer quick rejection when all patterns are non-empty literals and
-/// `!query.invert`. Returns `Ok(Some(hits))` when the buffer is proven to have
-/// zero matches (avoiding all line splitting).
-fn prefilter_fixed_none(
-    query: &Query<'_>,
-    patterns: &[Pattern],
-    data: &[u8],
-    need_lines: bool,
-    budget: &mut usize,
-    stats: Option<&AtomicStats>,
-) -> Result<Option<Hits>, Error> {
-    if query.invert || patterns.is_empty() || data.is_empty() {
-        return Ok(None);
-    }
-    let all_nonempty_fixed = patterns.iter().all(|p| {
-        matches!(
-            p,
-            Pattern::Fixed { needle, .. } if !needle.is_empty() && !needle.contains(&b'\n')
-        )
-    });
-    if !all_nonempty_fixed {
-        return Ok(None);
-    }
-    let any_possible = if !query.ignore_case {
-        patterns.iter().any(|p| match p {
-            Pattern::Fixed { finder, .. } => finder.find(data).is_some(),
-            _ => true,
-        })
-    } else {
-        patterns.iter().any(|p| match p {
-            Pattern::Fixed { needle, .. } => {
-                let first = needle[0];
-                if first.is_ascii_lowercase() {
-                    data.find_byteset([first, first.to_ascii_uppercase()])
-                        .is_some()
-                } else {
-                    data.find_byte(first).is_some()
-                }
-            }
-            _ => true,
-        })
-    };
-    if any_possible {
-        return Ok(None);
-    }
-    for p in patterns {
-        if let Pattern::Fixed { needle, .. } = p {
-            charge(budget, data.len().saturating_add(needle.len()).max(1))?;
-        }
-    }
-    if let Some(stats) = stats {
-        stats.prefilter_skips.fetch_add(1, Ordering::Relaxed);
-    }
-    Ok(Some(Hits {
-        lines: if need_lines { count_lines(data) } else { 0 },
-        ..Hits::default()
-    }))
-}
-
-fn single_literal<'a>(
-    query: &Query<'_>,
-    patterns: &'a [Pattern],
-) -> Option<(&'a [u8], &'a bstr::Finder<'static>)> {
-    if !query.invert
-        && !query.ignore_case
-        && let [Pattern::Fixed { needle, finder }] = patterns
-        && !needle.is_empty()
-        && !needle.contains(&b'\n')
-    {
-        Some((needle, finder))
-    } else {
-        None
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scan(
-    query: &Query<'_>,
-    patterns: &[Pattern],
-    data: &[u8],
-    binary: bool,
-    need_lines: bool,
-    folded: &mut Vec<u8>,
-    states: &mut Vec<bool>,
-    budget: &mut usize,
-    stats: Option<&AtomicStats>,
-) -> Result<Hits, Error> {
-    if let Some((needle, finder)) = single_literal(query, patterns) {
-        return scan_single_fixed(
-            query, needle, finder, data, binary, need_lines, budget, stats, None,
-        );
-    }
-    if let Some(empty) = prefilter_fixed_none(query, patterns, data, need_lines, budget, stats)? {
-        return Ok(empty);
-    }
-    let mut hits = Hits::default();
-    for (index, line) in lines(data).enumerate() {
-        hits.lines += 1;
-        let line = if query.ignore_case {
-            folded.clear();
-            folded.extend(line.iter().map(u8::to_ascii_lowercase));
-            folded.as_slice()
-        } else {
-            line
-        };
-        let mut selected = false;
-        for pattern in patterns {
-            if pattern.matches_word(line, states, budget, query.word)? {
-                selected = true;
-                break;
-            }
-        }
-        if selected != query.invert {
-            hits.count += 1;
-            if query.without_match {
-                break;
-            }
-            if !(query.summary || binary) {
-                charge(budget, size_of::<usize>())?;
-                hits.indices.push(index);
-            }
-        }
-    }
-    Ok(hits)
-}
-
-// Split only at line boundaries. Join in file order before coalescing
-// context so a match near a worker boundary sees both neighboring lines.
-#[allow(clippy::too_many_arguments)]
-fn matches_in_file(
-    query: &Query<'_>,
-    patterns: &[Pattern],
-    data: &[u8],
-    binary: bool,
-    folded: &mut Vec<u8>,
-    states: &mut Vec<bool>,
-    budget: &mut usize,
-    allow_intra_file_threads: bool,
-    stats: Option<&AtomicStats>,
-) -> Result<Hits, Error> {
-    const BLOCK: usize = 256 * 1024;
-    if !allow_intra_file_threads
-        || data.len() < 2 * BLOCK
-        || query.threads == 1
-        || query.without_match
-    {
-        return scan(
-            query, patterns, data, binary, false, folded, states, budget, stats,
-        );
-    }
-    let workers = worker_count(query).min(4).min(data.len() / BLOCK);
-    if workers <= 1 {
-        return scan(
-            query, patterns, data, binary, false, folded, states, budget, stats,
-        );
-    }
-    let width = data.len().div_ceil(workers);
-    let initial = *budget;
-    std::thread::scope(|scope| {
-        let mut pending = Vec::new();
-        let mut rest = data;
-        while rest.len() > width {
-            let Some(offset) = rest[width..].find_byte(b'\n') else {
-                break;
-            };
-            let (part, tail) = rest.split_at(width + offset + 1);
-            rest = tail;
-            pending.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                let mut remaining = initial;
-                let mut worker_folded = Vec::new();
-                let mut worker_states = Vec::new();
-                let hits = scan(
-                    query,
-                    patterns,
-                    part,
-                    binary,
-                    true,
-                    &mut worker_folded,
-                    &mut worker_states,
-                    &mut remaining,
-                    stats,
-                )?;
-                Ok::<_, Error>((hits, initial - remaining))
-            })?);
-        }
-        let tail = scan(
-            query, patterns, rest, binary, false, folded, states, budget, stats,
-        )?;
-        let mut result = Hits::default();
-        let mut append = |hits: Hits| {
-            result
-                .indices
-                .extend(hits.indices.into_iter().map(|i| i + result.lines));
-            result.lines += hits.lines;
-            result.count += hits.count;
-        };
-        for worker in pending {
-            let (hits, work) = worker
-                .join()
-                .map_err(|_| Error::UnsupportedCapability("grep worker failed"))??;
-            charge(budget, work)?;
-            append(hits);
-        }
-        append(tail);
-        Ok(result)
-    })
-}
-
-struct Lines<'a>(&'a [u8]);
-
-impl<'a> Iterator for Lines<'a> {
-    type Item = &'a [u8];
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.0.is_empty() {
-            return None;
-        }
-        match self.0.find_byte(b'\n') {
-            Some(end) => {
-                let line = &self.0[..end];
-                self.0 = &self.0[end + 1..];
-                Some(line)
-            }
-            None => Some(std::mem::take(&mut self.0)),
-        }
-    }
-}
-
-fn lines(data: &[u8]) -> Lines<'_> {
-    Lines(data)
+fn count_newlines(data: &[u8]) -> usize {
+    // Blocks short enough for a byte counter vectorize well.
+    data.chunks(usize::from(u8::MAX))
+        .map(|block| usize::from(block.iter().map(|&b| u8::from(b == b'\n')).sum::<u8>()))
+        .sum()
 }
 
 fn charge(budget: &mut usize, work: usize) -> Result<(), Error> {
@@ -1919,24 +1581,10 @@ mod tests {
     }
 
     #[test]
-    fn simd_lines_matches_split_inclusive() {
-        for sample in [
-            b"".as_slice(),
-            b"\n",
-            b"\n\n",
-            b"a",
-            b"a\n",
-            b"a\nb",
-            b"a\r\nb\r\n",
-            b"\na\n\nb",
-        ] {
-            let expected: Vec<&[u8]> = sample
-                .split_inclusive(|&b| b == b'\n')
-                .map(|line| line.strip_suffix(b"\n").unwrap_or(line))
-                .collect();
-            let actual: Vec<&[u8]> = lines(sample).collect();
-            assert_eq!(actual, expected, "{sample:?}");
-            assert_eq!(count_lines(sample), expected.len(), "{sample:?}");
+    fn newline_counts_cross_counter_blocks() {
+        for len in [0, 1, 254, 255, 256, 511, 1021] {
+            assert_eq!(count_newlines(&vec![b'\n'; len]), len);
+            assert_eq!(count_newlines(&b"a\n".repeat(len)), len);
         }
     }
 }

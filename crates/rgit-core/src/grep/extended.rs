@@ -145,7 +145,7 @@ impl Parser<'_> {
     }
 }
 
-enum State {
+pub(super) enum State {
     Accept,
     Byte(Atom, usize),
     Branch(usize, usize),
@@ -161,8 +161,14 @@ enum Condition {
 }
 
 pub(crate) struct Regex {
-    states: Vec<State>,
-    start: usize,
+    pub(super) states: Vec<State>,
+    pub(super) start: usize,
+    /// Every match contains one of these. Empty if nothing useful is known.
+    pub(super) literals: Vec<bstr::Finder<'static>>,
+    /// Finding one of `literals` anywhere is a match.
+    pub(super) complete: bool,
+    /// The single string matched, if the pattern is an unanchored literal.
+    pub(super) exact: Option<Vec<u8>>,
     reverse: Vec<Vec<(usize, Condition)>>,
 }
 
@@ -176,10 +182,7 @@ impl Regex {
         if !parser.input.is_empty() {
             return Err(invalid());
         }
-        let mut states = vec![State::Accept];
-        let mut expansion_budget = MAX_STATES;
-        let start = emit(&expr, 0, &mut states, &mut expansion_budget)?;
-        Ok(Self::new(states, start))
+        Self::new(&expr)
     }
 
     pub(super) fn from_basic(
@@ -187,30 +190,25 @@ impl Regex {
         end: bool,
         atoms: Vec<(Atom, bool)>,
     ) -> Result<Self, Error> {
-        let mut states = vec![State::Accept];
-        let mut next = if end {
-            push(&mut states, State::End(0))?
-        } else {
-            0
-        };
-        for (atom, star) in atoms.into_iter().rev() {
+        let terms = atoms.into_iter().map(|(atom, star)| {
+            let term = Expr::Atom(atom);
             if star {
-                let branch = states.len();
-                let take = branch + 1;
-                push(&mut states, State::Branch(take, next))?;
-                push(&mut states, State::Byte(atom, branch))?;
-                next = branch;
+                Expr::Repeat(Box::new(term), 0, None)
             } else {
-                next = push(&mut states, State::Byte(atom, next))?;
+                term
             }
-        }
-        if start {
-            next = push(&mut states, State::Start(next))?;
-        }
-        Ok(Self::new(states, next))
+        });
+        let start = start.then_some(Expr::Start);
+        let end = end.then_some(Expr::End);
+        Self::new(&Expr::Sequence(
+            start.into_iter().chain(terms).chain(end).collect(),
+        ))
     }
 
-    fn new(states: Vec<State>, start: usize) -> Self {
+    fn new(expr: &Expr) -> Result<Self, Error> {
+        let mut states = vec![State::Accept];
+        let mut expansion_budget = MAX_STATES;
+        let start = emit(expr, 0, &mut states, &mut expansion_budget)?;
         let mut reverse = vec![Vec::new(); states.len()];
         for (index, state) in states.iter().enumerate() {
             match *state {
@@ -223,11 +221,30 @@ impl Regex {
                 State::Accept | State::Byte(_, _) => {}
             }
         }
-        Self {
+        let found = literals(expr);
+        let anchored = states
+            .iter()
+            .any(|state| matches!(state, State::Start(_) | State::End(_)));
+        let exact = match found.exact.as_deref() {
+            Some([only]) if !anchored && !only.is_empty() => Some(only.clone()),
+            _ => None,
+        };
+        let complete = !anchored && found.exact.is_some();
+        let literals = found
+            .required()
+            .filter(|set| shortest(set) >= MIN_LITERAL)
+            .unwrap_or_default()
+            .iter()
+            .map(|literal| bstr::Finder::new(literal).into_owned())
+            .collect();
+        Ok(Self {
             states,
             start,
+            literals,
+            complete,
+            exact,
             reverse,
-        }
+        })
     }
 
     pub(super) fn matches(
@@ -285,7 +302,11 @@ impl Regex {
         false
     }
 
-    fn longest_word_match(&self, line: &[u8], budget: &mut usize) -> Result<bool, Error> {
+    pub(super) fn longest_word_match(
+        &self,
+        line: &[u8],
+        budget: &mut usize,
+    ) -> Result<bool, Error> {
         // Git checks word boundaries against the longest match at a given
         // start. Work backwards so overlapping matches share their suffixes.
         let mut at = vec![None; self.states.len()];
@@ -422,6 +443,128 @@ struct Scratch {
     next: Vec<(usize, usize)>,
     seen: Vec<(usize, usize)>,
     generation: usize,
+}
+
+/// Strings shorter than this occur in too many lines to be worth finding.
+const MIN_LITERAL: usize = 2;
+const MAX_LITERALS: usize = 8;
+const MAX_LITERAL: usize = 256;
+
+/// `exact` lists every string an expression matches, anchors aside.
+/// `required` is a set of which every match contains at least one.
+#[derive(Default)]
+struct Literals {
+    exact: Option<Vec<Vec<u8>>>,
+    required: Option<Vec<Vec<u8>>>,
+}
+
+impl Literals {
+    fn exact(set: Vec<Vec<u8>>) -> Self {
+        Self {
+            exact: Some(set),
+            required: None,
+        }
+    }
+
+    fn required(&self) -> Option<&[Vec<u8>]> {
+        self.exact.as_deref().or(self.required.as_deref())
+    }
+}
+
+fn shortest(set: &[Vec<u8>]) -> usize {
+    set.iter().map(Vec::len).min().unwrap_or(0)
+}
+
+fn literals(expression: &Expr) -> Literals {
+    match expression {
+        Expr::Atom(Atom::Any) => Literals::default(),
+        // Lines never contain a newline, so do not look for one.
+        Expr::Atom(Atom::Byte(b'\n')) => Literals::default(),
+        Expr::Atom(Atom::Byte(byte)) => Literals::exact(vec![vec![*byte]]),
+        Expr::Atom(Atom::Class(members)) => {
+            let set = (0..=u8::MAX).filter(|&b| members[usize::from(b)]);
+            let set: Vec<_> = set.take(MAX_LITERALS + 1).map(|b| vec![b]).collect();
+            if set.is_empty() || set.len() > MAX_LITERALS || set.contains(&vec![b'\n']) {
+                Literals::default()
+            } else {
+                Literals::exact(set)
+            }
+        }
+        Expr::Start | Expr::End => Literals::exact(vec![Vec::new()]),
+        Expr::Alternatives(parts) => {
+            let parts: Vec<_> = parts.iter().map(literals).collect();
+            let union = |sets: Option<Vec<&[Vec<u8>]>>| {
+                let mut set = sets?.concat();
+                set.sort_unstable();
+                set.dedup();
+                (set.len() <= MAX_LITERALS).then_some(set)
+            };
+            Literals {
+                exact: union(parts.iter().map(|p| p.exact.as_deref()).collect()),
+                required: union(parts.iter().map(Literals::required).collect()),
+            }
+        }
+        Expr::Sequence(parts) => {
+            let mut whole = true;
+            let mut run = vec![Vec::new()];
+            let mut best: Option<Vec<Vec<u8>>> = None;
+            let mut offer = |set: &[Vec<u8>]| {
+                let better = best
+                    .as_ref()
+                    .is_none_or(|best| (shortest(set), best.len()) > (shortest(best), set.len()));
+                if better {
+                    best = Some(set.to_vec());
+                }
+            };
+            for part in parts {
+                let part = literals(part);
+                if let Some(next) = &part.exact {
+                    let joined = run.len() * next.len();
+                    let longest = |set: &[Vec<u8>]| set.iter().map(Vec::len).max().unwrap_or(0);
+                    if joined <= MAX_LITERALS && longest(&run) + longest(next) <= MAX_LITERAL {
+                        run = run
+                            .iter()
+                            .flat_map(|head| next.iter().map(|tail| [&head[..], tail].concat()))
+                            .collect();
+                        run.sort_unstable();
+                        run.dedup();
+                        continue;
+                    }
+                }
+                whole = false;
+                offer(&run);
+                if let Some(set) = part.required() {
+                    offer(set);
+                }
+                run = part.exact.unwrap_or_else(|| vec![Vec::new()]);
+            }
+            offer(&run);
+            Literals {
+                exact: whole.then_some(run),
+                required: best,
+            }
+        }
+        Expr::Repeat(term, min, max) => {
+            let term = literals(term);
+            match (*min, *max) {
+                (1, Some(1)) => term,
+                (0, Some(1)) => {
+                    let exact = term.exact.filter(|set| set.len() < MAX_LITERALS);
+                    exact.map_or_else(Literals::default, |mut set| {
+                        set.push(Vec::new());
+                        set.sort_unstable();
+                        set.dedup();
+                        Literals::exact(set)
+                    })
+                }
+                (0, _) => Literals::default(),
+                _ => Literals {
+                    exact: None,
+                    required: term.exact.or(term.required),
+                },
+            }
+        }
+    }
 }
 
 fn push(states: &mut Vec<State>, state: State) -> Result<usize, Error> {
