@@ -1869,6 +1869,9 @@ fn resolve_octopus_and_rebase_multiple_merge_bases_match_c_git() -> Result {
     // Octopus merge where head 1 updates .gitattributes (kept only in pending
     // memory until publication) and head 2 performs a content merge reading
     // .gitattributes through pending rather than directly from the ODB.
+    // Use merge/diff attributes (not bare `text`) so worktree bytes do not
+    // depend on Windows default `core.eol=crlf`, which rgit's unified checkout
+    // honors while C Git's legacy git-merge-one-file ignores.
     {
         let expected_dir = tempfile::tempdir()?;
         let actual_dir = tempfile::tempdir()?;
@@ -1886,7 +1889,7 @@ fn resolve_octopus_and_rebase_multiple_merge_bases_match_c_git() -> Result {
                         (
                             ".gitattributes",
                             "100644",
-                            b"*.a text\n*.b text\n*.c text\n*.d text\n*.txt text\n",
+                            b"*.a diff\n*.b diff\n*.c diff\n*.d diff\n*.txt merge=text\n",
                         ),
                         ("f.txt", "100644", b"1\n2\n3\n4\n5\n"),
                     ],
@@ -1903,7 +1906,7 @@ fn resolve_octopus_and_rebase_multiple_merge_bases_match_c_git() -> Result {
                         (
                             ".gitattributes",
                             "100644",
-                            b"*.md text\n*.b text\n*.c text\n*.d text\n*.txt text\n",
+                            b"*.md diff\n*.b diff\n*.c diff\n*.d diff\n*.txt merge=text\n",
                         ),
                         ("f.txt", "100644", b"1L\n2\n3\n4\n5\n"),
                     ],
@@ -1920,7 +1923,7 @@ fn resolve_octopus_and_rebase_multiple_merge_bases_match_c_git() -> Result {
                         (
                             ".gitattributes",
                             "100644",
-                            b"*.a text\n*.b text\n*.c text\n*.d text\n*.txt text\n*.rs text\n",
+                            b"*.a diff\n*.b diff\n*.c diff\n*.d diff\n*.txt merge=text\n*.rs diff\n",
                         ),
                         ("f.txt", "100644", b"1\n2\n3\n4\n5\n"),
                     ],
@@ -1937,7 +1940,7 @@ fn resolve_octopus_and_rebase_multiple_merge_bases_match_c_git() -> Result {
                         (
                             ".gitattributes",
                             "100644",
-                            b"*.a text\n*.b text\n*.c text\n*.d text\n*.txt text\n",
+                            b"*.a diff\n*.b diff\n*.c diff\n*.d diff\n*.txt merge=text\n",
                         ),
                         ("f.txt", "100644", b"1\n2\n3\n4\n5R2\n"),
                     ],
