@@ -167,7 +167,6 @@ fn generate_random_history(rng: &mut SplitMix64, commit_count: usize) -> String 
         .collect();
     let mut branch_started = vec![false; num_branches];
     let mut branch_last_mark: Vec<Option<usize>> = vec![None; num_branches];
-    let mut next_mark = 1usize;
 
     let templates: Vec<String> = (0..4)
         .map(|t| {
@@ -181,8 +180,7 @@ fn generate_random_history(rng: &mut SplitMix64, commit_count: usize) -> String 
 
     for step in 0..commit_count {
         let b = if step < 3 { 0 } else { rng.range(num_branches) };
-        let mark = next_mark;
-        next_mark += 1;
+        let mark = step + 1;
         let ts = 1_700_000_000 + step * 45 + rng.range(20);
         let author_id = rng.range(3);
 
