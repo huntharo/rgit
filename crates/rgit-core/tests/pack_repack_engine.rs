@@ -189,6 +189,15 @@ fn build_multi_branch_stream(commits: usize) -> String {
                 copy.len()
             ));
         }
+        // Revert-style identical root tree with a different parent tree (pinned regression
+        // for sequential vs parallel Stage 1b `diff_trees_history` parity).
+        if i == 150 || i == 152 {
+            let rev_body = format!("{template}pinned-revert-state\n");
+            s.push_str(&format!(
+                "M 100644 inline src/mod_0.rs\ndata {}\n{rev_body}\n",
+                rev_body.len()
+            ));
+        }
     }
     s
 }

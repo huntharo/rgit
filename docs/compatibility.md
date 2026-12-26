@@ -52,7 +52,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit ls-remote [-o <option>] [-b\|-h\|--branches\|--heads] [-t\|--tags] [--refs] [--symref] [--get-url] [--exit-code] [-q] [--sort=<key>] [<remote-or-url> [<pattern>...]]` | Advertised object IDs and ref names, followed by peeled tag IDs. An unborn HEAD has no object ID and produces no row even with `--symref`. Patterns match trailing path components with glob bytes. Sort keys are `refname`, `version:refname`/`v:refname` and `objectname`, optionally negated; the last key is primary. `--exit-code` exits 2 when nothing matches. `--get-url` prints the configured URL after one `insteadOf` rewrite without connecting. |
 | `rgit clone [-q] [--[no-]local] [-o <name>] [--server-option <option>] [--revision <rev>] [--[no-]reject-shallow] [-c <key=value>] [--shared] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--[no-]single-branch] [-b/--branch <name>] [--bare\|--mirror] [--no-checkout] [--no-hardlinks] [--reference <repo>]... [--reference-if-able <repo>]... [--dissociate] [--recurse-submodules\|--recursive] [--[no-]remote-submodules] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. A mirror is bare and maps all advertised shared refs to their original names with the mirror fetch refspec. The parent directory must already exist. See [object alternates](#object-alternates-reference-clones-and-atomic-push). `--recurse-submodules` sets `submodule.active=.` and then runs `submodule update --init --recursive`; a pathspec value is not accepted. A tree with gitlinks is checked out with empty module directories. |
 | `rgit fetch [--all\|--multiple] [-a\|--append] [-q] [-k] [-f] [--[no-]prune] [-t\|--[no-]tags] [--[no-]write-fetch-head] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url> [<refspec>...]]` | Refresh tracking refs, import objects, write `FETCH_HEAD` and record fetch reflogs. Depth can change even when the remote tip is unchanged. |
-| `rgit repack [-a\|--geometric=<factor>\|--cruft [--cruft-expiration=<approxidate>]] [-d] [-l\|--local] [-b\|--write-bitmap-index] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. With alternates, `-a` also copies reachable borrowed objects unless `-l` is given. Geometric mode folds the smallest overlapping packs and unpacked loose objects into one pack. It retains kept packs and cruft packs. Factors start at 2. Bitmap output in geometric mode requires `--write-midx`. `--cruft` packs reachable objects into a normal pack and unreachable objects into a separate cruft pack with a `.mtimes` v1 sidecar, expiring unreachable objects with `mtime <= cutoff` (while rescuing objects transitively reachable from newer kept cruft objects) when `--cruft-expiration` is given. New packs write `.rev` v1 reverse indexes when `pack.writeReverseIndex` is enabled (default `true`). |
+| `rgit repack [-a\|--geometric=<factor>\|--cruft [--cruft-expiration=<approxidate>]] [-d] [-f\|--no-reuse-delta] [-l\|--local] [-b\|--write-bitmap-index] [--write-midx] [--max-pack-size=<n>] [--keep-pack=<name>...] [--[no-]pack-kept-objects]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. `-f` / `--no-reuse-delta` (and `gc --aggressive`) recomputes all deltas from scratch via the deterministic hierarchical packfile v2 planner ([ADR-0012](decisions/0012-packfile-v2-hierarchical-delta.md)), respecting `pack.threads`, `repack.plannerMemoryLimit` (default `2 GiB`), and `pack.windowMemory`. With alternates, `-a` also copies reachable borrowed objects unless `-l` is given. Geometric mode folds the smallest overlapping packs and unpacked loose objects into one pack. It retains kept packs and cruft packs. Factors start at 2. Bitmap output in geometric mode requires `--write-midx`. `--cruft` packs reachable objects into a normal pack and unreachable objects into a separate cruft pack with a `.mtimes` v1 sidecar, expiring unreachable objects with `mtime <= cutoff` (while rescuing objects transitively reachable from newer kept cruft objects) when `--cruft-expiration` is given. New packs write `.rev` v1 reverse indexes when `pack.writeReverseIndex` is enabled (default `true`). |
 | `rgit gc [--auto] [--aggressive] [--prune=<date>\|--no-prune] [--[no-]cruft] [--cruft-expiration=<approxidate>] [--keep-largest-pack] [-q\|--quiet] [--no-detach]` | Consolidate packs, refresh MIDX and reachability bitmaps, expire reflogs, pack refs, and update the commit-graph. `--cruft` (or `gc.cruftPacks=true`) packs unreachable objects into a `.mtimes` v1 cruft pack and expires objects older than `--cruft-expiration` or `--prune`/`gc.pruneExpire`. Ordinary `gc` preserves existing cruft packs. |
 | `pack-refs` and `refs optimize` | Files pack tags and previously packed names by default. Support `--all`, `--[no-]prune`, `--auto`, `--[no-]include` and `--[no-]exclude`. Excluded loose overrides retain the previous packed value. Reftable compacts whole layers, with geometric suffix selection in automatic mode. Compaction honors explicit block capacity and validates restart interval bounds. The kernel encoder retains its fixed restart spacing of 16 records. |
 | `rgit maintenance run [--auto] [--quiet] [--no-detach] [--task=<task>...]` | Run native GC, commit-graph, loose-object packing, incremental repack, pack-refs, and prefetch tasks. |
@@ -4860,14 +4860,25 @@ active and `core.commitGraph` is not disabled) to fail with exit 128 and
   `--changed-paths`, `--size-multiple`, and `--max-commits` across SHA-1 and
   SHA-256. Mutually exclusive selectors fail with Git's `use at most one of
   --reachable, --stdin-commits, or --stdin-packs` diagnostic.
-- **`rgit repack`** supports `--max-pack-size=<n>` (with optional `k`/`m`/`g`
-  suffix, `pack.packSizeLimit` fallback, 1 MiB minimum clamp with warning, and
-  oversized single-object packs), repeatable `--keep-pack=<pack-name>` (`.pack`
-  or `.idx`), and `--[no-]pack-kept-objects`. Kept packs are preserved intact
-  without repacking their objects (`.keep` packs include their objects when
-  `--pack-kept-objects` is given or implicitly for single-pack `-b` bitmaps
-  without `--write-midx`). Split repacks disable single-pack `-b` bitmaps
-  without `--write-midx` and support multi-pack bitmaps with `-m -b`.
+- **`rgit repack`** supports `-f` / `--no-reuse-delta`, `--max-pack-size=<n>`
+  (with optional `k`/`m`/`g` suffix, `pack.packSizeLimit` fallback, 1 MiB
+  minimum clamp with warning, and oversized single-object packs), repeatable
+  `--keep-pack=<pack-name>` (`.pack` or `.idx`), and `--[no-]pack-kept-objects`.
+  Kept packs are preserved intact without repacking their objects (`.keep`
+  packs include their objects when `--pack-kept-objects` is given or implicitly
+  for single-pack `-b` bitmaps without `--write-midx`). Split repacks use the
+  hierarchical planner with depth-0 base promotion across pack boundaries so
+  every split pack is self-contained with zero cross-pack `OFS_DELTA`
+  references; split repacks disable single-pack `-b` bitmaps without
+  `--write-midx` and support multi-pack bitmaps with `-m -b`.
+  Configuration keys `pack.threads` (`0`/unset = `min(8, available_parallelism)`),
+  `repack.plannerMemoryLimit` (default `2 GiB`, `k`/`m`/`g` suffixes, `0` =
+  unlimited), and `pack.windowMemory` (`0`/unset = unlimited) honor CLI `-c`
+  overrides and fail closed before any write on invalid values; output `.pack`,
+  `.idx`, and `.rev` bytes are deterministic across thread counts
+  ([ADR-0012](decisions/0012-packfile-v2-hierarchical-delta.md)). Ordinary
+  `repack -a -d` (without `-f` or `gc --aggressive`) retains existing delta
+  reuse without automatic bloat promotion.
 
 ### Local fork synchronization (PWR-884)
 
