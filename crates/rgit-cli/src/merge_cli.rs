@@ -9,7 +9,7 @@ pub(super) fn configure(
     args: &mut MergeArgs,
 ) -> Result<(MergePolicy, Option<u8>)> {
     use MergePolicy::{FastForward, FastForwardOnly, NoFastForward};
-    if args.target.is_empty() {
+    if args.action.target.is_empty() {
         return Ok((FastForward, None));
     }
     let mut policy = match setting(settings, b"merge", None, b"ff") {

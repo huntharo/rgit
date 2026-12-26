@@ -17,6 +17,13 @@ use std::{
 pub(crate) struct Input {
     #[command(flatten)]
     source: Box<Source>,
+    #[command(flatten)]
+    meta: InputMeta,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct InputMeta {
     #[arg(long, conflicts_with = "reset_author")]
     author: Option<OsString>,
     #[arg(long)]
@@ -76,22 +83,23 @@ pub(crate) struct Prepared {
 
 impl Context<'_> {
     fn author(&self, input: &Input, reused: Option<Signature>) -> Result<Option<Signature>> {
-        if input.reset_author && !self.amend && reused.is_none() {
+        let meta = &input.meta;
+        if meta.reset_author && !self.amend && reused.is_none() {
             return Err("--reset-author requires -C, -c or --amend".into());
         }
-        let mut author = if !input.reset_author
+        let mut author = if !meta.reset_author
             && let Some(author) = reused
         {
             author
-        } else if self.amend && !input.reset_author {
-            if input.author.is_none() && input.date.is_none() {
+        } else if self.amend && !meta.reset_author {
+            if meta.author.is_none() && meta.date.is_none() {
                 return Ok(None);
             }
             self.repo.commit_source(BStr::new(b"HEAD"))?.0
         } else {
             identity_with_stack(self.repo, "AUTHOR", self.now, self.settings)?
         };
-        if let Some(value) = &input.author {
+        if let Some(value) = &meta.author {
             let bytes: &[u8] = os_bytes(value)?.as_ref();
             let bytes = bytes
                 .trim_ascii()
@@ -104,7 +112,7 @@ impl Context<'_> {
             author.name = without_crud(&bytes[..split]);
             author.email = without_crud(&bytes[split + 1..]);
         }
-        if let Some(date) = &input.date {
+        if let Some(date) = &meta.date {
             (author.seconds, author.offset_minutes) =
                 parse_date(date).ok_or_else(|| format!("invalid date format: {date}"))?;
         }
@@ -135,6 +143,7 @@ impl Context<'_> {
         squash: Option<&OsStr>,
     ) -> Result<Option<Prepared>> {
         let source = &input.source;
+        let meta = &input.meta;
         let configured = |key| external_git::setting(self.settings, b"commit", None, key);
         let value = |key| configured(key).and_then(|s| s.entry.value.as_deref());
         let reuse = source
@@ -183,9 +192,9 @@ impl Context<'_> {
         } else if implicit {
             if self.amend {
                 if !edit
-                    && !input.signoff
-                    && input.trailer.is_empty()
-                    && input.cleanup.is_none()
+                    && !meta.signoff
+                    && meta.trailer.is_empty()
+                    && meta.cleanup.is_none()
                     && value(b"cleanup").is_none()
                 {
                     return Ok(Some(Prepared {
@@ -211,7 +220,7 @@ impl Context<'_> {
         }
         let config = trailers::Config::load(Some(self.repo), self.directory, self.overrides)?;
         let comment = config.comment();
-        let mode = input
+        let mode = meta
             .cleanup
             .as_ref()
             .map(|s| s.as_bytes())
@@ -243,12 +252,12 @@ impl Context<'_> {
             }
             stripspace(&kept)
         };
-        if input.signoff {
+        if meta.signoff {
             raw = trailers::signoff(&raw, self.committer);
         }
-        if !input.trailer.is_empty() {
+        if !meta.trailer.is_empty() {
             let mut options = trailers::Options::default();
-            for item in &input.trailer {
+            for item in &meta.trailer {
                 options.additions.push(trailers::Addition {
                     input: os_bytes(item)?.to_vec(),
                     rule: Default::default(),
@@ -263,10 +272,10 @@ impl Context<'_> {
                         .map(|s| s.entry.boolean())
                         .transpose()?
                         .unwrap_or(true);
-            let verbose = if input.no_verbose || !status {
+            let verbose = if meta.no_verbose || !status {
                 0
-            } else if input.verbose > 0 {
-                input.verbose
+            } else if meta.verbose > 0 {
+                meta.verbose
             } else if let Some(setting) = configured(b"verbose") {
                 match value(b"verbose")
                     .and_then(|v| std::str::from_utf8(v).ok()?.parse::<u8>().ok())
@@ -325,7 +334,7 @@ impl Context<'_> {
             }
         }
         let message = clean(&raw);
-        if !input.allow_empty_message {
+        if !meta.allow_empty_message {
             let empty = if mode == b"verbatim" {
                 message.is_empty()
             } else {

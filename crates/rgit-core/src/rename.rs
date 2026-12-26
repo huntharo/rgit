@@ -1,6 +1,6 @@
 //! Pair additions and deletions with deterministic, bounded content matching.
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::{Error, IndexEntry, ObjectId};
 
@@ -30,45 +30,64 @@ struct Signature {
     counted: usize,
 }
 
+/// Split content into spans, a line or 64 bytes of a longer one, and pass on
+/// each span's fingerprint and length.
+fn spans(mut bytes: &[u8], mut each: impl FnMut(u64, usize)) {
+    const SPAN: usize = 64;
+    let text = !crate::diff_options::is_binary(bytes, b"");
+    while !bytes.is_empty() {
+        // Git compares text lines without the CR before their LF, which
+        // does not count toward the length of the span.
+        let newline = bytes[..bytes.len().min(SPAN + 1)]
+            .iter()
+            .position(|&byte| byte == b'\n');
+        let line = newline.map(|end| {
+            let cr = text && bytes[..end].ends_with(b"\r");
+            (end + 1, end - usize::from(cr))
+        });
+        let (used, kept, ending) = match line {
+            Some((used, kept)) if kept < SPAN => (used, kept, &b"\n"[..]),
+            _ => {
+                let span = bytes.len().min(SPAN);
+                (span, span, &b""[..])
+            }
+        };
+        // Deterministic FNV-1a fingerprint of a short content span.
+        let key = bytes[..kept]
+            .iter()
+            .chain(ending)
+            .fold(0xcbf29ce484222325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+            });
+        each(key, kept + ending.len());
+        bytes = &bytes[used..];
+    }
+}
+
+/// Similarity on Git's scale of files that share `common` bytes. A pair
+/// whose sizes alone rule out `minimum` scores zero, which ranks it below
+/// any pair sharing content.
+fn scaled(common: impl FnOnce() -> usize, sizes: [usize; 2], minimum: u32) -> u32 {
+    let larger = sizes[0].max(sizes[1]) as u128;
+    let gap = sizes[0].abs_diff(sizes[1]) as u128;
+    let scale = u128::from(MAX_SCORE);
+    if larger == 0 || gap * scale > larger * u128::from(MAX_SCORE.saturating_sub(minimum)) {
+        return 0;
+    }
+    (common() as u128 * scale / larger) as u32
+}
+
 impl Signature {
-    fn new(mut bytes: &[u8]) -> Self {
-        const SPAN: usize = 64;
-        let size = bytes.len();
-        let text = !crate::diff_options::is_binary(bytes, b"");
+    fn new(bytes: &[u8]) -> Self {
         let mut chunks = BTreeMap::new();
         let mut counted = 0;
-        while !bytes.is_empty() {
-            // Git compares text lines without the CR before their LF, which
-            // does not count toward the length of the span.
-            let newline = bytes[..bytes.len().min(SPAN + 1)]
-                .iter()
-                .position(|&byte| byte == b'\n');
-            let line = newline.map(|end| {
-                let cr = text && bytes[..end].ends_with(b"\r");
-                (end + 1, end - usize::from(cr))
-            });
-            let (used, kept, ending) = match line {
-                Some((used, kept)) if kept < SPAN => (used, kept, &b"\n"[..]),
-                _ => {
-                    let span = bytes.len().min(SPAN);
-                    (span, span, &b""[..])
-                }
-            };
-            // Deterministic FNV-1a fingerprint of a short content span.
-            let key = bytes[..kept]
-                .iter()
-                .chain(ending)
-                .fold(0xcbf29ce484222325_u64, |hash, byte| {
-                    (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-                });
-            let length = kept + ending.len();
+        spans(bytes, |key, length| {
             *chunks.entry(key).or_default() += length;
             counted += length;
-            bytes = &bytes[used..];
-        }
+        });
         Self {
             chunks,
-            size,
+            size: bytes.len(),
             counted,
         }
     }
@@ -94,17 +113,100 @@ impl Signature {
         (100 * self.common_bytes(other) as u128 / size.max(1) as u128) as u8
     }
 
-    /// Similarity on Git's scale. A pair whose sizes alone rule out
-    /// `minimum` scores zero, which ranks it below any pair sharing content.
+    /// Similarity on Git's scale, or zero if the sizes rule out `minimum`.
     fn score(&self, other: &Self, minimum: u32) -> u32 {
-        let larger = self.size.max(other.size) as u128;
-        let gap = self.size.abs_diff(other.size) as u128;
-        let scale = u128::from(MAX_SCORE);
-        if larger == 0 || gap * scale > larger * u128::from(MAX_SCORE.saturating_sub(minimum)) {
-            return 0;
-        }
-        (self.common_bytes(other) as u128 * scale / larger) as u32
+        scaled(
+            || self.common_bytes(other),
+            [self.size, other.size],
+            minimum,
+        )
     }
+}
+
+/// A file compared with many possible sources, holding none of them.
+pub(crate) struct Destination {
+    /// Bytes per fingerprint, and how many the source numbered last still
+    /// leaves unmatched.
+    chunks: HashMap<u64, (usize, usize, usize)>,
+    size: usize,
+    sources: usize,
+}
+
+impl Destination {
+    pub(crate) fn new(bytes: &[u8]) -> Self {
+        let mut chunks: HashMap<_, (usize, usize, usize)> = HashMap::new();
+        spans(bytes, |key, length| {
+            chunks.entry(key).or_default().0 += length;
+        });
+        Self {
+            chunks,
+            size: bytes.len(),
+            sources: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sources(&self) -> usize {
+        self.sources
+    }
+
+    /// Similarity on Git's scale, or zero if the sizes rule out `threshold`.
+    pub(crate) fn score(&mut self, source: &[u8], threshold: u8) -> u32 {
+        let minimum = u32::from(threshold) * (MAX_SCORE / 100);
+        self.sources += 1;
+        let common = || {
+            let mut common = 0;
+            spans(source, |key, length| {
+                if let Some((bytes, left, last)) = self.chunks.get_mut(&key) {
+                    if *last != self.sources {
+                        (*left, *last) = (*bytes, self.sources);
+                    }
+                    let shared = length.min(*left);
+                    *left -= shared;
+                    common += shared;
+                }
+            });
+            common
+        };
+        scaled(common, [self.size, source.len()], minimum)
+    }
+}
+
+/// The source that Git pairs with the file at `path`. `sources` lists every
+/// file in path order with its score and whether it was removed. They all
+/// compete for the candidate slots. A removed file then wins over the others.
+pub(crate) fn best_source(
+    path: &[u8],
+    sources: &[(&IndexEntry, u32, bool)],
+    threshold: u8,
+) -> Option<Rename> {
+    let minimum = (u32::from(threshold) * (MAX_SCORE / 100)).max(1);
+    let offers = sources
+        .iter()
+        .map(|(entry, score, _)| (*score, basename(&entry.path) == basename(path)));
+    candidate_slots(offers)
+        .into_iter()
+        .flatten()
+        .filter(|&(score, ..)| score >= minimum)
+        .min_by_key(|&(score, same_name, index)| {
+            std::cmp::Reverse((sources[index].2, score, same_name))
+        })
+        .map(|(score, _, index)| Rename {
+            from: sources[index].0.path.clone(),
+            score: (score / (MAX_SCORE / 100)) as u8,
+        })
+}
+
+/// The source with the same content that Git pairs with `added`. `sources`
+/// lists every file and `removed` those that are gone.
+pub(crate) fn exact_source(
+    removed: &[&IndexEntry],
+    sources: &[&IndexEntry],
+    added: &IndexEntry,
+) -> Option<Rename> {
+    pair_exact(removed, &[added], Some(sources))
+        .1
+        .remove(&added.path)
 }
 
 /// One source in a destination's candidate slots: its score, whether it
@@ -179,6 +281,12 @@ pub(crate) fn copies(
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
     Ok(detect_with_work(sources, added, threshold, Mode::Copies, read_blob)?.0)
+}
+
+/// Whether files of these sizes can still reach the similarity `threshold`.
+pub(crate) fn sizes_allow(a: u64, b: u64, threshold: u8) -> bool {
+    let shared = 100 - u128::from(threshold.min(100));
+    u128::from(a.abs_diff(b)) * 100 <= u128::from(a.max(b)) * shared
 }
 
 /// Bytes removed from `old` plus bytes added in `new`, whatever their order.

@@ -641,7 +641,8 @@ fn tree_diff_reads_only_changed_and_selected_ancestors() -> Result {
             DiffSource::TreesById(repo.resolve(left)?, repo.resolve(right)?),
         ] {
             for (paths, count, reads) in [
-                (vec![], 2, 10),
+                // Both changed `sub` trees are alike, so each is read once.
+                (vec![], 2, 8),
                 (vec![b"d01".to_vec()], 1, 6),
                 (vec![b"d03".to_vec()], 0, 2),
             ] {

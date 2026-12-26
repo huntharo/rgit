@@ -38,6 +38,7 @@ pub(crate) struct WorktreeArgs {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum WorktreeCommand {
     /// Create a linked worktree, trying copy-on-write on eligible filesystems.
     Add(Box<WorktreeAddArgs>),

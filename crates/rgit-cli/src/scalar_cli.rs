@@ -63,6 +63,15 @@ pub(crate) enum ScalarCommand {
 #[derive(Args)]
 #[command(args_override_self = true)]
 pub(crate) struct ScalarCloneArgs {
+    #[command(flatten)]
+    fetch: ScalarCloneFetch,
+    #[command(flatten)]
+    layout: ScalarCloneLayout,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct ScalarCloneFetch {
     /// Branch to checkout after clone.
     #[arg(short = 'b', long = "branch", value_name = "branch")]
     branch: Option<OsString>,
@@ -72,6 +81,17 @@ pub(crate) struct ScalarCloneArgs {
     /// Fetch all branches (default).
     #[arg(long = "no-single-branch", overrides_with = "single_branch")]
     no_single_branch: bool,
+    /// Fetch tags during clone (default).
+    #[arg(long = "tags", overrides_with = "no_tags")]
+    tags: bool,
+    /// Do not fetch tags during clone.
+    #[arg(long = "no-tags", overrides_with = "tags")]
+    no_tags: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct ScalarCloneLayout {
     /// Create repository inside `<enlistment>/src` (default).
     #[arg(long = "src", overrides_with = "no_src")]
     src: bool,
@@ -84,12 +104,6 @@ pub(crate) struct ScalarCloneArgs {
     /// Enable cone sparse-checkout (default).
     #[arg(long = "no-full-clone", overrides_with = "full_clone")]
     no_full_clone: bool,
-    /// Fetch tags during clone (default).
-    #[arg(long = "tags", overrides_with = "no_tags")]
-    tags: bool,
-    /// Do not fetch tags during clone.
-    #[arg(long = "no-tags", overrides_with = "tags")]
-    no_tags: bool,
     /// Configure `maintenance.repo` (`enabled`/`disabled` or bare `--maintenance`).
     #[arg(
         long = "maintenance",
@@ -462,10 +476,13 @@ fn run_clone(
     out: &mut impl Write,
     _err: &mut impl Write,
 ) -> Result<u8> {
-    let maintenance = parse_maintenance_flag(args.maintenance.as_deref(), args.no_maintenance)?;
-    let use_src = !args.no_src;
-    let raw_url = os_bytes(&args.url)?;
-    let enlistment_name = match &args.enlistment {
+    let maintenance = parse_maintenance_flag(
+        args.layout.maintenance.as_deref(),
+        args.layout.no_maintenance,
+    )?;
+    let use_src = !args.layout.no_src;
+    let raw_url = os_bytes(&args.layout.url)?;
+    let enlistment_name = match &args.layout.enlistment {
         Some(path) => path.clone(),
         None => PathBuf::from(transport::clone_name_at(
             directory,
@@ -496,13 +513,14 @@ fn run_clone(
             no_hardlinks: false,
             depth: None,
             cut: transport::ShallowCut::default(),
-            single_branch: args.single_branch,
+            single_branch: args.fetch.single_branch,
             filter: None,
             bundle_uri: None,
             ref_format,
             references: &[],
             dissociate: false,
             branch: args
+                .fetch
                 .branch
                 .as_deref()
                 .map(os_bytes)
@@ -510,7 +528,7 @@ fn run_clone(
                 .map(AsRef::as_ref),
         },
         transport::CloneMode {
-            single_branch: (!args.single_branch).then_some(false),
+            single_branch: (!args.fetch.single_branch).then_some(false),
             ..Default::default()
         },
         &transport_options(directory, Some(overrides))?,
@@ -522,14 +540,14 @@ fn run_clone(
         return Err(error.into());
     }
 
-    if args.no_tags {
+    if args.fetch.no_tags {
         let local = LocalRepository::discover_tags(&target_repo)?;
         for tag in local.tags(&[])? {
             let _ = local.delete_tag(&tag)?;
         }
     }
 
-    if !args.full_clone {
+    if !args.layout.full_clone {
         let repo = Repository::discover_queries(&target_repo)?;
         if repo.resolve(rgit_core::BStr::new(b"HEAD")).is_ok() {
             repo.sparse_checkout_with_options(
@@ -542,7 +560,7 @@ fn run_clone(
         }
     }
 
-    let registered = finalize_clone(directory, &target_repo, args.no_tags, maintenance)?;
+    let registered = finalize_clone(directory, &target_repo, args.fetch.no_tags, maintenance)?;
     writeln!(out, "{}", registered.display())?;
     Ok(0)
 }

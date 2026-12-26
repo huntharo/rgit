@@ -205,6 +205,7 @@ mod w53_fsck_and_ref_in_want;
 mod w53_maintenance_push_parity;
 mod w54_http_backend_fetch_pack;
 mod w54_scalar_help_url_parse;
+mod w55_log_scale_mbt;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;

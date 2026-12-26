@@ -19,6 +19,9 @@ use crate::{
     write_entry_path,
 };
 
+// Split object plumbing across two sibling flattened families so clap's debug
+// augment_subcommands frames stay small on 256 KiB parser stacks while keeping
+// ObjectCommand at 16 bytes.
 #[derive(Subcommand)]
 #[command(defer = true)]
 pub(crate) enum ObjectCommand {
@@ -40,6 +43,17 @@ pub(crate) enum ObjectCommand {
     ForEachRef(Box<ForEachRef>),
     Grep(Box<Grep>),
     Notes(Box<Notes>),
+}
+
+impl ObjectCommand {
+    pub(crate) fn is_checkout_index(&self) -> bool {
+        matches!(self, Self::CheckoutIndex(_))
+    }
+}
+
+#[derive(Subcommand)]
+#[command(defer = true)]
+pub(crate) enum ObjectToolsCommand {
     Replace(Box<Replace>),
     /// Run a three-way file merge, inside or outside a repository.
     MergeFile(Box<MergeFile>),
@@ -59,6 +73,15 @@ pub(crate) enum ObjectCommand {
     UnpackFile(Box<UnpackFileArgs>),
     /// Extract the commit ID from a tar archive created by git archive.
     GetTarCommitId,
+}
+
+impl ObjectToolsCommand {
+    pub(crate) fn last_modified_mut(&mut self) -> Option<&mut LastModifiedArgs> {
+        match self {
+            Self::LastModified(args) => Some(args),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -243,8 +266,21 @@ pub struct ForEachRef {
     patterns: Vec<OsString>,
 }
 
+// Split into sibling flattened groups so clap's debug augment_args frames
+// stay well within the 256 KiB parser stack budget on x86_64 Linux.
 #[derive(Args)]
 pub struct CatFile {
+    #[command(flatten)]
+    mode: CatFileMode,
+    #[command(flatten)]
+    batch: CatFileBatch,
+    #[command(flatten)]
+    targets: CatFileTargets,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CatFileMode {
     #[arg(short = 'e', group = "object_mode", conflicts_with = "filters")]
     exists: bool,
     #[arg(short = 'z', conflicts_with = "nul")]
@@ -260,6 +296,11 @@ pub struct CatFile {
     filters: bool,
     #[arg(long, requires = "filters", conflicts_with_all = ["batch", "batch_check"])]
     path: Option<OsString>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CatFileBatch {
     #[arg(short = 't', group = "object_mode")]
     object_type: bool,
     #[arg(short = 's', group = "object_mode")]
@@ -275,6 +316,11 @@ pub struct CatFile {
     /// Read `contents <object>`, `info <object>` and `flush` commands.
     #[arg(long, group = "object_mode", num_args = 0..=1, require_equals = true, default_missing_value = "", value_name = "FORMAT")]
     batch_command: Option<String>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CatFileTargets {
     #[arg(long)]
     batch_all_objects: bool,
     #[arg(long, requires = "batch_all_objects")]
@@ -317,6 +363,17 @@ struct GrepScan {
 pub struct Grep {
     #[command(flatten)]
     scan: GrepScan,
+    #[command(flatten)]
+    matching: GrepMatch,
+    #[command(flatten)]
+    output: GrepOutput,
+    #[command(flatten)]
+    input: GrepInput,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct GrepMatch {
     #[arg(long, overrides_with = "no_recurse_submodules")]
     recurse_submodules: bool,
     #[arg(long, overrides_with = "recurse_submodules")]
@@ -333,6 +390,11 @@ pub struct Grep {
     files_without_match: bool,
     #[arg(short = 'c', long, group = "grep_summary")]
     count: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct GrepOutput {
     #[arg(short = 'F', long, overrides_with = "extended_regexp")]
     fixed_strings: bool,
     #[arg(short = 'E', long, overrides_with = "fixed_strings")]
@@ -349,6 +411,11 @@ pub struct Grep {
     context: Option<usize>,
     #[arg(long)]
     heading: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct GrepInput {
     #[arg(long = "break")]
     file_break: bool,
     #[arg(long)]
@@ -395,6 +462,7 @@ pub struct Notes {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum NotesCommand {
     GetRef,
     List {
@@ -523,12 +591,9 @@ pub fn run(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<Option<u8>> {
-    let Command::Object(command) = command else {
-        return Ok(None);
-    };
     match command {
-        ObjectCommand::HashObject(args) => hash_object(directory, args, out)?,
-        ObjectCommand::MkTree(args) => {
+        Command::Object(ObjectCommand::HashObject(args)) => hash_object(directory, args, out)?,
+        Command::Object(ObjectCommand::MkTree(args)) => {
             let repo = Repository::discover_scripting(directory)?;
             let mut tree = Vec::new();
             let separator = if args.nul { 0 } else { b'\n' };
@@ -550,7 +615,7 @@ pub fn run(
                 }
             }
         }
-        ObjectCommand::MkTag { no_strict, .. } => {
+        Command::Object(ObjectCommand::MkTag { no_strict, .. }) => {
             let repo = Repository::discover_scripting(directory)?;
             let (id, warnings) = repo.mktag(&stdin_bytes()?, !no_strict)?;
             for warning in warnings {
@@ -558,7 +623,7 @@ pub fn run(
             }
             writeln!(out, "{id}")?;
         }
-        ObjectCommand::CommitTree(args) => {
+        Command::Object(ObjectCommand::CommitTree(args)) => {
             let repo = Repository::discover_scripting(directory)?;
             let tree = exact_oid(&repo, os_bytes(&args.tree)?.as_ref(), ObjectKind::Tree)?;
             let parents = bytes(&args.parents)?
@@ -577,39 +642,46 @@ pub fn run(
             }
             writeln!(out, "{}", repo.commit_tree(tree, &parents, &request)?)?;
         }
-        ObjectCommand::CatFile(args) => {
+        Command::Object(ObjectCommand::CatFile(args)) => {
             let mut repo = Repository::discover_scripting(directory)?;
             if let Some(paths) = rgit_core::environment::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             {
                 repo = repo.with_read_alternates(directory, &paths)?;
             }
-            let batch =
-                args.batch.is_some() || args.batch_check.is_some() || args.batch_command.is_some();
+            let batch = args.batch.batch.is_some()
+                || args.batch.batch_check.is_some()
+                || args.batch.batch_command.is_some();
             if (!batch
-                && (args.buffer
-                    || args.no_buffer
-                    || args.nul
-                    || args.nul_input
-                    || args.filter.is_some()))
-                || (args.batch_all_objects && !(args.batch.is_some() || args.batch_check.is_some()))
-                || (batch && args.mode_or_object.is_some())
+                && (args.targets.buffer
+                    || args.mode.no_buffer
+                    || args.targets.nul
+                    || args.mode.nul_input
+                    || args.mode.filter.is_some()))
+                || (args.targets.batch_all_objects
+                    && !(args.batch.batch.is_some() || args.batch.batch_check.is_some()))
+                || (batch && args.targets.mode_or_object.is_some())
             {
                 writeln!(err, "error: invalid combination of cat-file batch options")?;
                 return Ok(Some(129));
             }
-            if args.exists {
-                if args.object.is_some() || args.mode_or_object.is_none() {
+            if args.mode.exists {
+                if args.targets.object.is_some() || args.targets.mode_or_object.is_none() {
                     writeln!(err, "error: cat-file -e requires a single object")?;
                     return Ok(Some(129));
                 }
-                let name = os_bytes(args.mode_or_object.as_deref().ok_or("missing object")?)?;
+                let name = os_bytes(
+                    args.targets
+                        .mode_or_object
+                        .as_deref()
+                        .ok_or("missing object")?,
+                )?;
                 return match repo.object_info(name) {
                     Ok(_) => Ok(Some(0)),
                     Err(Error::MissingObject(_)) => Ok(Some(1)),
                     Err(error) => Err(error.into()),
                 };
             }
-            if args.filters {
+            if args.mode.filters {
                 rgit_core::filter::with_launcher(
                     directory.to_owned(),
                     overrides.to_vec(),
@@ -622,19 +694,19 @@ pub fn run(
                 cat_file(&repo, args, directory, overrides, out)?;
             }
         }
-        ObjectCommand::ForEachRef(args) => {
+        Command::Object(ObjectCommand::ForEachRef(args)) => {
             return args.run(directory, overrides, out, err).map(Some);
         }
-        ObjectCommand::CheckoutIndex(args) => {
+        Command::Object(ObjectCommand::CheckoutIndex(args)) => {
             return checkout_index(directory, args, out, err).map(Some);
         }
-        ObjectCommand::UpdateRef(args) => update_ref(
+        Command::Object(ObjectCommand::UpdateRef(args)) => update_ref(
             &Repository::discover_scripting(directory)?,
             args,
             out,
             false,
         )?,
-        ObjectCommand::Notes(args) => {
+        Command::Object(ObjectCommand::Notes(args)) => {
             let repo = Repository::discover_scripting(directory)?;
             return match notes(&repo, directory, overrides, args, out) {
                 Err(error) if matches!(error.downcast_ref::<Error>(), Some(Error::Other(cause)) if cause.is::<rgit_core::write::NoteConflict>()) =>
@@ -645,13 +717,19 @@ pub fn run(
                 result => result.map(Some),
             };
         }
-        ObjectCommand::Replace(args) => {
+        Command::ObjectTools(ObjectToolsCommand::Replace(args)) => {
             replace(&Repository::discover_scripting(directory)?, args, out)?
         }
-        ObjectCommand::Grep(args) => return grep(directory, args, overrides, out).map(Some),
-        ObjectCommand::Mergetool(_) => return Err("external merge tools are disabled".into()),
-        ObjectCommand::MergeFile(args) => return merge_file(directory, args, out).map(Some),
-        ObjectCommand::Stripspace(args) => {
+        Command::Object(ObjectCommand::Grep(args)) => {
+            return grep(directory, args, overrides, out).map(Some);
+        }
+        Command::ObjectTools(ObjectToolsCommand::Mergetool(_)) => {
+            return Err("external merge tools are disabled".into());
+        }
+        Command::ObjectTools(ObjectToolsCommand::MergeFile(args)) => {
+            return merge_file(directory, args, out).map(Some);
+        }
+        Command::ObjectTools(ObjectToolsCommand::Stripspace(args)) => {
             let repo = crate::metadata_cli::optional_repo(directory)?;
             let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
             let mut comment = b"#".as_slice();
@@ -683,24 +761,25 @@ pub fn run(
             };
             out.write_all(&output)?;
         }
-        ObjectCommand::LastModified(args) => {
+        Command::ObjectTools(ObjectToolsCommand::LastModified(args)) => {
             return last_modified(directory, args, out).map(Some);
         }
-        ObjectCommand::Annotate(args) => {
+        Command::ObjectTools(ObjectToolsCommand::Annotate(args)) => {
             return crate::blame_cli::annotate(directory, overrides, out, args).map(Some);
         }
-        ObjectCommand::PrunePacked(args) => {
+        Command::ObjectTools(ObjectToolsCommand::PrunePacked(args)) => {
             return prune_packed(directory, args, out).map(Some);
         }
-        ObjectCommand::ShowIndex(args) => {
+        Command::ObjectTools(ObjectToolsCommand::ShowIndex(args)) => {
             return show_index(directory, args, out).map(Some);
         }
-        ObjectCommand::UnpackFile(args) => {
+        Command::ObjectTools(ObjectToolsCommand::UnpackFile(args)) => {
             return unpack_file(directory, args, out).map(Some);
         }
-        ObjectCommand::GetTarCommitId => {
+        Command::ObjectTools(ObjectToolsCommand::GetTarCommitId) => {
             return get_tar_commit_id(out).map(Some);
         }
+        _ => return Ok(None),
     }
     Ok(Some(0))
 }
@@ -1276,36 +1355,39 @@ fn cat_file(
 ) -> Result<()> {
     let mode = args
         .batch
+        .batch
         .as_deref()
         .map(|format| (format, true, false))
         .or(args
+            .batch
             .batch_check
             .as_deref()
             .map(|format| (format, false, false)))
         .or(args
+            .batch
             .batch_command
             .as_deref()
             .map(|format| (format, false, true)));
     if let Some((format, contents, commands)) = mode {
         let pieces = batch_format(format)?;
         // Commands take the whole argument as the object name.
-        let splits_rest = args.filters
+        let splits_rest = args.mode.filters
             || (!commands && pieces.iter().any(|piece| matches!(piece, BatchPiece::Rest)));
         let mut filter = repo.checkout_filter();
         let mut batch = Batch {
             repo,
             directory,
             overrides,
-            selection: BatchSelection::parse(args.filter.as_deref())?,
-            filter: args.filters.then_some(&mut filter),
+            selection: BatchSelection::parse(args.mode.filter.as_deref())?,
+            filter: args.mode.filters.then_some(&mut filter),
             reader: ObjectReader::new(repo)?,
             pieces,
             splits_rest,
-            delimiter: if args.nul { b'\0' } else { b'\n' },
-            buffer: args.buffer,
+            delimiter: if args.targets.nul { b'\0' } else { b'\n' },
+            buffer: args.targets.buffer,
         };
-        if args.batch_all_objects {
-            for id in repo.all_object_ids(args.unordered)? {
+        if args.targets.batch_all_objects {
+            for id in repo.all_object_ids(args.targets.unordered)? {
                 if contents {
                     let object = batch.reader.by_id(id)?;
                     batch.write_contents(object, b"", out)?;
@@ -1317,7 +1399,11 @@ fn cat_file(
             out.flush()?;
             return Ok(());
         }
-        let delimiter = if args.nul_input { 0 } else { batch.delimiter };
+        let delimiter = if args.mode.nul_input {
+            0
+        } else {
+            batch.delimiter
+        };
         let mut stdin = crate::runner::stdin();
         let mut pending = Vec::new();
         let mut chunk = vec![0; 8192];
@@ -1367,12 +1453,13 @@ fn cat_file(
         return Ok(());
     }
     let first = os_bytes(
-        args.mode_or_object
+        args.targets
+            .mode_or_object
             .as_deref()
             .ok_or("cat-file requires an object")?,
     )?;
-    if args.filters {
-        if args.object.is_some() {
+    if args.mode.filters {
+        if args.targets.object.is_some() {
             return Err("cat-file --filters requires a single object".into());
         }
         let raw: &[u8] = first.as_ref();
@@ -1380,7 +1467,7 @@ fn cat_file(
             .iter()
             .position(|&b| b == b':')
             .map(|at| (&raw[..at], &raw[at + 1..]));
-        let path = match &args.path {
+        let path = match &args.mode.path {
             Some(path) => os_bytes(path)?.as_ref(),
             None => {
                 spec.ok_or("cat-file --filters requires <object>:<path> or --path")?
@@ -1399,13 +1486,13 @@ fn cat_file(
         } else {
             out.write_all(&object.data)?;
         }
-    } else if args.object_type || args.size || args.pretty {
-        if args.object.is_some() {
+    } else if args.batch.object_type || args.batch.size || args.batch.pretty {
+        if args.targets.object.is_some() {
             return Err("cat-file takes one object with -t, -s or -p".into());
         }
-        if args.object_type {
+        if args.batch.object_type {
             writeln!(out, "{}", repo.object_info(first)?.kind)?;
-        } else if args.size {
+        } else if args.batch.size {
             writeln!(out, "{}", repo.object_info(first)?.size)?;
         } else {
             let revision = first;
@@ -1422,7 +1509,8 @@ fn cat_file(
         }
     } else {
         let object = os_bytes(
-            args.object
+            args.targets
+                .object
                 .as_deref()
                 .ok_or("cat-file requires a type and object")?,
         )?;
@@ -1434,22 +1522,24 @@ fn cat_file(
 fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Write) -> Result<u8> {
     use rgit_core::grep::{Matches, Query, Source};
 
-    if u8::from(args.cached) + u8::from(args.untracked) + u8::from(args.no_index) > 1 {
+    if u8::from(args.input.cached) + u8::from(args.input.untracked) + u8::from(args.input.no_index)
+        > 1
+    {
         return Err(
             "options '--cached', '--untracked' and '--no-index' cannot be used together".into(),
         );
     }
-    let repo = if args.no_index {
+    let repo = if args.input.no_index {
         None
     } else {
         Some(Repository::discover_scripting(directory)?)
     };
-    let mut patterns = bytes(&args.patterns)?;
+    let mut patterns = bytes(&args.input.patterns)?;
     let (operands, trailing_paths): (&[OsString], &[OsString]) = if patterns.is_empty() {
-        if let Some((pattern, operands)) = args.operands.split_first() {
+        if let Some((pattern, operands)) = args.input.operands.split_first() {
             patterns.push(os_bytes(pattern)?.to_vec());
-            (operands, &args.paths)
-        } else if let Some((pattern, rest)) = args.paths.split_first() {
+            (operands, &args.input.paths)
+        } else if let Some((pattern, rest)) = args.input.paths.split_first() {
             patterns.push(os_bytes(pattern)?.to_vec());
             if let Some(sep) = rest.iter().position(|arg| arg == "--") {
                 (&rest[..sep], &rest[sep + 1..])
@@ -1460,7 +1550,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
             return Err("grep requires a pattern".into());
         }
     } else {
-        (&args.operands, &args.paths)
+        (&args.input.operands, &args.input.paths)
     };
     let patterns: Vec<_> = patterns
         .iter()
@@ -1472,7 +1562,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     };
     let mut paths = Vec::new();
     let mut revisions = Vec::new();
-    let mut parsing_paths = args.no_index;
+    let mut parsing_paths = args.input.no_index;
     for operand in operands {
         let raw = os_bytes(operand)?;
         if !parsing_paths {
@@ -1508,7 +1598,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     if paths.is_empty() && !prefix.is_empty() {
         paths.push(prefix.clone());
     }
-    if !revisions.is_empty() && (args.cached || args.untracked) {
+    if !revisions.is_empty() && (args.input.cached || args.input.untracked) {
         return Err("grep tree operands cannot be combined with --cached or --untracked".into());
     }
     let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
@@ -1518,7 +1608,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     if let Some(pager) = &args.scan.open_files_in_pager
         && (!pager.is_empty() || crate::terminal::is_terminal())
     {
-        if args.cached || !revisions.is_empty() {
+        if args.input.cached || !revisions.is_empty() {
             return Err("--open-files-in-pager only works on the worktree".into());
         }
         return Err("unsupported capability: opening grep results in an external pager".into());
@@ -1533,9 +1623,9 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     };
     let threads = usize::try_from(threads)
         .map_err(|_| format!("invalid number of threads specified ({threads})"))?;
-    let recurse_submodules = !args.no_index
-        && !args.no_recurse_submodules
-        && (args.recurse_submodules
+    let recurse_submodules = !args.input.no_index
+        && !args.matching.no_recurse_submodules
+        && (args.matching.recurse_submodules
             || setting(b"submodule", b"recurse")
                 .map(|e| e.boolean())
                 .transpose()?
@@ -1554,8 +1644,9 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
     };
     let (fixed, extended) = if args.scan.perl_regexp {
         perl_literal()?
-    } else if args.fixed_strings || args.extended_regexp || args.basic_regexp {
-        (args.fixed_strings, args.extended_regexp)
+    } else if args.output.fixed_strings || args.output.extended_regexp || args.matching.basic_regexp
+    {
+        (args.output.fixed_strings, args.output.extended_regexp)
     } else {
         match setting(b"grep", b"patterntype")
             .and_then(|e| e.value.as_deref())
@@ -1576,7 +1667,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
             _ => return Err("unsupported grep.patternType".into()),
         }
     };
-    if recurse_submodules && args.untracked {
+    if recurse_submodules && args.input.untracked {
         return Err("--untracked not supported with --recurse-submodules".into());
     }
     let query = Query {
@@ -1594,13 +1685,23 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
         patterns: &patterns,
         fixed,
         extended,
-        ignore_case: args.ignore_case,
-        invert: args.invert_match,
-        word: args.word_regexp,
-        without_match: args.files_without_match,
-        summary: args.files_with_matches || args.files_without_match || args.count,
-        before: args.before_context.or(args.context).unwrap_or(0),
-        after: args.after_context.or(args.context).unwrap_or(0),
+        ignore_case: args.matching.ignore_case,
+        invert: args.output.invert_match,
+        word: args.output.word_regexp,
+        without_match: args.matching.files_without_match,
+        summary: args.matching.files_with_matches
+            || args.matching.files_without_match
+            || args.matching.count,
+        before: args
+            .output
+            .before_context
+            .or(args.output.context)
+            .unwrap_or(0),
+        after: args
+            .output
+            .after_context
+            .or(args.output.context)
+            .unwrap_or(0),
         paths: &paths,
         revisions: &revisions,
     };
@@ -1615,10 +1716,10 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
         } else {
             [matches.revision.as_slice(), b":", &path].concat()
         };
-        if args.files_with_matches || args.files_without_match {
+        if args.matching.files_with_matches || args.matching.files_without_match {
             out.write_all(&name)?;
             writeln!(out)?;
-        } else if args.count {
+        } else if args.matching.count {
             out.write_all(&name)?;
             writeln!(out, ":{}", matches.count)?;
         } else if matches.binary {
@@ -1628,13 +1729,13 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
             printed = true;
         } else {
             if printed {
-                if args.file_break {
+                if args.input.file_break {
                     writeln!(out)?;
                 } else if context {
                     writeln!(out, "--")?;
                 }
             }
-            if args.heading {
+            if args.output.heading {
                 out.write_all(&name)?;
                 writeln!(out)?;
             }
@@ -1645,11 +1746,11 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                 }
                 last = Some(line.number);
                 let separator = if line.selected { b":" } else { b"-" };
-                if !args.heading {
+                if !args.output.heading {
                     out.write_all(&name)?;
                     out.write_all(separator)?;
                 }
-                if args.line_number {
+                if args.matching.line_number {
                     write!(out, "{}", line.number)?;
                     out.write_all(separator)?;
                 }
@@ -1661,9 +1762,9 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
         Ok(())
     };
     let found = if let Some(repo) = &repo {
-        let source = if args.cached {
+        let source = if args.input.cached {
             Source::Index
-        } else if args.untracked {
+        } else if args.input.untracked {
             Source::Untracked
         } else {
             Source::Worktree

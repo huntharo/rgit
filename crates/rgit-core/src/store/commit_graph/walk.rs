@@ -683,6 +683,18 @@ impl WalkGraph {
         let (l, i) = self.local(pos);
         l.level(i)
     }
+    /// Corrected commit date, or the topological level where a layer has
+    /// none. Either ranks a child above its parents. Unlike
+    /// [`Self::generation`], a walk beside [`Self::verify_deferred`] may use
+    /// it, since damage is an error here.
+    pub(crate) fn rank(&self, pos: u32) -> Result<u64, Error> {
+        let (l, i) = self.local(pos);
+        if self.uses_v2 {
+            l.date(i)
+        } else {
+            Ok(l.level(i))
+        }
+    }
     pub(crate) fn time(&self, pos: u32) -> i64 {
         let (l, i) = self.local(pos);
         l.time(i) as i64

@@ -88,6 +88,15 @@ impl PackRefs {
 
 #[derive(Args)]
 pub(crate) struct Repack {
+    #[command(flatten)]
+    scope: RepackScope,
+    #[command(flatten)]
+    output: RepackOutput,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct RepackScope {
     #[arg(long)]
     drop_filtered: bool,
     #[arg(long)]
@@ -104,6 +113,11 @@ pub(crate) struct Repack {
     geometric: Option<u64>,
     #[arg(short)]
     delete: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct RepackOutput {
     #[arg(short = 'm', long)]
     write_midx: bool,
     #[arg(short = 'q', long = "quiet")]
@@ -152,6 +166,7 @@ pub(crate) struct Gc {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub(crate) enum Maintenance {
     Run {
         #[arg(long = "quiet")]
@@ -189,6 +204,7 @@ impl From<MaintenanceTask> for Task {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub(crate) enum CommitGraph {
     Write(Box<CommitGraphWrite>),
     Verify {
@@ -240,6 +256,15 @@ pub(crate) enum SplitArg {
 
 #[derive(Args)]
 pub(crate) struct Fsck {
+    #[command(flatten)]
+    checks: FsckChecks,
+    #[command(flatten)]
+    output: FsckOutput,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct FsckChecks {
     #[arg(long)]
     strict: bool,
     #[arg(long, overrides_with = "no_full")]
@@ -258,6 +283,11 @@ pub(crate) struct Fsck {
     no_reflogs: bool,
     #[arg(long)]
     lost_found: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct FsckOutput {
     #[arg(long, overrides_with = "no_name_objects")]
     name_objects: bool,
     #[arg(long, overrides_with = "name_objects")]
@@ -298,17 +328,17 @@ pub(crate) struct Clean {
 
 fn fsck(repo: &Repository, args: &Fsck, out: &mut impl Write) -> Result<u8> {
     let report = repo.fsck(FsckOptions {
-        strict: args.strict,
-        connectivity_only: args.connectivity_only,
-        dangling: !args.no_dangling,
-        unreachable: args.unreachable,
-        reflogs: !args.no_reflogs,
-        full: !args.no_full,
-        lost_found: args.lost_found,
-        name_objects: args.name_objects && !args.no_name_objects,
-        tags: args.tags,
-        root: args.root,
-        verbose: args.verbose,
+        strict: args.checks.strict,
+        connectivity_only: args.checks.connectivity_only,
+        dangling: !args.checks.no_dangling,
+        unreachable: args.checks.unreachable,
+        reflogs: !args.checks.no_reflogs,
+        full: !args.checks.no_full,
+        lost_found: args.checks.lost_found,
+        name_objects: args.output.name_objects && !args.output.no_name_objects,
+        tags: args.output.tags,
+        root: args.output.root,
+        verbose: args.output.verbose,
     })?;
     let named = |id| {
         report
@@ -316,7 +346,7 @@ fn fsck(repo: &Repository, args: &Fsck, out: &mut impl Write) -> Result<u8> {
             .map(|name| [b" (".as_slice(), name, b")"].concat())
             .unwrap_or_default()
     };
-    if args.verbose {
+    if args.output.verbose {
         let mut err = crate::runner::Stderr;
         writeln!(err, "Checking object directory")?;
         for (kind, id) in &report.checked {
@@ -349,7 +379,7 @@ fn fsck(repo: &Repository, args: &Fsck, out: &mut impl Write) -> Result<u8> {
                 // when walking connectivity.
                 let mut err = crate::runner::Stderr;
                 let malformed = "error: malformed mode in tree entry";
-                if !args.connectivity_only {
+                if !args.checks.connectivity_only {
                     writeln!(err, "{malformed}")?;
                     writeln!(err, "error in tree {id}: broken links")?;
                     writeln!(err, "{malformed}")?;
@@ -417,7 +447,8 @@ fn fsck(repo: &Repository, args: &Fsck, out: &mut impl Write) -> Result<u8> {
 pub(crate) fn supported(command: &Command) -> bool {
     matches!(
         command,
-        Command::Maintenance(_) | Command::MergeBase(_) | Command::RevList(_)
+        Command::Maintenance(_)
+            | Command::Core(crate::CoreCommand::MergeBase(_) | crate::CoreCommand::RevList(_))
     )
 }
 
@@ -434,14 +465,21 @@ pub(crate) fn run(
     let code = match action {
         MaintenanceCommand::PackRefs(args) => args.run(repo, directory, overrides)?,
         MaintenanceCommand::Repack(args) => {
-            if args.dry_run || args.drop_filtered || args.filter.is_some() {
-                if !args.drop_filtered || !args.dry_run || !args.all || args.geometric.is_some() {
+            if args.scope.dry_run || args.scope.drop_filtered || args.scope.filter.is_some() {
+                if !args.scope.drop_filtered
+                    || !args.scope.dry_run
+                    || !args.scope.all
+                    || args.scope.geometric.is_some()
+                {
                     return Err("filtered repack requires -a --drop-filtered --dry-run".into());
                 }
-                if args.write_bitmap || repo.config_bool("repack.writebitmaps")? == Some(true) {
+                if args.output.write_bitmap
+                    || repo.config_bool("repack.writebitmaps")? == Some(true)
+                {
                     return Err("--drop-filtered and --write-bitmap-index are incompatible".into());
                 }
                 let Some(rgit_core::rev_list::ObjectFilter::BlobLimit(limit)) = args
+                    .scope
                     .filter
                     .as_deref()
                     .and_then(rgit_core::rev_list::ObjectFilter::parse)
@@ -453,38 +491,38 @@ pub(crate) fn run(
                 }
                 return Ok(Some(0));
             }
-            let max_pack_size = match args.max_pack_size.as_deref() {
+            let max_pack_size = match args.output.max_pack_size.as_deref() {
                 Some(raw) => Some(parse_pack_size_flag(raw)?),
                 None => None,
             };
-            let pack_kept_objects = if args.pack_kept_objects {
+            let pack_kept_objects = if args.output.pack_kept_objects {
                 Some(true)
-            } else if args.no_pack_kept_objects {
+            } else if args.output.no_pack_kept_objects {
                 Some(false)
             } else {
                 None
             };
-            let keep_packs: Vec<Vec<u8>> = crate::metadata_cli::bytes(&args.keep_packs)?
+            let keep_packs: Vec<Vec<u8>> = crate::metadata_cli::bytes(&args.output.keep_packs)?
                 .into_iter()
                 .map(|b| AsRef::<[u8]>::as_ref(&b).to_vec())
                 .collect();
             let options = RepackOptions {
-                all: args.all,
-                delete: args.delete,
-                write_midx: args.write_midx,
-                write_bitmap: args.write_bitmap,
-                local: args.local,
+                all: args.scope.all,
+                delete: args.scope.delete,
+                write_midx: args.output.write_midx,
+                write_bitmap: args.output.write_bitmap,
+                local: args.output.local,
                 write_rev_index: None,
                 max_pack_size,
                 pack_kept_objects,
             };
-            if args.cruft {
+            if args.scope.cruft {
                 repo.repack_cruft_with_kept(
                     options,
-                    args.cruft_expiration.as_deref(),
+                    args.scope.cruft_expiration.as_deref(),
                     &keep_packs,
                 )?;
-            } else if let Some(factor) = args.geometric {
+            } else if let Some(factor) = args.scope.geometric {
                 repo.repack_geometric_with_kept(options, factor, &keep_packs)?;
             } else {
                 repo.repack_with_kept(options, &keep_packs)?;

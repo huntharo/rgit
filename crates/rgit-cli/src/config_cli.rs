@@ -19,10 +19,25 @@ use rgit_core::{
 
 use crate::{Result, os_bytes};
 
+// Split into sibling flattened groups so clap's debug augment_args frames
+// stay well within the 256 KiB parser stack budget on x86_64 Linux.
 #[derive(Args)]
 #[command(group(ArgGroup::new("config_action").args(["get", "get_all", "get_regexp", "get_urlmatch", "list", "unset", "unset_all", "remove_section"])))]
 #[command(group(ArgGroup::new("config_type").args(["value_type", "type_bool", "type_int", "type_bool_or_int", "type_path", "type_expiry_date"])))]
 pub struct Config {
+    #[command(flatten)]
+    source: ConfigSource,
+    #[command(flatten)]
+    action: ConfigAction,
+    #[command(flatten)]
+    query: ConfigQuery,
+    #[command(flatten)]
+    typing: ConfigType,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct ConfigSource {
     #[arg(long)]
     local: bool,
     #[arg(long, conflicts_with_all = ["local", "worktree", "system"])]
@@ -45,6 +60,11 @@ pub struct Config {
     show_origin: bool,
     #[arg(long)]
     show_scope: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct ConfigAction {
     #[arg(long)]
     get: bool,
     #[arg(long)]
@@ -61,6 +81,11 @@ pub struct Config {
     command_form: bool,
     #[arg(long, conflicts_with = "add")]
     all: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct ConfigQuery {
     #[arg(long, requires = "get")]
     regexp: bool,
     #[arg(long, requires = "get")]
@@ -80,6 +105,11 @@ pub struct Config {
     /// Terminate values with NUL and separate keys from values with a newline.
     #[arg(short = 'z', long = "null")]
     null: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct ConfigType {
     #[arg(long = "type", value_name = "TYPE")]
     value_type: Option<String>,
     #[arg(long = "bool")]
@@ -107,21 +137,22 @@ fn usage(message: &str) -> Result<u8> {
 impl Config {
     /// Explicit sources only need checkout context for conditional includes.
     pub(crate) fn standalone(&self) -> bool {
-        !self.includes && (self.global || self.system || self.file.is_some())
+        !self.source.includes
+            && (self.source.global || self.source.system || self.source.file.is_some())
     }
 
     fn value_type(&self) -> Result<Option<ValueType>> {
-        Ok(Some(if let Some(name) = &self.value_type {
+        Ok(Some(if let Some(name) = &self.typing.value_type {
             ValueType::parse(name).ok_or_else(|| format!("unrecognized --type argument, {name}"))?
-        } else if self.type_bool {
+        } else if self.typing.type_bool {
             ValueType::Bool
-        } else if self.type_int {
+        } else if self.typing.type_int {
             ValueType::Int
-        } else if self.type_bool_or_int {
+        } else if self.typing.type_bool_or_int {
             ValueType::BoolOrInt
-        } else if self.type_path {
+        } else if self.typing.type_path {
             ValueType::Path
-        } else if self.type_expiry_date {
+        } else if self.typing.type_expiry_date {
             ValueType::ExpiryDate
         } else {
             return Ok(None);
@@ -129,13 +160,13 @@ impl Config {
     }
 
     fn scope(&self) -> Option<Scope> {
-        if self.system {
+        if self.source.system {
             Some(Scope::System)
-        } else if self.global {
+        } else if self.source.global {
             Some(Scope::Global)
-        } else if self.local {
+        } else if self.source.local {
             Some(Scope::Local)
-        } else if self.worktree {
+        } else if self.source.worktree {
             Some(Scope::Worktree)
         } else {
             None
@@ -143,18 +174,22 @@ impl Config {
     }
 
     fn reads(&self) -> bool {
-        self.list || self.get || self.get_all || self.get_regexp || self.get_urlmatch
+        self.action.list
+            || self.action.get
+            || self.action.get_all
+            || self.action.get_regexp
+            || self.action.get_urlmatch
     }
 
     /// `config <key>` without a value or action reads the key.
     fn implicit_get(&self) -> bool {
-        !self.command_form
+        !self.action.command_form
             && !self.reads()
-            && !self.add
-            && !self.unset
-            && !self.remove_section
-            && !self.unset_all
-            && self.value.is_none()
+            && !self.action.add
+            && !self.query.unset
+            && !self.query.remove_section
+            && !self.query.unset_all
+            && self.typing.value.is_none()
     }
 }
 
@@ -169,15 +204,15 @@ struct Printer<'a> {
 
 impl Printer<'_> {
     fn separator(&self) -> u8 {
-        if self.args.null { 0 } else { b'\t' }
+        if self.args.query.null { 0 } else { b'\t' }
     }
 
     fn terminator(&self) -> u8 {
-        if self.args.null { 0 } else { b'\n' }
+        if self.args.query.null { 0 } else { b'\n' }
     }
 
     fn prefix(&self, out: &mut impl Write, setting: &Setting) -> Result<()> {
-        if self.args.show_scope {
+        if self.args.source.show_scope {
             let reported = if self.scope == Some(Scope::Worktree) {
                 Scope::Local
             } else {
@@ -186,9 +221,9 @@ impl Printer<'_> {
             out.write_all(reported.name().as_bytes())?;
             out.write_all(&[self.separator()])?;
         }
-        if self.args.show_origin {
+        if self.args.source.show_origin {
             let label = self.origin(setting)?;
-            if self.args.null || label == b"command line:" {
+            if self.args.query.null || label == b"command line:" {
                 out.write_all(&label)?;
             } else {
                 crate::write_config_origin(out, &label)?;
@@ -200,12 +235,12 @@ impl Printer<'_> {
 
     fn origin(&self, setting: &Setting) -> Result<Vec<u8>> {
         let Some(path) = &setting.origin else {
-            if let Some(blob) = &self.args.blob {
+            if let Some(blob) = &self.args.source.blob {
                 return Ok([b"blob:".as_slice(), os_bytes(blob)?.as_ref()].concat());
             }
             return Ok(b"command line:".to_vec());
         };
-        if let Some(file) = &self.args.file
+        if let Some(file) = &self.args.source.file
             && *path == self.directory.join(file)
         {
             return Ok([b"file:".as_slice(), os_bytes(file.as_os_str())?.as_ref()].concat());
@@ -259,10 +294,14 @@ impl Printer<'_> {
         delimiter: u8,
     ) -> Result<()> {
         out.write_all(key)?;
-        if !self.args.name_only
+        if !self.args.query.name_only
             && let Some(value) = value
         {
-            out.write_all(&[if self.args.null { b'\n' } else { delimiter }])?;
+            out.write_all(&[if self.args.query.null {
+                b'\n'
+            } else {
+                delimiter
+            }])?;
             out.write_all(value)?;
         }
         out.write_all(&[self.terminator()])?;
@@ -276,33 +315,40 @@ pub(crate) fn run<W: Write>(
     overrides: &[OsString],
     out: &mut W,
 ) -> Result<u8> {
-    if args.list == args.key.is_some() {
+    if args.action.list == args.typing.key.is_some() {
         return usage("wrong number of config arguments");
     }
-    if args.command_form && (args.get || args.unset) && args.value.is_some() {
+    if args.action.command_form
+        && (args.action.get || args.query.unset)
+        && args.typing.value.is_some()
+    {
         return usage("use --value=<pattern> to filter values");
     }
-    if args.url.is_some() && (args.regexp || args.all || args.value_pattern.is_some()) {
+    if args.query.url.is_some()
+        && (args.query.regexp || args.action.all || args.query.value_pattern.is_some())
+    {
         return Err("--url is incompatible with --regexp, --all or --value".into());
     }
-    if args.default.is_some() && (args.all || args.url.is_some()) {
+    if args.typing.default.is_some() && (args.action.all || args.query.url.is_some()) {
         return Err("--default cannot be used with --all or --url".into());
     }
-    if !args.command_form && (args.all || args.url.is_some() || args.value_pattern.is_some()) {
+    if !args.action.command_form
+        && (args.action.all || args.query.url.is_some() || args.query.value_pattern.is_some())
+    {
         return usage("expected a config subcommand");
     }
     let kind = args.value_type()?;
-    let get = args.get || args.implicit_get();
-    if args.default.is_some() && !get {
+    let get = args.action.get || args.implicit_get();
+    if args.typing.default.is_some() && !get {
         return usage("--default is only applicable to --get");
     }
-    if args.name_only && !(args.list || args.get_regexp) {
+    if args.query.name_only && !(args.action.list || args.action.get_regexp) {
         return usage("--name-only is only applicable to --list or --get-regexp");
     }
-    if (args.show_origin || args.show_scope) && !args.reads() && !get {
+    if (args.source.show_origin || args.source.show_scope) && !args.reads() && !get {
         return usage("--show-origin and --show-scope are only applicable to reads");
     }
-    if args.show_origin && args.get_urlmatch {
+    if args.source.show_origin && args.action.get_urlmatch {
         return usage(
             "--show-origin is only applicable to --get, --get-all, --get-regexp, and --list",
         );
@@ -325,11 +371,14 @@ pub(crate) fn run<W: Write>(
             now: now()?,
         },
     };
-    let legacy_pattern = args
-        .value
-        .as_ref()
-        .filter(|_| args.get || args.get_all || args.get_regexp || args.unset || args.unset_all);
-    let value_pattern = match args.value_pattern.as_ref().or(legacy_pattern) {
+    let legacy_pattern = args.typing.value.as_ref().filter(|_| {
+        args.action.get
+            || args.action.get_all
+            || args.action.get_regexp
+            || args.query.unset
+            || args.query.unset_all
+    });
+    let value_pattern = match args.query.value_pattern.as_ref().or(legacy_pattern) {
         Some(raw) => match Pattern::value(os_bytes(raw)?.as_ref()) {
             Ok(pattern) => Some(pattern),
             Err(error) => {
@@ -348,24 +397,25 @@ pub(crate) fn run<W: Write>(
             value_pattern.as_ref(),
         );
     }
-    let explicit = scope.is_some() || args.file.is_some() || args.blob.is_some();
-    let includes = args.includes || (!explicit && !args.no_includes);
-    let mut settings = if let Some(file) = &args.file {
-        if args.list && !directory.join(file).try_exists()? {
+    let explicit = scope.is_some() || args.source.file.is_some() || args.source.blob.is_some();
+    let includes = args.source.includes || (!explicit && !args.source.no_includes);
+    let mut settings = if let Some(file) = &args.source.file {
+        if args.action.list && !directory.join(file).try_exists()? {
             return Err(format!("unable to read config file '{}'", file.display()).into());
         }
         match &repo {
             Some(repo) => repo.config_file_settings(&directory.join(file), includes)?,
             None => config_stack::load_file(&directory.join(file), None, includes)?,
         }
-    } else if let Some(blob) = &args.blob {
+    } else if let Some(blob) = &args.source.blob {
         match repo
             .as_ref()
             .ok_or("config --blob requires a repository")?
             .config_blob_settings(os_bytes(blob)?, includes)
         {
             Err(rgit_core::transport::Error::Store(error))
-                if !args.list && matches!(*error, rgit_core::store::Error::ConfigSyntax(1)) =>
+                if !args.action.list
+                    && matches!(*error, rgit_core::store::Error::ConfigSyntax(1)) =>
             {
                 diagnostic!(
                     "error: bad config line 1 in blob {}",
@@ -397,7 +447,7 @@ pub(crate) fn run<W: Write>(
         }
         settings = filtered;
     }
-    if args.list {
+    if args.action.list {
         for setting in &settings {
             printer.prefix(out, setting)?;
             let key = config_query::canonical_key(&setting.entry);
@@ -405,12 +455,13 @@ pub(crate) fn run<W: Write>(
         }
         return Ok(0);
     }
-    let key: &[u8] = os_bytes(args.key.as_ref().ok_or("config requires a key")?)?.as_ref();
-    if args.get_urlmatch || args.url.is_some() {
+    let key: &[u8] = os_bytes(args.typing.key.as_ref().ok_or("config requires a key")?)?.as_ref();
+    if args.action.get_urlmatch || args.query.url.is_some() {
         let url = args
+            .query
             .url
             .as_ref()
-            .or(args.value.as_ref())
+            .or(args.typing.value.as_ref())
             .ok_or("config --get-urlmatch requires a URL")?;
         let url = UrlParts::parse(os_bytes(url)?.as_ref())?;
         let (section, name) = match key.iter().position(|&b| b == b'.') {
@@ -436,7 +487,7 @@ pub(crate) fn run<W: Write>(
         }
         return Ok(0);
     }
-    if args.get_regexp {
+    if args.action.get_regexp {
         let pattern = match Pattern::key(key) {
             Ok(pattern) => pattern,
             Err(error) => {
@@ -457,7 +508,7 @@ pub(crate) fn run<W: Write>(
             }
             found = true;
             printer.prefix(out, setting)?;
-            let value = if args.name_only {
+            let value = if args.query.name_only {
                 None
             } else {
                 printer.value(&full, setting.entry.value.as_deref())?
@@ -466,7 +517,7 @@ pub(crate) fn run<W: Write>(
         }
         return Ok(if found { 0 } else { 1 });
     }
-    let pattern = if args.regexp {
+    let pattern = if args.query.regexp {
         match Pattern::key(key) {
             Ok(pattern) => Some(pattern),
             Err(error) => {
@@ -493,7 +544,7 @@ pub(crate) fn run<W: Write>(
         }
     }
     if kept.is_empty() {
-        if let Some(default) = &args.default {
+        if let Some(default) = &args.typing.default {
             let raw: &[u8] = os_bytes(default)?.as_ref();
             let raw = if kind == Some(ValueType::Path) {
                 let Some(target) = config_stack::optional_path(directory, raw, home.as_deref())?
@@ -504,16 +555,16 @@ pub(crate) fn run<W: Write>(
             } else {
                 raw
             };
-            if args.show_scope {
+            if args.source.show_scope {
                 out.write_all(b"command")?;
                 out.write_all(&[printer.separator()])?;
             }
-            if args.show_origin {
+            if args.source.show_origin {
                 out.write_all(b"command line:")?;
                 out.write_all(&[printer.separator()])?;
             }
             let value = printer.value(key, Some(raw))?.unwrap_or_default();
-            if args.show_names {
+            if args.query.show_names {
                 printer.pair(out, key, Some(&value), b' ')?;
             } else {
                 out.write_all(&value)?;
@@ -523,12 +574,16 @@ pub(crate) fn run<W: Write>(
         }
         return Ok(1);
     }
-    let start = if get && !args.all { kept.len() - 1 } else { 0 };
+    let start = if get && !args.action.all {
+        kept.len() - 1
+    } else {
+        0
+    };
     for setting in &kept[start..] {
         printer.prefix(out, setting)?;
         let full = config_query::canonical_key(&setting.entry);
         let value = printer.value(&full, setting.entry.value.as_deref())?;
-        if args.show_names {
+        if args.query.show_names {
             printer.pair(out, &full, value.as_deref(), b' ')?;
         } else {
             out.write_all(value.as_deref().unwrap_or_default())?;
@@ -545,14 +600,14 @@ fn write(
     repo: Option<&Repository>,
     pattern: Option<&Pattern>,
 ) -> Result<u8> {
-    if args.blob.is_some() {
+    if args.source.blob.is_some() {
         return Err("writing config blobs is not supported".into());
     }
-    let key: &[u8] = os_bytes(args.key.as_ref().ok_or("config requires a key")?)?.as_ref();
-    let value = if args.remove_section || args.unset || args.unset_all {
+    let key: &[u8] = os_bytes(args.typing.key.as_ref().ok_or("config requires a key")?)?.as_ref();
+    let value = if args.query.remove_section || args.query.unset || args.query.unset_all {
         None
     } else {
-        let Some(value) = &args.value else {
+        let Some(value) = &args.typing.value else {
             return usage("setting config requires a value");
         };
         let raw = os_bytes(value)?;
@@ -564,15 +619,15 @@ fn write(
         })
     };
     let value = value.as_deref();
-    let path = if let Some(file) = &args.file {
+    let path = if let Some(file) = &args.source.file {
         Some(directory.join(file))
     } else if let Some(scope @ (Scope::Global | Scope::System)) = printer.scope {
         Some(config_stack::write_path(directory, scope)?)
     } else {
         None
     };
-    let all = args.all || args.unset_all;
-    if args.remove_section {
+    let all = args.action.all || args.query.unset_all;
+    if args.query.remove_section {
         let changed = if let Some(path) = path {
             rgit_core::write::config_file_remove_section(&path, key)?
         } else {
@@ -584,17 +639,17 @@ fn write(
         }
         return Ok(0);
     }
-    let result = if args.add {
+    let result = if args.action.add {
         let value = value.ok_or("--add requires a value")?;
         if let Some(path) = path {
             rgit_core::write::config_file_append(&path, key, value)
         } else {
             repo.ok_or("config --add requires a repository")?
-                .config_append(key, value, args.worktree)
+                .config_append(key, value, args.source.worktree)
         }
     } else if let Some(path) = path {
         rgit_core::write::config_file_change_matching(&path, key, value, all, pattern)
-    } else if args.worktree {
+    } else if args.source.worktree {
         repo.ok_or("worktree config requires a repository")?
             .worktree_config_change_matching(key, value, all, pattern)
     } else {

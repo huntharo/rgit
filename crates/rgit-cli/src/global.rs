@@ -3,7 +3,7 @@
 use clap::{Args, CommandFactory, Parser};
 use rgit_core::store::config_stack::{self, Setting};
 
-use crate::{Cli, Command, Result, external_git, native_path, query_cli::MetadataCommand};
+use crate::{Cli, Command, Result, external_git, native_path};
 use rgit_core::store::discover::Selection;
 use std::{
     env,
@@ -239,10 +239,9 @@ pub fn for_each(
                     return Ok(if error.use_stderr() { 129 } else { 0 });
                 }
             };
-            if matches!(
-                cli.command,
-                Command::External(_) | Command::Metadata(MetadataCommand::ForEachRepo(_))
-            ) {
+            if matches!(&cli.command, Command::External(_))
+                || matches!(&cli.command, Command::Metadata(meta) if meta.is_for_each_repo())
+            {
                 return Err("for-each-repo requires a non-recursive built-in command".into());
             }
             Selection {

@@ -143,12 +143,8 @@ enum Command {
     Signing(signing_cli::SigningCommand),
     #[command(flatten)]
     Power(power_cli::PowerCommand),
-    /// List, create, delete or rename branches.
-    Branch(Box<ergonomics_cli::BranchArgs>),
-    /// Switch branches or check out a commit.
-    Switch(Box<SwitchArgs>),
-    /// Reset HEAD, optionally replacing the index and working files.
-    Reset(Box<ResetArgs>),
+    #[command(flatten)]
+    Core(CoreCommand),
     #[command(flatten)]
     Worktrees(worktree_cli::WorktreeRoot),
     #[command(flatten)]
@@ -157,25 +153,44 @@ enum Command {
     Transfer(TransferCommand),
     #[command(flatten)]
     Metadata(query_cli::MetadataCommand),
+    #[command(flatten)]
+    MetadataQuery(query_cli::MetadataQuery),
+    #[command(flatten)]
+    Object(plumbing_cli::ObjectCommand),
+    #[command(flatten)]
+    ObjectTools(plumbing_cli::ObjectToolsCommand),
+    #[command(flatten)]
+    PackPlumbing(pack_plumbing_cli::PackPlumbing),
+    #[command(flatten)]
+    Patch(patch_cli::PatchCommand),
+    #[command(flatten)]
+    Listing(ergonomics_cli::ListingCommand),
+    #[command(flatten)]
+    Investigation(investigation::InvestigationCommand),
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
+}
+
+// Keep direct top-level commands in their own flattened family so Command's
+// root augment_subcommands frame stays small while every family registers.
+#[derive(Subcommand)]
+#[command(defer = true)]
+pub(crate) enum CoreCommand {
+    /// List, create, delete or rename branches.
+    Branch(Box<ergonomics_cli::BranchArgs>),
+    /// Switch branches or check out a commit.
+    Switch(Box<SwitchArgs>),
+    /// Reset HEAD, optionally replacing the index and working files.
+    Reset(Box<ResetArgs>),
     /// Manage the sparse worktree projection.
     SparseCheckout {
         #[command(subcommand)]
         action: Box<sparse_cli::SparseCheckout>,
     },
-    #[command(flatten)]
-    Object(plumbing_cli::ObjectCommand),
-    #[command(flatten)]
-    PackPlumbing(pack_plumbing_cli::PackPlumbing),
-    #[command(flatten)]
-    Patch(patch_cli::PatchCommand),
     /// Remove unreachable loose objects.
     Prune(Box<maintenance_cli::PruneArgs>),
-    #[command(flatten)]
-    Listing(ergonomics_cli::ListingCommand),
     /// Inspect staged and unstaged changes without refreshing the index.
     Status(Box<status_cli::StatusArgs>),
-    #[command(flatten)]
-    Investigation(investigation::InvestigationCommand),
     /// Show staged or unstaged changes, without invoking external diff drivers.
     Diff(Box<diff_cli::DiffArgs>),
     /// Find best common ancestors, or test whether one commit is an ancestor.
@@ -184,8 +199,6 @@ enum Command {
     Rerere(Box<RerereArgs>),
     /// List reachable commits and objects.
     RevList(Box<history_cli::RevList>),
-    #[command(external_subcommand)]
-    External(Vec<OsString>),
 }
 
 // Register this family in a sibling of MetadataCommand. The root builder
@@ -260,7 +273,7 @@ fn rerere_autoupdate_setting(cli: &Cli) -> Result<Option<bool>> {
     }
     let relevant = matches!(
         cli.command,
-        Command::Rerere(_)
+        Command::Core(CoreCommand::Rerere(_))
             | Command::Workflow(
                 WorkflowCommand::Merge(_)
                     | WorkflowCommand::CherryPick(_)
@@ -291,7 +304,7 @@ fn rerere_autoupdate_setting(cli: &Cli) -> Result<Option<bool>> {
 
 fn rerere_autoupdate(command: &Command) -> Option<bool> {
     match command {
-        Command::Rerere(args) => args.autoupdate.choice(),
+        Command::Core(CoreCommand::Rerere(args)) => args.autoupdate.choice(),
         Command::Workflow(WorkflowCommand::Merge(args)) => args.autoupdate.choice(),
         Command::Workflow(WorkflowCommand::CherryPick(args) | WorkflowCommand::Revert(args)) => {
             args.recovery.autoupdate.choice()
@@ -302,6 +315,7 @@ fn rerere_autoupdate(command: &Command) -> Option<bool> {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum RerereCommand {
     Status,
     Diff,
@@ -402,19 +416,28 @@ struct MergeArgs {
     #[command(flatten)]
     options: MergeOptions,
     #[command(flatten)]
+    verify: MergeVerifyArgs,
+    #[command(flatten)]
     policy: MergePolicyArgs,
     #[command(flatten)]
     message: Box<MergeMessageArgs>,
+    #[command(flatten)]
+    action: MergeActionArgs,
+    #[command(flatten)]
+    autoupdate: RerereAutoupdate,
+    #[command(flatten)]
+    strategy: StrategyArgs,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct MergeActionArgs {
     #[arg(long = "continue")]
     resume: bool,
     #[arg(long)]
     abort: bool,
-    #[command(flatten)]
-    autoupdate: RerereAutoupdate,
     #[arg(long, requires = "target", conflicts_with_all = ["no_ff", "messages"])]
     squash: bool,
-    #[command(flatten)]
-    strategy: StrategyArgs,
     target: Vec<OsString>,
 }
 
@@ -439,6 +462,11 @@ struct MergeOptions {
     quit: bool,
     #[arg(long, requires = "target")]
     no_commit: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct MergeVerifyArgs {
     #[arg(long, requires = "target")]
     allow_unrelated_histories: bool,
     #[arg(long)]
@@ -935,6 +963,19 @@ struct CloneArgs {
     server: CloneServerArgs,
     #[command(flatten)]
     cut: ShallowCutArgs,
+    #[command(flatten)]
+    behavior: CloneBehaviorArgs,
+    #[command(flatten)]
+    selection: CloneSelectionArgs,
+    #[command(flatten)]
+    submodules: CloneSubmoduleArgs,
+    #[command(flatten)]
+    references: Box<CloneReferenceArgs>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CloneBehaviorArgs {
     #[arg(long)]
     bare: bool,
     /// Copy all advertised refs into a bare repository.
@@ -955,6 +996,11 @@ struct CloneArgs {
     local: bool,
     #[arg(long, overrides_with = "local")]
     no_local: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CloneSelectionArgs {
     #[arg(short = 'q', long)]
     quiet: bool,
     #[arg(short = 'b', long)]
@@ -965,10 +1011,6 @@ struct CloneArgs {
     bundle_uri: Option<String>,
     #[arg(long, value_enum, default_value = "files")]
     ref_format: RefFormatArg,
-    #[command(flatten)]
-    submodules: CloneSubmoduleArgs,
-    #[command(flatten)]
-    references: Box<CloneReferenceArgs>,
     remote: OsString,
     target: Option<PathBuf>,
 }
@@ -1227,6 +1269,7 @@ impl RecoveryArgs {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum RefsCommand {
     /// Pack loose references or compact the reftable stack.
     Optimize(Box<maintenance::PackRefs>),
@@ -1761,7 +1804,9 @@ fn dispatch_args(
             cli.options.directory =
                 dunce::canonicalize(cwd.join(&cli.options.directory))?.into_boxed_path();
         }
-        if let (Command::RevList(args), Some(inputs)) = (&mut cli.command, inputs) {
+        if let (Command::Core(CoreCommand::RevList(args)), Some(inputs)) =
+            (&mut cli.command, inputs)
+        {
             args.inputs = inputs;
         }
         if let Command::Daily(daily::DailyCommand::Config(args)) = &cli.command
@@ -1807,13 +1852,15 @@ fn dispatch_args(
         }
         let separator = argv.iter().any(|arg| arg == "--");
         match &mut cli.command {
-            Command::Diff(args) => args.path_separator = separator,
-            Command::RevList(args) => args.path_separator = separator,
+            Command::Core(CoreCommand::Diff(args)) => args.path_separator = separator,
+            Command::Core(CoreCommand::RevList(args)) => args.path_separator = separator,
             Command::History(history_cli::HistoryCommand::Log(args)) => {
                 args.path_separator = separator
             }
-            Command::Object(plumbing_cli::ObjectCommand::LastModified(args)) => {
-                args.path_separator = separator
+            Command::ObjectTools(tools) => {
+                if let Some(args) = tools.last_modified_mut() {
+                    args.path_separator = separator;
+                }
             }
             _ => {}
         }
@@ -2005,8 +2052,8 @@ fn run_with_pager(
     let default = match &cli.command {
         Command::History(HistoryCommand::Log(_))
         | Command::Daily(DailyCommand::Show(_))
-        | Command::Diff(_) => true,
-        Command::Branch(args) => args.lists_branches(),
+        | Command::Core(CoreCommand::Diff(_)) => true,
+        Command::Core(CoreCommand::Branch(args)) => args.lists_branches(),
         _ => false,
     };
     let mut err = crate::runner::Stderr;
@@ -2104,7 +2151,12 @@ fn run_inner(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8>
     let mut no_replace = cli.options.no_replace_objects;
     if !no_replace
         && !cli.options.config_overrides.is_empty()
-        && matches!(cli.command, Command::RevList(_) | Command::Metadata(_))
+        && matches!(
+            cli.command,
+            Command::Core(CoreCommand::RevList(_))
+                | Command::Metadata(_)
+                | Command::MetadataQuery(_)
+        )
     {
         use rgit_core::store::config_stack::{Scope, load};
         let settings = load(
@@ -2147,7 +2199,7 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
     if matches!(
         cli.command,
         Command::Listing(_)
-            | Command::Reset(_)
+            | Command::Core(CoreCommand::Reset(_))
             | Command::TreePlumbing(_)
             | Command::Daily(daily::DailyCommand::Show(_))
     ) && let Ok(repo) = Repository::discover_history(&directory)
@@ -2165,8 +2217,7 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
                 | WorkflowCommand::Rebase(_)
                 | WorkflowCommand::CherryPick(_)
                 | WorkflowCommand::Revert(_)
-        ) | Command::Reset(_)
-            | Command::Switch(_)
+        ) | Command::Core(CoreCommand::Reset(_) | CoreCommand::Switch(_))
             | Command::Daily(
                 daily::DailyCommand::Rm(_)
                     | daily::DailyCommand::Mv(_)
@@ -2202,17 +2253,19 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
                         | WorkflowCommand::Merge(_)
                         | WorkflowCommand::Rebase(_)
                 ) | Command::Transport(TransportCommand::Clone(_))
-                    | Command::Object(plumbing_cli::ObjectCommand::CheckoutIndex(_))
-                    | Command::Switch(_)
-                    | Command::Reset(_)
+                    | Command::Core(
+                        CoreCommand::Switch(_)
+                            | CoreCommand::Reset(_)
+                            | CoreCommand::Status(_)
+                            | CoreCommand::Diff(_)
+                    )
                     | Command::Daily(daily::DailyCommand::Restore(_))
-                    | Command::Status(_)
-                    | Command::Diff(_)
                     | Command::Investigation(investigation::InvestigationCommand::Archive(_))
                     | Command::Patch(
                         patch_cli::PatchCommand::Apply(_) | patch_cli::PatchCommand::Am(_)
                     )
-            ) || matches!(&cli.command, Command::Worktrees(args) if args.is_add())
+            ) || matches!(&cli.command, Command::Object(object) if object.is_checkout_index())
+                || matches!(&cli.command, Command::Worktrees(args) if args.is_add())
             {
                 let overrides = cli.options.config_overrides.clone();
                 rgit_core::filter::with_launcher(
@@ -2220,7 +2273,10 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
                     overrides.clone(),
                     external_git::FilterLauncher { overrides },
                     || {
-                        if matches!(cli.command, Command::Status(_) | Command::Diff(_)) {
+                        if matches!(
+                            cli.command,
+                            Command::Core(CoreCommand::Status(_) | CoreCommand::Diff(_))
+                        ) {
                             rgit_core::fsmonitor::with_hook(
                                 directory.clone(),
                                 cli.options.config_overrides.clone(),
@@ -2247,11 +2303,11 @@ fn run_in_directory(
 ) -> Result<u8> {
     if matches!(
         cli.command,
-        Command::Status(_)
+        Command::Core(CoreCommand::Status(_))
             | Command::Workflow(WorkflowCommand::Add(_))
-            | Command::Metadata(query_cli::MetadataCommand::CheckIgnore(_))
             | Command::Listing(ergonomics_cli::ListingCommand::LsFiles(_))
-    ) {
+    ) || matches!(&cli.command, Command::MetadataQuery(meta) if meta.is_check_ignore())
+    {
         rgit_core::store::ignore::with_config(
             directory.clone(),
             cli.options.config_overrides.clone(),
@@ -2443,7 +2499,7 @@ fn run_command(
     if let Some(code) = fast_io::run(&cli.command, &directory, out, err)? {
         return Ok(code);
     }
-    if let Command::Diff(args) = &cli.command {
+    if let Command::Core(CoreCommand::Diff(args)) = &cli.command {
         return args.run(&directory, overrides, out);
     }
     if let Command::Workflow(WorkflowCommand::Refs { action }) = &cli.command {
@@ -2493,10 +2549,10 @@ fn run_command(
         }
     }
     let repo = match cli.command {
-        Command::Status(_) | Command::Workflow(WorkflowCommand::Refs { .. }) => {
+        Command::Core(CoreCommand::Status(_)) | Command::Workflow(WorkflowCommand::Refs { .. }) => {
             Repository::discover_history(&directory)?
         }
-        Command::Rerere(_)
+        Command::Core(CoreCommand::Rerere(_))
         | Command::Workflow(WorkflowCommand::Merge(_))
         | Command::Workflow(WorkflowCommand::CherryPick(_))
         | Command::Workflow(WorkflowCommand::Revert(_))
@@ -2506,13 +2562,13 @@ fn run_command(
         | Command::Workflow(WorkflowCommand::Commit(_)) => {
             Repository::discover_integration(&directory)?
         }
-        Command::Prune(_) => rgit_core::maintenance::discover(&directory)?,
+        Command::Core(CoreCommand::Prune(_)) => rgit_core::maintenance::discover(&directory)?,
         _ if maintenance::supported(&cli.command) => rgit_core::maintenance::discover(&directory)?,
         _ => Repository::discover(&directory)?,
     };
     if matches!(
         cli.command,
-        Command::Status(_) | Command::Workflow(WorkflowCommand::Add(_))
+        Command::Core(CoreCommand::Status(_)) | Command::Workflow(WorkflowCommand::Add(_))
     ) {
         repo.prepare_excludes()?;
     }
@@ -2525,11 +2581,14 @@ fn run_command(
         Command::TreePlumbing(_) => unreachable!("tree plumbing command was handled above"),
         Command::Patch(_) => unreachable!("patch command was handled above"),
         Command::Investigation(_) => unreachable!("investigation command was handled above"),
-        Command::Object(_) | Command::Listing(_) | Command::PackPlumbing(_) => {
+        Command::Object(_)
+        | Command::ObjectTools(_)
+        | Command::Listing(_)
+        | Command::PackPlumbing(_) => {
             unreachable!("plumbing command was handled above")
         }
 
-        Command::Prune(args) => {
+        Command::Core(CoreCommand::Prune(args)) => {
             return maintenance_cli::prune(&repo, &directory, overrides, &args, out, err);
         }
         Command::Maintenance(_) => unreachable!("maintenance was handled above"),
@@ -2537,15 +2596,13 @@ fn run_command(
         Command::Workflow(WorkflowCommand::Init(_))
         | Command::Workflow(WorkflowCommand::Replay(_))
         | Command::Transport(_)
-        | Command::Branch(_)
+        | Command::Core(CoreCommand::Branch(_) | CoreCommand::Switch(_) | CoreCommand::Reset(_))
         | Command::Workflow(WorkflowCommand::Checkout(_))
-        | Command::Switch(_)
-        | Command::Reset(_)
         | Command::Worktrees(_)
         | Command::History(_)
         | Command::Daily(_)
         | Command::Signing(_) => unreachable!("handled before discovery"),
-        Command::Rerere(args) => {
+        Command::Core(CoreCommand::Rerere(args)) => {
             use rgit_core::write::RerereAction;
             let paths;
             let action = match args.action {
@@ -2568,25 +2625,31 @@ fn run_command(
             let (policy, rename_threshold) = merge_cli::configure(&repo, &settings, &mut args)?;
             let MergeArgs {
                 options,
+                verify,
                 message,
+                action,
+                strategy,
+                ..
+            } = args;
+            let MergeActionArgs {
                 resume,
                 abort,
                 squash,
-                strategy,
                 target,
-                ..
-            } = args;
+            } = action;
             let MergeOptions {
                 progress,
                 signoff,
                 quit,
                 no_commit,
+                ..
+            } = options;
+            let MergeVerifyArgs {
                 allow_unrelated_histories,
                 no_verify,
                 verify_signatures,
                 no_verify_signatures,
-                ..
-            } = options;
+            } = verify;
             let MergeMessageArgs {
                 messages,
                 file,
@@ -3402,7 +3465,9 @@ fn run_command(
                 }
             }
         }
-        Command::Metadata(_) | Command::RevList(_) | Command::SparseCheckout { .. } => {
+        Command::Metadata(_)
+        | Command::MetadataQuery(_)
+        | Command::Core(CoreCommand::RevList(_) | CoreCommand::SparseCheckout { .. }) => {
             unreachable!("query command was handled above")
         }
         Command::Workflow(WorkflowCommand::Refs {
@@ -3430,7 +3495,7 @@ fn run_command(
         Command::Workflow(WorkflowCommand::Refs { .. }) => {
             unreachable!("reference scripting command was handled above")
         }
-        Command::Status(args) => {
+        Command::Core(CoreCommand::Status(args)) => {
             status_cli::run(
                 *args,
                 &repo,
@@ -3440,8 +3505,8 @@ fn run_command(
                 out,
             )?;
         }
-        Command::Diff(_) => unreachable!("diff handles its own discovery"),
-        Command::MergeBase(args) => {
+        Command::Core(CoreCommand::Diff(_)) => unreachable!("diff handles its own discovery"),
+        Command::Core(CoreCommand::MergeBase(args)) => {
             let commits = args
                 .commits
                 .iter()
@@ -3696,7 +3761,7 @@ fn run_local(
         value.as_deref().map(os_bytes).transpose()
     }
     match command {
-        Command::Branch(args) => {
+        Command::Core(CoreCommand::Branch(args)) => {
             return ergonomics_cli::branch(args, directory, overrides, out, err).map(Some);
         }
         Command::Workflow(WorkflowCommand::Checkout(args)) => {
@@ -3705,11 +3770,15 @@ fn run_local(
             if args.empty_path_file(&paths) {
                 return Ok(Some(0));
             }
-            if args.patch {
-                if args.operands.len() > 1 {
+            if args.patch() {
+                if args.operands().len() > 1 {
                     return Err("only one tree expected".into());
                 }
-                let tree = args.operands.first().map(|arg| os_bytes(arg)).transpose()?;
+                let tree = args
+                    .operands()
+                    .first()
+                    .map(|arg| os_bytes(arg))
+                    .transpose()?;
                 let (source, target) = match tree {
                     Some(tree) => (
                         rgit_core::DiffSource::TreeToWorktree(tree),
@@ -3720,14 +3789,14 @@ fn run_local(
                         rgit_core::write::ApplyTarget::Worktree,
                     ),
                 };
-                patch_cli::interactive(&repo, directory, &args.paths, source, target, true, out)?;
+                patch_cli::interactive(&repo, directory, args.paths(), source, target, true, out)?;
                 return Ok(Some(0));
             }
             let hook = CheckoutHook::new(&repo, directory, overrides)?;
             let branch = ergonomics_cli::checkout(args, directory, &repo, &paths, out)?;
             return hook.finish(&repo, branch).map(Some);
         }
-        Command::Switch(args) => {
+        Command::Core(CoreCommand::Switch(args)) => {
             let SwitchArgs {
                 quiet,
                 selection,
@@ -3791,7 +3860,7 @@ fn run_local(
             }
             return hook.finish(&discovered, true).map(Some);
         }
-        Command::Reset(args) => {
+        Command::Core(CoreCommand::Reset(args)) => {
             let (revision, paths) = reset_arguments(args, directory)?;
             let raw = args
                 .file
@@ -4585,23 +4654,29 @@ fn run_transport(
             let CloneArgs {
                 source,
                 server,
-                remote,
-                target,
-                bare,
-                mirror,
-                no_checkout,
-                no_hardlinks,
-                depth,
                 cut,
-                single_branch,
-                no_single_branch,
-                local,
-                no_local,
-                quiet,
-                branch,
-                filter,
-                bundle_uri,
-                ref_format,
+                behavior:
+                    CloneBehaviorArgs {
+                        bare,
+                        mirror,
+                        no_checkout,
+                        no_hardlinks,
+                        depth,
+                        single_branch,
+                        no_single_branch,
+                        local,
+                        no_local,
+                    },
+                selection:
+                    CloneSelectionArgs {
+                        quiet,
+                        branch,
+                        filter,
+                        bundle_uri,
+                        ref_format,
+                        remote,
+                        target,
+                    },
                 submodules:
                     CloneSubmoduleArgs {
                         recurse_submodules,

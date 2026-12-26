@@ -59,7 +59,7 @@ struct LogOrder {
     author_date_order: bool,
 }
 
-// Keep this builder alongside PrettyArgs and WalkArgs. Generating these
+// Keep these builders alongside PrettyArgs and WalkArgs. Generating these
 // flags in Log itself overflows the 256 KiB x86_64 debug parser stack.
 #[derive(Args)]
 #[group(skip)]
@@ -76,6 +76,11 @@ struct LogSearch {
     line_trace: Option<OsString>,
     #[arg(long)]
     pickaxe_all: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct LogSearchDisplay {
     #[arg(short = 't')]
     show_trees: bool,
     #[arg(long)]
@@ -93,13 +98,40 @@ struct LogSearch {
 }
 
 #[derive(Args)]
-pub struct Log {
+#[group(skip)]
+struct LogDiffMode {
     #[arg(long)]
     remerge_diff: bool,
     #[arg(short = 'g', long)]
     walk_reflogs: bool,
     #[arg(long)]
     show_signature: bool,
+    #[arg(long, conflicts_with_all=["no_patch","name_only","name_status"])]
+    stat: bool,
+    #[arg(short = 'p', long, group = "log_diff")]
+    patch: bool,
+    #[arg(short = 's', long, group = "log_diff")]
+    no_patch: bool,
+    #[arg(long, group = "log_diff")]
+    name_only: bool,
+    #[arg(long, group = "log_diff")]
+    name_status: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct LogTargets {
+    #[arg(long)]
+    graph: bool,
+    revisions: Vec<OsString>,
+    #[arg(last = true)]
+    paths: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub struct Log {
+    #[command(flatten)]
+    mode: LogDiffMode,
     #[command(flatten)]
     walk: WalkArgs,
     #[command(flatten)]
@@ -114,63 +146,84 @@ pub struct Log {
     notes: pretty::NotesArgs,
     #[command(flatten)]
     order: LogOrder,
-    #[arg(long, conflicts_with_all=["no_patch","name_only","name_status"])]
-    stat: bool,
-    #[arg(short = 'p', long, group = "log_diff")]
-    patch: bool,
-    #[arg(short = 's', long, group = "log_diff")]
-    no_patch: bool,
-    #[arg(long, group = "log_diff")]
-    name_only: bool,
-    #[arg(long, group = "log_diff")]
-    name_status: bool,
     #[command(flatten)]
     similarity: crate::diff_cli::SimilarityArgs,
     #[command(flatten)]
     search: Box<LogSearch>,
     #[command(flatten)]
+    search_display: Box<LogSearchDisplay>,
+    #[command(flatten)]
     decoration: DecorationArgs,
-    #[arg(long)]
-    graph: bool,
     #[arg(skip)]
     pub(crate) path_separator: bool,
-    revisions: Vec<OsString>,
-    #[arg(last = true)]
-    paths: Vec<OsString>,
+    #[command(flatten)]
+    targets: LogTargets,
 }
 
 #[derive(Args)]
-pub struct Show {
+#[group(skip)]
+struct ShowDiffMode {
     #[arg(long)]
     remerge_diff: bool,
     #[arg(long,conflicts_with_all=["no_patch","shortstat","name_only","name_status","remerge_diff"])]
-    pub(crate) binary: bool,
+    binary: bool,
     #[arg(long,conflicts_with_all=["no_patch","shortstat","name_only","name_status","remerge_diff"])]
-    pub(crate) raw: bool,
+    raw: bool,
     #[arg(long)]
     show_signature: bool,
-    #[command(flatten)]
-    pub(crate) pretty: pretty::PrettyArgs,
-    #[command(flatten)]
-    notes: pretty::NotesArgs,
     #[arg(long, group = "show_diff")]
-    pub(crate) stat: bool,
+    stat: bool,
     #[arg(long, group = "show_diff")]
-    pub(crate) numstat: bool,
+    numstat: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct ShowTargets {
     #[arg(long, group = "show_diff")]
     shortstat: bool,
     #[arg(long, group = "show_diff")]
     name_only: bool,
     #[arg(long, group = "show_diff")]
     name_status: bool,
-    #[command(flatten)]
-    pub(crate) similarity: crate::diff_cli::SimilarityArgs,
     #[arg(short = 's', long, group = "show_diff")]
     no_patch: bool,
     #[arg(default_value = "HEAD")]
     revision: OsString,
     #[arg(last = true, requires = "remerge_diff")]
     paths: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub struct Show {
+    #[command(flatten)]
+    mode: ShowDiffMode,
+    #[command(flatten)]
+    pub(crate) pretty: pretty::PrettyArgs,
+    #[command(flatten)]
+    notes: pretty::NotesArgs,
+    #[command(flatten)]
+    pub(crate) similarity: crate::diff_cli::SimilarityArgs,
+    #[command(flatten)]
+    targets: ShowTargets,
+}
+
+impl Show {
+    pub(crate) fn binary(&self) -> bool {
+        self.mode.binary
+    }
+
+    pub(crate) fn raw(&self) -> bool {
+        self.mode.raw
+    }
+
+    pub(crate) fn stat(&self) -> bool {
+        self.mode.stat
+    }
+
+    pub(crate) fn numstat(&self) -> bool {
+        self.mode.numstat
+    }
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -181,7 +234,8 @@ enum TagCleanup {
 }
 
 #[derive(Args)]
-pub struct Tag {
+#[group(skip)]
+struct TagSigning {
     #[arg(short, long, overrides_with_all = ["no_sign", "local_user"])]
     sign: bool,
     #[arg(short = 'u', long, overrides_with_all = ["no_sign", "sign"])]
@@ -194,14 +248,17 @@ pub struct Tag {
     delete: bool,
     #[arg(short = 'a', long)]
     annotate: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct TagOutput {
     #[arg(short = 'm', long)]
     message: Vec<OsString>,
     #[arg(long, value_enum, default_value = "strip", conflicts_with_all = ["list", "delete"])]
     cleanup: TagCleanup,
     #[arg(short = 'f', long)]
     force: bool,
-    #[command(flatten)]
-    filters: crate::ref_format::RefFilterArgs,
     /// Format each listed tag with `for-each-ref` atoms.
     #[arg(long)]
     format: Option<String>,
@@ -209,6 +266,16 @@ pub struct Tag {
     #[arg(short = 'i', long)]
     ignore_case: bool,
     names: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub struct Tag {
+    #[command(flatten)]
+    signing: TagSigning,
+    #[command(flatten)]
+    filters: crate::ref_format::RefFilterArgs,
+    #[command(flatten)]
+    output: TagOutput,
 }
 
 impl Tag {
@@ -300,6 +367,7 @@ struct StashPush {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum StashCommand {
     #[command(alias = "save")]
     Push {
@@ -356,6 +424,7 @@ pub struct Remote {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub(crate) enum RemoteCommand {
     Add {
         name: OsString,
@@ -436,6 +505,7 @@ pub fn run(
     match command {
         Command::History(HistoryCommand::Log(args)) => {
             let search = &args.search;
+            let display = &args.search_display;
             let repo = Repository::discover_history(directory)?;
             let settings = crate::external_git::settings(directory, Some(&repo), overrides)?;
             crate::configure_quoting(&settings)?;
@@ -446,26 +516,27 @@ pub fn run(
                 args.filters.has_identity_pattern(),
                 &settings,
             )?;
-            format.show_parents = search.show_parents;
-            if args.walk_reflogs {
-                if args.revisions.len() > 1
-                    || !args.paths.is_empty()
-                    || args.graph
-                    || search.follow
-                    || args.stat
-                    || args.patch
-                    || args.name_only
-                    || args.name_status
+            format.show_parents = display.show_parents;
+            if args.mode.walk_reflogs {
+                if args.targets.revisions.len() > 1
+                    || !args.targets.paths.is_empty()
+                    || args.targets.graph
+                    || display.follow
+                    || args.mode.stat
+                    || args.mode.patch
+                    || args.mode.name_only
+                    || args.mode.name_status
                     || search.line_trace.is_some()
                     || search.find_object.is_some()
                     || search.pickaxe.is_some()
                     || search.pickaxe_lines.is_some()
                     || args.filters.active()
-                    || args.show_signature
+                    || args.mode.show_signature
                 {
                     return Err("unsupported selection or output for a reflog walk".into());
                 }
                 let name = args
+                    .targets
                     .revisions
                     .first()
                     .map(|arg| os_bytes(arg))
@@ -480,25 +551,33 @@ pub fn run(
                 return Ok(Some(0));
             }
             format.load_notes(&args.notes, &args.pretty, directory, overrides)?;
-            let (revisions, path_args) = if search.follow && args.paths.is_empty() {
+            let (revisions, path_args) = if display.follow && args.targets.paths.is_empty() {
                 let (path, revisions) = args
+                    .targets
                     .revisions
                     .split_last()
                     .ok_or("--follow requires one file path")?;
                 (revisions, std::slice::from_ref(path))
             } else if args.path_separator {
-                (args.revisions.as_slice(), args.paths.as_slice())
+                (
+                    args.targets.revisions.as_slice(),
+                    args.targets.paths.as_slice(),
+                )
             } else {
-                args.revisions.split_at(crate::query_cli::revision_count(
-                    &repo,
-                    directory,
-                    &args.revisions,
-                )?)
+                args.targets
+                    .revisions
+                    .split_at(crate::query_cli::revision_count(
+                        &repo,
+                        directory,
+                        &args.targets.revisions,
+                    )?)
             };
             let paths = if path_args.is_empty() {
                 Vec::new()
-            } else if search.follow {
-                relative(path_args)?
+            } else if display.follow {
+                // A bare repository reads paths from the top of its trees.
+                let prefix = crate::ergonomics_cli::prefix(&repo, directory)?;
+                crate::ergonomics_cli::path_arguments(&prefix, path_args)?
             } else {
                 pathspecs(path_args)?
             };
@@ -520,16 +599,17 @@ pub fn run(
                     Ok(LineTrace::new(path, &input[..colon])?)
                 })
                 .transpose()?;
-            let diff = if args.stat && args.patch {
+            let diff = if args.mode.stat && args.mode.patch {
                 HistoryDiff::StatPatch
-            } else if args.stat {
+            } else if args.mode.stat {
                 HistoryDiff::Stat
-            } else if args.name_only {
+            } else if args.mode.name_only {
                 HistoryDiff::NameOnly
-            } else if args.name_status {
+            } else if args.mode.name_status {
                 HistoryDiff::NameStatus
-            } else if args.patch
-                || (search.cc || args.remerge_diff || line_trace.is_some()) && !args.no_patch
+            } else if args.mode.patch
+                || (display.cc || args.mode.remerge_diff || line_trace.is_some())
+                    && !args.mode.no_patch
             {
                 HistoryDiff::Patch
             } else {
@@ -552,7 +632,7 @@ pub fn run(
                 .map(|name| os_bytes(name))
                 .collect::<Result<Vec<_>>>()?;
             let mut walk = args.walk.options(&args.selection, &args.parents)?;
-            walk.include_parents = search.show_parents || search.children;
+            walk.include_parents = display.show_parents || display.children;
             use rgit_core::rev_list::Order;
             walk.order = if args.order.date_order {
                 Order::Date
@@ -571,14 +651,14 @@ pub fn run(
                     paths: &paths,
                     diff,
                     similarity: args.similarity.options()?,
-                    graph: args.graph,
+                    graph: args.targets.graph,
                     show_pulls: args.selection.show_pulls,
                     find_object: search
                         .find_object
                         .as_deref()
                         .map(|arg| -> Result<_> { Ok(repo.resolve(os_bytes(arg)?)?) })
                         .transpose()?,
-                    show_trees: search.show_trees,
+                    show_trees: display.show_trees,
                     pickaxe: search
                         .pickaxe
                         .as_deref()
@@ -594,29 +674,29 @@ pub fn run(
                         .map(AsRef::as_ref),
                     line_trace: line_trace.as_ref(),
                     pickaxe_all: search.pickaxe_all,
-                    follow: search.follow,
+                    follow: display.follow,
                     decorate,
-                    abbreviation: args.pretty.abbrev,
+                    abbreviation: args.pretty.abbrev(),
                 },
                 Some(format.mailmap()),
             )?;
-            if search.children {
+            if display.children {
                 format.index_children(&history);
             }
-            if search.no_color_moved {
+            if display.no_color_moved {
                 format.moved = Default::default();
-            } else if let Some(mode) = &search.color_moved {
+            } else if let Some(mode) = &display.color_moved {
                 format.moved = rgit_core::diff_options::moved::ColorMoved::parse(mode.as_bytes())?;
             }
-            if search.cc {
+            if display.cc {
                 for entry in &mut history {
                     if entry.display_parents.len() >= 2 {
                         entry.diff =
-                            repo.combined_history_diff(entry, &paths, diff, args.pretty.abbrev)?;
+                            repo.combined_history_diff(entry, &paths, diff, args.pretty.abbrev())?;
                     }
                 }
             }
-            if args.remerge_diff && diff == HistoryDiff::Patch {
+            if args.mode.remerge_diff && diff == HistoryDiff::Patch {
                 for entry in &mut history {
                     if entry.display_parents.len() >= 2
                         && let Some(patch) = repo.remerge_patch(entry.id, &paths)?
@@ -626,7 +706,7 @@ pub fn run(
                 }
             }
             let mut output = Vec::new();
-            let settings = if args.show_signature {
+            let settings = if args.mode.show_signature {
                 external_git::settings(directory, Some(&repo), overrides)?
             } else {
                 Vec::new()
@@ -636,6 +716,7 @@ pub fn run(
                 settings: &settings,
             };
             let mut verifier = args
+                .mode
                 .show_signature
                 .then(|| signing_cli::verifier(&repo, &launcher, gpg::Trust::Undefined))
                 .transpose()?;
@@ -643,7 +724,7 @@ pub fn run(
                 &mut output,
                 &history,
                 &format,
-                args.graph,
+                args.targets.graph,
                 pretty::StatFormat::Full,
                 &mut verifier,
             )?;
@@ -653,21 +734,21 @@ pub fn run(
             let repo = Repository::discover_history(directory)?;
             let mut format = args.pretty.format(&repo, directory, overrides, false)?;
             format.load_notes(&args.notes, &args.pretty, directory, overrides)?;
-            let diff = if args.binary || args.raw {
+            let diff = if args.mode.binary || args.mode.raw {
                 HistoryDiff::None
-            } else if args.stat || args.shortstat || args.numstat {
+            } else if args.mode.stat || args.targets.shortstat || args.mode.numstat {
                 HistoryDiff::Stat
-            } else if args.name_only {
+            } else if args.targets.name_only {
                 HistoryDiff::NameOnly
-            } else if args.name_status {
+            } else if args.targets.name_status {
                 HistoryDiff::NameStatus
-            } else if args.no_patch {
+            } else if args.targets.no_patch {
                 HistoryDiff::None
             } else {
                 HistoryDiff::Patch
             };
             let mut output = Vec::new();
-            let settings = if args.show_signature {
+            let settings = if args.mode.show_signature {
                 external_git::settings(directory, Some(&repo), overrides)?
             } else {
                 Vec::new()
@@ -677,18 +758,19 @@ pub fn run(
                 settings: &settings,
             };
             let mut verifier = args
+                .mode
                 .show_signature
                 .then(|| signing_cli::verifier(&repo, &launcher, gpg::Trust::Undefined))
                 .transpose()?;
             let mut shown = repo.show_object_with_similarity(
-                os_bytes(&args.revision)?,
+                os_bytes(&args.targets.revision)?,
                 diff,
                 format.decorations(Decorate::No),
-                args.pretty.abbrev,
+                args.pretty.abbrev(),
                 args.similarity.options()?,
             )?;
-            if args.remerge_diff && diff == HistoryDiff::Patch {
-                let paths = crate::investigation::pathspecs(&repo, directory, &args.paths)?;
+            if args.mode.remerge_diff && diff == HistoryDiff::Patch {
+                let paths = crate::investigation::pathspecs(&repo, directory, &args.targets.paths)?;
                 for object in &mut shown {
                     if let rgit_core::log_show::ShowObject::Commit(entry) = object
                         && let Some(patch) = repo.remerge_patch(entry.id, &paths)?
@@ -704,16 +786,16 @@ pub fn run(
                 &mut output,
                 &shown,
                 &format,
-                if args.numstat {
+                if args.mode.numstat {
                     pretty::StatFormat::Numstat
-                } else if args.shortstat {
+                } else if args.targets.shortstat {
                     pretty::StatFormat::Short
                 } else {
                     pretty::StatFormat::Full
                 },
                 &mut verifier,
             )?;
-            if args.binary || args.raw {
+            if args.mode.binary || args.mode.raw {
                 for object in &shown {
                     if let rgit_core::log_show::ShowObject::Commit(entry) = object {
                         crate::tree_plumbing_cli::show_pairs(
@@ -730,22 +812,23 @@ pub fn run(
         Command::Daily(DailyCommand::Tag(args)) => {
             let local = LocalRepository::discover_tags(directory)?;
             let names = args
+                .output
                 .names
                 .iter()
                 .map(|name| bytes(name))
                 .collect::<Result<Vec<_>>>()?;
-            if args.list
+            if args.signing.list
                 || args.filters_list()
                 || names.is_empty()
-                    && !args.delete
-                    && args.message.is_empty()
-                    && !args.force
-                    && !args.annotate
-                    && !args.sign
-                    && args.local_user.is_none()
+                    && !args.signing.delete
+                    && args.output.message.is_empty()
+                    && !args.output.force
+                    && !args.signing.annotate
+                    && !args.signing.sign
+                    && args.signing.local_user.is_none()
             {
-                if args.format.is_some()
-                    || args.ignore_case
+                if args.output.format.is_some()
+                    || args.output.ignore_case
                     || args.filters_list()
                     || !args.filters.sort.is_empty()
                 {
@@ -754,9 +837,13 @@ pub fn run(
                         &crate::ref_format::Listing {
                             options: None,
                             source: rgit_core::ref_format::RefSource::Tags,
-                            format: args.format.as_deref().unwrap_or("%(refname:strip=2)"),
+                            format: args
+                                .output
+                                .format
+                                .as_deref()
+                                .unwrap_or("%(refname:strip=2)"),
                             filters: &args.filters,
-                            ignore_case: args.ignore_case,
+                            ignore_case: args.output.ignore_case,
                             count: None,
                             patterns: &names.iter().map(|name| name.to_vec()).collect::<Vec<_>>(),
                             directory,
@@ -770,7 +857,7 @@ pub fn run(
                         out.write_all(b"\n")?;
                     }
                 }
-            } else if args.delete {
+            } else if args.signing.delete {
                 if names.is_empty() {
                     return Err("tag -d requires a name".into());
                 }
@@ -792,34 +879,35 @@ pub fn run(
                     repo: &repo,
                     settings: &settings,
                 };
-                let requested = if let Some(key) = &args.local_user {
+                let requested = if let Some(key) = &args.signing.local_user {
                     Signing::Key(bytes(key)?)
-                } else if args.sign {
+                } else if args.signing.sign {
                     Signing::On
-                } else if args.no_sign {
+                } else if args.signing.no_sign {
                     Signing::Off
                 } else {
                     Signing::Config
                 };
-                let annotate = args.annotate || !args.message.is_empty();
+                let annotate = args.signing.annotate || !args.output.message.is_empty();
                 let signing = signing_cli::configured(requested, &launcher, b"tag", annotate)?;
                 let annotation = if annotate || !matches!(signing, Signing::Off) {
                     let signed = committer(&repo)?;
-                    let raw = if args.message.is_empty() {
+                    let raw = if args.output.message.is_empty() {
                         external_git::edit(&repo, &settings, b"", false)?
                     } else {
-                        args.message
+                        args.output
+                            .message
                             .iter()
                             .map(|message| bytes(message))
                             .collect::<Result<Vec<_>>>()?
                             .join(b"\n\n".as_slice())
                     };
-                    let message = match args.cleanup {
+                    let message = match args.output.cleanup {
                         TagCleanup::Strip => edited_message(&raw),
                         TagCleanup::Whitespace => stripspace(&raw),
                         TagCleanup::Verbatim => raw,
                     };
-                    if args.message.is_empty() && message.is_empty() {
+                    if args.output.message.is_empty() && message.is_empty() {
                         return Err("aborting tag due to empty tag message".into());
                     }
                     (Some(signed), message)
@@ -830,7 +918,7 @@ pub fn run(
                     name,
                     target,
                     annotation.0.as_ref().map(|s| (s, annotation.1.as_slice())),
-                    args.force,
+                    args.output.force,
                     signing,
                 )?;
             }
