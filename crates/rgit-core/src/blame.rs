@@ -1021,22 +1021,23 @@ impl Repository {
             // Like C Git, `--contents` inherits the index entry's mode class
             // when the path is in the index, and defaults to a regular file
             // otherwise (including bare repositories).
-            let kind = if self.work_dir().is_some()
-                && let Ok(index) = self.read_index_view(&self.git_dir_anchor()?)
-                && let Some(row) = {
-                    let start = index.lower_bound(path);
-                    (start..start + 4)
-                        .filter_map(|pos| index.get(pos))
-                        .take_while(|row| row.path == path)
-                        .min_by_key(|row| match row.stage {
-                            0 | 2 => 0,
-                            3 => 1,
-                            _ => 2,
-                        })
+            let kind = if self.work_dir().is_some() {
+                let index = self.read_index_view(&self.git_dir_anchor()?)?;
+                let start = index.lower_bound(path);
+                let indexed_symlink = (start..start + 4)
+                    .filter_map(|pos| index.get(pos))
+                    .take_while(|row| row.path == path)
+                    .min_by_key(|row| match row.stage {
+                        0 | 2 => 0,
+                        3 => 1,
+                        _ => 2,
+                    })
+                    .is_some_and(|row| row.mode == 0o120000);
+                if indexed_symlink {
+                    FileKind::Symlink
+                } else {
+                    FileKind::Regular
                 }
-                && row.mode == 0o120000
-            {
-                FileKind::Symlink
             } else {
                 FileKind::Regular
             };
@@ -2024,7 +2025,7 @@ fn blameable_entry((mode, id): (TreeMode, ObjectId)) -> Option<(FileKind, Object
 }
 
 /// Same-kind entries present in `parent` and absent from `child` (or replaced
-/// by a different kind), skipping unchanged subtrees in O(1) and reusing the
+/// by a directory), skipping unchanged subtrees in O(1) and reusing the
 /// caller's object reader. Symlinks participate only in exact renames, matching
 /// Git's diff rename detector.
 fn rename_candidates(

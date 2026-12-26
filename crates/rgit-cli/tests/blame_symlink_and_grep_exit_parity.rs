@@ -430,6 +430,7 @@ fn blame_worktree_symlinks_match_git() -> Result {
              committer C <c@x.invalid> 1700000000 +0000\ndata 2\nc1\n"
         );
         fi_entry(&mut stream, "120000", "link_file", b"target_value");
+        fi_entry(&mut stream, "120000", "link_multi", b"l1\nl2\nl3\n");
         import(root, &stream)?;
         git(root, &["checkout", "-f", "main"])?;
         agree_uncommitted(
@@ -437,6 +438,44 @@ fn blame_worktree_symlinks_match_git() -> Result {
             &["blame", "--porcelain", "link_file"],
             None,
             "symlinks=false clean",
+        )?;
+        // Indexed 120000 symlinks inherit symlink mode for `--contents -`
+        // (exact match attributes to c1; partial match attributes surviving
+        // lines to c1 and changed lines to External file with `previous`).
+        agree_uncommitted(
+            root,
+            &["blame", "--porcelain", "--contents", "-", "--", "link_file"],
+            Some(b"target_value"),
+            "indexed symlink --contents exact",
+        )?;
+        agree_uncommitted(
+            root,
+            &[
+                "blame",
+                "--porcelain",
+                "--contents",
+                "-",
+                "HEAD",
+                "--",
+                "link_multi",
+            ],
+            Some(b"l1\nchanged\nl3\n"),
+            "indexed symlink --contents partial",
+        )?;
+        agree_uncommitted(
+            root,
+            &[
+                "blame",
+                "--porcelain",
+                "-M1",
+                "--contents",
+                "-",
+                "HEAD",
+                "--",
+                "link_multi",
+            ],
+            Some(b"l3\nl1\nl2\n"),
+            "indexed symlink --contents -M1",
         )?;
         fs::write(root.join("link_file"), b"edited_target_value")?;
         agree_uncommitted(
@@ -510,6 +549,34 @@ fn blame_worktree_symlinks_match_git() -> Result {
                 stdout.contains(&format!("\t{secret_str}\n")),
                 "expected raw symlink target path in output: {stdout}"
             );
+
+            // Checked-out Unix symlink inherits 120000 mode from the index under `--contents -`.
+            agree_uncommitted(
+                root,
+                &[
+                    "blame",
+                    "--porcelain",
+                    "--contents",
+                    "-",
+                    "--",
+                    "sym_to_file",
+                ],
+                Some(b"target.txt"),
+                &format!("{hash} unix indexed symlink --contents exact"),
+            )?;
+            agree_uncommitted(
+                root,
+                &[
+                    "blame",
+                    "--porcelain",
+                    "--contents",
+                    "-",
+                    "--",
+                    "sym_to_file",
+                ],
+                Some(b"other_target"),
+                &format!("{hash} unix indexed symlink --contents mismatch"),
+            )?;
 
             // Modified worktree symlink target -> Not Committed Yet with `previous`.
             fs::remove_file(root.join("sym_to_file"))?;

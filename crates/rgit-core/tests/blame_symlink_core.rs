@@ -3,7 +3,10 @@
 //! (PWR-1010).
 use std::{fs, io::Write as _, path::Path, process::Command};
 
-use rgit_core::{BStr, Error, Repository, blame::BlameOptions};
+use rgit_core::{
+    BStr, Error, Repository,
+    blame::{BlameOptions, Contents},
+};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -165,5 +168,35 @@ fn core_blame_worktree_symlink_reads_link_bytes_and_refuses_symlinked_parent() -
     fs::remove_dir_all(root.join("real_dir"))?;
     symlink(outside.path(), root.join("real_dir"))?;
     assert!(repo.blame(None, b"real_dir/f.txt", None).is_err());
+    Ok(())
+}
+
+#[test]
+fn core_blame_contents_propagates_corrupt_index_error() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"])?;
+    let stream = b"commit refs/heads/main\nmark :1\n\
+                   author A <a@x.invalid> 1700000000 +0000\n\
+                   committer C <c@x.invalid> 1700000000 +0000\n\
+                   data 2\nc1\n\
+                   M 120000 inline link\ndata 6\nREADME\n";
+    fast_import(root, stream)?;
+    // Corrupt `.git/index` and ensure `--contents` surfaces the error instead
+    // of silently falling back to `FileKind::Regular`.
+    fs::write(root.join(".git/index"), b"CORRUPT_INDEX_BYTES")?;
+    let repo = Repository::discover(root)?;
+    let options = BlameOptions {
+        contents: Some(Contents {
+            data: b"README".to_vec(),
+            label: b"standard input".to_vec(),
+        }),
+        ..BlameOptions::default()
+    };
+    assert!(
+        repo.blame_with_options(Some(BStr::new(b"HEAD")), b"link", &options)
+            .is_err(),
+        "corrupt index must propagate error during blame --contents"
+    );
     Ok(())
 }
