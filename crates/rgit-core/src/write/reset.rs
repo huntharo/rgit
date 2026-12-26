@@ -144,6 +144,21 @@ impl LocalRepository {
         db: &ObjectDatabase,
         id: Oid,
     ) -> Result<super::switch::TreeSnapshot, Error> {
+        self.reset_tree_with_limits(
+            db,
+            id,
+            super::switch::TREE_ENTRY_LIMIT,
+            super::switch::INDEX_LIMIT,
+        )
+    }
+
+    pub(super) fn reset_tree_with_limits(
+        &self,
+        db: &ObjectDatabase,
+        id: Oid,
+        entry_limit: usize,
+        path_byte_limit: usize,
+    ) -> Result<super::switch::TreeSnapshot, Error> {
         let commit = read_commit(db, id)?;
         let mut trees = headers(&commit.data, b"tree ");
         let root = parse_oid(
@@ -158,7 +173,8 @@ impl LocalRepository {
         let mut pending = vec![(Vec::new(), root, 0)];
         let mut leaves = Tree::new();
         let mut directories = std::collections::BTreeMap::new();
-        let mut count = 0;
+        let mut count = 0usize;
+        let mut path_bytes = 0usize;
         while let Some((prefix, oid, depth)) = pending.pop() {
             directories.insert(prefix.clone(), oid);
             self.sync_object(oid)?;
@@ -168,10 +184,11 @@ impl LocalRepository {
             }
             for row in crate::inspection::decode_tree(&object.data, self.hash())? {
                 count += 1;
-                if depth >= 128 || count > 1_000_000 {
+                let path = join(&prefix, row.name);
+                path_bytes = path_bytes.saturating_add(path.len());
+                if depth >= 128 || count > entry_limit || path_bytes > path_byte_limit {
                     return Err(WorkflowError::Limit("reset tree").into());
                 }
-                let path = join(&prefix, row.name);
                 if row.mode == TreeMode::Tree {
                     pending.push((path, row.oid, depth + 1));
                 } else {

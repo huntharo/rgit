@@ -19,9 +19,9 @@ use super::{
     ssh::Ssh,
 };
 
-pub(super) const MAX_REFS: usize = 65_536;
+pub(super) const MAX_REFS: usize = 1_000_000;
 pub(super) const AGENT: &[u8] = concat!("rgit/", env!("CARGO_PKG_VERSION")).as_bytes();
-const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONTROL_BYTES: usize = 128 * 1024 * 1024;
 pub(super) const FILTER_ERR: &[u8] = b"ERR malformed or unavailable partial clone filter\n";
 pub(super) use crate::store::pack::MAX_STREAM_PACK;
 // push and receive still materialize complete packs in memory.
@@ -115,11 +115,11 @@ impl<'a> Reader<'a> {
         strip_lf: bool,
     ) -> Result<Vec<Vec<u8>>, Error> {
         let mut lines = Vec::new();
-        let mut size = 0;
+        let mut size: usize = 0;
         loop {
             match self.packet(input)? {
                 Packet::Data(data) => {
-                    size += data.len();
+                    size = size.saturating_add(data.len());
                     if size > MAX_CONTROL_BYTES || lines.len() >= MAX_REFS {
                         return Err(Error::Protocol("Git control response exceeds limits"));
                     }
@@ -1940,6 +1940,100 @@ mod tests {
         assert!(
             upload_advertisement(policy, &mut reader, &mut malformed.as_slice(), false).is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn wire_control_limits_fail_closed_at_limit_plus_one() -> Result<(), Error> {
+        assert_eq!(MAX_REFS, 1_000_000);
+        assert_eq!(MAX_CONTROL_BYTES, 128 * 1024 * 1024);
+
+        /// Zero-copy streaming pkt-line source generating `count` copies of `packet`
+        /// followed by a `0000` flush packet so we can test 1M+ lines / >128 MiB
+        /// without pre-allocating huge input buffers.
+        struct RepeatingPkt {
+            packet: Vec<u8>,
+            remaining: usize,
+            pos: usize,
+            flushed: bool,
+        }
+        impl Read for RepeatingPkt {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let mut written = 0;
+                while written < out.len() {
+                    if self.remaining == 0 {
+                        if self.flushed {
+                            break;
+                        }
+                        let flush = b"0000";
+                        let n = (flush.len() - self.pos).min(out.len() - written);
+                        out[written..written + n].copy_from_slice(&flush[self.pos..self.pos + n]);
+                        self.pos += n;
+                        written += n;
+                        if self.pos == flush.len() {
+                            self.flushed = true;
+                            self.pos = 0;
+                        }
+                        continue;
+                    }
+                    let n = (self.packet.len() - self.pos).min(out.len() - written);
+                    out[written..written + n].copy_from_slice(&self.packet[self.pos..self.pos + n]);
+                    self.pos += n;
+                    written += n;
+                    if self.pos == self.packet.len() {
+                        self.pos = 0;
+                        self.remaining -= 1;
+                    }
+                }
+                Ok(written)
+            }
+        }
+
+        let cancel = Cancellation::default();
+        let mut tiny_pkt = Vec::new();
+        pktline::append(&mut tiny_pkt, b"a\n")?;
+
+        // 1. Exactly MAX_REFS (1,000,000) control lines succeed.
+        let mut reader = Reader::new(&cancel);
+        let mut at_limit = RepeatingPkt {
+            packet: tiny_pkt.clone(),
+            remaining: MAX_REFS,
+            pos: 0,
+            flushed: false,
+        };
+        let lines = reader.lines(&mut at_limit)?;
+        assert_eq!(lines.len(), MAX_REFS);
+        drop(lines);
+
+        // 2. MAX_REFS + 1 (1,000,001) control lines fail closed.
+        let mut reader = Reader::new(&cancel);
+        let mut over_refs = RepeatingPkt {
+            packet: tiny_pkt,
+            remaining: MAX_REFS + 1,
+            pos: 0,
+            flushed: false,
+        };
+        assert!(matches!(
+            reader.lines(&mut over_refs),
+            Err(Error::Protocol("Git control response exceeds limits"))
+        ));
+
+        // 3. Control bytes exceeding MAX_CONTROL_BYTES (128 MiB + 1) fail closed.
+        let mut big_pkt = Vec::new();
+        let chunk_payload = vec![b'x'; 60 * 1024];
+        pktline::append(&mut big_pkt, &chunk_payload)?;
+        let count_over_bytes = (MAX_CONTROL_BYTES / chunk_payload.len()) + 1;
+        let mut reader = Reader::new(&cancel);
+        let mut over_bytes = RepeatingPkt {
+            packet: big_pkt,
+            remaining: count_over_bytes,
+            pos: 0,
+            flushed: false,
+        };
+        assert!(matches!(
+            reader.lines(&mut over_bytes),
+            Err(Error::Protocol("Git control response exceeds limits"))
+        ));
         Ok(())
     }
 }
