@@ -46,7 +46,7 @@ use rgit_kernel::{
 use crate::{
     Error, ObjectId,
     fsx::Anchor,
-    store::odb::{Object, ObjectDatabase, ReadSession},
+    store::odb::{Object, ObjectDatabase, ReadSession, VerifiedRawBase},
     write::{failpoint, object::compress_with},
 };
 
@@ -249,6 +249,7 @@ pub(crate) struct PlanTelemetry {
     pub max_recent_blob_depth: u8,
     pub recent_blob_count: usize,
     pub stage4_accepted_edges: usize,
+    pub streamed_raw_copies: usize,
 }
 
 /// Fast non-cryptographic hasher tuned for already-cryptographic OID keys
@@ -498,8 +499,14 @@ fn claim_min_rank(ranks: &[AtomicU32], idx: usize, commit_rank: u32) -> bool {
 }
 
 #[derive(Clone, Copy)]
+enum SlotPayload {
+    Store { offset: u64 },
+    RawPack(VerifiedRawBase),
+}
+
+#[derive(Clone, Copy)]
 struct EncodedSlot {
-    store_offset: u64,
+    payload: SlotPayload,
     comp_len: u32,
     raw_len: u32,
     parent_idx: u32,
@@ -507,7 +514,7 @@ struct EncodedSlot {
 
 impl EncodedSlot {
     const EMPTY: Self = Self {
-        store_offset: 0,
+        payload: SlotPayload::Store { offset: 0 },
         comp_len: 0,
         raw_len: 0,
         parent_idx: NO_PARENT,
@@ -751,6 +758,7 @@ struct Stage4Win {
 struct GroupOutRecord {
     global_idx: u32,
     rel_offset: usize,
+    raw_pack: Option<VerifiedRawBase>,
     comp_len: u32,
     raw_len: u32,
     parent_idx: u32,
@@ -927,7 +935,7 @@ pub(crate) fn write_planned_pack<W: Write>(
     let mut planned = PlannedPack::build(
         read, staging, hash, selected, remaining, head_oid, ref_tips, config,
     )?;
-    planned.emit_into(writer)
+    planned.emit_into(writer, read)
 }
 
 impl<'a> PlannedPack<'a> {
@@ -987,22 +995,37 @@ impl<'a> PlannedPack<'a> {
         // when the batch is large enough to amortize sequential pack scanning.
         let mut opt_kinds: Vec<Option<ObjectKind>> = vec![None; n];
         let mut pack_offsets: Vec<u64> = vec![u64::MAX; n];
+        let mut large_blob_list: Vec<u32> = Vec::new();
         if n >= 64 {
-            read.classify_packed_kinds(
+            read.classify_packed_kinds_with_large(
                 &remaining,
                 |oid| oid_index.get(oid),
                 &mut opt_kinds,
                 &mut pack_offsets,
+                Some((LARGE_RAW_COPY_MIN_BYTES, &mut large_blob_list)),
             )?;
         }
         let mut kinds: Vec<ObjectKind> = Vec::with_capacity(n);
         for (i, k_opt) in opt_kinds.into_iter().enumerate() {
             let kind = match k_opt {
                 Some(k) => k,
-                None => read.read_header(remaining[i])?.0,
+                None => {
+                    let (k, sz) = read.read_header(remaining[i])?;
+                    if k == ObjectKind::Blob && sz >= LARGE_RAW_COPY_MIN_BYTES as u64 {
+                        large_blob_list.push(i as u32);
+                    }
+                    k
+                }
             };
             kinds.push(kind);
         }
+        let large_blobs: HashSet<u32, OidBuildHasher> = if large_blob_list.is_empty() {
+            HashSet::with_hasher(OidBuildHasher)
+        } else {
+            let mut set = HashSet::with_capacity_and_hasher(large_blob_list.len(), OidBuildHasher);
+            set.extend(large_blob_list);
+            set
+        };
 
         // Reusable warm worker sessions shared across Stages 1a, 1b+1c, 3, and 4.
         let mut worker_sessions: Vec<ReadSession<ObjectDatabase>> = if pool_size > 0 {
@@ -1801,6 +1824,7 @@ impl<'a> PlannedPack<'a> {
                             &remaining,
                             &recency,
                             &roles,
+                            &large_blobs,
                             &history_adj,
                             intra_budgets,
                             final_budgets,
@@ -1820,6 +1844,7 @@ impl<'a> PlannedPack<'a> {
                                 &remaining,
                                 &recency,
                                 &roles,
+                                &large_blobs,
                                 &history_adj,
                                 intra_budgets,
                                 final_budgets,
@@ -1867,6 +1892,7 @@ impl<'a> PlannedPack<'a> {
             let remaining_ref = &remaining;
             let recency_ref = &recency;
             let roles_ref = &roles;
+            let large_blobs_ref = &large_blobs;
             let history_adj_ref = &history_adj;
             let shared_ref = &shared;
             let next_unit_ref = &next_unit;
@@ -1902,6 +1928,7 @@ impl<'a> PlannedPack<'a> {
                                         remaining_ref,
                                         recency_ref,
                                         roles_ref,
+                                        large_blobs_ref,
                                         history_adj_ref,
                                         intra_budgets,
                                         final_budgets,
@@ -1922,6 +1949,7 @@ impl<'a> PlannedPack<'a> {
                                             remaining_ref,
                                             recency_ref,
                                             roles_ref,
+                                            large_blobs_ref,
                                             history_adj_ref,
                                             intra_budgets,
                                             final_budgets,
@@ -2330,7 +2358,7 @@ impl<'a> PlannedPack<'a> {
                     let child_g = subset[child_li].global_idx;
                     let base_g = subset[base_li].global_idx;
                     state.slots[child_g as usize] = EncodedSlot {
-                        store_offset: off,
+                        payload: SlotPayload::Store { offset: off },
                         comp_len: zbytes.len() as u32,
                         raw_len,
                         parent_idx: base_g,
@@ -2366,6 +2394,11 @@ impl<'a> PlannedPack<'a> {
                     ObjectRole::Commit | ObjectRole::General => {}
                 }
             }
+            let streamed_raw_copies = state
+                .slots
+                .iter()
+                .filter(|s| matches!(s.payload, SlotPayload::RawPack(_)))
+                .count();
             PlanTelemetry {
                 spilled: state.store.spilled,
                 stage4_budget_capped,
@@ -2375,6 +2408,7 @@ impl<'a> PlannedPack<'a> {
                 max_recent_blob_depth,
                 recent_blob_count,
                 stage4_accepted_edges,
+                streamed_raw_copies,
             }
         };
         drop(bounds);
@@ -2416,7 +2450,11 @@ impl<'a> PlannedPack<'a> {
     }
 
     /// Stream all planned records into a single `PackWriter`.
-    pub(crate) fn emit_into<W: Write>(&mut self, writer: &mut PackWriter<W>) -> Result<(), Error> {
+    pub(crate) fn emit_into<W: Write>(
+        &mut self,
+        writer: &mut PackWriter<W>,
+        read: &mut ReadSession<&ObjectDatabase>,
+    ) -> Result<(), Error> {
         let n = self.remaining.len();
         writer.reserve_planned(n);
         let mut emitted_offset = vec![u64::MAX; n];
@@ -2425,8 +2463,6 @@ impl<'a> PlannedPack<'a> {
         for &u in &self.emit_order {
             let gi = u as usize;
             let slot = self.slots[gi];
-            self.store
-                .read_into(slot.store_offset, slot.comp_len as usize, &mut read_buf)?;
             let base_off = if slot.parent_idx != NO_PARENT {
                 let bo = emitted_offset[slot.parent_idx as usize];
                 if bo == u64::MAX {
@@ -2438,13 +2474,33 @@ impl<'a> PlannedPack<'a> {
             } else {
                 None
             };
-            let off = writer.emit_precompressed(
-                self.remaining[gi],
-                self.kinds[gi],
-                slot.raw_len as usize,
-                base_off,
-                &read_buf,
-            )?;
+            let off = match slot.payload {
+                SlotPayload::Store { offset } => {
+                    self.store
+                        .read_into(offset, slot.comp_len as usize, &mut read_buf)?;
+                    let off = writer.emit_precompressed(
+                        self.remaining[gi],
+                        self.kinds[gi],
+                        slot.raw_len as usize,
+                        base_off,
+                        &read_buf,
+                    )?;
+                    if read_buf.capacity() > 1024 * 1024 {
+                        read_buf = Vec::with_capacity(64 * 1024);
+                    }
+                    off
+                }
+                SlotPayload::RawPack(raw) => {
+                    failpoint("maintenance.stream-raw-base-before-emit")?;
+                    writer.emit_precompressed_stream(
+                        self.remaining[gi],
+                        self.kinds[gi],
+                        slot.raw_len as usize,
+                        u64::from(slot.comp_len),
+                        |out| read.stream_raw_base_payload(raw, out),
+                    )?
+                }
+            };
             emitted_offset[gi] = off;
         }
         Ok(())
@@ -2502,12 +2558,31 @@ impl<'a> PlannedPack<'a> {
             };
 
             let (use_delta, raw_size, payload_len) = if slot.parent_idx == NO_PARENT {
-                self.store
-                    .read_into(slot.store_offset, slot.comp_len as usize, &mut read_buf)?;
+                match slot.payload {
+                    SlotPayload::Store { offset } => {
+                        self.store
+                            .read_into(offset, slot.comp_len as usize, &mut read_buf)?;
+                    }
+                    SlotPayload::RawPack(raw) => {
+                        failpoint("maintenance.stream-raw-base-before-emit")?;
+                        read_buf.clear();
+                        read.stream_raw_base_payload(raw, &mut read_buf)?;
+                    }
+                }
                 (false, slot.raw_len as usize, read_buf.len())
             } else if same_pack_base.is_some() {
-                self.store
-                    .read_into(slot.store_offset, slot.comp_len as usize, &mut read_buf)?;
+                match slot.payload {
+                    SlotPayload::Store { offset } => {
+                        self.store
+                            .read_into(offset, slot.comp_len as usize, &mut read_buf)?;
+                    }
+                    SlotPayload::RawPack(_) => {
+                        return Err(crate::store::Error::Malformed(
+                            "raw pack slot cannot be delta",
+                        )
+                        .into());
+                    }
+                }
                 (true, slot.raw_len as usize, read_buf.len())
             } else {
                 // Base landed in an earlier split pack: promote to depth-0 full base.
@@ -2580,6 +2655,9 @@ impl<'a> PlannedPack<'a> {
             cur_offset = start_off + (header_buf.len() + payload.len()) as u64;
             cur_count += 1;
             emitted_loc[gi] = (pack_seq, start_off);
+            if read_buf.capacity() > 1024 * 1024 {
+                read_buf = Vec::with_capacity(64 * 1024);
+            }
         }
 
         if cur_count > 0 {
@@ -2605,42 +2683,44 @@ fn encode_singleton<D: std::borrow::Borrow<ObjectDatabase>>(
     batch: &mut WorkerBatch,
 ) -> Result<(), Error> {
     let oid = remaining[gi as usize];
+    if kind == ObjectKind::Blob
+        && let Some(raw) = read.verify_raw_base_streaming(oid, LARGE_RAW_COPY_MIN_BYTES)?
+    {
+        batch.recs.push(GroupOutRecord {
+            global_idx: gi,
+            rel_offset: 0,
+            raw_pack: Some(raw),
+            comp_len: raw.comp_len,
+            raw_len: raw.raw_len,
+            parent_idx: NO_PARENT,
+        });
+        return Ok(());
+    }
+
     if kind == ObjectKind::Blob && is_already_compressed_ext(path) {
         let rel_offset = batch.comp.len();
         let raw_len = if let Some((ObjectKind::Blob, rsz, hdr_len)) =
             read.read_raw_base_zlib(oid, 0, raw_buf)?
         {
             batch.comp.extend_from_slice(&raw_buf[hdr_len..]);
-            rsz as u32
+            if raw_buf.capacity() > 1024 * 1024 {
+                *raw_buf = Vec::new();
+            }
+            u32::try_from(rsz).map_err(|_| crate::store::Error::Limit("object size"))?
         } else {
             let obj = read.read_arc(oid)?;
             deflater.reset();
             compress_with(&mut batch.comp, b"", &obj.data, deflater, scratch)?;
-            obj.data.len() as u32
+            u32::try_from(obj.data.len()).map_err(|_| crate::store::Error::Limit("object size"))?
         };
-        let comp_len = (batch.comp.len() - rel_offset) as u32;
+        let comp_len = u32::try_from(batch.comp.len() - rel_offset)
+            .map_err(|_| crate::store::Error::Limit("compressed pack entry size"))?;
         batch.recs.push(GroupOutRecord {
             global_idx: gi,
             rel_offset,
+            raw_pack: None,
             comp_len,
             raw_len,
-            parent_idx: NO_PARENT,
-        });
-        return Ok(());
-    }
-
-    if kind == ObjectKind::Blob
-        && let Some((ObjectKind::Blob, rsz, hdr_len)) =
-            read.read_raw_base_zlib(oid, LARGE_RAW_COPY_MIN_BYTES, raw_buf)?
-    {
-        let rel_offset = batch.comp.len();
-        batch.comp.extend_from_slice(&raw_buf[hdr_len..]);
-        let comp_len = (batch.comp.len() - rel_offset) as u32;
-        batch.recs.push(GroupOutRecord {
-            global_idx: gi,
-            rel_offset,
-            comp_len,
-            raw_len: rsz as u32,
             parent_idx: NO_PARENT,
         });
         return Ok(());
@@ -2650,15 +2730,22 @@ fn encode_singleton<D: std::borrow::Borrow<ObjectDatabase>>(
     let rel_offset = batch.comp.len();
     deflater.reset();
     compress_with(&mut batch.comp, b"", &obj.data, deflater, scratch)?;
-    let comp_len = (batch.comp.len() - rel_offset) as u32;
+    let comp_len = u32::try_from(batch.comp.len() - rel_offset)
+        .map_err(|_| crate::store::Error::Limit("compressed pack entry size"))?;
+    let raw_len =
+        u32::try_from(obj.data.len()).map_err(|_| crate::store::Error::Limit("object size"))?;
     batch.recs.push(GroupOutRecord {
         global_idx: gi,
         rel_offset,
+        raw_pack: None,
         comp_len,
-        raw_len: obj.data.len() as u32,
+        raw_len,
         parent_idx: NO_PARENT,
     });
-    if matches!(kind, ObjectKind::Tree | ObjectKind::Blob) && obj.data.len() >= 64 {
+    if matches!(kind, ObjectKind::Tree | ObjectKind::Blob)
+        && obj.data.len() >= 64
+        && obj.data.len() < LARGE_RAW_COPY_MIN_BYTES
+    {
         let role = roles[gi as usize];
         let sk = sketch_object(kind, hash, &obj.data);
         batch.roots.push(RootBaseInfo {
@@ -2683,6 +2770,7 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
     remaining: &[Oid],
     recency: &[u32],
     roles: &[ObjectRole],
+    large_blobs: &HashSet<u32, OidBuildHasher>,
     history_adj: &HistCsr,
     intra_budgets: RoleDepthBudgets,
     final_budgets: RoleDepthBudgets,
@@ -2690,17 +2778,29 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
     ws: &mut WorkerScratch,
     batch: &mut WorkerBatch,
 ) -> Result<(), Error> {
-    let gn = members.len();
-
     if kind == ObjectKind::Blob && is_already_compressed_ext(path) {
         for &gi in members {
             let oid = remaining[gi as usize];
+            if let Some(raw) = read.verify_raw_base_streaming(oid, LARGE_RAW_COPY_MIN_BYTES)? {
+                batch.recs.push(GroupOutRecord {
+                    global_idx: gi,
+                    rel_offset: 0,
+                    raw_pack: Some(raw),
+                    comp_len: raw.comp_len,
+                    raw_len: raw.raw_len,
+                    parent_idx: NO_PARENT,
+                });
+                continue;
+            }
             let rel_offset = batch.comp.len();
             let raw_len = if let Some((ObjectKind::Blob, rsz, hdr_len)) =
                 read.read_raw_base_zlib(oid, 0, &mut ws.raw_buf)?
             {
                 batch.comp.extend_from_slice(&ws.raw_buf[hdr_len..]);
-                rsz as u32
+                if ws.raw_buf.capacity() > 1024 * 1024 {
+                    ws.raw_buf = Vec::new();
+                }
+                u32::try_from(rsz).map_err(|_| crate::store::Error::Limit("object size"))?
             } else {
                 let obj = read.read_arc(oid)?;
                 ws.deflater.reset();
@@ -2711,12 +2811,15 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
                     &mut ws.deflater,
                     &mut ws.z_scratch,
                 )?;
-                obj.data.len() as u32
+                u32::try_from(obj.data.len())
+                    .map_err(|_| crate::store::Error::Limit("object size"))?
             };
-            let comp_len = (batch.comp.len() - rel_offset) as u32;
+            let comp_len = u32::try_from(batch.comp.len() - rel_offset)
+                .map_err(|_| crate::store::Error::Limit("compressed pack entry size"))?;
             batch.recs.push(GroupOutRecord {
                 global_idx: gi,
                 rel_offset,
+                raw_pack: None,
                 comp_len,
                 raw_len,
                 parent_idx: NO_PARENT,
@@ -2725,6 +2828,45 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
         return Ok(());
     }
 
+    // Partition out giant (>= 16 MiB) blobs before group LRU delta planning so
+    // multi-revision large binaries stream-verify in O(1) memory instead of
+    // buffering multiple 64-256 MiB payloads for delta attempts.
+    let small_owned: Vec<u32>;
+    let members = if kind == ObjectKind::Blob
+        && !large_blobs.is_empty()
+        && members.iter().any(|gi| large_blobs.contains(gi))
+    {
+        let mut small = Vec::with_capacity(members.len());
+        for &gi in members {
+            if large_blobs.contains(&gi) {
+                encode_singleton(
+                    kind,
+                    path,
+                    gi,
+                    hash,
+                    remaining,
+                    roles,
+                    final_budgets,
+                    read,
+                    &mut ws.deflater,
+                    &mut ws.z_scratch,
+                    &mut ws.raw_buf,
+                    batch,
+                )?;
+            } else {
+                small.push(gi);
+            }
+        }
+        if small.is_empty() {
+            return Ok(());
+        }
+        small_owned = small;
+        small_owned.as_slice()
+    } else {
+        members
+    };
+
+    let gn = members.len();
     if gn == 1 {
         return encode_singleton(
             kind,
@@ -2967,6 +3109,7 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
         batch.recs.push(GroupOutRecord {
             global_idx: gi,
             rel_offset,
+            raw_pack: None,
             comp_len,
             raw_len: win_raw_len,
             parent_idx: win_parent_g,
@@ -3018,10 +3161,20 @@ fn flush_batch(
     let mut guard = shared
         .lock()
         .map_err(|_| crate::store::Error::Malformed("stage3 lock poisoned"))?;
-    let base_off = guard.store.append(&batch.comp)?;
+    let base_off = if batch.comp.is_empty() {
+        0
+    } else {
+        guard.store.append(&batch.comp)?
+    };
     for r in &batch.recs {
+        let payload = match r.raw_pack {
+            Some(raw) => SlotPayload::RawPack(raw),
+            None => SlotPayload::Store {
+                offset: base_off.saturating_add(r.rel_offset as u64),
+            },
+        };
         guard.slots[r.global_idx as usize] = EncodedSlot {
-            store_offset: base_off.saturating_add(r.rel_offset as u64),
+            payload,
             comp_len: r.comp_len,
             raw_len: r.raw_len,
             parent_idx: r.parent_idx,
@@ -4764,6 +4917,558 @@ mod tests {
             deltas_2, 22,
             "mixed partial-reuse must assign exact distinct paths and deltify all 22 upstream revisions"
         );
+        Ok(())
+    }
+
+    fn git_ok(root: &std::path::Path, args: &[&str]) -> Result<Vec<u8>, Error> {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+            .output()?;
+        assert!(
+            out.status.success(),
+            "git {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(out.stdout)
+    }
+
+    /// Stream-compress `size` repeating bytes of `fill` in 64 KiB chunks.
+    fn compress_repeating_blob(
+        hash: HashKind,
+        fill: u8,
+        size: usize,
+    ) -> Result<(Oid, Vec<u8>), Error> {
+        let mut deflater = zlib_rs::Deflate::new(1, true, 15);
+        let mut comp = Vec::with_capacity(64 * 1024);
+        let mut out_chunk = [0u8; 64 * 1024];
+        let in_chunk = [fill; 64 * 1024];
+        let mut checksum = crate::store::loose::Checksum::new(hash);
+        let hdr = rgit_kernel::oid::ObjectHeader {
+            kind: ObjectKind::Blob,
+            size,
+        }
+        .encode()
+        .map_err(crate::store::Error::from)?;
+        checksum.update(&hdr);
+
+        let mut remaining = size;
+        while remaining > 0 {
+            let n = remaining.min(in_chunk.len());
+            let mut slice = &in_chunk[..n];
+            checksum.update(slice);
+            while !slice.is_empty() {
+                let bi = deflater.total_in();
+                let bo = deflater.total_out();
+                let _ = deflater.compress(slice, &mut out_chunk, zlib_rs::DeflateFlush::NoFlush);
+                let consumed = (deflater.total_in() - bi) as usize;
+                let produced = (deflater.total_out() - bo) as usize;
+                comp.extend_from_slice(&out_chunk[..produced]);
+                slice = &slice[consumed..];
+            }
+            remaining -= n;
+        }
+        loop {
+            let bo = deflater.total_out();
+            let status = deflater.compress(&[], &mut out_chunk, zlib_rs::DeflateFlush::Finish);
+            let produced = (deflater.total_out() - bo) as usize;
+            comp.extend_from_slice(&out_chunk[..produced]);
+            if matches!(status, Ok(zlib_rs::Status::StreamEnd)) {
+                break;
+            }
+        }
+        let oid = checksum.finish()?;
+        Ok((oid, comp))
+    }
+
+    fn tree_entry_bytes(mode: &str, name: &str, oid: Oid) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(mode.as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(oid.as_bytes());
+        out
+    }
+
+    fn new_in_memory_pack_writer() -> PackWriter<Vec<u8>> {
+        let mut header = Vec::with_capacity(64 * 1024);
+        header.extend_from_slice(b"PACK");
+        header.extend_from_slice(&2u32.to_be_bytes());
+        header.extend_from_slice(&0u32.to_be_bytes());
+        PackWriter::new(header, super::super::MAX_STREAM_PACK)
+    }
+
+    fn finish_in_memory_pack(
+        writer: PackWriter<Vec<u8>>,
+        hash: HashKind,
+    ) -> Result<(Vec<u8>, Oid, Vec<u8>), Error> {
+        let (mut pack_bytes, _, entries) = writer.finish()?;
+        let count = u32::try_from(entries.len())
+            .map_err(|_| crate::store::Error::Limit("pack object count"))?;
+        pack_bytes[8..12].copy_from_slice(&count.to_be_bytes());
+        let pack_hash = crate::store::loose::checksum(hash, pack_bytes.as_slice())?;
+        pack_bytes.extend_from_slice(pack_hash.as_bytes());
+        let index_bytes = super::super::transfer::encode_index(pack_hash, &entries)?;
+        Ok((pack_bytes, pack_hash, index_bytes))
+    }
+
+    fn build_large_blob_repo(
+        root: &std::path::Path,
+        hash: HashKind,
+        sizes: &[(u8, usize, &str)],
+    ) -> Result<(Vec<Oid>, Oid), Error> {
+        let hash_name = match hash {
+            HashKind::Sha1 => "sha1",
+            HashKind::Sha256 => "sha256",
+        };
+        git_ok(
+            root,
+            &["init", "-q", "-b", "main", "--object-format", hash_name],
+        )?;
+
+        let mut writer = new_in_memory_pack_writer();
+        let mut emitted_bases = std::collections::BTreeMap::new();
+        let mut large_oids = Vec::new();
+        let mut prev_commit: Option<Oid> = None;
+
+        // Small shared README so normal commits/trees/blobs also participate in planning.
+        let readme = b"large-blob streaming fixture\n";
+        let readme_oid = crate::store::loose::object_id(hash, ObjectKind::Blob, readme)?;
+        let (off, crc, _) = writer.emit_base(&Object {
+            kind: ObjectKind::Blob,
+            data: readme.to_vec(),
+        })?;
+        emitted_bases.insert(readme_oid, (off, crc));
+
+        for (i, &(fill, size, name)) in sizes.iter().enumerate() {
+            let (blob_oid, zbytes) = compress_repeating_blob(hash, fill, size)?;
+            writer.emit_precompressed(blob_oid, ObjectKind::Blob, size, None, &zbytes)?;
+            large_oids.push(blob_oid);
+
+            // Sort tree entries in Git canonical order ("README.md" < "a..." < "z...").
+            let mut entries = vec![
+                (
+                    "README.md",
+                    tree_entry_bytes("100644", "README.md", readme_oid),
+                ),
+                (name, tree_entry_bytes("100644", name, blob_oid)),
+            ];
+            entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+            let mut tree_data = Vec::new();
+            for (_, bytes) in entries {
+                tree_data.extend_from_slice(&bytes);
+            }
+            let tree_oid = crate::store::loose::object_id(hash, ObjectKind::Tree, &tree_data)?;
+            let (off, crc, _) = writer.emit_base(&Object {
+                kind: ObjectKind::Tree,
+                data: tree_data,
+            })?;
+            emitted_bases.insert(tree_oid, (off, crc));
+
+            let tree_hex = String::from_utf8(tree_oid.to_hex()?)
+                .map_err(|_| crate::store::Error::Malformed("hex"))?;
+            let mut commit_data = format!("tree {tree_hex}\n");
+            if let Some(parent) = prev_commit {
+                let p_hex = String::from_utf8(parent.to_hex()?)
+                    .map_err(|_| crate::store::Error::Malformed("hex"))?;
+                commit_data.push_str(&format!("parent {p_hex}\n"));
+            }
+            let ts = 1_700_000_000 + i * 60;
+            commit_data.push_str(&format!(
+                "author T <t@example.org> {ts} +0000\ncommitter T <t@example.org> {ts} +0000\n\nrev {i}\n"
+            ));
+            let commit_oid =
+                crate::store::loose::object_id(hash, ObjectKind::Commit, commit_data.as_bytes())?;
+            let (off, crc, _) = writer.emit_base(&Object {
+                kind: ObjectKind::Commit,
+                data: commit_data.into_bytes(),
+            })?;
+            emitted_bases.insert(commit_oid, (off, crc));
+            prev_commit = Some(commit_oid);
+        }
+        writer.install_reused(emitted_bases);
+
+        let (pack_bytes, pack_hash, index_bytes) = finish_in_memory_pack(writer, hash)?;
+        let pack_hex = String::from_utf8(pack_hash.to_hex()?)
+            .map_err(|_| crate::store::Error::Malformed("hex"))?;
+        let pack_dir = root.join(".git/objects/pack");
+        std::fs::create_dir_all(&pack_dir)?;
+        std::fs::write(pack_dir.join(format!("pack-{pack_hex}.pack")), &pack_bytes)?;
+        std::fs::write(pack_dir.join(format!("pack-{pack_hex}.idx")), &index_bytes)?;
+
+        let head = prev_commit.ok_or(crate::store::Error::Malformed("no commits"))?;
+        let head_hex =
+            String::from_utf8(head.to_hex()?).map_err(|_| crate::store::Error::Malformed("hex"))?;
+        std::fs::write(root.join(".git/refs/heads/main"), format!("{head_hex}\n"))?;
+        Ok((large_oids, head))
+    }
+
+    #[test]
+    fn oversized_blob_streaming_repack_raw_copy_determinism_and_c_git_verify() -> Result<(), Error>
+    {
+        let blob_17m = 17 * 1024 * 1024;
+        let blob_18m = 18 * 1024 * 1024;
+        let blob_65m = 65 * 1024 * 1024;
+        let specs = [
+            (b'1', blob_17m, "singleton.bin"),
+            (b'2', blob_65m, "multi.bin"),
+            (b'3', blob_65m, "multi.bin"), // second revision of >64 MiB blob at SAME path
+            (b'4', blob_18m, "archive.zip"), // already-compressed extension >= 16 MiB
+        ];
+
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let dir = tempfile::tempdir()?;
+            let (large_oids, head) = build_large_blob_repo(dir.path(), hash, &specs)?;
+            assert_eq!(large_oids.len(), 4);
+
+            // Baseline C Git verification on initial fixture.
+            git_ok(dir.path(), &["fsck", "--strict"])?;
+
+            let repo = crate::Repository::discover(dir.path())?;
+            let common = repo.common_anchor()?;
+            let db = ObjectDatabase::open(&common, hash)?;
+            let mut read = ReadSession::new(&db);
+
+            // `ScanMode::VerifyOnly` must stream the 65 MiB blobs without inflating into RAM.
+            let inv = read.pack_inventory_verified()?;
+            let selected: BTreeSet<Oid> = inv.values().flat_map(|r| r.keys().copied()).collect();
+            let remaining: Vec<Oid> = selected.iter().copied().collect();
+
+            // Plan + emit with threads = 1 and threads = 4 on a fresh unverified session
+            // (matching `repack -f` trailer-checked mode) and prove byte-identical output
+            // while bounded streaming OID verification scratch stays <= 64 KiB.
+            let mut outputs = Vec::new();
+            for threads in [1usize, 4usize] {
+                let mut fresh_read = ReadSession::new(&db);
+                let staging_dir = tempfile::tempdir()?;
+                let staging = Anchor::open(staging_dir.path(), crate::fsx::Root::GitDir)?;
+                super::super::VERIFY_STREAM_MAX_SCRATCH.set(0);
+                super::super::VERIFY_STREAM_CALLS.set(0);
+
+                let cfg = PlannerConfig {
+                    threads,
+                    ..PlannerConfig::default()
+                };
+                let mut planned = PlannedPack::build(
+                    &mut fresh_read,
+                    &staging,
+                    hash,
+                    &selected,
+                    remaining.clone(),
+                    Some(head),
+                    &[head],
+                    cfg,
+                )?;
+                assert_eq!(
+                    planned.telemetry.streamed_raw_copies, 4,
+                    "{hash:?} threads={threads}: all 4 >=16 MiB blobs must take RawPack streaming path"
+                );
+                if threads == 1 {
+                    assert!(
+                        super::super::VERIFY_STREAM_MAX_SCRATCH.get() <= 64 * 1024,
+                        "{hash:?}: streaming verify exceeded 64 KiB scratch: {}",
+                        super::super::VERIFY_STREAM_MAX_SCRATCH.get()
+                    );
+                    assert_eq!(
+                        super::super::VERIFY_STREAM_CALLS.get(),
+                        4,
+                        "{hash:?}: expected exact 4 streaming OID verifications on threads=1"
+                    );
+                }
+
+                let mut writer = new_in_memory_pack_writer();
+                planned.emit_into(&mut writer, &mut fresh_read)?;
+                let (pack_bytes, pack_hash, idx_bytes) = finish_in_memory_pack(writer, hash)?;
+                outputs.push((pack_bytes, pack_hash, idx_bytes));
+            }
+            assert_eq!(
+                outputs[0].0, outputs[1].0,
+                "{hash:?}: pack.threads=1 and pack.threads=4 must emit byte-identical packs"
+            );
+            assert_eq!(
+                outputs[0].2, outputs[1].2,
+                "{hash:?}: pack.threads=1 and pack.threads=4 must emit byte-identical idx files"
+            );
+
+            // Also verify `reuse_pack_records` (streaming large-blob raw record copy) emits a valid pack.
+            let mut reuse_writer = new_in_memory_pack_writer();
+            let reused = read.reuse_pack_records(&selected, &mut reuse_writer)?;
+            assert_eq!(reused, selected);
+            let (reused_pack, _, _) = finish_in_memory_pack(reuse_writer, hash)?;
+            let mut reused_tmp = tempfile::tempfile()?;
+            std::io::Write::write_all(&mut reused_tmp, &reused_pack)?;
+            std::io::Seek::seek(&mut reused_tmp, std::io::SeekFrom::Start(0))?;
+            let reused_indexed = super::super::index_stream(reused_tmp, hash, || Ok(()))?;
+            let reused_idx = super::super::Index::parse(hash, reused_indexed.index)?;
+            assert_eq!(reused_idx.object_count(), selected.len());
+
+            // Swap repacked output into the fixture repo and verify with black-box C Git.
+            let pack_dir = dir.path().join(".git/objects/pack");
+            for entry in std::fs::read_dir(&pack_dir)? {
+                let path = entry?.path();
+                std::fs::remove_file(path)?;
+            }
+            let new_hex = String::from_utf8(outputs[0].1.to_hex()?)
+                .map_err(|_| crate::store::Error::Malformed("hex"))?;
+            let new_pack = pack_dir.join(format!("pack-{new_hex}.pack"));
+            let new_idx = pack_dir.join(format!("pack-{new_hex}.idx"));
+            std::fs::write(&new_pack, &outputs[0].0)?;
+            std::fs::write(&new_idx, &outputs[0].2)?;
+
+            let pack_arg = new_pack.to_string_lossy().into_owned();
+            git_ok(dir.path(), &["verify-pack", "-v", &pack_arg])?;
+            git_ok(dir.path(), &["fsck", "--strict"])?;
+        }
+        Ok(())
+    }
+
+    fn resign_pack_and_idx(
+        hash: HashKind,
+        pack_bytes: &mut [u8],
+        idx_bytes: &mut [u8],
+        record_offset: usize,
+        record_end: usize,
+        oid_row: usize,
+        obj_count: usize,
+    ) -> Result<(), Error> {
+        let hash_len = hash.byte_len();
+        // Re-sign pack trailer hash.
+        let body_len = pack_bytes.len() - hash_len;
+        let pack_oid = crate::store::loose::checksum(hash, &pack_bytes[..body_len])?;
+        pack_bytes[body_len..].copy_from_slice(pack_oid.as_bytes());
+
+        // Patch CRC32 for `oid_row` and pack hash + idx trailer in v2 `.idx`.
+        let crc_off = 8 + 1024 + obj_count * hash_len + oid_row * 4;
+        let new_crc = crc32fast::hash(&pack_bytes[record_offset..record_end]);
+        idx_bytes[crc_off..crc_off + 4].copy_from_slice(&new_crc.to_be_bytes());
+
+        let idx_len = idx_bytes.len();
+        let pack_hash_off = idx_len - 2 * hash_len;
+        idx_bytes[pack_hash_off..pack_hash_off + hash_len].copy_from_slice(pack_oid.as_bytes());
+        let idx_oid = crate::store::loose::checksum(hash, &idx_bytes[..idx_len - hash_len])?;
+        idx_bytes[idx_len - hash_len..].copy_from_slice(idx_oid.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_oversized_blob_rejected_fail_closed_during_streaming_repack() -> Result<(), Error> {
+        let blob_17m = 17 * 1024 * 1024;
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let dir = tempfile::tempdir()?;
+            let (large_oids, head) =
+                build_large_blob_repo(dir.path(), hash, &[(b'Q', blob_17m, "huge.bin")])?;
+            let blob_oid = large_oids[0];
+
+            let pack_dir = dir.path().join(".git/objects/pack");
+            let mut pack_path = None;
+            let mut idx_path = None;
+            for entry in std::fs::read_dir(&pack_dir)? {
+                let p = entry?.path();
+                if p.extension().is_some_and(|e| e == "pack") {
+                    pack_path = Some(p);
+                } else if p.extension().is_some_and(|e| e == "idx") {
+                    idx_path = Some(p);
+                }
+            }
+            let pack_path = pack_path.ok_or(crate::store::Error::Malformed("missing pack"))?;
+            let idx_path = idx_path.ok_or(crate::store::Error::Malformed("missing idx"))?;
+            let orig_pack = std::fs::read(&pack_path)?;
+            let orig_idx = std::fs::read(&idx_path)?;
+
+            // Locate the exact physical record slice and idx row for `blob_oid`.
+            let parsed_idx = super::super::Index::parse(hash, orig_idx.clone())?;
+            let entry = parsed_idx
+                .find(blob_oid)?
+                .ok_or(crate::store::Error::MissingObject(blob_oid))?;
+            let rec_start = entry.offset as usize;
+            let rec_end = entry
+                .end
+                .unwrap_or((orig_pack.len() - hash.byte_len()) as u64)
+                as usize;
+            let mut rest = &orig_pack[rec_start..rec_end];
+            let (_, _) = super::super::read_header(&mut rest, entry.offset, hash)?;
+            let hdr_len = (rec_end - rec_start) - rest.len();
+            let obj_count = parsed_idx.object_count();
+            let mut oid_row = None;
+            for (row_i, row) in parsed_idx.rows().enumerate() {
+                if row?.0 == blob_oid {
+                    oid_row = Some(row_i);
+                    break;
+                }
+            }
+            let oid_row = oid_row.ok_or(crate::store::Error::MissingObject(blob_oid))?;
+            let orig_zlen = rec_end - (rec_start + hdr_len);
+
+            // Build all 5 adversarial corruption variants over the exact same record span
+            // (preserving subsequent object offsets in the pack).
+            let mut cases: Vec<(&str, Vec<u8>, Vec<u8>)> = Vec::new();
+
+            // Case 1: 1-bit flip inside compressed zlib stream (CRC mismatch).
+            {
+                let mut p = orig_pack.clone();
+                let mid = rec_start + hdr_len + orig_zlen / 2;
+                p[mid] ^= 0x01;
+                cases.push(("bitflip-raw", p, orig_idx.clone()));
+            }
+
+            // Case 2: Forged valid zlib stream with different 17 MiB payload, re-signed CRC + trailer
+            // (defeats CRC-only verification -> MUST fail with HashMismatch!).
+            {
+                let (_, alt_z) = compress_repeating_blob(hash, b'R', blob_17m)?;
+                assert_eq!(
+                    alt_z.len(),
+                    orig_zlen,
+                    "same-size repeating stream expected"
+                );
+                let mut p = orig_pack.clone();
+                let mut idx = orig_idx.clone();
+                p[rec_start + hdr_len..rec_end].copy_from_slice(&alt_z);
+                resign_pack_and_idx(
+                    hash, &mut p, &mut idx, rec_start, rec_end, oid_row, obj_count,
+                )?;
+                cases.push(("forged-oid-resigned-crc", p, idx));
+            }
+
+            // Case 3: Size header mismatch (`blob_17m - 1` and `blob_17m + 1`) with re-signed CRC + trailer.
+            for (label, wrong_sz) in [
+                ("size-header-minus-1", blob_17m - 1),
+                ("size-header-plus-1", blob_17m + 1),
+            ] {
+                let mut wrong_hdr = Vec::new();
+                super::super::transfer::full_object_header(
+                    &mut wrong_hdr,
+                    ObjectKind::Blob,
+                    wrong_sz,
+                );
+                assert_eq!(wrong_hdr.len(), hdr_len);
+                let mut p = orig_pack.clone();
+                let mut idx = orig_idx.clone();
+                p[rec_start..rec_start + hdr_len].copy_from_slice(&wrong_hdr);
+                resign_pack_and_idx(
+                    hash, &mut p, &mut idx, rec_start, rec_end, oid_row, obj_count,
+                )?;
+                cases.push((label, p, idx));
+            }
+
+            // Case 4: Truncated zlib stream (zero-padded header/body replaced so zlib hits early EOF)
+            // with re-signed CRC + trailer. Wait: replace compressed stream with truncated prefix +
+            // recompute offsets when shrinking record by 2 bytes via rebuilt single-object pack.
+            // Better: truncate the valid zlib stream by 4 bytes and overwrite its final 4 bytes with
+            // invalid deflate block bytes? Actually if we rebuild a clean 1-object pack with a
+            // truncated zlib stream AND trailing-garbage stream we test exact EOF & trailing bytes!
+            for (label, mutate_zlib) in [("truncated-zlib", true), ("trailing-garbage", false)] {
+                let mut z = orig_pack[rec_start + hdr_len..rec_end].to_vec();
+                if mutate_zlib {
+                    z.truncate(z.len().saturating_sub(8));
+                } else {
+                    z.push(0x99);
+                }
+                let mut bad_pack = Vec::new();
+                bad_pack.extend_from_slice(b"PACK");
+                bad_pack.extend_from_slice(&2u32.to_be_bytes());
+                bad_pack.extend_from_slice(&1u32.to_be_bytes());
+                let start = bad_pack.len();
+                super::super::transfer::full_object_header(
+                    &mut bad_pack,
+                    ObjectKind::Blob,
+                    blob_17m,
+                );
+                bad_pack.extend_from_slice(&z);
+                let end = bad_pack.len();
+                let p_hash = crate::store::loose::checksum(hash, bad_pack.as_slice())?;
+                bad_pack.extend_from_slice(p_hash.as_bytes());
+                let crc = crc32fast::hash(&bad_pack[start..end]);
+                let mut entries = std::collections::BTreeMap::new();
+                entries.insert(blob_oid, (start as u64, crc));
+                let bad_idx = super::super::transfer::encode_index(p_hash, &entries)?;
+                cases.push((label, bad_pack, bad_idx));
+            }
+
+            for (label, bad_pack, bad_idx) in cases {
+                let case_dir = tempfile::tempdir()?;
+                let hash_name = match hash {
+                    HashKind::Sha1 => "sha1",
+                    HashKind::Sha256 => "sha256",
+                };
+                git_ok(
+                    case_dir.path(),
+                    &["init", "-q", "-b", "main", "--object-format", hash_name],
+                )?;
+                let h_len = hash.byte_len();
+                let p_oid = Oid::from_bytes(hash, &bad_pack[bad_pack.len() - h_len..])?;
+                let p_hex = String::from_utf8(p_oid.to_hex()?)
+                    .map_err(|_| crate::store::Error::Malformed("hex"))?;
+                let c_pack_dir = case_dir.path().join(".git/objects/pack");
+                std::fs::create_dir_all(&c_pack_dir)?;
+                let p_file = c_pack_dir.join(format!("pack-{p_hex}.pack"));
+                let i_file = c_pack_dir.join(format!("pack-{p_hex}.idx"));
+                std::fs::write(&p_file, &bad_pack)?;
+                std::fs::write(&i_file, &bad_idx)?;
+
+                let repo = crate::Repository::discover(case_dir.path())?;
+                let common = repo.common_anchor()?;
+                let db = ObjectDatabase::open(&common, hash)?;
+                let mut read = ReadSession::new(&db);
+
+                // 1. Direct streaming verifier MUST fail closed.
+                let verify_res = read.verify_raw_base_streaming(blob_oid, LARGE_RAW_COPY_MIN_BYTES);
+                assert!(
+                    verify_res.is_err(),
+                    "{hash:?} {label}: verify_raw_base_streaming unexpectedly succeeded!"
+                );
+                if label == "forged-oid-resigned-crc" {
+                    assert!(
+                        matches!(verify_res, Err(crate::store::Error::HashMismatch(id)) if id == blob_oid),
+                        "{hash:?} {label}: expected HashMismatch, got {verify_res:?}"
+                    );
+                } else if label == "trailing-garbage" {
+                    assert!(
+                        matches!(
+                            verify_res,
+                            Err(crate::store::Error::Malformed("trailing zlib data"))
+                        ),
+                        "{hash:?} {label}: expected trailing zlib data, got {verify_res:?}"
+                    );
+                }
+
+                // 2. PlannedPack::build MUST fail closed and leave zero temp files.
+                let staging_dir = tempfile::tempdir()?;
+                let staging = Anchor::open(staging_dir.path(), crate::fsx::Root::GitDir)?;
+                let selected = BTreeSet::from([blob_oid]);
+                let plan_res = PlannedPack::build(
+                    &mut read,
+                    &staging,
+                    hash,
+                    &selected,
+                    vec![blob_oid],
+                    Some(head),
+                    &[head],
+                    PlannerConfig::default(),
+                );
+                assert!(
+                    plan_res.is_err(),
+                    "{hash:?} {label}: PlannedPack::build unexpectedly succeeded!"
+                );
+                assert!(
+                    staging.lstat(PLAN_SPILL_FILE)?.is_none(),
+                    "{hash:?} {label}: leaked plan.tmp after failure"
+                );
+                // Pack directory must contain only the original corrupted pair, no published pack or tmp files.
+                let mut remaining_files: Vec<String> = std::fs::read_dir(&c_pack_dir)?
+                    .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+                    .collect::<Result<_, std::io::Error>>()?;
+                remaining_files.sort();
+                assert_eq!(
+                    remaining_files,
+                    vec![format!("pack-{p_hex}.idx"), format!("pack-{p_hex}.pack")],
+                    "{hash:?} {label}: unexpected pack/temp artifacts left behind"
+                );
+            }
+        }
         Ok(())
     }
 }

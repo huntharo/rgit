@@ -7,12 +7,12 @@ use std::{
 };
 
 use super::{
-    COMPRESSED_LIMIT, Error, HashKind, Kind, Oid, PACK_HEADER, apply_delta, checksum,
-    inflate_stream, read_header,
+    Error, HashKind, Kind, Oid, PACK_HEADER, apply_delta_bounded, checksum,
+    compressed_limit_for_kind, inflate_stream, read_header,
 };
 use crate::store::{
     loose::{Checksum, object_id},
-    odb::Object,
+    odb::{Object, object_limit_for_kind},
 };
 
 pub(in crate::store) const MAX_OBJECTS: usize = 262_144;
@@ -177,20 +177,29 @@ fn index_transfer(
         check()?;
         let offset = file.position;
         file.crc.reset();
-        let limit = (end - offset).min(COMPRESSED_LIMIT as u64);
-        let mut reader = (&mut file).take(limit);
+        let avail = end - offset;
         let parsed = (|| {
-            let (kind, size) = read_header(&mut reader, offset, hash)?;
+            let hdr_cap = avail.min(48);
+            let mut hdr_reader = (&mut file).take(hdr_cap);
+            let (kind, size) = read_header(&mut hdr_reader, offset, hash)?;
+            let hdr_len = hdr_cap - hdr_reader.limit();
+            let comp_limit = compressed_limit_for_kind(kind) as u64;
+            if hdr_len > comp_limit {
+                return Err(Error::Limit("compressed pack entry size"));
+            }
             if size > MAX_INFLATED - stored {
                 return Err(Error::Limit("inflated pack size"));
             }
+            let body_limit = (avail - hdr_len).min(comp_limit - hdr_len);
+            let mut reader = (&mut file).take(body_limit);
             let bytes = inflate_stream(&mut reader, size)?;
             if bytes.len() != size {
                 return Err(Error::Malformed("pack object size"));
             }
-            Ok((kind, size, bytes))
+            let record_len = hdr_len + (body_limit - reader.limit());
+            Ok((kind, size, bytes, record_len))
         })();
-        let (kind, size, bytes) = match parsed {
+        let (kind, size, bytes, record_len) = match parsed {
             Ok(parsed) => parsed,
             // Skip the damaged record; the next one starts wherever its zlib
             // stream ended, so later intact records remain readable.
@@ -204,7 +213,6 @@ fn index_transfer(
             Err(error) => return Err(error),
         };
         stored += size;
-        let record_len = limit - reader.limit();
         let crc = std::mem::take(&mut file.crc).finalize();
         records.push(Record {
             offset,
@@ -298,7 +306,11 @@ fn index_transfer(
                         .get(&oid)
                         .or_else(|| external_objects.get(&oid).and_then(Option::as_ref))
                         .ok_or(Error::Malformed("missing delta base"))?;
-                    let inflated = match apply_delta(&object.data, data) {
+                    let inflated = match apply_delta_bounded(
+                        &object.data,
+                        data,
+                        object_limit_for_kind(object.kind),
+                    ) {
                         Ok(inflated) => inflated,
                         Err(_) if recover => {
                             records[row].contents = None;

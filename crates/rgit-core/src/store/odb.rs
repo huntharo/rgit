@@ -15,7 +15,49 @@ use super::{
     read_optional,
 };
 
+/// Maximum uncompressed byte size for structured metadata objects (`Commit`,
+/// `Tree`, `Tag`) and delta instruction streams (64 MiB). Keeping structured
+/// objects strictly capped prevents malicious oversized metadata from OOMing
+/// parsers while blobs up to `BLOB_OBJECT_LIMIT` remain supported.
 pub(super) const OBJECT_LIMIT: usize = 64 * 1024 * 1024;
+/// Maximum uncompressed byte size for `Blob` objects (256 MiB — accommodates
+/// GitHub's 100 MiB blob cap and large historical fixtures while keeping
+/// `MAX_PACK_OBJECTS * BLOB_OBJECT_LIMIT` well inside `u64`).
+pub(super) const BLOB_OBJECT_LIMIT: usize = 256 * 1024 * 1024;
+
+/// Kind-aware uncompressed object size ceiling.
+#[inline]
+pub(super) const fn object_limit_for_kind(kind: ObjectKind) -> usize {
+    match kind {
+        ObjectKind::Blob => BLOB_OBJECT_LIMIT,
+        ObjectKind::Commit | ObjectKind::Tree | ObjectKind::Tag => OBJECT_LIMIT,
+    }
+}
+
+/// Effective uncompressed object size limit combining a kind's structural
+/// ceiling with an optional tighter caller cap.
+#[inline]
+pub(super) const fn limit_for_kind(kind: ObjectKind, caller_limit: Option<usize>) -> usize {
+    let kind_limit = object_limit_for_kind(kind);
+    match caller_limit {
+        Some(cap) if cap < kind_limit => cap,
+        _ => kind_limit,
+    }
+}
+
+/// Coordinates of a streaming-verified packed non-delta `Blob` record that can
+/// be copied directly from its source packfile in bounded chunks without full
+/// compressed or uncompressed buffering.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VerifiedRawBase {
+    pub(crate) slot: usize,
+    pub(crate) pack_hash: Oid,
+    pub(crate) record_offset: u64,
+    pub(crate) data_offset: u64,
+    pub(crate) comp_len: u32,
+    pub(crate) raw_len: u32,
+    pub(crate) expected_crc: u32,
+}
 // The largest supported MIDX has a SHA-256 OID, pack/offset pair,
 // large offset and reverse row per object, plus names and chunk tables.
 pub(crate) const PACK_INDEX_LIMIT: usize = pack::MAX_PACK_OBJECTS * (32 + 8 + 8 + 4) + 1024 * 1024;
@@ -866,7 +908,7 @@ pub(crate) struct ReadSession<D> {
     db: D,
     catalog: Option<Option<Catalog>>,
     alternates: Vec<ReadSession<Arc<ObjectDatabase>>>,
-    object_limit: usize,
+    object_limit: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -1137,7 +1179,7 @@ impl ReadSession<ObjectDatabase> {
     /// Independent cursors over an already opened local pack catalog.
     /// Never speculate on a database that can trigger a promisor fetch.
     pub(crate) fn history_reader(&self) -> Option<Self> {
-        let mut reader = Self::bounded(
+        let mut reader = Self::with_limit(
             ObjectDatabase::own(self.db.objects.clone(), self.db.kind),
             self.object_limit,
         );
@@ -1237,7 +1279,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
 
 impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     pub(crate) fn new(db: D) -> Self {
-        Self::bounded(db, OBJECT_LIMIT)
+        Self::with_limit(db, None)
     }
 
     /// Enable long-walk read tuning (lazy `PointIndex` promotion up to a bounded
@@ -1276,12 +1318,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     }
 
     pub(crate) fn bounded(db: D, object_limit: usize) -> Self {
+        Self::with_limit(db, Some(object_limit))
+    }
+
+    fn with_limit(db: D, object_limit: Option<usize>) -> Self {
         let alternates = db
             .borrow()
             .alternates
             .iter()
             .cloned()
-            .map(|db| ReadSession::bounded(db, object_limit))
+            .map(|db| ReadSession::with_limit(db, object_limit))
             .collect();
         Self {
             db,
@@ -1477,7 +1523,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         let (kind, size) = header.ok_or(Error::MissingObject(oid))?;
         // The default limit bounds pack reconstruction. A staged loose
         // blob header can describe a larger file without allocating its body.
-        if self.object_limit < OBJECT_LIMIT && size > self.object_limit as u64 {
+        if let Some(cap) = self.object_limit
+            && size > cap as u64
+        {
             return Err(Error::Limit("object size"));
         }
         Ok((kind, size))
@@ -1754,7 +1802,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if self.replacement_oid(oid)? != oid
             || self.may_be_loose(oid)
             || self.verify_packs
-            || self.object_limit != OBJECT_LIMIT
+            || self.object_limit.is_some()
         {
             return Ok(false);
         }
@@ -1771,10 +1819,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     .open_pack(slot)?
                     .stream_direct_blob(entry, oid, &mut decode, out)?;
             catalog.decode = Some(decode);
-            if direct {
+            if direct.is_some() {
                 return Ok(true);
             }
-            let (kind, delta) = catalog.read(slot, entry, OBJECT_LIMIT)?;
+            let (kind, delta) = catalog.read(slot, entry, None)?;
             let pack::Kind::Offset(offset) = kind else {
                 return Ok(false);
             };
@@ -1786,7 +1834,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 base,
                 BaseCache::Connectivity,
                 None,
-                OBJECT_LIMIT,
+                None,
             )?;
             if resolved.depth >= DELTA_LIMIT {
                 return Err(Error::Limit("delta depth").into());
@@ -2058,7 +2106,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         mut entry: Entry,
         mut cache: BaseCache<'_>,
         mut first_record: Option<&CompressedRecord<'_>>,
-        limit: usize,
+        limit: Option<usize>,
     ) -> Result<Resolved, CatalogError> {
         let mut visited = BTreeSet::new();
         let mut deltas = Vec::new();
@@ -2080,7 +2128,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     return Err(Error::Limit("delta chain instructions").into());
                 }
                 if deltas.is_empty() {
-                    if cached.object.data.len() > limit {
+                    if cached.object.data.len() > limit_for_kind(cached.object.kind, limit) {
                         return Err(Error::Limit("object size").into());
                     }
                     if let Some(oid) = entry.oid
@@ -2120,16 +2168,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 break base;
             }
             let (kind, data) = match record {
-                Some(record) => record.inflate(catalog.decode.get_or_insert_default())?,
-                None => catalog.read(
-                    slot,
-                    entry,
-                    if deltas.is_empty() {
-                        limit
-                    } else {
-                        OBJECT_LIMIT
-                    },
-                )?,
+                Some(record) => {
+                    if deltas.is_empty()
+                        && let pack::Kind::Object(obj_kind) = record.kind
+                        && record.size > limit_for_kind(obj_kind, limit)
+                    {
+                        return Err(Error::Limit("object size").into());
+                    }
+                    record.inflate(catalog.decode.get_or_insert_default())?
+                }
+                None => catalog.read(slot, entry, if deltas.is_empty() { limit } else { None })?,
             };
             if let pack::Kind::Object(kind) = kind {
                 let object = Object { kind, data };
@@ -2176,17 +2224,14 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         let mut deltas = deltas.into_iter().rev().peekable();
         while let Some((key, id, delta)) = deltas.next() {
             bump_delta_apply();
+            let kind_limit = if deltas.peek().is_none() {
+                limit_for_kind(resolved.object.kind, limit)
+            } else {
+                object_limit_for_kind(resolved.object.kind)
+            };
             let object = Object {
                 kind: resolved.object.kind,
-                data: pack::apply_delta_bounded(
-                    &resolved.object.data,
-                    &delta,
-                    if deltas.peek().is_none() {
-                        limit
-                    } else {
-                        OBJECT_LIMIT
-                    },
-                )?,
+                data: pack::apply_delta_bounded(&resolved.object.data, &delta, kind_limit)?,
             };
             if let Some(id) = id {
                 loose::verify(id, &object)?;
@@ -2362,6 +2407,103 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         })
     }
 
+    /// Verify a packed non-delta `Blob` (`size >= min_size`) in O(1) memory
+    /// using bounded 64 KiB streaming chunks (CRC + zlib inflate + exact byte
+    /// length + zero trailing bytes + SHA-1/SHA-256 OID match) without
+    /// buffering the compressed or inflated payload.
+    ///
+    /// Probes slots in canonical `0..slots.len()` order so duplicate blobs
+    /// across packs select the exact same bytes regardless of thread count.
+    pub(crate) fn verify_raw_base_streaming(
+        &mut self,
+        oid: Oid,
+        min_size: usize,
+    ) -> Result<Option<VerifiedRawBase>, Error> {
+        if !self.db.borrow().replacements.is_empty() {
+            return Ok(None);
+        }
+        if self.may_be_loose(oid) && self.db.borrow().objects.lstat(&loose_path(oid)?)?.is_some() {
+            return Ok(None);
+        }
+        self.with_catalog(|_, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(None);
+            };
+            let Some((slot, entry)) = catalog.lookup_canonical(oid)? else {
+                return Ok(None);
+            };
+            let Some(pack_hash) = catalog.slots[slot]
+                .index
+                .as_ref()
+                .map(|idx| idx.pack_hash())
+            else {
+                return Ok(None);
+            };
+            let verified = catalog.verified;
+            let mut decode = catalog.decode.take().unwrap_or_default();
+            let result = catalog.open_pack(slot)?.verify_raw_base_streaming(
+                entry,
+                oid,
+                min_size,
+                verified,
+                &mut decode,
+            );
+            catalog.decode = Some(decode);
+            match result? {
+                Some((data_offset, comp_len, raw_len, expected_crc)) => Ok(Some(VerifiedRawBase {
+                    slot,
+                    pack_hash,
+                    record_offset: entry.offset,
+                    data_offset,
+                    comp_len,
+                    raw_len,
+                    expected_crc,
+                })),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Stream the raw compressed payload bytes of a previously verified
+    /// [`VerifiedRawBase`] in bounded 64 KiB chunks, re-checking its full
+    /// source-pack CRC32 on the fly.
+    pub(crate) fn stream_raw_base_payload(
+        &mut self,
+        base: VerifiedRawBase,
+        out: &mut dyn std::io::Write,
+    ) -> Result<(), Error> {
+        self.with_catalog(|_, catalog| {
+            let catalog = catalog.ok_or(Error::Malformed("missing pack catalog"))?;
+            let slot = if catalog
+                .slots
+                .get(base.slot)
+                .and_then(|s| s.index.as_ref())
+                .is_some_and(|idx| idx.pack_hash() == base.pack_hash)
+            {
+                base.slot
+            } else {
+                let mut matched = None;
+                for idx_slot in 0..catalog.slots.len() {
+                    if let Some(index) = catalog.index(idx_slot)?
+                        && index.pack_hash() == base.pack_hash
+                    {
+                        matched = Some(idx_slot);
+                        break;
+                    }
+                }
+                matched.ok_or(Error::Malformed("source pack disappeared before emission"))?
+            };
+            catalog.open_pack(slot)?.stream_verified_raw_payload(
+                base.record_offset,
+                base.data_offset,
+                u64::from(base.comp_len),
+                base.expected_crc,
+                out,
+            )?;
+            Ok(())
+        })
+    }
+
     /// Classify packed object kinds and record physical pack offsets in a single
     /// linear physical-offset pass per pack via 1 MiB sequential sliding windows
     /// (zero per-object `pread64`, zero zlib inflation). Skips packs where
@@ -2369,12 +2511,24 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     /// incremental/loose repacks) so callers pay `O(|remaining|)` instead of
     /// scanning every packfile on disk. Any unresolved entry stays `None` for the
     /// caller's fallback `read_header`.
+    #[cfg(test)]
     pub(crate) fn classify_packed_kinds(
+        &mut self,
+        remaining: &[Oid],
+        lookup_idx: impl FnMut(Oid) -> Option<u32>,
+        kinds: &mut [Option<ObjectKind>],
+        pack_offsets: &mut [u64],
+    ) -> Result<(), Error> {
+        self.classify_packed_kinds_with_large(remaining, lookup_idx, kinds, pack_offsets, None)
+    }
+
+    pub(crate) fn classify_packed_kinds_with_large(
         &mut self,
         remaining: &[Oid],
         mut lookup_idx: impl FnMut(Oid) -> Option<u32>,
         kinds: &mut [Option<ObjectKind>],
         pack_offsets: &mut [u64],
+        mut large_blobs: Option<(usize, &mut Vec<u32>)>,
     ) -> Result<(), Error> {
         if !self.db.borrow().replacements.is_empty() || remaining.is_empty() {
             return Ok(());
@@ -2434,7 +2588,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 let slot_tag = (slot as u64) << 48;
                 for entry in index.entries_in_pack_order() {
                     let entry = entry?;
-                    let kind_opt = match pack.windowed_kind(entry)? {
+                    let (raw_kind, raw_size) = pack.windowed_header(entry)?;
+                    let kind_opt = match raw_kind {
                         pack::Kind::Object(k) => Some(k),
                         pack::Kind::Offset(base_off) => offset_kind
                             .binary_search_by_key(&base_off, |&(off, _)| off)
@@ -2451,6 +2606,12 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                             kinds[idx as usize] = Some(k);
                             pack_offsets[idx as usize] =
                                 slot_tag | (entry.offset & 0xFFFF_FFFF_FFFF);
+                            if let Some((min_sz, large_out)) = &mut large_blobs
+                                && matches!(raw_kind, pack::Kind::Object(ObjectKind::Blob))
+                                && raw_size >= *min_sz
+                            {
+                                large_out.push(idx);
+                            }
                             unresolved = unresolved.saturating_sub(1);
                         }
                     }
@@ -2480,11 +2641,15 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             let Some(catalog) = catalog else {
                 return Ok(BTreeMap::new());
             };
-            let result =
-                Self::inventory(db, Some(catalog), false, true, ScanMode::Full, |_, _| {
-                    Ok::<(), Error>(())
-                })?;
-            Self::verify_inventory(db, catalog, true, ScanMode::Full, |_, _| Ok(()))?;
+            let result = Self::inventory(
+                db,
+                Some(catalog),
+                false,
+                true,
+                ScanMode::VerifyOnly,
+                |_, _| Ok::<(), Error>(()),
+            )?;
+            Self::verify_inventory(db, catalog, true, ScanMode::VerifyOnly, |_, _| Ok(()))?;
             Ok(result)
         })
     }
@@ -2497,10 +2662,14 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             let Some(catalog) = catalog else {
                 return Ok(BTreeMap::new());
             };
-            let result =
-                Self::inventory(db, Some(catalog), false, true, ScanMode::Full, |_, _| {
-                    Ok::<(), Error>(())
-                })?;
+            let result = Self::inventory(
+                db,
+                Some(catalog),
+                false,
+                true,
+                ScanMode::VerifyOnly,
+                |_, _| Ok::<(), Error>(()),
+            )?;
             for slot in 0..catalog.slots.len() {
                 catalog.open_pack(slot)?.verify()?;
             }
@@ -2516,7 +2685,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 return Ok(());
             };
             if !catalog.verified {
-                Self::verify_inventory(db, catalog, true, ScanMode::Full, |_, _| Ok(()))?;
+                Self::verify_inventory(db, catalog, true, ScanMode::VerifyOnly, |_, _| Ok(()))?;
             }
             Ok(())
         })
@@ -2842,7 +3011,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     ) -> Result<(), CatalogError> {
         bases.current_offset = entry.offset;
         let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
-        if mode == ScanMode::Fsck && catalog.stream_large_blob(slot, entry, id)? {
+        if matches!(mode, ScanMode::Fsck | ScanMode::VerifyOnly)
+            && catalog.stream_large_blob(slot, entry, id)?.is_some()
+        {
             let blob = Object {
                 kind: ObjectKind::Blob,
                 data: Vec::new(),
@@ -2850,7 +3021,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             return Ok(visit(id, &blob)?);
         }
         let cache = BaseCache::Batch(bases);
-        let verified = Self::resolve_entry(db, catalog, slot, entry, cache, None, OBJECT_LIMIT)?;
+        let verified = Self::resolve_entry(db, catalog, slot, entry, cache, None, None)?;
         Ok(visit(id, &verified.object)?)
     }
 
@@ -3136,6 +3307,21 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 if rows[row].is_some() {
                     continue;
                 }
+                // Stream oversized non-delta blobs in bounded 64 KiB chunks instead of
+                // buffering up to 256 MiB of compressed bytes in `compressed`.
+                let rec_len = pack.record_len(entry).map_err(Error::from)?;
+                if rec_len > 16 * 1024 * 1024
+                    && matches!(
+                        pack.record_kind(entry).map_err(Error::from)?,
+                        pack::Kind::Object(ObjectKind::Blob)
+                    )
+                {
+                    rows[row] =
+                        Some(writer.emit_reused_stream(rec_len, |out| {
+                            pack.stream_raw_record(entry, out)
+                        })?);
+                    continue;
+                }
                 let record = pack.read_compressed(entry, &mut compressed)?;
                 let base = match record.kind {
                     pack::Kind::Object(_) => None,
@@ -3153,6 +3339,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     Some((base, offset, depth))
                 });
                 rows[row] = writer.emit_reused(&record, base)?;
+                if compressed.capacity() > 1024 * 1024 {
+                    compressed = Vec::new();
+                }
             }
         }
         drop(positions);
@@ -3325,6 +3514,45 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 }
                 let entry = index.entry_at(pos as usize)?;
                 let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
+                if self.object_limit.is_none() && !matches!(checks, CopyChecks::Outgoing(_)) {
+                    let rec_len = catalog
+                        .open_pack(slot)
+                        .map_err(Error::from)?
+                        .record_len(entry)
+                        .map_err(Error::from)?;
+                    if rec_len > 16 * 1024 * 1024
+                        && matches!(
+                            catalog
+                                .open_pack(slot)
+                                .map_err(Error::from)?
+                                .record_kind(entry)
+                                .map_err(Error::from)?,
+                            pack::Kind::Object(ObjectKind::Blob)
+                        )
+                    {
+                        if !catalog.verified && matches!(checks, CopyChecks::Inventory) {
+                            let mut decode = catalog.decode.take().unwrap_or_default();
+                            let verified = catalog.slots[slot]
+                                .pack
+                                .as_mut()
+                                .ok_or(Error::Malformed("missing open pack"))?
+                                .verify_raw_base_streaming(entry, id, 0, false, &mut decode);
+                            catalog.decode = Some(decode);
+                            let _ = verified
+                                .map_err(Error::from)?
+                                .ok_or(Error::Malformed("expected direct blob record"))?;
+                        }
+                        let pack = catalog.open_pack(slot).map_err(Error::from)?;
+                        let result = writer.emit_reused_stream(rec_len, |out| {
+                            pack.stream_raw_record(entry, out)
+                        })?;
+                        output[row as usize] = Some(result);
+                        if let Some(pending) = waiting.remove(&pos) {
+                            records.extend(pending);
+                        }
+                        continue;
+                    }
+                }
                 let record = catalog
                     .open_pack(slot)
                     .map_err(Error::from)?
@@ -3404,6 +3632,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     if let Some(pending) = waiting.remove(&pos) {
                         records.extend(pending);
                     }
+                }
+                if compressed.capacity() > 1024 * 1024 {
+                    compressed = Vec::new();
                 }
             }
         }
@@ -3504,6 +3735,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 &mut catalog,
                 slot,
                 index.entries_in_pack_order(),
+                false,
                 &mut visit,
             )?;
         }
@@ -3515,6 +3747,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         catalog: &mut Catalog,
         slot: usize,
         entries: impl ExactSizeIterator<Item = Result<Entry, Error>>,
+        stream_large_blobs: bool,
         mut visit: impl FnMut(Oid, &Object) -> Result<(), E>,
     ) -> Result<u64, E> {
         if entries.len() > pack::MAX_PACK_OBJECTS {
@@ -3525,6 +3758,24 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         for entry in entries {
             let entry = entry?;
             let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
+            if stream_large_blobs
+                && let Some(size) = catalog
+                    .stream_large_blob(slot, entry, id)
+                    .map_err(Error::from)?
+            {
+                bytes += size as u64;
+                if bytes > pack::MAX_STREAM_PACK {
+                    return Err(
+                        Error::Limit("indexed transfer pack delta depth or inflated size").into(),
+                    );
+                }
+                let blob = Object {
+                    kind: ObjectKind::Blob,
+                    data: Vec::new(),
+                };
+                visit(id, &blob)?;
+                continue;
+            }
             let verified = Self::resolve_entry(
                 db,
                 catalog,
@@ -3532,7 +3783,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 entry,
                 BaseCache::Batch(&mut bases),
                 None,
-                OBJECT_LIMIT,
+                None,
             )
             .map_err(Error::from)?;
             bytes += verified.object.data.len() as u64;
@@ -3608,9 +3859,21 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 for entry in batch {
                     bases.current_offset = entry.offset;
                     let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
-                    if mode == ScanMode::Fsck
-                        && local.stream_large_blob(0, entry, id).map_err(Error::from)?
+                    if matches!(
+                        mode,
+                        ScanMode::Fsck | ScanMode::VerifyOnly | ScanMode::Transfer
+                    ) && let Some(size) =
+                        local.stream_large_blob(0, entry, id).map_err(Error::from)?
                     {
+                        if transfer
+                            && inflated.fetch_add(size as u64, Relaxed) + size as u64
+                                > pack::MAX_STREAM_PACK
+                        {
+                            return Err(Error::Limit(
+                                "indexed transfer pack delta depth or inflated size",
+                            )
+                            .into());
+                        }
                         visit(
                             id,
                             &Object {
@@ -3627,7 +3890,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         entry,
                         BaseCache::Batch(&mut bases),
                         None,
-                        OBJECT_LIMIT,
+                        None,
                     )
                     .map_err(Error::from)?;
                     if transfer {
@@ -3696,7 +3959,14 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             return Err(Error::Limit("indexed transfer pack object count").into());
         }
         if !Self::scan_parallel(&mut catalog, 0, ScanMode::Transfer, &visit)? {
-            Self::visit_index(None, &mut catalog, 0, index.entries_in_pack_order(), visit)?;
+            Self::visit_index(
+                None,
+                &mut catalog,
+                0,
+                index.entries_in_pack_order(),
+                true,
+                visit,
+            )?;
         }
         Ok(VerifiedPack {
             catalog,
@@ -3728,7 +3998,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         let scan = |start, len| {
             let mut catalog = Catalog::indexed_transfer(anchor, name, hash, index.clone())?;
             let entries = index.entries_in(start..count.min(start + len));
-            Self::visit_index(None, &mut catalog, 0, entries, &inspect)
+            Self::visit_index(None, &mut catalog, 0, entries, false, &inspect)
         };
         let workers = if count >= 512 {
             std::thread::available_parallelism().map_or(1, |count| count.get().min(4))
@@ -3978,7 +4248,7 @@ impl VerifiedPack {
             entry,
             BaseCache::Session,
             None,
-            OBJECT_LIMIT,
+            None,
         )
         .map_err(Error::from)?;
         Ok(Arc::unwrap_or_clone(resolved.object))
@@ -4040,6 +4310,7 @@ struct ResolvedHeader {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ScanMode {
     Full,
+    VerifyOnly,
     Fsck,
     Transfer,
 }
@@ -4083,10 +4354,10 @@ impl Catalog {
         slot: usize,
         entry: Entry,
         id: Oid,
-    ) -> Result<bool, CatalogError> {
+    ) -> Result<Option<usize>, CatalogError> {
         let (kind, size) = self.open_pack(slot)?.record_header(entry)?;
         if size < 1024 * 1024 || !matches!(kind, pack::Kind::Object(ObjectKind::Blob)) {
-            return Ok(false);
+            return Ok(None);
         }
         let mut decode = self.decode.take().unwrap_or_default();
         let streamed = self.open_pack(slot)?.stream_direct_blob(
@@ -4593,6 +4864,9 @@ impl Catalog {
             if source != base.size {
                 return Err(Error::Malformed("delta base size").into());
             }
+            if target > object_limit_for_kind(base.kind) as u64 {
+                return Err(Error::Limit("delta result size").into());
+            }
             base.size = target;
             base.depth += 1;
             base.instructions += instructions;
@@ -4646,7 +4920,7 @@ impl Catalog {
         &mut self,
         slot: usize,
         entry: Entry,
-        limit: usize,
+        limit: Option<usize>,
     ) -> Result<(pack::Kind, Vec<u8>), CatalogError> {
         let mut decode = self.decode.take().unwrap_or_default();
         let result = self.open_pack(slot)?.read(entry, &mut decode, limit);
@@ -5785,7 +6059,7 @@ mod tests {
                 entry,
                 BaseCache::Session,
                 None,
-                OBJECT_LIMIT,
+                None,
             )
             .map_err(Error::from)?;
             assert!(catalog.delta_cache.get((0, offset)).is_some());

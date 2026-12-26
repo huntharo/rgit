@@ -184,7 +184,13 @@ impl PackedRefs {
 
     /// Validate every line.
     pub(super) fn parse(bytes: Vec<u8>, kind: HashKind) -> Result<Self, Error> {
-        let mut rows: Vec<Row> = Vec::with_capacity(bytes.len() / (kind.byte_len() * 2 + 32));
+        if bytes.len() > PACKED_REFS_LIMIT {
+            return Err(Error::Limit("repository file size"));
+        }
+        // Cap the initial row hint so a large comment-padded file never
+        // reserves hundreds of megabytes before validating a single line.
+        let hint = (bytes.len() / (kind.byte_len() * 2 + 32)).min(65_536);
+        let mut rows: Vec<Row> = Vec::with_capacity(hint);
         visit(&bytes, kind, |start, name, value| {
             rows.push(Row {
                 name: start as u32..(start + name.len()) as u32,
@@ -760,6 +766,69 @@ mod tests {
             assert!(
                 matches!(oversized_result, Err(Error::InvalidRef(_))),
                 "{kind:?} oversized line expected InvalidRef, got {oversized_result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_refs_scale_limits_fail_closed_at_limit_plus_one() -> Result<(), Error> {
+        assert_eq!(REF_COUNT_LIMIT, 1_000_000);
+        assert_eq!(PACKED_REFS_LIMIT, 128 * 1024 * 1024);
+
+        for kind in [HashKind::Sha1, HashKind::Sha256] {
+            // 1. PACKED_REFS_LIMIT + 1 bytes fails closed immediately without allocating rows.
+            let oversized = vec![b'#'; PACKED_REFS_LIMIT + 1];
+            assert!(
+                matches!(
+                    PackedRefs::parse(oversized, kind),
+                    Err(Error::Limit("repository file size"))
+                ),
+                "{kind:?}: PACKED_REFS_LIMIT + 1 must fail closed"
+            );
+
+            // 2. Comment-padded 128 MiB file with 2 real refs parses cleanly and does NOT
+            //    upfront-allocate millions of empty row slots.
+            let oid = "a".repeat(kind.byte_len() * 2);
+            let mut padded = Vec::with_capacity(PACKED_REFS_LIMIT);
+            padded.extend_from_slice(b"# pack-refs with: peeled fully-peeled sorted \n");
+            let comment = [b"# ", &[b'c'; 4093][..], b"\n"].concat();
+            while padded.len() + comment.len() + 256 <= PACKED_REFS_LIMIT {
+                padded.extend_from_slice(&comment);
+            }
+            writeln!(padded, "{oid} refs/heads/a")?;
+            writeln!(padded, "{oid} refs/heads/b")?;
+            assert!(padded.len() <= PACKED_REFS_LIMIT);
+            let parsed = PackedRefs::parse(padded, kind)?;
+            let Store::All { rows, .. } = &parsed.store else {
+                return Err(Error::Malformed("expected full store"));
+            };
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.capacity() <= 65_536,
+                "{kind:?}: comment-padded packed-refs over-allocated rows capacity {}",
+                rows.capacity()
+            );
+
+            // 3. REF_COUNT_LIMIT + 1 (1,000,001) valid lines fails closed cleanly.
+            //    Use compact 40/64-hex + " refs/a/0\n" so 1,000,001 lines fit inside 128 MiB.
+            let line_est = kind.byte_len() * 2 + 17;
+            let mut too_many = Vec::with_capacity((REF_COUNT_LIMIT + 1) * line_est);
+            too_many.extend_from_slice(b"# pack-refs with: peeled fully-peeled \n");
+            for i in 0..=REF_COUNT_LIMIT {
+                writeln!(too_many, "{oid} refs/a/{i}")?;
+            }
+            assert!(
+                too_many.len() <= PACKED_REFS_LIMIT,
+                "{kind:?}: test input exceeded PACKED_REFS_LIMIT ({})",
+                too_many.len()
+            );
+            assert!(
+                matches!(
+                    PackedRefs::parse(too_many, kind),
+                    Err(Error::Limit("packed reference count"))
+                ),
+                "{kind:?}: REF_COUNT_LIMIT + 1 must fail closed"
             );
         }
         Ok(())

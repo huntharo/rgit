@@ -2106,8 +2106,8 @@ reproduce Git's adaptive history walk or packet scheduling.
 Files-backend batches of at least 32 remote-tracking and tag updates
 without deletions use a single packed-refs rename to change logical
 values. Loose destinations are packed at their old values before cleanup.
-Both packed images must fit the reader limits of 100,000 entries and
-32 MiB before object publication.
+Both packed images must fit the reader limits of 1,000,000 entries and
+128 MiB before object publication.
 A failed fetch can leave additional reflog entries, as with loose refs.
 A retry checks the expected values again.
 
@@ -4977,3 +4977,48 @@ and symbolic refs. Any mismatch fails the replay.
   `host`, `port`, and `path` components via `-c`/`--component` (cleared by
   `--no-component`), matching black-box C Git 2.56.0 exit codes, stdout, and
   error classifications byte-for-byte.
+
+## Large-repository scale limits and DoS threat model
+
+To support real-world large repositories and mirrors (such as `qwen-code`,
+`openclaw`, and `winget-pkgs`) without weakening denial-of-service defenses on
+parsed metadata or incurring full-object RAM spikes:
+
+- **Kind-aware object size limits (SHA-1 and SHA-256)**:
+  - Structured metadata objects (`Commit`, `Tree`, `Tag`) and delta instruction
+    streams remain strictly capped at **64 MiB** (`OBJECT_LIMIT`, 65 MiB
+    compressed) across loose reads, pack header parsing, pack delta
+    reconstruction, pack ingestion, and `fsck`. A malicious oversized commit,
+    tree, tag, or delta instruction stream is rejected at header parse time
+    before payload allocation.
+  - `Blob` objects are supported up to **256 MiB** (`BLOB_OBJECT_LIMIT`,
+    257 MiB compressed), accommodating GitHub's 100 MiB blob cap and larger
+    historical blobs while keeping `MAX_PACK_OBJECTS × BLOB_OBJECT_LIMIT`
+    well within `u64`.
+- **O(1)-buffer streaming verification and raw-copy for oversized blobs**:
+  - During `repack` (both hierarchical planning and verified dense reuse),
+    pack verification, and pack ingestion (`index_received`), non-delta blobs
+    above `16 MiB` (and verified blobs `>= 1 MiB` during pack verification)
+    stream through bounded **64 KiB** inflate + SHA-1 (`sha1dc`) / SHA-256
+    OID + CRC32 + exact length + zero-trailing verification
+    (`verify_object_id_streaming`) and stream raw compressed payloads directly
+    into the output pack without buffering the full compressed or inflated
+    object in RAM.
+  - Any 1-bit flip, forged CRC with mismatched OID, size header mismatch,
+    truncated zlib stream, trailing garbage byte, or `> 256 MiB` blob fails
+    closed before pack publication, preserving `pack.threads=1 == pack.threads=N`
+    byte-identical determinism.
+- **Aligned tree-entry limits across `clone`, `switch`, and `reset`**:
+  - `clone`, `switch`/`checkout`, and `reset` all share a single
+    `TREE_ENTRY_LIMIT` of **4,000,000** entries (and `INDEX_LIMIT` of
+    **512 MiB** of cumulative path bytes, max tree depth **128**), failing
+    closed at `limit + 1` on both flat and nested trees so any repository
+    accepted by `rgit clone` can also be switched and reset.
+- **Large-mirror reference and transport control limits**:
+  - Local reference enumeration and `packed-refs` parsing support up to
+    **1,000,000** references (`REF_COUNT_LIMIT`) and **128 MiB**
+    (`PACKED_REFS_LIMIT`), with bounded upfront row hints and linear `O(n)`
+    parsing.
+  - Wire protocol advertisements and control sections (`wire::MAX_REFS =
+    1,000,000`, `wire::MAX_CONTROL_BYTES = 128 MiB`) fail closed at
+    `limit + 1` before allocating additional lines.
