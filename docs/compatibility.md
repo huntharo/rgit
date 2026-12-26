@@ -4124,6 +4124,9 @@ Seeded comparisons with Git 2.56.0 and 2.56.1 leave these differences:
   `--author-date-order` can list commits that C Git hides behind an older
   child. Together with the range difference above, this affected 6 queries over
   60 random repositories whose commit dates are partly out of order.
+- `log -S` and `-G` with `--parents` or `--children` and a path compare a merge
+  with its first parent. C Git compares it with the parents left after
+  simplification, so it can list a merge that rgit omits.
 - `log --graph` with a filter that hides parents, such as `--no-merges` or
   `--author`, does not indent the commits that this leaves without parents.
 - `--first-parent --full-history -- <path>` can omit a merge.

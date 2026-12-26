@@ -2169,11 +2169,7 @@ impl Repository {
                 }
             };
             let raw_parents = walker.graph.parents(pos).to_vec();
-            let (show, following) = if replayed {
-                (true, Vec::new())
-            } else {
-                walker.decide(pos)?
-            };
+            let (show, following) = walker.decide(pos)?;
             let mut data = None;
             let mut selected = replayed
                 || show

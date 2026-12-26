@@ -138,6 +138,23 @@ fn bounded_scenario(report: &mut Report, seed: u64) -> Result {
         }
         queries.push(query);
     }
+    // A reversed search shows its commits in a second pass, which must still
+    // know the simplified parents. C Git searches a merge against those too,
+    // which rgit does not, so merges are left out.
+    for _ in 0..6 {
+        let mut query = args(&["log", "--reverse", "--no-merges", "--format=%H %P"]);
+        query.push(["--parents", "--children"][rng.below(2)].into());
+        query.push(["-Sreturn", "-Gvalue_[0-9]+ = 3"][rng.below(2)].into());
+        if rng.chance(70) {
+            query.push(["--topo-order", "--date-order"][rng.below(2)].into());
+        }
+        if rng.chance(50) {
+            query.extend(["-n".into(), (1 + rng.below(12)).to_string()]);
+        }
+        query.push("main".into());
+        query.extend(["--".into(), NAMES[rng.below(NAMES.len())].into()]);
+        queries.push(query);
+    }
     report.check(history.dir, &queries, &label)
 }
 
@@ -555,7 +572,8 @@ fn seeded_patch_equivalence_matches_git() -> Result {
 /// limit on one file.
 #[test]
 fn searches_and_patch_ids_have_no_cumulative_blob_limit() -> Result {
-    // 18 versions of 16 MiB: a search reads each as an old and a new side.
+    // `side1` has 33 versions of 16 MiB. Counting each of them once already
+    // passes 512 MiB. `-G` and patch IDs read them as old and new sides.
     const SIZE: usize = 16 << 20;
     const VERSIONS: usize = 36;
     let dir = init("sha1")?;
@@ -565,9 +583,11 @@ fn searches_and_patch_ids_have_no_cumulative_blob_limit() -> Result {
     for at in (4095..SIZE).step_by(4096) {
         body[at] = b'\n';
     }
+    let mut versions = [0; 2];
     for version in 0..VERSIONS {
-        let side = version % 2;
-        let line = format!("needle_{:04}", version / 2);
+        let side = usize::from(version == 1 || version > 3);
+        let line = format!("needle_{:04}", versions[side]);
+        versions[side] += 1;
         body[..line.len()].copy_from_slice(line.as_bytes());
         write!(
             stream,
@@ -582,9 +602,12 @@ fn searches_and_patch_ids_have_no_cumulative_blob_limit() -> Result {
         stream.extend_from_slice(&body);
         stream.push(b'\n');
     }
-    let ids = import(root, &stream)?;
+    assert!(versions[1] * SIZE > 512 << 20);
+    // One pack would store the versions as a long delta chain, slow to read.
+    git(root, &["config", "fastimport.unpackLimit", "1000"])?;
+    import(root, &stream)?;
     drop(stream);
-    let tip = ids[VERSIONS - 1].as_str();
+    let tip = "side1";
     agree(
         root,
         &["log", "-n", "2", "-Sabsent", "--format=%H", tip],
@@ -595,7 +618,6 @@ fn searches_and_patch_ids_have_no_cumulative_blob_limit() -> Result {
         &["log", "-n", "30", "-Gneedle_0+1$", "--format=%H", tip],
         "sum",
     )?;
-    let range = format!("{}...{tip}", ids[VERSIONS - 2]);
     agree(
         root,
         &[
@@ -603,7 +625,7 @@ fn searches_and_patch_ids_have_no_cumulative_blob_limit() -> Result {
             "--cherry-mark",
             "--left-right",
             "--max-count=30",
-            &range,
+            "side0...side1",
         ],
         "sum",
     )
