@@ -23,10 +23,7 @@ use super::{
     refs::create_ref_dirs,
     restore::select_paths,
     sparse_checkout::{SparsePaths, SparseWorking},
-    switch::{
-        Checkout, IndexSnapshot, Leaf, Tree, encode_index_with, encode_index_with_trees, entry,
-        validate_names,
-    },
+    switch::{Checkout, IndexSnapshot, Leaf, Tree, encode_index_with, entry, validate_names},
 };
 
 #[path = "checkout_journal.rs"]
@@ -560,23 +557,19 @@ impl LocalRepository {
                     }
                     result => result?,
                 };
-                let mut known_trees: Vec<_> =
-                    previous.iter().flat_map(|tree| tree.tree_ids()).collect();
-                let target = match destination.tree {
-                    Some(id) => {
-                        let snapshot = self.snapshot_tree(&mut reader, id, previous.as_ref())?;
-                        known_trees.extend(snapshot.tree_ids());
-                        snapshot.leaves
-                    }
-                    None => Tree::new(),
-                };
+                let destination_tree = destination
+                    .tree
+                    .map(|id| self.snapshot_tree(&mut reader, id, previous.as_ref()))
+                    .transpose()?
+                    .unwrap_or_default();
+                let (target, directories) = destination_tree.into_parts();
                 let old_tree = previous.map(|snapshot| snapshot.leaves).unwrap_or_default();
-                Ok::<_, Error>((source, old_tree, target, known_trees))
+                Ok::<_, Error>((source, old_tree, target, directories))
             })();
             let stale = worker.ok().and_then(|worker| worker.join().ok());
             (stale.unwrap_or_else(judge), trees)
         });
-        let (source, old_tree, target, known_trees) = trees?;
+        let (source, old_tree, target, directories) = trees?;
         super::index::apply_stats(&mut input, stale);
         let staged_overlay = source != old_tree;
         if receive.is_some() && staged_overlay {
@@ -696,7 +689,18 @@ impl LocalRepository {
             &self.store,
             &self.git,
             snapshot.bytes(),
-            encode_index_with_trees(self.hash(), input.version, &next, &known_trees)?,
+            {
+                let image = encode_index_with(self.hash(), input.version, &next, &[])?;
+                if next.len() == target.len()
+                    && next.iter().zip(&target).all(|(row, (path, leaf))| {
+                        row.path == path && row.stage == 0 && index_leaf(row) == *leaf
+                    })
+                {
+                    crate::store::index::cache_tree::Cache::prime(self.hash(), image, &directories)?
+                } else {
+                    image
+                }
+            },
             crate::SplitRequest::Config,
             crate::UntrackedRequest::Config,
         )?;

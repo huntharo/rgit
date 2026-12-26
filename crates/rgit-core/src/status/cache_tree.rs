@@ -13,12 +13,12 @@ use crate::store::index::IndexView;
 use crate::{Error, IndexEntry, ObjectId, ObjectKind};
 
 /// One directory of the cache-tree, in preorder.
-struct Node<'a> {
+pub(crate) struct Node<'a> {
     /// The last path component ("" for the root), borrowed from the
     /// extension or the index.
     name: &'a [u8],
     /// Entry count and tree ID of a valid node.
-    valid: Option<(usize, ObjectId)>,
+    pub(crate) valid: Option<(usize, ObjectId)>,
     /// One past this node's last descendant.
     end: usize,
 }
@@ -26,7 +26,7 @@ struct Node<'a> {
 /// Cache-tree nodes in preorder; the root is first. Names borrow from the
 /// index, so no directory path is allocated. Sibling names are unique.
 pub(crate) struct CacheTree<'a> {
-    nodes: Vec<Node<'a>>,
+    pub(crate) nodes: Vec<Node<'a>>,
 }
 
 impl<'a> CacheTree<'a> {
@@ -102,7 +102,7 @@ impl<'a> CacheTree<'a> {
         })
     }
 
-    fn children(&self, node: usize) -> impl Iterator<Item = (&'a [u8], usize)> + '_ {
+    pub(crate) fn children(&self, node: usize) -> impl Iterator<Item = (&'a [u8], usize)> + '_ {
         let end = self.nodes.get(node).map_or(0, |node| node.end);
         let mut next = node + 1;
         std::iter::from_fn(move || {
@@ -159,13 +159,6 @@ impl<'a> CacheTree<'a> {
             }
         }
         Ok(out)
-    }
-
-    pub(crate) fn valid_ids(&self) -> Vec<ObjectId> {
-        self.nodes
-            .iter()
-            .filter_map(|node| node.valid.map(|(_, id)| id))
-            .collect()
     }
 
     fn from_rows(

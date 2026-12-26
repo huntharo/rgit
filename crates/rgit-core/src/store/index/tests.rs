@@ -689,3 +689,48 @@ fn threaded_reader_matches_owned_reader_and_reports_checksum_first() -> TestResu
     }
     Ok(())
 }
+
+#[test]
+fn invalid_descendant_or_count_disqualifies_its_ancestors() -> TestResult {
+    for hash in [HashKind::Sha1, HashKind::Sha256] {
+        let id = hash_bytes(hash, b"synthetic")?;
+        let mut stat = [0; 10];
+        stat[6] = 0o100644;
+        let entries = [index::Entry {
+            stat,
+            oid: id.oid(),
+            path: b"a/b/file",
+            stage: 0,
+            assume_valid: false,
+            skip_worktree: false,
+            intent_to_add: false,
+        }];
+        for count in [-1, 0, 1, 2] {
+            let mut data = Vec::new();
+            for (name, n, children) in [("", 1, 1), ("a", 1, 1), ("b", count, 0)] {
+                data.extend_from_slice(format!("{name}\0{n} {children}\n").as_bytes());
+                if n >= 0 {
+                    data.extend_from_slice(id.as_bytes());
+                }
+            }
+            let mut bytes = encode_native_index_with_sparse(
+                &entries,
+                2,
+                hash,
+                false,
+                &extension(b"TREE", &data),
+            )?;
+            bytes.extend_from_slice(hash_bytes(hash, &bytes)?.as_bytes());
+            let Decoded::View(view) = IndexView::read(bytes, hash, SystemTime::UNIX_EPOCH)? else {
+                return Err("expected nonsparse view".into());
+            };
+            let mut parsed = super::cache_tree::Cache::read(&view, hash).ok_or("missing cache")?;
+            parsed.bind(view.iter());
+            assert_eq!(parsed.dirs.len(), 3);
+            for node in &parsed.dirs {
+                assert_eq!(node.cached.is_some(), count == 1, "{hash:?} {count}");
+            }
+        }
+    }
+    Ok(())
+}
