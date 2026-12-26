@@ -815,7 +815,13 @@ impl Repository {
             && let Some(cutoff) = parse_cruft_expiration(expr)?
         {
             let mut reader = ReadSession::new(&storage.db);
-            filter_cruft_by_expiration(storage.hash, &mut reader, &mut mtimes, cutoff)?;
+            filter_cruft_by_expiration(
+                storage.hash,
+                &mut reader,
+                &mut mtimes,
+                cutoff,
+                std::iter::empty(),
+            )?;
         }
         let ids: BTreeSet<Oid> = mtimes.keys().copied().collect();
         Ok((ids, Some(mtimes)))
@@ -1578,12 +1584,22 @@ pub(super) fn filter_cruft_by_expiration(
     reader: &mut ReadSession<&ObjectDatabase>,
     mtimes: &mut BTreeMap<Oid, u32>,
     cutoff: u32,
+    protected: impl Iterator<Item = Oid>,
 ) -> Result<(), Error> {
+    if mtimes.values().all(|&ts| ts > cutoff) {
+        return Ok(());
+    }
     let mut kept = BTreeSet::new();
     let mut worklist = Vec::new();
+    // A retained pack is outside the expiry table but may point into it.
+    // Every object in such a pack is a root, including intermediate trees.
+    for oid in protected {
+        if kept.insert(oid) && reader.packed_kind(oid)? != Some(ObjectKind::Blob) {
+            worklist.push(oid);
+        }
+    }
     for (&oid, &ts) in mtimes.iter() {
-        if ts > cutoff {
-            kept.insert(oid);
+        if ts > cutoff && kept.insert(oid) {
             worklist.push(oid);
         }
     }

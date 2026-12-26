@@ -16,6 +16,7 @@ pub mod merge;
 pub mod object;
 pub mod oid;
 pub mod pack;
+pub mod pack_keep;
 pub mod path;
 pub mod pktline;
 pub mod refname;

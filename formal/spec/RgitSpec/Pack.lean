@@ -127,6 +127,73 @@ theorem loose_only (empty : ∀ p, ¬ r.original p) (input : ∃ o, r.loose o) :
   exact ⟨⟨r.destination o, .inl ⟨o, .inl loose, rfl⟩⟩,
     fun p => ⟨fun h => h.elim id (fun kept => False.elim (empty p kept.1)), Or.inl⟩⟩
 
+/-- Snapshot facts are supplied by the native boundary. A generation is a
+file identity, modification time and complete payload. -/
+structure Pin where
+  fileId : Nat
+  mtime : Nat
+  bytes : List UInt8
+
+structure Recovery where
+  original : Pin
+  current : Pin
+  localTransport : Prop
+  dead : Prop
+  cutoff : Option Nat
+  permitted : Prop
+  locked : Prop
+  published : Prop
+  source : Nat → Prop
+  finalPack : Nat → Prop
+  contains : Nat → Nat → Prop
+  old : Nat
+
+variable (s : Recovery)
+
+/-- Coverage is restricted to the final local inventory. The old identity
+may occur there only if reused, in which case it must never be retired. -/
+def ready : Prop :=
+  s.permitted ∧ s.localTransport ∧ s.dead ∧
+  (∃ t, s.cutoff = some t ∧ s.original.mtime < t) ∧
+  s.locked ∧ s.current = s.original ∧ s.published ∧
+  ∀ o, s.source o → ∃ p, s.finalPack p ∧ s.contains p o
+
+inductive RecoveryCut where
+  | pinned
+  | unpinned (checked : ready s)
+  | indexGone (checked : ready s) (obsolete : ¬ s.finalPack s.old)
+  | packGone (checked : ready s) (obsolete : ¬ s.finalPack s.old)
+
+def pinPresent : RecoveryCut s → Prop
+  | .pinned => True
+  | _ => False
+
+def indexed (p : Nat) : RecoveryCut s → Prop
+  | .indexGone .. | .packGone .. => p ≠ s.old
+  | _ => True
+
+theorem release_requires_cas (c : RecoveryCut s) (h : ¬ pinPresent s c) :
+    s.localTransport ∧ s.dead ∧ s.locked ∧ s.current = s.original ∧ s.published ∧
+    (∃ t, s.cutoff = some t ∧ s.original.mtime < t) := by
+  have ok : ready s := by
+    cases c with
+    | pinned => exact False.elim (h trivial)
+    | unpinned check | indexGone check _ | packGone check _ => exact check
+  obtain ⟨_, localNote, dead, age, lock, cas, published, _⟩ := ok
+  exact ⟨localNote, dead, lock, cas, published, age⟩
+
+theorem recovery_lossless (c : RecoveryCut s) (o : Nat) (src : s.source o) :
+    indexed s s.old c ∨
+    (¬ pinPresent s c ∧ s.published ∧
+      ∃ p, s.finalPack p ∧ indexed s p c ∧ s.contains p o) := by
+  cases c with
+  | pinned | unpinned _ => exact Or.inl trivial
+  | indexGone ok obsolete | packGone ok obsolete =>
+    obtain ⟨_, _, _, _, _, _, published, coverage⟩ := ok
+    obtain ⟨p, survivor, member⟩ := coverage o src
+    have different : p ≠ s.old := fun eq => obsolete (eq ▸ survivor)
+    exact Or.inr ⟨id, published, p, survivor, different, member⟩
+
 end Repack
 
 end RgitSpec.Pack

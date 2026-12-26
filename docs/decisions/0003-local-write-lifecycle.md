@@ -418,6 +418,54 @@ through an anchored lock once the refs are visible.
 | `fast-import.before-publication` | The verified pack and index are private. All named refs retain their prior values. |
 | `fast-import.objects-published` | The pack is addressable and destination locks are held. No ref from this batch has advanced. |
 
+### Recovering orphaned transport pins
+
+A `.keep` is a retention marker, distinct from a publication lock.
+Only a bounded, canonical, local fetch-pack or receive-pack note on an
+ordinary pack can become a candidate. The mtime must precede the configured
+cutoff, the OS must report a missing PID, and explicit exclusions win.
+The original anchored metadata and bytes remain in the input snapshot.
+A change during planning aborts publication or retirement. Run destructive
+maintenance with other writers stopped. The CAS uses cooperating locks and
+a final anchored comparison. Filesystems do not provide a portable atomic
+compare-and-unlink against writers ignoring those locks.
+
+1. Include the candidate's objects in selection or account for them in
+   retained local packs. Protect even unreachable transfer objects and
+   their dependencies from cruft expiry on this pass. Retained objects
+   outside the cruft expiry table remain roots, including intermediate trees
+   in independently pinned packs.
+2. Publish the pack, index, requested manifest and bitmap with the normal
+   component sync policy. Under the maintenance and manifest guards,
+   reopen the local inventory, verify its packed objects and compare the
+   final indexes. Every candidate object must occur in that final set.
+   Loose copies, alternates and packs about to be retired cannot satisfy
+   coverage. An identical output identity survives with only the pin removed.
+   Bind the manifest and bitmap to their publication-lock identities before
+   releasing those locks. Preserve an absent manifest as an expected absence.
+   A newly missing physical output index is a conflict even if the MIDX
+   permits an in-memory reconstruction.
+3. Hold the index and marker locks. Recheck the guards, pack directory,
+   replacement generations, source files, local owner death and the
+   marker's identity, mtime and full bytes. Check the objects directory from
+   the common-directory anchor as well as the pack directory below it.
+   Coverage records one surviving pack per object and deduplicates those
+   witnesses per source, avoiding repeated scans of unrelated permanent pins.
+   Unlink the marker and sync its directory before retiring the old index,
+   pack and sidecars.
+   If a new pin appears, leave the pack. A crash can leave redundant copies
+   or the interrupted writer's locks. Remove only confirmed stale locks
+   before retrying.
+4. GC separately rechecks anchored regular temporary files against the
+   prune cutoff and their original metadata. An unsynced temporary unlink
+   may reappear without affecting object lookup.
+
+| Failpoint | Observable boundary |
+| --- | --- |
+| `maintenance.before-stale-keep-unlink` | Replacements and optional indexes are published and verified. Both source locks are held before the final CAS. |
+| `maintenance.after-stale-keep-unlink` | The marker is gone. Its directory sync and the source index unlink are still pending. |
+| `maintenance.before-temp-unlink` | A stale temporary has been observed. Its generation and the GC guards must still match. |
+
 ## Split commit-graphs, MIDX bitmaps and lost-found (PWR-498)
 
 A split commit-graph write publishes each new layer file under

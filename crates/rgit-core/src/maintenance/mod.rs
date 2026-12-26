@@ -119,6 +119,16 @@ impl<'a> Storage<'a> {
         })
     }
 
+    /// Both the held objects directory and the pack directory must still
+    /// be reachable from the common-directory anchor.
+    fn confirm_pack_dir(&self, pack: &Anchor) -> Result<(), Error> {
+        let objects = self.common.sub(b"objects")?;
+        if objects.id()? != self.objects.id()? || objects.sub(b"pack")?.id()? != pack.id()? {
+            return Err(changed("pack directory"));
+        }
+        Ok(())
+    }
+
     fn mutation_policy(&self) -> Result<(), Error> {
         self.pack_policy(false)
     }

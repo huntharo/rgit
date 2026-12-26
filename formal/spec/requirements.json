@@ -837,6 +837,78 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/submodule_zip_bundle.rs::bundle_quarantine_failure_leaves_the_receiver_readable_and_retryable"
     },
+    "REQ-OBJ-930": {
+      "statement": "Releasing a pin requires a local transport marker, a dead process, strict expiry, publication and equality of the locked generation including identity, mtime and bytes.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Repack.release_requires_cas"
+    },
+    "REQ-OBJ-931": {
+      "statement": "At every recovery cut each source object remains indexed in the original pack or has a surviving indexed copy in the published inventory after unpinning.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.Repack.recovery_lossless"
+    },
+    "REQ-OBJ-932": {
+      "statement": "Only exact canonical local fetch-pack and receive-pack markers with a positive bounded PID authorize a liveness probe.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pack_keep.rs::only_canonical_local_transport_notes_have_owners"
+    },
+    "REQ-OBJ-933": {
+      "statement": "GC recovers duplicate and unique orphan transfers together while preserving user pins, existing cruft and all object identities.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance/stale_keeps.rs::gc_recovers_duplicate_and_unique_stale_keeps_together"
+    },
+    "REQ-OBJ-934": {
+      "statement": "SHA-1 and SHA-256 stale-pin crash boundaries retain every local object and pass strict full C Git fsck.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance/stale_keeps.rs::stale_keep_crash_cuts_preserve_all_objects"
+    },
+    "REQ-OBJ-935": {
+      "statement": "Retirement refuses a swapped pin, lost guard or changed replacement and spares a replaced temporary file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance/stale_keeps.rs::stale_keep_cas_refuses_swapped_inputs_and_replacements"
+    },
+    "REQ-OBJ-936": {
+      "statement": "A failed pack directory operation at any stale-pin retirement boundary preserves object identity and permits recovery.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/simulation.rs::stale_keep_journal_cuts_preserve_every_object_and_order"
+    },
+    "REQ-OBJ-937": {
+      "statement": "Liveness, host, age and explicit exclusions preserve protected transfer pins.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance/stale_keeps.rs::preserve_live_foreign_fresh_malformed_and_explicit_pins"
+    },
+    "REQ-OBJ-938": {
+      "statement": "Cruft expiry preserves descendants of stale transfer objects even when the dependency path crosses an independently retained pack.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/simulation.rs::cruft_pins_preserve_transitive_dependencies"
+    },
+    "REQ-OBJ-939": {
+      "statement": "Stale pin retirement scales with selected objects and their replacement packs, without a cross product with unrelated retained packs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/maintenance/simulation.rs::stale_pin_retirement_has_no_cross_product"
+    },
+    "REQ-OBJ-947": {
+      "statement": "Retirement refuses a replaced publication, newly missing physical output index, or a detached objects-directory ancestor before removing a stale pin.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance/stale_keeps.rs::stale_keep_refuses_replaced_publication_before_verification"
+    },
+    "REQ-OBJ-948": {
+      "statement": "When repack publishes no manifest, retirement refuses a new manifest inserted after the inventory snapshot.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance/stale_keeps.rs::stale_keep_refuses_new_manifest_during_retirement"
+    },
     "REQ-OBJ-885": {
       "statement": "At every repack cut each initially available local object remains available, assuming durable installation and correct encoding of selected objects.",
       "tier": "lean_spec",

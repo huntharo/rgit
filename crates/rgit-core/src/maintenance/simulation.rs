@@ -654,3 +654,283 @@ fn every_power_cut_and_directory_failure_during_retirement_recovers() -> Result 
     }
     Ok(())
 }
+
+/// Exercise both durability choices at every pack-directory journal cut.
+/// Keep the captured marker time when restoring a not-yet-synced unlink.
+#[cfg(unix)]
+#[test]
+fn stale_keep_journal_cuts_preserve_every_object_and_order() -> Result {
+    use std::time::UNIX_EPOCH;
+    for sha256 in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let start = temp.path().join("start");
+        fs::create_dir(&start)?;
+        let mut model = Model::new(&start, sha256)?;
+        let mut rng = Rng(123);
+        model.commits(&mut rng, 3, false)?;
+        let idx = model.packs(".idx")?.pop_first().ok_or("initial pack")?;
+        let stem = idx.strip_suffix(".idx").ok_or("name")?;
+        model.commits(&mut rng, 2, true)?;
+        let before = model.ids()?;
+        let reachable = model.reachable()?;
+        let note = format!(
+            "fetch-pack {} on {}\n",
+            i32::MAX,
+            rustix::system::uname().nodename().to_str()?
+        );
+        let keep = format!("pack/{stem}.keep");
+        let old_index = format!("pack/{idx}");
+        let data = format!("pack/{stem}.pack");
+        let install = |root: &Path| -> Result {
+            let path = root.join("objects").join(&keep);
+            fs::write(&path, &note)?;
+            fs::File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(UNIX_EPOCH)?;
+            Ok(())
+        };
+        let run = |root: &Path| -> Result<Vec<DirOp>> {
+            copy_dir(&start, root)?;
+            install(root)?;
+            journal::take();
+            Command::Gc.run(root)?;
+            Ok(journal::take())
+        };
+        let done = temp.path().join("done");
+        let events = run(&done)?;
+        check_order(&events);
+        let position = |name: &str| {
+            events
+                .iter()
+                .position(|op| op == &DirOp::Unlink(name.as_bytes().to_vec()))
+                .ok_or("missing unlink")
+        };
+        let marker = position(&keep)?;
+        let index = position(&old_index)?;
+        let pack = position(&data)?;
+        assert!(marker < index && index < pack);
+        for at in [marker, index] {
+            assert_eq!(events[at + 1], DirOp::Sync(b"pack".to_vec()));
+        }
+        model.root = done;
+        model.check(&before, &reachable)?;
+        for at in marker..events.len() {
+            let cut = temp.path().join(format!("cut-{at}"));
+            FAIL_AT.set(Some(at));
+            let result = run(&cut);
+            FAIL_AT.set(None);
+            assert!(
+                matches!(
+                    result.as_deref().map_err(|e| e.downcast_ref::<Error>()),
+                    Err(Some(Error::Injected(_)))
+                ),
+                "{result:?}"
+            );
+            let seen = journal::take();
+            assert_eq!(seen, events[..=at]);
+            model.root = cut.clone();
+            model.check(&before, &reachable)?;
+            // A failed marker sync may resurrect the marker. The original
+            // index and pack must still be intact in either outcome.
+            if at < index {
+                assert!(cut.join("objects").join(&old_index).exists());
+                assert!(cut.join("objects").join(&data).exists());
+                install(&cut)?;
+                model.check(&before, &reachable)?;
+            }
+            Command::Gc.run(&cut)?;
+            assert!(!cut.join("objects").join(&keep).exists());
+            model.check(&before, &reachable)?;
+            model.check_clean()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn stale_pin(root: &Path, index: &str) -> Result {
+    let host = rustix::system::uname();
+    let note = format!("fetch-pack {} on {}\n", i32::MAX, host.nodename().to_str()?);
+    let path = root.join("objects/pack").join(index).with_extension("keep");
+    fs::write(&path, note)?;
+    fs::File::options()
+        .write(true)
+        .open(path)?
+        .set_modified(std::time::UNIX_EPOCH)?;
+    Ok(())
+}
+
+/// Vary stale and permanent pack counts independently. Each stale pack's
+/// two blobs have exactly one survivor, the new output. Adding unrelated
+/// permanent pins should therefore cost the same at either stale count.
+#[cfg(unix)]
+#[test]
+fn stale_pin_retirement_has_no_cross_product() -> Result {
+    let probe = |stale: usize, permanent: usize, objects: usize| -> Result<(usize, usize)> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let model = Model::new(root, false)?;
+        let mut stream = String::new();
+        for i in 0..stale + permanent {
+            for object in 0..objects {
+                stream += &format!("blob\ndata 8\np{i:03}b{object:03}\n");
+            }
+            stream += "checkpoint\n";
+        }
+        git(
+            root,
+            &["-c", "fastimport.unpackLimit=1", "fast-import", "--quiet"],
+            &stream,
+        )?;
+        let indices = model.packs(".idx")?;
+        assert_eq!(indices.len(), stale + permanent);
+        for (i, name) in indices.iter().enumerate() {
+            if i < stale {
+                stale_pin(root, name)?;
+            } else {
+                fs::write(
+                    root.join("objects/pack").join(name).with_extension("keep"),
+                    b"pin",
+                )?;
+            }
+        }
+        let repo = Repository::discover(root)?;
+        crate::store::reset_hotpath_counters();
+        let (run, counts) = crate::fsx::measure_io(|| {
+            repo.repack(RepackOptions {
+                all: true,
+                delete: true,
+                ..Default::default()
+            })
+        });
+        run?;
+        assert_eq!(model.packs(".keep")?.len(), permanent);
+        assert_eq!(model.packs(".idx")?.len(), permanent + 1);
+        Ok((
+            counts.lstats,
+            crate::store::hotpath_counters().pack_record_reads,
+        ))
+    };
+    let (n, reads) = probe(4, 4, 2)?;
+    let twice = probe(8, 8, 2)?.0;
+    let four = probe(16, 16, 2)?.0;
+    let extra_low = probe(4, 16, 2)?.0.saturating_sub(n);
+    let extra_high = four.saturating_sub(probe(16, 4, 2)?.0);
+    for scale in [2, 4] {
+        let separate = probe(4, 4, 2 * scale)?;
+        let combined = probe(4 * scale, 4 * scale, 2 * scale)?;
+        eprintln!(
+            "objects {scale}x, reads {reads}/{} / combined {}",
+            separate.1, combined.1
+        );
+        assert!(separate.0 <= n + 32);
+        assert!(separate.1 <= reads * scale && combined.1 <= reads * scale * scale);
+    }
+    let trace = format!("lstats {n}/{twice}/{four}, extra permanent pins {extra_low}/{extra_high}");
+    eprintln!("{trace}");
+    assert!(extra_high <= extra_low * 2 && four <= 5 * n, "{trace}");
+    Ok(())
+}
+
+/// Model a tree chain outside all refs. A surviving tree protects every
+/// descendant, even when an intermediate node occurs in a different pin.
+#[cfg(unix)]
+fn replay_cruft_pins(seed: u64) -> Result {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let model = Model::new(root, seed & 1 != 0)?;
+    let mut rng = Rng(seed);
+    let blob = git(root, &["hash-object", "-w", "--stdin"], "payload")?;
+    let child = git(
+        root,
+        &["mktree"],
+        &format!("100644 blob {}\tfile\n", blob.trim()),
+    )?;
+    let mut trees = vec![child.clone()];
+    let depth = if seed < 4 { 1 } else { 1 + rng.below(5) };
+    for _ in 0..depth {
+        let leaf = trees.last().ok_or("tree")?;
+        let mut entries = format!("040000 tree {}\tsub\n", leaf.trim());
+        for entry in 0..if seed < 4 { 0 } else { rng.below(4) } {
+            entries += &format!("100644 blob {}\tfile{entry}\n", blob.trim());
+        }
+        trees.push(git(root, &["mktree"], &entries)?);
+    }
+    let parent = trees.last().ok_or("parent")?;
+    let extra = git(root, &["hash-object", "-w", "--stdin"], "extra")?;
+    let args = ["pack-objects", "-q", "objects/pack/pack"];
+    let pack = git(root, &args, parent)?;
+    let idx = format!("pack-{}.idx", pack.trim());
+    stale_pin(root, &idx)?;
+    let other = if seed < 4 {
+        if rng.flip() { parent } else { &child }
+    } else {
+        &trees[rng.below(trees.len())]
+    };
+    let retained = git(root, &args, &format!("{other}{extra}"))?;
+    let pin = root.join(format!("objects/pack/pack-{}.keep", retained.trim()));
+    fs::write(&pin, b"admin")?;
+    // Age every expiry candidate explicitly. A subsecond boundary during
+    // fixture generation must never decide whether a guard is exercised.
+    for id in model.loose()? {
+        let path = root.join("objects").join(&id[..2]).join(&id[2..]);
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(std::time::UNIX_EPOCH)?;
+    }
+    for name in model.packs(".pack")? {
+        let path = root.join("objects/pack").join(name);
+        // Git installs packs read-only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        }
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(std::time::UNIX_EPOCH)?;
+    }
+    let before = model.ids()?;
+    assert_eq!(before.len(), trees.len() + 2);
+    let repo = Repository::discover(root)?;
+    if rng.flip() {
+        repo.gc_with_options(super::GcOptions {
+            cruft: Some(true),
+            prune: super::Prune::Date(b"now"),
+            ..Default::default()
+        })?;
+    } else {
+        repo.repack_cruft(
+            RepackOptions {
+                delete: true,
+                ..Default::default()
+            },
+            Some("now"),
+        )?;
+    }
+    assert_eq!(fs::read(pin)?, b"admin");
+    assert!(
+        !root
+            .join("objects/pack")
+            .join(idx)
+            .with_extension("keep")
+            .exists()
+    );
+    model
+        .check(&before, &Ids::new())
+        .map_err(|e| format!("seed {seed}, pinned {}: {e}", other.trim()).into())
+}
+
+#[cfg(unix)]
+#[test]
+fn cruft_pins_preserve_transitive_dependencies() -> Result {
+    for seed in seeds(4)? {
+        replay_cruft_pins(seed)?;
+    }
+    Ok(())
+}

@@ -517,6 +517,11 @@ fn native_apfs_live_and_final_unmap_maintenance() -> Result {
         for hash in ["sha1", "sha256"] {
             let temp = fixture(hash, "files")?.ok_or("files refs")?;
             let root = temp.path();
+            ok(root, &["repack", "-ad"])?;
+            let source = paths(root, "idx")?.pop().ok_or("missing original pack")?;
+            stale_keeps::pin(&source, "fetch-pack")?;
+            let abandoned = root.join(".git/objects/pack/tmp_pack_abC123");
+            stale_keeps::old(&abandoned, b"temporary")?;
             fs::write(root.join("mapped"), vec![b'A'; 8192])?;
             fs::File::options()
                 .write(true)
@@ -542,6 +547,9 @@ fn native_apfs_live_and_final_unmap_maintenance() -> Result {
             }
             assert_eq!(fs::read(root.join("mapped"))?, vec![b'@'; 8192]);
             assert!(!root.join("scratch").exists());
+            assert!(!source.with_extension("keep").exists());
+            assert!(!source.exists() && !source.with_extension("pack").exists());
+            assert!(!abandoned.exists());
             assert_eq!(
                 git(root, &["show", "HEAD:mapped"])?.stdout,
                 vec![b'A'; 8192]
@@ -1438,3 +1446,6 @@ fn wide_tree_bitmap_and_quarantined_fetch_preserve_closure() -> Result {
     support::same(root, &args)?;
     Ok(())
 }
+
+#[cfg(any(unix, windows))]
+mod stale_keeps;
