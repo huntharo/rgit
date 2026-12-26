@@ -351,11 +351,11 @@ pub struct Grep {
     heading: bool,
     #[arg(long = "break")]
     file_break: bool,
-    #[arg(long, group = "grep_source")]
+    #[arg(long)]
     cached: bool,
-    #[arg(long, group = "grep_source")]
+    #[arg(long)]
     untracked: bool,
-    #[arg(long, group = "grep_source")]
+    #[arg(long)]
     no_index: bool,
     #[arg(short = 'e', long = "regexp", allow_hyphen_values = true)]
     patterns: Vec<OsString>,
@@ -1434,21 +1434,33 @@ fn cat_file(
 fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Write) -> Result<u8> {
     use rgit_core::grep::{Matches, Query, Source};
 
+    if u8::from(args.cached) + u8::from(args.untracked) + u8::from(args.no_index) > 1 {
+        return Err(
+            "options '--cached', '--untracked' and '--no-index' cannot be used together".into(),
+        );
+    }
     let repo = if args.no_index {
         None
     } else {
         Some(Repository::discover_scripting(directory)?)
     };
     let mut patterns = bytes(&args.patterns)?;
-    let operands = if patterns.is_empty() {
-        let (pattern, operands) = args
-            .operands
-            .split_first()
-            .ok_or("grep requires a pattern")?;
-        patterns.push(os_bytes(pattern)?.to_vec());
-        operands
+    let (operands, trailing_paths): (&[OsString], &[OsString]) = if patterns.is_empty() {
+        if let Some((pattern, operands)) = args.operands.split_first() {
+            patterns.push(os_bytes(pattern)?.to_vec());
+            (operands, &args.paths)
+        } else if let Some((pattern, rest)) = args.paths.split_first() {
+            patterns.push(os_bytes(pattern)?.to_vec());
+            if let Some(sep) = rest.iter().position(|arg| arg == "--") {
+                (&rest[..sep], &rest[sep + 1..])
+            } else {
+                (rest, &[])
+            }
+        } else {
+            return Err("grep requires a pattern".into());
+        }
     } else {
-        &args.operands
+        (&args.operands, &args.paths)
     };
     let patterns: Vec<_> = patterns
         .iter()
@@ -1470,7 +1482,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                     revisions.push(raw.to_vec());
                     continue;
                 }
-                Err(error) if !args.paths.is_empty() => return Err(error.into()),
+                Err(error) if !trailing_paths.is_empty() => return Err(error.into()),
                 Err(Error::Store(error))
                     if matches!(
                         *error,
@@ -1485,7 +1497,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
         }
         paths.push(operand.clone());
     }
-    paths.extend(args.paths.iter().cloned());
+    paths.extend(trailing_paths.iter().cloned());
     let mut paths = match &repo {
         Some(repo) if !paths.is_empty() => crate::cwd_pathspec_arguments(repo, &prefix, &paths)?,
         _ => paths
