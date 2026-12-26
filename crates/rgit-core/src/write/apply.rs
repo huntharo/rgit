@@ -399,6 +399,13 @@ impl PatchPlan {
             Some(local.workdir()?)
         };
         let interactive_index = expected.is_some() && matches!(target, ApplyTarget::Index);
+        let trust_mode = matches!(target, ApplyTarget::Index)
+            || (!cfg!(windows)
+                && local
+                    .store
+                    .config()
+                    .boolean(b"core", b"filemode")?
+                    .unwrap_or(true));
         let paths: BTreeSet<_> = patches
             .iter()
             .flat_map(|p| p.old.iter().chain(p.new.iter()))
@@ -474,7 +481,7 @@ impl PatchPlan {
         let mut bytes = 0usize;
         let mut directories = Directories::default();
         for path in &paths {
-            let leaf = match (worktree, &rules) {
+            let mut leaf = match (worktree, &rules) {
                 _ if staged.get(path).is_some_and(|leaf| leaf.mode == 0o160000) => {
                     staged.get(path).copied()
                 }
@@ -522,6 +529,16 @@ impl PatchPlan {
                 }
                 _ => staged.get(path).copied(),
             };
+            // Keep the observed mode in before_worktree for publication and
+            // recovery. Only the logical preimage inherits the index mode.
+            if !trust_mode
+                && (matches!(target, ApplyTarget::Both) || expected.is_some())
+                && let (Some(file), Some(index)) = (&mut leaf, staged.get(path))
+                && regular(file.mode)
+                && regular(index.mode)
+            {
+                file.mode = index.mode;
+            }
             if matches!(target, ApplyTarget::Both) && leaf.as_ref() != staged.get(path) {
                 return Err(changed(path));
             }
@@ -571,7 +588,12 @@ impl PatchPlan {
                 return Err(crate::patch_exchange::mismatch(to));
             }
             if let Some(old) = old
-                && patch.old_mode.is_some_and(|mode| old.mode != mode)
+                && let Some(mode) = patch.old_mode
+                && old.mode != mode
+                && (trust_mode
+                    || matches!(target, ApplyTarget::Both)
+                    || !regular(old.mode)
+                    || !regular(mode))
             {
                 return Err(changed(patch.old.as_deref().unwrap_or_default()));
             }
@@ -746,9 +768,14 @@ impl PatchPlan {
             // Like C Git, a patch that changes `.gitattributes` is itself
             // written under the rules that held before it.
             let mut projected = Tree::new();
-            for (path, leaf) in after {
+            for (path, mut leaf) in after {
                 if leaf.mode == 0o160000 {
                     continue;
+                }
+                // A Windows worktree can only report 100644 on replay.
+                // The index_tree above retains the patch's executable bit.
+                if cfg!(windows) && leaf.mode == 0o100755 {
+                    leaf.mode = 0o100644;
                 }
                 if source.get(&path) == Some(&leaf)
                     && let Some(&raw) = before_worktree.get(&path)
@@ -1309,6 +1336,10 @@ pub(super) fn field<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], Error> {
     let (bytes, rest) = rest.split_at_checked(length).ok_or_else(bad_journal)?;
     *data = rest;
     Ok(bytes)
+}
+
+fn regular(mode: u32) -> bool {
+    matches!(mode, 0o100644 | 0o100755)
 }
 
 fn changed_paths(before: &Tree, after: &Tree) -> BTreeSet<Vec<u8>> {

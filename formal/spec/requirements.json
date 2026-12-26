@@ -10606,6 +10606,18 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::an_edit_during_the_journal_leaves_none"
+    },
+    "REQ-PARITY-653": {
+      "statement": "With core.fileMode=false, apply and reverse apply agree with C Git on worktree files and staged modes when the index marks a non-executable worktree file executable, including --check, --index and --cached.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::apply_with_untrusted_executable_bits_matches_git"
+    },
+    "REQ-PARITY-654": {
+      "statement": "Interrupted apply --index recognizes the physical worktree file on recovery and publishes its executable index entry even on Windows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::an_executable_patch_recovers_before_index_publication"
     }
   }
 }

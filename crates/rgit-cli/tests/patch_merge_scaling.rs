@@ -346,6 +346,74 @@ fn worktree_apply_ignores_the_index() -> Result {
     Ok(())
 }
 
+#[test]
+fn apply_with_untrusted_executable_bits_matches_git() -> Result {
+    let base: Files = [
+        ("tool".into(), ("100755", b"before\n".to_vec())),
+        ("other".into(), file("old\n")),
+    ]
+    .into();
+    let next: Files = [
+        ("tool".into(), file("after\n")),
+        ("other".into(), ("100755", b"new\n".to_vec())),
+    ]
+    .into();
+    for options in [&[][..], &["--index"], &["--cached"]] {
+        let mut results = Vec::new();
+        for program in ["git", RGIT] {
+            let temp = forks("sha1", &[&base, &next])?;
+            let root = temp.path();
+            git(root, &["config", "core.fileMode", "false"])?;
+            // A plain worktree file with an executable entry in the index,
+            // even on a filesystem that can store the executable bit.
+            fs::remove_file(root.join("tool"))?;
+            fs::write(root.join("tool"), "before\n")?;
+            git(root, &["update-index", "--refresh"])?;
+            let patch = git(root, &["diff", "b0", "b1"])?.stdout;
+            let mut seen = Vec::new();
+            for flags in [&["--check"][..], &[], &["-R", "--check"], &["-R"]] {
+                let args = [&["apply"][..], options, flags].concat();
+                let out = run(program, root, &args, &patch)?;
+                assert!(out.status.success(), "{program} {args:?} {out:?}");
+                seen.push((listing(root)?, git(root, &["ls-files", "-s"])?.stdout));
+            }
+            no_leftovers(root)?;
+            results.push(seen);
+        }
+        assert_eq!(results[0], results[1], "{options:?}");
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn an_executable_patch_recovers_before_index_publication() -> Result {
+    let base: Files = [("tool".into(), file("before\n"))].into();
+    let next: Files = [("tool".into(), ("100755", b"after\n".to_vec()))].into();
+    let temp = forks("sha1", &[&base, &next])?;
+    let root = temp.path();
+    git(root, &["config", "core.fileMode", "false"])?;
+    let patch = git(root, &["diff", "b0", "b1"])?.stdout;
+    fs::write(root.join(".git/patch"), patch)?;
+    let index = fs::read(root.join(".git/index"))?;
+    let stopped = Command::new(RGIT)
+        .current_dir(root)
+        .env("RGIT_FAILPOINT", "apply.worktree-published:error")
+        .args(["apply", "--index", ".git/patch"])
+        .output()?;
+    assert_eq!(stopped.status.code(), Some(128), "{stopped:?}");
+    assert!(root.join(".git/rgit-apply").is_file());
+    assert_eq!(fs::read(root.join(".git/index"))?, index);
+    assert_eq!(fs::read(root.join("tool"))?, b"after\n");
+    let recovered = run(RGIT, root, &["apply"], b"")?;
+    assert!(recovered.status.success(), "{recovered:?}");
+    assert_eq!(
+        text(root, &["write-tree"])?,
+        text(root, &["rev-parse", "b1^{tree}"])?
+    );
+    no_leftovers(root)
+}
+
 /// Many files at once take the parallel parser, the parallel creation and the
 /// private directories. The result must be what one file at a time gives.
 #[test]
@@ -444,8 +512,16 @@ fn a_refused_bulk_patch_changes_nothing() -> Result {
         let out = run(RGIT, root, &["apply"], &patch)?;
         assert!(!out.status.success(), "{obstacle}");
         assert_eq!(listing(root)?, before, "{obstacle}");
-        // C Git refuses too, but it may have changed some files by then.
-        assert!(!run("git", root, &["apply"], &patch)?.status.success());
+        let out = run("git", root, &["apply"], &patch)?;
+        if cfg!(windows) && obstacle == "dir" {
+            // Git for Windows 2.56.1.windows.2 reports success and edits
+            // last even though the file named dir blocks all 40 creations.
+            assert!(out.status.success(), "{obstacle}: {out:?}");
+            assert_eq!(fs::read(&path)?, b"in the way\n");
+            assert_eq!(fs::read(root.join("last"))?, b"a\nB\nc\n");
+        } else {
+            assert!(!out.status.success(), "{obstacle}: {out:?}");
+        }
         no_leftovers(root)?;
     }
     Ok(())

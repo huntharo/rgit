@@ -445,6 +445,17 @@ convert a touched file (PWR-1001).
 A patch that changes `.gitattributes` writes its files under the rules that
 held before it, also as in C Git.
 
+On Windows or with `core.fileMode=false`, a regular file's worktree
+executable bit cannot block `apply` or its reverse. `--index` takes the
+preimage mode from the index and still checks the worktree contents and
+file type. Both `--index` and `--cached` record the patch's new mode.
+The recovery journal uses the physical worktree mode, always `100644` for
+regular files on Windows.
+
+If a file blocks a parent directory needed by a patch, rgit refuses the
+whole patch before writing. Git for Windows 2.56.1.windows.2 can instead
+report success and apply only the unobstructed changes.
+
 PWR-713 adds `--unidiff-zero` for hunks without surrounding context.
 A bare newline can stand for an empty context line. With `--whitespace=fix`,
 trailing whitespace differences can match after repair when `blank-at-eol`
