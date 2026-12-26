@@ -2486,7 +2486,11 @@ pub(super) fn have_closure_for_wants<D: std::borrow::Borrow<crate::store::odb::O
     // Phase 1a: Fast direct commit-parent walk from `wants` stopping at `haves`.
     // Handles fast-forward pulls, rebases, and linear pushes in O(|new_commits|)
     // without touching any unrelated `haves` (critical on 500K-ref repos).
+    // Bound Phase 1a by `haves.len().clamp(4, FAST_COMMIT_LIMIT)` so diverged
+    // histories on small-have repos hand off to Phase 1b in O(1) commits
+    // instead of scanning up to 4,096 ancestors before discovering divergence.
     const FAST_COMMIT_LIMIT: usize = 4_096;
+    let fast_limit = haves.len().clamp(4, FAST_COMMIT_LIMIT);
     let mut interesting_commits: Vec<(Oid, Oid, Vec<Oid>)> = Vec::new();
     let mut boundary_commits: BTreeSet<Oid> = BTreeSet::new();
     let mut fast_ok = !want_commits.is_empty();
@@ -2501,7 +2505,7 @@ pub(super) fn have_closure_for_wants<D: std::borrow::Borrow<crate::store::odb::O
         }
         while let Some(cid) = q.pop_front() {
             cancel.check()?;
-            if interesting_commits.len() >= FAST_COMMIT_LIMIT {
+            if interesting_commits.len() >= fast_limit {
                 fast_ok = false;
                 break;
             }
