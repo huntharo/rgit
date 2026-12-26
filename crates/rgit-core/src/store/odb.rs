@@ -6313,6 +6313,76 @@ mod tests {
         // Strictly linear O(n) growth across n / 2n / 4n:
         assert_eq!(scanned_counts[1], scanned_counts[0] * 2);
         assert_eq!(scanned_counts[2], scanned_counts[0] * 4);
+
+        // 4. Large pack (> 9 MiB, above 8 MiB WHOLE_PACK_THRESHOLD) exercises the adaptive
+        //    64 KiB / 48-byte positional header scanner with ZERO window fills & ZERO inflations!
+        {
+            let large_dir = tempfile::tempdir()?;
+            let repo = crate::write::init(large_dir.path(), &crate::write::InitOptions::default())?;
+            let sig = crate::write::Signature {
+                name: b"Media".to_vec(),
+                email: b"media@example.invalid".to_vec(),
+                seconds: 1_700_000_000,
+                offset_minutes: 0,
+            };
+            let mut rng = 0xfeed_face_cafe_beefu64;
+            let mut tree_spec = String::new();
+            for i in 0..32usize {
+                let mut data = vec![0u8; 300 * 1024];
+                for chunk in data.as_chunks_mut::<8>().0 {
+                    rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    let mut z = rng;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    z ^= z >> 31;
+                    chunk.copy_from_slice(&z.to_le_bytes());
+                }
+                let blob = repo.write_blob(&data)?;
+                tree_spec.push_str(&format!("100644 blob {blob}\tmedia_{i:02}.mp4\n"));
+            }
+            let tree = repo.mktree(tree_spec.as_bytes(), false, false)?;
+            let commit = repo.commit_tree(
+                tree,
+                &[],
+                &crate::write::CommitRequest {
+                    message: b"large media pack\n".to_vec(),
+                    author: sig.clone(),
+                    committer: sig,
+                    allow_empty: false,
+                },
+            )?;
+            repo.update_ref(&crate::write::RefUpdate {
+                name: b"refs/heads/main".to_vec(),
+                new: commit,
+                expected: crate::write::RefExpectation::MustNotExist,
+                log: None,
+            })?;
+            repo.repack(crate::maintenance::RepackOptions {
+                all: true,
+                delete: true,
+                ..Default::default()
+            })?;
+
+            let common = repo.common_anchor()?;
+            let db = ObjectDatabase::open(&common, HashKind::Sha1)?;
+            let mut read = ReadSession::new(&db);
+            let inv = read.pack_inventory_checked_trailers()?;
+            let eligible: BTreeSet<Vec<u8>> = inv.keys().cloned().collect();
+            super::super::reset_hotpath_counters();
+            reset_odb_perf_counters();
+            let report = read.inspect_pack_bloat(&eligible, &BTreeSet::new())?;
+            let hot = super::super::hotpath_counters();
+            let perf = odb_perf_counters();
+            assert_eq!(report.scanned_packs, 1);
+            assert_eq!(report.scanned_objects, 34);
+            assert!(report.eligible_pack_bytes > 9 * 1024 * 1024);
+            assert!(!report.should_promote(0));
+            assert_eq!(hot.pack_record_reads, 0);
+            assert_eq!(hot.object_reads, 0);
+            assert_eq!(hot.pack_headers, 0);
+            assert_eq!(perf.delta_applies, 0);
+            assert_eq!(perf.pack_window_fills, 0);
+        }
         Ok(())
     }
 }

@@ -1033,11 +1033,21 @@ impl<'a> Inputs<'a> {
             && eligible_packs.iter().all(|name| {
                 idx_pack_hash(name, storage.hash).is_some_and(|oid| planned_packs.contains(&oid))
             });
+        let loose_bytes: u64 = self.loose.values().map(|m| m.len).sum();
+        let eligible_bytes: u64 = eligible_packs
+            .iter()
+            .filter_map(|name| self.pack_files.get(&sibling(name, b".pack")).map(|m| m.len))
+            .sum();
+        let small_loose_tail = self.loose.len().saturating_mul(10) <= selected.len()
+            && loose_bytes.saturating_mul(10) <= eligible_bytes
+            && (planner_policy.auto_bloat_min_bytes == 0
+                || loose_bytes < planner_policy.auto_bloat_min_bytes);
         let inherited_planned = !staged.is_empty()
             && !used_hierarchical_planner
+            && planner_policy.mode != RepackPlannerMode::Legacy
             && all_eligible_planned
             && !planned_packs.is_empty()
-            && self.loose.len().saturating_mul(10) <= selected.len();
+            && small_loose_tail;
         if used_hierarchical_planner || inherited_planned {
             let live_hashes: BTreeSet<Oid> = final_packs
                 .keys()
@@ -1471,11 +1481,21 @@ impl<'a> Inputs<'a> {
             && eligible_packs.iter().all(|name| {
                 idx_pack_hash(name, storage.hash).is_some_and(|oid| planned_packs.contains(&oid))
             });
+        let loose_bytes: u64 = self.loose.values().map(|m| m.len).sum();
+        let eligible_bytes: u64 = eligible_packs
+            .iter()
+            .filter_map(|name| self.pack_files.get(&sibling(name, b".pack")).map(|m| m.len))
+            .sum();
+        let small_loose_tail = self.loose.len().saturating_mul(10) <= reachable_selected.len()
+            && loose_bytes.saturating_mul(10) <= eligible_bytes
+            && (planner_policy.auto_bloat_min_bytes == 0
+                || loose_bytes < planner_policy.auto_bloat_min_bytes);
         let inherited_planned = !staged_main.is_empty()
             && !used_hierarchical_planner
+            && planner_policy.mode != RepackPlannerMode::Legacy
             && all_eligible_planned
             && !planned_packs.is_empty()
-            && self.loose.len().saturating_mul(10) <= reachable_selected.len();
+            && small_loose_tail;
         if used_hierarchical_planner || inherited_planned {
             let live_hashes: BTreeSet<Oid> = final_packs
                 .keys()
@@ -1511,6 +1531,14 @@ impl<'a> Inputs<'a> {
         self.packs
             .iter()
             .filter(|(name, _)| !self.pack_files.contains_key(&sibling(name, b".mtimes")))
+            .flat_map(|(_, rows)| rows.keys().copied())
+            .collect()
+    }
+
+    pub(super) fn kept_pack_ids(&self) -> BTreeSet<Oid> {
+        self.packs
+            .iter()
+            .filter(|(name, _)| self.pack_files.contains_key(&sibling(name, b".keep")))
             .flat_map(|(_, rows)| rows.keys().copied())
             .collect()
     }

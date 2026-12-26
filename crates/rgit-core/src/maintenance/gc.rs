@@ -177,10 +177,13 @@ pub(super) fn gc(
     failpoint("maintenance.gc-before-repack")?;
     guard.confirm_ownership()?;
     if use_cruft {
+        let kept_ids = input.kept_pack_ids();
         let mut reachable_selected: BTreeSet<_> = reachable
             .links
             .keys()
-            .filter(|id| input.is_packed(id) || input.loose.contains_key(id))
+            .filter(|id| {
+                (input.is_packed(id) || input.loose.contains_key(id)) && !kept_ids.contains(id)
+            })
             .copied()
             .collect();
         let keep = if options.keep_largest_pack {
@@ -230,6 +233,10 @@ pub(super) fn gc(
         // Preserve reachability if a concurrent writer names an expired object
         // after the snapshot. Every removed loose name has a durable packed copy.
         selected.extend(expired.iter().copied());
+        let kept_ids = input.kept_pack_ids();
+        if !kept_ids.is_empty() {
+            selected.retain(|id| !kept_ids.contains(id));
+        }
         let keep = if options.keep_largest_pack {
             input.largest_pack().map(|(name, rows)| {
                 selected.retain(|id| !rows.contains_key(id));
