@@ -833,4 +833,68 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn scaling_packed_refs_parse_and_lookup_linear_across_n_2n_4n() -> Result<(), Error> {
+        for kind in [HashKind::Sha1, HashKind::Sha256] {
+            let oid = "a".repeat(kind.byte_len() * 2);
+            let mut visited_bytes = Vec::new();
+            let mut raw_lens = Vec::new();
+            let mut subset_bytes = Vec::new();
+
+            for n in [8_000usize, 16_000, 32_000] {
+                let mut raw = b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
+                for i in 0..n {
+                    writeln!(raw, "{oid} refs/tags/v{i:06}")?;
+                }
+                let raw_len = raw.len();
+                raw_lens.push(raw_len);
+
+                // 1. Full parse scales strictly O(n) in visited bytes and O(n) in row capacity.
+                VISITED.set(0);
+                let parsed = PackedRefs::parse(raw.clone(), kind)?;
+                visited_bytes.push(VISITED.get());
+                let Store::All { rows, .. } = &parsed.store else {
+                    return Err(Error::Malformed("expected full store"));
+                };
+                assert_eq!(rows.len(), n);
+                assert!(
+                    rows.capacity() <= n * 2,
+                    "{kind:?} n={n}: excessive row capacity {}",
+                    rows.capacity()
+                );
+
+                // 2. Disk-backed binary-search `open` + `subset` reads O(1) bounded bytes
+                //    for a fixed 10-ref prefix as total packed-refs grows 1x -> 2x -> 4x.
+                let opened = stored(&raw, kind)?;
+                let mid = format!("refs/tags/v{:06}", n / 2);
+                assert!(opened.get(mid.as_bytes())?.is_some());
+                let prefixes = [b"refs/tags/v00010".to_vec()];
+                let sub = opened
+                    .subset(&prefixes)?
+                    .ok_or(Error::Malformed("expected subset"))?;
+                let Store::All { bytes, rows } = &sub.store else {
+                    return Err(Error::Malformed("expected subset store"));
+                };
+                assert_eq!(rows.len(), 10);
+                subset_bytes.push(bytes.len());
+            }
+
+            // Full parse visits exact file bytes once (no O(n^2) rescanning).
+            assert_eq!(
+                visited_bytes, raw_lens,
+                "{kind:?}: visit must scan bytes exactly once"
+            );
+            assert!(
+                visited_bytes[2] * 10 <= visited_bytes[0] * 42,
+                "{kind:?}: superlinear packed-refs parse work: {visited_bytes:?}"
+            );
+            // Subset read bytes stay O(1) as file grows 4x.
+            assert!(
+                subset_bytes[2] <= subset_bytes[0] * 2 + 1024,
+                "{kind:?}: subset read grew with total file size: {subset_bytes:?}"
+            );
+        }
+        Ok(())
+    }
 }
