@@ -57,6 +57,7 @@ pub(crate) struct PackWriter<W> {
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static DELTA_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static REUSED_STREAM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Base {
@@ -274,6 +275,8 @@ impl<W: Write> PackWriter<W> {
         record_len: u64,
         stream_record: impl FnOnce(&mut dyn Write) -> Result<(), crate::store::Error>,
     ) -> Result<(u64, u32, u8), Error> {
+        #[cfg(test)]
+        REUSED_STREAM_CALLS.set(REUSED_STREAM_CALLS.get() + 1);
         let start = self.offset;
         let crc = self.emit_stream_parts(&[], record_len, stream_record)?;
         Ok((start, crc, 0))
