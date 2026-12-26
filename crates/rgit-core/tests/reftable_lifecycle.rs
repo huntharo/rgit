@@ -403,13 +403,26 @@ fn crash_before_and_after_list_rename_recovers_acknowledged_state() -> TestResul
     Ok(())
 }
 
-#[cfg(all(feature = "failpoints", debug_assertions, unix))]
+#[cfg(all(feature = "failpoints", debug_assertions, any(unix, windows)))]
 #[test]
 fn superseded_child() -> TestResult {
     if let Some(root) = std::env::var_os("RGIT_REFTABLE_SUPERSEDED_DIR") {
         let stack = Stack::open(Path::new(&root), Hash::Sha1)?;
-        let update = stack.update(&[change(SHARED, Some(direct(1)), direct(2))], &[])?;
-        println!("RESULT ok {update}");
+        match stack.update(&[change(SHARED, Some(direct(1)), direct(2))], &[]) {
+            Ok(update) => println!("RESULT ok {update}"),
+            Err(Error::Filesystem(rgit_core::Error::Other(error))) => {
+                let uncertain = error
+                    .downcast_ref::<rgit_core::write::RenameOutcomeUncertainError>()
+                    .ok_or_else(|| format!("unexpected error: {error}"))?;
+                assert!(uncertain.target().ends_with("reftable/tables.list"));
+                assert_eq!(
+                    uncertain.observed_content(),
+                    Some(fs::read(Path::new(&root).join("reftable/tables.list"))?.as_slice())
+                );
+                println!("RESULT uncertain");
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(())
 }
@@ -419,11 +432,35 @@ fn superseded_child() -> TestResult {
 /// flake. A writer renames `tables.list.lock` over `tables.list` (releasing
 /// the list lock) and pauses before it observes the target; a second writer
 /// takes the free lock, appends (and compacts) over it, and publishes. The
-/// first writer then must acknowledge its update rather than report
-/// `LockPublishedUnreachableError`, and both acknowledgments are retained.
-#[cfg(all(feature = "failpoints", debug_assertions, unix))]
+/// first writer must acknowledge its update. Replacing the list with its
+/// preimage at the same cut must instead preserve the uncertain outcome.
+#[cfg(all(feature = "failpoints", debug_assertions, any(unix, windows)))]
 #[test]
 fn writer_superseded_between_list_rename_and_observation_is_acknowledged() -> TestResult {
+    replace_paused_writer_list(Replacement::Compact)
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions, any(unix, windows)))]
+#[test]
+fn writer_replaced_by_stale_list_reports_uncertain_outcome() -> TestResult {
+    replace_paused_writer_list(Replacement::Stale)
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions, any(unix, windows)))]
+#[test]
+fn writer_retained_in_successor_list_is_acknowledged() -> TestResult {
+    replace_paused_writer_list(Replacement::Append)
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions, any(unix, windows)))]
+enum Replacement {
+    Compact,
+    Append,
+    Stale,
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions, any(unix, windows)))]
+fn replace_paused_writer_list(replacement: Replacement) -> TestResult {
     use std::process::{Command, Stdio};
 
     let root = tempfile::tempdir()?;
@@ -431,6 +468,9 @@ fn writer_superseded_between_list_rename_and_observation_is_acknowledged() -> Te
     fixture(root.path())?;
     let stack = Stack::open(root.path(), Hash::Sha1)?;
     stack.update(&[change(SHARED, None, direct(1))], &[])?;
+    let dir = root.path().join("reftable");
+    let list = dir.join("tables.list");
+    let original = fs::read(&list)?;
     let ready = control.path().join("ready");
     let release = control.path().join("release");
     let mut child = Command::new(std::env::current_exe()?)
@@ -460,29 +500,59 @@ fn writer_superseded_between_list_rename_and_observation_is_acknowledged() -> Te
         std::thread::sleep(Duration::from_millis(5));
     }
     // The child's list is published and its lock released.
-    let dir = root.path().join("reftable");
     assert!(!dir.join("tables.list.lock").exists());
     assert_eq!(
         value(stack.snapshot()?.as_ref(), SHARED),
         Some((2, &direct(2)))
     );
-    // The successor supersedes the child's target before it is observed.
-    let successor = stack.update(
-        &[
-            change(SHARED, Some(direct(2)), direct(3)),
-            change(b"refs/heads/successor", None, direct(4)),
-        ],
-        &[],
-    )?;
-    assert_eq!(successor, 3);
+    let published = fs::read(&list)?;
+    let stale = matches!(replacement, Replacement::Stale);
+    if stale {
+        let lock = dir.join("tables.list.lock");
+        fs::write(&lock, &original)?;
+        fs::rename(&lock, &list)?;
+    } else {
+        // A foreign input lock forces append without geometric compaction.
+        let table = std::str::from_utf8(&published)?.trim_end();
+        let input_lock = dir.join(format!("{table}.lock"));
+        if matches!(replacement, Replacement::Append) {
+            fs::write(&input_lock, b"foreign")?;
+        }
+        let successor = stack.update(
+            &[
+                change(SHARED, Some(direct(2)), direct(3)),
+                change(b"refs/heads/successor", None, direct(4)),
+            ],
+            &[],
+        )?;
+        assert_eq!(successor, 3);
+        let replaced = fs::read(&list)?;
+        assert_ne!(published, replaced);
+        if matches!(replacement, Replacement::Append) {
+            assert!(replaced.starts_with(&published));
+            assert_eq!(fs::read(&input_lock)?, b"foreign");
+            fs::remove_file(input_lock)?;
+        } else {
+            assert_eq!(replaced.iter().filter(|&&b| b == b'\n').count(), 1);
+        }
+    }
     fs::write(&release, b"")?;
     let output = child.wait_with_output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let expected = if stale {
+        "RESULT uncertain"
+    } else {
+        "RESULT ok 2"
+    };
     assert!(
-        output.status.success() && stdout.contains("RESULT ok 2"),
-        "superseded writer was not acknowledged: {stdout}{}",
+        output.status.success() && stdout.contains(expected),
+        "expected {expected}: {stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    if stale {
+        assert_eq!(fs::read(&list)?, original);
+        return Ok(());
+    }
     stack.compact()?;
     let table = stack.snapshot()?.ok_or("missing stack")?;
     assert_eq!(value(Some(&table), SHARED), Some((3, &direct(3))));

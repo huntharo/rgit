@@ -486,7 +486,7 @@ impl Dir {
         }
     }
 
-    pub(crate) fn open_read(&self, rel: &[u8]) -> Result<(File, Meta), Error> {
+    pub(crate) fn open_observation(&self, rel: &[u8]) -> Result<(File, Meta), Error> {
         let parent = self.parent(rel)?;
         let fd = open_leaf(
             parent.fd(),
@@ -496,10 +496,15 @@ impl Dir {
         )
         .map_err(io)?;
         let meta = meta_of(&rustix::fs::fstat(&fd).map_err(io)?);
+        Ok((File::from(fd), meta))
+    }
+
+    pub(crate) fn open_read(&self, rel: &[u8]) -> Result<(File, Meta), Error> {
+        let (file, meta) = self.open_observation(rel)?;
         if !matches!(meta.kind, Kind::File { .. }) {
             return Err(Error::UnsupportedCapability("not a regular file"));
         }
-        Ok((File::from(fd), meta))
+        Ok((file, meta))
     }
 
     pub(crate) fn open_regular(&self, rel: &[u8]) -> Result<OpenRegular, Error> {
@@ -1255,6 +1260,9 @@ mod tests {
         let (_, meta) = dir.open_read(b"file")?;
         assert_eq!(meta.len, 4);
         assert!(dir.open_read(b"link").is_err());
+        let (_, fifo) = dir.open_observation(b"fifo")?;
+        assert_eq!(fifo.kind, Kind::Other);
+        assert_eq!(dir.lstat(b"fifo")?.map(|meta| meta.id), Some(fifo.id));
         assert!(matches!(
             dir.open_read(b"fifo"),
             Err(Error::UnsupportedCapability(_))

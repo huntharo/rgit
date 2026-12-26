@@ -1717,6 +1717,17 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/lifecycle_write_gates.rs::native_apfs_live_and_final_unmap_reftable_add_commit"
     },
+    "REQ-REFTABLE-012": {
+      "statement": "When tables.list is replaced between rename and observation, a retained table or a strictly covering compaction preserving or superseding the update is acknowledged. A stale preimage leaves publication uncertain.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/reftable_lifecycle.rs::replace_paused_writer_list",
+      "test_callers": [
+        "writer_replaced_by_stale_list_reports_uncertain_outcome",
+        "writer_retained_in_successor_list_is_acknowledged",
+        "writer_superseded_between_list_rename_and_observation_is_acknowledged"
+      ]
+    },
     "REQ-WRITE-001": {
       "statement": "At any reachable phase, crash recovery preserves durable named objects, whole-file old-or-new observation and lock identity.",
       "tier": "lean_spec",

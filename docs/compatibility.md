@@ -2921,6 +2921,20 @@ the affected refs before retrying. Remove stale locks only after confirming
 that the writer has exited. The failpoints `reftable.table-written`,
 `reftable.after-common` and `reftable.after-local` cover these boundaries.
 
+### Concurrent reftable publication (PWR-504)
+
+On Unix and Windows, a second writer can replace `tables.list` between
+the first writer's rename and its observation of the target. The first
+writer acknowledges its update only if the original directory is still
+reachable and the observed list is complete and valid. The stack must
+contain the named table with its staged contents, or a compacted table
+whose update range strictly contains the staged range. Compaction must
+retain each staged ref or show a newer update of that ref, and retain the
+staged log records. A later index alone cannot establish publication.
+Missing or unreadable evidence, including a list larger than the 64 KiB
+observation limit or a table pruned before validation, leaves the outcome
+uncertain. No writer rolls back the replacement.
+
 ### Migration
 
 `refs migrate --ref-format=files|reftable [--dry-run]` copies live refs,

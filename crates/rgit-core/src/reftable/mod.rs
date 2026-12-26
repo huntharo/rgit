@@ -6,6 +6,7 @@
 
 mod file;
 mod linked;
+mod publication;
 pub(crate) mod scan;
 
 use std::collections::{BTreeMap, BTreeSet, hash_map::RandomState};
@@ -13,6 +14,7 @@ use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+use self::publication::{StagedList, stage_list};
 use crate::fsx::{Anchor, Kind, Root, file_id};
 use crate::write::{LockFile, failpoint};
 pub use rgit_kernel::reftable::{Entry, Hash, LogUpdate, Record, RefValue, Table, split_log_key};
@@ -550,21 +552,7 @@ impl Stack {
     }
 
     fn load(&self, dir: &Anchor, list: &[u8]) -> Result<Vec<Layer>, Error> {
-        let mut layers = Vec::new();
-        for name in table_names(list)? {
-            let bytes = read_table(dir, name)?;
-            let table = file::decode(&bytes)?;
-            if table.header.hash != self.hash {
-                return Err(FormatError::Hash.into());
-            }
-            layers.push(Layer {
-                name: name.to_vec(),
-                size: bytes.len() as u64,
-                table,
-            });
-        }
-        validate_stack(layers.iter().map(|layer| layer.table.header))?;
-        Ok(layers)
+        load_layers(dir, list, self.hash)
     }
 
     fn prepare(
@@ -756,6 +744,24 @@ fn table_names(list: &[u8]) -> Result<Vec<&[u8]>, Error> {
     Ok(names)
 }
 
+fn load_layers(dir: &Anchor, list: &[u8], hash: Hash) -> Result<Vec<Layer>, Error> {
+    let mut layers = Vec::new();
+    for name in table_names(list)? {
+        let bytes = read_table(dir, name)?;
+        let table = file::decode(&bytes)?;
+        if table.header.hash != hash {
+            return Err(FormatError::Hash.into());
+        }
+        layers.push(Layer {
+            name: name.to_vec(),
+            size: bytes.len() as u64,
+            table,
+        });
+    }
+    validate_stack(layers.iter().map(|layer| layer.table.header))?;
+    Ok(layers)
+}
+
 fn read_table(dir: &Anchor, name: &[u8]) -> Result<Vec<u8>, Error> {
     match read(dir, name) {
         Err(Error::Filesystem(error)) if missing(&error) => Err(Error::MissingTable(name.to_vec())),
@@ -832,33 +838,11 @@ fn publish(
     header: Header,
     bytes: &[u8],
 ) -> Result<(), Error> {
-    stage_list(dir, &mut lock, prefix, header, bytes)?;
-    // The shared lock failpoints are inside commit, immediately before and
-    // after the list rename. A complete but unlisted table can remain.
+    let staged = stage_list(dir, &mut lock, prefix, header, bytes)?;
+    // A complete but unlisted table can remain before the list rename.
     failpoint("reftable.table-written")?;
-    Ok(lock.commit()?)
-}
-
-fn stage_list(
-    dir: &Anchor,
-    lock: &mut LockFile<'_>,
-    prefix: &[Layer],
-    header: Header,
-    bytes: &[u8],
-) -> Result<(), Error> {
-    check_lock(dir, lock)?;
-    let name = write_table(dir, header, bytes)?;
-    let mut list = Vec::new();
-    for name in prefix
-        .iter()
-        .map(|layer| layer.name.as_slice())
-        .chain(std::iter::once(name.as_slice()))
-    {
-        list.extend_from_slice(name);
-        list.push(b'\n');
-    }
-    lock.write_all(&list)?;
-    Ok(())
+    lock.sync_content()?;
+    staged.publish_synced(lock)
 }
 
 fn write_table(dir: &Anchor, header: Header, bytes: &[u8]) -> Result<Vec<u8>, Error> {
