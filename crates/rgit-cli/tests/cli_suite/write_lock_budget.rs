@@ -163,8 +163,12 @@ fn write_commands_stay_within_lock_and_flush_budgets() -> Result {
                 .position(|(event, name)| event == "acquire" && name == "index")
                 .ok_or("missing cache-tree refresh")?;
             let refresh = Trace(trace.0.split_off(split));
-            assert!(trace.0.iter().any(|(e, n)| e == "release" && n == "HEAD"));
             assert!(trace.0.iter().any(|(e, n)| e == "publish" && n == "main"));
+            // Windows drops anchored locks by handle before the release
+            // trace point. Check cleanup on disk on every platform.
+            assert!(!root.join(".git/HEAD.lock").try_exists()?);
+            #[cfg(not(windows))]
+            assert!(trace.0.iter().any(|(e, n)| e == "release" && n == "HEAD"));
             assert_eq!(refresh.acquired(), BTreeMap::from([("index", 1)]));
             assert!(
                 refresh
