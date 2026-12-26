@@ -309,6 +309,14 @@ impl PackedRefs {
                     }
                     record_end = (peel_end + 1).min(slice.len());
                 }
+                // An extra `^` line (or a record hitting our probe boundary before
+                // EOF where a trailing `^` could still appear) must fail like a
+                // full parse instead of being silently ignored.
+                if (record_end == slice.len() && start + record_end < *len)
+                    || slice.get(record_end) == Some(&b'^')
+                {
+                    return self.complete()?.get(name);
+                }
                 let mut result = None;
                 visit(&slice[..record_end], self.kind, |_, _, value| {
                     result = Some(value);
@@ -442,6 +450,7 @@ fn line_name(bytes: &[u8], at: usize, digits: usize) -> Option<(&[u8], usize)> {
 }
 
 fn read_range(file: &mut File, range: Range<usize>) -> Result<Vec<u8>, Error> {
+    crate::store::bump_packed_refs_read(range.len());
     let mut bytes = vec![0; range.len()];
     file_read_exact_at(file, &mut bytes, range.start as u64)?;
     Ok(bytes)
@@ -675,40 +684,83 @@ mod tests {
         for kind in [HashKind::Sha1, HashKind::Sha256] {
             let oid_a = "a".repeat(kind.byte_len() * 2);
             let oid_b = "b".repeat(kind.byte_len() * 2);
-            let mut raw = b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
-            for n in 0..2_000 {
-                writeln!(raw, "{oid_a} refs/tags/t{n:04}")?;
-                if n % 2 == 0 {
-                    writeln!(raw, "^{oid_b}")?;
+
+            // Both peeled EOF-without-LF (final even index 2_000 has a `^` line)
+            // and unpeeled EOF-without-LF (final odd index 1_999 has no `^` line).
+            for last in [2_000usize, 1_999usize] {
+                let mut raw = b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
+                for n in 0..=last {
+                    writeln!(raw, "{oid_a} refs/tags/t{n:04}")?;
+                    if n % 2 == 0 {
+                        writeln!(raw, "^{oid_b}")?;
+                    }
+                }
+                raw.pop(); // strip final LF
+                let refs = stored(&raw, kind)?;
+                assert!(matches!(refs.store, Store::Sorted { .. }));
+                for n in [0, 1, 511, 512, 1_000, last - 1, last] {
+                    let name = format!("refs/tags/t{n:04}");
+                    VISITED.set(0);
+                    let found = refs.get(name.as_bytes())?.ok_or(Error::Malformed("miss"))?;
+                    assert_eq!(found.oid, decode_oid(kind, oid_a.as_bytes())?);
+                    assert_eq!(
+                        found.peeled,
+                        (n % 2 == 0)
+                            .then(|| decode_oid(kind, oid_b.as_bytes()))
+                            .transpose()?
+                    );
+                    assert!(
+                        VISITED.get() <= 200,
+                        "visited {} bytes for {name}",
+                        VISITED.get()
+                    );
+                }
+                // Misses before first, in middle, and past EOF visit 0 bytes.
+                for miss in [b"refs/a".as_slice(), b"refs/tags/t0500x", b"refs/zzz"] {
+                    VISITED.set(0);
+                    assert!(refs.get(miss)?.is_none());
+                    assert_eq!(VISITED.get(), 0, "miss {miss:?} visited bytes");
                 }
             }
-            // Strip final newline to cover EOF-without-LF on a peeled record.
-            raw.pop();
-            let refs = stored(&raw, kind)?;
-            assert!(matches!(refs.store, Store::Sorted { .. }));
-            for n in [0, 1, 511, 512, 1_000, 1_998, 1_999] {
-                let name = format!("refs/tags/t{n:04}");
-                VISITED.set(0);
-                let found = refs.get(name.as_bytes())?.ok_or(Error::Malformed("miss"))?;
-                assert_eq!(found.oid, decode_oid(kind, oid_a.as_bytes())?);
-                assert_eq!(
-                    found.peeled,
-                    (n % 2 == 0)
-                        .then(|| decode_oid(kind, oid_b.as_bytes()))
-                        .transpose()?
-                );
+
+            // Malformed lines encountered by point lookup must fail closed like
+            // `PackedRefs::parse` (never silently ignore extra `^` or corrupt rows).
+            let header = "# pack-refs with: peeled fully-peeled sorted \n";
+            for (body, query) in [
+                // Extra `^` peeled line directly after a peeled tag.
+                (
+                    format!("{oid_a} refs/tags/a\n^{oid_b}\n^{oid_b}\n{oid_a} refs/tags/b\n"),
+                    "refs/tags/a",
+                ),
+                // Orphan `^` peeled line at the start of the search range.
+                (format!("^{oid_b}\n{oid_a} refs/tags/a\n"), "refs/tags/a"),
+                // Missing space separator between OID and refname.
+                (
+                    format!("{oid_a}refs/tags/a\n{oid_a} refs/tags/b\n"),
+                    "refs/tags/a",
+                ),
+            ] {
+                let raw = format!("{header}{body}").into_bytes();
+                let result = stored(&raw, kind)
+                    .and_then(|refs| refs.get(query.as_bytes()))
+                    .map(|found| found.is_some());
                 assert!(
-                    VISITED.get() <= 200,
-                    "visited {} bytes for {name}",
-                    VISITED.get()
+                    matches!(result, Err(Error::Malformed(_))),
+                    "{kind:?} query={query} expected Malformed, got {result:?}"
                 );
             }
-            // Misses before first, in middle, and past EOF visit 0 bytes.
-            for miss in [b"refs/a".as_slice(), b"refs/tags/t0500x", b"refs/zzz"] {
-                VISITED.set(0);
-                assert!(refs.get(miss)?.is_none());
-                assert_eq!(VISITED.get(), 0, "miss {miss:?} visited bytes");
-            }
+            // Oversized line exceeding `PROBE` followed by another record falls
+            // back to `complete()` and fails with `InvalidRef` (> `REF_LIMIT`).
+            let long_name = format!("refs/tags/{}", "x".repeat(PROBE + 64));
+            let oversized =
+                format!("{header}{oid_a} {long_name}\n{oid_a} refs/tags/z\n").into_bytes();
+            let oversized_result = stored(&oversized, kind)
+                .and_then(|refs| refs.get(long_name.as_bytes()))
+                .map(|found| found.is_some());
+            assert!(
+                matches!(oversized_result, Err(Error::InvalidRef(_))),
+                "{kind:?} oversized line expected InvalidRef, got {oversized_result:?}"
+            );
         }
         Ok(())
     }

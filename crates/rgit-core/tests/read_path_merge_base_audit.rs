@@ -467,13 +467,15 @@ fn scaling_rev_list_log_patch_and_diff_stay_linear_with_bounded_pack_reads() -> 
     Ok(())
 }
 
-/// Scaling Audit 3: Sorted `packed-refs` point lookup via `merge-base` stays
-/// constant in ODB work and does not regress as packed ref count grows `n -> 2n -> 4n`.
+/// Scaling Audit 3: Sorted `packed-refs` point lookup via `repo.resolve(...)`
+/// stays strictly sublinear (`O(log N)` reads & bytes) well past `4 * PROBE`
+/// (32 KiB) as packed ref count grows 16x (`1,000 -> 4,000 -> 16,000`).
 #[test]
 fn scaling_sorted_packed_refs_point_lookup_stays_sublinear() -> Result {
-    let limits = GraphLimits::default();
-    let mut visits = Vec::new();
-    for ref_count in [500usize, 1000, 2000] {
+    let mut reads_by_scale = Vec::new();
+    let mut bytes_by_scale = Vec::new();
+    let mut file_lens = Vec::new();
+    for ref_count in [1_000usize, 4_000, 16_000] {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         git(root, &["init", "-qb", "main"])?;
@@ -483,14 +485,6 @@ fn scaling_sorted_packed_refs_point_lookup_stays_sublinear() -> Result {
             stream,
             "commit refs/heads/main\nmark :1\ncommitter T <t@e.invalid> 1700000000 +0000\ndata 4\nroot\nM 100644 inline f\ndata 2\na\n\n"
         )?;
-        write!(
-            stream,
-            "commit refs/heads/left\nmark :2\ncommitter T <t@e.invalid> 1700000010 +0000\ndata 4\nleft\nfrom :1\nM 100644 inline f\ndata 2\nb\n\n"
-        )?;
-        write!(
-            stream,
-            "commit refs/heads/right\nmark :3\ncommitter T <t@e.invalid> 1700000020 +0000\ndata 5\nright\nfrom :1\nM 100644 inline f\ndata 2\nc\n\n"
-        )?;
         for i in 0..ref_count {
             writeln!(stream, "reset refs/tags/v{i:05}\nfrom :1\n")?;
         }
@@ -499,27 +493,128 @@ fn scaling_sorted_packed_refs_point_lookup_stays_sublinear() -> Result {
         git(root, &["repack", "-adq"])?;
         remove_commit_graph(root)?;
 
+        let file_len = fs::metadata(root.join(".git/packed-refs"))?.len() as usize;
+        assert!(
+            file_len > 32 * 1024,
+            "expected packed-refs > 32 KiB (4 * PROBE) at n={ref_count}, got {file_len}"
+        );
+        file_lens.push(file_len);
+
         let repo = Repository::discover(root)?;
         let expected = ObjectId::from_hex(
             String::from_utf8(git(root, &["rev-parse", "refs/tags/v00010"])?.stdout)?
                 .trim()
                 .as_bytes(),
         )?;
-        reset_hotpath_counters();
-        let bases = repo.merge_bases(BStr::new(b"left"), BStr::new(b"right"), limits)?;
-        visits.push(hotpath_counters().odb_frontier_visits);
-        assert_eq!(bases, vec![expected]);
-        // Exact packed ref resolution works across start, middle, end, and missing.
-        assert_eq!(repo.resolve(BStr::new(b"refs/tags/v00000"))?, expected);
+
+        // Measure exact packed-refs disk reads & bytes across start, middle,
+        // last, and missing point lookups (each `resolve` performs both the
+        // `refs/replace/` prefix check and the target lookup).
         let mid = format!("refs/tags/v{:05}", ref_count / 2);
-        assert_eq!(repo.resolve(BStr::new(mid.as_bytes()))?, expected);
         let last = format!("refs/tags/v{:05}", ref_count - 1);
+        reset_hotpath_counters();
+        assert_eq!(repo.resolve(BStr::new(b"refs/tags/v00000"))?, expected);
+        assert_eq!(repo.resolve(BStr::new(mid.as_bytes()))?, expected);
         assert_eq!(repo.resolve(BStr::new(last.as_bytes()))?, expected);
         assert!(repo.resolve(BStr::new(b"refs/tags/v99999")).is_err());
+        let hot = hotpath_counters();
+        reads_by_scale.push(hot.packed_refs_reads);
+        bytes_by_scale.push(hot.packed_refs_bytes);
     }
+
+    // Over 16x packed-refs growth (~58 KiB -> ~930 KiB), an O(n) full-file scan
+    // would grow 16x and read >= 4 * file_len bytes across the 4 lookups.
+    // Binary search must stay strictly O(log N): < 3x bytes over 16x file growth,
+    // and < 2 * file_len total across all 4 resolves (8 probes) at 16K refs.
     assert!(
-        visits.iter().all(|&v| v == visits[0] && v <= 4),
-        "merge-base visits varied across packed-refs sizes: {visits:?}"
+        bytes_by_scale[2] < bytes_by_scale[0].saturating_mul(3),
+        "packed-refs lookup bytes grew super-logarithmically over 16x refs: bytes={bytes_by_scale:?} file_lens={file_lens:?}"
     );
+    assert!(
+        bytes_by_scale[2] < file_lens[2].saturating_mul(2),
+        "packed-refs 4 resolves read too much of the 16K file: bytes={} file_len={}",
+        bytes_by_scale[2],
+        file_lens[2]
+    );
+    assert!(
+        reads_by_scale[2] <= reads_by_scale[0] + 40,
+        "packed-refs pread count grew super-logarithmically: {reads_by_scale:?}"
+    );
+    Ok(())
+}
+
+/// DST Boundary Audit 4: Long-walk delta-cache / pack-window bounds stay active
+/// across SHA-1 & SHA-256 and corrupt/missing parent references fail closed in
+/// `merge_bases`, `is_ancestor`, and `merge_tree` with preserved error causes.
+#[test]
+fn dst_long_walk_cache_bounds_and_corrupt_parent_boundaries() -> Result {
+    let limits = GraphLimits::default();
+    for object_format in ["sha1", "sha256"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(
+            root,
+            &["init", "-qb", "main", "--object-format", object_format],
+        )?;
+        git(root, &["config", "gc.auto", "0"])?;
+        git(root, &["config", "user.name", "DST"])?;
+        git(root, &["config", "user.email", "dst@e.invalid"])?;
+        fs::write(root.join("f.txt"), "base\n")?;
+        git(root, &["add", "f.txt"])?;
+        git(root, &["commit", "-qm", "base"])?;
+        let base_oid = String::from_utf8(git(root, &["rev-parse", "HEAD"])?.stdout)?
+            .trim()
+            .to_owned();
+        let tree_oid = String::from_utf8(git(root, &["rev-parse", "HEAD^{tree}"])?.stdout)?
+            .trim()
+            .to_owned();
+        let missing_hex = if object_format == "sha256" {
+            "33".repeat(32)
+        } else {
+            "33".repeat(20)
+        };
+        let raw_commit = format!(
+            "tree {tree_oid}\nparent {missing_hex}\nauthor DST <dst@e.invalid> 1700000100 +0000\ncommitter DST <dst@e.invalid> 1700000100 +0000\n\nbroken\n"
+        );
+        let mut child = git_command(root)
+            .args([
+                "hash-object",
+                "-w",
+                "-t",
+                "commit",
+                "--stdin",
+                "--literally",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or("stdin")?
+            .write_all(raw_commit.as_bytes())?;
+        let out = child.wait_with_output()?;
+        assert!(out.status.success());
+        let broken_oid = String::from_utf8(out.stdout)?.trim().to_owned();
+        git(root, &["update-ref", "refs/heads/broken", &broken_oid])?;
+        remove_commit_graph(root)?;
+
+        let repo = Repository::discover(root)?;
+        assert!(
+            repo.merge_bases(BStr::new(b"broken"), BStr::new(base_oid.as_bytes()), limits)
+                .is_err(),
+            "{object_format}: merge_bases must fail closed on missing parent"
+        );
+        assert!(
+            repo.is_ancestor(BStr::new(base_oid.as_bytes()), BStr::new(b"broken"), limits)
+                .is_err(),
+            "{object_format}: is_ancestor must fail closed on missing parent"
+        );
+        assert!(
+            repo.merge_tree(BStr::new(b"broken"), BStr::new(base_oid.as_bytes()), None)
+                .is_err(),
+            "{object_format}: merge_tree must fail closed on missing parent"
+        );
+    }
     Ok(())
 }
