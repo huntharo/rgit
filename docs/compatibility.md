@@ -4333,6 +4333,15 @@ input for `-`. The input limit is 16 MiB.
 `merge --no-commit` leaves a non-fast-forward merge ready to commit.
 Fast-forwards still advance HEAD. `merge --quit` forgets a stopped rgit
 merge without restoring the checkout or discarding index stages.
+Merge modes that do not create a commit (`--no-commit`, `--no-ff --no-commit`,
+`--squash`, conflicted stops, fast-forward merges, up-to-date merges,
+`--abort`, and `--quit`) do not require a configured `user.name`/`user.email`
+commit identity (PWR-1006); fast-forward reflogs honor `core.logAllRefUpdates`
+and fall back to `rgit <rgit@localhost>` when committer identity is unset,
+matching `checkout`, `switch`, and `pull --ff-only`. Merges and
+`merge --continue` invocations that create a commit still require author and
+committer identity and fail cleanly before mutating objects, markers, the
+index, the worktree, or `HEAD`.
 `mergetool`, including `--tool-help`, explicitly refuses external tools
 without probing or launching configured commands. An unknown strategy in
 `merge -s <name>` is refused before checkout. rgit does not look for an

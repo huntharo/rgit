@@ -2662,7 +2662,7 @@ fn run_command(
                 repo.quit_merge()?;
                 return Ok(0);
             }
-            let mut request = integration_request(&repo, &messages)?;
+            let (mut request, identity_error) = merge_request(&repo, &settings, &messages)?;
             if let Some(path) = file {
                 let input = if path == Path::new("-") {
                     power_cli::read_bounded(crate::runner::stdin(), "merge message")?
@@ -2767,13 +2767,14 @@ fn run_command(
                         &launcher,
                         rgit_core::signing::gpg::Trust::Marginal,
                     )?;
-                    repo.merge_heads_with_settings(
+                    repo.merge_heads_with_request(
                         &targets,
                         policy,
                         &request,
                         hooks,
                         Some(&mut verifier),
                         &merge_settings,
+                        &mut |_, _| {},
                     )
                 } else {
                     let candidate = if show_stat
@@ -2787,7 +2788,7 @@ fn run_command(
                     };
                     std::thread::scope(|scope| {
                         let mut stat = None;
-                        let result = repo.merge_heads_with_progress(
+                        let result = repo.merge_heads_with_request(
                             &targets,
                             policy,
                             &request,
@@ -2818,6 +2819,9 @@ fn run_command(
                     Err(rgit_core::Error::OctopusConflict) => {
                         diagnostic!("{}", rgit_core::Error::OctopusConflict);
                         return Ok(1);
+                    }
+                    Err(error) if error.is_missing_commit_identity() => {
+                        return Err(identity_error.unwrap_or_else(|| error.into()));
                     }
                     Err(error) => {
                         if let Some((path, fast_forward)) = error.untracked_merge_path() {
@@ -2857,14 +2861,18 @@ fn run_command(
                     skip: false,
                     abort,
                 };
-                repo.recover_history_with_hooks(
-                    HistoryKind::Merge,
+                match repo.recover_merge_with_request(
                     recovery
                         .action()
                         .ok_or("merge requires a target or recovery action")?,
                     &request,
                     hooks,
-                )?
+                ) {
+                    Err(error) if error.is_missing_commit_identity() => {
+                        return Err(identity_error.unwrap_or_else(|| error.into()));
+                    }
+                    result => result?,
+                }
             };
             if result == HistoryOutcome::Paused {
                 diagnostic!("Automatic merge went well; stopped before committing as requested");
@@ -3577,6 +3585,71 @@ fn integration_request(repo: &Repository, messages: &[OsString]) -> Result<Commi
         committer: identity(repo, "COMMITTER", now)?,
         allow_empty: false,
     })
+}
+
+fn implicit_committer_with_stack(
+    repo: &Repository,
+    now: i64,
+    settings: &[rgit_core::store::config_stack::Setting],
+) -> Result<Signature> {
+    let lookup = |field: &str, key: &str, default: &[u8]| -> Result<Vec<u8>> {
+        match rgit_core::environment::var_os(format!("GIT_COMMITTER_{field}")) {
+            Some(value) => Ok(os_bytes(&value)?.to_vec()),
+            None => Ok(settings
+                .iter()
+                .rev()
+                .find(|setting| {
+                    rgit_core::store::config_stack::matches_key(&setting.entry, key.as_bytes())
+                        .unwrap_or(false)
+                })
+                .map(|setting| setting.entry.value.clone().unwrap_or_default())
+                .or_else(|| repo.config_bytes(key))
+                .unwrap_or_else(|| default.to_vec())),
+        }
+    };
+    let name = lookup("NAME", "user.name", b"rgit")?;
+    let email = lookup("EMAIL", "user.email", b"rgit@localhost")?;
+    identity_from_values("COMMITTER", now, Some(name), Some(email))
+}
+
+fn merge_request(
+    repo: &Repository,
+    settings: &[rgit_core::store::config_stack::Setting],
+    messages: &[OsString],
+) -> Result<(
+    rgit_core::write::MergeRequest,
+    Option<Box<dyn std::error::Error>>,
+)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        .try_into()?;
+    let parts = messages
+        .iter()
+        .map(|part| os_bytes(part).map(AsRef::as_ref))
+        .collect::<Result<Vec<&[u8]>>>()?;
+    let author = identity_with_stack(repo, "AUTHOR", now, settings);
+    let committer = identity_with_stack(repo, "COMMITTER", now, settings);
+    let (commit, identity_error) = match (author, committer) {
+        (Ok(author), Ok(committer)) => (
+            Some(rgit_core::write::CommitIdentity { author, committer }),
+            None,
+        ),
+        (Err(error), _) | (Ok(_), Err(error)) => (None, Some(error)),
+    };
+    let reflog_committer = match &commit {
+        Some(ident) => Some(ident.committer.clone()),
+        None => implicit_committer_with_stack(repo, now, settings).ok(),
+    };
+    Ok((
+        rgit_core::write::MergeRequest {
+            message: stripspace(&parts.join(b"\n\n".as_slice())),
+            commit,
+            reflog_committer,
+            allow_empty: false,
+        },
+        identity_error,
+    ))
 }
 
 fn run_replay(
