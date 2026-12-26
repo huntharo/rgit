@@ -63,6 +63,9 @@ pub struct HotpathCounters {
     pub streamed_blob_bytes: usize,
     pub graph_pruned_edges: usize,
     pub graph_visited_nodes: usize,
+    pub odb_frontier_visits: usize,
+    pub packed_refs_reads: usize,
+    pub packed_refs_bytes: usize,
     pub blame_tree_scans: usize,
     pub fsync_file_calls: usize,
     pub fsync_dir_calls: usize,
@@ -98,6 +101,9 @@ std::thread_local! {
             streamed_blob_bytes: 0,
             graph_pruned_edges: 0,
             graph_visited_nodes: 0,
+            odb_frontier_visits: 0,
+            packed_refs_reads: 0,
+            packed_refs_bytes: 0,
             blame_tree_scans: 0,
             fsync_file_calls: 0,
             fsync_dir_calls: 0,
@@ -177,6 +183,23 @@ pub(crate) fn bump_graph_visited_nodes() {
     HOTPATH_COUNTERS.with(|c| {
         let mut v = c.get();
         v.graph_visited_nodes = v.graph_visited_nodes.saturating_add(1);
+        c.set(v);
+    });
+}
+
+pub(crate) fn bump_odb_frontier_visits() {
+    HOTPATH_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.odb_frontier_visits = v.odb_frontier_visits.saturating_add(1);
+        c.set(v);
+    });
+}
+
+pub(crate) fn bump_packed_refs_read(bytes: usize) {
+    HOTPATH_COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.packed_refs_reads = v.packed_refs_reads.saturating_add(1);
+        v.packed_refs_bytes = v.packed_refs_bytes.saturating_add(bytes);
         c.set(v);
     });
 }

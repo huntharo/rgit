@@ -147,6 +147,7 @@ mod plumbing_and_reuc;
 mod protocol_v2_push_porcelain_history;
 mod prune_show_pulls_shortlog_describe;
 mod queries_sparse;
+mod read_path_merge_base_mbt;
 mod real_world_lfs_and_global_excludes;
 mod real_world_parity;
 mod rebase_p1_matrix;

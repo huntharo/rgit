@@ -33,6 +33,8 @@ impl Default for GraphLimits {
 std::thread_local! {
     /// Commits a generation-pruned ancestry walk expanded (scaling oracle).
     pub(crate) static GENERATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Commits the commit-graph-free ODB frontier walk decoded (scaling oracle).
+    pub(crate) static ODB_FRONTIER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Graph {
@@ -159,24 +161,31 @@ impl Repository {
         let common = self.common_anchor()?;
         if roots.len() < 2
             || self.has_history_overrides(&common, limits)?
-            || self.config_bool("core.commitgraph")? == Some(false)
             || !crate::replace::for_reads(&self.inner)?.is_empty()
         {
             return Ok(None);
         }
-        let graph = match WalkGraph::load(&common.sub(b"objects")?, self.object_hash()) {
-            Ok(Some(graph)) => graph,
-            Ok(None)
-            | Err(
-                crate::store::Error::Malformed(_)
-                | crate::store::Error::GenerationMismatch(_)
-                | crate::store::Error::Checksum(_),
-            ) => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let graph = if self.config_bool("core.commitgraph")? == Some(false) {
+            None
+        } else {
+            match WalkGraph::load(&common.sub(b"objects")?, self.object_hash()) {
+                Ok(Some(graph)) => Some(graph),
+                Ok(None)
+                | Err(
+                    crate::store::Error::Malformed(_)
+                    | crate::store::Error::GenerationMismatch(_)
+                    | crate::store::Error::Checksum(_),
+                ) => None,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let Some(graph) = graph else {
+            return self.painted_bases_odb(&common, roots, limits);
         };
         // An internally consistent cache can still disagree with the ODB.
         // Verify only edges contributing to the answer, including for merge.
         let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+        objects.expect_long_walk();
         // Both phases draw on the same budgets.
         let mut paint = Paint::default();
         let Some((mut found, seeds)) =
@@ -324,6 +333,347 @@ impl Repository {
         }
         Ok(nodes.is_empty().then_some((bases, seeds)))
     }
+
+    /// Bounded, clock-skew-proof ODB frontier-collapse merge-base walk for
+    /// repositories without a usable commit-graph file.
+    ///
+    /// Propagates `LEFT` (bit 0), `RIGHT` (bit 1), and `COVERED` (bit 2) flags
+    /// down parent edges in committer-date priority order until every remaining
+    /// unexpanded frontier node is `COVERED`. Under arbitrary clock skew, every
+    /// true LCA is guaranteed to survive in `candidates` without `COVERED`:
+    /// - When `candidates` is empty (disjoint histories within the node bound),
+    ///   no common ancestor exists (`Ok(Some(Vec::new()))`).
+    /// - When `uncovered_candidates > 1` at frontier collapse (clock skew left a
+    ///   redundant ancestor un-covered, or a genuine criss-cross), a bounded
+    ///   `COVERED` drain collapses skewed redundant candidates without falling
+    ///   back to a full history walk.
+    /// - When exactly one non-`COVERED` candidate survives, that unique commit
+    ///   is mathematically guaranteed to be the exact merge base.
+    /// - Genuine criss-crosses (`>= 2` surviving) or capped walks return
+    ///   `Ok(None)` so `commit_graph()` + `order_bases()` resolves exact
+    ///   canonical ordering and cycle detection.
+    fn painted_bases_odb(
+        &self,
+        common: &crate::fsx::Anchor,
+        roots: &[ObjectId],
+        limits: GraphLimits,
+    ) -> Result<Option<Vec<ObjectId>>, Error> {
+        match self.odb_frontier_walk(common, roots, limits, false)? {
+            OdbFrontierOutcome::Exact(bases) => Ok(Some(bases)),
+            OdbFrontierOutcome::Ancestor(_) | OdbFrontierOutcome::Fallback => Ok(None),
+        }
+    }
+
+    /// Bounded, clock-skew-proof ODB frontier ancestry query for repositories
+    /// without a usable commit-graph file. Returns `Some(true)` as soon as
+    /// `roots[0]` receives `RIGHT`, `Some(false)` when the frontier collapses
+    /// without reaching `roots[0]` (including criss-cross and disjoint DAGs),
+    /// and `None` only when the bounded frontier node cap is reached.
+    fn is_ancestor_odb(
+        &self,
+        common: &crate::fsx::Anchor,
+        roots: [ObjectId; 2],
+        limits: GraphLimits,
+    ) -> Result<Option<bool>, Error> {
+        match self.odb_frontier_walk(common, &roots, limits, true)? {
+            OdbFrontierOutcome::Ancestor(answer) => Ok(Some(answer)),
+            OdbFrontierOutcome::Exact(_) | OdbFrontierOutcome::Fallback => Ok(None),
+        }
+    }
+
+    fn odb_frontier_walk(
+        &self,
+        common: &crate::fsx::Anchor,
+        roots: &[ObjectId],
+        limits: GraphLimits,
+        stop_on_left_reached: bool,
+    ) -> Result<OdbFrontierOutcome, Error> {
+        const LIMIT: usize = 1 << 16;
+        const COVERED_DRAIN_LIMIT: usize = 256;
+        let hash = self.object_hash();
+        let mut objects = crate::inspection::InspectionObjects::new(self, common)?;
+        objects.expect_long_walk();
+        odb_frontier_walk_with(
+            roots,
+            limits,
+            stop_on_left_reached,
+            LIMIT,
+            COVERED_DRAIN_LIMIT,
+            |id| {
+                #[cfg(test)]
+                ODB_FRONTIER_VISITS.set(ODB_FRONTIER_VISITS.get() + 1);
+                crate::store::bump_odb_frontier_visits();
+                let (actual, data) = objects.read(id)?;
+                if actual != ObjectKind::Commit {
+                    return Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Commit,
+                        actual,
+                    });
+                }
+                commit_parents_and_time(&data, hash)
+            },
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OdbFrontierOutcome {
+    Exact(Vec<ObjectId>),
+    Ancestor(bool),
+    Fallback,
+}
+
+fn odb_frontier_walk_with(
+    roots: &[ObjectId],
+    limits: GraphLimits,
+    stop_on_left_reached: bool,
+    node_limit: usize,
+    covered_drain_limit: usize,
+    mut read_commit: impl FnMut(ObjectId) -> Result<(Vec<ObjectId>, i64), Error>,
+) -> Result<OdbFrontierOutcome, Error> {
+    if roots.len() < 2 {
+        return Ok(OdbFrontierOutcome::Fallback);
+    }
+    struct OdbNode {
+        id: ObjectId,
+        parents: Vec<ObjectId>,
+        time: i64,
+        flags: u8,
+        pushed: u8,
+        in_queue: bool,
+        candidate: bool,
+        links_charged: bool,
+    }
+    struct OdbFrontier<F> {
+        read_commit: F,
+        node_limit: usize,
+        nodes: Vec<OdbNode>,
+        by_id: HashMap<ObjectId, usize>,
+        pending: BinaryHeap<(i64, Reverse<u64>, usize)>,
+        live_in_queue: usize,
+        candidates: Vec<usize>,
+        uncovered_candidates: usize,
+        seq: u64,
+        rows: usize,
+    }
+    impl<F: FnMut(ObjectId) -> Result<(Vec<ObjectId>, i64), Error>> OdbFrontier<F> {
+        fn discover_or_mark(
+            &mut self,
+            id: ObjectId,
+            incoming: u8,
+            limits: GraphLimits,
+        ) -> Result<bool, Error> {
+            let bits = if incoming & COVERED != 0 {
+                incoming | BOTH
+            } else {
+                incoming
+            };
+            if let Some(&idx) = self.by_id.get(&id) {
+                let node = &mut self.nodes[idx];
+                let new_flags = node.flags | bits;
+                if new_flags != node.flags {
+                    let was_live = node.in_queue && (node.flags & COVERED) == 0;
+                    let was_uncovered_cand = node.candidate && (node.flags & COVERED) == 0;
+                    node.flags = new_flags;
+                    let is_uncovered_cand = node.candidate && (node.flags & COVERED) == 0;
+                    self.uncovered_candidates = self.uncovered_candidates
+                        - usize::from(was_uncovered_cand)
+                        + usize::from(is_uncovered_cand);
+                    let desired_out = if node.flags == BOTH || (node.flags & COVERED) != 0 {
+                        BOTH | COVERED
+                    } else {
+                        node.flags
+                    };
+                    if (desired_out & !node.pushed) != 0 && !node.in_queue {
+                        node.in_queue = true;
+                        self.seq += 1;
+                        self.pending.push((node.time, Reverse(self.seq), idx));
+                    }
+                    let is_live = node.in_queue && (node.flags & COVERED) == 0;
+                    self.live_in_queue =
+                        self.live_in_queue - usize::from(was_live) + usize::from(is_live);
+                }
+                return Ok(true);
+            }
+            if self.nodes.len() >= self.node_limit {
+                return Ok(false);
+            }
+            charge(&mut self.rows, 1, "commits", limits.max_commits)?;
+            let (parents, time) = (self.read_commit)(id)?;
+            let idx = self.nodes.len();
+            self.nodes.push(OdbNode {
+                id,
+                parents,
+                time,
+                flags: bits,
+                pushed: 0,
+                in_queue: true,
+                candidate: false,
+                links_charged: false,
+            });
+            self.by_id.insert(id, idx);
+            if (bits & COVERED) == 0 {
+                self.live_in_queue += 1;
+            }
+            self.seq += 1;
+            self.pending.push((time, Reverse(self.seq), idx));
+            Ok(true)
+        }
+    }
+
+    let mut frontier = OdbFrontier {
+        read_commit: &mut read_commit,
+        node_limit,
+        nodes: Vec::new(),
+        by_id: HashMap::new(),
+        pending: BinaryHeap::new(),
+        live_in_queue: 0,
+        candidates: Vec::new(),
+        uncovered_candidates: 0,
+        seq: 0,
+        rows: 0,
+    };
+    let mut links: usize = 0;
+
+    for (i, &root) in roots.iter().enumerate() {
+        let color = if i == 0 { 1 } else { 2 };
+        if !frontier.discover_or_mark(root, color, limits)? {
+            return Ok(OdbFrontierOutcome::Fallback);
+        }
+        if stop_on_left_reached && (frontier.nodes[0].flags & 2) != 0 {
+            return Ok(OdbFrontierOutcome::Ancestor(true));
+        }
+    }
+
+    while frontier.live_in_queue > 0 {
+        let Some((_, _, idx)) = frontier.pending.pop() else {
+            break;
+        };
+        if !frontier.nodes[idx].in_queue {
+            continue;
+        }
+        frontier.nodes[idx].in_queue = false;
+        let flags = frontier.nodes[idx].flags;
+        if (flags & COVERED) == 0 {
+            frontier.live_in_queue -= 1;
+        }
+        if flags == BOTH && !frontier.nodes[idx].candidate {
+            frontier.nodes[idx].candidate = true;
+            frontier.candidates.push(idx);
+            frontier.uncovered_candidates += 1;
+        }
+        let out = if flags == BOTH || (flags & COVERED) != 0 {
+            BOTH | COVERED
+        } else {
+            flags
+        };
+        if frontier.live_in_queue == 0
+            && (out & COVERED) != 0
+            && (stop_on_left_reached || frontier.uncovered_candidates <= 1)
+        {
+            break;
+        }
+        let diff = out & !frontier.nodes[idx].pushed;
+        if diff == 0 {
+            continue;
+        }
+        frontier.nodes[idx].pushed |= diff;
+        if !frontier.nodes[idx].links_charged {
+            frontier.nodes[idx].links_charged = true;
+            charge(
+                &mut links,
+                frontier.nodes[idx].parents.len(),
+                "parent links",
+                limits.max_parent_links,
+            )?;
+        }
+        let parents = frontier.nodes[idx].parents.clone();
+        for parent in parents {
+            if !frontier.discover_or_mark(parent, out, limits)? {
+                return Ok(OdbFrontierOutcome::Fallback);
+            }
+            if stop_on_left_reached && (frontier.nodes[0].flags & 2) != 0 {
+                return Ok(OdbFrontierOutcome::Ancestor(true));
+            }
+        }
+    }
+
+    debug_assert_eq!(
+        frontier.live_in_queue,
+        frontier
+            .nodes
+            .iter()
+            .filter(|node| node.in_queue && (node.flags & COVERED) == 0)
+            .count()
+    );
+    debug_assert_eq!(
+        frontier.uncovered_candidates,
+        frontier
+            .candidates
+            .iter()
+            .filter(|&&idx| (frontier.nodes[idx].flags & COVERED) == 0)
+            .count()
+    );
+
+    if stop_on_left_reached {
+        return Ok(OdbFrontierOutcome::Ancestor(
+            (frontier.nodes[0].flags & 2) != 0,
+        ));
+    }
+
+    if frontier.candidates.is_empty() {
+        return Ok(OdbFrontierOutcome::Exact(Vec::new()));
+    }
+
+    // Under severe clock skew, an older redundant common ancestor may enter
+    // `candidates` before its descendant pops and marks it `COVERED`. Drain a
+    // bounded number of `COVERED` steps so skewed single-LCA DAGs collapse
+    // without falling back to a full history walk.
+    let mut drain_steps = 0usize;
+    while frontier.uncovered_candidates > 1 && drain_steps < covered_drain_limit {
+        let Some((_, _, idx)) = frontier.pending.pop() else {
+            break;
+        };
+        if !frontier.nodes[idx].in_queue {
+            continue;
+        }
+        frontier.nodes[idx].in_queue = false;
+        drain_steps += 1;
+        debug_assert!((frontier.nodes[idx].flags & COVERED) != 0);
+        let out = BOTH | COVERED;
+        let diff = out & !frontier.nodes[idx].pushed;
+        if diff == 0 {
+            continue;
+        }
+        frontier.nodes[idx].pushed |= diff;
+        if !frontier.nodes[idx].links_charged {
+            frontier.nodes[idx].links_charged = true;
+            charge(
+                &mut links,
+                frontier.nodes[idx].parents.len(),
+                "parent links",
+                limits.max_parent_links,
+            )?;
+        }
+        let parents = frontier.nodes[idx].parents.clone();
+        for parent in parents {
+            if !frontier.discover_or_mark(parent, out, limits)? {
+                return Ok(OdbFrontierOutcome::Fallback);
+            }
+        }
+    }
+
+    let surviving: Vec<ObjectId> = frontier
+        .candidates
+        .into_iter()
+        .filter(|&idx| (frontier.nodes[idx].flags & COVERED) == 0)
+        .map(|idx| frontier.nodes[idx].id)
+        .collect();
+    if surviving.len() == 1 {
+        Ok(OdbFrontierOutcome::Exact(surviving))
+    } else {
+        Ok(OdbFrontierOutcome::Fallback)
+    }
 }
 
 impl Repository {
@@ -362,9 +712,17 @@ impl Repository {
         limits: GraphLimits,
         on_mismatch: impl FnOnce(crate::store::Error) -> Result<(), Error>,
     ) -> Result<bool, Error> {
-        let roots = [self.commit_id(ancestor)?, self.commit_id(descendant)?];
+        let resolved = self.commit_ids(&[ancestor, descendant])?;
+        let roots = [resolved[0], resolved[1]];
         if let Some(answer) =
             self.generation_is_ancestor(roots[0], roots[1], limits, on_mismatch)?
+        {
+            return Ok(answer);
+        }
+        let common = self.common_anchor()?;
+        if !self.has_history_overrides(&common, limits)?
+            && crate::replace::for_reads(&self.inner)?.is_empty()
+            && let Some(answer) = self.is_ancestor_odb(&common, roots, limits)?
         {
             return Ok(answer);
         }
@@ -411,6 +769,7 @@ impl Repository {
         };
         let cutoff = generations.generation(target);
         let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+        objects.expect_long_walk();
         let mut seen = VisitedPositions::new(generations.len());
         let mut unindexed = HashSet::new();
         let mut visits = 0;
@@ -555,6 +914,7 @@ impl Repository {
         }
         let common = self.common_anchor()?;
         let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+        objects.expect_long_walk();
         let mut date = |id| -> Result<_, Error> {
             let (_, data) = objects.read(id)?;
             Ok(crate::log_show::Commit::parse(&data, self.object_hash())?
@@ -801,7 +1161,14 @@ impl Repository {
     }
 
     pub(crate) fn commit_ids(&self, revisions: &[&BStr]) -> Result<Vec<ObjectId>, Error> {
-        let refs = self.inner.lookup_view()?;
+        let refs = if revisions
+            .iter()
+            .all(|rev| rev.split(|&b| matches!(b, b'^' | b'~')).next() == Some(b"HEAD"))
+        {
+            self.inner.head_view()?
+        } else {
+            self.inner.lookup_view()?
+        };
         let db = self.inner.object_database()?;
         let mut reader = crate::store::odb::ReadSession::new(&db);
         revisions
@@ -838,6 +1205,7 @@ impl Repository {
         let common = self.common_anchor()?;
         let mut overrides = self.parent_overrides(&common, limits)?;
         let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+        objects.expect_long_walk();
         Graph::load(roots, limits, |id| {
             let (actual, data) = objects.read(id)?;
             if actual != ObjectKind::Commit {
@@ -1037,6 +1405,33 @@ pub(crate) fn commit_parents(data: &[u8], hash: HashKind) -> Result<Vec<ObjectId
                     .is_some_and(|line| line.starts_with(b"committer "))
             {
                 return Ok(parents);
+            }
+            break;
+        }
+        parents.push(object_link_line(header, b"parent ", hash)?);
+    }
+    Err(store_corrupt("Malformed commit identity headers"))
+}
+
+/// Single-pass parent + best-effort committer-timestamp decoder with exact
+/// header validation parity against [`commit_parents`]. The returned timestamp
+/// is strictly a priority hint (falling back to `0` if non-standard) so
+/// historic/synthetic commits accepted by `commit_graph()` remain accepted.
+fn commit_parents_and_time(data: &[u8], hash: HashKind) -> Result<(Vec<ObjectId>, i64), Error> {
+    let mut headers = data.lines();
+    object_link_line(headers.next().unwrap_or_default(), b"tree ", hash)?;
+    let mut parents = Vec::new();
+    for header in &mut headers {
+        if !header.starts_with(b"parent ") {
+            if header.starts_with(b"author ")
+                && let Some(committer) = headers
+                    .next()
+                    .and_then(|line| line.strip_prefix(b"committer "))
+            {
+                let time = crate::log_show::Person::parse(committer)
+                    .map(|person| person.seconds)
+                    .unwrap_or(0);
+                return Ok((parents, time));
             }
             break;
         }
@@ -1888,6 +2283,524 @@ mod tests {
                 "{work:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn odb_frontier_merge_base_handles_clock_skew_shallow_corrupt_and_sha256()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::write::{CommitRequest, InitOptions, ObjectFormat, Signature};
+        let limits = GraphLimits::default();
+        let make_req = |msg: &[u8], seconds: i64| {
+            let identity = Signature {
+                name: b"Oracle".to_vec(),
+                email: b"oracle@example.invalid".to_vec(),
+                seconds,
+                offset_minutes: 0,
+            };
+            CommitRequest {
+                message: msg.to_vec(),
+                author: identity.clone(),
+                committer: identity,
+                allow_empty: true,
+            }
+        };
+
+        for object_format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let init_opts = InitOptions {
+                object_format,
+                ..Default::default()
+            };
+
+            // 1. Constant-work bound as ancient history below the merge base grows
+            //    (no commit-graph file present).
+            let mut mb_work = Vec::new();
+            let mut anc_true_work = Vec::new();
+            let mut anc_false_work = Vec::new();
+            for n in [32usize, 128, 256] {
+                let root = tempfile::tempdir()?;
+                let repo = crate::write::init(root.path(), &init_opts)?;
+                let tree = repo.mktree(b"", false, false)?;
+                let mut chain = Vec::new();
+                for i in 0..n {
+                    let parents: Vec<_> = chain.last().copied().into_iter().collect();
+                    chain.push(repo.commit_tree(
+                        tree,
+                        &parents,
+                        &make_req(b"base\n", 1_700_000_000 + i as i64),
+                    )?);
+                }
+                let base = chain[n - 1];
+                let left1 = repo.commit_tree(tree, &[base], &make_req(b"l1\n", 1_700_001_000))?;
+                let left2 = repo.commit_tree(tree, &[left1], &make_req(b"l2\n", 1_700_001_001))?;
+                let right1 = repo.commit_tree(tree, &[base], &make_req(b"r1\n", 1_700_001_002))?;
+                let right2 =
+                    repo.commit_tree(tree, &[right1], &make_req(b"r2\n", 1_700_001_003))?;
+
+                ODB_FRONTIER_VISITS.set(0);
+                let got = repo.merge_bases(
+                    BStr::new(&left2.to_string()),
+                    BStr::new(&right2.to_string()),
+                    limits,
+                )?;
+                mb_work.push(ODB_FRONTIER_VISITS.get());
+                assert_eq!(got, vec![base]);
+
+                ODB_FRONTIER_VISITS.set(0);
+                assert!(repo.is_ancestor(
+                    BStr::new(&base.to_string()),
+                    BStr::new(&left2.to_string()),
+                    limits,
+                )?);
+                anc_true_work.push(ODB_FRONTIER_VISITS.get());
+
+                ODB_FRONTIER_VISITS.set(0);
+                assert!(!repo.is_ancestor(
+                    BStr::new(&right2.to_string()),
+                    BStr::new(&left2.to_string()),
+                    limits,
+                )?);
+                anc_false_work.push(ODB_FRONTIER_VISITS.get());
+            }
+            assert!(
+                mb_work.iter().all(|&v| v == mb_work[0] && v <= 6),
+                "{object_format:?} merge_bases work grew with history: {mb_work:?}"
+            );
+            assert!(
+                anc_true_work
+                    .iter()
+                    .all(|&v| v == anc_true_work[0] && v <= 4),
+                "{object_format:?} is_ancestor(true) work grew: {anc_true_work:?}"
+            );
+            assert!(
+                anc_false_work
+                    .iter()
+                    .all(|&v| v == anc_false_work[0] && v <= 6),
+                "{object_format:?} is_ancestor(false) work grew: {anc_false_work:?}"
+            );
+
+            // 2. Adversarial clock skew, identical timestamps, criss-cross,
+            //    octopus merges, root/self/duplicate inputs, disjoint roots,
+            //    and shallow boundaries.
+            let root = tempfile::tempdir()?;
+            let repo = crate::write::init(root.path(), &init_opts)?;
+            let tree = repo.mktree(b"", false, false)?;
+            let ancient = repo.commit_tree(tree, &[], &make_req(b"ancient\n", 4_000_000_000))?;
+            let mid = repo.commit_tree(tree, &[ancient], &make_req(b"mid\n", 0))?;
+            let lca = repo.commit_tree(tree, &[mid], &make_req(b"lca\n", 100))?;
+            // Secondary skewed path reaching `ancient` directly from both sides.
+            let left_tip = repo.commit_tree(tree, &[lca, ancient], &make_req(b"lt\n", 50))?;
+            let right_tip = repo.commit_tree(tree, &[lca, ancient], &make_req(b"rt\n", 60))?;
+            let full = {
+                let g = repo.commit_graph(&[left_tip, right_tip], limits)?;
+                repo.order_bases(&g, g.merge_bases()?)?
+            };
+            ODB_FRONTIER_VISITS.set(0);
+            let fast = repo.merge_bases(
+                BStr::new(&left_tip.to_string()),
+                BStr::new(&right_tip.to_string()),
+                limits,
+            )?;
+            assert_eq!(fast, vec![lca]);
+            assert_eq!(fast, full);
+            assert!(
+                ODB_FRONTIER_VISITS.get() <= 5,
+                "skewed single-LCA must collapse via bounded COVERED drain"
+            );
+
+            // Self / duplicate / root inputs.
+            assert_eq!(
+                repo.merge_bases(
+                    BStr::new(&left_tip.to_string()),
+                    BStr::new(&left_tip.to_string()),
+                    limits,
+                )?,
+                vec![left_tip]
+            );
+            assert!(repo.is_ancestor(
+                BStr::new(&left_tip.to_string()),
+                BStr::new(&left_tip.to_string()),
+                limits,
+            )?);
+            assert_eq!(
+                repo.merge_bases(
+                    BStr::new(&ancient.to_string()),
+                    BStr::new(&left_tip.to_string()),
+                    limits,
+                )?,
+                vec![ancient]
+            );
+            assert!(repo.is_ancestor(
+                BStr::new(&ancient.to_string()),
+                BStr::new(&left_tip.to_string()),
+                limits,
+            )?);
+            assert!(!repo.is_ancestor(
+                BStr::new(&left_tip.to_string()),
+                BStr::new(&ancient.to_string()),
+                limits,
+            )?);
+
+            // Criss-cross merge (two distinct LCAs with equal timestamps).
+            let cc_a = repo.commit_tree(tree, &[lca], &make_req(b"cca\n", 200))?;
+            let cc_b = repo.commit_tree(tree, &[lca], &make_req(b"ccb\n", 200))?;
+            let cc_l = repo.commit_tree(tree, &[cc_a, cc_b], &make_req(b"ccl\n", 200))?;
+            let cc_r = repo.commit_tree(tree, &[cc_b, cc_a], &make_req(b"ccr\n", 200))?;
+            let cc_full = {
+                let g = repo.commit_graph(&[cc_l, cc_r], limits)?;
+                repo.order_bases(&g, g.merge_bases()?)?
+            };
+            let cc_fast = repo.merge_bases(
+                BStr::new(&cc_l.to_string()),
+                BStr::new(&cc_r.to_string()),
+                limits,
+            )?;
+            assert_eq!(cc_fast.len(), 2);
+            assert_eq!(cc_fast, cc_full);
+            assert!(!repo.is_ancestor(
+                BStr::new(&cc_l.to_string()),
+                BStr::new(&cc_r.to_string()),
+                limits,
+            )?);
+
+            // Octopus merge (3 parents) + hypothetical merge bases with duplicates.
+            let octo_c = repo.commit_tree(tree, &[lca], &make_req(b"octoc\n", 150))?;
+            let octo = repo.commit_tree(
+                tree,
+                &[left_tip, right_tip, octo_c],
+                &make_req(b"octo\n", 300),
+            )?;
+            let many_roots = [octo_c, octo, right_tip, octo_c];
+            let many_expected = {
+                let g = repo.commit_graph(&many_roots, limits)?;
+                repo.order_bases(&g, g.hypothetical_bases(g.roots[0], &g.roots[1..]))?
+            };
+            assert_eq!(
+                repo.hypothetical_merge_bases(&many_roots, limits)?,
+                many_expected
+            );
+            assert!(repo.is_ancestor(
+                BStr::new(&octo_c.to_string()),
+                BStr::new(&octo.to_string()),
+                limits,
+            )?);
+
+            // Disjoint roots must return empty bases and false ancestry.
+            let orphan = repo.commit_tree(tree, &[], &make_req(b"orphan\n", 300))?;
+            assert!(
+                repo.merge_bases(
+                    BStr::new(&left_tip.to_string()),
+                    BStr::new(&orphan.to_string()),
+                    limits,
+                )?
+                .is_empty()
+            );
+            assert!(!repo.is_ancestor(
+                BStr::new(&orphan.to_string()),
+                BStr::new(&left_tip.to_string()),
+                limits,
+            )?);
+
+            // Shallow boundary cutting off `lca`: `mid` and `ancient` become unreachable
+            // through `lca` (only reachable via the direct second parent of `left_tip`/`right_tip`).
+            std::fs::write(root.path().join(".git/shallow"), format!("{lca}\n"))?;
+            let shallow_full = {
+                let g = repo.commit_graph(&[mid, lca], limits)?;
+                repo.order_bases(&g, g.merge_bases()?)?
+            };
+            assert!(shallow_full.is_empty());
+            assert!(
+                repo.merge_bases(
+                    BStr::new(&mid.to_string()),
+                    BStr::new(&lca.to_string()),
+                    limits,
+                )?
+                .is_empty()
+            );
+            assert!(!repo.is_ancestor(
+                BStr::new(&mid.to_string()),
+                BStr::new(&lca.to_string()),
+                limits,
+            )?);
+        }
+
+        // 3. Corrupt / missing parent & non-commit parent must fail closed.
+        let root = tempfile::tempdir()?;
+        let repo = crate::write::init(root.path(), &InitOptions::default())?;
+        let blob = repo.write_blob(b"not a commit\n")?;
+        let tree = repo.mktree(b"", false, false)?;
+        let missing_hex = "11".repeat(20);
+        let raw_missing_parent = format!(
+            "tree {tree}\nparent {missing_hex}\nauthor A <a@b> 100 +0000\ncommitter A <a@b> 100 +0000\n\nbroken\n"
+        );
+        let broken_missing =
+            repo.write_loose_object(ObjectKind::Commit, raw_missing_parent.as_bytes())?;
+        let raw_blob_parent = format!(
+            "tree {tree}\nparent {blob}\nauthor A <a@b> 100 +0000\ncommitter A <a@b> 100 +0000\n\nbadkind\n"
+        );
+        let broken_kind =
+            repo.write_loose_object(ObjectKind::Commit, raw_blob_parent.as_bytes())?;
+        let healthy = repo.commit_tree(tree, &[], &make_req(b"ok\n", 100))?;
+        // 4. Historic/synthetic commits accepted by `commit_parents()` (e.g.
+        //    unusual author/committer timestamp or missing `\n\n` message
+        //    separator) must remain accepted by `odb_frontier_walk`.
+        let raw_quirky_child = format!(
+            "tree {tree}\nparent {healthy}\nauthor Quirky <> bad-tz\ncommitter Quirky <> bad-tz"
+        );
+        let quirky_child =
+            repo.write_loose_object(ObjectKind::Commit, raw_quirky_child.as_bytes())?;
+        assert_eq!(
+            repo.merge_bases(
+                BStr::new(&healthy.to_string()),
+                BStr::new(&quirky_child.to_string()),
+                limits,
+            )?,
+            vec![healthy]
+        );
+        assert!(repo.is_ancestor(
+            BStr::new(&healthy.to_string()),
+            BStr::new(&quirky_child.to_string()),
+            limits,
+        )?);
+        assert!(
+            repo.merge_bases(
+                BStr::new(&broken_missing.to_string()),
+                BStr::new(&healthy.to_string()),
+                limits,
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            repo.merge_bases(
+                BStr::new(&broken_kind.to_string()),
+                BStr::new(&healthy.to_string()),
+                limits,
+            ),
+            Err(Error::UnexpectedKind {
+                expected: ObjectKind::Commit,
+                actual: ObjectKind::Blob,
+            })
+        ));
+        assert!(matches!(
+            repo.is_ancestor(
+                BStr::new(&healthy.to_string()),
+                BStr::new(&broken_kind.to_string()),
+                limits,
+            ),
+            Err(Error::UnexpectedKind {
+                expected: ObjectKind::Commit,
+                actual: ObjectKind::Blob,
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn dst_odb_frontier_state_machine_invariants_cycles_and_faults() -> Result<(), Error> {
+        let oid = |n: u8| id(n + 1);
+        let limits = GraphLimits::default();
+
+        // 1. Cyclic graphs must always terminate without panicking or looping.
+        //    When a cycle among common ancestors is expanded while another live
+        //    node remains, every cyclic candidate becomes COVERED and falls back
+        //    so `commit_graph()` / `Dag` reports `Error::GraphCycle`.
+        let a = oid(0)?;
+        let b = oid(1)?;
+        let c = oid(2)?;
+        let l = oid(3)?;
+        let r = oid(4)?;
+        let tail = oid(5)?;
+        let cyclic_expanded: HashMap<ObjectId, (Vec<ObjectId>, i64)> = HashMap::from([
+            (a, (vec![b], 20)),
+            (b, (vec![a], 25)),
+            (tail, (vec![], 5)),
+            (l, (vec![a, tail], 30)),
+            (r, (vec![b], 40)),
+        ]);
+        let outcome = odb_frontier_walk_with(&[l, r], limits, false, 128, 32, |node| {
+            cyclic_expanded
+                .get(&node)
+                .cloned()
+                .ok_or(Error::InvalidShallow)
+        })?;
+        assert_eq!(outcome, OdbFrontierOutcome::Fallback);
+
+        // Even when a cycle sits directly at the early-stop frontier, the walk
+        // terminates in bounded steps without looping or panicking.
+        let cyclic_frontier: HashMap<ObjectId, (Vec<ObjectId>, i64)> = HashMap::from([
+            (a, (vec![b], 10)),
+            (b, (vec![a], 20)),
+            (l, (vec![a], 30)),
+            (r, (vec![b], 40)),
+        ]);
+        let mut visits = 0usize;
+        let _ = odb_frontier_walk_with(&[l, r], limits, false, 128, 32, |node| {
+            visits += 1;
+            cyclic_frontier
+                .get(&node)
+                .cloned()
+                .ok_or(Error::InvalidShallow)
+        })?;
+        assert!(visits <= 4, "cyclic frontier must terminate in <= 4 visits");
+
+        // Self-loop must terminate cleanly.
+        let self_loop = HashMap::from([(a, (vec![a], 0)), (b, (vec![], 0))]);
+        let outcome = odb_frontier_walk_with(&[a, b], limits, false, 128, 32, |node| {
+            self_loop.get(&node).cloned().ok_or(Error::InvalidShallow)
+        })?;
+        assert_eq!(outcome, OdbFrontierOutcome::Exact(Vec::new()));
+
+        // 2. Extreme timestamps (i64::MIN, -1, 0, i64::MAX) across skewed DAGs
+        //    must match brute-force transitive closure 100%.
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let extreme_times = [i64::MIN, -1_000_000, -1, 0, 1, 100, i64::MAX];
+        for _ in 0..200 {
+            let n = 4 + (next() as usize % 9);
+            let ids: Vec<_> = (0..n).map(|i| oid(i as u8)).collect::<Result<_, _>>()?;
+            let mut parents = vec![Vec::<usize>::new(); n];
+            let mut times = vec![0i64; n];
+            for i in 0..n {
+                times[i] = extreme_times[next() as usize % extreme_times.len()];
+                for p in 0..i {
+                    if next() % 3 == 0 {
+                        parents[i].push(p);
+                    }
+                }
+            }
+            let by_id: HashMap<ObjectId, usize> = ids
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, id)| (id, i))
+                .collect();
+            let reach = |start: usize| -> Vec<bool> {
+                let mut vis = vec![false; n];
+                let mut stack = vec![start];
+                while let Some(u) = stack.pop() {
+                    if !vis[u] {
+                        vis[u] = true;
+                        stack.extend(&parents[u]);
+                    }
+                }
+                vis
+            };
+            let left = next() as usize % n;
+            let right = next() as usize % n;
+            let rl = reach(left);
+            let rr = reach(right);
+            let common: Vec<usize> = (0..n).filter(|&i| rl[i] && rr[i]).collect();
+            let expected_lcas: Vec<ObjectId> = common
+                .iter()
+                .copied()
+                .filter(|&cand| {
+                    !common
+                        .iter()
+                        .any(|&other| other != cand && reach(other)[cand])
+                })
+                .map(|i| ids[i])
+                .collect();
+            let expected_anc = rr[left];
+
+            let mb =
+                odb_frontier_walk_with(&[ids[left], ids[right]], limits, false, 64, 32, |id| {
+                    let idx = by_id[&id];
+                    Ok((parents[idx].iter().map(|&p| ids[p]).collect(), times[idx]))
+                })?;
+            match mb {
+                OdbFrontierOutcome::Exact(found) => assert_eq!(found, expected_lcas),
+                OdbFrontierOutcome::Fallback => assert!(expected_lcas.len() >= 2),
+                OdbFrontierOutcome::Ancestor(_) => unreachable!(),
+            }
+
+            let anc =
+                odb_frontier_walk_with(&[ids[left], ids[right]], limits, true, 64, 32, |id| {
+                    let idx = by_id[&id];
+                    Ok((parents[idx].iter().map(|&p| ids[p]).collect(), times[idx]))
+                })?;
+            assert_eq!(anc, OdbFrontierOutcome::Ancestor(expected_anc));
+        }
+
+        // 3. Node limit, drain limit, GraphLimits, and fault injection boundaries.
+        let chain: HashMap<ObjectId, (Vec<ObjectId>, i64)> = HashMap::from([
+            (a, (vec![], 1000)),
+            (b, (vec![a], 10)),
+            (c, (vec![b], 100)),
+            (l, (vec![c, a], 50)),
+            (r, (vec![c, a], 60)),
+        ]);
+        // Node cap too small -> clean Fallback.
+        assert_eq!(
+            odb_frontier_walk_with(&[l, r], limits, false, 3, 32, |id| Ok(chain[&id].clone()))?,
+            OdbFrontierOutcome::Fallback
+        );
+        // Zero drain limit with skewed duplicate candidate -> clean Fallback;
+        // drain limit >= 2 -> collapses to Exact([c]).
+        assert_eq!(
+            odb_frontier_walk_with(&[l, r], limits, false, 64, 0, |id| Ok(chain[&id].clone()))?,
+            OdbFrontierOutcome::Fallback
+        );
+        assert_eq!(
+            odb_frontier_walk_with(&[l, r], limits, false, 64, 4, |id| Ok(chain[&id].clone()))?,
+            OdbFrontierOutcome::Exact(vec![c])
+        );
+        // Fault injected on commit read propagates error without swallowing.
+        assert!(matches!(
+            odb_frontier_walk_with(&[l, r], limits, false, 64, 4, |id| {
+                if id == c {
+                    Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Commit,
+                        actual: ObjectKind::Tree,
+                    })
+                } else {
+                    Ok(chain[&id].clone())
+                }
+            }),
+            Err(Error::UnexpectedKind {
+                expected: ObjectKind::Commit,
+                actual: ObjectKind::Tree,
+            })
+        ));
+        // Tight GraphLimits are enforced without double-charging re-queued nodes.
+        assert!(matches!(
+            odb_frontier_walk_with(
+                &[l, r],
+                GraphLimits {
+                    max_commits: 2,
+                    max_parent_links: 100,
+                },
+                false,
+                64,
+                4,
+                |id| Ok(chain[&id].clone()),
+            ),
+            Err(Error::GraphLimit {
+                resource: "commits",
+                limit: 2,
+            })
+        ));
+        assert!(matches!(
+            odb_frontier_walk_with(
+                &[l, r],
+                GraphLimits {
+                    max_commits: 100,
+                    max_parent_links: 3,
+                },
+                false,
+                64,
+                4,
+                |id| Ok(chain[&id].clone()),
+            ),
+            Err(Error::GraphLimit {
+                resource: "parent links",
+                limit: 3,
+            })
+        ));
         Ok(())
     }
 }

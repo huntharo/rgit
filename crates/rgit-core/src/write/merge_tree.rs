@@ -165,6 +165,7 @@ impl Repository {
         use crate::log_show::{Commit, HistoryDiff, commit_subject};
         let common = self.common_anchor()?;
         let mut objects = InspectionObjects::new(self, &common)?;
+        objects.expect_long_walk();
         let (kind, bytes) = objects.read(id)?;
         if kind != ObjectKind::Commit {
             return Err(Error::UnexpectedKind {
@@ -352,11 +353,17 @@ impl Repository {
         let common = self.common_anchor()?;
         check_object_store(&common)?;
         let mut objects = InspectionObjects::new(self, &common)?;
-        let ours_id = self.commit_id(ours)?;
-        let theirs_id = self.commit_id(theirs)?;
-        let bases = match base {
-            Some(base) => vec![self.commit_id(base)?],
-            None => self.integration_bases(ours_id, theirs_id)?,
+        objects.expect_long_walk();
+        let (ours_id, theirs_id, bases) = match base {
+            Some(base) => {
+                let ids = self.commit_ids(&[ours, theirs, base])?;
+                (ids[0], ids[1], vec![ids[2]])
+            }
+            None => {
+                let ids = self.commit_ids(&[ours, theirs])?;
+                let bases = self.integration_bases(ids[0], ids[1])?;
+                (ids[0], ids[1], bases)
+            }
         };
         if bases.is_empty() && !allow_unrelated {
             return Err(Error::UnsupportedHistory("unrelated merge-tree histories"));
@@ -1531,6 +1538,7 @@ pub(super) fn virtual_base_with_options(
 ) -> Result<(Tree, Vec<u8>, Pending), Error> {
     let common = repo.common_anchor()?;
     let mut objects = InspectionObjects::new(repo, &common)?;
+    objects.expect_long_walk();
     let ctx = MergeContext::open(repo, &common, options)?;
     let mut virtuals = VirtualBases::default();
     virtuals.fold(repo, &mut objects, &ctx, bases, 1)

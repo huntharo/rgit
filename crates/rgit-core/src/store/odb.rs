@@ -36,6 +36,9 @@ const DELTA_LIMIT: usize = 512;
 const PEEL_LIMIT: usize = 64;
 const DELTA_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const DELTA_CACHE_MAX_ENTRIES: usize = 256;
+const LONG_WALK_DELTA_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const LONG_WALK_DELTA_CACHE_MAX_ENTRIES: usize = 16_384;
+const LONG_WALK_INDEX_PROMOTE_BUDGET: usize = 512 * 1024 * 1024;
 const SHARED_BASE_MIN: usize = 256 * 1024;
 // Leave room for neighboring roots even after one oversized object.
 const SHARED_BASE_MAX: usize = DELTA_CACHE_MAX_BYTES * 3 / 4;
@@ -1237,6 +1240,21 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Self::bounded(db, OBJECT_LIMIT)
     }
 
+    /// Enable long-walk read tuning (lazy `PointIndex` promotion up to a bounded
+    /// catalog budget, larger history pack windows, and expanded delta-base LRU).
+    /// Safe to call either before or after the first catalog open.
+    pub(crate) fn expect_long_walk(&mut self) {
+        self.long_walk = true;
+        if let Some(Some(catalog)) = &mut self.catalog
+            && !catalog.long_walk
+        {
+            catalog.enable_long_walk();
+        }
+        for alternate in &mut self.alternates {
+            alternate.expect_long_walk();
+        }
+    }
+
     /// Writers look up a bounded set of known IDs. Building a Bloom filter
     /// from a shard would charge each commit for unrelated loose history.
     /// Keep the 256-way fanout snapshot and the retry on a packed miss.
@@ -2012,15 +2030,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     if self.long_walk
                         && let Some(Some(catalog)) = &mut self.catalog
                     {
-                        catalog.long_walk = true;
-                        let mut budget = 128 * 1024 * 1024;
-                        for point in catalog
-                            .slots
-                            .iter_mut()
-                            .filter_map(|slot| slot.point.as_mut())
-                        {
-                            point.allow_resident(&mut budget);
-                        }
+                        catalog.enable_long_walk();
                     }
                 }
                 read(db, self.catalog.as_mut().and_then(Option::as_mut))
@@ -4318,6 +4328,21 @@ impl Catalog {
         }))
     }
 
+    fn enable_long_walk(&mut self) {
+        self.long_walk = true;
+        self.delta_cache.max_bytes = LONG_WALK_DELTA_CACHE_MAX_BYTES;
+        self.delta_cache.max_entries = LONG_WALK_DELTA_CACHE_MAX_ENTRIES;
+        let mut budget = LONG_WALK_INDEX_PROMOTE_BUDGET;
+        for slot in &mut self.slots {
+            if let Some(point) = slot.point.as_mut() {
+                point.allow_resident(&mut budget);
+            }
+            if let Some(pack) = slot.pack.as_mut() {
+                pack.history_reads();
+            }
+        }
+    }
+
     fn index(&mut self, slot: usize) -> Result<Option<&Index>, CatalogError> {
         self.index_ordered(slot, None)
     }
@@ -6015,6 +6040,82 @@ mod tests {
         for (key, (_, clock)) in &cache.entries {
             assert_eq!(cache.recency.get(clock), Some(key));
         }
+    }
+
+    #[test]
+    fn expect_long_walk_applies_before_and_after_catalog_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let id = loose::object_id(HashKind::Sha1, ObjectKind::Blob, b"hello")?;
+        let rows = vec![(id, record(vec![0x35], b"hello")?)];
+        let db = header_fixture(root.path(), HashKind::Sha1, &rows)?;
+
+        // Before catalog open.
+        let mut before = ReadSession::new(&db);
+        before.expect_long_walk();
+        let _ = before.read(id)?;
+        let catalog = before
+            .catalog
+            .as_ref()
+            .and_then(Option::as_ref)
+            .ok_or("catalog missing")?;
+        assert!(catalog.long_walk);
+        assert_eq!(
+            catalog.delta_cache.max_bytes,
+            LONG_WALK_DELTA_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            catalog.delta_cache.max_entries,
+            LONG_WALK_DELTA_CACHE_MAX_ENTRIES
+        );
+
+        // After catalog open.
+        let mut after = ReadSession::new(&db);
+        let _ = after.read(id)?;
+        after.expect_long_walk();
+        let catalog = after
+            .catalog
+            .as_ref()
+            .and_then(Option::as_ref)
+            .ok_or("catalog missing")?;
+        assert!(catalog.long_walk);
+        assert_eq!(
+            catalog.delta_cache.max_bytes,
+            LONG_WALK_DELTA_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            catalog.delta_cache.max_entries,
+            LONG_WALK_DELTA_CACHE_MAX_ENTRIES
+        );
+
+        // Propagation to alternate object databases (both before and after open).
+        let alt_root = tempfile::tempdir()?;
+        let alt_id = loose::object_id(HashKind::Sha1, ObjectKind::Blob, b"alt-hello")?;
+        let alt_rows = vec![(alt_id, record(vec![0x39], b"alt-hello")?)];
+        let alt_db =
+            std::sync::Arc::new(header_fixture(alt_root.path(), HashKind::Sha1, &alt_rows)?);
+        let mut with_alt = ReadSession::new(&db);
+        with_alt
+            .alternates
+            .push(ReadSession::new(std::sync::Arc::clone(&alt_db)));
+        with_alt.expect_long_walk();
+        assert!(with_alt.alternates[0].long_walk);
+        let _ = with_alt.alternates[0].read(alt_id)?;
+        let alt_catalog = with_alt.alternates[0]
+            .catalog
+            .as_ref()
+            .and_then(Option::as_ref)
+            .ok_or("alternate catalog missing")?;
+        assert!(alt_catalog.long_walk);
+        assert_eq!(
+            alt_catalog.delta_cache.max_bytes,
+            LONG_WALK_DELTA_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            alt_catalog.delta_cache.max_entries,
+            LONG_WALK_DELTA_CACHE_MAX_ENTRIES
+        );
+        Ok(())
     }
 
     #[test]
