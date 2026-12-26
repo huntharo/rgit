@@ -1250,6 +1250,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         {
             catalog.enable_long_walk();
         }
+        for alternate in &mut self.alternates {
+            alternate.expect_long_walk();
+        }
     }
 
     /// Writers look up a bounded set of known IDs. Building a Bloom filter
@@ -6082,6 +6085,34 @@ mod tests {
         );
         assert_eq!(
             catalog.delta_cache.max_entries,
+            LONG_WALK_DELTA_CACHE_MAX_ENTRIES
+        );
+
+        // Propagation to alternate object databases (both before and after open).
+        let alt_root = tempfile::tempdir()?;
+        let alt_id = loose::object_id(HashKind::Sha1, ObjectKind::Blob, b"alt-hello")?;
+        let alt_rows = vec![(alt_id, record(vec![0x39], b"alt-hello")?)];
+        let alt_db =
+            std::sync::Arc::new(header_fixture(alt_root.path(), HashKind::Sha1, &alt_rows)?);
+        let mut with_alt = ReadSession::new(&db);
+        with_alt
+            .alternates
+            .push(ReadSession::new(std::sync::Arc::clone(&alt_db)));
+        with_alt.expect_long_walk();
+        assert!(with_alt.alternates[0].long_walk);
+        let _ = with_alt.alternates[0].read(alt_id)?;
+        let alt_catalog = with_alt.alternates[0]
+            .catalog
+            .as_ref()
+            .and_then(Option::as_ref)
+            .ok_or("alternate catalog missing")?;
+        assert!(alt_catalog.long_walk);
+        assert_eq!(
+            alt_catalog.delta_cache.max_bytes,
+            LONG_WALK_DELTA_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            alt_catalog.delta_cache.max_entries,
             LONG_WALK_DELTA_CACHE_MAX_ENTRIES
         );
         Ok(())

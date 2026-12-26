@@ -410,8 +410,7 @@ impl Repository {
                         actual,
                     });
                 }
-                let commit = crate::log_show::Commit::parse(&data, hash)?;
-                Ok((commit.parents, commit.committer.seconds))
+                commit_parents_and_time(&data, hash)
             },
         )
     }
@@ -1406,6 +1405,33 @@ pub(crate) fn commit_parents(data: &[u8], hash: HashKind) -> Result<Vec<ObjectId
                     .is_some_and(|line| line.starts_with(b"committer "))
             {
                 return Ok(parents);
+            }
+            break;
+        }
+        parents.push(object_link_line(header, b"parent ", hash)?);
+    }
+    Err(store_corrupt("Malformed commit identity headers"))
+}
+
+/// Single-pass parent + best-effort committer-timestamp decoder with exact
+/// header validation parity against [`commit_parents`]. The returned timestamp
+/// is strictly a priority hint (falling back to `0` if non-standard) so
+/// historic/synthetic commits accepted by `commit_graph()` remain accepted.
+fn commit_parents_and_time(data: &[u8], hash: HashKind) -> Result<(Vec<ObjectId>, i64), Error> {
+    let mut headers = data.lines();
+    object_link_line(headers.next().unwrap_or_default(), b"tree ", hash)?;
+    let mut parents = Vec::new();
+    for header in &mut headers {
+        if !header.starts_with(b"parent ") {
+            if header.starts_with(b"author ")
+                && let Some(committer) = headers
+                    .next()
+                    .and_then(|line| line.strip_prefix(b"committer "))
+            {
+                let time = crate::log_show::Person::parse(committer)
+                    .map(|person| person.seconds)
+                    .unwrap_or(0);
+                return Ok((parents, time));
             }
             break;
         }
@@ -2515,6 +2541,27 @@ mod tests {
         let broken_kind =
             repo.write_loose_object(ObjectKind::Commit, raw_blob_parent.as_bytes())?;
         let healthy = repo.commit_tree(tree, &[], &make_req(b"ok\n", 100))?;
+        // 4. Historic/synthetic commits accepted by `commit_parents()` (e.g.
+        //    unusual author/committer timestamp or missing `\n\n` message
+        //    separator) must remain accepted by `odb_frontier_walk`.
+        let raw_quirky_child = format!(
+            "tree {tree}\nparent {healthy}\nauthor Quirky <> bad-tz\ncommitter Quirky <> bad-tz"
+        );
+        let quirky_child =
+            repo.write_loose_object(ObjectKind::Commit, raw_quirky_child.as_bytes())?;
+        assert_eq!(
+            repo.merge_bases(
+                BStr::new(&healthy.to_string()),
+                BStr::new(&quirky_child.to_string()),
+                limits,
+            )?,
+            vec![healthy]
+        );
+        assert!(repo.is_ancestor(
+            BStr::new(&healthy.to_string()),
+            BStr::new(&quirky_child.to_string()),
+            limits,
+        )?);
         assert!(
             repo.merge_bases(
                 BStr::new(&broken_missing.to_string()),
