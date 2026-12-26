@@ -9538,6 +9538,18 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cache_tree.rs::staged_file_replaces_empty_cache_tree_and_its_descendants"
     },
+    "REQ-IDX-934": {
+      "statement": "Replacing TREE preserves v4 row offsets and IEOT and recomputes the trailing EOIE header digest and index checksum in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/switch.rs::replacing_cache_tree_recomputes_eoie_after_the_offset_table"
+    },
+    "REQ-IDX-935": {
+      "statement": "An ordinary commit refreshes a dirty TREE with one index lock after releasing its reference locks and skips index publication when TREE is valid.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cli_suite/write_lock_budget.rs::write_commands_stay_within_lock_and_flush_budgets"
+    },
     "REQ-PARITY-840": {
       "statement": "Archive emits a gitlink as an empty directory beneath a directory prefix.",
       "tier": "os_oracle",

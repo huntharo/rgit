@@ -245,8 +245,8 @@ fn check_cache(
         let session = reader.session(&anchors.common, hash)?;
         let sync = crate::fsx::current_fsync_policy().should_sync(FsyncComponent::LooseObject);
         let objects = anchors.objects()?;
-        let sync = sync || object::failpoint_active();
-        let loose = if !sync {
+        let serial = object::failpoint_active();
+        let loose = if !serial {
             let ids = cache
                 .dirs
                 .iter()
@@ -255,7 +255,11 @@ fn check_cache(
                 .filter_map(|(_, node)| node.cached.map(|(_, id)| id.oid()))
                 .filter(|&oid| session.may_be_loose(oid))
                 .collect();
-            switch::loose_objects(objects, &ids)?
+            let loose = switch::loose_objects(objects, &ids)?;
+            if sync {
+                object::sync_cached_loose(objects, &loose)?;
+            }
+            loose
         } else {
             Default::default()
         };
@@ -277,7 +281,7 @@ fn check_cache(
                 cache.dirs[i].cached = None;
                 continue;
             }
-            let local = if sync {
+            let local = if serial {
                 session.may_be_loose(id.oid()) && object::existing_loose(objects, &id)?
             } else {
                 loose.contains(&id.oid())

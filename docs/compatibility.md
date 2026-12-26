@@ -212,8 +212,12 @@ directory uses the canonical mode, as in Git. A patch introducing a new
 
 After publishing objects, ordinary commit and write-tree can refresh
 `TREE` under `index.lock` if the original index bytes still match.
-A competing writer can prevent this optional refresh. Commit with selected
-paths keeps the committed projection separate from the published index.
+Ordinary commit releases its reference locks before this optional index
+publication. A competing writer can prevent the refresh. A fully valid
+cache needs no index lock. When loose-object syncing is enabled, commit
+verifies and syncs distinct cached loose trees in bounded batches. Commit
+with selected paths keeps the committed projection separate from the
+published index.
 
 ### Index reuse during add and commit (PWR-858)
 

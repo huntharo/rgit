@@ -123,7 +123,14 @@ fn write_commands_stay_within_lock_and_flush_budgets() -> Result {
         // Blobs, then the index.
         (&["add", "."], &[("index", 1)], 2),
         // Trees and the commit, then the reference with both reflog lines.
+        // Measure the dirty TREE refresh separately below.
         (&["commit", "-m", "edit"], &[("HEAD", 1), ("main", 1)], 2),
+        // With a valid TREE there is no index publication.
+        (
+            &["commit", "--allow-empty", "-m", "cached"],
+            &[("HEAD", 1), ("main", 1)],
+            2,
+        ),
         // Journal, worktree, index, HEAD. The index is locked once: its
         // stat data is part of the first publication.
         (
@@ -146,7 +153,28 @@ fn write_commands_stay_within_lock_and_flush_budgets() -> Result {
         )?;
     }
     for (args, locks, flushes) in budgets {
-        let trace = Trace::run(root, args)?;
+        let mut trace = Trace::run(root, args)?;
+        if *args == ["commit", "-m", "edit"] {
+            // Cache publication gets one lock and one flush, after the
+            // reference locks are released. Keep the original commit budget.
+            let split = trace
+                .0
+                .iter()
+                .position(|(event, name)| event == "acquire" && name == "index")
+                .ok_or("missing cache-tree refresh")?;
+            let refresh = Trace(trace.0.split_off(split));
+            assert!(trace.0.iter().any(|(e, n)| e == "release" && n == "HEAD"));
+            assert!(trace.0.iter().any(|(e, n)| e == "publish" && n == "main"));
+            assert_eq!(refresh.acquired(), BTreeMap::from([("index", 1)]));
+            assert!(
+                refresh
+                    .0
+                    .iter()
+                    .any(|(e, n)| e == "publish" && n == "index")
+            );
+            refresh.assert_published_after_flush();
+            assert!(refresh.count("flush") <= 1, "{:?}", refresh.0);
+        }
         assert_eq!(
             trace.acquired(),
             locks.iter().copied().collect(),

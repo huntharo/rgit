@@ -220,19 +220,31 @@ impl Cache {
         }
     }
 
-    /// Keep other extensions and the exact row bytes. EOIE describes the
-    /// previous extension layout and cannot survive a changed TREE.
+    /// Row offsets (including IEOT) stay valid. Rebuild a trailing EOIE
+    /// because replacing TREE can change the order and sizes of headers.
     pub(crate) fn replace(&self, view: &IndexView) -> Result<Vec<u8>, Error> {
+        use crate::inspection::{append_eoie, hash_bytes};
+        let mut headers = view.extension(b"EOIE").map(|_| Vec::new());
         let mut out = view.data[..view.extensions.0].to_vec();
         for (tag, data) in crate::index_ext::extensions(view.extension_bytes())? {
             if !matches!(&tag, b"TREE" | b"EOIE") {
+                let start = out.len();
                 out.extend_from_slice(&tag);
                 out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                if let Some(headers) = &mut headers {
+                    headers.extend_from_slice(&out[start..]);
+                }
                 out.extend_from_slice(data);
             }
         }
-        out.extend_from_slice(&self.extension()?);
-        out.extend_from_slice(crate::inspection::hash_bytes(view.hash, &out)?.as_bytes());
+        let tree = self.extension()?;
+        out.extend_from_slice(&tree);
+        if let Some(mut headers) = headers {
+            headers.extend_from_slice(&tree[..8]);
+            let end = u32::try_from(view.extensions.0).map_err(|_| super::KernelError::Overflow)?;
+            append_eoie(&mut out, end, hash_bytes(view.hash, &headers)?);
+        }
+        out.extend_from_slice(hash_bytes(view.hash, &out)?.as_bytes());
         Ok(out)
     }
 

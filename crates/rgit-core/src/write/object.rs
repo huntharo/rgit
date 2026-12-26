@@ -484,6 +484,35 @@ fn sync_existing_batch(files: &[File]) -> Result<(), Error> {
     sync_batch(files, true, hand_over)
 }
 
+/// Cached trees have no new payload to install. Give their verified loose
+/// copies the same bounded file and directory syncs as install_batch_shared.
+pub(super) fn sync_cached_loose(objects: &Anchor, ids: &BTreeSet<oid::Oid>) -> Result<(), Error> {
+    let mut files = Vec::new();
+    let mut fanouts = BTreeSet::new();
+    for &oid in ids {
+        let id = ObjectId::from(oid);
+        let (fanout, name) = loose_names_bytes(&id)?;
+        let fan = objects.sub(&fanout)?;
+        files.push(verify_loose_object(&fan, &name, &id)?);
+        fanouts.insert(fanout);
+        if files.len() == BATCH_CHUNK_SIZE {
+            sync_existing_batch(&files)?;
+            files.clear();
+        }
+    }
+    sync_existing_batch(&files)?;
+    drop(files);
+    let mut dirs = Vec::new();
+    for fanout in fanouts {
+        dirs.push((false, objects.sub(&fanout)?));
+        if dirs.len() == BATCH_CHUNK_SIZE {
+            sync_dirs_batch(&dirs, true)?;
+            dirs.clear();
+        }
+    }
+    sync_dirs_batch(&dirs, true)
+}
+
 /// Make every file durable before any of them is linked. One drive flush
 /// covers a whole batch on Darwin. Elsewhere each file needs its own sync,
 /// issued in parallel so the kernel can coalesce the flushes.

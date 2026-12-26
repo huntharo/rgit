@@ -252,6 +252,13 @@ fn commit_batches_syncs_without_skipping_existing_loose_trees() -> Result {
         fs::create_dir(&dir)?;
         fs::write(dir.join(format!("f{i}")), "data")?;
     }
+    // Aliases share d0's tree ID. The file-sync budget below counts IDs,
+    // even when multiple directories in the cache name the same object.
+    for i in 0..8 {
+        let dir = root.join(format!("alias{i}"));
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("f0"), "data")?;
+    }
     git(root, &["add", "."])?;
     let tree = git(root, &["write-tree"])?;
     // Under default core.fsync (committed,-loose-object), commit skips loose-object fsyncs.

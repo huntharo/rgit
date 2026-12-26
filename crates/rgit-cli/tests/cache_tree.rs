@@ -158,11 +158,17 @@ fn mixed_edits_preserve_only_untouched_directories() -> Result {
             let (oracle, actual) = (left.path(), right.path());
             let legacy = fixture(actual, hash)?;
             fixture(oracle, hash)?;
+            // Cover both encodings in the default run. Extended seeds cross
+            // the other hash/encoding combinations without doubling CI time.
+            let v4 = (seed % 2 == 0) == (hash == "sha256");
             let mut id = b"legacy\x001 0\n".to_vec();
             for i in (0..legacy.len()).step_by(2) {
                 id.push(u8::from_str_radix(&legacy[i..i + 2], 16)?);
             }
             for root in [oracle, actual] {
+                if v4 {
+                    git(root, &["config", "index.version", "4"])?;
+                }
                 git(root, &["branch", "base"])?;
                 fs::create_dir_all(root.join("src/deep"))?;
                 for file in ["src/deep/file", "src/deep/spare"] {
@@ -176,6 +182,12 @@ fn mixed_edits_preserve_only_untouched_directories() -> Result {
                 git(oracle, args)?;
                 candidate(actual, args)?;
                 let image = fs::read(actual.join(".git/index"))?;
+                if v4 {
+                    assert_eq!(image[7], 4, "{msg}");
+                    let width = legacy.len() / 2;
+                    let marker = image.len() - 12 - 2 * width;
+                    assert_eq!(&image[marker..marker + 4], b"EOIE", "{msg}");
+                }
                 assert!(
                     image.windows(id.len()).any(|s| s == id),
                     "{msg} lost legacy node"
@@ -197,6 +209,9 @@ fn mixed_edits_preserve_only_untouched_directories() -> Result {
                 );
                 Ok(())
             };
+            if v4 {
+                check(&["update-index", "--index-version", "4"])?;
+            }
             check(&["add", "src"])?;
             check(&["commit", "-qm", "start"])?;
             let mut state = seed as u64 + 1;
@@ -245,23 +260,38 @@ fn mixed_edits_preserve_only_untouched_directories() -> Result {
 
 #[test]
 fn refresh_loses_to_concurrent_staging() -> Result {
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path();
-    fixture(root, "sha1")?;
-    fs::write(root.join("touch"), "first")?;
-    candidate(root, &["add", "touch"])?;
-    let paused = crate::lifecycle_support::crash::Paused::spawn(
-        command(Driver::Rgit, root).args(["commit", "-qm", "first"]),
-        "commit.objects-written",
-    )?;
-    fs::write(root.join("touch"), "second")?;
-    git(root, &["add", "touch"])?;
-    let concurrent = fs::read(root.join(".git/index"))?;
-    let result = paused.release()?;
-    assert!(result.status.success(), "{result:?}");
-    assert_eq!(fs::read(root.join(".git/index"))?, concurrent);
-    assert_eq!(git(root, &["show", ":touch"])?.stdout, b"second");
-    assert_eq!(git(root, &["show", "HEAD:touch"])?.stdout, b"first");
+    for (point, hash) in [
+        ("commit.objects-written", "sha1"),
+        ("commit.ref-locked", "sha256"),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fixture(root, hash)?;
+        fs::write(root.join("touch"), "first")?;
+        candidate(root, &["add", "touch"])?;
+        let paused = crate::lifecycle_support::crash::Paused::spawn(
+            command(Driver::Rgit, root).args(["commit", "-qm", "first"]),
+            point,
+        )?;
+        let lock = root.join(".git/index.lock");
+        assert!(!lock.exists(), "{point}");
+        fs::write(root.join("touch"), "second")?;
+        git(root, &["add", "touch"])?;
+        let concurrent = fs::read(root.join(".git/index"))?;
+        let result = paused.release()?;
+        assert!(result.status.success(), "{point}: {result:?}");
+        assert!(!lock.exists(), "{point}");
+        assert_eq!(fs::read(root.join(".git/index"))?, concurrent, "{point}");
+        assert_eq!(git(root, &["show", ":touch"])?.stdout, b"second");
+        assert_eq!(git(root, &["show", "HEAD:touch"])?.stdout, b"first");
+        // The next refresh must converge on the other writer's staged tree.
+        let tree = candidate(root, &["write-tree"])?;
+        let name = format!("{}:touch", std::str::from_utf8(&tree)?.trim());
+        assert_eq!(git(root, &["show", &name])?.stdout, b"second");
+        let refreshed = fs::read(root.join(".git/index"))?;
+        assert_eq!(git(root, &["write-tree"])?.stdout, tree);
+        assert_eq!(fs::read(root.join(".git/index"))?, refreshed);
+    }
     Ok(())
 }
 
