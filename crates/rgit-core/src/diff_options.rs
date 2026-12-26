@@ -8,6 +8,8 @@ use similar::{DiffOp, DiffTag, group_diff_ops};
 use crate::{Error, log_show::FileStat};
 
 pub(crate) mod alignment;
+#[doc(hidden)]
+pub use alignment::alignment_work;
 pub(crate) mod counts;
 pub(crate) mod funcname;
 pub(crate) mod heading;

@@ -1249,10 +1249,14 @@ function context, an identical tail is ignored in 1024-byte blocks before
 the comparison, as in Git. The cost limit grows with the file size and is
 verified up to nine million lines. `--minimal` searches exactly for 2^32
 steps and then applies the default limits. Git has no such bound.
-`--patience`, `--histogram` and `--anchored` slide changes the same way but
-can still choose other anchors than Git. The hunk ranges of
-`--function-context` and `--ignore-blank-lines` can still differ from Git
-for the same changed lines. Combined diffs, word diffs and patience merges
+`--patience` and `--histogram` count common leading and trailing lines
+when selecting anchors. Even a pure insertion or deletion can change
+which run histogram selects. When a histogram change slides next to a
+change on the other side, rgit waits for merges on the moving side to
+finish. It then searches each resulting replacement once with Myers,
+starting with the side that moved (PWR-1007).
+With `--function-context` or `--ignore-blank-lines`, hunk ranges can differ
+from Git for the same changed lines. Combined diffs, word diffs and patience merges
 use the same search and sliding without the indent heuristic, and can differ
 from Git. `log -L` applies the heuristic, but prints no heading text and can
 still select another range beside a change. `log -p` and `show` with default
@@ -4157,9 +4161,9 @@ object format. Outside a repository they use SHA-1.
 
 Seeded comparisons with Git 2.56.0 and 2.56.1 leave these differences:
 
-- `--histogram` can align files that repeat many lines differently. This
-  affects about 0.6% of adversarial file pairs, and none in the tests whose
-  lines are mostly distinct.
+- `--histogram`, `--patience` and `--anchored` can still select different
+  matches on ambiguous inputs. In particular, rgit falls back to Myers
+  when it reaches the anchor recursion or scan limit.
 - C Git's similarity hash can collide, and rgit's does not. Scores then differ
   slightly, most visibly for long runs of one byte, and can change which of
   several near-equal files pair. This affected 3 of 1,200 random trees with
