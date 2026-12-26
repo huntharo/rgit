@@ -8,6 +8,10 @@
 //! first object write; only lock contention or a concurrent reference move
 //! discovered at publication can leave new, unreferenced objects behind.
 
+#[path = "commit_cache.rs"]
+mod cache;
+pub(super) use cache::Input as TreeInput;
+
 use std::collections::HashSet;
 
 use rgit_kernel::object::identity_forbidden_byte;
@@ -36,7 +40,7 @@ pub struct Signature {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitRequest {
-    /// Final message bytes, written verbatim (the CLI owns cleanup/joining).
+    /// Message after CLI cleanup, before Git's UTF-8 encoding step.
     pub message: Vec<u8>,
     pub author: Signature,
     pub committer: Signature,
@@ -45,7 +49,7 @@ pub struct CommitRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmendRequest {
-    /// None reuses the original message byte for byte.
+    /// None reuses the original message before UTF-8 encoding.
     pub message: Option<Vec<u8>>,
     /// None preserves the original author and author date.
     pub author: Option<Signature>,
@@ -284,8 +288,9 @@ impl Repository {
         let _fsync = self.enter_fsync_policy()?;
         let anchors = RefAnchors::open(self)?;
         super::object::check_object_store(&anchors.common)?;
-        let plan = self.plan_tree_from_index(&anchors, None)?;
+        let mut plan = self.plan_tree_from_index(&anchors, None)?;
         self.write_planned_trees(&anchors.common, &plan)?;
+        plan.refresh_index(&anchors.git);
         Ok(plan.root)
     }
 
@@ -297,19 +302,14 @@ impl Repository {
         parent: Option<ObjectId>,
     ) -> Result<TreePlan, Error> {
         let index = self.read_index_view(&anchors.git)?;
-        if parent.is_some()
-            && !super::object::failpoint_active()
-            && let Some(cache) = index.extension(b"TREE").and_then(|data| {
-                crate::status::cache_tree::CacheTree::parse(data, self.object_hash())
-            })
-            && index.iter().all(|entry| {
-                entry.stage == 0 && check_index_entry(entry, self.object_hash()).is_ok()
-            })
-        {
-            return self.plan_cached_index(anchors, &index, cache);
-        }
-        let reuse = parent.is_some() || index.extension(b"TREE").is_some();
-        self.plan_tree_from_entries(anchors, index.iter(), &HashSet::new(), reuse)
+        self.plan_index_view(
+            anchors,
+            index,
+            TreeInput::Commit {
+                parent,
+                staged: None,
+            },
+        )
     }
 
     /// Plan the trees of an index image that has usable `TREE` data, with
@@ -317,12 +317,11 @@ impl Repository {
     pub(super) fn plan_cached_image(&self, image: &[u8]) -> Result<Option<TreePlan>, Error> {
         use crate::store::index::{Decoded, IndexView};
         let hash = self.object_hash();
-        let view =
-            IndexView::decode_unchecked(image.to_vec(), hash, std::time::SystemTime::UNIX_EPOCH)?;
+        let view = IndexView::read(image.to_vec(), hash, std::time::SystemTime::UNIX_EPOCH)?;
         let Decoded::View(index) = view else {
             return Ok(None);
         };
-        let Some(cache) = index
+        let Some(_) = index
             .extension(b"TREE")
             .and_then(|data| crate::status::cache_tree::CacheTree::parse(data, hash))
         else {
@@ -335,104 +334,8 @@ impl Repository {
         {
             return Ok(None);
         }
-        self.plan_cached_index(&RefAnchors::open(self)?, &index, cache)
+        self.plan_index_view(&RefAnchors::open(self)?, index, TreeInput::CachedImage)
             .map(Some)
-    }
-
-    /// A TREE record can propose an identity, never a path range or
-    /// availability. Derive both the ID and range from validated rows. An
-    /// existing packed tree needs no write or durability barrier. Loose
-    /// trees still go through the same authentication and sync batch.
-    fn plan_cached_index(
-        &self,
-        anchors: &RefAnchors,
-        index: &crate::store::index::IndexView,
-        cache: crate::status::cache_tree::CacheTree<'_>,
-    ) -> Result<TreePlan, Error> {
-        use crate::status::cache_tree::CacheTree;
-        let hash = self.object_hash();
-        let known: HashSet<_> = cache.valid_ids().into_iter().collect();
-        let mut plan = TreePlan {
-            root: ObjectId::empty_tree(hash),
-            objects: Vec::new(),
-            seen: HashSet::new(),
-        };
-        let mut batch = TreeBatch {
-            parallel: true,
-            ..TreeBatch::default()
-        };
-        let mut ranges = Vec::new();
-        CacheTree::visit_rows(index.iter(), hash, |range, id, data| {
-            plan.root = id;
-            if known.contains(&id) {
-                ranges.push((range, id));
-            }
-            if plan.seen.insert(id) {
-                batch.bytes += data.len();
-                batch.rows.push((id, data));
-                if batch.bytes >= 4 * 1024 * 1024 || batch.rows.len() >= 8192 {
-                    batch.flush(hash, anchors, &mut plan)?;
-                }
-            }
-            Ok(())
-        })?;
-        batch.flush(hash, anchors, &mut plan)?;
-        // Only a tree resolved from durable storage can cover leaves.
-        // Descendants close first. A loose or missing ancestor must not
-        // override a reusable sibling or child.
-        let pending: HashSet<_> = plan.objects.iter().map(|(id, _)| *id).collect();
-        let mut covered = vec![false; index.len()];
-        let mut end = index.len();
-        for (range, id) in ranges.into_iter().rev() {
-            if range.end <= end && !pending.contains(&id) {
-                end = range.start;
-                covered[range].fill(true);
-            }
-        }
-        let mut blobs = Vec::new();
-        for (position, cached) in covered.into_iter().enumerate() {
-            if !cached && let Some(entry) = index.get(position) {
-                blobs.push((position, entry.id));
-            }
-        }
-        self.verify_staged(anchors, blobs, || Ok(plan))
-    }
-
-    fn plan_tree_from_entries<'a>(
-        &self,
-        anchors: &RefAnchors,
-        entries: impl Iterator<Item = crate::store::index::EntryRef<'a>>,
-        staged_objects: &HashSet<ObjectId>,
-        reuse: bool,
-    ) -> Result<TreePlan, Error> {
-        let hash = self.object_hash();
-        let count = entries.size_hint().0;
-        let mut files = Vec::with_capacity(count);
-        let mut blobs = Vec::with_capacity(count);
-        let mut invalid = None;
-        for entry in entries {
-            // A later conflict still takes precedence over an unsupported row.
-            if entry.stage != 0 {
-                return Err(Error::UnmergedIndex);
-            }
-            if invalid.is_some() {
-                continue;
-            }
-            if let Err(error) = check_index_entry(entry, hash) {
-                invalid = Some(error);
-                continue;
-            }
-            if !staged_objects.contains(&entry.id) {
-                blobs.push((files.len(), entry.id));
-            }
-            files.push((entry.path, entry.mode, entry.id));
-        }
-        if let Some(error) = invalid {
-            return Err(error);
-        }
-        self.verify_staged(anchors, blobs, || {
-            Self::plan_with_existing(hash, &files, reuse.then_some(anchors))
-        })
     }
 
     fn verify_staged(
@@ -995,18 +898,41 @@ impl Repository {
                 ));
             }
         }
-        let plan = if let Some(staged) = &staged {
-            let objects = staged.blobs.iter().map(|blob| blob.id).collect();
-            self.plan_tree_from_entries(
-                &anchors,
-                projected
-                    .as_deref()
-                    .unwrap_or(&staged.state.entries)
+        let mut stage_image = None;
+        let mut plan = if let Some(staged) = &staged {
+            use crate::store::index::{Decoded, IndexView, cache_tree::Cache};
+            let image = if let Some(rows) = &projected {
+                let entries = rows
                     .iter()
-                    .map(super::index::stat_row),
-                &objects,
-                parent_tree.is_some(),
-            )?
+                    .map(StoredEntry::kernel_entry)
+                    .collect::<Vec<_>>();
+                super::switch::encode_index(hash, staged.state.version, &entries)?
+            } else {
+                super::index::encode_index(&staged.state)?
+            };
+            let image = match staged.snapshot.as_deref() {
+                Some(old) => Cache::carry(hash, old, image)?,
+                None => image,
+            };
+            let Decoded::View(view) =
+                IndexView::decode_unchecked(image, hash, staged.state.modified)?
+            else {
+                return Err(Error::UnsupportedCapability("commit -a sparse projection"));
+            };
+            let objects = staged.blobs.iter().map(|blob| blob.id).collect();
+            let mut plan = self.plan_index_view(
+                &anchors,
+                view,
+                TreeInput::Commit {
+                    parent: parent_tree,
+                    staged: Some(&objects),
+                },
+            )?;
+            let refresh = plan.refresh.take();
+            if projected.is_none() {
+                stage_image = refresh.map(|r| r.image);
+            }
+            plan
         } else {
             self.plan_tree_from_index(&anchors, parent_tree)?
         };
@@ -1041,6 +967,7 @@ impl Repository {
         data.extend_from_slice(&format_signature(committer));
         data.extend_from_slice(b"\n\n");
         data.extend_from_slice(&message);
+        let mut data = encode_commit_utf8(data);
         if let Some(signer) = signer {
             signer.sign_commit(hash, &mut data)?;
         }
@@ -1078,7 +1005,10 @@ impl Repository {
                 &self.inner,
                 &anchors.git,
                 staged.snapshot.as_deref(),
-                super::index::encode_index(&staged.state)?,
+                match stage_image {
+                    Some(image) => image,
+                    None => super::index::encode_index(&staged.state)?,
+                },
                 crate::SplitRequest::Config,
                 crate::UntrackedRequest::Config,
             )?;
@@ -1139,6 +1069,7 @@ impl Repository {
             index.publish_synced()?;
             super::commit_all::clear(&anchors.git)?;
         }
+        plan.refresh_index(&anchors.git);
         post_commit(hook_options.as_ref());
         if let Some(options) = hook_options
             && amend
@@ -1280,6 +1211,7 @@ impl Repository {
             root: ObjectId::empty_tree(hash),
             objects: Vec::new(),
             seen: HashSet::new(),
+            refresh: None,
         };
         let mut batch = TreeBatch::default();
         let mut stack = vec![TreeLevel::default()];
@@ -1533,6 +1465,17 @@ pub(super) struct TreePlan {
     pub(super) root: ObjectId,
     pub(super) objects: Vec<(ObjectId, Vec<u8>)>,
     seen: HashSet<ObjectId>,
+    refresh: Option<cache::Refresh>,
+}
+
+impl TreePlan {
+    pub(super) fn refresh_index(&mut self, git: &Anchor) {
+        if let Some(refresh) = self.refresh.take() {
+            // The tree/ref is already durable. Failure to refresh optional
+            // metadata cannot turn that publication into a failed operation.
+            let _ = refresh.publish(git);
+        }
+    }
 }
 
 /// Entries `write_tree_from_index` cannot represent are refused explicitly.
@@ -1598,6 +1541,31 @@ pub(super) fn validate_signature(signature: &Signature) -> Result<(), Error> {
         return Err(invalid_input("identity timezone offset out of range"));
     }
     Ok(())
+}
+
+/// Git preserves valid UTF-8 but interprets malformed bytes and the encoded
+/// bytes of Unicode noncharacters as Latin-1. This applies to identities and
+/// the message in the signed payload. The reflog retains the input bytes.
+fn encode_commit_utf8(data: Vec<u8>) -> Vec<u8> {
+    fn noncharacter(c: char) -> bool {
+        matches!(c, '\u{fdd0}'..='\u{fdef}') || (c as u32 & 0xffff) >= 0xfffe
+    }
+
+    if std::str::from_utf8(&data).is_ok_and(|s| !s.contains(noncharacter)) {
+        return data;
+    }
+    let mut encoded = String::with_capacity(data.len());
+    for chunk in data.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if noncharacter(c) {
+                encoded.extend(c.encode_utf8(&mut [0; 4]).bytes().map(char::from));
+            } else {
+                encoded.push(c);
+            }
+        }
+        encoded.extend(chunk.invalid().iter().copied().map(char::from));
+    }
+    encoded.into_bytes()
 }
 
 fn invalid_input(message: &'static str) -> Error {

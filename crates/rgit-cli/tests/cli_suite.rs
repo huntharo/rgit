@@ -25,6 +25,7 @@ mod alternates_atomic_push_shallow;
 mod apfs_generation_cache;
 mod apfs_mmap_detection;
 mod apply_p1_matrix;
+mod cache_tree;
 
 mod apply_commit_worktree_p2_matrix;
 mod apply_merge_rebase_stash_p3_matrix;

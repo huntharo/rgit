@@ -139,7 +139,11 @@ impl LocalRepository {
     }
 
     // Retain gitlink OIDs while syncing the superproject trees before publication.
-    fn reset_tree(&self, db: &ObjectDatabase, id: Oid) -> Result<Tree, Error> {
+    fn reset_tree(
+        &self,
+        db: &ObjectDatabase,
+        id: Oid,
+    ) -> Result<super::switch::TreeSnapshot, Error> {
         let commit = read_commit(db, id)?;
         let mut trees = headers(&commit.data, b"tree ");
         let root = parse_oid(
@@ -153,8 +157,10 @@ impl LocalRepository {
         }
         let mut pending = vec![(Vec::new(), root, 0)];
         let mut leaves = Tree::new();
+        let mut directories = std::collections::BTreeMap::new();
         let mut count = 0;
         while let Some((prefix, oid, depth)) = pending.pop() {
+            directories.insert(prefix.clone(), oid);
             self.sync_object(oid)?;
             let object = db.read_one(oid).map_err(boxed)?;
             if object.kind != ObjectKind::Tree {
@@ -180,7 +186,7 @@ impl LocalRepository {
             }
         }
         validate_names(self, leaves.keys().map(Vec::as_slice))?;
-        Ok(leaves)
+        Ok(super::switch::TreeSnapshot::from_parts(leaves, directories))
     }
 
     fn reset_checkout(
@@ -307,12 +313,16 @@ impl LocalRepository {
         let snapshot = wt.map(|_| IndexSnapshot::read(&self.git)).transpose()?;
         let checkout = if let (Some(snapshot), Some(wt)) = (&snapshot, wt) {
             let db = self.store.object_database().map_err(boxed)?;
-            let target = match (mode, id) {
+            let target_snapshot = match (mode, id) {
                 (ResetMode::Hard | ResetMode::Keep | ResetMode::Merge, Some(commit)) => {
                     self.reset_tree(&db, commit)?
                 }
-                _ => self.tree(id)?,
+                (_, Some(commit)) => {
+                    self.snapshot_tree(&mut crate::store::odb::ReadSession::new(&db), commit, None)?
+                }
+                _ => Default::default(),
             };
+            let (target, directories) = target_snapshot.into_parts();
             let input = snapshot.decode_for_projection(self, sparse.is_some())?;
             let entries = input.entries;
             let mut source = std::collections::BTreeMap::new();
@@ -343,7 +353,7 @@ impl LocalRepository {
             let mut paths: BTreeSet<_> = source.keys().chain(target.keys()).cloned().collect();
             if keep {
                 let head_tree = old
-                    .map(|oid| self.reset_tree(&db, oid))
+                    .map(|oid| self.reset_tree(&db, oid).map(|s| s.leaves))
                     .transpose()?
                     .unwrap_or_default();
                 paths.extend(head_tree.keys().cloned());
@@ -429,7 +439,11 @@ impl LocalRepository {
                 &self.store,
                 &self.git,
                 snapshot.bytes(),
-                encode_index_with(self.hash(), input.version, &rows, &records)?,
+                crate::store::index::cache_tree::Cache::prime(
+                    self.hash(),
+                    encode_index_with(self.hash(), input.version, &rows, &records)?,
+                    &directories,
+                )?,
                 crate::SplitRequest::Config,
                 crate::UntrackedRequest::Config,
             )?;

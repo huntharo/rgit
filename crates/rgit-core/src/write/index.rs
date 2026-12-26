@@ -38,7 +38,7 @@ use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 /// Maximum bytes cached per staged blob between preflight and installation.
 const SINGLE_BLOB_CACHE_LIMIT: usize = 4 * 1024 * 1024;
 /// Maximum total bytes cached across a staging batch before falling back to re-read.
-const TOTAL_BLOB_CACHE_LIMIT: usize = 16 * 1024 * 1024;
+const TOTAL_BLOB_CACHE_LIMIT: usize = 4 * 1024 * 1024;
 /// Minimum candidate count before spawning bounded verification workers.
 const PARALLEL_ADD_THRESHOLD: usize = 512;
 /// Worker limit for ordinary staging batches.
@@ -527,6 +527,10 @@ struct FilteredBlob {
 }
 
 impl StagedBlob {
+    fn changed(&self) -> Error {
+        refuse(AddRefusal::ChangedWhileReading(self.path.clone()))
+    }
+
     fn read(
         &self,
         worktree: &Anchor,
@@ -535,7 +539,7 @@ impl StagedBlob {
         let (data, _, _) = read_worktree(worktree, &self.path, self.symlink)?;
         if let Some(filtered) = &self.filtered {
             if super::hash_object(hash, ObjectKind::Blob, &data)? != filtered.input {
-                return Err(refuse(AddRefusal::ChangedWhileReading(self.path.clone())));
+                return Err(self.changed());
             }
             return Ok(std::borrow::Cow::Borrowed(&filtered.output));
         }
@@ -998,6 +1002,7 @@ impl Repository {
         };
         let extensions = crate::index_ext::extensions(view.extension_bytes())?;
         let untracked = extensions.iter().any(|(tag, _)| tag == b"UNTR");
+        let extensions_have_tree = extensions.iter().any(|(tag, _)| tag == b"TREE");
         let borrowed = compact
             && !untracked
             && !extensions.iter().any(|(tag, _)| tag == b"REUC")
@@ -1020,10 +1025,9 @@ impl Repository {
                 hash,
                 &entries,
             )?,
-            cache_tree: view
-                .extension(b"TREE")
-                .and_then(|data| crate::status::cache_tree::CacheTree::parse(data, hash))
-                .map_or_else(Vec::new, |tree| tree.valid_ids()),
+            // The slab writer retains the actual directory hierarchy.
+            // The owned writer compares the two images at policy::finish.
+            cache_tree: Vec::new(),
             entries,
         };
         let (slab, snapshot) = if borrowed {
@@ -1035,7 +1039,7 @@ impl Repository {
             state,
             slab,
             snapshot,
-            policy_uses_snapshot: untracked,
+            policy_uses_snapshot: untracked || !borrowed && extensions_have_tree,
         })
     }
 
@@ -1391,7 +1395,7 @@ impl Repository {
         // Directory/file replacement, as `git add` does with OK_TO_REPLACE.
         let staged_paths: Vec<Vec<u8>> = changes
             .iter()
-            .filter(|(_, change)| matches!(change, Change::Stage { .. }))
+            .filter(|(_, change)| tracked.len() != 0 && matches!(change, Change::Stage { .. }))
             .map(|(path, _)| path.clone())
             .collect();
         for path in &staged_paths {
@@ -1552,6 +1556,22 @@ impl Repository {
     }
 }
 
+struct StagedFile<'a> {
+    worktree: &'a Anchor,
+    blob: &'a StagedBlob,
+    before: Meta,
+}
+
+impl super::object::BlobSource for StagedFile<'_> {
+    fn open(&self) -> Result<fs::File, Error> {
+        open_regular(self.worktree, &self.blob.path, self.before)
+    }
+
+    fn changed(&self) -> Error {
+        self.blob.changed()
+    }
+}
+
 fn install_loose_batch(
     common: &Anchor,
     worktree: &Anchor,
@@ -1563,61 +1583,47 @@ fn install_loose_batch(
     if blobs.is_empty() {
         return Ok(());
     }
-    // Resolve small payloads in memory. Only name the large plain files: the
-    // batch reads them in bounded chunks, and only if they are really new.
+    // Stream uncached regular files through the batch's existing verified
+    // compression path. Retaining every reread here would defeat the cache
+    // budget and keep almost the entire worktree live until publication.
     enum Content<'a> {
         Bytes(std::borrow::Cow<'a, [u8]>),
-        File(&'a StagedBlob, Meta),
+        File(StagedFile<'a>),
     }
-    let changed = |blob: &StagedBlob| refuse(AddRefusal::ChangedWhileReading(blob.path.clone()));
     let mut contents = Vec::with_capacity(blobs.len());
     for &blob in blobs {
         let content = if intent_to_add {
             Content::Bytes(std::borrow::Cow::Borrowed(&[]))
         } else if let Some(cached) = blob.cached.as_deref() {
             Content::Bytes(std::borrow::Cow::Borrowed(cached))
+        } else if !blob.symlink && !blob.conversion.active() && blob.filtered.is_none() {
+            let before = lstat_absent(worktree, &blob.path)?.ok_or_else(|| blob.changed())?;
+            Content::File(StagedFile {
+                worktree,
+                blob,
+                before,
+            })
         } else {
-            let before = if blob.symlink || blob.conversion.active() || blob.filtered.is_some() {
-                None
-            } else {
-                worktree
-                    .lstat(&blob.path)?
-                    .filter(|meta| meta.len > super::object::STREAM_BLOB)
-            };
-            if let Some(before) = before {
-                Content::File(blob, before)
-            } else {
-                let data = blob.read(worktree, hash)?;
-                observe_io("add-blob-hash", 1);
-                if super::hash_object(hash, ObjectKind::Blob, &data)? != blob.id {
-                    return Err(changed(blob));
-                }
-                Content::Bytes(data)
+            let data = blob.read(worktree, hash)?;
+            observe_io("add-blob-hash", 1);
+            if super::hash_object(hash, ObjectKind::Blob, &data)? != blob.id {
+                return Err(blob.changed());
             }
+            Content::Bytes(data)
         };
         contents.push((blob.id, content));
     }
-    let openers: Vec<_> = contents
-        .iter()
-        .map(|(_, content)| match content {
-            Content::Bytes(_) => None,
-            Content::File(blob, before) => {
-                Some(move || open_regular(worktree, &blob.path, *before))
-            }
-        })
-        .collect();
     let mut batch = Vec::with_capacity(contents.len());
-    for ((id, content), opener) in contents.iter().zip(&openers) {
+    for (id, content) in &contents {
         batch.push(super::object::BatchObject {
             id: *id,
             kind: ObjectKind::Blob,
-            data: match (content, opener) {
-                (Content::File(blob, before), Some(open)) => super::object::Payload::Stream {
-                    size: usize::try_from(before.len).map_err(|_| changed(blob))?,
-                    open,
+            data: match content {
+                Content::File(source) => super::object::Payload::Stream {
+                    size: usize::try_from(source.before.len).map_err(|_| source.blob.changed())?,
+                    source,
                 },
-                (Content::Bytes(bytes), _) => super::object::Payload::Bytes(bytes),
-                (Content::File(blob, _), None) => return Err(changed(blob)),
+                Content::Bytes(bytes) => super::object::Payload::Bytes(bytes),
             },
         });
     }
@@ -1720,14 +1726,7 @@ fn plain_index_edits(state: &IndexState, snapshot: &[u8], dirty: &[usize]) -> Op
         return None;
     }
     crate::store::count_work(|w| w.add_encoded_rows += rows.len());
-    IndexEdits::checksummed(
-        state.hash,
-        snapshot,
-        rows,
-        offset,
-        add_tree_extension(state).ok()?,
-    )
-    .ok()
+    IndexEdits::checksummed(state.hash, snapshot, rows, offset, Vec::new()).ok()
 }
 
 impl IndexEdits {
@@ -1757,27 +1756,6 @@ impl IndexEdits {
     }
 }
 
-fn add_tree_extension(state: &IndexState) -> Result<Vec<u8>, Error> {
-    tree_extension(state, state.entries.iter().map(stat_row))
-}
-
-fn tree_extension<'a>(
-    state: &IndexState,
-    entries: impl Iterator<Item = EntryRef<'a>>,
-) -> Result<Vec<u8>, Error> {
-    let mut image = Vec::new();
-    if !state.cache_tree.is_empty() {
-        let tree =
-            crate::status::cache_tree::CacheTree::retained(entries, &state.cache_tree, state.hash)?;
-        let length = u32::try_from(tree.len())
-            .map_err(|_| Error::UnsupportedCapability("cache-tree size"))?;
-        image.extend_from_slice(b"TREE");
-        image.extend_from_slice(&length.to_be_bytes());
-        image.extend_from_slice(&tree);
-    }
-    Ok(image)
-}
-
 fn encode_add_index(state: &IndexState) -> Result<Vec<u8>, Error> {
     crate::store::count_work(|w| w.add_encoded_rows += state.entries.len());
     let entries: Vec<_> = state
@@ -1789,7 +1767,6 @@ fn encode_add_index(state: &IndexState) -> Result<Vec<u8>, Error> {
     let mut image =
         super::switch::encode_index_body(state.hash, state.version, &entries, &records)?;
     drop(entries);
-    image.extend_from_slice(&add_tree_extension(state)?);
     image.extend_from_slice(crate::inspection::hash_bytes(state.hash, &image)?.as_slice());
     Ok(image)
 }
@@ -4629,7 +4606,7 @@ fn open_index(git: &Anchor) -> Result<Option<(fs::File, Meta)>, Error> {
     }
 }
 
-fn matches_index_snapshot(git: &Anchor, snapshot: Option<&[u8]>) -> Result<bool, Error> {
+pub(super) fn matches_index_snapshot(git: &Anchor, snapshot: Option<&[u8]>) -> Result<bool, Error> {
     let Some((mut file, _)) = open_index(git)? else {
         return Ok(snapshot.is_none());
     };
@@ -4814,6 +4791,55 @@ fn narrow_index_edits_match_full_encoding_across_batches() -> Result<(), Error> 
         assert!(plain_index_edits(&state, &image, &[255, 256, 4096]).is_none());
     }
     Ok(())
+}
+
+#[test]
+fn streamed_add_reports_the_changed_path_before_publication() -> Result<(), Error> {
+    let tmp = tempfile::tempdir()?;
+    let repo = super::init(tmp.path(), &super::InitOptions::default())?;
+    let common = repo.common_anchor()?;
+    let worktree = repo.worktree_anchor()?;
+    let hash = repo.object_hash();
+    let path = tmp.path().join("dir/file");
+    fs::create_dir(tmp.path().join("dir"))?;
+    fs::write(&path, b"before")?;
+    // Model the uncached entry retained at the end of preflight.
+    let blob = StagedBlob {
+        path: b"dir/file".to_vec(),
+        id: super::hash_object(hash, ObjectKind::Blob, &fs::read(&path)?)?,
+        symlink: false,
+        conversion: Conversion::IDENTITY,
+        keep_crlf: false,
+        filtered: None,
+        cached: None,
+        stream: false,
+    };
+    let hex = blob.id.to_string();
+    let object = tmp
+        .path()
+        .join(".git/objects")
+        .join(&hex[..2])
+        .join(&hex[2..]);
+    let check = || -> Result<(), Error> {
+        let error = install_loose_batch(&common, &worktree, hash, &[&blob], false, None)
+            .err()
+            .ok_or(Error::Injected("changed worktree accepted"))?;
+        assert!(
+            matches!(&error, Error::Other(cause)
+                if matches!(cause.downcast_ref::<AddRefusal>(),
+                    Some(AddRefusal::ChangedWhileReading(path)) if path == &blob.path)),
+            "{error:?}"
+        );
+        assert!(!object.exists());
+        Ok(())
+    };
+    fs::write(&path, b"edited")?;
+    check()?;
+    fs::remove_file(&path)?;
+    check()?;
+    fs::remove_dir(tmp.path().join("dir"))?;
+    fs::write(tmp.path().join("dir"), "obstruction")?;
+    check()
 }
 
 #[test]

@@ -18,6 +18,8 @@
 //! reported as [`Decoded::Sparse`] so the caller expands them with the owned
 //! reader. Every bound is checked; nothing here panics on malformed input.
 
+pub(crate) mod cache_tree;
+
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -685,6 +687,10 @@ impl IndexView {
             token
         });
         Ok(view)
+    }
+
+    pub(crate) fn can_refresh(&self) -> bool {
+        self.extensions.0 >= HEADER && self.data[self.extensions.1..].iter().any(|&b| b != 0)
     }
 
     pub(crate) fn image(&self) -> &[u8] {

@@ -768,16 +768,21 @@ pub(crate) fn encode_native_index_with_sparse(
         bytes.extend_from_slice(&1u32.to_be_bytes());
         bytes.extend_from_slice(&12u32.to_be_bytes());
         bytes.extend_from_slice(&count.to_be_bytes());
-        bytes.extend_from_slice(b"EOIE");
-        bytes.extend_from_slice(&((4 + hash.byte_len()) as u32).to_be_bytes());
-        bytes.extend_from_slice(&entries_end.to_be_bytes());
         if sparse {
             headers.push(sparse_header);
         }
         headers.push(extension_header);
-        bytes.extend_from_slice(hash_chunks(hash, &headers)?.as_slice());
+        append_eoie(&mut bytes, entries_end, hash_chunks(hash, &headers)?);
     }
     Ok(bytes)
+}
+
+/// EOIE is always last and hashes only the preceding extension headers.
+pub(crate) fn append_eoie(bytes: &mut Vec<u8>, entries_end: u32, digest: ObjectId) {
+    bytes.extend_from_slice(b"EOIE");
+    bytes.extend_from_slice(&((4 + digest.as_bytes().len()) as u32).to_be_bytes());
+    bytes.extend_from_slice(&entries_end.to_be_bytes());
+    bytes.extend_from_slice(digest.as_bytes());
 }
 
 /// Object names are uniformly distributed already. Mixing them again only

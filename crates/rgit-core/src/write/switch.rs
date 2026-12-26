@@ -56,6 +56,17 @@ pub(super) struct StagedTrees {
 }
 
 impl TreeSnapshot {
+    pub(super) fn from_parts(leaves: Tree, directories: BTreeMap<Vec<u8>, Oid>) -> Self {
+        Self {
+            leaves,
+            directories,
+        }
+    }
+
+    pub(super) fn into_parts(self) -> (Tree, BTreeMap<Vec<u8>, Oid>) {
+        (self.leaves, self.directories)
+    }
+
     // Reconstruct the Merkle IDs from actual stage-zero entries, never from
     // the optional TREE extension. Descending path order closes children
     // before parents. Discard each directory's encoding immediately.
@@ -373,7 +384,7 @@ impl LocalRepository {
             .leaves)
     }
 
-    fn walk_checkout_tree(
+    pub(super) fn walk_checkout_tree(
         &self,
         reader: &mut ReadSession<&ObjectDatabase>,
         root: Oid,
@@ -402,10 +413,19 @@ impl LocalRepository {
                     if old.directories.get(prefix) != Some(oid) {
                         return true;
                     }
+                    // Checkout primes the index cache with the reused tree and
+                    // all its descendants. The empty prefix includes the root.
                     let mut start = prefix.clone();
                     if !start.is_empty() {
+                        directories.push((prefix.clone(), *oid));
                         start.push(b'/');
                     }
+                    directories.extend(
+                        old.directories
+                            .range(start.clone()..)
+                            .take_while(|(name, _)| name.starts_with(&start))
+                            .map(|(name, id)| (name.clone(), *id)),
+                    );
                     let known = leaves.len();
                     leaves.extend(
                         old.leaves
@@ -961,7 +981,7 @@ pub(super) fn encode_index_with_trees(
     entries: &[Entry<'_>],
     known: &[crate::ObjectId],
 ) -> Result<Vec<u8>, Error> {
-    let mut body = encode_index_body(hash, requested, entries, &[])?;
+    let mut extra = Vec::new();
     if !known.is_empty() {
         let rows = entries.iter().map(|entry| crate::store::index::EntryRef {
             path: entry.path,
@@ -974,14 +994,16 @@ pub(super) fn encode_index_with_trees(
             intent_to_add: entry.intent_to_add,
         });
         let trees = crate::status::cache_tree::CacheTree::retained(rows, known, hash)?;
-        body.extend_from_slice(b"TREE");
-        body.extend_from_slice(
+        extra.extend_from_slice(b"TREE");
+        extra.extend_from_slice(
             &u32::try_from(trees.len())
                 .map_err(|_| Error::UnsupportedCapability("cache-tree size"))?
                 .to_be_bytes(),
         );
-        body.extend_from_slice(&trees);
+        extra.extend_from_slice(&trees);
     }
+    // v4 must include TREE in the header digest before closing with EOIE.
+    let mut body = encode_body_with_extensions(hash, requested, entries, &extra)?;
     body.extend_from_slice(crate::inspection::hash_bytes(hash, &body)?.as_slice());
     Ok(body)
 }
@@ -993,8 +1015,17 @@ pub(super) fn encode_index_body(
     records: &[rgit_kernel::resolve_undo::Record],
 ) -> Result<Vec<u8>, Error> {
     let extra = crate::inspection::resolve_undo_extension(records, hash)?;
+    encode_body_with_extensions(hash, requested, entries, &extra)
+}
+
+fn encode_body_with_extensions(
+    hash: HashKind,
+    requested: u8,
+    entries: &[Entry<'_>],
+    extra: &[u8],
+) -> Result<Vec<u8>, Error> {
     let body = if requested == 4 {
-        crate::inspection::encode_native_index_with_sparse(entries, requested, hash, false, &extra)?
+        crate::inspection::encode_native_index_with_sparse(entries, requested, hash, false, extra)?
     } else {
         let extended = entries
             .iter()
@@ -1014,7 +1045,7 @@ pub(super) fn encode_index_body(
             )?,
             Err(error) => return Err(error.into()),
         };
-        body.extend_from_slice(&extra);
+        body.extend_from_slice(extra);
         body
     };
     Ok(body)
@@ -1058,7 +1089,7 @@ pub(super) fn entry(path: &[u8], leaf: Leaf) -> Entry<'_> {
 
 /// The members of `ids` that have a loose file. Look up a large set from
 /// several threads: each lookup is one independent system call.
-fn loose_objects(objects: &Anchor, ids: &BTreeSet<Oid>) -> Result<BTreeSet<Oid>, Error> {
+pub(super) fn loose_objects(objects: &Anchor, ids: &BTreeSet<Oid>) -> Result<BTreeSet<Oid>, Error> {
     let find = |ids: &[Oid]| -> Result<Vec<Oid>, Error> {
         let mut found = Vec::new();
         for &id in ids {
@@ -4301,6 +4332,61 @@ fn checkout_workers<T: Sync>(
 #[cfg(any(unix, test))]
 fn checkout_batch(limit: usize, lanes: usize) -> usize {
     (limit / lanes / 4).clamp(1, 512)
+}
+
+#[test]
+fn replacing_cache_tree_recomputes_eoie_after_the_offset_table()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::inspection::hash_bytes;
+    use crate::store::index::{Decoded, IndexView, cache_tree::Cache};
+    for hash in [HashKind::Sha1, HashKind::Sha256] {
+        let id = hash_bytes(hash, b"row")?;
+        let mut stat = [0; 10];
+        stat[6] = 0o100644;
+        let rows = [index::Entry {
+            stat,
+            oid: id.oid(),
+            path: b"file",
+            stage: 0,
+            assume_valid: false,
+            skip_worktree: false,
+            intent_to_add: false,
+        }];
+        // A nonmatching known ID gives an invalid root. Repairing it changes
+        // both the TREE length and its position relative to IEOT.
+        let bytes = encode_index_with_trees(hash, 4, &rows, &[id])?;
+        let old_marker = bytes.len() - 12 - 2 * hash.byte_len();
+        assert_eq!(&bytes[old_marker..old_marker + 4], b"EOIE");
+        let Decoded::View(view) = IndexView::read(bytes, hash, std::time::UNIX_EPOCH)? else {
+            return Err("expected nonsparse view".into());
+        };
+        let mut cache = Cache::read(&view, hash).ok_or("missing cache")?;
+        assert_eq!(cache.dirs[0].cached, None);
+        cache.dirs[0].cached = Some((1, id));
+        let image = cache.replace(&view)?;
+        let end = view.record_offset(rows.len());
+        assert_eq!(&image[..end], &view.image()[..end]);
+        assert_eq!(
+            &image[end..end + 20],
+            &view.image()[old_marker - 20..old_marker]
+        );
+        let tree = end + 20;
+        assert_eq!(&image[tree..tree + 4], b"TREE");
+        let marker = image.len() - 12 - 2 * hash.byte_len();
+        assert_eq!(&image[marker..marker + 4], b"EOIE");
+        assert_eq!(&image[marker + 8..marker + 12], &(end as u32).to_be_bytes());
+        let headers = [&image[end..end + 8], &image[tree..tree + 8]].concat();
+        let trailer = image.len() - hash.byte_len();
+        assert_eq!(
+            &image[marker + 12..trailer],
+            hash_bytes(hash, &headers)?.as_bytes()
+        );
+        assert_eq!(
+            &image[trailer..],
+            hash_bytes(hash, &image[..trailer])?.as_bytes()
+        );
+    }
+    Ok(())
 }
 
 #[test]

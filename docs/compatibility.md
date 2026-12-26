@@ -169,8 +169,7 @@ searches such a file the same way. `fsck` reads every line.
 Write operations share an object reader across paths. A point lookup checks
 the pack header and trailer against the index, validates the selected record
 and reconstructs its object ID. Ingest, quarantine, `verify-pack` and full
-`fsck` still verify the whole pack. An index cache-tree entry is only a hint.
-Reuse requires the stored tree to agree with the staged names, modes and IDs.
+`fsck` still verify the whole pack. See the index cache rules below.
 
 A fast-forward can use the target tree directly. `pull --ff-only` checks
 operation and index state before fetching. Once the target is known,
@@ -193,13 +192,32 @@ instead of retaining every directory's file metadata. Exact path lookup,
 generation, baseline eligibility, stat, attributes and filters still gate
 reuse. A missing observation falls back to anchored inspection.
 
-For an ordinary commit with a parent and a cache tree, rgit independently
-derives tree IDs and row ranges from the staged paths, modes and IDs.
-A matching cached tree available from packed storage covers its leaves.
-An invalid or absent tree still needs planning. Loose trees still pass
-through authentication and sync, including descendants of reused trees.
-Unmerged, intent-to-add and gitlink refusals, partial commits and active
-failpoints retain the general planner.
+### Cache-tree preservation (PWR-1000)
+
+For ordinary checksummed indexes, directory identity comes from the
+`TREE` extension. Git stores an entry count and an object ID per valid
+directory. The writer derives directory ranges from staged paths and checks
+the counts, descendant validity and tree availability. A missing tree or
+invalid child requires rebuilding the affected directory and its ancestors.
+Conflicts prevent publication. An omitted checksum prevents direct reuse.
+Loose objects follow the active `core.fsync` policy.
+
+A whole-tree checkout, reset or read-tree can seed the cache from the
+source trees. Staging a different mode, path, object ID or conflict stage
+invalidates the affected ancestors. Stat changes alone preserve the cache.
+Unchanged directories can therefore keep historical tree modes such as
+`100664`, which the flat index represents as `100644`. Rebuilding such a
+directory uses the canonical mode, as in Git. A patch introducing a new
+`100664` file cannot recover its original mode from the staged rows.
+
+After publishing objects, ordinary commit and write-tree can refresh
+`TREE` under `index.lock` if the original index bytes still match.
+Ordinary commit releases its reference locks before this optional index
+publication. A competing writer can prevent the refresh. A fully valid
+cache needs no index lock. When loose-object syncing is enabled, commit
+verifies and syncs distinct cached loose trees in bounded batches. Commit
+with selected paths keeps the committed projection separate from the
+published index.
 
 ### Index reuse during add and commit (PWR-858)
 
@@ -294,10 +312,10 @@ uncached rows from the verified pack or the receiver.
 
 ### Staging and initial local push (PWR-851)
 
-When the index has a cache tree, `add` keeps directory IDs it can reproduce
-from the updated entries. A changed directory can have an invalid parent
-and valid children. Without cache-tree reuse, `commit` checks each distinct
-staged blob header before publishing objects.
+An invalid cache-tree parent can retain valid children. Uncached regular
+files stream through verified compression during `add`. Without cache-tree
+reuse, `commit` checks each distinct staged blob header before publishing
+objects.
 
 A local push may select a delta without its original packed base. Private
 staging can write the first selected object in full and reuse subsequent
@@ -1286,8 +1304,12 @@ macOS; also `writeout-only`, `batch`, and explicit `full` for `File::sync_all()`
 sync every component and parent directory on Unix (`core.fsync=none` issues zero
 syncs). Windows has no directory sync, so its guarantees are atomic visibility
 only. Hooks never run.
-The commit encoder accepts UTF-8. The SSH signature support below applies
-to `commit`, `commit --amend` and annotated tag creation.
+The commit encoder accepts UTF-8. After message cleanup, even with
+`--cleanup=verbatim`, it converts malformed bytes and the bytes of Unicode
+noncharacters from Latin-1 to UTF-8 in the commit payload. The reflog
+subject keeps its input bytes. Git's encoding warning is not emitted.
+The SSH signature support below applies to `commit`, `commit --amend`
+and annotated tag creation.
 
 With `core.symlinks=false`, checkout projects tracked links as regular files
 containing the target bytes. Staging an edited target preserves mode `120000`.

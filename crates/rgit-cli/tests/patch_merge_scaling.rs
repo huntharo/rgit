@@ -169,6 +169,37 @@ fn file(data: impl Into<Vec<u8>>) -> (&'static str, Vec<u8>) {
     ("100644", data.into())
 }
 
+#[test]
+fn switch_caches_reused_directories_and_their_descendants() -> Result {
+    let base: Files = [
+        ("kept/nested/file".into(), file("same\n")),
+        ("sibling".into(), file("before\n")),
+    ]
+    .into();
+    let mut next = base.clone();
+    next.insert("sibling".into(), file("after\n"));
+    for hash in ["sha1", "sha256"] {
+        let temp = forks(hash, &[&base, &next, &next])?;
+        let root = temp.path();
+        // First reuse just kept/, then the entire root. Inspect the index
+        // before Git's write-tree can fill in any missing cache entries.
+        for branch in ["b1", "b2"] {
+            let out = rgit_subprocess(root, &["switch", branch])?;
+            assert!(out.status.success(), "{branch}: {out:?}");
+            let index = hex(&fs::read(root.join(".git/index"))?);
+            for tree in ["b1^{tree}", "b1:kept", "b1:kept/nested"] {
+                let id = text(root, &["rev-parse", tree])?;
+                assert!(index.contains(&id), "{hash} {branch} missing {tree}");
+            }
+            assert_eq!(
+                text(root, &["write-tree"])?,
+                text(root, &["rev-parse", "b1^{tree}"])?
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The counted I/O of one command: directory scans, opens and stats.
 #[cfg(debug_assertions)]
 fn io_work(root: &Path, args: &[&str], input: &[u8]) -> Result<[usize; 3]> {
