@@ -1274,25 +1274,23 @@ impl<'a> PlannedPack<'a> {
             for (rel, &(root_tree, p_tree)) in rest_walk.iter().enumerate() {
                 let commit_rank = (head_count + rel) as u32;
                 if walk_only_remaining {
-                    let Some(root_idx) = oid_index.get(root_tree) else {
-                        continue;
-                    };
-                    if best_rank[root_idx as usize].load(Ordering::Relaxed) <= commit_rank {
-                        continue;
+                    if let Some(root_idx) = oid_index.get(root_tree)
+                        && best_rank[root_idx as usize].load(Ordering::Relaxed) > commit_rank
+                    {
+                        walk_tree_iterative(
+                            read,
+                            hash,
+                            root_tree,
+                            commit_rank,
+                            false,
+                            true,
+                            &oid_index,
+                            &best_rank,
+                            None,
+                            &mut local_arena,
+                            &mut local_assigned,
+                        );
                     }
-                    walk_tree_iterative(
-                        read,
-                        hash,
-                        root_tree,
-                        commit_rank,
-                        false,
-                        true,
-                        &oid_index,
-                        &best_rank,
-                        None,
-                        &mut local_arena,
-                        &mut local_assigned,
-                    );
                 } else {
                     walk_tree_incremental(
                         read,
