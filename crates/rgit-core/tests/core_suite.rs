@@ -28,6 +28,8 @@ mod hotpath_graph_blame_fsck_perf;
 mod init_add;
 mod init_add_failpoints;
 mod odb_pack_window_perf;
+mod pack_auto_bloat;
+mod pack_auto_bloat_audit;
 mod pack_repack_engine;
 mod pack_repack_engine_audit;
 mod reftable_interop;

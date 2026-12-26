@@ -20,9 +20,11 @@ pub use gitmodules::GitmodulesProblem;
 pub use pack_refs::PackRefsOptions;
 pub use prune::{PruneOptions, PruneReport};
 pub use repack::RepackOptions;
+#[doc(hidden)]
+pub use repack::{RepackBloatTelemetry, last_repack_bloat_telemetry, reset_repack_bloat_telemetry};
 pub use run::{MaintenanceOptions, Task};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rgit_kernel::oid::{HashKind, ObjectKind, Oid};
 
@@ -61,20 +63,27 @@ type Roots = Vec<(Oid, Option<ObjectKind>)>;
 struct Reachable {
     links: ObjectLinks,
     commits: commit_graph::CommitCache,
+    verified_blobs: HashSet<ObjectId>,
 }
 
 impl Reachable {
     /// Keep a bounded amount of metadata observed during physical pack
     /// verification. The closure walk still validates every expected type.
     fn remember(&mut self, oid: Oid, object: &Object, edges_left: &mut usize) {
-        if self.links.len() >= 16_384
+        if object.kind == ObjectKind::Blob {
+            if self.verified_blobs.len() < MAX_OBJECTS {
+                self.verified_blobs.insert(oid.into());
+            }
+            return;
+        }
+        if self.links.len() >= MAX_OBJECTS
             || *edges_left == 0
             || object.data.len() > 1024 * 1024
             || self.links.contains_key(&oid)
         {
             return;
         }
-        let Ok(links) = crate::transport::object_links(oid.kind(), object) else {
+        let Ok(mut links) = crate::transport::object_links(oid.kind(), object) else {
             // A reachable malformed object is diagnosed by the normal walk.
             return;
         };
@@ -82,6 +91,7 @@ impl Reachable {
             return;
         }
         *edges_left -= links.len();
+        links.shrink_to_fit();
         if object.kind == ObjectKind::Commit {
             self.commits
                 .insert(oid, commit_graph::decode_commit(oid, object));
@@ -428,10 +438,13 @@ impl<'a> Storage<'a> {
                             reached.commits.insert(oid, commit);
                         }
                         entry
+                    } else if known.verified_blobs.remove(&oid.into()) {
+                        (ObjectKind::Blob, Vec::new())
                     } else {
                         let object = read.read(oid)?;
-                        let links =
+                        let mut links =
                             crate::transport::object_links(self.hash, &object).map_err(boxed)?;
+                        links.shrink_to_fit();
                         if capture_commits && object.kind == ObjectKind::Commit {
                             reached
                                 .commits

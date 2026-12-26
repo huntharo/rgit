@@ -493,6 +493,8 @@ pub(crate) const CONFIG_KEYS: &[&str] = &[
     "receive.autoGC",
     "remote.<name>.url",
     "repack.plannerMemoryLimit",
+    "rgit.repackAutoBloatMinBytes",
+    "rgit.repackPlanner",
     "safe.bareRepository",
     "safe.directory",
     "scalar.repo",

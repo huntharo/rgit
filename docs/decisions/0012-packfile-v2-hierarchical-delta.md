@@ -1,6 +1,6 @@
 # ADR-0012: Backwards-Compatible Packfile v2 Hierarchical Delta Packing
 
-- **Status**: Accepted and Implemented (Layer 1 kernel in PR #253; Layer 2 repack engine in `feat/pack-repack-engine`)
+- **Status**: Accepted and Implemented (Layer 1 kernel in PR #253; Layer 2 repack engine in PR #254; Layer 3 default-on auto-bloat promotion in `feat/pack-auto-bloat-default`)
 - **Date**: 2026-12-26
 - **Format Compatibility**: 100% standard Git packfile v2 (`PACK` v2, `.idx` v2 with 64-bit large-offset table, `.rev` v1, standard RFC 1950/1951 DEFLATE streams, standard `OBJ_OFS_DELTA` / `OBJ_REF_DELTA`, SHA-1 and SHA-256). Zero format extensions; verified against stock Linux C Git `2.43.0` (`git verify-pack -s`, `git verify-pack -v`, `git fsck --strict --full --no-dangling`, and forced-overflow `git index-pack --index-version=2,4096`).
 
@@ -49,11 +49,23 @@ Split the hierarchical delta engine cleanly across `rgit-kernel` and `rgit-core`
   - Removed redundant `Inputs::packed_ids: BTreeSet<Oid>` (replaced by `Inputs::is_packed`), eliminating a full second copy of all packed OIDs during maintenance.
   - Flat CSR `HistCsr` and `GroupTable`, bounded 32-shard `SharedPackWindows`, bounded `CrossPathConfig`, and anchored `plan.tmp` payload spill inside `.rgit-pack-*` / `.rgit-plan-*` (default threshold `<= 64 MiB`, reopened `O_RDONLY` for Stage-5 emission, unlinked in `Drop`).
   - All output-affecting budgets derive strictly from `repack.plannerMemoryLimit` and `pack.windowMemory`, never from `pack.threads`.
-- **Ordinary reuse preserved; `-f` / `--no-reuse-delta` & `--aggressive` opt into full recomputation**:
-  - Ordinary `rgit repack -a -d` preserves verified delta reuse without automatic bloat promotion (deferred to a separate layer).
-  - `rgit repack -f` / `--no-reuse-delta` and `rgit gc --aggressive` run the hierarchical planner across all selected objects using pure-Rust `zlib-rs` level 6, raising `MAX_DELTA_INPUT` to `16 MiB`.
-  - Under `-f` without bitmaps, `Inputs::read_checked_trailers` skips upfront full-object inflation while verifying `.idx` and `.pack` trailer checksums; every inflated read AND every raw-copy bypass (`is_already_compressed_ext` media singletons and `>= 16 MiB` non-delta bases via `read_raw_base_zlib`) cryptographically verifies CRC + zlib + exact length + SHA-1/SHA-256 OID (`CompressedRecord::verify_object_id`) before bytes can enter the output pack.
-  - `OidBloom` guards large packs (`> PACK_BLOOM_MAX_ITEMS = 524,288`) via `PackBloom::Bypass` rather than emitting an empty or saturated filter, preventing false negatives.
+- **Default-on auto-bloat promotion, config escape hatches, and strict idempotency (Layer 3)**:
+  - **`rgit.repackPlanner = auto | hierarchical | legacy`** (default `auto`, case-insensitive, honoring CLI `-c` overrides via `Repository::config_cow` and failing closed before any write on invalid values):
+    - `auto` (default): runs a header-only, zero-inflation `O(packs)` bloat pre-check over eligible packs BEFORE the single-pack `retained = Some(...)` short-circuit. Healthy repos stay on fast verified retention/reuse; bloated packs automatically promote to deterministic hierarchical delta recomputation (`force_recompute` with `repack.plannerMemoryLimit`, default `2 GiB`).
+    - `hierarchical`: always runs deterministic hierarchical delta planning on full repacks (`-a` / `gc`) without requiring `-f` or `--aggressive`.
+    - `legacy`: disables auto-promotion during ordinary reuse repacks (`-f` / `--no-reuse-delta` and `gc --aggressive` still use the hierarchical planner).
+  - **Eligible-pack scoping**: `.keep`, `--keep-pack`, `--keep-largest-pack`, and cruft `.mtimes` packs are NEVER opened or inspected by the bloat pre-check.
+  - **Zero-inflation physical bloat signals (`Pack::scan_bloat_headers`)**:
+    - Uses an adaptive 64 KiB sequential header buffer for dense small records (`<= 16 KiB`) and targeted 48-byte positional reads for large records (`> 16 KiB`), reading only record headers (zero zlib inflations, zero window-cache pollution, 1 byte/record for `OFS_DELTA` kind tracking).
+    - **Bloated deltas**: `OBJ_OFS_DELTA` / `OBJ_REF_DELTA` records with `compressed >= 32 KiB` and (`raw >= 128 KiB` or `compressed * 2 > raw`).
+    - **Bloated un-deltified compressible blobs**: orphan `Kind::Object(Blob)` records (excluding full blobs that already anchor at least one healthy delta child) with `compressed < 0.90 * raw` (excluding incompressible PNG/MP4/ZIP/JPG/PDF/random media, which compress at `>= ~0.95`) and (`compressed >= 64 KiB` or (`compressed >= 16 KiB` and `raw >= 128 KiB`)), clustered into 256 stack-allocated log2 size buckets (`count >= 3`, counting `total_bytes - max_blob_in_bucket` excess per bucket) and gated on multi-version history (`commit_count >= 2 || scanned_packs >= 2`).
+    - **Thresholds (`rgit.repackAutoBloatMinBytes`, default `16 MiB`)**: promotes when total bloated bytes `>= 4 * min_bytes` (`64 MiB` default) OR (`eligible_pack_bytes >= min_bytes` and `bloated_bytes >= 10%` of `eligible_pack_bytes`). Setting `0` enables ratio-only checking without a pack-size floor.
+  - **Strict Run #2 idempotency & anti-thrashing**:
+    - Bloated deltas and redundant multi-version blobs vanish statelessly after Run #1.
+    - To guarantee zero thrashing even for pathological multi-commit repositories of unique, un-deltifiable same-size large text/JSON files, full hierarchical repacks record sorted live pack checksums and cumulative inherited un-planned loose bytes (`(Oid, u64)`) in private, self-verifying, anchored `objects/info/rgit-repack-planned` (`LockFile::private` + `commit_hint()`, fail-open on damage/absence, deterministic across thread counts). Already-planned packs contribute their size to `eligible_pack_bytes` with zero header reads on subsequent runs. Single-pack full reuse consolidations inherit the stamp only while cumulative inherited loose bytes remain within `min(eligible_pack_bytes / 10, auto_bloat_min_bytes)` (with a `64 KiB` ceiling when `auto_bloat_min_bytes = 0`), preventing unbounded ratchet bloat and never stamping partial or multi-pack merges.
+  - **Multi-ref path discovery guarantee (`repack_plan.rs`)**:
+    - Full recomputation (`force_recompute`) already includes all commits in `selected` across all refs and runs in parallel with no cap. Non-full-commit and mixed partial-reuse entries into `PlannedPack::build` seed bounded fair multi-ref BFS from `HEAD` plus ALL ref tips (`refs/heads/*`, `refs/remotes/*`, `refs/tags/*` peeled to commits) once at least 8 unassigned content objects are present, stopping as soon as all `remaining` content objects receive paths so tiny or uncommitted loose tails stay strictly `O(loose)` while non-`HEAD` bloat past `HEAD~4096` still receives exact-path grouping.
+  - **Full integrity under deferred trailer reads**: when `repack -a -d` (without `-b`) defers full-pack verification under `auto`/`hierarchical`, auto-promoted runs authenticate every decoded and raw-copied record (`CompressedRecord::verify_object_id`), while non-promoted runs call `ensure_inventory_verified()` before pack retention or verified record reuse.
 - **Hierarchical `--max-pack-size` split packs (`StagedPack::encode_split` / `PlannedPack::emit_split`)**:
   - Plans all selected objects under an anchored `TempPlanDir` (`.rgit-plan-*`, cleaned on `Drop`) and streams records across self-contained split packs; any delta whose base landed in an earlier split pack is promoted to a depth-0 full base in the new split pack, guaranteeing zero cross-pack `OFS_DELTA` references and passing C Git `verify-pack` and `fsck --strict`.
 - **CLI & config wiring (`rgit-cli`)**:
@@ -94,9 +106,25 @@ Running `rgit -c pack.threads=1 repack -a -d -f` (`61.64s`, `529 MiB` peak RSS) 
 | `t3code` `git diff HEAD~100..HEAD` | `0.331s` | `0.394s` | **`0.299s`** | **`-24.1%`** (`-9.7%` vs orig) |
 | `t3code` `git archive HEAD` | `1.509s` | `1.682s` | **`1.418s`** | **`-15.7%`** (`-6.0%` vs orig) |
 
+### D. Layer 3 Default-On Auto-Bloat Promotion & Run #2 Idempotency (`rgit -c gc.worktreePruneExpire=never gc --no-detach`, No `-f` / `--aggressive`)
+
+Verified on a clean Linux Boat `8 vCPU / 16 GiB RAM` VM against stock Linux C Git `2.43.0` (`verify-pack -s`, `multi-pack-index verify`, `rev-list --test-bitmap HEAD`, `fsck --strict --full --no-dangling`):
+
+| Benchmark & Command | Before Pack | After Pack | Promoted? | Wall Time | Peak RSS | Verification & Notes |
+| --- | ---: | ---: | :---: | ---: | ---: | --- |
+| **`t3code` Run #1** (`gc --no-detach`, default `auto`, `1,081,314` objs) | `2,496.22 MiB` | **`681.83 MiB` (`-72.69%`)** | **Yes** | **`99.25s`** (`1:39.25`) | `2.83 GiB` | `max_depth = 40`, MIDX + bitmap (`449,522/449,522`) + `fsck --strict` PASS; warm `git log -p -n 200`: `1.05s -> 0.95s` (`-9.5%`) |
+| **`t3code` Run #2** (immediate repeat `gc --no-detach`, default `auto`) | `681.83 MiB` | **`681.83 MiB` (identical)** | **No** | **`27.57s`** (`repack -a -d`: **`6.67s`**) | `1.96 GiB` (`767 MiB`) | Strictly idempotent; `pack-e2ba8d10...` retained untouched via `rgit-repack-planned` |
+| **`t3code` Run #3** (stateless `gc --no-detach` after deleting `rgit-repack-planned`) | `681.83 MiB` | **`681.83 MiB` (identical)** | **No** | **`37.56s`** | `1.91 GiB` | Stateless header scan across all `1.08M` objects confirmed clean (~1.8s scan delta vs stamped Run #2) |
+| **`t3code` `legacy`** (`-c rgit.repackPlanner=legacy gc --no-detach`) | `2,496.22 MiB` | `2,496.22 MiB` (unchanged) | **No** | `68.39s` | `2.05 GiB` | Escape hatch preserves bloated pack without promotion |
+| **`openssl` original Run #1 / Run #2** (`gc --no-detach`, default `auto`, `596,627` objs) | `381.16 MiB` | `381.16 MiB` (unchanged) | **No** | `17.14s` / `22.48s` | `1.32 GiB` | Clean GitHub clone pack does not false-trigger (`legacy`: `23.46s`) |
+| **`openssl` `hierarchical` -> `auto` Run #2** | `381.16 MiB` | **`141.93 MiB` (`-62.76%`)** -> identical | **Yes -> No** | `44.04s` -> **`17.35s`** | `1.87 GiB` -> `1.18 GiB` | Exact byte-identical pack (`148,828,022` B, `max_depth = 40`) without `-f`; Run #2 strictly idempotent |
+| **Already-healthy C Git `-f` `openssl`** (`repack -a -d`, `auto` vs `legacy`) | `183.64 MiB` | `183.64 MiB` (unchanged) | **No** | **`2.91–3.13s`** (`legacy`: `3.06s`) | `409 MiB` | Sub-second (`< 0.1s`) bloat pre-check overhead on `596,627` objects |
+
+Note: During Boat verification on `t3code` (`1.08M` objects), `gc`'s `Reachable::remember` cache was also widened from `16,384` objects / `65,536` edges (with a dedicated `verified_blobs` set for already-verified packed blobs) to `MAX_OBJECTS` / `MAX_EDGES` so `storage.closure` reuses the parallel verification pass rather than re-inflating verified blobs single-threaded, cutting `t3code` Run #1 from `246s` to `99.25s` and Run #2 from `> 200s` to `27.57s`.
+
 ## Consequences & Trade-Offs
 
 - **Zero new dependencies**: `Cargo.lock` remains at 119 packages (`0` external crates in `rgit-kernel`, `0` `gix-*`, `0` new `unsafe` in pack modules).
 - **Crash safety (ADR-0003)**: Anchored `plan.tmp` spill and split-pack `.rgit-plan-*` / `.rgit-pack-*` staging directories are tested under `--features failpoints` (`maintenance.plan-spill-created`, `maintenance.plan-spill-before-reopen`, `maintenance.temp-pack-synced`, `maintenance.split-pack-staged`, `maintenance.pack-before-index`) in both `:error` and `:abort` modes with zero leaked files on error and intact `git fsck --strict` state on abort.
 - **Residual RSS headroom on 4M+ object repos**: Fixed ODB inventory (`Inputs::packs` `BTreeMap`, `selected` `BTreeSet`, and resident `.idx` tables) plus transient Stage 1b per-worker `PathArena` / `visited_diff_pairs` brought `winget-pkgs` (`4.41M` objects) to `4.40 GiB` peak RSS at 8 threads — down ~`3.0 GiB` from Track B's `7.38 GiB`, though still above C Git's `3.35 GiB`. Further reducing `Inputs::packs` and Stage-1b worker transient memory remains straightforward follow-up work.
-- **Scoped follow-up layers**: Quality-gated auto-bloat promotion during ordinary `repack -a -d` / `gc`, daily-ops read-path optimizations, transport transfer improvements, and raised DoS/size caps for 100 MiB+ blobs and 500K+ refs remain intentionally separated into Layers 3–6 of the stack.
+- **Scoped follow-up layers**: Daily-ops read-path optimizations, transport transfer improvements, and raised DoS/size caps for 100 MiB+ blobs and 500K+ refs remain intentionally separated into Layers 4–6 of the stack.

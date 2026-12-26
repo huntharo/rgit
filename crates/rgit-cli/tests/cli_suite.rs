@@ -121,6 +121,8 @@ mod operational_parity;
 mod orca_perf_regression;
 mod orphan_apply3way_empty;
 mod p0_transport_matrix;
+#[cfg(debug_assertions)]
+mod pack_auto_bloat_dst;
 mod pack_plumbing;
 mod pack_repack_engine_cli;
 #[cfg(debug_assertions)]

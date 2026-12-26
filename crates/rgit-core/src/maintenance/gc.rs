@@ -19,7 +19,9 @@ use super::{
     Reachable, Storage, boxed,
     pack_plumbing::{mtime_u32, parse_cruft_expiration},
     pack_refs::pack_refs,
-    repack::{Inputs, PackStrategy, RepackOptions},
+    repack::{
+        Inputs, PackStrategy, RepackOptions, resolve_planner_config, resolve_repack_planner_policy,
+    },
 };
 
 #[derive(Clone, Copy, Default)]
@@ -85,9 +87,11 @@ pub(super) fn gc(
     let repo = storage.repo;
     storage.mutation_policy()?;
     storage.deletion_policy(true)?;
+    let _ = resolve_repack_planner_policy(repo)?;
+    let _ = resolve_planner_config(repo)?;
     let shallow = storage.graph_policy()?;
     let mut packed = Reachable::default();
-    let mut edges_left = 65_536;
+    let mut edges_left = super::MAX_EDGES;
     let mut observe = |id, object: &Object| packed.remember(id, object, &mut edges_left);
     let auto_input = if options.auto {
         let loose_limit = integer(repo.config_value("gc.auto"), 6700)?;
@@ -147,6 +151,9 @@ pub(super) fn gc(
     // Use only objects still present in the final inventory.
     packed.links.retain(|id, _| input.is_packed(id));
     packed.commits.retain(|id, _| packed.links.contains_key(id));
+    packed
+        .verified_blobs
+        .retain(|id| input.is_packed(&id.oid()));
     // Check the original roots before expiring anything, including linked
     // worktrees and entries that may need to be opened from a sparse index.
     let reachable = storage.closure(
@@ -173,10 +180,13 @@ pub(super) fn gc(
     failpoint("maintenance.gc-before-repack")?;
     guard.confirm_ownership()?;
     if use_cruft {
+        let kept_ids = input.kept_pack_ids();
         let mut reachable_selected: BTreeSet<_> = reachable
             .links
             .keys()
-            .filter(|id| input.is_packed(id) || input.loose.contains_key(id))
+            .filter(|id| {
+                (input.is_packed(id) || input.loose.contains_key(id)) && !kept_ids.contains(id)
+            })
             .copied()
             .collect();
         let keep = if options.keep_largest_pack {
@@ -226,6 +236,10 @@ pub(super) fn gc(
         // Preserve reachability if a concurrent writer names an expired object
         // after the snapshot. Every removed loose name has a durable packed copy.
         selected.extend(expired.iter().copied());
+        let kept_ids = input.kept_pack_ids();
+        if !kept_ids.is_empty() {
+            selected.retain(|id| !kept_ids.contains(id));
+        }
         let keep = if options.keep_largest_pack {
             input.largest_pack().map(|(name, rows)| {
                 selected.retain(|id| !rows.contains_key(id));
