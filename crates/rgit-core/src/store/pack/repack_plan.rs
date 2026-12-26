@@ -916,13 +916,15 @@ pub(crate) fn write_planned_pack<W: Write>(
     selected: &BTreeSet<Oid>,
     remaining: Vec<Oid>,
     head_oid: Option<Oid>,
+    ref_tips: &[Oid],
     config: PlannerConfig,
 ) -> Result<(), Error> {
     if remaining.is_empty() {
         return Ok(());
     }
-    let mut planned =
-        PlannedPack::build(read, staging, hash, selected, remaining, head_oid, config)?;
+    let mut planned = PlannedPack::build(
+        read, staging, hash, selected, remaining, head_oid, ref_tips, config,
+    )?;
     planned.emit_into(writer)
 }
 
@@ -936,6 +938,7 @@ impl<'a> PlannedPack<'a> {
         selected: &BTreeSet<Oid>,
         remaining: Vec<Oid>,
         head_oid: Option<Oid>,
+        ref_tips: &[Oid],
         config: PlannerConfig,
     ) -> Result<Self, Error> {
         let n = remaining.len();
@@ -1030,45 +1033,20 @@ impl<'a> PlannedPack<'a> {
                 }
             }
             commit_oids.sort_unstable_by_key(|&(off, oid)| (off, oid));
-        } else if content_rem_count > 0 && remaining.len() >= 16 {
-            let mut q = VecDeque::new();
-            let mut seen_c: OidSet = HashSet::with_hasher(OidBuildHasher);
-            if let Some(head) = head_oid
-                && selected.contains(&head)
-                && seen_c.insert(head.into())
-            {
-                q.push_back(head);
-            }
-            while let Some(cid) = q.pop_front() {
-                if commit_oids.len() >= 65_536 {
-                    break;
-                }
-                commit_oids.push((u64::MAX, cid));
-                if let Ok(obj) = read.read_arc(cid)
-                    && obj.kind == ObjectKind::Commit
-                {
-                    let (_, p1, _, _) = parse_commit_refs(&obj.data, hash);
-                    if let Some(p) = p1
-                        && selected.contains(&p)
-                        && seen_c.insert(p.into())
-                    {
-                        q.push_back(p);
-                    }
-                }
-            }
-            if commit_oids.len() < 4096 {
-                for &oid in selected {
-                    if commit_oids.len() >= 4096 {
-                        break;
-                    }
-                    if !oid_index.contains(oid)
-                        && seen_c.insert(oid.into())
-                        && let Ok((ObjectKind::Commit, _)) = read.read_header(oid)
-                    {
-                        commit_oids.push((u64::MAX, oid));
-                    }
-                }
-            }
+        } else if content_rem_count > 0 {
+            // Non-full-commit path (e.g. partial reuse where commits were reused):
+            // walk ALL ref tips (HEAD + branches + remotes + tags) across ALL parents
+            // AND discover any remaining commits in `selected`, never capping at
+            // `HEAD` first-parent `>= 4,096`.
+            discover_selected_commits(
+                read,
+                hash,
+                selected,
+                &oid_index,
+                head_oid,
+                ref_tips,
+                &mut commit_oids,
+            )?;
         }
 
         let mut parsed_commits: Vec<ParsedCommit> =
@@ -1402,6 +1380,97 @@ impl<'a> PlannedPack<'a> {
             all_s1_outputs.push((local_arena, local_assigned, local_edges));
         }
         drop(rest_walk);
+
+        // Mixed partial-reuse fallback: if `remaining` contained some commits (e.g. a
+        // loose commit on `HEAD`) while other commits in `selected` were reused (e.g.
+        // on `refs/remotes/upstream/main`) and left trees/blobs in `remaining` without
+        // a path, discover all commits across all refs & `selected` and walk them.
+        if has_rem_commits && remaining.len() < selected.len() && content_rem_count > 0 {
+            let has_unassigned_content = (0..n).any(|i| {
+                matches!(kinds[i], ObjectKind::Tree | ObjectKind::Blob)
+                    && best_rank[i].load(Ordering::Relaxed) == u32::MAX
+            });
+            if has_unassigned_content {
+                let mut extra_commit_oids: Vec<(u64, Oid)> = Vec::new();
+                discover_selected_commits(
+                    read,
+                    hash,
+                    selected,
+                    &oid_index,
+                    head_oid,
+                    ref_tips,
+                    &mut extra_commit_oids,
+                )?;
+                let mut extra_parsed: Vec<ParsedCommit> =
+                    Vec::with_capacity(extra_commit_oids.len());
+                for &(_, cid) in &extra_commit_oids {
+                    if let Ok(obj) = read.read_arc(cid)
+                        && obj.kind == ObjectKind::Commit
+                    {
+                        let (tree, parent1, author_hash, timestamp) =
+                            parse_commit_refs(&obj.data, hash);
+                        extra_parsed.push(ParsedCommit {
+                            cid,
+                            tree,
+                            parent1,
+                            author_hash,
+                            timestamp,
+                        });
+                    }
+                }
+                extra_parsed.sort_unstable_by(|a, b| {
+                    (Some(a.cid) != head_oid)
+                        .cmp(&(Some(b.cid) != head_oid))
+                        .then_with(|| b.timestamp.cmp(&a.timestamp))
+                        .then_with(|| a.cid.cmp(&b.cid))
+                });
+                let mut extra_meta: Vec<(Oid, Option<Oid>)> =
+                    extra_parsed.iter().map(|pc| (pc.cid, pc.tree)).collect();
+                extra_meta.sort_unstable_by_key(|&(cid, _)| cid);
+                let mut extra_arena = PathArena::new(usize::MAX);
+                let mut extra_assigned: Vec<(u32, u32, u32)> = Vec::new();
+                let mut extra_edges: Vec<(u32, u32)> = Vec::new();
+                let mut visited_diff_pairs: HashSet<(ObjectId, ObjectId), OidBuildHasher> =
+                    HashSet::with_hasher(OidBuildHasher);
+                let mut visited_non_rem: OidSet = HashSet::with_hasher(OidBuildHasher);
+                for (rel, pc) in extra_parsed.iter().enumerate() {
+                    let Some(root_tree) = pc.tree else {
+                        continue;
+                    };
+                    let commit_rank = total_walk_commits.saturating_add(rel as u32);
+                    walk_tree_incremental(
+                        read,
+                        hash,
+                        root_tree,
+                        commit_rank,
+                        &oid_index,
+                        &best_rank,
+                        &mut visited_non_rem,
+                        &mut extra_arena,
+                        &mut extra_assigned,
+                    );
+                    if let Some(p1) = pc.parent1
+                        && let Ok(pos) = extra_meta.binary_search_by_key(&p1, |&(id, _)| id)
+                        && let Some(pt) = extra_meta[pos].1
+                        && pt != root_tree
+                    {
+                        diff_trees_history(
+                            read,
+                            hash,
+                            root_tree,
+                            pt,
+                            false,
+                            &oid_index,
+                            &mut extra_edges,
+                            &mut visited_diff_pairs,
+                            0,
+                        );
+                    }
+                }
+                extra_arena.finish_interning();
+                all_s1_outputs.push((extra_arena, extra_assigned, extra_edges));
+            }
+        }
         drop(best_rank);
         drop(oid_index);
 
@@ -3211,6 +3280,144 @@ impl RawObjectLru {
     }
 }
 
+/// Discover all commits in `selected \ remaining` across ALL ref tips (HEAD,
+/// local branches, remote tracking refs, tags peeled to commits) following ALL
+/// merge parents, plus any unvisited commits in `selected` classified via
+/// header-only pack scanning — never truncating at `HEAD` first-parent `>= 4,096`.
+fn discover_selected_commits(
+    read: &mut ReadSession<&ObjectDatabase>,
+    hash: HashKind,
+    selected: &BTreeSet<Oid>,
+    oid_index: &OidFanout<'_>,
+    head_oid: Option<Oid>,
+    ref_tips: &[Oid],
+    out: &mut Vec<(u64, Oid)>,
+) -> Result<(), Error> {
+    let mut q: VecDeque<Oid> = VecDeque::new();
+    let mut seen_c: OidSet = HashSet::with_hasher(OidBuildHasher);
+    let mut parents = Vec::with_capacity(4);
+
+    let mut enqueue_seed = |seed: Oid, read: &mut ReadSession<&ObjectDatabase>| {
+        let mut cur = seed;
+        for _ in 0..16 {
+            if !selected.contains(&cur) {
+                return;
+            }
+            if seen_c.contains(&cur.into()) {
+                return;
+            }
+            let Ok(obj) = read.read_arc(cur) else {
+                return;
+            };
+            match obj.kind {
+                ObjectKind::Commit => {
+                    if !oid_index.contains(cur) && seen_c.insert(cur.into()) {
+                        q.push_back(cur);
+                    }
+                    return;
+                }
+                ObjectKind::Tag => {
+                    let Some(target) = parse_tag_target(&obj.data, hash) else {
+                        return;
+                    };
+                    cur = target;
+                }
+                ObjectKind::Tree | ObjectKind::Blob => return,
+            }
+        }
+    };
+
+    if let Some(head) = head_oid {
+        enqueue_seed(head, read);
+    }
+    for &tip in ref_tips {
+        enqueue_seed(tip, read);
+    }
+
+    while let Some(cid) = q.pop_front() {
+        out.push((u64::MAX, cid));
+        if let Ok(obj) = read.read_arc(cid)
+            && obj.kind == ObjectKind::Commit
+        {
+            parse_commit_all_parents(&obj.data, hash, &mut parents);
+            for &p in &parents {
+                if selected.contains(&p) && !oid_index.contains(p) && seen_c.insert(p.into()) {
+                    q.push_back(p);
+                }
+            }
+        }
+    }
+
+    // Catch any commits in `selected \ remaining` not reachable from `ref_tips`
+    // (e.g. detached/reflog commits or callers with empty `ref_tips`).
+    let extra_selected: Vec<Oid> = selected
+        .iter()
+        .copied()
+        .filter(|oid| !oid_index.contains(*oid) && !seen_c.contains(&(*oid).into()))
+        .collect();
+    if !extra_selected.is_empty() {
+        let mut extra_kinds: Vec<Option<ObjectKind>> = vec![None; extra_selected.len()];
+        let mut extra_offsets: Vec<u64> = vec![u64::MAX; extra_selected.len()];
+        if extra_selected.len() >= 64 {
+            let extra_fanout = OidFanout::new(&extra_selected);
+            read.classify_packed_kinds(
+                &extra_selected,
+                |oid| extra_fanout.get(oid),
+                &mut extra_kinds,
+                &mut extra_offsets,
+            )?;
+        }
+        for (i, &oid) in extra_selected.iter().enumerate() {
+            let kind = match extra_kinds[i] {
+                Some(k) => k,
+                None => match read.read_header(oid) {
+                    Ok((k, _)) => k,
+                    Err(_) => continue,
+                },
+            };
+            if kind == ObjectKind::Commit && seen_c.insert(oid.into()) {
+                out.push((extra_offsets[i], oid));
+            }
+        }
+    }
+    out.sort_unstable_by_key(|&(off, oid)| (off, oid));
+    Ok(())
+}
+
+fn parse_commit_all_parents(raw: &[u8], hash: HashKind, out: &mut Vec<Oid>) {
+    out.clear();
+    let hex_len = hash.byte_len() * 2;
+    for line in raw.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with(b"parent ")
+            && line.len() == 7 + hex_len
+            && let Ok(oid) = Oid::from_hex(&line[7..])
+            && oid.kind() == hash
+        {
+            out.push(oid);
+        }
+    }
+}
+
+fn parse_tag_target(raw: &[u8], hash: HashKind) -> Option<Oid> {
+    let hex_len = hash.byte_len() * 2;
+    for line in raw.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with(b"object ")
+            && line.len() == 7 + hex_len
+            && let Ok(oid) = Oid::from_hex(&line[7..])
+            && oid.kind() == hash
+        {
+            return Some(oid);
+        }
+    }
+    None
+}
+
 fn parse_commit_refs(raw: &[u8], hash: HashKind) -> (Option<Oid>, Option<Oid>, u64, i64) {
     let hex_len = hash.byte_len() * 2;
     let mut tree_oid = None;
@@ -4098,6 +4305,7 @@ mod tests {
                     &selected,
                     remaining.clone(),
                     head_oid,
+                    &[],
                     cfg,
                 )?;
                 let t = planned.telemetry;
@@ -4264,6 +4472,7 @@ mod tests {
             &selected,
             remaining,
             Some(head.oid()),
+            &[],
             PlannerConfig::default(),
         )?;
 
@@ -4356,6 +4565,128 @@ mod tests {
         assert!(
             promoted_boundary_deltas >= 1,
             "expected >=1 boundary-crossing delta promoted to depth-0 full base"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn non_full_commit_path_discovers_non_head_ref_beyond_4096_head_commits() -> Result<(), Error> {
+        // Construct a repo where `HEAD` (`refs/heads/main`) has 4,200 first-parent commits
+        // (exceeding the legacy 4,096 cap) and a separate branch `refs/remotes/upstream/main`
+        // holds 12 revisions of a shared path `logs/session.tm.jsonl` whose blobs sit in
+        // `remaining` WITHOUT their commits (and also mixed with 1 commit on `HEAD`).
+        let mut stream = String::new();
+        stream.push_str(
+            "commit refs/heads/main\nmark :1\ncommitter Dev <d@example.org> 1700000000 +0000\ndata 4\ninit\nM 100644 inline root.txt\ndata 5\nroot\n",
+        );
+        for c in 0..4_200usize {
+            stream.push_str(&format!(
+                "commit refs/heads/main\ncommitter Dev <d@example.org> {} +0000\ndata 5\nh{c:04}\n",
+                1_700_000_001 + c
+            ));
+        }
+        // Build `refs/remotes/upstream/main` branched from `:1` with 12 large revisions of
+        // `logs/session.tm.jsonl` whose size grows enough that without exact-path discovery
+        // they would fail to group cleanly by path.
+        let base_lines: String = (0..120)
+            .map(|i| format!("{{\"seq\":{i:04},\"payload\":\"upstream-branch-json-line\"}}\n"))
+            .collect();
+        for rev in 0..12usize {
+            stream.push_str(&format!(
+                "commit refs/remotes/upstream/main\ncommitter Up <u@example.org> {} +0000\ndata 5\nu{rev:04}\n{}",
+                1_700_100_000 + rev * 10,
+                if rev == 0 { "from :1\n" } else { "" },
+            ));
+            let body = format!("{base_lines}{{\"rev\":{rev}}}\n");
+            stream.push_str(&format!(
+                "M 100644 inline logs/session.tm.jsonl\ndata {}\n{body}\n",
+                body.len()
+            ));
+        }
+
+        let dir = tempfile::tempdir()?;
+        git_fast_import(dir.path(), "sha1", &stream)?;
+        let repo = crate::Repository::discover(dir.path())?;
+        let common = repo.common_anchor()?;
+        let db = ObjectDatabase::open(&common, HashKind::Sha1)?;
+        let mut read = ReadSession::new(&db);
+        let inv = read.pack_inventory(false)?;
+        let selected: BTreeSet<Oid> = inv.values().flat_map(|r| r.keys().copied()).collect();
+        let head_oid = repo.inner.head_id()?;
+        let mut ref_tips: Vec<Oid> = repo
+            .inner
+            .reference_names_and_ids()?
+            .into_iter()
+            .map(|r| r.oid)
+            .collect();
+        ref_tips.sort_unstable();
+        ref_tips.dedup();
+        assert!(
+            ref_tips.len() >= 2,
+            "expected both main and upstream/main refs"
+        );
+
+        // Collect ONLY the 12 blobs from `refs/remotes/upstream/main` (zero commits in `remaining`).
+        let mut upstream_blobs = Vec::new();
+        for &oid in &selected {
+            if let Ok((ObjectKind::Blob, size)) = read.read_header(oid)
+                && size > 2048
+            {
+                upstream_blobs.push(oid);
+            }
+        }
+        upstream_blobs.sort_unstable();
+        assert_eq!(upstream_blobs.len(), 12);
+
+        let staging_dir = tempfile::tempdir()?;
+        let staging = Anchor::open(staging_dir.path(), crate::fsx::Root::GitDir)?;
+
+        // Case 1: `!has_rem_commits` (only blobs in `remaining`).
+        let planned_blobs = PlannedPack::build(
+            &mut read,
+            &staging,
+            HashKind::Sha1,
+            &selected,
+            upstream_blobs.clone(),
+            head_oid,
+            &ref_tips,
+            PlannerConfig::default(),
+        )?;
+        let deltas_1 = planned_blobs
+            .slots
+            .iter()
+            .filter(|s| s.parent_idx != NO_PARENT)
+            .count();
+        assert_eq!(
+            deltas_1, 11,
+            "expected all 11 upstream revisions to deltify against 1 base even past 4,200 HEAD commits"
+        );
+        drop(planned_blobs);
+
+        // Case 2: mixed partial-reuse (`HEAD` commit in `remaining` alongside the 12 upstream blobs).
+        let mut mixed = upstream_blobs;
+        if let Some(head) = head_oid {
+            mixed.push(head);
+            mixed.sort_unstable();
+        }
+        let planned_mixed = PlannedPack::build(
+            &mut read,
+            &staging,
+            HashKind::Sha1,
+            &selected,
+            mixed,
+            head_oid,
+            &ref_tips,
+            PlannerConfig::default(),
+        )?;
+        let deltas_2 = planned_mixed
+            .slots
+            .iter()
+            .filter(|s| s.parent_idx != NO_PARENT)
+            .count();
+        assert_eq!(
+            deltas_2, 11,
+            "mixed partial-reuse must also discover upstream/main paths past 4,200 HEAD commits"
         );
         Ok(())
     }

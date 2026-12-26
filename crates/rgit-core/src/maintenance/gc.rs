@@ -19,7 +19,9 @@ use super::{
     Reachable, Storage, boxed,
     pack_plumbing::{mtime_u32, parse_cruft_expiration},
     pack_refs::pack_refs,
-    repack::{Inputs, PackStrategy, RepackOptions},
+    repack::{
+        Inputs, PackStrategy, RepackOptions, resolve_planner_config, resolve_repack_planner_policy,
+    },
 };
 
 #[derive(Clone, Copy, Default)]
@@ -85,6 +87,8 @@ pub(super) fn gc(
     let repo = storage.repo;
     storage.mutation_policy()?;
     storage.deletion_policy(true)?;
+    let _ = resolve_repack_planner_policy(repo)?;
+    let _ = resolve_planner_config(repo)?;
     let shallow = storage.graph_policy()?;
     let mut packed = Reachable::default();
     let mut edges_left = 65_536;

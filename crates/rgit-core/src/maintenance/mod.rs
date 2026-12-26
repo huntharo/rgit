@@ -20,6 +20,8 @@ pub use gitmodules::GitmodulesProblem;
 pub use pack_refs::PackRefsOptions;
 pub use prune::{PruneOptions, PruneReport};
 pub use repack::RepackOptions;
+#[doc(hidden)]
+pub use repack::{RepackBloatTelemetry, last_repack_bloat_telemetry, reset_repack_bloat_telemetry};
 pub use run::{MaintenanceOptions, Task};
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -37,6 +37,99 @@ use super::{
 const MIDX: &[u8] = b"multi-pack-index";
 const MAX_PACKS: usize = 96;
 const MIN_PACK_SIZE: u64 = 1024 * 1024;
+/// Default minimum eligible pack bytes (`16 MiB`) for `rgit.repackPlanner=auto`
+/// ratio-based bloat promotion (absolute threshold is `4×` = `64 MiB`).
+const DEFAULT_AUTO_BLOAT_MIN_BYTES: u64 = 16 * 1024 * 1024;
+/// Private, non-authoritative anchored file under `objects/info/` recording the
+/// sorted checksums of packs already produced by `rgit`'s hierarchical planner so
+/// repeated `gc --no-detach` / `repack -a -d` runs stay strictly idempotent.
+const PLANNED_PACKS_FILE: &[u8] = b"rgit-repack-planned";
+const PLANNED_PACKS_MAGIC: &[u8; 4] = b"RGP1";
+
+/// Policy for selecting the hierarchical delta planner on full repacks (`rgit.repackPlanner`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum RepackPlannerMode {
+    /// Fast `O(packs)` header-only bloat pre-check decides whether an ordinary full
+    /// repack stays on fast verified reuse or auto-promotes to deterministic
+    /// hierarchical delta recomputation.
+    #[default]
+    Auto,
+    /// Always run deterministic hierarchical delta planning on full repacks (`-a` / `gc`)
+    /// without requiring `-f` / `--aggressive`.
+    Hierarchical,
+    /// Never auto-promote during ordinary reuse repacks (`-f` / `--no-reuse-delta` /
+    /// `--aggressive` still use the hierarchical planner).
+    Legacy,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct RepackPlannerPolicy {
+    pub mode: RepackPlannerMode,
+    pub auto_bloat_min_bytes: u64,
+}
+
+impl Default for RepackPlannerPolicy {
+    fn default() -> Self {
+        Self {
+            mode: RepackPlannerMode::Auto,
+            auto_bloat_min_bytes: DEFAULT_AUTO_BLOAT_MIN_BYTES,
+        }
+    }
+}
+
+/// Deterministic telemetry from the most recent repack bloat pre-check on this thread.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RepackBloatTelemetry {
+    pub scanned_packs: usize,
+    pub skipped_planned_packs: usize,
+    pub eligible_pack_bytes: u64,
+    pub scanned_objects: u64,
+    pub commit_count: u64,
+    pub bloated_delta_bytes: u64,
+    pub bloated_full_blob_bytes: u64,
+    pub compressible_full_blob_bytes: u64,
+    pub promoted: bool,
+}
+
+std::thread_local! {
+    static LAST_REPACK_BLOAT: std::cell::Cell<RepackBloatTelemetry> =
+        const { std::cell::Cell::new(RepackBloatTelemetry {
+            scanned_packs: 0,
+            skipped_planned_packs: 0,
+            eligible_pack_bytes: 0,
+            scanned_objects: 0,
+            commit_count: 0,
+            bloated_delta_bytes: 0,
+            bloated_full_blob_bytes: 0,
+            compressible_full_blob_bytes: 0,
+            promoted: false,
+        }) };
+}
+
+#[doc(hidden)]
+pub fn reset_repack_bloat_telemetry() {
+    LAST_REPACK_BLOAT.set(RepackBloatTelemetry::default());
+}
+
+#[doc(hidden)]
+pub fn last_repack_bloat_telemetry() -> RepackBloatTelemetry {
+    LAST_REPACK_BLOAT.get()
+}
+
+fn record_bloat_telemetry(report: crate::store::pack::PackBloatReport, promoted: bool) {
+    LAST_REPACK_BLOAT.set(RepackBloatTelemetry {
+        scanned_packs: report.scanned_packs,
+        skipped_planned_packs: report.skipped_planned_packs,
+        eligible_pack_bytes: report.eligible_pack_bytes,
+        scanned_objects: report.scanned_objects,
+        commit_count: report.commit_count,
+        bloated_delta_bytes: report.bloated_delta_bytes,
+        bloated_full_blob_bytes: report.bloated_full_blob_bytes,
+        compressible_full_blob_bytes: report.compressible_full_blob_bytes,
+        promoted,
+    });
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RepackOptions {
@@ -127,6 +220,7 @@ impl Repository {
         let storage = Storage::open(self)?;
         storage.mutation_policy()?;
         storage.deletion_policy(options.delete)?;
+        let _ = resolve_repack_planner_policy(self)?;
         let _ = resolve_planner_config(self)?;
         let input = if options.no_reuse_delta && !options.write_bitmap {
             Inputs::read_checked_trailers(&storage)?
@@ -175,14 +269,18 @@ impl Repository {
         }
         repack_policy(&storage, !options.all && !options.write_midx)?;
         storage.deletion_policy(options.delete)?;
+        let planner_policy = resolve_repack_planner_policy(self)?;
         let _ = resolve_planner_config(self)?;
         // A missing or unparseable cache entry takes the ordinary checked read path.
         let mut known = bitmap::Inventory::default();
+        let defer_verify_for_planner = !options.write_bitmap
+            && (options.no_reuse_delta
+                || (options.all && planner_policy.mode != RepackPlannerMode::Legacy));
         let input = if options.write_bitmap {
             Inputs::read_with(&storage, |reader| {
                 reader.pack_inventory_for_bitmap(&mut known)
             })?
-        } else if options.no_reuse_delta {
+        } else if defer_verify_for_planner {
             Inputs::read_checked_trailers(&storage)?
         } else {
             Inputs::read(&storage)?
@@ -345,8 +443,11 @@ impl Repository {
         options.all = true;
         options.write_bitmap |= self.config_bool("repack.writebitmaps")? == Some(true);
         let shallow = storage.graph_policy()?;
+        let planner_policy = resolve_repack_planner_policy(self)?;
         let _ = resolve_planner_config(self)?;
-        let input = if options.no_reuse_delta && !options.write_bitmap {
+        let defer_verify_for_planner = !options.write_bitmap
+            && (options.no_reuse_delta || planner_policy.mode != RepackPlannerMode::Legacy);
+        let input = if defer_verify_for_planner {
             Inputs::read_checked_trailers(&storage)?
         } else {
             Inputs::read(&storage)?
@@ -552,11 +653,54 @@ impl<'a> Inputs<'a> {
         if selected.len() > MAX_OBJECTS {
             return Err(crate::store::Error::Limit("repack object count").into());
         }
+        let planner_policy = resolve_repack_planner_policy(storage.repo)?;
+        let planner_config = resolve_planner_config(storage.repo)?;
         if selected.is_empty() && self.packs.is_empty() {
             return Ok(());
         }
-        let planner_config = resolve_planner_config(storage.repo)?;
-        let force_recompute = strategy.aggressive || options.no_reuse_delta;
+        let full_repack = options.all && strategy.retire_only.is_none();
+        let eligible_packs: BTreeSet<Vec<u8>> = self
+            .packs
+            .keys()
+            .filter(|name| {
+                Some(name.as_slice()) != strategy.keep
+                    && !strategy.keep_packs.contains(*name)
+                    && !self.pack_files.contains_key(&sibling(name, b".keep"))
+                    && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
+            })
+            .cloned()
+            .collect();
+        let planned_packs = load_planned_packs(&storage.objects, storage.hash);
+        let explicit_recompute = strategy.aggressive || options.no_reuse_delta;
+        let auto_promote = if explicit_recompute || !full_repack || selected.is_empty() {
+            record_bloat_telemetry(crate::store::pack::PackBloatReport::default(), false);
+            false
+        } else {
+            match planner_policy.mode {
+                RepackPlannerMode::Legacy => {
+                    record_bloat_telemetry(crate::store::pack::PackBloatReport::default(), false);
+                    false
+                }
+                RepackPlannerMode::Hierarchical => {
+                    record_bloat_telemetry(crate::store::pack::PackBloatReport::default(), true);
+                    true
+                }
+                RepackPlannerMode::Auto => {
+                    let report = self
+                        .reader
+                        .inspect_pack_bloat(&eligible_packs, &planned_packs)?;
+                    let promote = report.should_promote(planner_policy.auto_bloat_min_bytes);
+                    record_bloat_telemetry(report, promote);
+                    promote
+                }
+            }
+        };
+        let force_recompute = explicit_recompute || auto_promote;
+        // When upfront verification was deferred for `auto` mode and bloat did not
+        // promote, verify the opened catalog before retention or record reuse.
+        if !force_recompute && options.max_pack_size.is_none() {
+            self.reader.ensure_inventory_verified()?;
+        }
         let roots = if options.write_bitmap && storage.graph_policy()?.is_empty() {
             storage
                 .refs()?
@@ -883,6 +1027,29 @@ impl<'a> Inputs<'a> {
                 self.retire(&pack, name)?;
             }
         }
+        let used_hierarchical_planner =
+            !staged.is_empty() && (force_recompute || options.max_pack_size.is_some());
+        let all_eligible_planned = !eligible_packs.is_empty()
+            && eligible_packs.iter().all(|name| {
+                idx_pack_hash(name, storage.hash).is_some_and(|oid| planned_packs.contains(&oid))
+            });
+        let inherited_planned = !staged.is_empty()
+            && !used_hierarchical_planner
+            && all_eligible_planned
+            && !planned_packs.is_empty()
+            && self.loose.len().saturating_mul(10) <= selected.len();
+        if used_hierarchical_planner || inherited_planned {
+            let live_hashes: BTreeSet<Oid> = final_packs
+                .keys()
+                .filter_map(|name| idx_pack_hash(name, storage.hash))
+                .collect();
+            let mut updated: BTreeSet<Oid> =
+                planned_packs.intersection(&live_hashes).copied().collect();
+            for item in &staged {
+                updated.insert(item.hash);
+            }
+            let _ = store_planned_packs(&storage.objects, storage.hash, &updated);
+        }
         Ok(())
     }
 
@@ -983,8 +1150,48 @@ impl<'a> Inputs<'a> {
             return Ok(());
         }
 
+        let planner_policy = resolve_repack_planner_policy(storage.repo)?;
         let planner_config = resolve_planner_config(storage.repo)?;
-        let force_recompute = strategy.aggressive || options.no_reuse_delta;
+        let eligible_packs: BTreeSet<Vec<u8>> = self
+            .packs
+            .keys()
+            .filter(|name| {
+                Some(name.as_slice()) != strategy.keep
+                    && !strategy.keep_packs.contains(*name)
+                    && !self.pack_files.contains_key(&sibling(name, b".keep"))
+                    && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
+            })
+            .cloned()
+            .collect();
+        let planned_packs = load_planned_packs(&storage.objects, storage.hash);
+        let explicit_recompute = strategy.aggressive || options.no_reuse_delta;
+        let auto_promote = if explicit_recompute || reachable_selected.is_empty() {
+            record_bloat_telemetry(crate::store::pack::PackBloatReport::default(), false);
+            false
+        } else {
+            match planner_policy.mode {
+                RepackPlannerMode::Legacy => {
+                    record_bloat_telemetry(crate::store::pack::PackBloatReport::default(), false);
+                    false
+                }
+                RepackPlannerMode::Hierarchical => {
+                    record_bloat_telemetry(crate::store::pack::PackBloatReport::default(), true);
+                    true
+                }
+                RepackPlannerMode::Auto => {
+                    let report = self
+                        .reader
+                        .inspect_pack_bloat(&eligible_packs, &planned_packs)?;
+                    let promote = report.should_promote(planner_policy.auto_bloat_min_bytes);
+                    record_bloat_telemetry(report, promote);
+                    promote
+                }
+            }
+        };
+        let force_recompute = explicit_recompute || auto_promote;
+        if !force_recompute && options.max_pack_size.is_none() {
+            self.reader.ensure_inventory_verified()?;
+        }
         let roots = if options.write_bitmap && storage.graph_policy()?.is_empty() {
             storage
                 .refs()?
@@ -1257,6 +1464,29 @@ impl<'a> Inputs<'a> {
             if prune_expired_loose && !expired_ids.is_empty() {
                 self.prune_expired_loose_files(storage, &expired_ids)?;
             }
+        }
+        let used_hierarchical_planner =
+            !staged_main.is_empty() && (force_recompute || options.max_pack_size.is_some());
+        let all_eligible_planned = !eligible_packs.is_empty()
+            && eligible_packs.iter().all(|name| {
+                idx_pack_hash(name, storage.hash).is_some_and(|oid| planned_packs.contains(&oid))
+            });
+        let inherited_planned = !staged_main.is_empty()
+            && !used_hierarchical_planner
+            && all_eligible_planned
+            && !planned_packs.is_empty()
+            && self.loose.len().saturating_mul(10) <= reachable_selected.len();
+        if used_hierarchical_planner || inherited_planned {
+            let live_hashes: BTreeSet<Oid> = final_packs
+                .keys()
+                .filter_map(|name| idx_pack_hash(name, storage.hash))
+                .collect();
+            let mut updated: BTreeSet<Oid> =
+                planned_packs.intersection(&live_hashes).copied().collect();
+            for item in &staged_main {
+                updated.insert(item.hash);
+            }
+            let _ = store_planned_packs(&storage.objects, storage.hash, &updated);
         }
         Ok(())
     }
@@ -1584,6 +1814,11 @@ impl<'a> StagedPack<'a> {
         if remaining.len() >= 2 {
             let mut writer = writer.with_compression(6);
             let head_oid = storage.repo.inner.head_id().ok().flatten();
+            let ref_tips = if remaining.len() < selected.len() {
+                collect_commit_ref_tips(storage)
+            } else {
+                Vec::new()
+            };
             write_planned_pack(
                 &mut writer,
                 read,
@@ -1592,6 +1827,7 @@ impl<'a> StagedPack<'a> {
                 selected,
                 remaining,
                 head_oid,
+                &ref_tips,
                 planner_config,
             )?;
             let (stream, offset, entries) = writer.finish()?;
@@ -1749,6 +1985,7 @@ impl<'a> StagedPack<'a> {
             selected,
             remaining,
             head_oid,
+            &[],
             planner_config,
         )?;
         let mut staged: Vec<Self> = Vec::new();
@@ -1916,13 +2153,172 @@ fn normalize_keep_packs(keep_packs: &[Vec<u8>]) -> Result<BTreeSet<Vec<u8>>, Err
     Ok(normalized)
 }
 
-fn resolve_planner_config(repo: &Repository) -> Result<PlannerConfig, Error> {
+pub(super) fn resolve_repack_planner_policy(
+    repo: &Repository,
+) -> Result<RepackPlannerPolicy, Error> {
+    let mode = match repo.config_cow("rgit.repackPlanner") {
+        None => RepackPlannerMode::Auto,
+        Some(bytes) => {
+            let text = std::str::from_utf8(bytes.as_ref())
+                .map_err(|_| Error::UnsupportedCapability("non-UTF-8 rgit.repackPlanner"))?;
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                RepackPlannerMode::Auto
+            } else if trimmed.eq_ignore_ascii_case("hierarchical") {
+                RepackPlannerMode::Hierarchical
+            } else if trimmed.eq_ignore_ascii_case("legacy") {
+                RepackPlannerMode::Legacy
+            } else {
+                return Err(std::io::Error::other(format!(
+                    "invalid rgit.repackPlanner value '{text}' (expected auto, hierarchical, or legacy)"
+                ))
+                .into());
+            }
+        }
+    };
+    let auto_bloat_min_bytes = match repo.config_cow("rgit.repackAutoBloatMinBytes") {
+        None => DEFAULT_AUTO_BLOAT_MIN_BYTES,
+        Some(bytes) => {
+            let text = std::str::from_utf8(bytes.as_ref()).map_err(|_| {
+                Error::UnsupportedCapability("non-UTF-8 rgit.repackAutoBloatMinBytes")
+            })?;
+            parse_pack_size_value(text)?.unwrap_or(0)
+        }
+    };
+    Ok(RepackPlannerPolicy {
+        mode,
+        auto_bloat_min_bytes,
+    })
+}
+
+pub(super) fn resolve_planner_config(repo: &Repository) -> Result<PlannerConfig, Error> {
     Ok(PlannerConfig {
         threads: resolve_pack_threads(repo)?,
         memory_limit_bytes: resolve_planner_memory_limit(repo)?,
         window_memory_bytes: resolve_pack_window_memory(repo)?,
         ..PlannerConfig::default()
     })
+}
+
+fn collect_commit_ref_tips(storage: &Storage<'_>) -> Vec<Oid> {
+    let mut tips = BTreeSet::new();
+    if let Ok(Some(head)) = storage.repo.inner.head_id() {
+        tips.insert(head);
+    }
+    if let Ok(refs) = storage.refs() {
+        for (oid, _) in refs {
+            tips.insert(oid);
+        }
+    }
+    tips.into_iter().collect()
+}
+
+fn idx_pack_hash(name: &[u8], hash: rgit_kernel::oid::HashKind) -> Option<Oid> {
+    let hex = name.strip_prefix(b"pack-")?.strip_suffix(b".idx")?;
+    let oid = Oid::from_hex(hex).ok()?;
+    (oid.kind() == hash).then_some(oid)
+}
+
+fn load_planned_packs(objects: &Anchor, hash: rgit_kernel::oid::HashKind) -> BTreeSet<Oid> {
+    let Ok(Some(info_meta)) = objects.lstat(b"info") else {
+        return BTreeSet::new();
+    };
+    if info_meta.kind != Kind::Dir {
+        return BTreeSet::new();
+    }
+    let Ok(info) = objects.sub(b"info") else {
+        return BTreeSet::new();
+    };
+    let Ok(Some(meta)) = info.lstat(PLANNED_PACKS_FILE) else {
+        return BTreeSet::new();
+    };
+    if !matches!(meta.kind, Kind::File { .. }) {
+        return BTreeSet::new();
+    }
+    let max_len = 12 + (MAX_PACKS + 1) * 32;
+    let Ok(Some(raw)) = crate::store::read_optional(&info, PLANNED_PACKS_FILE, max_len) else {
+        return BTreeSet::new();
+    };
+    decode_planned_packs(&raw, hash).unwrap_or_default()
+}
+
+fn store_planned_packs(
+    objects: &Anchor,
+    hash: rgit_kernel::oid::HashKind,
+    packs: &BTreeSet<Oid>,
+) -> Result<(), Error> {
+    objects.mkdir(b"info")?;
+    let info = objects.sub(b"info")?;
+    let bytes = encode_planned_packs(hash, packs)?;
+    let mut lock = LockFile::private(
+        &info,
+        PLANNED_PACKS_FILE,
+        crate::fsx::FsyncComponent::DerivedMetadata,
+    )?;
+    lock.write_all(&bytes)?;
+    lock.commit_hint()
+}
+
+fn hash_tag(hash: rgit_kernel::oid::HashKind) -> u8 {
+    match hash {
+        rgit_kernel::oid::HashKind::Sha1 => 1,
+        rgit_kernel::oid::HashKind::Sha256 => 2,
+    }
+}
+
+fn encode_planned_packs(
+    hash: rgit_kernel::oid::HashKind,
+    packs: &BTreeSet<Oid>,
+) -> Result<Vec<u8>, Error> {
+    let count = packs.len().min(MAX_PACKS);
+    let width = hash.byte_len();
+    let mut out = Vec::with_capacity(12 + (count + 1) * width);
+    out.extend_from_slice(PLANNED_PACKS_MAGIC);
+    out.push(hash_tag(hash));
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&(count as u32).to_be_bytes());
+    for oid in packs.iter().take(count) {
+        if oid.kind() != hash {
+            return Err(crate::store::Error::Malformed("planned pack hash kind").into());
+        }
+        out.extend_from_slice(oid.as_bytes());
+    }
+    let checksum = loose::checksum(hash, out.as_slice())?;
+    out.extend_from_slice(checksum.as_bytes());
+    Ok(out)
+}
+
+fn decode_planned_packs(raw: &[u8], hash: rgit_kernel::oid::HashKind) -> Option<BTreeSet<Oid>> {
+    let width = hash.byte_len();
+    if raw.len() < 12 + width || &raw[..4] != PLANNED_PACKS_MAGIC || raw[4] != hash_tag(hash) {
+        return None;
+    }
+    if raw[5..8] != [0u8; 3] {
+        return None;
+    }
+    let count = u32::from_be_bytes(raw[8..12].try_into().ok()?) as usize;
+    if count > MAX_PACKS {
+        return None;
+    }
+    let body_end = 12usize.checked_add(count.checked_mul(width)?)?;
+    if raw.len() != body_end.checked_add(width)? {
+        return None;
+    }
+    let actual = loose::checksum(hash, &raw[..body_end]).ok()?;
+    if actual.as_bytes() != &raw[body_end..] {
+        return None;
+    }
+    let mut set = BTreeSet::new();
+    let mut prev: Option<Oid> = None;
+    for chunk in raw[12..body_end].chunks_exact(width) {
+        let oid = Oid::from_bytes(hash, chunk).ok()?;
+        if prev.is_some_and(|p| p >= oid) {
+            return None;
+        }
+        prev = Some(oid);
+        set.insert(oid);
+    }
+    Some(set)
 }
 
 fn resolve_pack_threads(repo: &Repository) -> Result<usize, Error> {
@@ -2106,6 +2502,47 @@ mod tests {
                 assert!(work.pack_record_reads - reads <= 2 * (packed - objects) + loose);
             }
             previous = Some((packed, work.pack_record_reads));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn planned_packs_stamp_round_trips_and_rejects_corruption() -> Result {
+        for hash in [
+            rgit_kernel::oid::HashKind::Sha1,
+            rgit_kernel::oid::HashKind::Sha256,
+        ] {
+            let width = hash.byte_len();
+            let oid1 =
+                Oid::from_bytes(hash, &[0x11; 32][..width]).map_err(crate::store::Error::from)?;
+            let oid2 =
+                Oid::from_bytes(hash, &[0x22; 32][..width]).map_err(crate::store::Error::from)?;
+            let set = BTreeSet::from([oid1, oid2]);
+            let encoded = encode_planned_packs(hash, &set)?;
+            assert_eq!(decode_planned_packs(&encoded, hash), Some(set.clone()));
+
+            // Wrong hash kind rejected.
+            let other = match hash {
+                rgit_kernel::oid::HashKind::Sha1 => rgit_kernel::oid::HashKind::Sha256,
+                rgit_kernel::oid::HashKind::Sha256 => rgit_kernel::oid::HashKind::Sha1,
+            };
+            assert_eq!(decode_planned_packs(&encoded, other), None);
+
+            // Corrupt byte rejected.
+            let mut flipped = encoded.clone();
+            flipped[12] ^= 0xFF;
+            assert_eq!(decode_planned_packs(&flipped, hash), None);
+
+            // Truncated rejected.
+            assert_eq!(
+                decode_planned_packs(&encoded[..encoded.len() - 1], hash),
+                None
+            );
+
+            // Bad magic rejected.
+            let mut bad_magic = encoded.clone();
+            bad_magic[0] = b'X';
+            assert_eq!(decode_planned_packs(&bad_magic, hash), None);
         }
         Ok(())
     }

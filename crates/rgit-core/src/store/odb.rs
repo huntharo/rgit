@@ -2498,6 +2498,73 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         })
     }
 
+    /// Upgrade a trailer-checked catalog to full per-record verification before
+    /// taking the pack-retention or record-reuse path. No-op when already verified.
+    pub(crate) fn ensure_inventory_verified(&mut self) -> Result<(), Error> {
+        self.with_catalog(|db, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(());
+            };
+            if !catalog.verified {
+                Self::verify_inventory(db, catalog, true, ScanMode::Full, |_, _| Ok(()))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Header-only, zero-inflation `O(packs)` bloat inspection over ONLY the packs
+    /// listed in `eligible_packs`. Packs excluded by `.keep`, `--keep-pack`,
+    /// `--keep-largest-pack`, or cruft `.mtimes` are never opened or scanned; packs
+    /// whose hash is in `planned_packs` contribute their size to `eligible_pack_bytes`
+    /// without re-scanning headers.
+    pub(crate) fn inspect_pack_bloat(
+        &mut self,
+        eligible_packs: &BTreeSet<Vec<u8>>,
+        planned_packs: &BTreeSet<Oid>,
+    ) -> Result<pack::PackBloatReport, Error> {
+        let mut report = pack::PackBloatReport::default();
+        if eligible_packs.is_empty() {
+            return Ok(report);
+        }
+        self.with_catalog(|_, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(());
+            };
+            let mut buckets = [(0u64, 0u64, 0u64); pack::FULL_BLOB_BUCKETS];
+            let overhead = pack::PACK_HEADER.saturating_add(catalog.hash.byte_len() as u64);
+            for slot in 0..catalog.slots.len() {
+                if !eligible_packs.contains(&catalog.slots[slot].idx_name) {
+                    continue;
+                }
+                let Some(index) = catalog.slots[slot].index.clone() else {
+                    continue;
+                };
+                if planned_packs.contains(&index.pack_hash()) {
+                    let pack_len = if let Some(pack) = &catalog.slots[slot].pack {
+                        pack.len()
+                    } else {
+                        let pname = pack_name(&catalog.slots[slot].idx_name)?;
+                        catalog
+                            .pack_dir
+                            .lstat(&pname)
+                            .map_err(Error::from)?
+                            .map_or(0, |meta| meta.len)
+                    };
+                    report.eligible_pack_bytes = report
+                        .eligible_pack_bytes
+                        .saturating_add(pack_len.saturating_sub(overhead));
+                    report.skipped_planned_packs = report.skipped_planned_packs.saturating_add(1);
+                    continue;
+                }
+                let pack = catalog.open_pack(slot)?;
+                pack.scan_bloat_headers(&index, &mut buckets, &mut report)?;
+            }
+            pack::finalize_full_blob_buckets(&buckets, &mut report);
+            Ok(())
+        })?;
+        Ok(report)
+    }
+
     pub(crate) fn pack_inventory_visiting(
         &mut self,
         verify: bool,
@@ -6148,6 +6215,104 @@ mod tests {
         let perf_full = odb_perf_counters();
         assert!(perf_full.pack_window_fills >= 1);
         assert!(all_kinds.iter().all(Option::is_some));
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_pack_bloat_zero_inflation_linear_and_skips_excluded_or_planned()
+    -> Result<(), crate::Error> {
+        let mut scanned_counts = Vec::new();
+        for n in [20usize, 40, 80] {
+            let dir = tempfile::tempdir()?;
+            let repo = crate::write::init(dir.path(), &crate::write::InitOptions::default())?;
+            let sig = crate::write::Signature {
+                name: b"Bloat".to_vec(),
+                email: b"bloat@example.invalid".to_vec(),
+                seconds: 1_700_000_000,
+                offset_minutes: 0,
+            };
+            let mut tip = None;
+            for step in 0..n {
+                let body = format!("bloat-scan-row-{step:04}\n").repeat(32);
+                let blob = repo.write_blob(body.as_bytes())?;
+                let tree = repo.mktree(
+                    format!("100644 blob {blob}\tfile.txt\n").as_bytes(),
+                    false,
+                    false,
+                )?;
+                let req = crate::write::CommitRequest {
+                    message: format!("c{step}\n").into_bytes(),
+                    author: sig.clone(),
+                    committer: sig.clone(),
+                    allow_empty: false,
+                };
+                tip = Some(repo.commit_tree(tree, tip.as_slice(), &req)?);
+            }
+            let head = tip.ok_or_else(|| std::io::Error::other("missing tip"))?;
+            repo.update_ref(&crate::write::RefUpdate {
+                name: b"refs/heads/main".to_vec(),
+                new: head,
+                expected: crate::write::RefExpectation::MustNotExist,
+                log: None,
+            })?;
+            repo.repack(crate::maintenance::RepackOptions {
+                all: true,
+                delete: true,
+                ..Default::default()
+            })?;
+
+            let common = repo.common_anchor()?;
+            let db = ObjectDatabase::open(&common, HashKind::Sha1)?;
+            let mut read = ReadSession::new(&db);
+            let inv = read.pack_inventory_checked_trailers()?;
+            let eligible: BTreeSet<Vec<u8>> = inv.keys().cloned().collect();
+            let total_objects: usize = inv.values().map(BTreeMap::len).sum();
+            assert_eq!(eligible.len(), 1);
+
+            // 1. Header-only bloat scan: ZERO object inflations, ZERO delta applies,
+            //    ZERO pack_record_reads, exact 1x object count!
+            super::super::reset_hotpath_counters();
+            reset_odb_perf_counters();
+            let report = read.inspect_pack_bloat(&eligible, &BTreeSet::new())?;
+            let hot = super::super::hotpath_counters();
+            let perf = odb_perf_counters();
+            assert_eq!(hot.pack_record_reads, 0, "bloat scan inflated records");
+            assert_eq!(hot.object_reads, 0, "bloat scan read full objects");
+            assert_eq!(perf.delta_applies, 0, "bloat scan applied deltas");
+            assert_eq!(
+                perf.pack_window_fills, 0,
+                "bloat scan polluted window cache"
+            );
+            assert_eq!(report.scanned_packs, 1);
+            assert_eq!(report.scanned_objects, total_objects as u64);
+            assert_eq!(report.commit_count, n as u64);
+            scanned_counts.push(report.scanned_objects);
+
+            // 2. Excluded pack: zero packs scanned, zero objects scanned.
+            let excluded = read.inspect_pack_bloat(&BTreeSet::new(), &BTreeSet::new())?;
+            assert_eq!(excluded.scanned_packs, 0);
+            assert_eq!(excluded.scanned_objects, 0);
+            assert_eq!(excluded.eligible_pack_bytes, 0);
+
+            // 3. Already-planned pack: skipped with zero header reads while counting pack bytes.
+            let pack_hash = idx_oid(
+                eligible.iter().next().ok_or(Error::Malformed("pack"))?,
+                HashKind::Sha1,
+            )?;
+            let planned = BTreeSet::from([pack_hash]);
+            super::super::reset_hotpath_counters();
+            reset_odb_perf_counters();
+            let skipped = read.inspect_pack_bloat(&eligible, &planned)?;
+            assert_eq!(skipped.scanned_packs, 0);
+            assert_eq!(skipped.skipped_planned_packs, 1);
+            assert_eq!(skipped.scanned_objects, 0);
+            assert_eq!(skipped.eligible_pack_bytes, report.eligible_pack_bytes);
+            assert_eq!(super::super::hotpath_counters().pack_record_reads, 0);
+            assert_eq!(odb_perf_counters().pack_file_reads, 0);
+        }
+        // Strictly linear O(n) growth across n / 2n / 4n:
+        assert_eq!(scanned_counts[1], scanned_counts[0] * 2);
+        assert_eq!(scanned_counts[2], scanned_counts[0] * 4);
         Ok(())
     }
 }

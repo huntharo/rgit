@@ -834,6 +834,25 @@ impl Index {
         self.offsets.len()
     }
 
+    #[inline]
+    pub(super) fn offset_at_order(&self, order: usize) -> u64 {
+        self.offsets[self.by_offset[order] as usize]
+    }
+
+    #[inline]
+    pub(super) fn offset_at_order_end(&self, order: usize, data_end: u64) -> u64 {
+        self.by_offset
+            .get(order + 1)
+            .map_or(data_end, |&row| self.offsets[row as usize])
+    }
+
+    #[inline]
+    pub(super) fn order_of_offset(&self, offset: u64) -> Option<usize> {
+        self.by_offset
+            .binary_search_by_key(&offset, |&row| self.offsets[row as usize])
+            .ok()
+    }
+
     pub(super) fn offsets(&self) -> impl Iterator<Item = u64> + '_ {
         self.offsets.iter().copied()
     }
@@ -1157,6 +1176,14 @@ impl PackWindowCache {
         self.windows.clear();
         self.by_offset.clear();
         self.last_idx = 0;
+    }
+
+    fn whole_pack_slice(&self) -> Option<&[u8]> {
+        if self.file_len > self.whole_pack_threshold {
+            return None;
+        }
+        let w = self.windows.first()?;
+        (w.offset == 0 && w.data.len() as u64 == self.file_len).then_some(w.data.as_slice())
     }
 
     fn truncate_windows(&mut self, keep: usize) {
@@ -2143,6 +2170,174 @@ impl Pack {
         Ok(read_header(&mut &buf[..n], entry.offset, self.hash)?.0)
     }
 
+    /// Header-only, zero-inflation `O(n)` scan of all physical records in this packfile
+    /// to classify bloated deltas and clustered large compressible un-deltified blobs.
+    /// Never inflates zlib streams, never allocates per-object buffers, and skips huge
+    /// record payloads via targeted 48-byte positional reads so multi-GB packs scan in
+    /// milliseconds.
+    pub(super) fn scan_bloat_headers(
+        &mut self,
+        index: &Index,
+        buckets: &mut [(u64, u64, u64); FULL_BLOB_BUCKETS],
+        report: &mut PackBloatReport,
+    ) -> Result<(), Error> {
+        const READ_AHEAD: usize = 64 * 1024;
+        const SMALL_REC_CUTOFF: u64 = 16 * 1024;
+
+        let count = index.object_count();
+        let pack_payload_bytes = self.end.saturating_sub(PACK_HEADER);
+        report.eligible_pack_bytes = report
+            .eligible_pack_bytes
+            .saturating_add(pack_payload_bytes);
+        report.scanned_packs = report.scanned_packs.saturating_add(1);
+        if count == 0 {
+            return Ok(());
+        }
+
+        // 1 byte per physical record: lower 4 bits hold resolved object kind
+        // (1=Commit, 2=Tree, 3=Blob, 4=Tag) for OFS_DELTA resolution, and bit 7
+        // (`HAS_DELTA_CHILD`) marks bases that already anchor at least one healthy delta.
+        let mut resolved_kinds = vec![0u8; count];
+        let mut candidate_blobs: Vec<(u32, u8, u64)> = Vec::new();
+        let mut io_buf: Vec<u8> = Vec::new();
+        let mut io_start: u64 = 0;
+        let mut io_len: usize = 0;
+        let mut hdr_small = [0u8; 48];
+        let whole_resident = self.windows.whole_pack_slice().is_some();
+
+        for order in 0..count {
+            let offset = index.offset_at_order(order);
+            let end = index.offset_at_order_end(order, self.end);
+            if end <= offset || end > self.end {
+                return Err(Error::Malformed("pack entry range"));
+            }
+            let record_len = end - offset;
+            let need = record_len.min(48) as usize;
+
+            let header_slice: &[u8] = if whole_resident {
+                let whole = self
+                    .windows
+                    .whole_pack_slice()
+                    .ok_or(Error::Malformed("pack window"))?;
+                let start =
+                    usize::try_from(offset).map_err(|_| Error::Malformed("pack entry offset"))?;
+                whole
+                    .get(start..start.saturating_add(need))
+                    .ok_or(Error::Malformed("pack entry range"))?
+            } else if io_len > 0
+                && offset >= io_start
+                && offset.saturating_add(need as u64) <= io_start.saturating_add(io_len as u64)
+            {
+                let rel = (offset - io_start) as usize;
+                &io_buf[rel..rel + need]
+            } else if record_len <= SMALL_REC_CUTOFF {
+                if io_buf.len() < READ_AHEAD {
+                    io_buf.resize(READ_AHEAD, 0);
+                }
+                let want = (self.end - offset).min(READ_AHEAD as u64) as usize;
+                let mut filled = 0usize;
+                while filled < want {
+                    let n = file_read_at(
+                        &mut self.file,
+                        &mut io_buf[filled..want],
+                        offset.saturating_add(filled as u64),
+                    )?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                if filled < need {
+                    return Err(Error::Malformed("truncated pack header"));
+                }
+                io_start = offset;
+                io_len = filled;
+                &io_buf[..need]
+            } else {
+                file_read_exact_at(&mut self.file, &mut hdr_small[..need], offset)?;
+                &hdr_small[..need]
+            };
+
+            let mut rest = header_slice;
+            let (kind, raw_size) = read_header(&mut rest, offset, self.hash)?;
+            let hdr_len = (header_slice.len() - rest.len()) as u64;
+            let comp_bytes = record_len.saturating_sub(hdr_len);
+            let raw_bytes = raw_size as u64;
+            report.scanned_objects = report.scanned_objects.saturating_add(1);
+
+            match kind {
+                Kind::Object(obj_kind) => {
+                    resolved_kinds[order] = object_kind_tag(obj_kind);
+                    if obj_kind == ObjectKind::Commit {
+                        report.commit_count = report.commit_count.saturating_add(1);
+                    } else if obj_kind == ObjectKind::Blob
+                        && raw_bytes > 0
+                        && comp_bytes.saturating_mul(100) < raw_bytes.saturating_mul(90)
+                        && (comp_bytes >= BLOATED_FULL_BLOB_MIN_COMP_BYTES
+                            || (comp_bytes >= BLOATED_FULL_BLOB_LARGE_RAW_MIN_COMP_BYTES
+                                && raw_bytes >= BLOATED_FULL_BLOB_LARGE_RAW_BYTES))
+                    {
+                        candidate_blobs.push((
+                            order as u32,
+                            full_blob_size_bucket(raw_bytes) as u8,
+                            record_len,
+                        ));
+                    }
+                }
+                Kind::Offset(base_off) => {
+                    let bloated = is_bloated_delta_record(comp_bytes, raw_bytes);
+                    if let Some(base_order) = index.order_of_offset(base_off)
+                        && base_order < order
+                    {
+                        let base_tag = resolved_kinds[base_order] & OBJECT_KIND_MASK;
+                        resolved_kinds[order] = base_tag;
+                        if !bloated {
+                            resolved_kinds[base_order] |= HAS_DELTA_CHILD;
+                        }
+                        if base_tag == object_kind_tag(ObjectKind::Commit) {
+                            report.commit_count = report.commit_count.saturating_add(1);
+                        }
+                    }
+                    if bloated {
+                        report.bloated_delta_bytes =
+                            report.bloated_delta_bytes.saturating_add(record_len);
+                    }
+                }
+                Kind::Reference(base_oid) => {
+                    let bloated = is_bloated_delta_record(comp_bytes, raw_bytes);
+                    if !bloated
+                        && let Some(base_entry) = index.find(base_oid)?
+                        && let Some(base_order) = index.order_of_offset(base_entry.offset)
+                    {
+                        resolved_kinds[base_order] |= HAS_DELTA_CHILD;
+                    }
+                    if bloated {
+                        report.bloated_delta_bytes =
+                            report.bloated_delta_bytes.saturating_add(record_len);
+                    }
+                }
+            }
+        }
+
+        // Exclude full blobs that already serve as roots of healthy delta chains;
+        // only orphan un-deltified large compressible blobs count as bloat candidates.
+        for (order, bucket, record_len) in candidate_blobs {
+            if resolved_kinds[order as usize] & HAS_DELTA_CHILD != 0 {
+                continue;
+            }
+            report.compressible_full_blob_bytes = report
+                .compressible_full_blob_bytes
+                .saturating_add(record_len);
+            let slot = &mut buckets[bucket as usize];
+            slot.0 = slot.0.saturating_add(1);
+            slot.1 = slot.1.saturating_add(record_len);
+            if record_len > slot.2 {
+                slot.2 = record_len;
+            }
+        }
+        Ok(())
+    }
+
     /// Read a scattered record without filling a large payload window. Even
     /// a SHA-256 reference and two ten-byte integers fit in the first read.
     pub(super) fn header(
@@ -2218,6 +2413,113 @@ impl Pack {
             return Err(Error::Malformed("pack entry range"));
         }
         Ok(len)
+    }
+}
+
+/// Minimum compressed delta payload (32 KiB) considered potentially bloated.
+const BLOATED_DELTA_MIN_COMP_BYTES: u64 = 32 * 1024;
+/// Raw delta payload threshold (128 KiB) above which any >=32 KiB compressed delta counts as bloated.
+const BLOATED_DELTA_LARGE_RAW_BYTES: u64 = 128 * 1024;
+/// Minimum compressed size (64 KiB) for a compressible un-deltified full blob candidate.
+const BLOATED_FULL_BLOB_MIN_COMP_BYTES: u64 = 64 * 1024;
+/// Minimum compressed size (16 KiB) for highly compressible large (>=128 KiB raw) un-deltified blobs.
+const BLOATED_FULL_BLOB_LARGE_RAW_MIN_COMP_BYTES: u64 = 16 * 1024;
+/// Minimum raw size (128 KiB) paired with `BLOATED_FULL_BLOB_LARGE_RAW_MIN_COMP_BYTES`.
+const BLOATED_FULL_BLOB_LARGE_RAW_BYTES: u64 = 128 * 1024;
+/// Lower 4-bit mask for `object_kind_tag` inside `resolved_kinds`.
+const OBJECT_KIND_MASK: u8 = 0x0f;
+/// Bit flag in `resolved_kinds` marking a record that anchors at least one healthy delta.
+const HAS_DELTA_CHILD: u8 = 0x80;
+/// Log-size histogram buckets for clustering similar-size orphan compressible full blobs
+/// (8 equal-width sub-buckets per power-of-2 across `[16 KiB .. 1 TiB)`).
+pub(super) const FULL_BLOB_BUCKETS: usize = 256;
+
+/// Header-only, zero-inflation bloat analysis across eligible packfiles.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PackBloatReport {
+    pub scanned_packs: usize,
+    pub skipped_planned_packs: usize,
+    pub eligible_pack_bytes: u64,
+    pub scanned_objects: u64,
+    pub commit_count: u64,
+    pub bloated_delta_bytes: u64,
+    pub bloated_full_blob_bytes: u64,
+    pub compressible_full_blob_bytes: u64,
+}
+
+impl PackBloatReport {
+    #[inline]
+    pub(crate) fn total_bloated_bytes(&self) -> u64 {
+        self.bloated_delta_bytes
+            .saturating_add(self.bloated_full_blob_bytes)
+    }
+
+    /// Decide whether an ordinary `rgit.repackPlanner=auto` full repack should
+    /// auto-promote to deterministic hierarchical delta recomputation.
+    ///
+    /// At the default `min_eligible_bytes = 16 MiB`, triggers when total bloated
+    /// bytes reach `>= 64 MiB` (`4 * min_eligible_bytes`) OR `>= 10%` of eligible
+    /// pack bytes once eligible pack bytes are `>= 16 MiB`. Setting
+    /// `min_eligible_bytes = 0` disables the pack-size floor and uses the `>= 10%`
+    /// ratio check across any non-empty eligible pack.
+    pub(crate) fn should_promote(&self, min_eligible_bytes: u64) -> bool {
+        let bloated = self.total_bloated_bytes();
+        if bloated == 0 || self.eligible_pack_bytes == 0 {
+            return false;
+        }
+        let abs_threshold = if min_eligible_bytes == 0 {
+            u64::MAX
+        } else {
+            min_eligible_bytes.saturating_mul(4)
+        };
+        bloated >= abs_threshold
+            || (self.eligible_pack_bytes >= min_eligible_bytes
+                && bloated.saturating_mul(10) >= self.eligible_pack_bytes)
+    }
+}
+
+#[inline]
+fn is_bloated_delta_record(comp_bytes: u64, raw_bytes: u64) -> bool {
+    comp_bytes >= BLOATED_DELTA_MIN_COMP_BYTES
+        && (raw_bytes >= BLOATED_DELTA_LARGE_RAW_BYTES || comp_bytes.saturating_mul(2) > raw_bytes)
+}
+
+#[inline]
+fn object_kind_tag(kind: ObjectKind) -> u8 {
+    match kind {
+        ObjectKind::Commit => 1,
+        ObjectKind::Tree => 2,
+        ObjectKind::Blob => 3,
+        ObjectKind::Tag => 4,
+    }
+}
+
+#[inline]
+fn full_blob_size_bucket(raw_bytes: u64) -> usize {
+    if raw_bytes < 16 * 1024 {
+        return 0;
+    }
+    let exp = (raw_bytes.ilog2() as usize).saturating_sub(14);
+    if exp >= 31 {
+        return FULL_BLOB_BUCKETS - 1;
+    }
+    let shift = exp + 14 - 3;
+    let sub = ((raw_bytes >> shift) as usize) & 0b111;
+    exp * 8 + sub
+}
+
+pub(super) fn finalize_full_blob_buckets(
+    buckets: &[(u64, u64, u64); FULL_BLOB_BUCKETS],
+    report: &mut PackBloatReport,
+) {
+    if report.commit_count >= 2 || report.scanned_packs >= 2 {
+        let mut excess = 0u64;
+        for &(count, total_bytes, max_bytes) in buckets {
+            if count >= 3 {
+                excess = excess.saturating_add(total_bytes.saturating_sub(max_bytes));
+            }
+        }
+        report.bloated_full_blob_bytes = excess;
     }
 }
 
@@ -3169,4 +3471,105 @@ fn shared_pack_windows_never_overshoots_budget() {
             }
         }
     }
+}
+
+#[test]
+fn pack_bloat_report_threshold_and_bucket_boundaries() {
+    // Size buckets are monotonically non-decreasing across [0 .. 1 TiB].
+    let mut prev = 0usize;
+    for shift in 10..36u32 {
+        for frac in 0..4u64 {
+            let sz = (1u64 << shift) + ((1u64 << shift) * frac / 4);
+            let b = full_blob_size_bucket(sz);
+            assert!(b < FULL_BLOB_BUCKETS);
+            assert!(b >= prev, "bucket decreased at sz={sz}: {b} < {prev}");
+            prev = b;
+        }
+    }
+    // Same-file edits within ~10% share the same size bucket.
+    assert_eq!(
+        full_blob_size_bucket(500 * 1024),
+        full_blob_size_bucket(508 * 1024)
+    );
+
+    // Default 16 MiB threshold (abs 64 MiB):
+    let min16 = 16 * 1024 * 1024;
+    let healthy_large = PackBloatReport {
+        scanned_packs: 1,
+        eligible_pack_bytes: 200 * 1024 * 1024,
+        bloated_delta_bytes: 5 * 1024 * 1024,
+        ..Default::default()
+    };
+    assert!(!healthy_large.should_promote(min16));
+
+    // >= 10% when eligible >= 16 MiB promotes:
+    let bloated_ratio = PackBloatReport {
+        scanned_packs: 1,
+        eligible_pack_bytes: 20 * 1024 * 1024,
+        bloated_delta_bytes: 2 * 1024 * 1024,
+        ..Default::default()
+    };
+    assert!(bloated_ratio.should_promote(min16));
+
+    // Below 16 MiB floor does not promote even at 50% bloat under default threshold:
+    let tiny_repo = PackBloatReport {
+        scanned_packs: 1,
+        eligible_pack_bytes: 4 * 1024 * 1024,
+        bloated_delta_bytes: 2 * 1024 * 1024,
+        ..Default::default()
+    };
+    assert!(!tiny_repo.should_promote(min16));
+    assert!(tiny_repo.should_promote(0));
+
+    // >= 64 MiB absolute promotes even inside a huge 2 GiB pack (< 10%):
+    let huge_pack_abs_bloat = PackBloatReport {
+        scanned_packs: 1,
+        eligible_pack_bytes: 2 * 1024 * 1024 * 1024,
+        bloated_delta_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    };
+    assert!(huge_pack_abs_bloat.should_promote(min16));
+
+    // Delta record predicate boundaries:
+    assert!(!is_bloated_delta_record(31 * 1024, 512 * 1024));
+    assert!(is_bloated_delta_record(32 * 1024, 128 * 1024));
+    assert!(is_bloated_delta_record(32 * 1024, 60 * 1024));
+    assert!(!is_bloated_delta_record(32 * 1024, 64 * 1024));
+    assert!(!is_bloated_delta_record(40 * 1024, 100 * 1024));
+
+    // Single-commit single-pack repo never counts unique full blobs as bloat:
+    let mut buckets = [(0u64, 0u64, 0u64); FULL_BLOB_BUCKETS];
+    buckets[full_blob_size_bucket(2 * 1024 * 1024)] = (50, 50 * 400 * 1024, 400 * 1024);
+    let mut single_commit = PackBloatReport {
+        scanned_packs: 1,
+        commit_count: 1,
+        eligible_pack_bytes: 20 * 1024 * 1024,
+        ..Default::default()
+    };
+    finalize_full_blob_buckets(&buckets, &mut single_commit);
+    assert_eq!(single_commit.bloated_full_blob_bytes, 0);
+    assert!(!single_commit.should_promote(min16));
+
+    // Two unrelated orphan full blobs in the same bucket do not count as bloat (`count < 3`):
+    let mut pair_buckets = [(0u64, 0u64, 0u64); FULL_BLOB_BUCKETS];
+    pair_buckets[full_blob_size_bucket(2 * 1024 * 1024)] = (2, 2 * 400 * 1024, 400 * 1024);
+    let mut pair_multi = PackBloatReport {
+        scanned_packs: 1,
+        commit_count: 10,
+        eligible_pack_bytes: 1024 * 1024,
+        ..Default::default()
+    };
+    finalize_full_blob_buckets(&pair_buckets, &mut pair_multi);
+    assert_eq!(pair_multi.bloated_full_blob_bytes, 0);
+    assert!(!pair_multi.should_promote(0));
+
+    let mut multi_commit = PackBloatReport {
+        scanned_packs: 1,
+        commit_count: 50,
+        eligible_pack_bytes: 20 * 1024 * 1024,
+        ..Default::default()
+    };
+    finalize_full_blob_buckets(&buckets, &mut multi_commit);
+    assert_eq!(multi_commit.bloated_full_blob_bytes, 49 * 400 * 1024);
+    assert!(multi_commit.should_promote(min16));
 }
