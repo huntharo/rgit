@@ -10283,6 +10283,36 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/diff_alignment_parity.rs::costly_searches_align_like_git"
     },
+    "REQ-PARITY-627": {
+      "statement": "Histogram and patience diffs count repeated lines in the common ends when choosing anchors for crossing blocks, matching C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_alignment_parity.rs::anchor_frequencies_include_the_common_ends"
+    },
+    "REQ-PARITY-628": {
+      "statement": "Histogram diffs match C Git when sliding a change exposes a match and when an insertion moves the longest rare run.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_alignment_parity.rs::histogram_slides_expose_matches"
+    },
+    "REQ-PARITY-629": {
+      "statement": "Seeded edits to repeated and indented blocks produce C Git's hunk ranges and bodies with histogram, patience, minimal and Myers, including whitespace modes and missing final newlines.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_alignment_parity.rs::repeated_block_edits_match_git"
+    },
+    "REQ-PERF-627": {
+      "statement": "Histogram and patience match C Git on a sliding blank line beside a repeated block while measured alignment work grows at most fivefold over a fourfold increase in the block length.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w50_read_hotspot_scaling.rs::repeated_diff_alignment_work_stays_bounded"
+    },
+    "REQ-PERF-628": {
+      "statement": "When successive histogram insertions slide into the same replacement, quadrupling the deletion and doubling the anchor count preserves C Git patch bytes with at most five times the measured alignment work.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w50_read_hotspot_scaling.rs::histogram_diff_merges_search_the_final_gap_once"
+    },
     "REQ-PARITY-966": {
       "statement": "Colored extended headers, colored statistics, the object IDs of text and binary patches under --binary, and a patch printed after raw rows match C Git byte for byte over additions, deletions, mode changes, renames, copies, rewrites, binary files and symbolic links.",
       "tier": "os_oracle",

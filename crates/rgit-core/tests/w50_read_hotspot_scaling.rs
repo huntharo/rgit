@@ -1,4 +1,4 @@
-//! Work-count growth probes for graph counts, nested blame and ref listing.
+//! Work-count growth probes for graph counts, blame, refs and diff alignment.
 //!
 //! Each probe measures the same operation at `n`, `2n` and `4n` and bounds
 //! the deterministic counters, so no assertion depends on wall time.
@@ -323,5 +323,85 @@ fn one_directory_of_refs_costs_the_same_in_any_repository() -> Result {
             "{storage}: {reads:?}"
         );
     }
+    Ok(())
+}
+
+/// Histogram first anchors the blank line, then a slide exposes the long
+/// run of x's. Patience has no unique match and falls back to Myers.
+#[test]
+fn repeated_diff_alignment_work_stays_bounded() -> Result {
+    use rgit_core::diff_options::alignment_work;
+
+    let dir = init()?;
+    let root = dir.path();
+    let file = root.join("repeat");
+    for algorithm in ["histogram", "patience"] {
+        git(root, &["config", "diff.algorithm", algorithm])?;
+        let mut work = Vec::new();
+        for lines in [512, 1024, 2048] {
+            let repeated = "  x\n".repeat(lines);
+            fs::write(&file, format!("{repeated}old\n\n"))?;
+            git(root, &["add", "repeat"])?;
+            fs::write(&file, format!("insert\n\n{repeated}new\n\n"))?;
+            let repo = Repository::discover(root)?;
+            let before = alignment_work();
+            let patch = repo.diff_patch(false)?;
+            let steps = alignment_work() - before;
+            assert_eq!(patch, git(root, &["diff", "--full-index"])?.stdout);
+            assert!(
+                (4 * lines..=16 * lines).contains(&steps),
+                "{algorithm} {lines}: {steps}"
+            );
+            work.push(steps);
+        }
+        assert!(
+            work[1] <= 3 * work[0] && work[2] <= 5 * work[0],
+            "{algorithm}: {work:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Each anchor first appears at the end of a copy of all anchors so far.
+/// Each inserted copy slides up into the preceding insertion opposite the
+/// same long deletion. Doubling the number of merges as the deletion grows
+/// fourfold must not multiply the work by eight.
+#[test]
+fn histogram_diff_merges_search_the_final_gap_once() -> Result {
+    use rgit_core::diff_options::alignment_work;
+
+    let dir = init()?;
+    let root = dir.path();
+    git(root, &["config", "diff.algorithm", "histogram"])?;
+    let file = root.join("repeat");
+    let mut work = Vec::new();
+    for (lines, anchors) in [(2048, 8), (4096, 11), (8192, 16)] {
+        let mut old = Vec::new();
+        for i in 0..lines {
+            writeln!(old, "v{i}")?;
+        }
+        let mut new = b"u\n".to_vec();
+        for i in 0..anchors {
+            writeln!(old, "a{i}\nfiller")?;
+            for j in 0..=i {
+                writeln!(new, "a{j}")?;
+            }
+        }
+        new.extend_from_slice(b"new\n");
+        fs::write(&file, old)?;
+        git(root, &["add", "repeat"])?;
+        fs::write(&file, new)?;
+        let repo = Repository::discover(root)?;
+        let before = alignment_work();
+        let patch = repo.diff_patch(false)?;
+        work.push(alignment_work() - before);
+        assert_eq!(patch, git(root, &["diff", "--full-index"])?.stdout);
+    }
+    assert!(
+        (3 * 2048..=8 * 2048).contains(&work[0])
+            && work[1] <= 3 * work[0]
+            && work[2] <= 5 * work[0],
+        "{work:?}"
+    );
     Ok(())
 }

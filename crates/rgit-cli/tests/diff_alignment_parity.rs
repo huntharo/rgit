@@ -497,3 +497,81 @@ fn costly_searches_align_like_git() -> Result {
     }
     Ok(())
 }
+
+/// A repeated line outside the edited block still contributes to the
+/// frequency of an anchor inside it. In the second pair the two blocks
+/// cross and only one of them has two globally unique lines.
+#[test]
+fn anchor_frequencies_include_the_common_ends() -> Result {
+    let dir = repository(&[
+        ("c\na\nc\n".into(), "a\nc\na\nb\nc\n".into()),
+        (
+            "d\np\na\nb\nc\nd\nz\n".into(),
+            "d\np\nc\nd\ny\nw\na\nb\nz\n".into(),
+        ),
+    ])?;
+    compare(dir.path(), &["--histogram"])?;
+    compare(dir.path(), &["--patience"])
+}
+
+/// Moving a change next to one on the other side can expose a smaller
+/// replacement. The direction of the search matters when its matches cross.
+#[test]
+fn histogram_slides_expose_matches() -> Result {
+    let pairs = [
+        ("a\nb\nc\n", "c\nb\na\nc\n"),
+        ("a\nc\nb\na\n", "b\na\nb\na\n"),
+        // Git keeps the first 'a' as context. Another compaction pass
+        // would instead merge the insertions across it.
+        ("y\na\nu\nb\nw\nc\n", "c\na\nx\na\nb\nz\nc\n"),
+        // A pure insertion can still move the longest rare run.
+        ("c\nb\nb\nb\n", "c\nb\nc\nb\nb\n"),
+    ]
+    .map(|(old, new)| (old.to_owned(), new.to_owned()));
+    let dir = repository(&pairs)?;
+    compare(dir.path(), &["--histogram"])?;
+    compare(dir.path(), &["--histogram", "--no-indent-heuristic", "-U0"])
+}
+
+/// Use a small alphabet so unique lines disappear inside recursive gaps.
+/// Each generated pair has a stable file number and the same base seed.
+#[test]
+fn repeated_block_edits_match_git() -> Result {
+    let runs = std::env::var("RGIT_MBT_RUNS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(48);
+    let mut pairs = seeded_pairs(&["a\n", "b\n", "\n", "  b\n", "\t}\n"], 1007, runs, 75);
+    for (index, (old, new)) in pairs.iter_mut().enumerate() {
+        if index % 2 == 0 {
+            old.pop();
+        }
+        if index % 3 == 0 {
+            new.pop();
+        }
+    }
+    // No unique internal anchors. Each shared key exceeds the histogram
+    // occurrence limit, forcing both algorithms through their Myers fallback.
+    pairs.push((
+        format!("head\nold\n{}tail\n", "\n  x\n}\n".repeat(80)),
+        format!("head\nnew\n{}tail\n", "}\n\n  x\n".repeat(81)),
+    ));
+    let dir = repository(&pairs)?;
+    for algorithm in [
+        "--histogram",
+        "--patience",
+        "--minimal",
+        "--diff-algorithm=myers",
+    ] {
+        for flags in [
+            &["--indent-heuristic"][..],
+            &["--no-indent-heuristic", "-U0"],
+            &["-w"],
+            &["-b"],
+            &["--ignore-space-at-eol"],
+        ] {
+            compare(dir.path(), &[&[algorithm], flags].concat())?;
+        }
+    }
+    Ok(())
+}
