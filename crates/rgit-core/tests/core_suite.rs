@@ -39,6 +39,8 @@ mod status_diff_parallel_bloom_perf;
 mod status_diff_syscall_perf;
 mod store_conformance;
 mod symlinks_false;
+mod transport_have_closure_and_shallow_pull;
+mod transport_have_closure_shallow_audit;
 mod virtual_merge_base_scaling;
 mod w42_cruft_rev_midx;
 mod w42_history_merge_depth;

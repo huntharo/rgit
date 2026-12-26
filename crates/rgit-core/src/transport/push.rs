@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
     io::Write,
 };
 
@@ -811,12 +812,42 @@ fn push_one(
                 .flatten()
                 .map(ObjectId::oid)
                 .collect();
+            let dest_boundaries = shallow::read(&destination, destination.inner.shared())?;
+            let dest_shallow_complete = if dest_boundaries.is_empty() {
+                true
+            } else {
+                let dest_db = destination.inner.local_object_database()?;
+                let mut dest_reader = ReadSession::new(&dest_db);
+                let mut complete = true;
+                for &id in &dest_boundaries {
+                    cancel.check()?;
+                    match dest_reader.read(id) {
+                        Ok(object) if object.kind == ObjectKind::Commit => {}
+                        Ok(_) => {
+                            return Err(Error::Protocol("shallow boundary must name a commit"));
+                        }
+                        Err(crate::store::Error::MissingObject(_)) => {
+                            complete = false;
+                            break;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                complete
+            };
+            let empty_known = BTreeSet::new();
+            let exact_known = if dest_shallow_complete {
+                &known
+            } else {
+                &empty_known
+            };
             let exact = || -> Result<_, Error> {
-                Ok(local::SelectedPack::select(
+                Ok(local::SelectedPack::select_with_have_boundaries(
                     repo,
                     &wants,
-                    &known,
+                    exact_known,
                     &boundaries,
+                    &dest_boundaries,
                     &[],
                     true,
                     cancel,
@@ -2210,43 +2241,646 @@ pub(super) fn encode_pack(
     Ok(build_pack(repo, roots, boundaries, tags, selection, cancel)?.0)
 }
 
-/// Objects the receiver already has: every object reachable from its
-/// advertised haves that this repository can name. Blobs are recorded from
-/// tree entries without reading their content. A have this repository
-/// lacks excludes only itself. Past the object bound, only the haves
-/// themselves are excluded; the transfer stays correct but larger.
-pub(super) fn have_closure<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
+/// Deterministic work counters for `have_closure_for_wants` on the calling thread.
+/// Scaling tests use them to verify O(new_commits + changed_paths) work.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HaveClosureCounters {
+    pub calls: usize,
+    pub fast_paths: usize,
+    pub general_fallbacks: usize,
+    pub commits_visited: usize,
+    pub tree_pairs_diffed: usize,
+}
+
+std::thread_local! {
+    static HAVE_CLOSURE_COUNTERS: std::cell::Cell<HaveClosureCounters> =
+        const { std::cell::Cell::new(HaveClosureCounters {
+            calls: 0,
+            fast_paths: 0,
+            general_fallbacks: 0,
+            commits_visited: 0,
+            tree_pairs_diffed: 0,
+        }) };
+}
+
+#[doc(hidden)]
+pub fn reset_have_closure_counters() {
+    HAVE_CLOSURE_COUNTERS.set(HaveClosureCounters::default());
+}
+
+#[doc(hidden)]
+pub fn have_closure_counters() -> HaveClosureCounters {
+    HAVE_CLOSURE_COUNTERS.get()
+}
+
+fn bump_have_closure(update: impl FnOnce(&mut HaveClosureCounters)) {
+    let mut counters = HAVE_CLOSURE_COUNTERS.get();
+    update(&mut counters);
+    HAVE_CLOSURE_COUNTERS.set(counters);
+}
+
+fn parse_commit_meta(
+    data: &[u8],
+    hash: rgit_kernel::oid::HashKind,
+) -> Option<(Oid, Vec<Oid>, i64)> {
+    let hex_len = hash.byte_len() * 2;
+    let mut tree: Option<Oid> = None;
+    let mut parents = Vec::new();
+    let mut timestamp = 0i64;
+    for line in data.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"tree ") {
+            if tree.is_none()
+                && rest.len() == hex_len
+                && let Ok(oid) = Oid::from_hex(rest)
+            {
+                tree = Some(oid);
+            }
+        } else if let Some(rest) = line.strip_prefix(b"parent ") {
+            if rest.len() == hex_len
+                && let Ok(oid) = Oid::from_hex(rest)
+            {
+                parents.push(oid);
+            }
+        } else if let Some(rest) = line.strip_prefix(b"committer ")
+            && let Some(gt) = rest.iter().rposition(|&b| b == b'>')
+        {
+            let tail = rest[gt + 1..].trim_ascii_start();
+            let digits = tail.split(|&b| b == b' ').next().unwrap_or(&[]);
+            if let Ok(s) = std::str::from_utf8(digits)
+                && let Ok(ts) = s.parse::<i64>()
+            {
+                timestamp = ts;
+            }
+        }
+    }
+    tree.map(|t| (t, parents, timestamp))
+}
+
+fn parse_tag_target(data: &[u8], hash: rgit_kernel::oid::HashKind) -> Option<Oid> {
+    let hex_len = hash.byte_len() * 2;
+    for line in data.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"object ") {
+            return (rest.len() == hex_len)
+                .then(|| Oid::from_hex(rest).ok())
+                .flatten();
+        }
+    }
+    None
+}
+
+enum PeeledMeta {
+    Commit(Oid, Oid, Vec<Oid>, i64),
+    Tree(Oid),
+    Other,
+}
+
+fn read_peeled_meta<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
     reader: &mut ReadSession<D>,
     hash: rgit_kernel::oid::HashKind,
-    haves: &BTreeSet<Oid>,
-    cancel: &Cancellation,
-) -> Result<BTreeSet<Oid>, Error> {
-    const LIMIT: usize = 1 << 20;
-    let mut closure = BTreeSet::new();
-    let mut todo: Vec<_> = haves.iter().map(|&oid| (oid, None)).collect();
-    while let Some((oid, kind)) = todo.pop() {
-        cancel.check()?;
-        if !closure.insert(oid) {
-            continue;
-        }
-        if closure.len() > LIMIT {
-            return Ok(haves.clone());
-        }
-        if kind == Some(ObjectKind::Blob) {
-            continue;
-        }
-        let object = match reader.read(oid) {
+    start: Oid,
+    record_excluded: Option<&mut BTreeSet<Oid>>,
+) -> Result<PeeledMeta, Error> {
+    let mut cur = start;
+    let mut rec = record_excluded;
+    let mut seen_tags: Vec<Oid> = Vec::new();
+    for hop in 0..64 {
+        let object = match reader.read(cur) {
             Ok(object) => object,
-            Err(crate::store::Error::MissingObject(missing)) if missing == oid => continue,
+            Err(crate::store::Error::MissingObject(missing)) if missing == cur => {
+                return Ok(PeeledMeta::Other);
+            }
             Err(error) => return Err(error.into()),
         };
-        todo.extend(
-            scoped_links(hash, oid, &object, &Boundaries::new())?
-                .into_iter()
-                .map(|(id, kind)| (id, Some(kind))),
-        );
+        if let Some(excl) = rec.as_deref_mut() {
+            excl.insert(cur);
+        }
+        match object.kind {
+            ObjectKind::Commit => {
+                return Ok(match parse_commit_meta(&object.data, hash) {
+                    Some((tree, parents, ts)) => PeeledMeta::Commit(cur, tree, parents, ts),
+                    None => PeeledMeta::Other,
+                });
+            }
+            ObjectKind::Tree => return Ok(PeeledMeta::Tree(cur)),
+            ObjectKind::Tag => {
+                if hop > 0 {
+                    if seen_tags.contains(&cur) {
+                        return Ok(PeeledMeta::Other);
+                    }
+                    seen_tags.push(cur);
+                } else {
+                    seen_tags.push(cur);
+                }
+                let Some(next) = parse_tag_target(&object.data, hash) else {
+                    return Ok(PeeledMeta::Other);
+                };
+                cur = next;
+            }
+            ObjectKind::Blob => return Ok(PeeledMeta::Other),
+        }
     }
-    Ok(closure)
+    Ok(PeeledMeta::Other)
+}
+
+/// Order interesting commits deterministically so parents appear before children.
+fn order_parents_before_children(commits: &[(Oid, Oid, Vec<Oid>)]) -> Vec<usize> {
+    if commits.len() <= 1 {
+        return (0..commits.len()).collect();
+    }
+    let mut index_of: BTreeMap<Oid, usize> = BTreeMap::new();
+    for (idx, (cid, _, _)) in commits.iter().enumerate() {
+        index_of.insert(*cid, idx);
+    }
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); commits.len()];
+    let mut indegree: Vec<usize> = vec![0; commits.len()];
+    for (idx, (_, _, parents)) in commits.iter().enumerate() {
+        for p in parents {
+            if let Some(&p_idx) = index_of.get(p) {
+                children[p_idx].push(idx);
+                indegree[idx] += 1;
+            }
+        }
+    }
+    let mut ready: BTreeSet<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &deg)| (deg == 0).then_some(i))
+        .collect();
+    let mut order = Vec::with_capacity(commits.len());
+    while let Some(idx) = ready.pop_first() {
+        order.push(idx);
+        for &child in &children[idx] {
+            indegree[child] -= 1;
+            if indegree[child] == 0 {
+                ready.insert(child);
+            }
+        }
+    }
+    if order.len() < commits.len() {
+        // Defensive fallback for malformed cyclic graphs: append remaining in index order.
+        for (idx, &deg) in indegree.iter().enumerate() {
+            if deg > 0 {
+                order.push(idx);
+            }
+        }
+    }
+    order
+}
+
+/// Compute a sound set of objects guaranteed to be reachable from `haves`
+/// (without crossing any shallow boundary in `boundaries`) tailored to prune
+/// the walk from `wants` in `O(new_commits + changed_paths)`.
+///
+/// Unlike a full eager `have_closure` (which reads up to 1M objects and discards
+/// the entire closure on large repositories like `linux` or `winget-pkgs`),
+/// this walks only the commit frontier between `wants` and `haves`, then runs
+/// a sorted two-pointer tree diff between interesting commit trees and their
+/// boundary commit trees so unchanged subtrees are pruned on the first hash
+/// comparison without reading their descendants.
+pub(super) fn have_closure_for_wants<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
+    reader: &mut ReadSession<D>,
+    hash: rgit_kernel::oid::HashKind,
+    wants: &BTreeSet<Oid>,
+    haves: &BTreeSet<Oid>,
+    boundaries: &Boundaries,
+    cancel: &Cancellation,
+) -> Result<BTreeSet<Oid>, Error> {
+    if haves.is_empty() || wants.is_empty() {
+        return Ok(haves.clone());
+    }
+    bump_have_closure(|c| c.calls += 1);
+
+    let mut excluded: BTreeSet<Oid> = haves.clone();
+    let mut want_commits: Vec<Oid> = Vec::new();
+    let mut want_meta: BTreeMap<Oid, (Oid, Vec<Oid>, i64)> = BTreeMap::new();
+    let mut want_trees: Vec<Oid> = Vec::new();
+    for &w in wants {
+        cancel.check()?;
+        if excluded.contains(&w) {
+            continue;
+        }
+        match read_peeled_meta(reader, hash, w, None)? {
+            PeeledMeta::Commit(cid, tree_oid, parents, ts) => {
+                if !excluded.contains(&cid)
+                    && want_meta.insert(cid, (tree_oid, parents, ts)).is_none()
+                {
+                    want_commits.push(cid);
+                }
+            }
+            PeeledMeta::Tree(tid) => {
+                if !excluded.contains(&tid) && !want_trees.contains(&tid) {
+                    want_trees.push(tid);
+                }
+            }
+            PeeledMeta::Other => {}
+        }
+    }
+
+    // Phase 1a: Fast direct commit-parent walk from `wants` stopping at `haves`.
+    // Handles fast-forward pulls, rebases, and linear pushes in O(|new_commits|)
+    // without touching any unrelated `haves` (critical on 500K-ref repos).
+    // Bound Phase 1a by `haves.len().clamp(4, FAST_COMMIT_LIMIT)` so diverged
+    // histories on small-have repos hand off to Phase 1b in O(1) commits
+    // instead of scanning up to 4,096 ancestors before discovering divergence.
+    const FAST_COMMIT_LIMIT: usize = 4_096;
+    let fast_limit = haves.len().clamp(4, FAST_COMMIT_LIMIT);
+    let mut interesting_commits: Vec<(Oid, Oid, Vec<Oid>)> = Vec::new();
+    let mut boundary_commits: BTreeSet<Oid> = BTreeSet::new();
+    let mut fast_ok = !want_commits.is_empty();
+    let mut commits_visited = 0usize;
+    if fast_ok {
+        let mut seen_fast: BTreeSet<Oid> = BTreeSet::new();
+        let mut q: VecDeque<Oid> = VecDeque::new();
+        for &cid in &want_commits {
+            if seen_fast.insert(cid) {
+                q.push_back(cid);
+            }
+        }
+        while let Some(cid) = q.pop_front() {
+            cancel.check()?;
+            if interesting_commits.len() >= fast_limit {
+                fast_ok = false;
+                break;
+            }
+            commits_visited += 1;
+            let (tree_oid, parents) = if let Some((t, p, _)) = want_meta.get(&cid) {
+                (*t, p.clone())
+            } else {
+                match read_peeled_meta(reader, hash, cid, None)? {
+                    PeeledMeta::Commit(_, t, p, _) => (t, p),
+                    _ => continue,
+                }
+            };
+            let active_parents = if boundaries.contains(&cid) {
+                Vec::new()
+            } else {
+                parents
+            };
+            if active_parents.is_empty() {
+                // Reached a root commit or shallow boundary without hitting a
+                // `have`; fall back to the two-color commit-date walk to catch
+                // diverged ancestors or tagged haves.
+                fast_ok = false;
+                break;
+            }
+            for &p in &active_parents {
+                if excluded.contains(&p) {
+                    boundary_commits.insert(p);
+                } else if seen_fast.insert(p) {
+                    q.push_back(p);
+                }
+            }
+            interesting_commits.push((cid, tree_oid, active_parents));
+        }
+        if boundary_commits.is_empty() {
+            fast_ok = false;
+        }
+    }
+
+    if fast_ok {
+        bump_have_closure(|c| c.fast_paths += 1);
+    }
+
+    // Phase 1b: General two-color commit-date walk for diverged histories,
+    // annotated-tag haves, and clock-skewed DAGs.
+    let mut fallback_boundary_trees: Vec<Oid> = Vec::new();
+    let mut have_commit_trees: Vec<Oid> = Vec::new();
+    if !fast_ok && (!want_commits.is_empty() || !want_trees.is_empty()) {
+        bump_have_closure(|c| c.general_fallbacks += 1);
+        interesting_commits.clear();
+        boundary_commits.clear();
+
+        // Monotonic per-commit state machine:
+        //   None -> INTERESTING_QUEUED -> INTERESTING_POPPED
+        //        -> UNINTERESTING_QUEUED -> UNINTERESTING_POPPED
+        // `interesting_live` tracks the exact count of `INTERESTING_QUEUED`
+        // commits; `uninteresting_prop` tracks queued clock-skew upgrades from
+        // `INTERESTING_POPPED` so they finish painting their popped sub-DAG.
+        const INTERESTING_QUEUED: u8 = 1;
+        const INTERESTING_POPPED: u8 = 2;
+        const UNINTERESTING_QUEUED: u8 = 3;
+        const UNINTERESTING_POPPED: u8 = 4;
+        const UNINTERESTING_PROP: u8 = 5;
+        const GENERAL_COMMIT_LIMIT: usize = 131_072;
+
+        // Higher committer timestamp first; UNINTERESTING breaks ties before INTERESTING.
+        let mut heap: BinaryHeap<(i64, u8, Oid)> = BinaryHeap::new();
+        let mut state: BTreeMap<Oid, u8> = BTreeMap::new();
+        let mut meta_cache: BTreeMap<Oid, (Oid, Vec<Oid>, i64)> = BTreeMap::new();
+        let mut interesting_live = 0usize;
+        let mut uninteresting_prop = 0usize;
+
+        for &h in haves {
+            cancel.check()?;
+            match read_peeled_meta(reader, hash, h, Some(&mut excluded))? {
+                PeeledMeta::Commit(cid, tree_oid, parents, ts) => {
+                    excluded.insert(cid);
+                    if !want_trees.is_empty()
+                        && have_commit_trees.len() < 4
+                        && !have_commit_trees.contains(&tree_oid)
+                    {
+                        have_commit_trees.push(tree_oid);
+                    }
+                    if state.insert(cid, UNINTERESTING_QUEUED).is_none() {
+                        meta_cache.insert(cid, (tree_oid, parents, ts));
+                        heap.push((ts, UNINTERESTING_QUEUED, cid));
+                    }
+                }
+                PeeledMeta::Tree(tid) => {
+                    excluded.insert(tid);
+                    if fallback_boundary_trees.len() < 4 && !fallback_boundary_trees.contains(&tid)
+                    {
+                        fallback_boundary_trees.push(tid);
+                    }
+                }
+                PeeledMeta::Other => {}
+            }
+        }
+
+        for &cid in &want_commits {
+            cancel.check()?;
+            if state.contains_key(&cid) {
+                continue;
+            }
+            if let Some((tree_oid, parents, ts)) = want_meta.remove(&cid) {
+                state.insert(cid, INTERESTING_QUEUED);
+                meta_cache.insert(cid, (tree_oid, parents, ts));
+                heap.push((ts, INTERESTING_QUEUED, cid));
+                interesting_live += 1;
+            }
+        }
+
+        const SKEW_SLOP: usize = 8;
+        let mut popped_interesting: Vec<(Oid, Oid, Vec<Oid>)> = Vec::new();
+        let mut visited_general = 0usize;
+        let mut skew_slop = SKEW_SLOP;
+        while (interesting_live > 0
+            || uninteresting_prop > 0
+            || (!popped_interesting.is_empty() && skew_slop > 0 && !heap.is_empty()))
+            && visited_general < GENERAL_COMMIT_LIMIT
+        {
+            let in_slop_pass = interesting_live == 0 && uninteresting_prop == 0;
+            let Some((_, pushed_tag, cid)) = heap.pop() else {
+                break;
+            };
+            cancel.check()?;
+            if pushed_tag == UNINTERESTING_PROP {
+                uninteresting_prop = uninteresting_prop.saturating_sub(1);
+            }
+            let cur_state = state.get(&cid).copied();
+            let expand_uninteresting = match (pushed_tag, cur_state) {
+                (INTERESTING_QUEUED, Some(INTERESTING_QUEUED)) => {
+                    interesting_live = interesting_live.saturating_sub(1);
+                    state.insert(cid, INTERESTING_POPPED);
+                    false
+                }
+                (UNINTERESTING_QUEUED | UNINTERESTING_PROP, Some(UNINTERESTING_QUEUED)) => {
+                    state.insert(cid, UNINTERESTING_POPPED);
+                    if in_slop_pass {
+                        skew_slop = skew_slop.saturating_sub(1);
+                    }
+                    true
+                }
+                _ => continue,
+            };
+            visited_general += 1;
+            commits_visited += 1;
+
+            let (tree_oid, parents) = match meta_cache.remove(&cid) {
+                Some((t, p, _)) => (t, p),
+                None => match read_peeled_meta(reader, hash, cid, None)? {
+                    PeeledMeta::Commit(_, t, p, _) => (t, p),
+                    _ => continue,
+                },
+            };
+            let active_parents = if boundaries.contains(&cid) {
+                Vec::new()
+            } else {
+                parents
+            };
+
+            if expand_uninteresting {
+                excluded.insert(cid);
+                for p in active_parents {
+                    match state.get(&p).copied() {
+                        Some(UNINTERESTING_QUEUED | UNINTERESTING_POPPED) => continue,
+                        Some(INTERESTING_QUEUED) => {
+                            interesting_live = interesting_live.saturating_sub(1);
+                            state.insert(p, UNINTERESTING_QUEUED);
+                            excluded.insert(p);
+                            let pts = if let Some(&(_, _, ts)) = meta_cache.get(&p) {
+                                Some(ts)
+                            } else if let PeeledMeta::Commit(_, pt, pp, pts) =
+                                read_peeled_meta(reader, hash, p, None)?
+                            {
+                                meta_cache.insert(p, (pt, pp, pts));
+                                Some(pts)
+                            } else {
+                                None
+                            };
+                            if let Some(pts) = pts {
+                                heap.push((pts, UNINTERESTING_QUEUED, p));
+                            }
+                        }
+                        Some(INTERESTING_POPPED) => {
+                            state.insert(p, UNINTERESTING_QUEUED);
+                            excluded.insert(p);
+                            skew_slop = SKEW_SLOP;
+                            if let PeeledMeta::Commit(_, pt, pp, pts) =
+                                read_peeled_meta(reader, hash, p, None)?
+                            {
+                                meta_cache.insert(p, (pt, pp, pts));
+                                uninteresting_prop += 1;
+                                heap.push((pts, UNINTERESTING_PROP, p));
+                            }
+                        }
+                        _ => {
+                            state.insert(p, UNINTERESTING_QUEUED);
+                            excluded.insert(p);
+                            if let PeeledMeta::Commit(_, pt, pp, pts) =
+                                read_peeled_meta(reader, hash, p, None)?
+                            {
+                                meta_cache.insert(p, (pt, pp, pts));
+                                heap.push((pts, UNINTERESTING_QUEUED, p));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for &p in &active_parents {
+                    match state.get(&p).copied() {
+                        Some(UNINTERESTING_QUEUED | UNINTERESTING_POPPED) => {
+                            boundary_commits.insert(p);
+                        }
+                        Some(INTERESTING_QUEUED | INTERESTING_POPPED) => {}
+                        _ => {
+                            if let PeeledMeta::Commit(_, pt, pp, pts) =
+                                read_peeled_meta(reader, hash, p, None)?
+                            {
+                                state.insert(p, INTERESTING_QUEUED);
+                                meta_cache.insert(p, (pt, pp, pts));
+                                heap.push((pts, INTERESTING_QUEUED, p));
+                                interesting_live += 1;
+                            }
+                        }
+                    }
+                }
+                popped_interesting.push((cid, tree_oid, active_parents));
+            }
+        }
+
+        for (cid, tree_oid, parents) in popped_interesting {
+            if state.get(&cid) == Some(&INTERESTING_POPPED) {
+                for &p in &parents {
+                    if matches!(
+                        state.get(&p).copied(),
+                        Some(UNINTERESTING_QUEUED | UNINTERESTING_POPPED)
+                    ) {
+                        boundary_commits.insert(p);
+                    }
+                }
+                interesting_commits.push((cid, tree_oid, parents));
+            }
+        }
+    }
+
+    // Phase 2: Exact sorted two-pointer tree-diff exclusion from boundary commits.
+    // Every OID inserted into `excluded` is either a boundary root tree or a
+    // non-gitlink child of an already-excluded boundary tree (100% sound by
+    // induction; gitlinks live in submodules rather than this repository's ODB).
+    let mut boundary_tree_of: BTreeMap<Oid, Oid> = BTreeMap::new();
+    for &bc in &boundary_commits {
+        cancel.check()?;
+        if let PeeledMeta::Commit(_, bt, _, _) = read_peeled_meta(reader, hash, bc, None)? {
+            excluded.insert(bt);
+            boundary_tree_of.insert(bc, bt);
+            if fallback_boundary_trees.len() < 4 && !fallback_boundary_trees.contains(&bt) {
+                fallback_boundary_trees.push(bt);
+            }
+        }
+    }
+    if !want_trees.is_empty() {
+        for bt in have_commit_trees {
+            if fallback_boundary_trees.len() >= 4 {
+                break;
+            }
+            if !fallback_boundary_trees.contains(&bt) {
+                excluded.insert(bt);
+                fallback_boundary_trees.push(bt);
+            }
+        }
+    }
+
+    let mut diff_queue: Vec<(Oid, Oid)> = Vec::new();
+    let mut matched_bt: BTreeMap<Oid, Oid> = BTreeMap::new();
+    for idx in order_parents_before_children(&interesting_commits) {
+        let (cid, c_tree, parents) = &interesting_commits[idx];
+        let mut paired: Vec<Oid> = Vec::new();
+        for p in parents {
+            if let Some(&bt) = boundary_tree_of.get(p) {
+                if !paired.contains(&bt) {
+                    paired.push(bt);
+                }
+            } else if let Some(&bt) = matched_bt.get(p)
+                && !paired.contains(&bt)
+            {
+                paired.push(bt);
+            }
+        }
+        if paired.is_empty()
+            && let Some(&bt) = fallback_boundary_trees.first()
+        {
+            paired.push(bt);
+        }
+        if let Some(&first_bt) = paired.first() {
+            matched_bt.insert(*cid, first_bt);
+        }
+        for bt in paired {
+            diff_queue.push((*c_tree, bt));
+        }
+    }
+    for &wt in &want_trees {
+        for &bt in &fallback_boundary_trees {
+            diff_queue.push((wt, bt));
+        }
+    }
+
+    const MAX_TREE_DIFF_PAIRS: usize = 262_144;
+    let mut diff_seen: BTreeSet<(Oid, Oid)> = BTreeSet::new();
+    let mut tree_pairs_diffed = 0usize;
+    while let Some((new_t, old_t)) = diff_queue.pop() {
+        cancel.check()?;
+        excluded.insert(old_t);
+        if new_t == old_t {
+            continue;
+        }
+        if diff_seen.len() >= MAX_TREE_DIFF_PAIRS || !diff_seen.insert((new_t, old_t)) {
+            continue;
+        }
+        tree_pairs_diffed += 1;
+        let old_obj = match reader.read(old_t) {
+            Ok(obj) if obj.kind == ObjectKind::Tree => obj,
+            Ok(_) => continue,
+            Err(crate::store::Error::MissingObject(m)) if m == old_t => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let new_obj = match reader.read(new_t) {
+            Ok(obj) if obj.kind == ObjectKind::Tree => obj,
+            Ok(_) => continue,
+            Err(crate::store::Error::MissingObject(m)) if m == new_t => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let Ok(old_entries) = rgit_kernel::tree::decode(&old_obj.data, hash) else {
+            continue;
+        };
+        let Ok(new_entries) = rgit_kernel::tree::decode(&new_obj.data, hash) else {
+            continue;
+        };
+        for oe in &old_entries {
+            if oe.mode != rgit_kernel::tree::TreeMode::Gitlink {
+                excluded.insert(oe.oid);
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < new_entries.len() && j < old_entries.len() {
+            let ne = &new_entries[i];
+            let oe = &old_entries[j];
+            if ne.name == oe.name {
+                if ne.mode == rgit_kernel::tree::TreeMode::Tree
+                    && oe.mode == rgit_kernel::tree::TreeMode::Tree
+                    && ne.oid != oe.oid
+                    && !excluded.contains(&ne.oid)
+                {
+                    diff_queue.push((ne.oid, oe.oid));
+                }
+                i += 1;
+                j += 1;
+            } else {
+                match rgit_kernel::tree::compare(ne, oe) {
+                    Ordering::Less => i += 1,
+                    Ordering::Greater => j += 1,
+                    Ordering::Equal => {
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    bump_have_closure(|c| {
+        c.commits_visited += commits_visited;
+        c.tree_pairs_diffed += tree_pairs_diffed;
+    });
+
+    Ok(excluded)
 }
 
 pub(super) fn build_pack(
@@ -2305,7 +2939,14 @@ pub(super) fn build_pack(
         // reference objects also reachable from haves.
         selection.haves.clone()
     } else if preselected.is_none() {
-        have_closure(&mut reader, hash, selection.haves, cancel)?
+        have_closure_for_wants(
+            &mut reader,
+            hash,
+            &roots,
+            selection.haves,
+            boundaries,
+            cancel,
+        )?
     } else {
         BTreeSet::new()
     };
@@ -2448,4 +3089,499 @@ pub(super) fn build_pack(
     let digest = checksum(hash, pack.as_slice())?;
     pack.extend_from_slice(digest.as_bytes());
     Ok((pack, digest, entries))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeSet,
+        fs,
+        path::Path,
+        process::{Command, Output},
+    };
+
+    use rgit_kernel::oid::{HashKind, ObjectKind, Oid};
+
+    use super::*;
+    use crate::{
+        Repository,
+        store::odb::ReadSession,
+        transport::{Cancellation, shallow::Boundaries},
+    };
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn git(root: &Path, args: &[&str]) -> TestResult<Output> {
+        let output = Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+            .env("GIT_CONFIG_COUNT", "0")
+            .env("GIT_AUTHOR_NAME", "Unit")
+            .env("GIT_AUTHOR_EMAIL", "unit@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Unit")
+            .env("GIT_COMMITTER_EMAIL", "unit@example.invalid")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(args)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output)
+    }
+
+    fn git_at(root: &Path, args: &[&str], ts: i64) -> TestResult<Output> {
+        let date = format!("{ts} +0000");
+        let output = Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+            .env("GIT_CONFIG_COUNT", "0")
+            .env("GIT_AUTHOR_NAME", "Unit")
+            .env("GIT_AUTHOR_EMAIL", "unit@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Unit")
+            .env("GIT_COMMITTER_EMAIL", "unit@example.invalid")
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(args)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output)
+    }
+
+    fn rev(root: &Path, spec: &str) -> TestResult<Oid> {
+        let out = String::from_utf8(git(root, &["rev-parse", spec])?.stdout)?;
+        Ok(ObjectId::from_hex(out.trim().as_bytes())?.oid())
+    }
+
+    /// Brute-force reachability closure from `roots` stopping at `boundaries`.
+    fn reachable_closure(
+        repo: &Repository,
+        roots: &BTreeSet<Oid>,
+        boundaries: &Boundaries,
+    ) -> TestResult<BTreeSet<Oid>> {
+        let hash = repo.object_hash();
+        let db = repo.inner.local_object_database()?;
+        let mut reader = ReadSession::new(&db);
+        let mut closure = BTreeSet::new();
+        let mut stack: Vec<Oid> = roots.iter().copied().collect();
+        while let Some(oid) = stack.pop() {
+            if !closure.insert(oid) {
+                continue;
+            }
+            let obj = match reader.read(oid) {
+                Ok(obj) => obj,
+                Err(crate::store::Error::MissingObject(m)) if m == oid => continue,
+                Err(err) => return Err(err.into()),
+            };
+            if obj.kind == ObjectKind::Blob {
+                continue;
+            }
+            for (target, _) in scoped_links(hash, oid, &obj, boundaries)? {
+                stack.push(target);
+            }
+        }
+        Ok(closure)
+    }
+
+    #[test]
+    fn have_closure_for_wants_handles_trees_renames_tags_gitlinks_clock_skew_and_shallow()
+    -> TestResult {
+        for (format, hash) in [("sha1", HashKind::Sha1), ("sha256", HashKind::Sha256)] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            git(
+                root,
+                &[
+                    "init",
+                    "-q",
+                    "-b",
+                    "main",
+                    &format!("--object-format={format}"),
+                ],
+            )?;
+            fs::create_dir_all(root.join("unchanged/deep"))?;
+            fs::create_dir_all(root.join("changed/sub"))?;
+            fs::create_dir_all(root.join("moved_src"))?;
+            fs::write(root.join("unchanged/deep/keep.txt"), b"keep-1\n")?;
+            fs::write(root.join("unchanged/other.txt"), b"keep-2\n")?;
+            fs::write(root.join("changed/sub/edit.txt"), b"v1\n")?;
+            fs::write(root.join("moved_src/rename.txt"), b"same-content\n")?;
+            git(root, &["add", "."])?;
+            git_at(root, &["commit", "-q", "-m", "c1"], 1_700_000_100)?;
+            let c1 = rev(root, "HEAD")?;
+
+            // Add a gitlink whose OID intentionally equals c1 (adversarial
+            // collision test: gitlinks must NEVER enter `excluded`).
+            git(
+                root,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{},submod", ObjectId::from(c1)),
+                ],
+            )?;
+            git_at(
+                root,
+                &["commit", "-q", "-m", "c2-with-gitlink"],
+                1_700_000_200,
+            )?;
+            let c2 = rev(root, "HEAD")?;
+
+            // Empty commit: identical tree to c2.
+            git_at(
+                root,
+                &["commit", "-q", "--allow-empty", "-m", "c3-empty"],
+                1_700_000_300,
+            )?;
+            let c3 = rev(root, "HEAD")?;
+
+            // Modify one nested file + rename a file (same blob OID) + copy an unchanged dir.
+            fs::write(root.join("changed/sub/edit.txt"), b"v2\n")?;
+            fs::create_dir_all(root.join("moved_dst"))?;
+            fs::write(root.join("moved_dst/rename.txt"), b"same-content\n")?;
+            fs::remove_file(root.join("moved_src/rename.txt"))?;
+            fs::write(root.join("moved_src/stay.txt"), b"stay\n")?;
+            git(root, &["add", "-A"])?;
+            git_at(
+                root,
+                &["commit", "-q", "-m", "c4-nested-rename"],
+                1_700_000_400,
+            )?;
+            let c4 = rev(root, "HEAD")?;
+
+            // Annotated tags (including nested tag -> tag -> commit).
+            git_at(
+                root,
+                &[
+                    "tag",
+                    "-a",
+                    "-m",
+                    "t2",
+                    "v2",
+                    &ObjectId::from(c2).to_string(),
+                ],
+                1_700_000_410,
+            )?;
+            git_at(
+                root,
+                &[
+                    "tag",
+                    "-a",
+                    "-m",
+                    "t4",
+                    "v4",
+                    &ObjectId::from(c4).to_string(),
+                ],
+                1_700_000_420,
+            )?;
+            let t2 = rev(root, "refs/tags/v2")?;
+            let t4 = rev(root, "refs/tags/v4")?;
+            let nested_tag = {
+                let raw = format!(
+                    "object {}\ntype tag\ntag v2-nested\ntagger Unit <unit@example.invalid> 1700000430 +0000\n\nnested\n",
+                    ObjectId::from(t2)
+                );
+                let mut child = Command::new("git")
+                    .current_dir(root)
+                    .args(["hash-object", "-w", "-t", "tag", "--stdin"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()?;
+                child
+                    .stdin
+                    .take()
+                    .ok_or("stdin")?
+                    .write_all(raw.as_bytes())?;
+                let out = child.wait_with_output()?;
+                assert!(out.status.success());
+                ObjectId::from_hex(String::from_utf8(out.stdout)?.trim().as_bytes())?.oid()
+            };
+
+            // Clock-skewed side branch rooted at c1:
+            // side1 has a HIGHER timestamp (1_700_000_900) than c4 (1_700_000_400),
+            // and c2 has a LOWER timestamp than side1.
+            git(
+                root,
+                &[
+                    "checkout",
+                    "-q",
+                    "-b",
+                    "skew",
+                    &ObjectId::from(c1).to_string(),
+                ],
+            )?;
+            fs::write(root.join("skew.txt"), b"skew\n")?;
+            git(root, &["add", "skew.txt"])?;
+            git_at(
+                root,
+                &["commit", "-q", "-m", "skew-future-ts"],
+                1_700_000_900,
+            )?;
+            let skew1 = rev(root, "HEAD")?;
+
+            // Merge c4 + skew1 with a backwards timestamp.
+            git_at(
+                root,
+                &["merge", "-q", "--no-ff", "-m", "merge-skew", "main"],
+                1_700_000_250,
+            )?;
+            let merge_skew = rev(root, "HEAD")?;
+
+            // Missing OID not present in ODB.
+            let missing_oid = match hash {
+                HashKind::Sha1 => Oid::Sha1([0xee; 20]),
+                HashKind::Sha256 => Oid::Sha256([0xee; 32]),
+            };
+
+            let repo = Repository::discover(root)?;
+            let db = repo.inner.local_object_database()?;
+            let cancel = Cancellation::default();
+
+            // 1. Identical tree (c3 vs c2): build_pack emits only commit c3 (1 object).
+            let (_, _, entries_empty) = build_pack(
+                &repo,
+                std::iter::once(c3),
+                &Boundaries::new(),
+                &[],
+                PackSelection {
+                    bitmap: false,
+                    ofs_delta: true,
+                    filter: None,
+                    haves: &BTreeSet::from([c2]),
+                    promisor_options: None,
+                },
+                &cancel,
+            )?;
+            assert_eq!(
+                entries_empty.len(),
+                1,
+                "{format}: identical tree must send only commit"
+            );
+
+            // 2. Nested edit + rename (c4 vs c3): unchanged dir tree & renamed blob excluded.
+            let unchanged_tree = rev(root, &format!("{}:unchanged", ObjectId::from(c4)))?;
+            let renamed_blob = rev(
+                root,
+                &format!("{}:moved_dst/rename.txt", ObjectId::from(c4)),
+            )?;
+            let (_, _, entries_c4) = build_pack(
+                &repo,
+                std::iter::once(c4),
+                &Boundaries::new(),
+                &[],
+                PackSelection {
+                    bitmap: false,
+                    ofs_delta: true,
+                    filter: None,
+                    haves: &BTreeSet::from([c3, missing_oid]),
+                    promisor_options: None,
+                },
+                &cancel,
+            )?;
+            let sent_c4: BTreeSet<Oid> = entries_c4.keys().copied().collect();
+            assert!(
+                !sent_c4.contains(&unchanged_tree),
+                "{format}: unchanged subtree re-sent"
+            );
+            assert!(
+                !sent_c4.contains(&renamed_blob),
+                "{format}: renamed blob re-sent"
+            );
+            assert!(sent_c4.contains(&c4));
+            assert!(
+                entries_c4.len() <= 8,
+                "{format}: expected compact incremental pack, got {}",
+                entries_c4.len()
+            );
+
+            // 3. Gitlink OID must NOT be inserted into excluded solely from a gitlink tree entry:
+            // when c2 is a shallow boundary, c1 is ONLY referenced via c2's gitlink entry (not
+            // c2's parent edge), so `have_closure_for_wants` with wants={c4}, haves={c2},
+            // boundaries={c2} must NOT put c1 into `excluded`!
+            {
+                let mut reader = ReadSession::new(&db);
+                let excl = have_closure_for_wants(
+                    &mut reader,
+                    hash,
+                    &BTreeSet::from([c4]),
+                    &BTreeSet::from([c2]),
+                    &BTreeSet::from([c2]),
+                    &cancel,
+                )?;
+                assert!(
+                    !excl.contains(&c1),
+                    "{format}: gitlink OID must not be excluded across shallow boundary"
+                );
+            }
+
+            // 4. Annotated tag in haves (nested_tag -> t2 -> c2) and annotated tag in wants (t4 -> c4).
+            {
+                let mut reader = ReadSession::new(&db);
+                let excl = have_closure_for_wants(
+                    &mut reader,
+                    hash,
+                    &BTreeSet::from([t4]),
+                    &BTreeSet::from([nested_tag]),
+                    &Boundaries::new(),
+                    &cancel,
+                )?;
+                let sound_closure =
+                    reachable_closure(&repo, &BTreeSet::from([nested_tag]), &Boundaries::new())?;
+                assert!(
+                    excl.is_subset(&sound_closure),
+                    "{format}: tag have_closure excluded non-reachable object"
+                );
+                assert!(excl.contains(&c2) && excl.contains(&unchanged_tree));
+                assert!(!excl.contains(&t4) && !excl.contains(&c4));
+            }
+
+            // 5. Clock-skewed DAG + shallow boundary soundness check:
+            // Every excluded OID must be in reachable_closure(haves, boundaries)!
+            for (label, wants, haves, bounds) in [
+                (
+                    "clock-skew-merge",
+                    BTreeSet::from([merge_skew]),
+                    BTreeSet::from([c4]),
+                    Boundaries::new(),
+                ),
+                (
+                    "clock-skew-want-ancestor-of-have",
+                    BTreeSet::from([skew1]),
+                    BTreeSet::from([merge_skew]),
+                    Boundaries::new(),
+                ),
+                (
+                    "shallow-cut-hides-c1",
+                    BTreeSet::from([merge_skew]),
+                    BTreeSet::from([c4]),
+                    BTreeSet::from([c2]),
+                ),
+            ] {
+                let mut reader = ReadSession::new(&db);
+                let excl1 =
+                    have_closure_for_wants(&mut reader, hash, &wants, &haves, &bounds, &cancel)?;
+                let excl2 =
+                    have_closure_for_wants(&mut reader, hash, &wants, &haves, &bounds, &cancel)?;
+                assert_eq!(
+                    excl1, excl2,
+                    "{format}/{label}: non-deterministic exclusion set"
+                );
+                let oracle_have_closure = reachable_closure(&repo, &haves, &bounds)?;
+                assert!(
+                    excl1.is_subset(&oracle_have_closure),
+                    "{format}/{label}: unsound exclusion outside reachable have closure"
+                );
+                if label == "shallow-cut-hides-c1" {
+                    assert!(
+                        !excl1.contains(&c1),
+                        "{format}/{label}: ancestor below shallow boundary must not be excluded"
+                    );
+                }
+                if label == "clock-skew-want-ancestor-of-have" {
+                    assert!(
+                        excl1.contains(&skew1),
+                        "{format}/{label}: want reachable from have should be excluded despite clock skew"
+                    );
+                }
+            }
+
+            // 6. Phase 1b clock-skew slop when wants hit a root or shallow boundary
+            //    whose committer timestamp is GREATER than the have's timestamp!
+            //    Case A: root `b` (ts=1_700_005_000), child `h` (ts=1_700_004_990),
+            //    child `w` (ts=1_700_005_010):
+            //      - wants={b}, haves={h}: `b` must be excluded (0 objects sent!).
+            //      - wants={w}, haves={h}, boundaries={b}: `b` must be painted
+            //        UNINTERESTING and its unchanged tree excluded!
+            {
+                let skew_dir = tempfile::tempdir()?;
+                let sroot = skew_dir.path();
+                git(
+                    sroot,
+                    &[
+                        "init",
+                        "-q",
+                        "-b",
+                        "main",
+                        &format!("--object-format={format}"),
+                    ],
+                )?;
+                fs::create_dir_all(sroot.join("unchanged"))?;
+                fs::write(sroot.join("unchanged/keep.txt"), b"keep\n")?;
+                fs::write(sroot.join("active.txt"), b"root-v0\n")?;
+                git(sroot, &["add", "."])?;
+                git_at(sroot, &["commit", "-q", "-m", "root-b"], 1_700_005_000)?;
+                let b_oid = rev(sroot, "HEAD")?;
+                let keep_tree = rev(sroot, "HEAD:unchanged")?;
+
+                // `have` commit with LOWER timestamp than its parent `b`!
+                git(sroot, &["checkout", "-q", "-b", "have-branch"])?;
+                fs::write(sroot.join("active.txt"), b"have-v1\n")?;
+                git(sroot, &["add", "active.txt"])?;
+                git_at(sroot, &["commit", "-q", "-m", "skewed-have"], 1_700_004_990)?;
+                let h_oid = rev(sroot, "HEAD")?;
+
+                // `want` commit on sibling branch with HIGHER timestamp than `b`.
+                git(
+                    sroot,
+                    &[
+                        "checkout",
+                        "-q",
+                        "-b",
+                        "want-branch",
+                        &ObjectId::from(b_oid).to_string(),
+                    ],
+                )?;
+                fs::write(sroot.join("active.txt"), b"want-v2\n")?;
+                git(sroot, &["add", "active.txt"])?;
+                git_at(sroot, &["commit", "-q", "-m", "want-w"], 1_700_005_010)?;
+                let w_oid = rev(sroot, "HEAD")?;
+
+                let srepo = Repository::discover(sroot)?;
+                let sdb = srepo.inner.local_object_database()?;
+                let mut sreader = ReadSession::new(&sdb);
+
+                // Case A1: wants = {root b}, haves = {skewed child h}
+                let excl_root = have_closure_for_wants(
+                    &mut sreader,
+                    hash,
+                    &BTreeSet::from([b_oid]),
+                    &BTreeSet::from([h_oid]),
+                    &Boundaries::new(),
+                    &cancel,
+                )?;
+                assert!(
+                    excl_root.contains(&b_oid),
+                    "{format}: skewed have (ts=4990) must still exclude parent root (ts=5000)"
+                );
+
+                // Case A2: wants = {w}, haves = {skewed h}, boundaries = {b}
+                let excl_shallow = have_closure_for_wants(
+                    &mut sreader,
+                    hash,
+                    &BTreeSet::from([w_oid]),
+                    &BTreeSet::from([h_oid]),
+                    &BTreeSet::from([b_oid]),
+                    &cancel,
+                )?;
+                assert!(
+                    excl_shallow.contains(&b_oid) && excl_shallow.contains(&keep_tree),
+                    "{format}: skewed have must paint shallow boundary b and exclude its unchanged subtree"
+                );
+            }
+        }
+        Ok(())
+    }
 }

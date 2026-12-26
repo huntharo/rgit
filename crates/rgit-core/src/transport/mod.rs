@@ -32,6 +32,8 @@ pub(crate) mod quarantine;
 pub use quarantine::{ValidationCounters, reset_validation_counters, validation_counters};
 pub mod server;
 mod shallow;
+#[doc(hidden)]
+pub use push::{HaveClosureCounters, have_closure_counters, reset_have_closure_counters};
 pub use push::{
     Lease, PushOptions, PushOutcome, PushRef, PushStatus, PushSubmodules, push, push_group,
     push_with,
