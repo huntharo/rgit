@@ -17,6 +17,7 @@ use crate::{Result, os_bytes, repo_relative, worktree_prefix};
 const MAX_INPUT: usize = 8 * 1024 * 1024;
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub enum SparseCheckout {
     Init {
         #[command(flatten)]

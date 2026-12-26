@@ -24,6 +24,9 @@ use crate::{
     worktree_prefix, write_entry_path, write_path,
 };
 
+// Split metadata commands across two sibling flattened families so clap's
+// debug augment_subcommands frames stay small on 256 KiB parser stacks while
+// keeping MetadataCommand at 16 bytes.
 #[derive(Subcommand)]
 #[command(defer = true)]
 pub(crate) enum MetadataCommand {
@@ -50,6 +53,17 @@ pub(crate) enum MetadataCommand {
     Diagnose(Box<crate::diagnostics::Diagnose>),
     /// Query repository metadata.
     Repo(Box<RepoArgs>),
+}
+
+impl MetadataCommand {
+    pub(crate) fn is_for_each_repo(&self) -> bool {
+        matches!(self, Self::ForEachRepo(_))
+    }
+}
+
+#[derive(Subcommand)]
+#[command(defer = true)]
+pub(crate) enum MetadataQuery {
     /// Resolve revisions and report repository paths and formats.
     RevParse(Box<OrderedArgs>),
     /// Describe a commit using the nearest reachable tag.
@@ -75,6 +89,12 @@ pub(crate) enum MetadataCommand {
         #[command(subcommand)]
         action: Box<crate::submodule_cli::Helper>,
     },
+}
+
+impl MetadataQuery {
+    pub(crate) fn is_check_ignore(&self) -> bool {
+        matches!(self, Self::CheckIgnore(_))
+    }
 }
 
 #[derive(Args)]
@@ -142,6 +162,15 @@ pub(crate) struct RefSelectors {
 
 #[derive(Args)]
 pub struct RevList {
+    #[command(flatten)]
+    traversal: RevListTraversal,
+    #[command(flatten)]
+    display: RevListDisplay,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct RevListTraversal {
     #[arg(long)]
     first_parent: bool,
     #[arg(long, overrides_with_all = ["min_parents", "no_min_parents"])]
@@ -160,6 +189,11 @@ pub struct RevList {
     cherry_mark: bool,
     #[arg(long)]
     cherry_pick: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct RevListDisplay {
     #[arg(long)]
     count: bool,
     #[arg(long)]
@@ -268,6 +302,15 @@ pub struct RevListOrder {
 #[derive(Args)]
 #[group(skip)]
 pub struct RevListObjects {
+    #[command(flatten)]
+    scope: RevListObjectScope,
+    #[command(flatten)]
+    filter_args: RevListObjectFilter,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct RevListObjectScope {
     #[arg(long)]
     no_kept_objects: bool,
     #[arg(long)]
@@ -286,6 +329,11 @@ pub struct RevListObjects {
     /// Like `--objects-edge`, plus include explicit excluded tips as negative edges.
     #[arg(long)]
     objects_edge_aggressive: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct RevListObjectFilter {
     /// Omit objects: blob:none, blob:limit=<n>[kmg], tree:<depth>,
     /// sparse:oid=<blob-ish> or combine:<spec>+<spec>. Repeated filters
     /// combine, as in Git.
@@ -392,20 +440,20 @@ pub fn run(
         Command::Metadata(MetadataCommand::Repo(args)) => {
             repo_info(&discover()?, directory, args, out, err)?
         }
-        Command::Metadata(MetadataCommand::NameRev(args)) => {
+        Command::MetadataQuery(MetadataQuery::NameRev(args)) => {
             metadata_cli::name_rev(args, directory, out, err)?
         }
-        Command::Metadata(MetadataCommand::CheckMailmap(args)) => {
+        Command::MetadataQuery(MetadataQuery::CheckMailmap(args)) => {
             metadata_cli::check_mailmap(args, directory, overrides, out)?
         }
-        Command::Metadata(MetadataCommand::InterpretTrailers(args)) => {
+        Command::MetadataQuery(MetadataQuery::InterpretTrailers(args)) => {
             metadata_cli::interpret_trailers(&args.args, directory, overrides, out)?
         }
-        Command::Metadata(MetadataCommand::Var(args)) => {
+        Command::MetadataQuery(MetadataQuery::Var(args)) => {
             metadata_cli::var(args, directory, overrides, out)?
         }
 
-        Command::Metadata(MetadataCommand::Describe(args)) => {
+        Command::MetadataQuery(MetadataQuery::Describe(args)) => {
             let repo = discover()?;
             let opts = DescribeOptions {
                 tags: args.tags,
@@ -473,7 +521,7 @@ pub fn run(
             }
             0
         }
-        Command::RevList(args) => {
+        Command::Core(crate::CoreCommand::RevList(args)) => {
             let mut repo = discover()?;
             if args.inputs.iter().any(|arg| arg == b"--alternate-refs")
                 && let Some(paths) =
@@ -490,7 +538,7 @@ pub fn run(
                 args.filters()?.as_ref(),
             )?
         }
-        Command::Metadata(MetadataCommand::RevParse(args)) => match args.args.split_first() {
+        Command::MetadataQuery(MetadataQuery::RevParse(args)) => match args.args.split_first() {
             Some((flag, operands)) if flag == "--parseopt" => parseopt::run(out, operands)?,
             Some((flag, [path])) if flag == "--resolve-git-dir" => {
                 let resolved =
@@ -513,22 +561,22 @@ pub fn run(
             }
             _ => rev_parse(&discover()?, directory, overrides, out, &args.args)?,
         },
-        Command::Metadata(MetadataCommand::SymbolicRef(args)) => {
+        Command::MetadataQuery(MetadataQuery::SymbolicRef(args)) => {
             symbolic_ref(&discover()?, out, args)?
         }
-        Command::Metadata(MetadataCommand::CheckIgnore(args)) => {
+        Command::MetadataQuery(MetadataQuery::CheckIgnore(args)) => {
             check_ignore(&discover()?, directory, out, args)?
         }
-        Command::Metadata(MetadataCommand::CheckAttr(args)) => {
+        Command::MetadataQuery(MetadataQuery::CheckAttr(args)) => {
             check_attr(&discover()?, directory, overrides, out, &args.args)?
         }
-        Command::Metadata(MetadataCommand::SubmoduleHelper { action }) => {
+        Command::MetadataQuery(MetadataQuery::SubmoduleHelper { action }) => {
             crate::submodule_cli::helper(action, directory, out)?
         }
-        Command::Metadata(MetadataCommand::Submodule(args)) => {
+        Command::MetadataQuery(MetadataQuery::Submodule(args)) => {
             crate::submodule_cli::run(args, directory, overrides, out, err)?
         }
-        Command::SparseCheckout { action } => {
+        Command::Core(crate::CoreCommand::SparseCheckout { action }) => {
             crate::sparse_cli::run(action, &discover()?, directory, out)?
         }
         _ => return Ok(None),
@@ -585,39 +633,41 @@ fn rev_list(
     filters: Option<&FilterOptions>,
 ) -> Result<u8> {
     let (order, walk) = (&args.order, &args.object_walk);
+    let (traversal, display) = (&args.traversal, &args.display);
+    let (scope, filter_args) = (&walk.scope, &walk.filter_args);
     if order.graph {
         if order.no_walk {
             return Err("options '--no-walk' and '--graph' cannot be used together".into());
         }
         return Err("rev-list --graph is unsupported".into());
     }
-    if args.inputs.is_empty() && !args.object_walk.bisect {
+    if args.inputs.is_empty() && !filter_args.bisect {
         return Err("rev-list needs at least one revision or ref selector".into());
     }
     let count = if args.path_separator {
-        args.revisions.len()
+        display.revisions.len()
     } else {
-        revision_count(repo, directory, &args.revisions)?
+        revision_count(repo, directory, &display.revisions)?
     };
     let paths = if args.path_separator {
-        args.paths.as_slice()
+        display.paths.as_slice()
     } else {
-        &args.revisions[count..]
+        &display.revisions[count..]
     };
     let Some(roots) = selectors::roots(repo, directory, overrides, args, count)? else {
         return Ok(129);
     };
-    let objects = args.objects || walk.objects_edge || walk.objects_edge_aggressive;
-    let cherry_mark = args.cherry_mark || order.cherry;
-    if args.count && (args.left_right || cherry_mark) && objects {
+    let objects = display.objects || scope.objects_edge || scope.objects_edge_aggressive;
+    let cherry_mark = traversal.cherry_mark || order.cherry;
+    if display.count && (traversal.left_right || cherry_mark) && objects {
         return Err("marked counting and --objects cannot be used together".into());
     }
-    if !objects && !walk.filter.is_empty() {
+    if !objects && !filter_args.filter.is_empty() {
         return Err("object filtering requires --objects".into());
     }
     let mut object_type = None;
     let mut filters_by_size = Vec::new();
-    for spec in &walk.filter {
+    for spec in &filter_args.filter {
         if let Some(kind) = spec.strip_prefix("object:type=") {
             use rgit_core::ObjectKind;
             object_type = Some(match kind {
@@ -632,19 +682,19 @@ fn rev_list(
         }
     }
     let filter = object_filter(&filters_by_size)?;
-    let missing = match walk.missing.as_deref() {
+    let missing = match filter_args.missing.as_deref() {
         None | Some("error") => MissingAction::Error,
         Some("allow-any") => MissingAction::AllowAny,
         Some("allow-promisor") => MissingAction::AllowPromisor,
         Some("print" | "print-info") => MissingAction::Print,
         Some(other) => return Err(format!("invalid argument to --missing: '{other}'").into()),
     };
-    if walk.missing_only {
+    if scope.missing_only {
         if missing != MissingAction::Print {
             return Err("--missing-only requires --missing=print or --missing=print-info".into());
         }
-        if args.count || walk.disk_usage.is_some() {
-            let other = if args.count {
+        if display.count || filter_args.disk_usage.is_some() {
+            let other = if display.count {
                 "--count"
             } else {
                 "--disk-usage"
@@ -654,7 +704,7 @@ fn rev_list(
             );
         }
     }
-    let human = match walk.disk_usage.as_deref() {
+    let human = match filter_args.disk_usage.as_deref() {
         None | Some("") => false,
         Some("human") => true,
         Some(other) => {
@@ -673,21 +723,21 @@ fn rev_list(
         no_walk: order.no_walk,
         ignore_missing: order.ignore_missing,
         object_type,
-        filter_provided_objects: walk.filter_provided_objects,
-        no_kept_objects: walk.no_kept_objects,
-        unpacked: walk.unpacked,
-        in_commit_order: walk.in_commit_order,
+        filter_provided_objects: scope.filter_provided_objects,
+        no_kept_objects: scope.no_kept_objects,
+        unpacked: scope.unpacked,
+        in_commit_order: scope.in_commit_order,
         exclude_first_parent_only: order.exclude_first_parent_only,
-        first_parent: args.first_parent,
-        merges: args.merges,
-        no_merges: args.no_merges || order.cherry,
-        max_count: args.max_count,
-        skip: args.skip,
-        reverse: args.reverse,
+        first_parent: traversal.first_parent,
+        merges: traversal.merges,
+        no_merges: traversal.no_merges || order.cherry,
+        max_count: traversal.max_count,
+        skip: traversal.skip,
+        reverse: traversal.reverse,
         objects,
         cherry: if cherry_mark {
             PatchEquivalence::Mark
-        } else if args.cherry_pick {
+        } else if traversal.cherry_pick {
             PatchEquivalence::Omit
         } else {
             PatchEquivalence::Ignore
@@ -711,15 +761,15 @@ fn rev_list(
             .map(|value| os_bytes(value).map(|bytes| bytes.to_vec()))
             .collect::<Result<_>>()?,
         boundary: order.boundary,
-        objects_edge: walk.objects_edge || walk.objects_edge_aggressive,
-        objects_edge_aggressive: walk.objects_edge_aggressive,
+        objects_edge: scope.objects_edge || scope.objects_edge_aggressive,
+        objects_edge_aggressive: scope.objects_edge_aggressive,
         filter,
-        filter_print_omitted: walk.filter_print_omitted,
+        filter_print_omitted: filter_args.filter_print_omitted,
         missing,
-        bisect_refs: walk.bisect,
-        bisect: if walk.bisect_all {
+        bisect_refs: filter_args.bisect,
+        bisect: if filter_args.bisect_all {
             Some(BisectMode::All)
-        } else if walk.bisect || walk.bisect_vars {
+        } else if filter_args.bisect || filter_args.bisect_vars {
             Some(BisectMode::Midpoint)
         } else {
             None
@@ -737,22 +787,22 @@ fn rev_list(
     }
     let revisions: Vec<_> = roots.iter().map(BStr::new).collect();
     let limits = GraphLimits::default();
-    if args.count
-        && walk.disk_usage.is_none()
-        && (objects || args.use_bitmap_index)
-        && !args.no_use_bitmap_index
-        && !args.left_right
+    if display.count
+        && filter_args.disk_usage.is_none()
+        && (objects || display.use_bitmap_index)
+        && !display.no_use_bitmap_index
+        && !traversal.left_right
         && filters.is_none()
         && let Some(count) = repo.bitmap_object_count(&revisions, &options)?
     {
         writeln!(out, "{count}")?;
         return Ok(0);
     }
-    if args.count
+    if display.count
         && !objects
-        && walk.disk_usage.is_none()
-        && !walk.bisect_vars
-        && !args.left_right
+        && filter_args.disk_usage.is_none()
+        && !filter_args.bisect_vars
+        && !traversal.left_right
         && !cherry_mark
         && filters.is_none()
         && let Some(count) = repo.rev_list_count(&revisions, &options, limits)?
@@ -760,14 +810,14 @@ fn rev_list(
         writeln!(out, "{count}")?;
         return Ok(0);
     }
-    let end = if walk.nul { b"\0" } else { b"\n" };
-    if !args.count
-        && !args.timestamp
-        && args.objects
+    let end = if scope.nul { b"\0" } else { b"\n" };
+    if !display.count
+        && !display.timestamp
+        && display.objects
         && !options.include_parents
-        && args.use_bitmap_index
-        && !args.left_right
-        && !args.cherry_mark
+        && display.use_bitmap_index
+        && !traversal.left_right
+        && !traversal.cherry_mark
         && filters.is_none()
         && let Some(objects) = repo.bitmap_objects(&revisions, &options)?
     {
@@ -786,16 +836,16 @@ fn rev_list(
     if let Some(error) = &result.graph_warning {
         diagnostic!("warning: {error}; using object history");
     }
-    if walk.bisect_vars && result.bisect.is_none() {
+    if filter_args.bisect_vars && result.bisect.is_none() {
         return Ok(1);
     }
-    if walk.bisect_vars && (!walk.bisect_all || args.count) {
-        if walk.bisect_all {
+    if filter_args.bisect_vars && (!filter_args.bisect_all || display.count) {
+        if filter_args.bisect_all {
             writeln!(out, "------")?;
         }
         return bisect_vars(out, result.bisect.as_ref());
     }
-    if walk.disk_usage.is_some() {
+    if filter_args.disk_usage.is_some() {
         let total = repo.disk_usage(
             result
                 .commits
@@ -810,7 +860,7 @@ fn rev_list(
         }
         return Ok(0);
     }
-    if args.count && !walk.bisect_vars {
+    if display.count && !filter_args.bisect_vars {
         let equivalent = result
             .commits
             .iter()
@@ -818,7 +868,7 @@ fn rev_list(
             .count();
         let total =
             result.commits.len() + result.objects.len() + result.boundary.len() - equivalent;
-        if args.left_right {
+        if traversal.left_right {
             let left = result
                 .commits
                 .iter()
@@ -834,7 +884,7 @@ fn rev_list(
         writeln!(out)?;
         return Ok(0);
     }
-    if walk.missing_only {
+    if scope.missing_only {
         return write_missing(out, &result, walk);
     }
     for edge in &result.edges {
@@ -852,7 +902,7 @@ fn rev_list(
         out.write_all(end)?;
         Ok(())
     };
-    if args.reverse {
+    if traversal.reverse {
         for id in result.boundary.iter().rev() {
             boundary(out, id)?;
         }
@@ -873,8 +923,8 @@ fn rev_list(
     let mut write_objects = |out: &mut dyn Write, until: usize| -> Result<()> {
         for entry in &result.objects[written..until] {
             write!(out, "{}", entry.id)?;
-            if !args.no_object_names {
-                if walk.nul {
+            if !display.no_object_names {
+                if scope.nul {
                     if !entry.name.is_empty() {
                         out.write_all(b"\0path=")?;
                         out.write_all(&entry.name)?;
@@ -901,12 +951,12 @@ fn rev_list(
         {
             write_objects(out, until)?;
         }
-        if args.timestamp {
+        if display.timestamp {
             write!(out, "{} ", entry.time)?;
         }
         let mark = if entry.equivalent {
             Some(b'=')
-        } else if args.left_right {
+        } else if traversal.left_right {
             Some(if entry.side == Side::Left { b'<' } else { b'>' })
         } else if cherry_mark {
             Some(b'+')
@@ -993,7 +1043,7 @@ fn rev_list(
             }
             continue;
         }
-        if walk.bisect_all
+        if filter_args.bisect_all
             && let Some(bisect) = &result.bisect
         {
             write!(out, "{} (", entry.id)?;
@@ -1009,18 +1059,18 @@ fn rev_list(
             out.write_all(end)?;
         }
     }
-    if !args.reverse {
+    if !traversal.reverse {
         for id in &result.boundary {
             boundary(out, id)?;
         }
     }
     write_objects(out, result.objects.len())?;
-    if walk.filter_print_omitted {
+    if filter_args.filter_print_omitted {
         for id in &result.omitted {
             writeln!(out, "~{id}")?;
         }
     }
-    if walk.bisect_vars {
+    if filter_args.bisect_vars {
         writeln!(out, "------")?;
         return bisect_vars(out, result.bisect.as_ref());
     }
@@ -1032,27 +1082,28 @@ fn write_missing(
     result: &rgit_core::rev_list::RevList,
     walk: &RevListObjects,
 ) -> Result<u8> {
+    let (scope, filter_args) = (&walk.scope, &walk.filter_args);
     for id in &result.missing {
-        if !walk.nul && !walk.missing_only {
+        if !scope.nul && !scope.missing_only {
             out.write_all(b"?")?;
         }
         write!(out, "{id}")?;
-        let sep = if walk.nul { b"\0" } else { b" " };
-        if walk.nul {
+        let sep = if scope.nul { b"\0" } else { b" " };
+        if scope.nul {
             out.write_all(b"\0missing=yes")?;
         }
-        if walk.missing.as_deref() == Some("print-info")
+        if filter_args.missing.as_deref() == Some("print-info")
             && let Some((kind, path)) = result.missing_info.get(id)
         {
             if !path.is_empty() {
                 out.write_all(sep)?;
                 out.write_all(b"path=")?;
-                crate::write_quoted_path(out, path, walk.nul, true)?;
+                crate::write_quoted_path(out, path, scope.nul, true)?;
             }
             out.write_all(sep)?;
             write!(out, "type={}", kind.as_str())?;
         }
-        out.write_all(if walk.nul { b"\0" } else { b"\n" })?;
+        out.write_all(if scope.nul { b"\0" } else { b"\n" })?;
     }
     Ok(0)
 }

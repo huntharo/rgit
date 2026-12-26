@@ -27,9 +27,22 @@ use crate::{
     write_entry_path, write_quoted_path,
 };
 
+// Split into sibling flattened groups so Log/Show/PrettyArgs stay well within
+// the 256 KiB parser stack budget on x86_64 Linux debug builds.
 #[derive(Args, Default)]
 #[group(skip)]
 pub(crate) struct PrettyArgs {
+    #[command(flatten)]
+    format: PrettyFormat,
+    #[command(flatten)]
+    display: PrettyDisplay,
+    #[command(flatten)]
+    color: ColorArgs,
+}
+
+#[derive(Args, Default)]
+#[group(skip)]
+struct PrettyFormat {
     #[arg(long, conflicts_with = "format")]
     oneline: bool,
     #[arg(long, visible_alias = "pretty", num_args = 0..=1, require_equals = true, default_missing_value = "medium")]
@@ -40,14 +53,17 @@ pub(crate) struct PrettyArgs {
     encoding: Option<String>,
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "8", overrides_with = "no_expand_tabs")]
     expand_tabs: Option<u16>,
+}
+
+#[derive(Args, Default)]
+#[group(skip)]
+struct PrettyDisplay {
     #[arg(long, overrides_with = "expand_tabs")]
     no_expand_tabs: bool,
     #[arg(long)]
-    pub(crate) abbrev: Option<usize>,
+    abbrev: Option<usize>,
     #[arg(long)]
     no_abbrev_commit: bool,
-    #[command(flatten)]
-    color: ColorArgs,
     #[arg(long, visible_alias = "use-mailmap", overrides_with = "no_mailmap")]
     mailmap: bool,
     #[arg(long, visible_alias = "no-use-mailmap", overrides_with = "mailmap")]
@@ -90,16 +106,26 @@ pub(crate) struct Format<'a> {
 }
 
 impl PrettyArgs {
+    pub(crate) fn abbrev(&self) -> Option<usize> {
+        self.display.abbrev
+    }
+
     pub(crate) fn with_format(format: String) -> Self {
         Self {
-            format: Some(format),
+            format: PrettyFormat {
+                format: Some(format),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
     pub(crate) fn for_reflog(format: Option<String>) -> Self {
         Self {
-            oneline: format.is_none(),
-            format,
+            format: PrettyFormat {
+                oneline: format.is_none(),
+                format,
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -123,8 +149,8 @@ impl PrettyArgs {
         filter_identity: bool,
         settings: &[rgit_core::store::config_stack::Setting],
     ) -> Result<Format<'a>> {
-        let layout = match self.format.as_deref() {
-            None if self.oneline => Layout::Oneline,
+        let layout = match self.format.format.as_deref() {
+            None if self.format.oneline => Layout::Oneline,
             None | Some("medium") => Layout::Medium,
             Some("oneline") => Layout::Oneline,
             Some("short") => Layout::Short,
@@ -148,9 +174,9 @@ impl PrettyArgs {
                 }
             }
         };
-        let enabled = if self.no_mailmap {
+        let enabled = if self.display.no_mailmap {
             Some(false)
-        } else if self.mailmap {
+        } else if self.display.mailmap {
             Some(true)
         } else {
             None
@@ -181,17 +207,18 @@ impl PrettyArgs {
                 .and_then(|s| s.entry.value.as_deref())
         };
         let encoding = Encoding::parse(
-            self.encoding
+            self.format
+                .encoding
                 .as_deref()
                 .map(str::as_bytes)
                 .or_else(|| configured(b"logoutputencoding"))
                 .or_else(|| configured(b"commitencoding"))
                 .unwrap_or(b"UTF-8"),
         )?;
-        let tab_width = if self.no_expand_tabs {
+        let tab_width = if self.display.no_expand_tabs {
             0
         } else {
-            self.expand_tabs.unwrap_or(
+            self.format.expand_tabs.unwrap_or(
                 if matches!(layout, Layout::Medium | Layout::Full | Layout::Fuller) {
                     8
                 } else {
@@ -218,10 +245,10 @@ impl PrettyArgs {
             tab_width,
             mailmap,
             canonical,
-            date: Date::parse(self.date.as_deref())?,
-            date_selected: self.date.is_some(),
-            abbreviate_header: self.oneline && !self.no_abbrev_commit,
-            abbreviation: self.abbrev,
+            date: Date::parse(self.format.date.as_deref())?,
+            date_selected: self.format.date.is_some(),
+            abbreviate_header: self.format.oneline && !self.display.no_abbrev_commit,
+            abbreviation: self.display.abbrev,
             color: self.color.mode_from_settings(b"ui", settings)?,
             show_parents: false,
             children: HashMap::new(),
@@ -265,7 +292,7 @@ impl<'a> Format<'a> {
         overrides: &[OsString],
     ) -> Result<()> {
         let template = matches!(self.layout, Layout::Template { text, .. } if text.windows(2).any(|pair| pair == b"%N"));
-        let implicit = !pretty.oneline && pretty.format.is_none();
+        let implicit = !pretty.format.oneline && pretty.format.format.is_none();
         if args.no_notes || (args.notes.is_empty() && !implicit && !template) {
             return Ok(());
         }

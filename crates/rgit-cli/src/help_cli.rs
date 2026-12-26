@@ -10,12 +10,25 @@ use clap::{Args, CommandFactory};
 
 use crate::{Cli, Result, external_git, global};
 
+// Split into sibling flattened groups so clap's debug augment_args frames
+// stay well within the 256 KiB parser stack budget on x86_64 Linux.
 #[derive(Args)]
 #[command(
     args_override_self = true,
     about = "Display help information about rgit."
 )]
 pub(crate) struct HelpArgs {
+    #[command(flatten)]
+    listing: HelpListing,
+    #[command(flatten)]
+    display: HelpDisplay,
+    #[command(flatten)]
+    viewer: HelpViewer,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct HelpListing {
     /// Print all available built-in commands.
     #[arg(short = 'a', long = "all")]
     all: bool,
@@ -37,6 +50,11 @@ pub(crate) struct HelpArgs {
     /// Print list of file formats, protocols, and other developer interfaces.
     #[arg(long = "developer-interfaces")]
     developer_interfaces: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct HelpDisplay {
     /// Print command descriptions with --all (default).
     #[arg(short = 'v', long = "verbose", overrides_with = "no_verbose")]
     verbose: bool,
@@ -58,6 +76,11 @@ pub(crate) struct HelpArgs {
     /// Exclude guides when listing commands.
     #[arg(long = "exclude-guides", hide = true)]
     exclude_guides: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct HelpViewer {
     /// Refused per ADR-0007 (never invokes external `man`).
     #[arg(short = 'm', long = "man")]
     man: bool,
@@ -314,10 +337,10 @@ pub(crate) fn run(
     overrides: &[OsString],
     out: &mut impl Write,
 ) -> Result<u8> {
-    if args.man || args.web || args.info {
-        let flag = if args.man {
+    if args.viewer.man || args.viewer.web || args.viewer.info {
+        let flag = if args.viewer.man {
             "--man"
-        } else if args.web {
+        } else if args.viewer.web {
             "--web"
         } else {
             "--info"
@@ -328,15 +351,15 @@ pub(crate) fn run(
         .into());
     }
 
-    let list_modes = usize::from(args.all)
-        + usize::from(args.guides)
-        + usize::from(args.config)
-        + usize::from(args.config_for_completion)
-        + usize::from(args.config_sections_for_completion)
-        + usize::from(args.user_interfaces)
-        + usize::from(args.developer_interfaces);
+    let list_modes = usize::from(args.listing.all)
+        + usize::from(args.listing.guides)
+        + usize::from(args.listing.config)
+        + usize::from(args.listing.config_for_completion)
+        + usize::from(args.listing.config_sections_for_completion)
+        + usize::from(args.listing.user_interfaces)
+        + usize::from(args.listing.developer_interfaces);
 
-    if list_modes > 1 || (list_modes > 0 && args.topic.is_some()) {
+    if list_modes > 1 || (list_modes > 0 && args.viewer.topic.is_some()) {
         diagnostic!("error: incompatible options for 'rgit help'");
         diagnostic!(
             "usage: rgit help [-a|--all] [--[no-]verbose] [--[no-]aliases] [--[no-]external-commands]\n   or: rgit help [-g|--guides] | [-c|--config] | [--user-interfaces] | [--developer-interfaces]\n   or: rgit help [<command>|<guide>]"
@@ -344,19 +367,19 @@ pub(crate) fn run(
         return Ok(129);
     }
 
-    if args.all {
+    if args.listing.all {
         return print_all(args, directory, overrides, out);
     }
-    if args.guides {
+    if args.listing.guides {
         return print_guides(out);
     }
-    if args.config || args.config_for_completion {
+    if args.listing.config || args.listing.config_for_completion {
         for key in global::CONFIG_KEYS {
             writeln!(out, "{key}")?;
         }
         return Ok(0);
     }
-    if args.config_sections_for_completion {
+    if args.listing.config_sections_for_completion {
         let mut last = "";
         for key in global::CONFIG_KEYS {
             if let Some((section, _)) = key.split_once('.')
@@ -368,14 +391,14 @@ pub(crate) fn run(
         }
         return Ok(0);
     }
-    if args.user_interfaces {
+    if args.listing.user_interfaces {
         writeln!(out, "User-facing repository, command and file interfaces:")?;
         for (name, summary) in USER_INTERFACES {
             writeln!(out, "   {name:<24} {summary}")?;
         }
         return Ok(0);
     }
-    if args.developer_interfaces {
+    if args.listing.developer_interfaces {
         writeln!(
             out,
             "File formats, protocols and other developer interfaces:"
@@ -386,7 +409,7 @@ pub(crate) fn run(
         return Ok(0);
     }
 
-    if let Some(topic) = &args.topic {
+    if let Some(topic) = &args.viewer.topic {
         return print_topic(topic, out);
     }
 
@@ -408,8 +431,8 @@ fn print_all(
     out: &mut impl Write,
 ) -> Result<u8> {
     let cli = Cli::command();
-    let verbose = !args.no_verbose;
-    let include_aliases = !args.no_aliases;
+    let verbose = !args.display.no_verbose;
+    let include_aliases = !args.display.no_aliases;
 
     // Collect every non-hidden subcommand in a single O(N) pass.
     let mut grouped: BTreeMap<Category, Vec<(&str, String)>> = BTreeMap::new();

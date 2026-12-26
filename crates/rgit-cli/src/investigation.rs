@@ -89,6 +89,7 @@ pub struct ShortlogArgs {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub enum BundleCommand {
     Create {
         #[arg(long, value_name = "VERSION")]
@@ -139,6 +140,7 @@ pub struct ArchiveArgs {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub enum BisectCommand {
     Start(Box<BisectStart>),
     Good {

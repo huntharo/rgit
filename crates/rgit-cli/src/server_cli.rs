@@ -45,8 +45,21 @@ pub struct ReceiveArgs {
 #[derive(Args)]
 pub struct HttpBackendArgs {}
 
+// Split into sibling flattened groups so clap's debug augment_args frames
+// stay well within the 256 KiB parser stack budget on x86_64 Linux.
 #[derive(Args)]
 pub struct FetchPackArgs {
+    #[command(flatten)]
+    scope: FetchPackScope,
+    #[command(flatten)]
+    transfer: FetchPackTransfer,
+    #[command(flatten)]
+    target: FetchPackTarget,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct FetchPackScope {
     #[arg(long)]
     all: bool,
     #[arg(long)]
@@ -61,6 +74,11 @@ pub struct FetchPackArgs {
     shallow_since: Option<String>,
     #[arg(long)]
     shallow_exclude: Vec<OsString>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct FetchPackTransfer {
     #[arg(long)]
     thin: bool,
     #[arg(short = 'k', long, action = ArgAction::Count)]
@@ -77,6 +95,11 @@ pub struct FetchPackArgs {
     include_tag: bool,
     #[arg(long)]
     filter: Option<OsString>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct FetchPackTarget {
     #[arg(long)]
     negotiation_tip: Vec<OsString>,
     #[arg(long = "upload-pack", alias = "exec", value_name = "PATH")]
@@ -212,54 +235,59 @@ fn run_fetch_pack(
     output: &mut impl Write,
 ) -> Result<()> {
     let repo = transport::TransportRepository::discover(base)?;
-    let remote = crate::os_bytes(&args.repository)?;
+    let remote = crate::os_bytes(&args.target.repository)?;
     let mut options = crate::transport_options(base, Some(overrides))?;
     options.upload_pack = args
+        .target
         .upload_pack
         .as_deref()
         .map(crate::os_bytes)
         .transpose()?
         .map(|b| b.to_vec());
 
-    let mut refs = Vec::with_capacity(args.refs.len());
-    for raw in &args.refs {
+    let mut refs = Vec::with_capacity(args.target.refs.len());
+    for raw in &args.target.refs {
         refs.push(crate::os_bytes(raw)?.to_vec());
     }
-    if args.stdin {
-        read_fetch_pack_stdin(args.stateless_rpc, &mut refs)?;
+    if args.scope.stdin {
+        read_fetch_pack_stdin(args.scope.stateless_rpc, &mut refs)?;
     }
 
     let since = args
+        .scope
         .shallow_since
         .as_deref()
         .map(crate::history_cli::history_date)
         .transpose()?;
     let exclude: Vec<&[u8]> = args
+        .scope
         .shallow_exclude
         .iter()
         .map(|v| crate::os_bytes(v).map(AsRef::as_ref))
         .collect::<Result<_>>()?;
     let filter = args
+        .transfer
         .filter
         .as_deref()
         .map(crate::os_bytes)
         .transpose()?
         .map(AsRef::as_ref);
     let negotiation_tips: Vec<Vec<u8>> = args
+        .target
         .negotiation_tip
         .iter()
         .map(|v| crate::os_bytes(v).map(|b| b.to_vec()))
         .collect::<Result<_>>()?;
 
-    let keep = if args.lock_pack {
+    let keep = if args.transfer.lock_pack {
         KeepMode::LockPack
-    } else if args.keep > 0 {
+    } else if args.transfer.keep > 0 {
         KeepMode::Keep
     } else {
         KeepMode::None
     };
 
-    if args.diag_url && !args.quiet {
+    if args.target.diag_url && !args.transfer.quiet {
         let _ = writeln!(
             io::stderr(),
             "Diag: url={}",
@@ -267,24 +295,24 @@ fn run_fetch_pack(
         );
     }
 
-    let _ = (args.no_progress, args.verbose);
+    let _ = (args.transfer.no_progress, args.transfer.verbose);
     let request = FetchPackOptions {
-        all: args.all,
+        all: args.scope.all,
         refs: &refs,
-        depth: args.depth,
-        deepen_relative: args.deepen_relative,
+        depth: args.scope.depth,
+        deepen_relative: args.scope.deepen_relative,
         cut: ShallowCut {
             since,
             exclude: &exclude,
         },
-        thin: args.thin,
+        thin: args.transfer.thin,
         keep,
-        include_tag: args.include_tag,
+        include_tag: args.transfer.include_tag,
         filter,
         negotiation_tips: &negotiation_tips,
-        stateless_rpc: args.stateless_rpc,
-        refetch: args.refetch,
-        check_self_contained_and_connected: args.check_self_contained_and_connected,
+        stateless_rpc: args.scope.stateless_rpc,
+        refetch: args.target.refetch,
+        check_self_contained_and_connected: args.target.check_self_contained_and_connected,
     };
 
     let outcome = transport::fetch_pack(&repo, remote, &request, &options)?;

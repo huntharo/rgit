@@ -47,6 +47,19 @@ pub(crate) struct ShowRefArgs {
 // run on 256 KiB threads.
 #[derive(Args)]
 pub(crate) struct LsFilesArgs {
+    #[command(flatten)]
+    selection: LsFilesSelection,
+    #[command(flatten)]
+    filters: LsFilesFilters,
+    #[command(flatten)]
+    exclusion: LsFilesExclusion,
+    #[command(flatten)]
+    output: LsFilesOutput,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct LsFilesSelection {
     #[arg(long)]
     with_tree: Option<OsString>,
     #[arg(long)]
@@ -63,6 +76,11 @@ pub(crate) struct LsFilesArgs {
     recurse_submodules: bool,
     #[arg(short, long)]
     cached: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct LsFilesFilters {
     #[arg(short, long)]
     others: bool,
     #[arg(short, long)]
@@ -79,10 +97,6 @@ pub(crate) struct LsFilesArgs {
     killed: bool,
     #[arg(long)]
     sparse: bool,
-    #[command(flatten)]
-    exclusion: LsFilesExclusion,
-    #[command(flatten)]
-    output: LsFilesOutput,
     paths: Vec<OsString>,
 }
 
@@ -364,10 +378,10 @@ fn ls_files(
     out: &mut impl Write,
 ) -> Result<u8> {
     let prefix = prefix(repo, directory)?;
-    let paths = if args.paths.is_empty() {
-        listing_paths(&prefix, &args.paths)?
+    let paths = if args.filters.paths.is_empty() {
+        listing_paths(&prefix, &args.filters.paths)?
     } else {
-        crate::cwd_pathspec_arguments(repo, &prefix, &args.paths)?
+        crate::cwd_pathspec_arguments(repo, &prefix, &args.filters.paths)?
     };
     let exclude_files = args
         .exclusion
@@ -382,19 +396,20 @@ fn ls_files(
         .map(|pattern| os_bytes(pattern).map(|bytes| bytes.to_vec()))
         .collect::<Result<Vec<_>>>()?;
     let tagged = args.output.tags || args.output.lowercase_tags;
-    if args.format.is_some()
-        && (args.stage
-            || args.others
-            || args.killed
+    if args.selection.format.is_some()
+        && (args.filters.stage
+            || args.filters.others
+            || args.filters.killed
             || tagged
-            || args.resolve_undo
-            || args.deduplicate
+            || args.selection.resolve_undo
+            || args.selection.deduplicate
             || args.output.eol)
     {
         diagnostic!("error: incompatible ls-files output options with --format");
         return Ok(129);
     }
     let format = args
+        .selection
         .format
         .as_deref()
         .map(|fmt| parse_listing_format(fmt, false))
@@ -414,10 +429,11 @@ fn ls_files(
         .transpose()?;
     let rows = repo.list_files(
         &FileSelection {
-            error_unmatch: args.error_unmatch && !args.paths.is_empty(),
-            debug: args.debug,
-            resolve_undo: args.resolve_undo,
+            error_unmatch: args.selection.error_unmatch && !args.filters.paths.is_empty(),
+            debug: args.selection.debug,
+            resolve_undo: args.selection.resolve_undo,
             with_tree: args
+                .selection
                 .with_tree
                 .as_deref()
                 .map(os_bytes)
@@ -430,17 +446,17 @@ fn ls_files(
                 .map(os_bytes)
                 .transpose()?
                 .map(|b| b.to_vec()),
-            recurse_submodules: args.recurse_submodules,
-            cached: args.cached,
-            others: args.others,
-            ignored: args.ignored,
-            modified: args.modified,
-            deleted: args.deleted,
-            stage: args.stage,
-            sparse: args.sparse && prefix.is_empty(),
-            unmerged: args.unmerged,
+            recurse_submodules: args.selection.recurse_submodules,
+            cached: args.selection.cached,
+            others: args.filters.others,
+            ignored: args.filters.ignored,
+            modified: args.filters.modified,
+            deleted: args.filters.deleted,
+            stage: args.filters.stage,
+            sparse: args.filters.sparse && prefix.is_empty(),
+            unmerged: args.filters.unmerged,
             exclude_standard: args.exclusion.exclude_standard,
-            killed: args.killed,
+            killed: args.filters.killed,
             directory: args.exclusion.show_directory,
             no_empty_directory: args.exclusion.no_empty_directory,
             excludes,
@@ -474,8 +490,8 @@ fn ls_files(
         write_entry_path(out, &relative(shown_prefix, path), args.output.nul, false)?;
     }
     let mut listing_ids = ListingIds::new(repo, args.output.abbrev.as_deref());
-    let deduplicate =
-        args.deduplicate && !(tagged || args.stage || args.unmerged || args.resolve_undo);
+    let deduplicate = args.selection.deduplicate
+        && !(tagged || args.filters.stage || args.filters.unmerged || args.selection.resolve_undo);
     let mut previous = None;
     for (index, row) in rows.index.iter().enumerate() {
         if deduplicate && previous == Some(&row.path) {
@@ -534,14 +550,14 @@ fn ls_files(
             }
             out.write_all(if args.output.nul { b"\0" } else { b"\n" })?;
         } else {
-            if args.stage || args.unmerged || undo {
+            if args.filters.stage || args.filters.unmerged || undo {
                 let id = listing_ids.format(row.id)?;
                 write!(out, "{:06o} {} {}\t", row.mode, id, row.stage)?;
             }
             eol(out, rows.index_eol.get(index))?;
             write_entry_path(out, &path, args.output.nul, false)?;
         }
-        if args.debug && !undo {
+        if args.selection.debug && !undo {
             let [cs, cn, ms, mn, dev, ino, _, uid, gid, size] = rows
                 .stats
                 .get(&(row.path.clone(), row.stage))
@@ -562,7 +578,7 @@ fn ls_files(
         let mut err = crate::runner::Stderr;
         for i in rows.unmatched {
             err.write_all(b"error: pathspec '")?;
-            err.write_all(os_bytes(&args.paths[i])?)?;
+            err.write_all(os_bytes(&args.filters.paths[i])?)?;
             writeln!(err, "' did not match any file(s) known to git")?;
         }
         writeln!(err, "Did you forget to 'git add'?")?;
@@ -822,6 +838,24 @@ pub(crate) fn relative(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     "delete", "force_delete", "move_branch", "set_upstream_to", "unset_upstream", "show_current",
 ])))]
 pub(crate) struct BranchArgs {
+    #[command(flatten)]
+    create: BranchCreateArgs,
+    #[command(flatten)]
+    color: crate::terminal::ColorArgs,
+    // Keep mutation flags out of the listing parser's debug stack frame.
+    #[command(flatten)]
+    actions: BranchActions,
+    #[command(flatten)]
+    listing: BranchListingArgs,
+    #[command(flatten)]
+    filters: crate::ref_format::RefFilterArgs,
+    #[command(flatten)]
+    upstream: BranchUpstreamArgs,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct BranchCreateArgs {
     #[arg(short,long,conflicts_with_all=["branch_action","list","copy","force_copy","force_move","recurse_submodules"],requires="names")]
     force: bool,
     #[arg(long,conflicts_with_all=["branch_action","copy","force_copy","force_move","list","edit_description"])]
@@ -830,11 +864,11 @@ pub(crate) struct BranchArgs {
     track: Option<TrackMode>,
     #[arg(long, conflicts_with = "branch_action")]
     no_track: bool,
-    #[command(flatten)]
-    color: crate::terminal::ColorArgs,
-    // Keep mutation flags out of the listing parser's debug stack frame.
-    #[command(flatten)]
-    actions: BranchActions,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct BranchListingArgs {
     #[arg(short = 'a', long)]
     all: bool,
     #[arg(short = 'r', long)]
@@ -845,8 +879,11 @@ pub(crate) struct BranchArgs {
     show_current: bool,
     #[arg(short = 'l', long)]
     list: bool,
-    #[command(flatten)]
-    filters: crate::ref_format::RefFilterArgs,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct BranchUpstreamArgs {
     /// Format each listed branch with `for-each-ref` atoms.
     #[arg(long)]
     format: Option<String>,
@@ -885,7 +922,7 @@ struct BranchActions {
 
 impl BranchArgs {
     pub(crate) fn lists_branches(&self) -> bool {
-        !self.show_current
+        !self.listing.show_current
             && !self.actions.delete
             && !self.actions.force_delete
             && !self.actions.move_branch
@@ -893,12 +930,12 @@ impl BranchArgs {
             && !self.actions.copy
             && !self.actions.force_copy
             && !self.actions.edit_description
-            && self.set_upstream_to.is_none()
-            && !self.unset_upstream
-            && (self.list
-                || self.names.is_empty()
-                || self.all
-                || self.remotes
+            && self.upstream.set_upstream_to.is_none()
+            && !self.upstream.unset_upstream
+            && (self.listing.list
+                || self.upstream.names.is_empty()
+                || self.listing.all
+                || self.listing.remotes
                 || !self.filters.merged.is_empty()
                 || !self.filters.no_merged.is_empty()
                 || !self.filters.contains.is_empty()
@@ -919,13 +956,14 @@ pub(crate) fn branch(
         write::{BranchUpstreamOutcome, LocalRepository},
     };
     let names = args
+        .upstream
         .names
         .iter()
         .map(|name| os_bytes(name).map(AsRef::<[u8]>::as_ref))
         .collect::<Result<Vec<_>>>()?;
     let read = || Repository::discover_history(directory);
     let local = || LocalRepository::discover_ergonomics(directory);
-    let output = if args.show_current {
+    let output = if args.listing.show_current {
         if !names.is_empty() {
             return Err("branch --show-current accepts no branch name".into());
         }
@@ -934,7 +972,7 @@ pub(crate) fn branch(
             writeln!(out)?;
         }
         0
-    } else if args.set_upstream_to.is_some() || args.unset_upstream {
+    } else if args.upstream.set_upstream_to.is_some() || args.upstream.unset_upstream {
         if names.len() > 1 {
             return Err("branch upstream configuration accepts one branch".into());
         }
@@ -945,7 +983,8 @@ pub(crate) fn branch(
             .transpose()?;
         let (branch, outcome) = repo.branch_upstream(
             branch.as_deref(),
-            args.set_upstream_to
+            args.upstream
+                .set_upstream_to
                 .as_deref()
                 .map(os_bytes)
                 .transpose()?
@@ -971,7 +1010,7 @@ pub(crate) fn branch(
         if names.is_empty() {
             return Err("branch deletion requires a name".into());
         }
-        if args.all {
+        if args.listing.all {
             return Err("cannot use -a with -d".into());
         }
         let repo = local()?;
@@ -979,7 +1018,7 @@ pub(crate) fn branch(
         let mut code = 0;
         for name in names {
             let name = repo.prior_branch_name(name)?;
-            let deleted = if args.remotes {
+            let deleted = if args.listing.remotes {
                 history.delete_remote_branch(
                     &name,
                     &rgit_core::write::RefLog {
@@ -999,7 +1038,7 @@ pub(crate) fn branch(
                 }
             };
             let short = history.abbreviate(id)?;
-            out.write_all(if args.remotes {
+            out.write_all(if args.listing.remotes {
                 b"Deleted remote-tracking branch "
             } else {
                 b"Deleted branch "
@@ -1059,17 +1098,19 @@ pub(crate) fn branch(
         repo.set_branch_description(&name, &edited)?;
         0
     } else if args.lists_branches()
-        && (args.format.is_some() || args.ignore_case || args.filters.needs_engine())
+        && (args.upstream.format.is_some()
+            || args.upstream.ignore_case
+            || args.filters.needs_engine())
     {
-        let locals = args.all || !args.remotes;
-        let remotes = args.all || args.remotes;
+        let locals = args.listing.all || !args.listing.remotes;
+        let remotes = args.listing.all || args.listing.remotes;
         let repo = read()?;
-        let color = args.format.is_none()
+        let color = args.upstream.format.is_none()
             && args
                 .color
                 .mode(b"branch", directory, Some(&repo), overrides)?
                 .enabled();
-        if args.format.is_none() && (args.verbose > 0 || color) {
+        if args.upstream.format.is_none() && (args.listing.verbose > 0 || color) {
             // Keep the selection engine's order while using the ordinary
             // renderer for both colored and verbose listings.
             let mut order = Vec::new();
@@ -1080,7 +1121,7 @@ pub(crate) fn branch(
                     source: rgit_core::ref_format::RefSource::Branches { locals, remotes },
                     format: "%(refname)",
                     filters: &args.filters,
-                    ignore_case: args.ignore_case,
+                    ignore_case: args.upstream.ignore_case,
                     count: None,
                     patterns: &names.iter().map(|name| name.to_vec()).collect::<Vec<_>>(),
                     directory,
@@ -1094,7 +1135,7 @@ pub(crate) fn branch(
                 patterns: &[],
                 merged: None,
                 contains: None,
-                verbose: args.verbose > 0,
+                verbose: args.listing.verbose > 0,
             })?;
             let mut keyed: std::collections::HashMap<Vec<u8>, _> = rows
                 .into_iter()
@@ -1115,7 +1156,7 @@ pub(crate) fn branch(
             out.flush()?;
             return Ok(0);
         }
-        let default = if args.all {
+        let default = if args.listing.all {
             "%(if)%(HEAD)%(then)* %(else)  %(end)%(if:equals=refs/remotes)%(refname:rstrip=-2)%(then)%(refname:lstrip=1)%(else)%(refname:lstrip=2)%(end)%(if)%(symref)%(then) -> %(symref:short)%(end)"
         } else {
             "%(if)%(HEAD)%(then)* %(else)  %(end)%(refname:lstrip=2)%(if)%(symref)%(then) -> %(symref:short)%(end)"
@@ -1125,9 +1166,9 @@ pub(crate) fn branch(
             &crate::ref_format::Listing {
                 options: None,
                 source: rgit_core::ref_format::RefSource::Branches { locals, remotes },
-                format: args.format.as_deref().unwrap_or(default),
+                format: args.upstream.format.as_deref().unwrap_or(default),
                 filters: &args.filters,
-                ignore_case: args.ignore_case,
+                ignore_case: args.upstream.ignore_case,
                 count: None,
                 patterns: &names.iter().map(|name| name.to_vec()).collect::<Vec<_>>(),
                 directory,
@@ -1151,8 +1192,8 @@ pub(crate) fn branch(
             .transpose()?
             .map(|revision| (revision, args.filters.no_merged.is_empty()));
         let options = BranchSelection {
-            locals: args.all || !args.remotes,
-            remotes: args.all || args.remotes,
+            locals: args.listing.all || !args.listing.remotes,
+            remotes: args.listing.all || args.listing.remotes,
             patterns: &names.into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>(),
             merged,
             contains: args
@@ -1161,7 +1202,7 @@ pub(crate) fn branch(
                 .first()
                 .map(|value| os_bytes(value))
                 .transpose()?,
-            verbose: args.verbose > 0,
+            verbose: args.listing.verbose > 0,
         };
         let items = repo.list_branches(&options)?;
         print_branches(&repo, args, color, items, directory, overrides, out)?;
@@ -1172,17 +1213,17 @@ pub(crate) fn branch(
             [name, start] => (*name, *start),
             _ => return Err("branch creation accepts one name and an optional start point".into()),
         };
-        if args.recurse_submodules {
+        if args.create.recurse_submodules {
             Repository::discover_queries(directory)?.branch_with_submodules(name, start)?;
         } else {
             use rgit_core::write::CheckoutTracking;
-            let mode = match args.track {
+            let mode = match args.create.track {
                 Some(TrackMode::Direct) => CheckoutTracking::Direct,
                 Some(TrackMode::Inherit) => CheckoutTracking::Inherit,
-                None if args.no_track => CheckoutTracking::Disabled,
+                None if args.create.no_track => CheckoutTracking::Disabled,
                 None => CheckoutTracking::Auto,
             };
-            if args.force {
+            if args.create.force {
                 local()?.force_branch(name, start)?;
             } else if let Some(upstream) = local()?.create_tracking_branch(name, start, mode)? {
                 out.write_all(b"branch '")?;
@@ -1240,7 +1281,7 @@ fn print_branches(
             })?;
         }
         out.write_all(&row.name)?;
-        if args.verbose > 0 {
+        if args.listing.verbose > 0 {
             for _ in display_width(&row.name)..width {
                 out.write_all(b" ")?;
             }
@@ -1251,7 +1292,7 @@ fn print_branches(
         if let Some(target) = row.symbolic {
             out.write_all(b" -> ")?;
             out.write_all(&target)?;
-        } else if args.verbose > 0 {
+        } else if args.listing.verbose > 0 {
             let view = match &mut abbreviations {
                 Some(view) => view,
                 None => abbreviations.insert(repo.abbreviations(None)?),
@@ -1265,9 +1306,9 @@ fn print_branches(
                     Some((ahead, behind)) => format!("ahead {ahead}, behind {behind}"),
                     None => "gone".to_string(),
                 };
-                if args.verbose > 1 || !detail.is_empty() {
+                if args.listing.verbose > 1 || !detail.is_empty() {
                     out.write_all(b"[")?;
-                    if args.verbose > 1 {
+                    if args.listing.verbose > 1 {
                         crate::terminal::paint(
                             out,
                             color.then_some(upstream.as_slice()),
@@ -1338,12 +1379,23 @@ impl BranchSelection {
     "create", "reset_branch", "detach", "ours", "theirs", "orphan",
 ])))]
 pub(crate) struct CheckoutArgs {
-    #[arg(long)]
-    recurse_submodules: bool,
     #[command(flatten)]
     file: crate::PathspecFile,
     #[command(flatten)]
     selection: BranchSelection,
+    #[command(flatten)]
+    branch: CheckoutBranchArgs,
+    #[command(flatten)]
+    conflict: CheckoutConflictArgs,
+    #[command(flatten)]
+    targets: CheckoutTargetArgs,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CheckoutBranchArgs {
+    #[arg(long)]
+    recurse_submodules: bool,
     #[arg(long, overrides_with = "no_overlay", conflicts_with = "patch")]
     overlay: bool,
     #[arg(long, overrides_with = "overlay")]
@@ -1352,13 +1404,18 @@ pub(crate) struct CheckoutArgs {
     #[arg(long, hide = true)]
     explicit_separator: bool,
     #[arg(short, long, conflicts_with_all = ["checkout_mode", "force"])]
-    pub(crate) patch: bool,
+    patch: bool,
     #[arg(short = 'b', conflicts_with = "paths")]
     create: Option<OsString>,
     #[arg(short = 'B', conflicts_with = "paths")]
     reset_branch: Option<OsString>,
     #[arg(long, conflicts_with = "paths")]
     detach: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CheckoutConflictArgs {
     /// Point HEAD at a new unborn branch, keeping (or projecting the start
     /// point into) the index and worktree.
     #[arg(long, value_name = "new-branch", conflicts_with = "paths")]
@@ -1374,32 +1431,55 @@ pub(crate) struct CheckoutArgs {
     merge: bool,
     #[arg(long, conflicts_with_all = ["force", "ours", "theirs", "patch"])]
     conflict: Option<String>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CheckoutTargetArgs {
     #[arg(long, overrides_with = "no_overwrite_ignore")]
     overwrite_ignore: bool,
     #[arg(long, overrides_with = "overwrite_ignore")]
     no_overwrite_ignore: bool,
-    pub(crate) operands: Vec<OsString>,
+    operands: Vec<OsString>,
     #[arg(last = true)]
-    pub(crate) paths: Vec<OsString>,
+    paths: Vec<OsString>,
 }
 
 impl CheckoutArgs {
+    pub(crate) fn patch(&self) -> bool {
+        self.branch.patch
+    }
+
+    pub(crate) fn operands(&self) -> &[OsString] {
+        &self.targets.operands
+    }
+
+    pub(crate) fn paths(&self) -> &[OsString] {
+        &self.targets.paths
+    }
+
     pub(crate) fn empty_path_file(&self, paths: &[OsString]) -> bool {
         self.file.pathspec_from_file.is_some() && paths.is_empty()
     }
 
     pub(crate) fn read_paths(&self, directory: &Path) -> Result<std::borrow::Cow<'_, [OsString]>> {
-        let conflict = if self.patch {
+        let conflict = if self.branch.patch {
             Some("--patch")
-        } else if self.detach {
+        } else if self.branch.detach {
             Some("--detach")
-        } else if self.create.is_some() || self.reset_branch.is_some() || self.orphan.is_some() {
+        } else if self.branch.create.is_some()
+            || self.branch.reset_branch.is_some()
+            || self.conflict.orphan.is_some()
+        {
             Some("branch creation")
         } else {
             None
         };
-        let paths = self.file.read(directory, &self.paths, conflict)?;
-        if self.file.pathspec_from_file.is_some() && paths.is_empty() && !self.operands.is_empty() {
+        let paths = self.file.read(directory, &self.targets.paths, conflict)?;
+        if self.file.pathspec_from_file.is_some()
+            && paths.is_empty()
+            && !self.targets.operands.is_empty()
+        {
             return Err("you must specify path(s) to restore".into());
         }
         Ok(paths)
@@ -1416,23 +1496,26 @@ pub(crate) fn checkout(
 ) -> Result<bool> {
     use rgit_core::write::{CheckoutStage, LocalRepository, SwitchTarget};
     let local = LocalRepository::discover_ergonomics(directory)?;
-    let mut options = args
-        .selection
-        .options(args.force, args.merge, !args.no_overwrite_ignore);
-    options.recurse_submodules = args.recurse_submodules;
+    let mut options = args.selection.options(
+        args.conflict.force,
+        args.conflict.merge,
+        !args.targets.no_overwrite_ignore,
+    );
+    options.recurse_submodules = args.branch.recurse_submodules;
     let mut target = args
+        .targets
         .operands
         .first()
         .map(|arg| os_bytes(arg))
         .transpose()?
         .map(AsRef::as_ref);
-    let branch_mode = args.create.is_some()
-        || args.reset_branch.is_some()
-        || args.orphan.is_some()
-        || args.detach
+    let branch_mode = args.branch.create.is_some()
+        || args.branch.reset_branch.is_some()
+        || args.conflict.orphan.is_some()
+        || args.branch.detach
         || args.selection.track.is_some();
-    let paths = if args.explicit_separator || !raw.is_empty() || branch_mode {
-        if args.operands.len() > 1 {
+    let paths = if args.branch.explicit_separator || !raw.is_empty() || branch_mode {
+        if args.targets.operands.len() > 1 {
             return Err("only one reference expected".into());
         }
         raw
@@ -1440,45 +1523,54 @@ pub(crate) fn checkout(
         if local.checkout_is_revision(
             name,
             &worktree_prefix(repo, directory)?,
-            args.operands.len() > 1,
+            args.targets.operands.len() > 1,
             options.guess,
         )? {
-            &args.operands[1..]
+            &args.targets.operands[1..]
         } else {
             target = None;
-            &args.operands[..]
+            &args.targets.operands[..]
         }
     } else {
         &[]
     };
     if !paths.is_empty() {
-        if args.recurse_submodules {
+        if args.branch.recurse_submodules {
             return Err("recursive checkout of individual paths is unsupported".into());
         }
         if branch_mode
             || (target.is_some()
-                && (args.ours || args.theirs || args.merge || args.conflict.is_some()))
+                && (args.conflict.ours
+                    || args.conflict.theirs
+                    || args.conflict.merge
+                    || args.conflict.conflict.is_some()))
         {
             return Err("incompatible checkout path options".into());
         }
         let original = paths;
         let paths = crate::pathspec_arguments(repo, &worktree_prefix(repo, directory)?, original)?;
-        let stage = if args.ours {
+        let stage = if args.conflict.ours {
             CheckoutStage::Ours
-        } else if args.theirs {
+        } else if args.conflict.theirs {
             CheckoutStage::Theirs
-        } else if let Some(style) = &args.conflict {
+        } else if let Some(style) = &args.conflict.conflict {
             CheckoutStage::MergeWithStyle(
                 rgit_core::text_plumbing::ConflictStyle::parse(style.as_bytes())
                     .ok_or("unknown conflict style")?,
             )
-        } else if args.merge {
+        } else if args.conflict.merge {
             CheckoutStage::Merge
         } else {
             CheckoutStage::Index
         };
         let recreated = local
-            .checkout_paths_with_overlay(&paths, target, stage, args.force, !args.no_overlay)
+            .checkout_paths_with_overlay(
+                &paths,
+                target,
+                stage,
+                args.conflict.force,
+                !args.branch.no_overlay,
+            )
             .map_err(|error| crate::pathspec_no_match(error, &paths, original, false))?;
         if recreated > 0 {
             diagnostic!(
@@ -1487,27 +1579,32 @@ pub(crate) fn checkout(
             );
         }
     } else {
-        if args.ours || args.theirs || args.overlay || args.no_overlay || args.conflict.is_some() {
+        if args.conflict.ours
+            || args.conflict.theirs
+            || args.branch.overlay
+            || args.branch.no_overlay
+            || args.conflict.conflict.is_some()
+        {
             return Err("checkout option requires paths".into());
         }
         let start = target.unwrap_or(b"HEAD");
         let inferred;
-        let request = if let Some(name) = &args.create {
+        let request = if let Some(name) = &args.branch.create {
             SwitchTarget::New {
                 name: os_bytes(name)?,
                 start,
             }
-        } else if let Some(name) = &args.reset_branch {
+        } else if let Some(name) = &args.branch.reset_branch {
             SwitchTarget::Reset {
                 name: os_bytes(name)?,
                 start,
             }
-        } else if let Some(name) = &args.orphan {
+        } else if let Some(name) = &args.conflict.orphan {
             SwitchTarget::Orphan {
                 name: os_bytes(name)?,
                 start: target,
             }
-        } else if args.detach {
+        } else if args.branch.detach {
             SwitchTarget::Detached(start)
         } else if args.selection.track.is_some() {
             inferred = local.tracking_branch_name(start)?;
@@ -1520,9 +1617,9 @@ pub(crate) fn checkout(
         };
         let outcome = local.checkout_requested(request, options)?;
         if let rgit_core::write::Switched::Done { clean } = outcome {
-            if let Some(name) = &args.orphan {
+            if let Some(name) = &args.conflict.orphan {
                 diagnostic!("Switched to a new branch '{}'", name.to_string_lossy());
-            } else if !args.force && !clean {
+            } else if !args.conflict.force && !clean {
                 crate::write_carried_changes(repo, out)?;
             }
         }

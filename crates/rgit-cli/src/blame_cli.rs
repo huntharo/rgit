@@ -24,26 +24,29 @@ use rgit_core::{
 
 use crate::{Result, investigation::paths, native_path, os_bytes, write_entry_path};
 
+// Split into sibling flattened groups so clap's debug augment_args frames
+// stay well within the 256 KiB parser stack budget on x86_64 Linux.
 #[derive(Args)]
 pub struct BlameArgs {
+    #[command(flatten)]
+    traversal: BlameTraversal,
+    #[command(flatten)]
+    format: BlameFormat,
+    #[command(flatten)]
+    display: BlameDisplay,
+    #[command(flatten)]
+    targets: BlameTargets,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct BlameTraversal {
     #[arg(long, conflicts_with = "contents")]
     reverse: bool,
     #[arg(long)]
     first_parent: bool,
     #[arg(short = 'L', value_parser = line_range)]
     range: Option<RangeInclusive<usize>>,
-    #[arg(short = 'p', long, conflicts_with_all = ["line_porcelain", "incremental"])]
-    porcelain: bool,
-    #[arg(long, conflicts_with = "incremental")]
-    line_porcelain: bool,
-    #[arg(long)]
-    incremental: bool,
-    #[arg(short = 's')]
-    suppress_author: bool,
-    #[arg(long, overrides_with = "no_mailmap")]
-    mailmap: bool,
-    #[arg(long, overrides_with = "mailmap")]
-    no_mailmap: bool,
     #[arg(long = "ignore-rev", value_name = "REV")]
     ignore_revs: Vec<OsString>,
     #[arg(long = "ignore-revs-file", value_name = "FILE")]
@@ -56,10 +59,32 @@ pub struct BlameArgs {
     /// `-C[<num>]`, rewritten by argument normalization; may repeat.
     #[arg(long, hide = true, num_args = 0..=1, require_equals = true, default_missing_value = "")]
     copies: Vec<String>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct BlameFormat {
+    #[arg(short = 'p', long, conflicts_with_all = ["line_porcelain", "incremental"])]
+    porcelain: bool,
+    #[arg(long, conflicts_with = "incremental")]
+    line_porcelain: bool,
+    #[arg(long)]
+    incremental: bool,
+    #[arg(short = 's')]
+    suppress_author: bool,
+    #[arg(long, overrides_with = "no_mailmap")]
+    mailmap: bool,
+    #[arg(long, overrides_with = "mailmap")]
+    no_mailmap: bool,
     #[arg(long, value_name = "FILE")]
     contents: Option<OsString>,
     #[arg(short = 'b')]
     blank_boundary: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct BlameDisplay {
     #[arg(long, overrides_with = "no_root")]
     root: bool,
     #[arg(long, overrides_with = "root")]
@@ -76,6 +101,11 @@ pub struct BlameArgs {
     long_rev: bool,
     #[arg(short = 't')]
     raw_time: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct BlameTargets {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
     abbrev: Option<String>,
     #[arg(long)]
@@ -177,7 +207,7 @@ pub fn blame(
     out: &mut impl Write,
     args: &BlameArgs,
 ) -> Result<u8> {
-    blame_inner(directory, overrides, out, args, args.compat)
+    blame_inner(directory, overrides, out, args, args.targets.compat)
 }
 
 pub fn annotate(
@@ -196,7 +226,7 @@ fn blame_inner(
     args: &BlameArgs,
     compat: bool,
 ) -> Result<u8> {
-    let (revision, path) = match (&args.operands[..], &args.path) {
+    let (revision, path) = match (&args.targets.operands[..], &args.targets.path) {
         ([], Some(path)) | ([path], None) => (None, path),
         ([revision], Some(path)) | ([revision, path], None) => (Some(os_bytes(revision)?), path),
         _ => return Err("blame requires a path and at most one revision".into()),
@@ -206,7 +236,7 @@ fn blame_inner(
     let settings = repo.config_stack(directory, None, true, overrides)?;
 
     // `--diff-algorithm`, then `--minimal`, then `diff.algorithm`.
-    let diff_algorithm = match (&args.diff_algorithm, args.minimal) {
+    let diff_algorithm = match (&args.targets.diff_algorithm, args.targets.minimal) {
         (Some(name), _) => DiffAlgorithm::parse(os_bytes(name)?)?,
         (None, true) => DiffAlgorithm::Minimal,
         (None, false) => match setting(&settings, "diff.algorithm") {
@@ -217,12 +247,12 @@ fn blame_inner(
         },
     };
     let mut options = BlameOptions {
-        range: args.range.clone(),
-        reverse: args.reverse,
-        first_parent: args.first_parent,
-        ignore_whitespace: args.ignore_whitespace,
+        range: args.traversal.range.clone(),
+        reverse: args.traversal.reverse,
+        first_parent: args.traversal.first_parent,
+        ignore_whitespace: args.traversal.ignore_whitespace,
         diff_algorithm,
-        no_textconv: args.no_textconv,
+        no_textconv: args.targets.no_textconv,
         ..BlameOptions::default()
     };
     // Configured lists come first. An empty name, from either source,
@@ -237,7 +267,7 @@ fn blame_inner(
             Some(name) => files.push(top.join(native_path(name)?)),
         }
     }
-    for name in &args.ignore_revs_files {
+    for name in &args.traversal.ignore_revs_files {
         if name.is_empty() {
             files.clear();
         } else {
@@ -255,17 +285,18 @@ fn blame_inner(
             .ignore_revs
             .extend(repo.blame_ignore_revs_file(&data)?);
     }
-    for revision in &args.ignore_revs {
+    for revision in &args.traversal.ignore_revs {
         options
             .ignore_revs
             .insert(repo.blame_ignore_rev(os_bytes(revision)?)?);
     }
-    if let Some(moves) = &args.moves {
+    if let Some(moves) = &args.traversal.moves {
         options.moves = Some(score(moves, DEFAULT_MOVE_SCORE)?);
     }
-    if !args.copies.is_empty() {
-        let level = args.copies.len().min(3) as u8;
+    if !args.traversal.copies.is_empty() {
+        let level = args.traversal.copies.len().min(3) as u8;
         let value = args
+            .traversal
             .copies
             .iter()
             .rev()
@@ -275,7 +306,7 @@ fn blame_inner(
             })?;
         options.copies = Some((level, value));
     }
-    if let Some(source) = &args.contents {
+    if let Some(source) = &args.format.contents {
         let data = if source == "-" {
             let mut data = Vec::new();
             crate::runner::stdin().read_to_end(&mut data)?;
@@ -292,42 +323,48 @@ fn blame_inner(
     }
 
     let blame = repo.blame_with_options(revision, &normalized[0], &options)?;
-    let mailmap = Mailmap::from_config(&repo, directory, overrides, Some(!args.no_mailmap), None)?;
-    let date_name = match &args.date {
+    let mailmap = Mailmap::from_config(
+        &repo,
+        directory,
+        overrides,
+        Some(!args.format.no_mailmap),
+        None,
+    )?;
+    let date_name = match &args.targets.date {
         Some(date) => Some(date.clone()),
         None => setting(&settings, "blame.date")
             .and_then(|setting| setting.entry.value.as_deref())
             .map(|value| String::from_utf8_lossy(value).into_owned()),
     };
     let display = Display {
-        show_root: if args.root || args.no_root {
-            args.root
+        show_root: if args.display.root || args.display.no_root {
+            args.display.root
         } else {
             flag(&settings, "blame.showroot")?
         },
-        blank_boundary: args.blank_boundary || flag(&settings, "blame.blankboundary")?,
-        show_email: if args.show_email || args.no_show_email {
-            args.show_email
+        blank_boundary: args.format.blank_boundary || flag(&settings, "blame.blankboundary")?,
+        show_email: if args.display.show_email || args.display.no_show_email {
+            args.display.show_email
         } else {
             flag(&settings, "blame.showemail")?
         },
         mark_ignored: flag(&settings, "blame.markignoredlines")?,
         mark_unblamable: flag(&settings, "blame.markunblamablelines")?,
         date: Date::parse(Some(date_name.as_deref().unwrap_or("iso")))?,
-        raw_time: args.raw_time,
+        raw_time: args.display.raw_time,
     };
     let mut output = Vec::new();
-    if args.incremental {
+    if args.format.incremental {
         porcelain(&mut output, &blame, &mailmap, &display, Layout::Incremental)?;
-    } else if args.porcelain || args.line_porcelain {
-        let layout = if args.line_porcelain {
+    } else if args.format.porcelain || args.format.line_porcelain {
+        let layout = if args.format.line_porcelain {
             Layout::Lines
         } else {
             Layout::Groups
         };
         porcelain(&mut output, &blame, &mailmap, &display, layout)?;
     } else {
-        let abbrev = match (&args.abbrev, args.long_rev) {
+        let abbrev = match (&args.targets.abbrev, args.display.long_rev) {
             (_, true) => Some(Some(usize::MAX)),
             (Some(value), false) if !value.is_empty() => Some(Some(
                 value.parse::<usize>().map_err(|_| "invalid --abbrev")?,
@@ -642,7 +679,7 @@ fn human(
         .max()
         .unwrap_or(0);
     // As in Git, a line that came from another path shows every name.
-    let show_path = args.show_name
+    let show_path = args.display.show_name
         || lines
             .iter()
             .any(|line| blame.origins[line.origin].path != path);
@@ -675,10 +712,10 @@ fn human(
                 out.write_all(&origin.path)?;
                 write!(out, "{:pad$} ", "", pad = path_width - origin.path.len())?;
             }
-            if args.show_number {
+            if args.display.show_number {
                 write!(out, "{:>original_width$} ", line.original)?;
             }
-            if !args.suppress_author {
+            if !args.format.suppress_author {
                 let pad = author_width - display_width(author.as_bytes());
                 write!(out, "({author}{:pad$} {} ", "", date_column(date, display))?;
             }

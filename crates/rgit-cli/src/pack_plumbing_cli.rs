@@ -105,6 +105,19 @@ pub(crate) struct UnpackObjects {
 
 #[derive(Args)]
 pub(crate) struct PackObjects {
+    #[command(flatten)]
+    core: PackCore,
+    #[command(flatten)]
+    selection: Box<PackSelection>,
+    #[command(flatten)]
+    filters: Box<PackFilters>,
+    #[command(flatten)]
+    encoding: PackEncoding,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct PackCore {
     #[arg(long, conflicts_with_all = ["revs", "all", "incremental", "stdin_packs", "filter", "missing"])]
     cruft: bool,
     #[arg(long, allow_negative_numbers = true)]
@@ -115,8 +128,6 @@ pub(crate) struct PackObjects {
     window: Option<usize>,
     #[arg(long)]
     non_empty: bool,
-    #[command(flatten)]
-    selection: Box<PackSelection>,
     #[arg(long, conflicts_with = "base")]
     stdout: bool,
     #[arg(required_unless_present = "stdout")]
@@ -125,8 +136,6 @@ pub(crate) struct PackObjects {
     revs: bool,
     #[arg(long)]
     all: bool,
-    #[command(flatten)]
-    encoding: PackEncoding,
 }
 
 #[derive(Args)]
@@ -146,6 +155,11 @@ struct PackSelection {
     stdin_packs: bool,
     #[arg(long)]
     incremental: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct PackFilters {
     #[arg(long)]
     include_tag: bool,
     #[arg(long)]
@@ -335,7 +349,7 @@ pub(crate) fn run(
             let settings = crate::external_git::settings(directory, Some(repo), overrides)?;
             let configured =
                 |section| crate::external_git::setting(&settings, section, None, b"compression");
-            let compression = match args.compression {
+            let compression = match args.core.compression {
                 Some(level) => Some(level),
                 None => configured(b"pack")
                     .or_else(|| configured(b"core"))
@@ -355,19 +369,19 @@ pub(crate) fn run(
                 crate::runner::stdin(),
                 PackOptions {
                     compression,
-                    cruft: args.cruft,
-                    cruft_expiration: args.selection.cruft_expiration.clone(),
+                    cruft: args.core.cruft,
+                    cruft_expiration: args.filters.cruft_expiration.clone(),
                     write_rev_index: Some(write_rev_index),
-                    depth: args.depth.map(|depth| depth.max(0) as u32),
-                    window: args.window,
-                    revisions: args.revs,
+                    depth: args.core.depth.map(|depth| depth.max(0) as u32),
+                    window: args.core.window,
+                    revisions: args.core.revs,
                     offset_limit: index_version(&args.selection.index_version)?,
                     stdin_packs: args.selection.stdin_packs,
                     incremental: args.selection.incremental,
-                    include_tag: args.selection.include_tag,
-                    delta_islands: args.selection.delta_islands,
-                    filter: crate::query_cli::object_filter(&args.selection.filter)?,
-                    missing: match args.selection.missing.as_deref() {
+                    include_tag: args.filters.include_tag,
+                    delta_islands: args.filters.delta_islands,
+                    filter: crate::query_cli::object_filter(&args.filters.filter)?,
+                    missing: match args.filters.missing.as_deref() {
                         None | Some("error") => MissingAction::Error,
                         Some("allow-any") => MissingAction::AllowAny,
                         Some("allow-promisor") => MissingAction::AllowPromisor,
@@ -375,7 +389,7 @@ pub(crate) fn run(
                             return Err(format!("invalid argument to --missing: '{other}'").into());
                         }
                     },
-                    all: args.all,
+                    all: args.core.all,
                     delta_base_offset: args.encoding.delta_base_offset,
                     no_reuse_delta: args.encoding.no_reuse_delta,
                     no_reuse_object: args.encoding.no_reuse_object,
@@ -385,10 +399,10 @@ pub(crate) fn run(
                             && repo.config_bool("pack.usebitmaps")? == Some(false)),
                 },
             )?;
-            if args.non_empty && pack.is_empty() {
+            if args.core.non_empty && pack.is_empty() {
                 return Ok(Some(0));
             }
-            if let Some(base) = &args.base {
+            if let Some(base) = &args.core.base {
                 pack.publish(&directory.join(base))?;
                 writeln!(out, "{}", pack.id)?;
             } else {

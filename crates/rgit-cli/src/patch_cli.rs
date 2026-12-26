@@ -143,8 +143,21 @@ struct ApplyTargetArgs {
 
 /// `-<n>` and the legacy `-n <n>` reach clap as `--max-count=<n>`; see
 /// `normalize_format_patch` in `main.rs`.
+// Split into sibling flattened groups so clap's debug augment_args frames
+// stay well within the 256 KiB parser stack budget on x86_64 Linux.
 #[derive(Args)]
 pub struct FormatPatch {
+    #[command(flatten)]
+    output: FormatPatchOutput,
+    #[command(flatten)]
+    headers: FormatPatchHeaders,
+    #[command(flatten)]
+    body: FormatPatchBody,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct FormatPatchOutput {
     #[arg(short = 'o', long = "output-directory", conflicts_with = "stdout")]
     output: Option<PathBuf>,
     #[arg(long)]
@@ -159,6 +172,11 @@ pub struct FormatPatch {
     cover_letter: bool,
     #[arg(long, overrides_with = "cover_letter")]
     no_cover_letter: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct FormatPatchHeaders {
     #[arg(short = 'v', long = "reroll-count", value_name = "n")]
     reroll_count: Option<String>,
     #[arg(long, value_name = "prefix")]
@@ -175,6 +193,11 @@ pub struct FormatPatch {
     signoff: bool,
     #[arg(long, overrides_with = "signoff")]
     no_signoff: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct FormatPatchBody {
     #[arg(long, value_name = "commit", overrides_with_all = ["no_base", "base"])]
     base: Option<OsString>,
     #[arg(long, overrides_with = "base")]
@@ -211,6 +234,17 @@ pub struct MailInfo {
 
 #[derive(Args)]
 pub struct Am {
+    #[command(flatten)]
+    action: AmActionArgs,
+    #[command(flatten)]
+    patch: AmPatchArgs,
+    #[command(flatten)]
+    message: AmMessageArgs,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct AmActionArgs {
     #[arg(short = 'q', long)]
     quiet: bool,
     #[arg(long, value_name = "fix|strip|error|error-all|warn|nowarn")]
@@ -226,6 +260,11 @@ pub struct Am {
     /// Record a stopped empty patch as an empty commit.
     #[arg(long, conflicts_with_all = ["skip", "abort", "files"])]
     allow_empty: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct AmPatchArgs {
     #[arg(short = '3', long = "3way", overrides_with = "no_three_way")]
     three_way: bool,
     #[arg(long = "no-3way", overrides_with = "three_way")]
@@ -238,6 +277,11 @@ pub struct Am {
     scissors: bool,
     #[arg(long, overrides_with = "scissors")]
     no_scissors: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct AmMessageArgs {
     #[arg(short = 's', long)]
     signoff: bool,
     #[arg(short = 'm', long, overrides_with = "no_message_id")]
@@ -444,18 +488,19 @@ fn format_patch(
             b"false" | b"no" | b"off" | b"0" | b""
         )
     };
-    let revision = args.revision.as_deref().map(os_bytes).transpose()?;
-    let patches = repo.format_patches(revision.map(BStr::new), args.count)?;
+    let revision = args.body.revision.as_deref().map(os_bytes).transpose()?;
+    let patches = repo.format_patches(revision.map(BStr::new), args.output.count)?;
     if patches.is_empty() {
         return Ok(());
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let committer =
         crate::identity_with_stack(&repo, "COMMITTER", now.as_secs().try_into()?, &settings)?;
-    let thread = if args.no_thread {
+    let thread = if args.headers.no_thread {
         Thread::None
     } else {
         match args
+            .headers
             .thread
             .as_deref()
             .map(str::as_bytes)
@@ -471,12 +516,13 @@ fn format_patch(
             },
         }
     };
-    let cover = args.cover_letter
-        || !args.no_cover_letter && config(b"coverletter").is_some_and(|value| truthy(&value));
+    let cover = args.output.cover_letter
+        || !args.output.no_cover_letter
+            && config(b"coverletter").is_some_and(|value| truthy(&value));
     let total = patches.len();
-    let numbered = if args.no_numbered {
+    let numbered = if args.output.no_numbered {
         false
-    } else if args.numbered {
+    } else if args.output.numbered {
         true
     } else {
         match config(b"numbered").map(|value| value.to_ascii_lowercase()) {
@@ -485,17 +531,17 @@ fn format_patch(
             None => total > 1 || cover,
         }
     };
-    let mut prefix = match &args.subject_prefix {
+    let mut prefix = match &args.headers.subject_prefix {
         Some(prefix) => prefix.clone(),
         None => match config(b"subjectprefix") {
             Some(prefix) => String::from_utf8(prefix)?,
             None => "PATCH".to_owned(),
         },
     };
-    if args.rfc {
+    if args.headers.rfc {
         prefix = format!("RFC {prefix}");
     }
-    let version = args.reroll_count.clone();
+    let version = args.headers.reroll_count.clone();
     if let Some(version) = &version {
         if version.is_empty()
             || version.contains('/')
@@ -513,8 +559,8 @@ fn format_patch(
             format!("{prefix} v{version}")
         };
     }
-    let signoff = (args.signoff
-        || !args.no_signoff && config(b"signoff").is_some_and(|value| truthy(&value)))
+    let signoff = (args.headers.signoff
+        || !args.headers.no_signoff && config(b"signoff").is_some_and(|value| truthy(&value)))
     .then(|| {
         let mut line = b"Signed-off-by: ".to_vec();
         line.extend_from_slice(&committer.name);
@@ -528,7 +574,7 @@ fn format_patch(
     // `--base=auto` and `format.useAutoBase` infer the base from the
     // upstream of the current branch; `whenAble` drops the trailers instead
     // of failing when no base can be inferred.
-    let explicit = match (&args.base, args.no_base) {
+    let explicit = match (&args.body.base, args.body.no_base) {
         (Some(base), false) => Some(os_bytes(base)?),
         _ => None,
     };
@@ -551,7 +597,7 @@ fn format_patch(
     let auto = match explicit {
         Some(base) if base == b"auto" => Some(true),
         Some(_) => None,
-        None if args.no_base => None,
+        None if args.body.no_base => None,
         None => configured,
     };
     let base = match (explicit, auto) {
@@ -574,19 +620,19 @@ fn format_patch(
         prefix,
         numbered,
         thread,
-        in_reply_to: args.in_reply_to.as_deref().map(message_id),
+        in_reply_to: args.headers.in_reply_to.as_deref().map(message_id),
         stamp: now.as_secs(),
         email: committer.email.clone(),
         signoff,
         base,
-        zero_commit: args.zero_commit,
-        stat: !args.no_stat,
+        zero_commit: args.body.zero_commit,
+        stat: !args.body.no_stat,
         version,
         cover,
-        signature: if args.no_signature {
+        signature: if args.body.no_signature {
             None
         } else {
-            match &args.signature {
+            match &args.body.signature {
                 Some(text) => Some(text.clone().into_bytes()),
                 None => match config(b"signature") {
                     Some(text) => Some(text),
@@ -640,7 +686,7 @@ fn format_patch(
         ids.push(id);
         messages.push((name, bytes));
     }
-    if args.stdout {
+    if args.output.stdout {
         // Git separates consecutive patch mails, but not the cover letter
         // from the first patch, with an empty line.
         for (index, (_, message)) in messages.into_iter().enumerate() {
@@ -652,12 +698,13 @@ fn format_patch(
     } else {
         let target = args
             .output
+            .output
             .as_ref()
             .map_or_else(|| directory.to_path_buf(), |path| directory.join(path));
         fs::create_dir_all(&target)?;
         for (name, bytes) in messages {
             publish_interchange_file(&target.join(&name), &bytes)?;
-            if let Some(dir) = args.output.as_ref() {
+            if let Some(dir) = args.output.output.as_ref() {
                 let raw = os_bytes(dir.as_os_str())?;
                 out.write_all(raw)?;
                 out.write_all(output_dir_separator(raw, cfg!(windows)))?;
@@ -1193,7 +1240,7 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
         }
     };
     let options = rgit_core::write::AmOptions {
-        whitespace: match args.whitespace.as_deref() {
+        whitespace: match args.action.whitespace.as_deref() {
             None | Some("nowarn") => rgit_core::write::AmWhitespace::Preserve,
             Some("warn") => rgit_core::write::AmWhitespace::Warn,
             Some("fix" | "strip") => rgit_core::write::AmWhitespace::Fix,
@@ -1202,28 +1249,32 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
                 return Err(format!("invalid value for '--whitespace': '{other}'").into());
             }
         },
-        three_way: choose(args.three_way, args.no_three_way, b"threeway"),
-        keep_cr: choose(args.keep_cr, args.no_keep_cr, b"keepcr"),
-        scissors: args.scissors && !args.no_scissors,
-        signoff: args.signoff,
-        message_id: choose(args.message_id, args.no_message_id, b"messageid"),
-        empty: match args.empty.as_deref() {
+        three_way: choose(args.patch.three_way, args.patch.no_three_way, b"threeway"),
+        keep_cr: choose(args.patch.keep_cr, args.patch.no_keep_cr, b"keepcr"),
+        scissors: args.patch.scissors && !args.patch.no_scissors,
+        signoff: args.message.signoff,
+        message_id: choose(
+            args.message.message_id,
+            args.message.no_message_id,
+            b"messageid",
+        ),
+        empty: match args.message.empty.as_deref() {
             None | Some("stop" | "die") => rgit_core::write::AmEmpty::Stop,
             Some("drop") => rgit_core::write::AmEmpty::Drop,
             Some("keep") => rgit_core::write::AmEmpty::Keep,
             Some(other) => return Err(format!("invalid value for '--empty': '{other}'").into()),
         },
-        allow_empty: args.allow_empty,
+        allow_empty: args.action.allow_empty,
     };
     let mut input = Vec::new();
-    let action = if args.resume || args.allow_empty {
+    let action = if args.action.resume || args.action.allow_empty {
         AmAction::Continue
-    } else if args.skip {
+    } else if args.action.skip {
         AmAction::Skip
-    } else if args.abort {
+    } else if args.action.abort {
         AmAction::Abort
     } else {
-        for source in sources(directory, &args.files)? {
+        for source in sources(directory, &args.message.files)? {
             input.extend_from_slice(&source);
             if !input.ends_with(b"\n") {
                 input.push(b'\n');
@@ -1232,7 +1283,7 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
         AmAction::Start(&input)
     };
     use rgit_core::write::{Hook, HookRunner};
-    let hooks = if args.no_verify || args.abort {
+    let hooks = if args.action.no_verify || args.action.abort {
         None
     } else {
         Some(crate::external_git::Hooks::new(
@@ -1250,7 +1301,7 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString], out: &mut impl Write)
         hooks.as_ref().map(|runner| runner as &dyn HookRunner),
         options,
         |subject| {
-            if !args.quiet {
+            if !args.action.quiet {
                 progress.extend_from_slice(b"Applying: ");
                 progress.extend_from_slice(subject);
                 progress.push(b'\n');
