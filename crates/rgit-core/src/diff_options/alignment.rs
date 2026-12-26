@@ -14,6 +14,21 @@ use similar::DiffOp;
 
 use super::DiffAlgorithm;
 
+std::thread_local! {
+    static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Cumulative anchor scans, Myers input lines and frontier steps on this
+/// thread. Sample before and after a diff to measure its search work.
+#[doc(hidden)]
+pub fn alignment_work() -> usize {
+    WORK.get()
+}
+
+fn count_work(steps: usize) {
+    WORK.set(WORK.get().saturating_add(steps));
+}
+
 const MAX_DEPTH: usize = 24;
 const QUICK_DISTANCE: usize = 32;
 const HISTOGRAM_OCCURRENCES: usize = 64;
@@ -50,7 +65,8 @@ pub(crate) fn align_text<T: Eq + Hash>(
     preferred: &[bool],
     text: Option<[&[&[u8]]; 2]>,
 ) -> Vec<DiffOp> {
-    // A pure insertion or deletion needs no search and no interned keys.
+    // Even a pure insertion can change the longest rare run in a histogram.
+    // The other algorithms can skip the search and key interning here.
     let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let suffix = old[prefix..]
         .iter()
@@ -58,11 +74,13 @@ pub(crate) fn align_text<T: Eq + Hash>(
         .zip(new[prefix..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
-    if prefix + suffix == old.len().min(new.len()) {
+    if prefix + suffix == old.len().min(new.len())
+        && (kind != DiffAlgorithm::Histogram || prefix == 0 || suffix == 0)
+    {
         let mut changed = Changed::new(old.len(), new.len());
         changed.old[prefix..old.len() - suffix].fill(true);
         changed.new[prefix..new.len() - suffix].fill(true);
-        return changed.into_ops(old, new, text);
+        return changed.into_ops(old, new, text, None);
     }
     let mut intern = HashMap::with_capacity(old.len().max(new.len()).min(65536));
     let mut next = 0u32;
@@ -108,7 +126,8 @@ pub(crate) fn align_ids(
         }
         DiffAlgorithm::Patience | DiffAlgorithm::Histogram => {
             let mut ops = Vec::new();
-            let mut scan_budget = (old.len() + new.len()).saturating_mul(32);
+            let budget = (old.len() + new.len()).saturating_mul(32);
+            let mut scan_budget = budget;
             align_range(
                 Lines {
                     preferred,
@@ -123,6 +142,7 @@ pub(crate) fn align_ids(
                 &mut scan_budget,
                 &mut ops,
             );
+            count_work(budget - scan_budget);
             for op in ops {
                 if !matches!(op, DiffOp::Equal { .. }) {
                     changed.old[op.old_range()].fill(true);
@@ -131,7 +151,8 @@ pub(crate) fn align_ids(
             }
         }
     }
-    changed.into_ops(old, new, text)
+    let refine = (kind == DiffAlgorithm::Histogram).then_some([old, new]);
+    changed.into_ops(old, new, text, refine)
 }
 
 /// Number of whole trailing lines Git ignores before a zero-context diff.
@@ -168,18 +189,26 @@ impl Changed {
     }
 
     /// Slide the changes of both sides, then list the operations.
-    fn into_ops<T: Eq>(mut self, old: &[T], new: &[T], text: Option<[&[&[u8]]; 2]>) -> Vec<DiffOp> {
+    fn into_ops<T: Eq>(
+        mut self,
+        old: &[T],
+        new: &[T],
+        text: Option<[&[&[u8]]; 2]>,
+        refine: Option<[&[u32]; 2]>,
+    ) -> Vec<DiffOp> {
         compact(
             old,
             &mut self.old,
             &mut self.new,
             text.map(|[lines, _]| lines),
+            refine,
         );
         compact(
             new,
             &mut self.new,
             &mut self.old,
             text.map(|[_, lines]| lines),
+            refine.map(|[a, b]| [b, a]),
         );
         let mut ops = Vec::new();
         self.push_ops(0, 0, &mut ops);
@@ -272,6 +301,7 @@ fn search(
     old_changed: &mut [bool],
     new_changed: &mut [bool],
 ) -> usize {
+    count_work(old.len() + new.len());
     let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let suffix = old[prefix..]
         .iter()
@@ -360,6 +390,7 @@ fn search(
         pending.push((a0, split.x, b0, split.y, exact || split.low_exact));
         pending.push((split.x, a1, split.y, b1, exact || split.high_exact));
     }
+    count_work(frontiers.work);
     frontiers.work
 }
 
@@ -669,7 +700,13 @@ impl Frontiers<'_> {
 /// the changes it touches, then lines up with a change of the other
 /// file if it can, and otherwise takes the best-scoring position, or the
 /// latest one without `text`.
-fn compact<T: Eq>(lines: &[T], changed: &mut [bool], other: &mut [bool], text: Option<&[&[u8]]>) {
+fn compact<T: Eq>(
+    lines: &[T],
+    changed: &mut [bool],
+    other: &mut [bool],
+    text: Option<&[&[u8]]>,
+    refine: Option<[&[u32]; 2]>,
+) {
     let scorer = text
         .filter(|text| text.len() == lines.len())
         .map(|lines| Slider { lines });
@@ -693,6 +730,7 @@ fn compact<T: Eq>(lines: &[T], changed: &mut [bool], other: &mut [bool], text: O
     let (mut other_start, mut other_end) = (0usize, run_end(other, 0));
     loop {
         if start != end {
+            let original = (start, end);
             let mut earliest;
             let mut beside_other;
             loop {
@@ -751,6 +789,26 @@ fn compact<T: Eq>(lines: &[T], changed: &mut [bool], other: &mut [bool], text: O
                 };
                 other_end = previous;
                 other_start = run_start(other, previous);
+            }
+            // A slide can bring previously separated copies of a line into
+            // the same replacement. Recheck that gap with the moving side
+            // first: the direction decides ties between crossing matches.
+            if let Some([here, there]) = refine
+                && original != (start, end)
+                && other_start < other_end
+            {
+                let a = &mut changed[start..end];
+                let b = &mut other[other_start..other_end];
+                a.fill(false);
+                b.fill(false);
+                search(
+                    &here[start..end],
+                    &there[other_start..other_end],
+                    None,
+                    None,
+                    a,
+                    b,
+                );
             }
         }
         if end >= len || other_end >= other_len {

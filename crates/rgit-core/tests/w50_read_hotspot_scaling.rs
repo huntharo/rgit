@@ -325,3 +325,39 @@ fn one_directory_of_refs_costs_the_same_in_any_repository() -> Result {
     }
     Ok(())
 }
+
+/// Histogram first anchors the blank line, then a slide exposes the long
+/// run of x's. Patience has no unique match and falls back to Myers.
+#[test]
+fn repeated_diff_alignment_work_stays_bounded() -> Result {
+    use rgit_core::diff_options::alignment_work;
+
+    let dir = init()?;
+    let root = dir.path();
+    let file = root.join("repeat");
+    for algorithm in ["histogram", "patience"] {
+        git(root, &["config", "diff.algorithm", algorithm])?;
+        let mut work = Vec::new();
+        for lines in [512, 1024, 2048] {
+            let repeated = "  x\n".repeat(lines);
+            fs::write(&file, format!("{repeated}old\n\n"))?;
+            git(root, &["add", "repeat"])?;
+            fs::write(&file, format!("insert\n\n{repeated}new\n\n"))?;
+            let repo = Repository::discover(root)?;
+            let before = alignment_work();
+            let patch = repo.diff_patch(false)?;
+            let steps = alignment_work() - before;
+            assert_eq!(patch, git(root, &["diff", "--full-index"])?.stdout);
+            assert!(
+                (4 * lines..=16 * lines).contains(&steps),
+                "{algorithm} {lines}: {steps}"
+            );
+            work.push(steps);
+        }
+        assert!(
+            work[1] <= 3 * work[0] && work[2] <= 5 * work[0],
+            "{algorithm}: {work:?}"
+        );
+    }
+    Ok(())
+}
