@@ -10307,6 +10307,12 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/w50_read_hotspot_scaling.rs::repeated_diff_alignment_work_stays_bounded"
     },
+    "REQ-PERF-628": {
+      "statement": "When successive histogram insertions slide into the same replacement, quadrupling the deletion and doubling the anchor count preserves C Git patch bytes with at most five times the measured alignment work.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w50_read_hotspot_scaling.rs::histogram_diff_merges_search_the_final_gap_once"
+    },
     "REQ-PARITY-966": {
       "statement": "Colored extended headers, colored statistics, the object IDs of text and binary patches under --binary, and a patch printed after raw rows match C Git byte for byte over additions, deletions, mode changes, renames, copies, rewrites, binary files and symbolic links.",
       "tier": "os_oracle",

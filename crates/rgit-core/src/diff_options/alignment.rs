@@ -151,7 +151,10 @@ pub(crate) fn align_ids(
             }
         }
     }
-    let refine = (kind == DiffAlgorithm::Histogram).then_some([old, new]);
+    let refine = (kind == DiffAlgorithm::Histogram).then_some(HistogramRefinement {
+        keys: [old, new],
+        counts,
+    });
     changed.into_ops(old, new, text, refine)
 }
 
@@ -175,6 +178,11 @@ pub(super) fn common_tail_lines(old: &[u8], new: &[u8]) -> usize {
     }
 }
 
+struct HistogramRefinement<'a> {
+    keys: [&'a [u32]; 2],
+    counts: &'a mut [[u32; 2]],
+}
+
 struct Changed {
     old: Vec<bool>,
     new: Vec<bool>,
@@ -194,21 +202,24 @@ impl Changed {
         old: &[T],
         new: &[T],
         text: Option<[&[&[u8]]; 2]>,
-        refine: Option<[&[u32]; 2]>,
+        mut refine: Option<HistogramRefinement<'_>>,
     ) -> Vec<DiffOp> {
         compact(
             old,
             &mut self.old,
             &mut self.new,
             text.map(|[lines, _]| lines),
-            refine,
+            refine.as_mut(),
         );
+        if let Some(refine) = &mut refine {
+            refine.keys.swap(0, 1);
+        }
         compact(
             new,
             &mut self.new,
             &mut self.old,
             text.map(|[_, lines]| lines),
-            refine.map(|[a, b]| [b, a]),
+            refine.as_mut(),
         );
         let mut ops = Vec::new();
         self.push_ops(0, 0, &mut ops);
@@ -705,8 +716,9 @@ fn compact<T: Eq>(
     changed: &mut [bool],
     other: &mut [bool],
     text: Option<&[&[u8]]>,
-    refine: Option<[&[u32]; 2]>,
+    refine: Option<&mut HistogramRefinement<'_>>,
 ) {
+    let mut gaps: Vec<[std::ops::Range<usize>; 2]> = Vec::new();
     let scorer = text
         .filter(|text| text.len() == lines.len())
         .map(|lines| Slider { lines });
@@ -741,12 +753,23 @@ fn compact<T: Eq>(
                     end -= 1;
                     changed[start] = true;
                     changed[end] = false;
-                    start = run_start(changed, start);
                     let Some(previous) = other_start.checked_sub(1) else {
                         return;
                     };
                     other_end = previous;
-                    other_start = run_start(other, previous);
+                    // Sliding into a pending replacement absorbs it. Use
+                    // its bounds instead of scanning both runs again.
+                    if let Some([a, b]) = gaps.last()
+                        && a.end == start
+                    {
+                        debug_assert_eq!(b.end, other_end);
+                        start = a.start;
+                        other_start = b.start;
+                        gaps.pop();
+                    } else {
+                        start = run_start(changed, start);
+                        other_start = run_start(other, previous);
+                    }
                 }
                 earliest = end;
                 if other_end > other_start {
@@ -790,34 +813,33 @@ fn compact<T: Eq>(
                 other_end = previous;
                 other_start = run_start(other, previous);
             }
-            // A slide can bring previously separated copies of a line into
-            // the same replacement. Recheck that gap with the moving side
-            // first: the direction decides ties between crossing matches.
-            if let Some([here, there]) = refine
-                && original != (start, end)
-                && other_start < other_end
-            {
-                let a = &mut changed[start..end];
-                let b = &mut other[other_start..other_end];
-                a.fill(false);
-                b.fill(false);
-                search(
-                    &here[start..end],
-                    &there[other_start..other_end],
-                    None,
-                    None,
-                    a,
-                    b,
-                );
+            if refine.is_some() && original != (start, end) && other_start < other_end {
+                gaps.push([start..end, other_start..other_end]);
             }
         }
         if end >= len || other_end >= other_len {
-            return;
+            break;
         }
         start = end + 1;
         end = run_end(changed, start);
         other_start = other_end + 1;
         other_end = run_end(other, other_start);
+    }
+    // Search each disjoint replacement once, after all merges on this
+    // side. The moving side goes first to break ties. Git keeps the new
+    // matches in place without compacting these sub-hunks again.
+    if let Some(HistogramRefinement {
+        keys: [here, there],
+        counts,
+    }) = refine
+    {
+        for [left, right] in gaps {
+            let a = &mut changed[left.clone()];
+            let b = &mut other[right.clone()];
+            a.fill(false);
+            b.fill(false);
+            search(&here[left], &there[right], Some(counts), None, a, b);
+        }
     }
 }
 

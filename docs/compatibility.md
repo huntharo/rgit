@@ -1230,12 +1230,12 @@ verified up to nine million lines. `--minimal` searches exactly for 2^32
 steps and then applies the default limits. Git has no such bound.
 `--patience` and `--histogram` count common leading and trailing lines
 when selecting anchors. Even a pure insertion or deletion can change
-which run histogram selects. When sliding a histogram change brings it
-next to a change on the other side, rgit searches that replacement again
-with Myers, starting with the side that moved (PWR-1007).
-The hunk ranges of
-`--function-context` and `--ignore-blank-lines` can still differ from Git
-for the same changed lines. Combined diffs, word diffs and patience merges
+which run histogram selects. When a histogram change slides next to a
+change on the other side, rgit waits for merges on the moving side to
+finish. It then searches each resulting replacement once with Myers,
+starting with the side that moved (PWR-1007).
+With `--function-context` or `--ignore-blank-lines`, hunk ranges can differ
+from Git for the same changed lines. Combined diffs, word diffs and patience merges
 use the same search and sliding without the indent heuristic, and can differ
 from Git. `log -L` applies the heuristic, but prints no heading text and can
 still select another range beside a change. `log -p` and `show` with default

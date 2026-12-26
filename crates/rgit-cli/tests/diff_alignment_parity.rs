@@ -521,6 +521,9 @@ fn histogram_slides_expose_matches() -> Result {
     let pairs = [
         ("a\nb\nc\n", "c\nb\na\nc\n"),
         ("a\nc\nb\na\n", "b\na\nb\na\n"),
+        // Git keeps the first 'a' as context. Another compaction pass
+        // would instead merge the insertions across it.
+        ("y\na\nu\nb\nw\nc\n", "c\na\nx\na\nb\nz\nc\n"),
         // A pure insertion can still move the longest rare run.
         ("c\nb\nb\nb\n", "c\nb\nc\nb\nb\n"),
     ]
