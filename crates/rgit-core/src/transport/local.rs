@@ -251,14 +251,22 @@ impl<'a> Peer<'a> {
                 }
                 let boundaries =
                     select_boundaries(repo, plan.wants, plan.previous, plan.depth, cancel)?;
+                // Only trust receiver haves when the shallow boundary set is
+                // unchanged. Deepening, unshallowing, or introducing new cuts
+                // invalidates the assumption that the receiver holds everything
+                // behind its offered haves.
+                let empty_haves = BTreeSet::new();
+                let effective_haves = if *plan.previous == boundaries {
+                    plan.haves
+                } else {
+                    &empty_haves
+                };
                 if plan.filter.is_none()
-                    && (plan.haves.is_empty()
-                        || (plan.previous.is_empty() && boundaries.is_empty()))
                     && !super::promisor::configured(&repo.inner)
                     && let Some(selected) = SelectedPack::select(
                         repo,
                         plan.wants,
-                        plan.haves,
+                        effective_haves,
                         &boundaries,
                         tags,
                         true,
@@ -282,7 +290,7 @@ impl<'a> Peer<'a> {
                         bitmap: plan.previous.is_empty(),
                         ofs_delta: true,
                         filter: plan.filter,
-                        haves: plan.haves,
+                        haves: effective_haves,
                         promisor_options: None,
                     },
                     cancel,
@@ -321,12 +329,28 @@ impl SelectedPack {
         ofs_delta: bool,
         cancel: &Cancellation,
     ) -> Result<Option<Self>, Error> {
+        Self::select_with_have_boundaries(
+            repo, wants, known, boundaries, boundaries, tags, ofs_delta, cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn select_with_have_boundaries(
+        repo: &Repository,
+        wants: &BTreeSet<Oid>,
+        known: &BTreeSet<Oid>,
+        boundaries: &Boundaries,
+        have_boundaries: &Boundaries,
+        tags: &[&RemoteRef],
+        ofs_delta: bool,
+        cancel: &Cancellation,
+    ) -> Result<Option<Self>, Error> {
         let hash = repo.object_hash();
         let db = repo.inner.local_object_database()?;
-        let bitmap = if boundaries.is_empty()
-            && tags.is_empty()
-            && repo.config_bool("pack.usebitmaps")? != Some(false)
-        {
+        let use_bitmaps = boundaries.is_empty()
+            && have_boundaries.is_empty()
+            && repo.config_bool("pack.usebitmaps")? != Some(false);
+        let bitmap = if use_bitmaps && tags.is_empty() {
             store::bitmap::objects(
                 &repo.inner.shared().sub(b"objects")?,
                 &db,
@@ -335,6 +359,14 @@ impl SelectedPack {
                 &known.iter().copied().collect::<Vec<_>>(),
                 store::bitmap::Query::Transfer,
             )?
+        } else if use_bitmaps
+            && !tags.is_empty()
+            && !known.is_empty()
+            && store::bitmap::BitmapFiles::open(&repo.inner.shared().sub(b"objects")?)?.is_some()
+        {
+            // With both haves, annotated tags, and an active bitmap, defer to
+            // the caller's tag-aware walk so it validates and uses the bitmap.
+            return Ok(None);
         } else {
             None
         };
@@ -343,8 +375,15 @@ impl SelectedPack {
         let mut blobs = HashSet::new();
         if let Some(rows) = bitmap {
             ids.extend(rows.into_iter().map(|(_, id)| id));
-        } else if known.is_empty() || (boundaries.is_empty() && tags.is_empty()) {
-            let excluded = super::push::have_closure(&mut reader, hash, known, cancel)?;
+        } else {
+            let excluded = super::push::have_closure_for_wants(
+                &mut reader,
+                hash,
+                wants,
+                known,
+                have_boundaries,
+                cancel,
+            )?;
             let mut annotated = BTreeMap::<_, Vec<_>>::new();
             for tag in tags {
                 if let (Some(id), Some(target)) = (tag.id, tag.peeled) {
@@ -394,10 +433,6 @@ impl SelectedPack {
                 }
             }
             ids = seen.into_iter().map(ObjectId::oid).collect();
-        } else {
-            // With both haves and annotated tags, the caller's tag-aware
-            // walk must validate the active bitmap and carry the tags.
-            return Ok(None);
         }
         if ids.len() > store::pack::MAX_PACK_OBJECTS {
             return Err(Error::Protocol("transfer pack exceeds object count limit"));
@@ -519,7 +554,7 @@ pub(super) fn select_boundaries(
 ) -> Result<Boundaries, Error> {
     let source = shallow::read(repo, repo.inner.shared())?;
     let mut next = previous.clone();
-    if depth == Depth::Keep && next.is_empty() && source.is_empty() {
+    if depth == Depth::Keep && source.is_subset(&next) {
         return Ok(next);
     }
     let db = repo.inner.local_object_database()?;

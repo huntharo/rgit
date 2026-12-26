@@ -276,8 +276,11 @@ Every other object the update names keeps its full check. New commits
 and trees are read and hashed. A blob the sender omitted is hashed again
 unless a protected tip holds it under the same path, so a moved or
 restored blob, and anything outside those tips, is still authenticated
-before refs are published. Shallow and filtered transfers do not use
-the comparison.
+before refs are published. Filtered transfers, shallow pushes, and shallow
+fetches whose boundary set changes or has missing boundary commits do not
+use the comparison; an incremental fetch whose persisted shallow boundaries
+are present locally and unchanged keeps the comparison while enforcing its
+shallow boundaries.
 
 A local sender leaves out trees and blobs the receiver already stores.
 The receiver may store such an object without its closure, for example
