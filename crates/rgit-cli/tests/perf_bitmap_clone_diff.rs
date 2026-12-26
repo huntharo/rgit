@@ -182,7 +182,10 @@ fn bitmap_reachability_matches_walks_and_rejects_corruption() -> Result {
         let upload_walk = pack_ids(root, payload(&upload_walk)?, width)?;
         let restored = oid(root, "main:restored")?;
         assert!(want_walk.contains(restored.as_bytes()));
-        assert!(!upload_walk.contains(restored.as_bytes()));
+        // Without bitmaps, upload-pack uses a frontier commit walk and boundary
+        // tree diff (matching C Git), so a blob only reachable from `have~1`
+        // and reintroduced on the wanted side is included in `upload_walk`.
+        assert!(upload_walk.contains(restored.as_bytes()));
 
         // A loose overlay falls back until the new pack and MIDX cover it.
         assert_eq!(
@@ -208,7 +211,14 @@ fn bitmap_reachability_matches_walks_and_rejects_corruption() -> Result {
             );
         }
         let served = success(upload(root, &want, &have, true)?)?;
-        assert_eq!(upload_walk, pack_ids(root, payload(&served)?, width)?);
+        let served_ids = pack_ids(root, payload(&served)?, width)?;
+        // With bitmaps, upload-pack subtracts the full `have` reachability
+        // bitmap (matching C Git), omitting the `have~1` restored blob while
+        // preserving every other selected object.
+        assert!(!served_ids.contains(restored.as_bytes()));
+        let mut expected_upload = upload_walk.clone();
+        expected_upload.remove(restored.as_bytes());
+        assert_eq!(expected_upload, served_ids);
         let loose = String::from_utf8(success(input(
             git_command(root),
             &["hash-object", "-w", "--stdin"],

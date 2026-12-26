@@ -2710,7 +2710,9 @@ another worktree's private refs; rgit retains them.
   exclusions it selects commits from the bitmap and walks trees at the
   exclusion boundary to preserve the ordinary pack's object set.
   `upload-pack` uses bitmap subtraction for covered wants and haves without
-  shallow cuts or filters. `repack -a` can use a bitmap when collecting
+  shallow cuts or filters (subtracting the full `have` reachability closure,
+  while the non-bitmap frontier walk excludes boundary trees, matching C Git).
+  `repack -a` can use a bitmap when collecting
   reachable objects for alternate consolidation. A corrupt candidate is
   reported as an error. `pack.useBitmaps=false` disables these shortcuts.
   `pack-objects` also accepts `--[no-]use-bitmap-index`. Filtered revision
