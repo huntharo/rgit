@@ -2221,31 +2221,21 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     if c.slots.len() <= PACK_LIMIT && c.slots.iter().all(|s| s.index.is_some())
             );
 
-        let min_pack_budget = (8 * 1024 * 1024).min(shared_window_budget);
         let shared_pools: Vec<Option<Arc<pack::SharedPackWindows>>> = if can_share
             && shared_window_budget > 0
             && let Some(Some(c)) = &self.catalog
         {
-            let total_bytes: u64 = c
+            let pack_lens: Vec<u64> = c
                 .slots
                 .iter()
-                .filter_map(|s| s.pack.as_ref().map(|p| p.len()))
-                .sum();
-            c.slots
-                .iter()
-                .map(|slot| {
-                    let pack = slot.pack.as_ref()?;
-                    let len = pack.len();
-                    if len == 0 || total_bytes == 0 {
-                        return None;
-                    }
-                    let share = ((u128::from(len) * shared_window_budget as u128)
-                        / u128::from(total_bytes)) as usize;
-                    let budget = share
-                        .max(min_pack_budget)
-                        .min(len as usize + pack::SCATTERED_WINDOW_SIZE)
-                        .min(shared_window_budget);
-                    Some(Arc::new(pack::SharedPackWindows::new(budget)))
+                .map(|s| s.pack.as_ref().map_or(0, |p| p.len()))
+                .collect();
+            let budgets = allocate_shared_window_budgets(&pack_lens, shared_window_budget);
+            budgets
+                .into_iter()
+                .map(|budget| {
+                    (budget >= pack::SCATTERED_WINDOW_SIZE)
+                        .then(|| Arc::new(pack::SharedPackWindows::new(budget)))
                 })
                 .collect()
         } else {
@@ -2328,7 +2318,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             let Some(catalog) = catalog else {
                 return Ok(None);
             };
-            let Some((slot, entry)) = catalog.lookup(oid)? else {
+            // Probe slots in fixed canonical `0..slots.len()` order without MIDX or
+            // `probe_order` rotation so duplicate media/large blobs across packs pick the
+            // exact same physical bytes regardless of `pack.threads` or work stealing.
+            let Some((slot, entry)) = catalog.lookup_canonical(oid)? else {
                 return Ok(None);
             };
             let verified = catalog.verified;
@@ -2361,16 +2354,19 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
 
     /// Classify packed object kinds and record physical pack offsets in a single
     /// linear physical-offset pass per pack via 1 MiB sequential sliding windows
-    /// (zero per-object `pread64`, zero zlib inflation). Any unresolved entry
-    /// (loose objects, cross-pack `REF_DELTA`, alternates) stays `None` for the
+    /// (zero per-object `pread64`, zero zlib inflation). Skips packs where
+    /// `remaining` has too few matching entries (including untouched packs during
+    /// incremental/loose repacks) so callers pay `O(|remaining|)` instead of
+    /// scanning every packfile on disk. Any unresolved entry stays `None` for the
     /// caller's fallback `read_header`.
     pub(crate) fn classify_packed_kinds(
         &mut self,
+        remaining: &[Oid],
         mut lookup_idx: impl FnMut(Oid) -> Option<u32>,
         kinds: &mut [Option<ObjectKind>],
         pack_offsets: &mut [u64],
     ) -> Result<(), Error> {
-        if !self.db.borrow().replacements.is_empty() {
+        if !self.db.borrow().replacements.is_empty() || remaining.is_empty() {
             return Ok(());
         }
         self.with_catalog(|_, catalog| {
@@ -2378,14 +2374,53 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 return Ok(());
             };
             let bulk = catalog.bulk_transfer;
+            let mut unresolved = kinds.iter().filter(|k| k.is_none()).count();
             for slot in 0..catalog.slots.len() {
+                if unresolved == 0 {
+                    break;
+                }
                 let Some(index) = catalog.slots[slot].index.clone() else {
                     continue;
                 };
+                let pack_objs = index.object_count();
+                if pack_objs == 0 || unresolved.saturating_mul(16) < pack_objs {
+                    continue;
+                }
+                // Probe the in-memory `.idx` before touching `.pack` disk bytes so
+                // untouched packs (e.g. loose-only or geometric repacks) incur zero
+                // `.pack` opens, reads, or `offset_kind` allocations.
+                if remaining.len() <= 4096 {
+                    let mut hits = 0usize;
+                    for (i, &oid) in remaining.iter().enumerate() {
+                        if kinds[i].is_none() && index.find(oid)?.is_some() {
+                            hits += 1;
+                        }
+                    }
+                    if hits == 0 || hits.saturating_mul(16) < pack_objs {
+                        continue;
+                    }
+                } else {
+                    let stride = (remaining.len() / 64).max(1);
+                    let mut sample_hits = 0usize;
+                    let mut k = 0usize;
+                    while k < 64 {
+                        let i = k * stride;
+                        if i >= remaining.len() {
+                            break;
+                        }
+                        if kinds[i].is_none() && index.find(remaining[i])?.is_some() {
+                            sample_hits += 1;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if sample_hits == 0 {
+                        continue;
+                    }
+                }
                 let pack = catalog.open_pack(slot)?;
                 pack.sequential_reads();
-                let mut offset_kind: Vec<(u64, ObjectKind)> =
-                    Vec::with_capacity(index.object_count());
+                let mut offset_kind: Vec<(u64, ObjectKind)> = Vec::with_capacity(pack_objs);
                 let slot_tag = (slot as u64) << 48;
                 for entry in index.entries_in_pack_order() {
                     let entry = entry?;
@@ -2406,6 +2441,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                             kinds[idx as usize] = Some(k);
                             pack_offsets[idx as usize] =
                                 slot_tag | (entry.offset & 0xFFFF_FFFF_FFFF);
+                            unresolved = unresolved.saturating_sub(1);
                         }
                     }
                 }
@@ -4304,6 +4340,38 @@ impl Catalog {
         })
     }
 
+    /// Deterministic slot-ordered pack lookup (`0..slots.len()`) without MIDX
+    /// shortcuts or adaptive `probe_order` rotation.
+    fn lookup_canonical(&mut self, oid: Oid) -> Result<Option<(usize, Entry)>, CatalogError> {
+        let use_bloom = self.slots.len() >= 2;
+        for slot in 0..self.slots.len() {
+            #[cfg(test)]
+            {
+                self.probes += 1;
+            }
+            if use_bloom
+                && let PackBloom::Filter(bloom) = &self.slots[slot].bloom
+                && !bloom.may_contain(oid)
+            {
+                bump_pack_bloom_skip();
+                continue;
+            }
+            let found = if let Some(point) = &mut self.slots[slot].point {
+                bump_pack_idx_search();
+                point.find(oid)?
+            } else if let Some(index) = self.index(slot)? {
+                bump_pack_idx_search();
+                index.find(oid)?
+            } else {
+                None
+            };
+            if let Some(entry) = found {
+                return Ok(Some((slot, entry)));
+            }
+        }
+        Ok(None)
+    }
+
     fn lookup(&mut self, oid: Oid) -> Result<Option<(usize, Entry)>, CatalogError> {
         let mut base = 0;
         for midx in &self.midx {
@@ -4502,6 +4570,87 @@ fn pack_name(index: &[u8]) -> Result<Vec<u8>, Error> {
         .strip_suffix(b".idx")
         .ok_or(Error::Malformed("pack index name"))?;
     Ok([base, b".pack"].concat())
+}
+
+/// Distribute `total_budget` across `pack_lens` so the sum across all packs
+/// never exceeds `total_budget`, quantized to `SCATTERED_WINDOW_SIZE` windows.
+fn allocate_shared_window_budgets(pack_lens: &[u64], total_budget: usize) -> Vec<usize> {
+    let win = pack::SCATTERED_WINDOW_SIZE;
+    let mut out = vec![0usize; pack_lens.len()];
+    if total_budget < win || pack_lens.is_empty() {
+        return out;
+    }
+    let caps: Vec<usize> = pack_lens
+        .iter()
+        .map(|&len| {
+            if len == 0 {
+                0
+            } else {
+                let raw = usize::try_from(len)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(win);
+                (raw / win).saturating_mul(win).max(win)
+            }
+        })
+        .collect();
+    let non_empty = caps.iter().filter(|&&c| c > 0).count();
+    if non_empty == 0 {
+        return out;
+    }
+
+    // Step 1: bounded per-pack floor whose sum across all packs is <= total_budget.
+    let floor = ((8 * 1024 * 1024).min(total_budget / non_empty) / win) * win;
+    let mut used = 0usize;
+    if floor > 0 {
+        for (alloc, &cap) in out.iter_mut().zip(&caps) {
+            if cap > 0 {
+                let grant = cap.min(floor);
+                *alloc = grant;
+                used = used.saturating_add(grant);
+            }
+        }
+    }
+
+    // Step 2: distribute remaining budget proportionally to unsatisfied pack demand.
+    let mut remaining_budget = total_budget.saturating_sub(used);
+    let rem_demand: u128 = out
+        .iter()
+        .zip(&caps)
+        .map(|(&alloc, &cap)| cap.saturating_sub(alloc) as u128)
+        .sum();
+    if remaining_budget >= win && rem_demand > 0 {
+        let pool = remaining_budget;
+        for (alloc, &cap) in out.iter_mut().zip(&caps) {
+            let need = cap.saturating_sub(*alloc);
+            if need == 0 || remaining_budget < win {
+                continue;
+            }
+            let raw_share = ((need as u128 * pool as u128) / rem_demand) as usize;
+            let share = (raw_share / win) * win;
+            let extra = share.min(need).min((remaining_budget / win) * win);
+            *alloc = alloc.saturating_add(extra);
+            remaining_budget = remaining_budget.saturating_sub(extra);
+        }
+    }
+
+    // Step 3: assign any remaining whole windows (e.g. when pack count exceeds total
+    // windows under small memory limits) deterministically to the largest packs.
+    if remaining_budget >= win {
+        let mut order: Vec<usize> = (0..pack_lens.len()).filter(|&i| out[i] < caps[i]).collect();
+        order.sort_unstable_by(|&a, &b| pack_lens[b].cmp(&pack_lens[a]).then_with(|| a.cmp(&b)));
+        for i in order {
+            if remaining_budget < win {
+                break;
+            }
+            let need = caps[i].saturating_sub(out[i]);
+            if need >= win {
+                out[i] = out[i].saturating_add(win);
+                remaining_budget = remaining_budget.saturating_sub(win);
+            }
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -5845,6 +5994,160 @@ mod tests {
                 "unexpectedly high Bloom FP count: {false_positives}/2000"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_window_budget_allocation_never_overshoots_multi_pack_total() {
+        // 1. Single large pack uses the full 128 MiB budget.
+        let single = allocate_shared_window_budgets(&[512 * 1024 * 1024], 128 * 1024 * 1024);
+        assert_eq!(single, vec![128 * 1024 * 1024]);
+
+        // 2. 40 packs of 50 MiB under 128 MiB budget must stay <= 128 MiB (never 320 MiB).
+        let forty = vec![50 * 1024 * 1024u64; 40];
+        let alloc40 = allocate_shared_window_budgets(&forty, 128 * 1024 * 1024);
+        let sum40: usize = alloc40.iter().sum();
+        assert!(sum40 <= 128 * 1024 * 1024, "sum40={sum40}");
+        assert!(sum40 >= 120 * 1024 * 1024, "underutilized sum40={sum40}");
+
+        // 3. 96 packs under a tight 4 MiB budget (64 windows < 96 packs) must stay <= 4 MiB,
+        //    use all 64 windows, and favor the largest packs.
+        let ninety_six: Vec<u64> = (1..=96u64).map(|i| i * 1024 * 1024).collect();
+        let alloc96 = allocate_shared_window_budgets(&ninety_six, 4 * 1024 * 1024);
+        let sum96: usize = alloc96.iter().sum();
+        assert_eq!(sum96, 4 * 1024 * 1024);
+        assert_eq!(
+            alloc96
+                .iter()
+                .map(|&b| b / pack::SCATTERED_WINDOW_SIZE)
+                .sum::<usize>(),
+            64
+        );
+        // Largest pack (index 95) got >= middle >= smallest (index 0).
+        assert!(alloc96[95] >= pack::SCATTERED_WINDOW_SIZE);
+        assert!(alloc96[95] >= alloc96[0]);
+        assert_eq!(alloc96[0], 0);
+
+        // Equal-sized 96 packs under 4 MiB assign 1 window each to 64 packs (exact 4 MiB).
+        let equal96 = vec![50 * 1024 * 1024u64; 96];
+        let alloc_eq = allocate_shared_window_budgets(&equal96, 4 * 1024 * 1024);
+        assert_eq!(alloc_eq.iter().sum::<usize>(), 4 * 1024 * 1024);
+        assert_eq!(
+            alloc_eq
+                .iter()
+                .filter(|&&b| b == pack::SCATTERED_WINDOW_SIZE)
+                .count(),
+            64
+        );
+
+        // 4. u64::MAX pack length never overflows or truncates to 0.
+        let huge = allocate_shared_window_budgets(&[u64::MAX, 1024 * 1024], 16 * 1024 * 1024);
+        let sum_huge: usize = huge.iter().sum();
+        assert!(sum_huge <= 16 * 1024 * 1024);
+        assert!(huge[0] >= 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn classify_packed_kinds_skips_untouched_packs_and_classifies_full_pack()
+    -> Result<(), crate::Error> {
+        let dir = tempfile::tempdir()?;
+        let repo = crate::write::init(dir.path(), &crate::write::InitOptions::default())?;
+        let sig = crate::write::Signature {
+            name: b"Pack".to_vec(),
+            email: b"pack@example.invalid".to_vec(),
+            seconds: 1_700_000_000,
+            offset_minutes: 0,
+        };
+        let mut tip = None;
+        for step in 0..80usize {
+            let body = format!("packed blob payload number {step:04}\n").repeat(8);
+            let blob = repo.write_blob(body.as_bytes())?;
+            let tree = repo.mktree(
+                format!("100644 blob {blob}\tf{step:03}.txt\n").as_bytes(),
+                false,
+                false,
+            )?;
+            let req = crate::write::CommitRequest {
+                message: format!("p{step}\n").into_bytes(),
+                author: sig.clone(),
+                committer: sig.clone(),
+                allow_empty: false,
+            };
+            tip = Some(repo.commit_tree(tree, tip.as_slice(), &req)?);
+        }
+        let head = tip.ok_or_else(|| std::io::Error::other("missing head"))?;
+        repo.update_ref(&crate::write::RefUpdate {
+            name: b"refs/heads/main".to_vec(),
+            new: head,
+            expected: crate::write::RefExpectation::MustNotExist,
+            log: None,
+        })?;
+        repo.repack(crate::maintenance::RepackOptions {
+            all: true,
+            delete: true,
+            ..Default::default()
+        })?;
+
+        // Write 70 loose objects so `remaining.len() >= 64` enters `classify_packed_kinds`.
+        let mut loose_oids = Vec::new();
+        for step in 0..70usize {
+            let body = format!("loose-only object {step:04}\n");
+            loose_oids.push(repo.write_blob(body.as_bytes())?.oid());
+        }
+        loose_oids.sort_unstable();
+
+        let common = repo.common_anchor()?;
+        let db = ObjectDatabase::open(&common, HashKind::Sha1)?;
+        let mut read = ReadSession::new(&db);
+        let inv = read.pack_inventory(false)?;
+        let mut packed_oids: Vec<Oid> = inv.values().flat_map(|r| r.keys().copied()).collect();
+        packed_oids.sort_unstable();
+        assert!(packed_oids.len() >= 200);
+
+        // 1. Loose-only batch: in-RAM `.idx` probe finds 0 hits and never opens/reads `.pack`.
+        reset_odb_perf_counters();
+        let mut loose_kinds = vec![None; loose_oids.len()];
+        let mut loose_offs = vec![u64::MAX; loose_oids.len()];
+        read.classify_packed_kinds(
+            &loose_oids,
+            |oid| loose_oids.binary_search(&oid).ok().map(|i| i as u32),
+            &mut loose_kinds,
+            &mut loose_offs,
+        )?;
+        let perf_loose = odb_perf_counters();
+        assert_eq!(perf_loose.pack_window_fills, 0);
+        assert_eq!(perf_loose.pack_window_bytes, 0);
+        assert_eq!(perf_loose.pack_file_reads, 0);
+        assert!(loose_kinds.iter().all(Option::is_none));
+
+        // 2. Tiny subset of packed OIDs (`5 * 16 < 240`): skips sequential pack scan.
+        reset_odb_perf_counters();
+        let tiny = &packed_oids[..5];
+        let mut tiny_kinds = vec![None; tiny.len()];
+        let mut tiny_offs = vec![u64::MAX; tiny.len()];
+        read.classify_packed_kinds(
+            tiny,
+            |oid| tiny.binary_search(&oid).ok().map(|i| i as u32),
+            &mut tiny_kinds,
+            &mut tiny_offs,
+        )?;
+        let perf_tiny = odb_perf_counters();
+        assert_eq!(perf_tiny.pack_window_fills, 0);
+        assert_eq!(perf_tiny.pack_file_reads, 0);
+
+        // 3. Full packed batch: scans the pack sequentially and classifies every object.
+        reset_odb_perf_counters();
+        let mut all_kinds = vec![None; packed_oids.len()];
+        let mut all_offs = vec![u64::MAX; packed_oids.len()];
+        read.classify_packed_kinds(
+            &packed_oids,
+            |oid| packed_oids.binary_search(&oid).ok().map(|i| i as u32),
+            &mut all_kinds,
+            &mut all_offs,
+        )?;
+        let perf_full = odb_perf_counters();
+        assert!(perf_full.pack_window_fills >= 1);
+        assert!(all_kinds.iter().all(Option::is_some));
         Ok(())
     }
 }

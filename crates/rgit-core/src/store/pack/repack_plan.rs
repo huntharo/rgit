@@ -111,45 +111,116 @@ struct PlannerBudgets {
 
 impl PlannerBudgets {
     fn compute(cfg: PlannerConfig, pool_size: usize) -> Self {
+        let unlimited = cfg.memory_limit_bytes == usize::MAX;
         let budget = cfg.memory_limit_bytes.max(1024 * 1024);
 
-        let path_arena_max_bytes = (budget / 4).clamp(64 * 1024, 512 * 1024 * 1024);
+        // At the 2 GiB default: path_arena = 512 MiB, group_lru = 16 MiB,
+        // stage4 = 256 MiB / 250_000 roots, payload_spill = 64 MiB,
+        // shared_window = 128 MiB, delta_total = 192 MiB, main_walk = 64 MiB.
+        // Limits above 2 GiB scale cleanly; `repack.plannerMemoryLimit=0` (`usize::MAX`)
+        // removes the arena, Stage-4, and payload-spill caps while still honoring
+        // explicit `pack.windowMemory` when set.
+        let path_arena_max_bytes = if unlimited {
+            usize::MAX
+        } else {
+            (budget / 4).max(64 * 1024)
+        };
 
-        let mut group_lru_bytes = (budget / 64).clamp(256 * 1024, 16 * 1024 * 1024);
-        let mut stage4_budget_bytes = (budget / 8).clamp(256 * 1024, 256 * 1024 * 1024);
+        let mut group_lru_bytes = if unlimited {
+            256 * 1024 * 1024
+        } else if budget <= DEFAULT_PLANNER_MEMORY_LIMIT {
+            (budget / 64).clamp(256 * 1024, 16 * 1024 * 1024)
+        } else {
+            (budget / 128).clamp(16 * 1024 * 1024, 256 * 1024 * 1024)
+        };
+
+        let mut stage4_budget_bytes = if unlimited {
+            usize::MAX
+        } else {
+            (budget / 8).max(256 * 1024)
+        };
         if let Some(wm) = cfg.window_memory_bytes.filter(|&w| w > 0) {
             group_lru_bytes = group_lru_bytes.min(wm.max(64 * 1024));
             stage4_budget_bytes = stage4_budget_bytes.min(wm.max(64 * 1024));
         }
-        let max_stage4_roots_per_kind = (stage4_budget_bytes / 1024).min(250_000);
 
-        let payload_spill_threshold = cfg
-            .spill_threshold_override
-            .unwrap_or_else(|| (budget / 32).clamp(1024 * 1024, 64 * 1024 * 1024));
-
-        let shared_window_bytes = if budget < 32 * 1024 * 1024 {
-            (budget / 8).max(512 * 1024)
+        let max_stage4_roots_per_kind = if stage4_budget_bytes == usize::MAX {
+            usize::MAX
+        } else if budget <= DEFAULT_PLANNER_MEMORY_LIMIT {
+            (stage4_budget_bytes / 1024).min(250_000)
         } else {
-            (budget / 16).clamp(4 * 1024 * 1024, 128 * 1024 * 1024)
+            stage4_budget_bytes / 1024
         };
 
-        let delta_total = (budget / 8).clamp(2 * 1024 * 1024, 192 * 1024 * 1024);
+        let payload_spill_threshold = cfg.spill_threshold_override.unwrap_or_else(|| {
+            if unlimited {
+                usize::MAX
+            } else {
+                (budget / 32).max(1024 * 1024)
+            }
+        });
+
+        let shared_window_bytes = if unlimited {
+            1024 * 1024 * 1024
+        } else if budget < 32 * 1024 * 1024 {
+            (budget / 8).max(512 * 1024)
+        } else {
+            (budget / 16).clamp(4 * 1024 * 1024, 1024 * 1024 * 1024)
+        };
+
+        let delta_total = if unlimited {
+            1024 * 1024 * 1024
+        } else if budget <= DEFAULT_PLANNER_MEMORY_LIMIT {
+            (budget / 8).clamp(2 * 1024 * 1024, 192 * 1024 * 1024)
+        } else {
+            ((budget / 32).saturating_mul(3)).clamp(192 * 1024 * 1024, 1024 * 1024 * 1024)
+        };
+        let worker_delta_cap = if unlimited || budget > DEFAULT_PLANNER_MEMORY_LIMIT {
+            128 * 1024 * 1024
+        } else {
+            24 * 1024 * 1024
+        };
         let worker_delta_cache_bytes = if let Some(per_worker) = delta_total.checked_div(pool_size)
         {
-            let mut per = per_worker.clamp(1024 * 1024, 24 * 1024 * 1024);
+            let mut per = per_worker.clamp(1024 * 1024, worker_delta_cap);
             if let Some(wm) = cfg.window_memory_bytes.filter(|&w| w > 0) {
                 per = per.min(wm.max(256 * 1024));
             }
             per
         } else {
-            delta_total.min(64 * 1024 * 1024)
+            delta_total.min(if budget <= DEFAULT_PLANNER_MEMORY_LIMIT {
+                64 * 1024 * 1024
+            } else {
+                256 * 1024 * 1024
+            })
         };
 
-        let main_walk_delta_cache_bytes = (budget / 16).clamp(1024 * 1024, 64 * 1024 * 1024);
-        let stage4_lru_bytes = if let Some(per_worker) = (budget / 16).checked_div(pool_size) {
-            per_worker.clamp(1024 * 1024, 16 * 1024 * 1024)
+        let main_walk_delta_cache_bytes = if unlimited {
+            512 * 1024 * 1024
+        } else if budget <= DEFAULT_PLANNER_MEMORY_LIMIT {
+            (budget / 16).clamp(1024 * 1024, 64 * 1024 * 1024)
         } else {
+            (budget / 32).clamp(64 * 1024 * 1024, 512 * 1024 * 1024)
+        };
+
+        let stage4_lru_budget = if unlimited {
+            512 * 1024 * 1024
+        } else {
+            budget / 16
+        };
+        let stage4_lru_bytes = if let Some(per_worker) = stage4_lru_budget.checked_div(pool_size) {
+            let cap = if budget <= DEFAULT_PLANNER_MEMORY_LIMIT {
+                16 * 1024 * 1024
+            } else {
+                64 * 1024 * 1024
+            };
+            per_worker.clamp(1024 * 1024, cap)
+        } else if unlimited {
+            256 * 1024 * 1024
+        } else if budget <= DEFAULT_PLANNER_MEMORY_LIMIT {
             (budget / 16).clamp(1024 * 1024, 32 * 1024 * 1024)
+        } else {
+            (budget / 32).clamp(32 * 1024 * 1024, 256 * 1024 * 1024)
         };
 
         Self {
@@ -648,7 +719,7 @@ impl SharedStage3<'_> {
             roots.clear();
             return;
         }
-        if roots.len() <= cap {
+        if cap == usize::MAX || roots.len() <= cap {
             return;
         }
         roots.sort_unstable_by(|a, b| {
@@ -905,10 +976,18 @@ impl<'a> PlannedPack<'a> {
         // Build 256 KiB exact OID -> index lookup over sorted `remaining`.
         let oid_index = OidFanout::new(&remaining);
 
-        // Classify packed object kinds AND physical pack offsets in one linear pass.
+        // Classify packed object kinds AND physical pack offsets in one linear pass
+        // when the batch is large enough to amortize sequential pack scanning.
         let mut opt_kinds: Vec<Option<ObjectKind>> = vec![None; n];
         let mut pack_offsets: Vec<u64> = vec![u64::MAX; n];
-        read.classify_packed_kinds(|oid| oid_index.get(oid), &mut opt_kinds, &mut pack_offsets)?;
+        if n >= 64 {
+            read.classify_packed_kinds(
+                &remaining,
+                |oid| oid_index.get(oid),
+                &mut opt_kinds,
+                &mut pack_offsets,
+            )?;
+        }
         let mut kinds: Vec<ObjectKind> = Vec::with_capacity(n);
         for (i, k_opt) in opt_kinds.into_iter().enumerate() {
             let kind = match k_opt {
@@ -1902,8 +1981,10 @@ impl<'a> PlannedPack<'a> {
 
                 let cp_config = CrossPathConfig {
                     top_k: 4,
-                    memory_budget_bytes: Some(budgets.stage4_budget_bytes),
-                    max_indexed_roots: Some(budgets.max_stage4_roots_per_kind),
+                    memory_budget_bytes: (budgets.stage4_budget_bytes < usize::MAX)
+                        .then_some(budgets.stage4_budget_bytes),
+                    max_indexed_roots: (budgets.max_stage4_roots_per_kind < usize::MAX)
+                        .then_some(budgets.max_stage4_roots_per_kind),
                     max_total_hits: None,
                 };
                 let index = CrossPathIndex::build(&cp_roots, cp_config)
@@ -2848,10 +2929,10 @@ fn flush_batch(
             ObjectKind::Commit | ObjectKind::Tag => {}
         }
     }
-    if cap > 0 && guard.blob_roots.len() >= cap.saturating_mul(2) {
+    if cap > 0 && cap < usize::MAX && guard.blob_roots.len() >= cap.saturating_mul(2) {
         SharedStage3::compact_roots(&mut guard.blob_roots, cap, recency);
     }
-    if cap > 0 && guard.tree_roots.len() >= cap.saturating_mul(2) {
+    if cap > 0 && cap < usize::MAX && guard.tree_roots.len() >= cap.saturating_mul(2) {
         SharedStage3::compact_roots(&mut guard.tree_roots, cap, recency);
     }
     drop(guard);
@@ -4047,6 +4128,235 @@ mod tests {
                 "{hash_name}: plan.tmp leaked after PlannedPack::drop"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn planner_budgets_honor_above_default_and_unlimited() {
+        let low = PlannerBudgets::compute(
+            PlannerConfig {
+                memory_limit_bytes: 32 * 1024 * 1024,
+                ..PlannerConfig::default()
+            },
+            4,
+        );
+        let default = PlannerBudgets::compute(PlannerConfig::default(), 8);
+        assert_eq!(default.path_arena_max_bytes, 512 * 1024 * 1024);
+        assert_eq!(default.group_lru_bytes, 16 * 1024 * 1024);
+        assert_eq!(default.stage4_budget_bytes, 256 * 1024 * 1024);
+        assert_eq!(default.max_stage4_roots_per_kind, 250_000);
+        assert_eq!(default.payload_spill_threshold, 64 * 1024 * 1024);
+        assert_eq!(default.shared_window_bytes, 128 * 1024 * 1024);
+        assert_eq!(default.main_walk_delta_cache_bytes, 64 * 1024 * 1024);
+        assert!(low.stage4_budget_bytes < default.stage4_budget_bytes);
+
+        let large = PlannerBudgets::compute(
+            PlannerConfig {
+                memory_limit_bytes: 8 * 1024 * 1024 * 1024,
+                ..PlannerConfig::default()
+            },
+            8,
+        );
+        assert!(large.path_arena_max_bytes > default.path_arena_max_bytes);
+        assert!(large.group_lru_bytes > default.group_lru_bytes);
+        assert!(large.stage4_budget_bytes > default.stage4_budget_bytes);
+        assert!(large.max_stage4_roots_per_kind > default.max_stage4_roots_per_kind);
+        assert!(large.payload_spill_threshold > default.payload_spill_threshold);
+        assert!(large.shared_window_bytes > default.shared_window_bytes);
+        assert!(large.worker_delta_cache_bytes > default.worker_delta_cache_bytes);
+        assert!(large.main_walk_delta_cache_bytes > default.main_walk_delta_cache_bytes);
+
+        let unlimited = PlannerBudgets::compute(
+            PlannerConfig {
+                memory_limit_bytes: usize::MAX,
+                ..PlannerConfig::default()
+            },
+            8,
+        );
+        assert_eq!(unlimited.path_arena_max_bytes, usize::MAX);
+        assert_eq!(unlimited.stage4_budget_bytes, usize::MAX);
+        assert_eq!(unlimited.max_stage4_roots_per_kind, usize::MAX);
+        assert_eq!(unlimited.payload_spill_threshold, usize::MAX);
+        assert!(unlimited.shared_window_bytes > large.shared_window_bytes);
+
+        // Explicit `pack.windowMemory` still constrains Stage-4 & group LRU when unlimited.
+        let unlimited_with_wm = PlannerBudgets::compute(
+            PlannerConfig {
+                memory_limit_bytes: usize::MAX,
+                window_memory_bytes: Some(32 * 1024 * 1024),
+                ..PlannerConfig::default()
+            },
+            8,
+        );
+        assert_eq!(unlimited_with_wm.stage4_budget_bytes, 32 * 1024 * 1024);
+        assert_eq!(unlimited_with_wm.group_lru_bytes, 32 * 1024 * 1024);
+        assert!(unlimited_with_wm.max_stage4_roots_per_kind < usize::MAX);
+        assert_eq!(unlimited_with_wm.payload_spill_threshold, usize::MAX);
+    }
+
+    #[test]
+    fn emit_split_promotes_boundary_crossing_deltas_to_depth_zero() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let repo = crate::write::init(dir.path(), &crate::write::InitOptions::default())?;
+
+        // Build 12 revisions of one blob sharing a 64 KiB incompressible prefix plus
+        // a unique 12 KiB incompressible tail per revision so the planned delta chain
+        // is ~210 KiB compressed and MUST cross a 96 KiB split-pack boundary.
+        let mut rng = 0x243f_6a88_85a3_08d3u64;
+        let mut next_byte = || -> u8 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng & 0xFF) as u8
+        };
+        let mut shared_prefix = vec![0u8; 64 * 1024];
+        for b in &mut shared_prefix {
+            *b = next_byte();
+        }
+        let mut selected = BTreeSet::new();
+        let mut tip = None;
+        let sig = crate::write::Signature {
+            name: b"Split".to_vec(),
+            email: b"split@example.invalid".to_vec(),
+            seconds: 1_700_000_000,
+            offset_minutes: 0,
+        };
+        for rev in 0..12usize {
+            let mut body = shared_prefix.clone();
+            body.reserve(12 * 1024);
+            for _ in 0..(12 * 1024) {
+                body.push(next_byte());
+            }
+            let blob = repo.write_blob(&body)?;
+            selected.insert(blob.oid());
+            let row = format!("100644 blob {blob}\tdata.bin\n");
+            let tree = repo.mktree(row.as_bytes(), false, false)?;
+            selected.insert(tree.oid());
+            let req = crate::write::CommitRequest {
+                message: format!("rev {rev}\n").into_bytes(),
+                author: sig.clone(),
+                committer: sig.clone(),
+                allow_empty: false,
+            };
+            let commit = repo.commit_tree(tree, tip.as_slice(), &req)?;
+            selected.insert(commit.oid());
+            tip = Some(commit);
+        }
+        let head = tip.ok_or_else(|| std::io::Error::other("missing tip"))?;
+        repo.update_ref(&crate::write::RefUpdate {
+            name: b"refs/heads/main".to_vec(),
+            new: head,
+            expected: crate::write::RefExpectation::MustNotExist,
+            log: None,
+        })?;
+
+        let common = repo.common_anchor()?;
+        let db = ObjectDatabase::open(&common, HashKind::Sha1)?;
+        let mut read = ReadSession::new(&db);
+        let remaining: Vec<Oid> = selected.iter().copied().collect();
+        let staging_dir = tempfile::tempdir()?;
+        let staging = Anchor::open(staging_dir.path(), crate::fsx::Root::GitDir)?;
+
+        let mut planned = PlannedPack::build(
+            &mut read,
+            &staging,
+            HashKind::Sha1,
+            &selected,
+            remaining,
+            Some(head.oid()),
+            PlannerConfig::default(),
+        )?;
+
+        let planned_deltas = planned
+            .slots
+            .iter()
+            .filter(|s| s.parent_idx != NO_PARENT)
+            .count();
+        assert!(
+            planned_deltas >= 8,
+            "fixture must plan a multi-revision delta chain (got {planned_deltas})"
+        );
+
+        let mut oid_to_gi = std::collections::BTreeMap::new();
+        for (gi, &oid) in planned.remaining.iter().enumerate() {
+            oid_to_gi.insert(oid, gi);
+        }
+        let planned_parents: Vec<u32> = planned.slots.iter().map(|s| s.parent_idx).collect();
+
+        struct PackRec {
+            pack_seq: usize,
+            offset: u64,
+            type_code: u8,
+        }
+        let mut emitted: HashMap<usize, PackRec, OidBuildHasher> =
+            HashMap::with_hasher(OidBuildHasher);
+        let mut pack_count = 0usize;
+
+        planned.emit_split(
+            &mut read,
+            HashKind::Sha1,
+            96 * 1024,
+            || {
+                let seq = pack_count;
+                pack_count += 1;
+                Ok((seq, 12u64))
+            },
+            |state, oid, header, payload| {
+                let start = state.1;
+                let type_code = (header[0] >> 4) & 0x7;
+                let gi = oid_to_gi[&oid];
+                emitted.insert(
+                    gi,
+                    PackRec {
+                        pack_seq: state.0,
+                        offset: start,
+                        type_code,
+                    },
+                );
+                state.1 = start + (header.len() + payload.len()) as u64;
+                Ok(start)
+            },
+            |_| Ok(()),
+        )?;
+
+        assert!(
+            pack_count >= 3,
+            "expected >=3 split packs, got {pack_count}"
+        );
+        assert_eq!(emitted.len(), planned_parents.len());
+
+        let mut in_pack_deltas = 0usize;
+        let mut promoted_boundary_deltas = 0usize;
+        for (gi, &parent) in planned_parents.iter().enumerate() {
+            if parent == NO_PARENT {
+                continue;
+            }
+            let child_rec = &emitted[&gi];
+            let base_rec = &emitted[&(parent as usize)];
+            if child_rec.pack_seq == base_rec.pack_seq {
+                assert_eq!(
+                    child_rec.type_code, 6,
+                    "same-pack planned delta should emit OBJ_OFS_DELTA"
+                );
+                assert!(child_rec.offset > base_rec.offset);
+                in_pack_deltas += 1;
+            } else {
+                assert_ne!(
+                    child_rec.type_code, 6,
+                    "cross-pack planned delta MUST be promoted from OBJ_OFS_DELTA to full base"
+                );
+                assert_ne!(child_rec.type_code, 7);
+                promoted_boundary_deltas += 1;
+            }
+        }
+        assert!(
+            in_pack_deltas >= 1,
+            "expected >=1 in-pack OFS_DELTA inside split packs"
+        );
+        assert!(
+            promoted_boundary_deltas >= 1,
+            "expected >=1 boundary-crossing delta promoted to depth-0 full base"
+        );
         Ok(())
     }
 }

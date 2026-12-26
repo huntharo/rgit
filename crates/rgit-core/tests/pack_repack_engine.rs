@@ -373,26 +373,31 @@ fn repack_split_max_pack_size_self_contained_sha1_and_sha256() -> Result {
         git(root, &["config", "gc.auto", "0"])?;
         git(root, &["config", "maintenance.auto", "false"])?;
 
-        // 16 incompressible 160 KiB blobs (~2.56 MiB compressed) plus 20 delta-chained text versions.
-        for i in 0..16usize {
-            let mut data = vec![0u8; 160 * 1024];
-            for b in &mut data {
-                *b = next_byte();
+        // Build 10 revisions of `large_chain.bin` sharing a 600 KiB incompressible prefix
+        // plus unique 180 KiB incompressible tails so the single planned delta chain
+        // (~2.4 MiB compressed) MUST cross the 1 MiB split-pack boundary, forcing both
+        // in-pack OFS_DELTA emission and cross-pack depth-0 base promotion.
+        let mut shared_prefix = vec![0u8; 600 * 1024];
+        for b in &mut shared_prefix {
+            *b = next_byte();
+        }
+        let mut chain_blob_oids = BTreeSet::new();
+        for rev in 0..10usize {
+            let mut body = shared_prefix.clone();
+            body.reserve(180 * 1024);
+            for _ in 0..(180 * 1024) {
+                body.push(next_byte());
             }
-            fs::write(root.join(format!("blob_{i:02}.bin")), &data)?;
+            fs::write(root.join("large_chain.bin"), &body)?;
+            git(root, &["add", "large_chain.bin"])?;
+            git(root, &["commit", "-qm", &format!("chain rev {rev}")])?;
+            let blob_oid =
+                String::from_utf8(git(root, &["rev-parse", "HEAD:large_chain.bin"])?.stdout)?
+                    .trim()
+                    .to_owned();
+            chain_blob_oids.insert(blob_oid);
         }
-        let base_text: String = (0..600)
-            .map(|l| format!("split-chain-shared-line-{l:04}-payload\n"))
-            .collect();
-        fs::write(root.join("chain.txt"), format!("{base_text}v0\n"))?;
-        git(root, &["add", "."])?;
-        git(root, &["commit", "-qm", "initial"])?;
-
-        for rev in 1..20usize {
-            fs::write(root.join("chain.txt"), format!("{base_text}v{rev}\n"))?;
-            git(root, &["add", "chain.txt"])?;
-            git(root, &["commit", "-qm", &format!("rev {rev}")])?;
-        }
+        assert_eq!(chain_blob_oids.len(), 10);
 
         let before_oids = all_oids(root)?;
         for no_reuse_delta in [true, false] {
@@ -408,18 +413,49 @@ fn repack_split_max_pack_size_self_contained_sha1_and_sha256() -> Result {
             let packs = pack_files_with_ext(root, "pack")?;
             let idxs = pack_files_with_ext(root, "idx")?;
             assert!(
-                packs.len() >= 2,
-                "{hash} (f={no_reuse_delta}): expected >=2 split packs, got {}",
+                packs.len() >= 3,
+                "{hash} (f={no_reuse_delta}): expected >=3 split packs, got {}",
                 packs.len()
             );
             assert_eq!(packs.len(), idxs.len());
-            for idx in &idxs {
+            let mut chain_packs_seen = BTreeSet::new();
+            let mut chain_base_packs = BTreeSet::new();
+            let mut chain_in_pack_deltas = 0usize;
+            let mut found_chain_oids = BTreeSet::new();
+            for (pack_i, idx) in idxs.iter().enumerate() {
                 let depths = verify_pack_depths(root, idx)?;
                 assert!(
                     depths.values().all(|&(_, d)| d <= 40),
                     "{hash}: split pack exceeded max depth 40"
                 );
+                for (oid, &(_, d)) in &depths {
+                    if chain_blob_oids.contains(oid) {
+                        found_chain_oids.insert(oid.clone());
+                        chain_packs_seen.insert(pack_i);
+                        if d == 0 {
+                            chain_base_packs.insert(pack_i);
+                        } else {
+                            chain_in_pack_deltas += 1;
+                        }
+                    }
+                }
             }
+            assert_eq!(
+                found_chain_oids, chain_blob_oids,
+                "{hash} (f={no_reuse_delta}): missing chain blob OIDs across split packs"
+            );
+            assert!(
+                chain_packs_seen.len() >= 2,
+                "{hash} (f={no_reuse_delta}): large_chain.bin did not span >=2 split packs ({chain_packs_seen:?})"
+            );
+            assert!(
+                chain_in_pack_deltas >= 1,
+                "{hash} (f={no_reuse_delta}): expected >=1 in-pack delta in large_chain.bin split packs"
+            );
+            assert!(
+                chain_base_packs.len() >= 2,
+                "{hash} (f={no_reuse_delta}): expected >=2 split packs with depth-0 promoted bases for large_chain.bin ({chain_base_packs:?})"
+            );
             fsck(root)?;
             assert_eq!(all_oids(root)?, before_oids);
             for name in list_pack_dir_names(root)? {
@@ -812,6 +848,112 @@ fn repack_preserves_keep_packs_default_reuse_gc_aggressive_and_bad_config() -> R
         );
         assert_eq!(list_pack_dir_names(root)?, before_names);
         git(root, &["config", "--unset", key])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn repack_multipack_duplicate_media_blob_deterministic_across_threads() -> Result {
+    for hash in HASHES {
+        let base_dir = tempfile::tempdir()?;
+        let root = base_dir.path();
+        git(root, &["init", "-q", "-b", "main", "--object-format", hash])?;
+        git(root, &["config", "gc.auto", "0"])?;
+        git(root, &["config", "maintenance.auto", "false"])?;
+
+        // Write compressible payloads with `.png` media extensions so zlib level 1 vs level 9
+        // produces distinct physical raw zlib streams in different packs.
+        for i in 0..8usize {
+            let body: String = (0..250)
+                .map(|line| format!("media-{i:02}-row-{line:03}-compressible-pattern-abc123\n"))
+                .collect();
+            fs::write(root.join(format!("asset_{i:02}.png")), body)?;
+        }
+        for i in 0..16usize {
+            fs::write(
+                root.join(format!("doc_{i:02}.txt")),
+                format!("document {i} initial content\n").repeat(64),
+            )?;
+        }
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "pack1"])?;
+        git(
+            root,
+            &["-c", "pack.compression=1", "repack", "-a", "-d", "-q"],
+        )?;
+
+        // Build a second pack containing duplicate copies of the exact same objects at zlib level 9.
+        let oids_raw = git(root, &["rev-list", "--objects", "--all"])?;
+        let pack_prefix = root.join(".git/objects/pack/pack");
+        let mut child = git_command(root)
+            .args(["-c", "pack.compression=9", "pack-objects", "-q"])
+            .arg(&pack_prefix)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .as_mut()
+            .ok_or("missing stdin")?
+            .write_all(&oids_raw.stdout)?;
+        let out = child.wait_with_output()?;
+        assert!(
+            out.status.success(),
+            "{hash}: git pack-objects failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Add a third pack with extra objects so work-stealing workers probe packs in
+        // different orders, and write a MIDX (used by main session, dropped on workers).
+        for rev in 0..12usize {
+            fs::write(
+                root.join(format!("extra_{rev:02}.txt")),
+                format!("extra pack3 revision {rev}\n").repeat(48),
+            )?;
+            git(root, &["add", "."])?;
+            git(root, &["commit", "-qm", &format!("pack3 rev {rev}")])?;
+        }
+        git(root, &["repack", "-d", "-q"])?;
+        git(root, &["multi-pack-index", "write"])?;
+        assert!(
+            pack_files_with_ext(root, "pack")?.len() >= 3,
+            "{hash}: expected >=3 packs"
+        );
+
+        let mut outputs: Vec<(Vec<String>, Vec<Vec<u8>>)> = Vec::new();
+        for threads in ["1", "4", "4"] {
+            let copy = tempfile::tempdir()?;
+            copy_dir_recursive(root, copy.path())?;
+            git(copy.path(), &["config", "pack.threads", threads])?;
+            Repository::discover(copy.path())?.repack(RepackOptions {
+                all: true,
+                delete: true,
+                no_reuse_delta: true,
+                write_rev_index: Some(true),
+                ..Default::default()
+            })?;
+            fsck(copy.path())?;
+            let names = list_pack_dir_names(copy.path())?;
+            let mut blobs = Vec::new();
+            for name in &names {
+                blobs.push(fs::read(copy.path().join(".git/objects/pack").join(name))?);
+            }
+            outputs.push((names, blobs));
+        }
+
+        assert_eq!(
+            outputs[0].0, outputs[1].0,
+            "{hash}: pack file names differ between threads=1 and threads=4"
+        );
+        assert_eq!(
+            outputs[0].1, outputs[1].1,
+            "{hash}: pack bytes differ between threads=1 and threads=4 on multi-pack duplicate media repo"
+        );
+        assert_eq!(
+            outputs[0].1, outputs[2].1,
+            "{hash}: pack bytes differ across repeated threads=4 runs"
+        );
     }
     Ok(())
 }

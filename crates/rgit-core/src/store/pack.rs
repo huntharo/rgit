@@ -996,14 +996,22 @@ pub(super) struct SharedPackWindows {
 impl SharedPackWindows {
     pub(super) fn new(budget_bytes: usize) -> Self {
         let total_windows = budget_bytes / SCATTERED_WINDOW_SIZE;
-        let per_shard = if total_windows == 0 {
-            0
-        } else {
-            total_windows.div_ceil(SHARED_POOL_SHARDS)
-        };
+        let base = total_windows / SHARED_POOL_SHARDS;
+        let rem = total_windows % SHARED_POOL_SHARDS;
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(SharedWindowShard::new(per_shard))),
+            shards: std::array::from_fn(|i| {
+                let cap = base + usize::from(i < rem);
+                Mutex::new(SharedWindowShard::new(cap))
+            }),
         }
+    }
+
+    #[cfg(test)]
+    fn total_capacity_windows(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().map_or(0, |g| g.max_slots))
+            .sum()
     }
 
     #[inline]
@@ -3133,4 +3141,32 @@ fn scaling_crowded_pack_fanout() -> Result<(), Error> {
         crate::tenfold_budget(["MIDX", "idx"][i], small[i], large[i], 18);
     }
     Ok(())
+}
+
+#[test]
+fn shared_pack_windows_never_overshoots_budget() {
+    for budget in [
+        0,
+        SCATTERED_WINDOW_SIZE / 2,
+        SCATTERED_WINDOW_SIZE,
+        512 * 1024,
+        2 * 1024 * 1024,
+        128 * 1024 * 1024,
+    ] {
+        let pool = SharedPackWindows::new(budget);
+        let expected = budget / SCATTERED_WINDOW_SIZE;
+        assert_eq!(pool.total_capacity_windows(), expected, "budget={budget}");
+        assert!(
+            pool.total_capacity_windows() * SCATTERED_WINDOW_SIZE <= budget,
+            "pool exceeded budget {budget}"
+        );
+        // Inserting across all 32 shard offsets must never panic even when some shards have 0 cap.
+        for s in 0..SHARED_POOL_SHARDS {
+            let off = (s as u64) * (SCATTERED_WINDOW_SIZE as u64);
+            pool.insert(off, Arc::new(vec![s as u8; 16]));
+            if expected > 0 && s < expected {
+                assert!(pool.get(off).is_some(), "expected hit on shard {s}");
+            }
+        }
+    }
 }
