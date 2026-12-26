@@ -91,7 +91,7 @@ pub(super) fn gc(
     let _ = resolve_planner_config(repo)?;
     let shallow = storage.graph_policy()?;
     let mut packed = Reachable::default();
-    let mut edges_left = 65_536;
+    let mut edges_left = super::MAX_EDGES;
     let mut observe = |id, object: &Object| packed.remember(id, object, &mut edges_left);
     let auto_input = if options.auto {
         let loose_limit = integer(repo.config_value("gc.auto"), 6700)?;
@@ -151,6 +151,9 @@ pub(super) fn gc(
     // Use only objects still present in the final inventory.
     packed.links.retain(|id, _| input.is_packed(id));
     packed.commits.retain(|id, _| packed.links.contains_key(id));
+    packed
+        .verified_blobs
+        .retain(|id| input.is_packed(&id.oid()));
     // Check the original roots before expiring anything, including linked
     // worktrees and entries that may need to be opened from a sparse index.
     let reachable = storage.closure(

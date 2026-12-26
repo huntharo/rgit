@@ -106,6 +106,22 @@ Running `rgit -c pack.threads=1 repack -a -d -f` (`61.64s`, `529 MiB` peak RSS) 
 | `t3code` `git diff HEAD~100..HEAD` | `0.331s` | `0.394s` | **`0.299s`** | **`-24.1%`** (`-9.7%` vs orig) |
 | `t3code` `git archive HEAD` | `1.509s` | `1.682s` | **`1.418s`** | **`-15.7%`** (`-6.0%` vs orig) |
 
+### D. Layer 3 Default-On Auto-Bloat Promotion & Run #2 Idempotency (`rgit -c gc.worktreePruneExpire=never gc --no-detach`, No `-f` / `--aggressive`)
+
+Verified on a clean Linux Boat `8 vCPU / 16 GiB RAM` VM against stock Linux C Git `2.43.0` (`verify-pack -s`, `multi-pack-index verify`, `rev-list --test-bitmap HEAD`, `fsck --strict --full --no-dangling`):
+
+| Benchmark & Command | Before Pack | After Pack | Promoted? | Wall Time | Peak RSS | Verification & Notes |
+| --- | ---: | ---: | :---: | ---: | ---: | --- |
+| **`t3code` Run #1** (`gc --no-detach`, default `auto`, `1,081,314` objs) | `2,496.22 MiB` | **`681.83 MiB` (`-72.69%`)** | **Yes** | **`99.25s`** (`1:39.25`) | `2.83 GiB` | `max_depth = 40`, MIDX + bitmap (`449,522/449,522`) + `fsck --strict` PASS; warm `git log -p -n 200`: `1.05s -> 0.95s` (`-9.5%`) |
+| **`t3code` Run #2** (immediate repeat `gc --no-detach`, default `auto`) | `681.83 MiB` | **`681.83 MiB` (identical)** | **No** | **`27.57s`** (`repack -a -d`: **`6.67s`**) | `1.96 GiB` (`767 MiB`) | Strictly idempotent; `pack-e2ba8d10...` retained untouched via `rgit-repack-planned` |
+| **`t3code` Run #3** (stateless `gc --no-detach` after deleting `rgit-repack-planned`) | `681.83 MiB` | **`681.83 MiB` (identical)** | **No** | **`37.56s`** | `1.91 GiB` | Stateless header scan across all `1.08M` objects confirmed clean (~1.8s scan delta vs stamped Run #2) |
+| **`t3code` `legacy`** (`-c rgit.repackPlanner=legacy gc --no-detach`) | `2,496.22 MiB` | `2,496.22 MiB` (unchanged) | **No** | `68.39s` | `2.05 GiB` | Escape hatch preserves bloated pack without promotion |
+| **`openssl` original Run #1 / Run #2** (`gc --no-detach`, default `auto`, `596,627` objs) | `381.16 MiB` | `381.16 MiB` (unchanged) | **No** | `17.14s` / `22.48s` | `1.32 GiB` | Clean GitHub clone pack does not false-trigger (`legacy`: `23.46s`) |
+| **`openssl` `hierarchical` -> `auto` Run #2** | `381.16 MiB` | **`141.93 MiB` (`-62.76%`)** -> identical | **Yes -> No** | `44.04s` -> **`17.35s`** | `1.87 GiB` -> `1.18 GiB` | Exact byte-identical pack (`148,828,022` B, `max_depth = 40`) without `-f`; Run #2 strictly idempotent |
+| **Already-healthy C Git `-f` `openssl`** (`repack -a -d`, `auto` vs `legacy`) | `183.64 MiB` | `183.64 MiB` (unchanged) | **No** | **`2.91–3.13s`** (`legacy`: `3.06s`) | `409 MiB` | Sub-second (`< 0.1s`) bloat pre-check overhead on `596,627` objects |
+
+Note: During Boat verification on `t3code` (`1.08M` objects), `gc`'s `Reachable::remember` cache was also widened from `16,384` objects / `65,536` edges (with a dedicated `verified_blobs` set for already-verified packed blobs) to `MAX_OBJECTS` / `MAX_EDGES` so `storage.closure` reuses the parallel verification pass rather than re-inflating verified blobs single-threaded, cutting `t3code` Run #1 from `246s` to `99.25s` and Run #2 from `> 200s` to `27.57s`.
+
 ## Consequences & Trade-Offs
 
 - **Zero new dependencies**: `Cargo.lock` remains at 119 packages (`0` external crates in `rgit-kernel`, `0` `gix-*`, `0` new `unsafe` in pack modules).
