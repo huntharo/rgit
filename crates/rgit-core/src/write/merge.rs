@@ -2842,13 +2842,11 @@ impl<'a> History<'a> {
         known_trees.extend(other.tree_ids());
         let mut paths = changed_paths(ours, &plan.worktree);
         let planned_trees = if state.kind == HistoryKind::Merge && !state.fast_forward {
-            let (mut trees, mut reused) =
-                current.plan_result(self.local.hash(), &plan.worktree, &paths)?;
+            let mut trees = current.plan_result(self.local.hash(), &plan.worktree, &paths)?;
             // Either parent can supply the result, including a whole root
             // for --no-ff. Both walks already synced their loose trees.
-            reused.extend(current.discard_existing(&mut trees));
+            current.discard_existing(&mut trees);
             other.discard_existing(&mut trees);
-            self.local.require_trees(&mut reader, &reused)?;
             Some(trees)
         } else {
             None

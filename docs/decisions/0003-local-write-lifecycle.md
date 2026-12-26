@@ -805,5 +805,6 @@ and refreshes the index while it looks for the merge base. All of that happens
 before the integration journal is published. Problems are reported in path
 order, as by one thread. An active failpoint keeps every step on one thread.
 
-A merge does not look up every directory of the current commit. Before it
-writes a tree or commit it requires each existing tree that the new tree names.
+A merge takes the directories of the current commit from the index if they hash
+to its tree. It still requires each of those trees to exist before it changes
+anything, because the result and the index can name any of them.

@@ -59,6 +59,7 @@ struct Paint {
 
 const BOTH: u8 = 3;
 const COVERED: u8 = 4;
+const POPPED: u8 = 8;
 
 /// Count `more` retained items against a caller's budget.
 fn charge(
@@ -84,19 +85,24 @@ impl Paint {
         )
     }
 
+    /// Color a row. Returns false for one that was already popped: then the
+    /// generations do not descend, as they do in every verified graph.
     fn mark(
         &mut self,
         graph: &WalkGraph,
         pos: u32,
         bits: u8,
         limits: GraphLimits,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let slab = pos as usize / 1024;
         if self.slabs.len() <= slab {
             self.slabs.resize_with(slab + 1, || None);
         }
         let flags =
             &mut self.slabs[slab].get_or_insert_with(|| Box::new([0; 1024]))[pos as usize % 1024];
+        if *flags & POPPED != 0 {
+            return Ok(false);
+        }
         if *flags == 0 {
             charge(&mut self.rows, 1, "commits", limits.max_commits)?;
             self.pending
@@ -107,12 +113,14 @@ impl Paint {
             self.live -= 1;
         }
         *flags |= bits;
-        Ok(())
+        Ok(true)
     }
 
     // Strictly descending generations ensure all child colors arrive before
-    // a row is popped. Covered rows must still propagate while any live row
-    // remains, or a redundant older common ancestor might escape.
+    // a row is popped. The graph is still being verified, so give up on one
+    // that breaks this instead of counting a row twice. Covered rows must
+    // still propagate while any live row remains, or a redundant older common
+    // ancestor might escape.
     fn bases(
         &mut self,
         graph: &WalkGraph,
@@ -121,17 +129,19 @@ impl Paint {
         mut validate: impl FnMut(u32, &[u32]) -> Result<bool, Error>,
     ) -> Result<Option<Vec<u32>>, Error> {
         for &(pos, bits) in seeds {
-            self.mark(graph, pos, bits, limits)?;
+            if !self.mark(graph, pos, bits, limits)? {
+                return Ok(None);
+            }
         }
         let mut bases = Vec::new();
         while self.live != 0 {
             let Some((_, _, pos)) = self.pending.pop() else {
                 return Ok(None);
             };
-            let Some(slab) = &self.slabs[pos as usize / 1024] else {
+            let Some(slab) = &mut self.slabs[pos as usize / 1024] else {
                 return Ok(None);
             };
-            let mut flags = slab[pos as usize % 1024];
+            let mut flags = std::mem::replace(&mut slab[pos as usize % 1024], POPPED);
             if flags & COVERED == 0 {
                 self.live -= 1;
                 if flags == BOTH {
@@ -148,7 +158,9 @@ impl Paint {
                 return Ok(None);
             }
             for &p in parents.iter() {
-                self.mark(graph, p, flags, limits)?;
+                if !self.mark(graph, p, flags, limits)? {
+                    return Ok(None);
+                }
             }
         }
         Ok(Some(bases))

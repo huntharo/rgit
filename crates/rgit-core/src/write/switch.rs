@@ -100,29 +100,19 @@ impl TreeSnapshot {
     }
 
     /// Drop planned trees this snapshot already has, and return their IDs.
-    pub(super) fn discard_existing(&self, plan: &mut super::commit::TreePlan) -> BTreeSet<Oid> {
+    pub(super) fn discard_existing(&self, plan: &mut super::commit::TreePlan) {
         let known: BTreeSet<_> = self.directories.values().copied().collect();
-        let mut reused = BTreeSet::new();
-        plan.objects.retain(|(id, _)| {
-            let new = !known.contains(&id.oid());
-            if !new {
-                reused.insert(id.oid());
-            }
-            new
-        });
-        reused
+        plan.objects.retain(|(id, _)| !known.contains(&id.oid()));
     }
 
     /// Collapse each untouched subtree to its authenticated tree entry.
     /// Invalidate every ancestor before sparse projection filters the delta.
-    /// Also returns the untouched subtrees the plan names.
     pub(super) fn plan_result(
         &self,
         hash: HashKind,
         result: &Tree,
         changed: &BTreeSet<Vec<u8>>,
-    ) -> Result<(super::commit::TreePlan, BTreeSet<Oid>), Error> {
-        let mut reused = BTreeSet::new();
+    ) -> Result<super::commit::TreePlan, Error> {
         let dirty: BTreeSet<_> = changed.iter().flat_map(|path| parents(path)).collect();
         let mut files = Vec::new();
         let mut skipped: Option<&[u8]> = None;
@@ -135,13 +125,12 @@ impl TreeSnapshot {
                 .find_map(|prefix| self.directories.get(prefix).map(|id| (prefix, *id)))
             {
                 files.push((prefix, 0o040000, id.into()));
-                reused.insert(id);
                 skipped = Some(prefix);
             } else {
                 files.push((path.as_slice(), leaf.mode, leaf.oid.into()));
             }
         }
-        Ok((crate::Repository::plan_trees(hash, &files)?, reused))
+        crate::Repository::plan_trees(hash, &files)
     }
 }
 
@@ -234,22 +223,17 @@ impl LocalRepository {
         id: Oid,
         staged: &Tree,
     ) -> Result<TreeSnapshot, Error> {
-        Ok(
-            match self.index_directories(reader, id, staged, None, true)? {
-                Ok(directories) => TreeSnapshot {
-                    leaves: staged.clone(),
-                    directories,
-                },
-                Err(walked) => walked,
+        Ok(match self.index_directories(reader, id, staged, None)? {
+            Ok(directories) => TreeSnapshot {
+                leaves: staged.clone(),
+                directories,
             },
-        )
+            Err(walked) => walked,
+        })
     }
 
-    /// [`Self::indexed_snapshot`] for a planner that names only a few of the
-    /// trees again. Looking up every directory of a large repository costs
-    /// more than such a merge, so pass those to [`Self::require_trees`]
-    /// before writing an object that refers to them. Hands `staged` back
-    /// unless it is exactly the snapshot.
+    /// [`Self::indexed_snapshot`] that takes over `staged` and can start from
+    /// its `trees`. Hands `staged` back unless it is exactly the snapshot.
     pub(super) fn integration_snapshot(
         &self,
         reader: &mut ReadSession<&ObjectDatabase>,
@@ -257,33 +241,16 @@ impl LocalRepository {
         staged: Tree,
         trees: Option<StagedTrees>,
     ) -> Result<(TreeSnapshot, Option<Tree>), Error> {
-        Ok(
-            match self.index_directories(reader, id, &staged, trees, false)? {
-                Ok(directories) => (
-                    TreeSnapshot {
-                        leaves: staged,
-                        directories,
-                    },
-                    None,
-                ),
-                Err(walked) => (walked, Some(staged)),
-            },
-        )
-    }
-
-    /// Refuse to build on a tree that this repository does not have.
-    pub(super) fn require_trees(
-        &self,
-        reader: &mut ReadSession<&ObjectDatabase>,
-        ids: &BTreeSet<Oid>,
-    ) -> Result<(), Error> {
-        let packed = packed_objects(reader, ids)?;
-        for &id in ids.difference(&packed) {
-            if reader.read(id).map_err(boxed)?.kind != ObjectKind::Tree {
-                return Err(WorkflowError::Malformed("tree type").into());
-            }
-        }
-        Ok(())
+        Ok(match self.index_directories(reader, id, &staged, trees)? {
+            Ok(directories) => (
+                TreeSnapshot {
+                    leaves: staged,
+                    directories,
+                },
+                None,
+            ),
+            Err(walked) => (walked, Some(staged)),
+        })
     }
 
     /// The trees that `staged` would be written as, unless it is too large or
@@ -325,7 +292,6 @@ impl LocalRepository {
         id: Oid,
         staged: &Tree,
         trees: Option<StagedTrees>,
-        require_all: bool,
     ) -> Result<Result<BTreeMap<Vec<u8>, Oid>, TreeSnapshot>, Error> {
         let root = self.checkout_root(reader, id)?;
         let trees = match trees {
@@ -347,11 +313,7 @@ impl LocalRepository {
             } else {
                 Some(loose_objects(&objects, &trees)?)
             };
-            let packed = if require_all {
-                packed_objects(reader, &trees)?
-            } else {
-                BTreeSet::new()
-            };
+            let packed = packed_objects(reader, &trees)?;
             for oid in trees {
                 if reader.replacement_oid(oid).map_err(boxed)? != oid {
                     return self.walk_checkout_tree(reader, root, false, None).map(Err);
@@ -365,7 +327,7 @@ impl LocalRepository {
                 };
                 // Each ID was hashed above as a tree, so an object with
                 // that name is one. Its delta chain needs no reading.
-                if absent && (!require_all || packed.contains(&oid)) {
+                if absent && packed.contains(&oid) {
                     continue;
                 }
                 let (object, loose) = reader.read_with_origin(oid).map_err(boxed)?;

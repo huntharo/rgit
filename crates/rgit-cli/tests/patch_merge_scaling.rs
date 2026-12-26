@@ -653,6 +653,144 @@ fn parallel_and_sequential_merges_agree() -> Result {
     Ok(())
 }
 
+fn word(data: &[u8], at: usize) -> Result<usize> {
+    Ok(u32::from_be_bytes(data[at..at + 4].try_into()?) as usize)
+}
+
+/// The position of a commit in a SHA-1 commit-graph and the offset of its
+/// row: tree, two parents, then the generation above two bits of the date.
+fn graph_row(root: &Path, graph: &[u8], revision: &str) -> Result<(usize, usize)> {
+    let chunk = |id: &[u8]| -> Result<usize> {
+        let at = (8..graph.len())
+            .step_by(12)
+            .find(|&at| &graph[at..at + 4] == id)
+            .ok_or("missing chunk")?;
+        word(graph, at + 8)
+    };
+    let (fanout, names, rows) = (chunk(b"OIDF")?, chunk(b"OIDL")?, chunk(b"CDAT")?);
+    let id = match revision.len() {
+        40 => revision.to_owned(),
+        _ => text(root, &["rev-parse", revision])?,
+    };
+    let position = (0..word(graph, fanout + 255 * 4)?)
+        .find(|i| hex(&graph[names + i * 20..][..20]) == id)
+        .ok_or("missing commit")?;
+    Ok((position, rows + position * 36))
+}
+
+/// Renew the checksum of an edited commit-graph.
+fn seal(graph: &mut [u8]) {
+    let end = graph.len() - 20;
+    let sum = crate::t_matrix_batch1::sha1(&graph[..end]);
+    graph[end..].copy_from_slice(&sum);
+}
+
+/// A walk over generations that do not descend can reach a commit again after
+/// it was done with it. Such a graph is left alone, whatever its checksum.
+#[test]
+fn merge_base_survives_generations_out_of_order() -> Result {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    git(root, &["init", "-qb", "left"])?;
+    git(root, &["config", "commitGraph.generationVersion", "1"])?;
+    // Both sides of the base (4) and both of its children (5, 6) are merges
+    // with its parents (2, 3). Long branches keep the graph in use.
+    let mut stream = Vec::new();
+    for i in 1..=306_usize {
+        let (branch, parents) = match i {
+            1 => ("left", vec![]),
+            2 | 3 => ("left", vec![1]),
+            4 => ("left", vec![2, 3]),
+            5 => ("left", vec![4, 2]),
+            6 => ("right", vec![4, 3]),
+            7 => ("left", vec![5]),
+            157 => ("right", vec![6]),
+            8..=156 => ("left", vec![i - 1]),
+            _ => ("right", vec![i - 1]),
+        };
+        write!(
+            stream,
+            "commit refs/heads/{branch}\nmark :{i}\ncommitter T <t@example.invalid> {} +0000\ndata 0\n",
+            1_700_000_000 + i
+        )?;
+        for (n, parent) in parents.iter().enumerate() {
+            let verb = if n == 0 { "from" } else { "merge" };
+            writeln!(stream, "{verb} :{parent}")?;
+        }
+        write!(stream, "M 100644 inline f\ndata 1\n{}\n", i % 10)?;
+    }
+    writeln!(stream, "reset refs/tags/base\nfrom :4\n")?;
+    let import = run("git", root, &["fast-import", "--quiet"], &stream)?;
+    assert!(import.status.success(), "{import:?}");
+    git(root, &["repack", "-adq"])?;
+    git(root, &["commit-graph", "write", "--reachable"])?;
+    let expected = git(root, &["rev-parse", "base"])?.stdout;
+    let path = root.join(".git/objects/info/commit-graph");
+    let mut graph = fs::read(&path)?;
+    let mut permissions = fs::metadata(&path)?.permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(&path, permissions)?;
+    for parent in ["base^1", "base^2"] {
+        let (_, row) = graph_row(root, &graph, parent)?;
+        graph[row + 28..row + 32].copy_from_slice(&(10_u32 << 2).to_be_bytes());
+    }
+    for sealed in [false, true] {
+        if sealed {
+            seal(&mut graph);
+        }
+        fs::write(&path, &graph)?;
+        let out = rgit_subprocess(root, &["merge-base", "left", "right"])?;
+        assert!(out.status.success(), "sealed {sealed}: {out:?}");
+        assert_eq!(out.stdout, expected, "sealed {sealed}");
+    }
+    Ok(())
+}
+
+/// A merge names directories that it never reads. It has to find each of
+/// them before it moves a branch to a commit that needs them.
+#[test]
+fn a_merge_refuses_a_missing_directory() -> Result {
+    let tree = |b: &str, top: &str| -> Files {
+        [
+            ("a/deep/x", "x\n"),
+            ("a/w", "w\n"),
+            ("b/y", b),
+            ("top", top),
+        ]
+        .map(|(name, data)| (name.to_owned(), file(data)))
+        .into()
+    };
+    let trees = [tree("1\n", "1\n"), tree("2\n", "1\n"), tree("1\n", "2\n")];
+    for (into, from, option) in [("b0", "b1", "--ff-only"), ("b1", "b2", "--no-edit")] {
+        for missing in [":a", ":a/deep", ":"] {
+            let temp = forks("sha1", &[&trees[0], &trees[1], &trees[2]])?;
+            let root = temp.path();
+            git(root, &["checkout", "-qf", into])?;
+            let id = text(root, &["rev-parse", &format!("HEAD{missing}")])?;
+            let object = root.join(".git/objects").join(&id[..2]).join(&id[2..]);
+            fs::rename(object, root.join(".git/moved-away"))?;
+            let head = text(root, &["rev-parse", "HEAD"])?;
+            let index = fs::read(root.join(".git/index"))?;
+            let out = rgit_subprocess(root, &["merge", option, from])?;
+            let context = format!("{option} without {missing}: {out:?}");
+            assert!(!out.status.success(), "{context}");
+            assert_eq!(text(root, &["rev-parse", "HEAD"])?, head, "{context}");
+            assert_eq!(fs::read(root.join(".git/index"))?, index, "{context}");
+            assert_eq!(fs::read(root.join("top"))?, b"1\n", "{context}");
+            // Nothing else stood in the way.
+            fs::create_dir_all(root.join(".git/objects").join(&id[..2]))?;
+            fs::rename(
+                root.join(".git/moved-away"),
+                root.join(".git/objects").join(&id[..2]).join(&id[2..]),
+            )?;
+            let out = rgit_subprocess(root, &["merge", option, from])?;
+            assert!(out.status.success(), "{context}, then {out:?}");
+        }
+    }
+    Ok(())
+}
+
 /// The commit graph is checked while it is already in use. An answer from a
 /// damaged or untrue file must not get out.
 #[test]
@@ -704,42 +842,20 @@ fn merge_base_never_trusts_a_damaged_commit_graph() -> Result {
         assert_eq!(out.stdout, expected, "byte {at}");
     }
     // A well-formed file whose rows name other parents than the commits do.
-    let word = |data: &[u8], at: usize| -> Result<usize> {
-        Ok(u32::from_be_bytes(data[at..at + 4].try_into()?) as usize)
-    };
-    let chunk = |id: &[u8]| -> Result<usize> {
-        let at = (8..intact.len())
-            .step_by(12)
-            .find(|&at| &intact[at..at + 4] == id)
-            .ok_or("missing chunk")?;
-        word(&intact, at + 8)
-    };
-    let (fanout, names, rows) = (chunk(b"OIDF")?, chunk(b"OIDL")?, chunk(b"CDAT")?);
-    let count = word(&intact, fanout + 255 * 4)?;
-    let position = |revision: &str| -> Result<usize> {
-        let id = match revision.len() {
-            40 => revision.to_owned(),
-            _ => text(root, &["rev-parse", revision])?,
-        };
-        (0..count)
-            .find(|i| hex(&intact[names + i * 20..][..20]) == id)
-            .ok_or_else(|| "missing commit".into())
-    };
     // The side branch would seem to fork ten commits earlier. Lower its
     // generations with it, so that nothing in the file contradicts itself.
     let mut untrue = intact.clone();
     let side = text(root, &["rev-list", "side", "^main"])?;
     let fork = side.lines().last().ok_or("no side branch")?;
-    let row = rows + position(fork)? * 36 + 20;
-    untrue[row..row + 4].copy_from_slice(&u32::try_from(position("main~170")?)?.to_be_bytes());
+    let (_, row) = graph_row(root, &intact, fork)?;
+    let (parent, _) = graph_row(root, &intact, "main~170")?;
+    untrue[row + 20..row + 24].copy_from_slice(&u32::try_from(parent)?.to_be_bytes());
     for id in side.lines() {
-        let at = rows + position(id)? * 36 + 28;
-        let level = u32::try_from(word(&untrue, at)?)? - (10 << 2);
-        untrue[at..at + 4].copy_from_slice(&level.to_be_bytes());
+        let (_, row) = graph_row(root, &intact, id)?;
+        let level = u32::try_from(word(&untrue, row + 28)?)? - (10 << 2);
+        untrue[row + 28..row + 32].copy_from_slice(&level.to_be_bytes());
     }
-    let end = untrue.len() - 20;
-    let sum = crate::t_matrix_batch1::sha1(&untrue[..end]);
-    untrue[end..].copy_from_slice(&sum);
+    seal(&mut untrue);
     fs::write(&path, &untrue)?;
     let seen = git(
         root,
@@ -838,6 +954,61 @@ fn a_patch_is_written_under_the_rules_before_it() -> Result {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// The same for a file that changes while the journal is published, also when
+/// the patch replaces the index.
+#[test]
+fn an_edit_during_the_journal_leaves_none() -> Result {
+    let old: Files = [("a", "1\n"), ("b", "1\n")]
+        .map(|(name, data)| (name.to_owned(), file(data)))
+        .into();
+    let new: Files = [("a", "2\n"), ("b", "2\n")]
+        .map(|(name, data)| (name.to_owned(), file(data)))
+        .into();
+    for args in [
+        &["apply", ".git/patch"][..],
+        &["apply", "--index", ".git/patch"],
+    ] {
+        let temp = forks("sha1", &[&old, &new])?;
+        let root = temp.path();
+        let patch = git(root, &["diff", "b0", "b1"])?.stdout;
+        fs::write(root.join(".git/patch"), patch)?;
+        let index = fs::read(root.join(".git/index"))?;
+        let (ready, release) = (root.join(".git/ready"), root.join(".git/release"));
+        let mut command = Command::new(RGIT);
+        command.current_dir(root).args(args);
+        for (key, value) in git_command(root).get_envs() {
+            if let Some(value) = value {
+                command.env(key, value);
+            }
+        }
+        let mut child = command
+            .env("RGIT_FAILPOINT", "apply.journal-published:pause")
+            .env("RGIT_FAILPOINT_READY", &ready)
+            .env("RGIT_FAILPOINT_RELEASE", &release)
+            .stderr(Stdio::null())
+            .spawn()?;
+        let start = std::time::Instant::now();
+        while !ready.exists() {
+            assert!(child.try_wait()?.is_none(), "{args:?} ended early");
+            assert!(start.elapsed().as_secs() < 60, "{args:?} never paused");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(root.join(".git/rgit-apply").exists());
+        fs::write(root.join("b"), "user\n")?;
+        fs::write(&release, "")?;
+        assert!(!child.wait()?.success(), "{args:?}");
+        assert_eq!(fs::read(root.join("a"))?, b"1\n", "{args:?}");
+        assert_eq!(fs::read(root.join("b"))?, b"user\n", "{args:?}");
+        assert_eq!(fs::read(root.join(".git/index"))?, index, "{args:?}");
+        no_leftovers(root)?;
+        fs::write(root.join("b"), "1\n")?;
+        let out = run(RGIT, root, args, b"")?;
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert_eq!(fs::read(root.join("b"))?, b"2\n", "{args:?}");
     }
     Ok(())
 }

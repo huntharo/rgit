@@ -951,12 +951,10 @@ impl PatchPlan {
             published = local.git.lstat(STATE)?;
             super::failpoint("apply.journal-published")?;
             if let Err(error) = effects.confirm() {
-                if late {
-                    // Nothing has changed, so there is nothing to complete.
-                    clear(local, guard.as_deref(), |current| {
-                        Ok(published == Some(current))
-                    })?;
-                }
+                // Nothing has changed, so there is nothing to complete.
+                clear(local, guard.as_deref(), |current| {
+                    Ok(published == Some(current))
+                })?;
                 return Err(error);
             }
             effects.worktree()?;

@@ -10588,6 +10588,24 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::a_late_edit_refuses_the_whole_patch"
+    },
+    "REQ-PARITY-650": {
+      "statement": "A merge-base walk over a commit-graph whose generations do not descend falls back to the commits instead of counting a row twice.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::merge_base_survives_generations_out_of_order"
+    },
+    "REQ-PARITY-651": {
+      "statement": "A fast-forward or true merge is refused before any change if a directory of the current commit is missing from the object database.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::a_merge_refuses_a_missing_directory"
+    },
+    "REQ-PARITY-652": {
+      "statement": "A file that changes while an apply journal is published stops the patch with or without an index, changes no path and leaves no journal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::an_edit_during_the_journal_leaves_none"
     }
   }
 }
