@@ -75,6 +75,7 @@ impl Repository {
         id: ObjectId,
     ) -> Result<Vec<IndexEntry>, Error> {
         let mut objects = InspectionObjects::new(self, common)?;
+        objects.expect_long_walk();
         let kind = self.object_hash();
         let mut pending = vec![(Vec::new(), objects.tree(id, kind)?)];
         let mut entries = Vec::new();
@@ -856,7 +857,7 @@ impl InspectionObjects {
     }
 
     pub(crate) fn expect_long_walk(&mut self) {
-        self.packed.long_walk = true;
+        self.packed.expect_long_walk();
     }
 
     /// Resolve a revision through the same object reader that will walk

@@ -581,8 +581,10 @@ impl QueryWalk {
         } else {
             crate::graph::ParentOverrides::shallow_only(repo.history_boundaries(&common, limits)?)
         };
+        let mut objects = InspectionObjects::new(repo, &common)?;
+        objects.expect_long_walk();
         Ok(Self {
-            objects: InspectionObjects::new(repo, &common)?,
+            objects,
             overrides,
             missing: MissingAction::Error,
             missing_commits: Vec::new(),
@@ -1750,6 +1752,7 @@ impl Repository {
     /// Sum the storage bytes of the given objects (`--disk-usage`).
     pub fn disk_usage(&self, ids: impl IntoIterator<Item = ObjectId>) -> Result<u64, Error> {
         let mut objects = InspectionObjects::new(self, &self.common_anchor()?)?;
+        objects.expect_long_walk();
         let mut total = 0u64;
         for id in ids {
             total = total.saturating_add(objects.disk_size(id)?.unwrap_or_default());

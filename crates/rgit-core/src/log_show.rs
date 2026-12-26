@@ -507,6 +507,7 @@ impl Repository {
         });
         let db = self.inner.object_database()?;
         let mut session = crate::store::odb::ReadSession::new(db);
+        session.expect_long_walk();
         let length = match length {
             Some(n) => n,
             None => session.auto_abbrev()?,
@@ -582,6 +583,7 @@ impl Repository {
         let paths = selected;
         let mut result = CommitDiff::default();
         let mut objects = InspectionObjects::new(self, common)?;
+        objects.expect_long_walk();
         objects.prefetch(paths.iter().flat_map(|path| {
             let (old, new) = (old.get(*path), new.get(*path));
             [old, new]

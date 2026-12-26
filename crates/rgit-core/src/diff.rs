@@ -265,6 +265,7 @@ impl Repository {
             None
         };
         let mut objects = InspectionObjects::new(self, &common)?;
+        objects.expect_long_walk();
         let mut read = |id| {
             let (_, data) = objects.read(id)?;
             let commit = crate::log_show::Commit::parse(&data, self.object_hash())?;
@@ -726,6 +727,7 @@ impl Repository {
                         return Ok((Vec::new(), None));
                     };
                     let mut objects = InspectionObjects::new(self, &common)?;
+                    objects.expect_long_walk();
                     let root = objects.tree_id(id, hash)?;
                     Ok((Vec::new(), Some((objects, root))))
                 })?;
@@ -1083,7 +1085,11 @@ impl Repository {
         }
         let mut objects = match tree_objects {
             Some(objects) => objects,
-            None => InspectionObjects::new(self, &common)?,
+            None => {
+                let mut objects = InspectionObjects::new(self, &common)?;
+                objects.expect_long_walk();
+                objects
+            }
         };
         let mut whitespace = WhitespaceLookup::new(self, request)?;
         let mut abbreviations =
