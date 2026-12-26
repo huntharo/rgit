@@ -387,6 +387,10 @@
     "revision_sha256": "c1e0be39e79126f679268f158b5fa7863a8645daef06699e5a0bf2a123f6b058",
     "reason": "PWR-886 removes the aggregate link budget. The replacement oracle preserves conflicting kinds and bounds pending work by distinct objects."
   },
+  "REQ-PERF-950": {
+    "revision_sha256": "28dafa38e92f0e84c57b8c5bebde9582100754201d0e2eba62dd21f7d0158665",
+    "reason": "PR #258 replaces the eager 1M-object have_closure walk with a frontier commit walk and boundary tree diff matching C Git: non-bitmap upload-pack excludes boundary trees while bitmap subtraction excludes the full have reachability closure."
+  },
   "REQ-PERF-959": {
     "revision_sha256": "8a5ac0a56c3dea5190edcfeb246b680ac46f741a678956d73d04a20985c00d9b",
     "reason": "PWR-919: The push accepts the unchanged snapshot from the published tip instead of rechecking it, so the bound drops from 96 MiB."
