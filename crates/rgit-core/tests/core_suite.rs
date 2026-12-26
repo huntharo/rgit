@@ -14,6 +14,7 @@ mod add_syscall_bloom_perf;
 mod add_write_perf;
 mod anchored_readonly;
 mod blame_revwalk_perf;
+mod blame_symlink_core;
 mod commit_refs;
 mod diff_attr_tree_scaling;
 mod fs_hardening_selection;
