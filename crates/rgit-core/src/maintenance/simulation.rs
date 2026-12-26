@@ -654,3 +654,96 @@ fn every_power_cut_and_directory_failure_during_retirement_recovers() -> Result 
     }
     Ok(())
 }
+
+/// Exercise both durability choices at every pack-directory journal cut.
+/// Keep the captured marker time when restoring a not-yet-synced unlink.
+#[cfg(unix)]
+#[test]
+fn stale_keep_journal_cuts_preserve_every_object_and_order() -> Result {
+    use std::time::UNIX_EPOCH;
+    for sha256 in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let start = temp.path().join("start");
+        fs::create_dir(&start)?;
+        let mut model = Model::new(&start, sha256)?;
+        let mut rng = Rng(123);
+        model.commits(&mut rng, 3, false)?;
+        let idx = model.packs(".idx")?.pop_first().ok_or("initial pack")?;
+        let stem = idx.strip_suffix(".idx").ok_or("name")?;
+        model.commits(&mut rng, 2, true)?;
+        let before = model.ids()?;
+        let reachable = model.reachable()?;
+        let note = format!(
+            "fetch-pack {} on {}\n",
+            i32::MAX,
+            rustix::system::uname().nodename().to_str()?
+        );
+        let keep = format!("pack/{stem}.keep");
+        let old_index = format!("pack/{idx}");
+        let data = format!("pack/{stem}.pack");
+        let install = |root: &Path| -> Result {
+            let path = root.join("objects").join(&keep);
+            fs::write(&path, &note)?;
+            fs::File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(UNIX_EPOCH)?;
+            Ok(())
+        };
+        let run = |root: &Path| -> Result<Vec<DirOp>> {
+            copy_dir(&start, root)?;
+            install(root)?;
+            journal::take();
+            Command::Gc.run(root)?;
+            Ok(journal::take())
+        };
+        let done = temp.path().join("done");
+        let events = run(&done)?;
+        check_order(&events);
+        let position = |name: &str| {
+            events
+                .iter()
+                .position(|op| op == &DirOp::Unlink(name.as_bytes().to_vec()))
+                .ok_or("missing unlink")
+        };
+        let marker = position(&keep)?;
+        let index = position(&old_index)?;
+        let pack = position(&data)?;
+        assert!(marker < index && index < pack);
+        for at in [marker, index] {
+            assert_eq!(events[at + 1], DirOp::Sync(b"pack".to_vec()));
+        }
+        model.root = done;
+        model.check(&before, &reachable)?;
+        for at in marker..events.len() {
+            let cut = temp.path().join(format!("cut-{at}"));
+            FAIL_AT.set(Some(at));
+            let result = run(&cut);
+            FAIL_AT.set(None);
+            assert!(
+                matches!(
+                    result.as_deref().map_err(|e| e.downcast_ref::<Error>()),
+                    Err(Some(Error::Injected(_)))
+                ),
+                "{result:?}"
+            );
+            let seen = journal::take();
+            assert_eq!(seen, events[..=at]);
+            model.root = cut.clone();
+            model.check(&before, &reachable)?;
+            // A failed marker sync may resurrect the marker. The original
+            // index and pack must still be intact in either outcome.
+            if at < index {
+                assert!(cut.join("objects").join(&old_index).exists());
+                assert!(cut.join("objects").join(&data).exists());
+                install(&cut)?;
+                model.check(&before, &reachable)?;
+            }
+            Command::Gc.run(&cut)?;
+            assert!(!cut.join("objects").join(&keep).exists());
+            model.check(&before, &reachable)?;
+            model.check_clean()?;
+        }
+    }
+    Ok(())
+}

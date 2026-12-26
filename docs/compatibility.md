@@ -2650,8 +2650,8 @@ another worktree's private refs; rgit retains them.
   C Git can read it. A corrupt physical index still fails verification.
   When combining packs, repack can reuse verified compressed records
   with full contents or a previously emitted delta base. [Git pack format](https://git-scm.com/docs/gitformat-pack)
-  `-a -d` preserves packs marked `.keep` and
-  existing cruft packs. If an index already exists at `multi-pack-index`,
+  `-a -d` preserves permanent `.keep` pins and existing cruft packs.
+  The transport pin exception is described below. If an index already exists at `multi-pack-index`,
   repack refreshes it. Ordinary repack builds the MIDX from installed
   output and retained original packs, including the first pack in a
   loose-only repository. A pack added concurrently outside that snapshot
@@ -2743,7 +2743,38 @@ another worktree's private refs; rgit retains them.
   unlinking their loose copies. This keeps objects that a concurrent writer
   names after the root snapshot addressable. Packed unreachable objects are
   retained. `--aggressive` grows the bounded delta window from 4 to 16.
-  Kept packs and cruft packs are preserved.
+  Ordinary GC preserves permanent pins and existing cruft packs.
+- **Orphaned transport pins (rgit extension).** Unlike C Git, GC and
+  deleting full, cruft and geometric repacks can recover obsolete transport
+  pins on ordinary packs in their selection. Only the exact single line
+  `fetch-pack <pid> on <host>\n` or `receive-pack <pid> on <host>\n` qualifies.
+  The PID must be canonical positive decimal through 2147483647. The host
+  must match the OS hostname byte for byte (1–255 ASCII letters, digits,
+  dots, underscores or hyphens). The local OS must confirm the PID is gone
+  both at discovery and just before removal. A live or reused PID, access
+  denial, uncertainty, foreign host, empty file, legacy PID-only note or
+  other comment leaves the pin intact. Symlinks and non-regular pins
+  refuse maintenance. New `rgit fetch-pack` notes include the host when it
+  can be represented safely. Otherwise they remain permanent PID-only pins.
+- `gc.staleFetchKeepExpire` defaults to `1.day.ago`. The marker mtime must
+  be strictly older than the cutoff. Set it to `never` to disable recovery,
+  including with `-c gc.staleFetchKeepExpire=never`. A future cutoff is
+  refused. `--no-pack-kept-objects` disables recovery, and `--keep-pack`
+  and `--keep-largest-pack` protect their selected packs. An additive repack
+  leaves pins in place. For a permanent administrative pin use an empty
+  file or a distinct comment. On shared stores with identical hostnames or
+  different PID namespaces use `never`, since the marker cannot distinguish
+  those environments.
+- Recovery verifies all objects from each eligible pack against the published
+  local survivors before removing any marker. Even unreachable objects in
+  those packs survive this pass of cruft expiration. Recovery adds a full
+  pack verification pass only when stale pins are being reclaimed.
+- GC also removes old unindexed `objects/pack/tmp_pack_*` and `tmp_idx_*`
+  regular files with a nonempty alphanumeric suffix. This uses the separate
+  `gc.pruneExpire` cutoff (default two weeks), honors `--prune=<date>`,
+  and skips cleanup with `--no-prune` or `never`. It leaves sidecars, locks,
+  symlinks and directories alone. Stop active writers before destructive
+  maintenance, especially with `--prune=now`.
 - GC expires reflogs, packs direct files refs with peeled tag entries or
   compacts the main reftable stack, and writes the reachable commit-graph unless
   disabled by configuration. `--auto` runs in the foreground using
@@ -4901,7 +4932,7 @@ active and `core.commitGraph` is not disabled) to fail with exit 128 and
 - **`rgit repack`** supports `--max-pack-size=<n>` (with optional `k`/`m`/`g`
   suffix, `pack.packSizeLimit` fallback, 1 MiB minimum clamp with warning, and
   oversized single-object packs), repeatable `--keep-pack=<pack-name>` (`.pack`
-  or `.idx`), and `--[no-]pack-kept-objects`. Kept packs are preserved intact
+  or `.idx`), and `--[no-]pack-kept-objects`. Permanently pinned packs are preserved
   without repacking their objects (`.keep` packs include their objects when
   `--pack-kept-objects` is given or implicitly for single-pack `-b` bitmaps
   without `--write-midx`). Split repacks disable single-pack `-b` bitmaps

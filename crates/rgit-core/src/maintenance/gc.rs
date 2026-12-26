@@ -112,7 +112,7 @@ pub(super) fn gc(
     let now_seconds = i64::try_from(now.as_secs()).map_err(boxed)?;
     let cutoff = match options.prune {
         Prune::Configured => prune_cutoff(
-            repo.config_value("gc.pruneExpire"),
+            repo.config_cow("gc.pruneExpire").as_deref(),
             now_seconds,
             now.subsec_nanos(),
         )?,
@@ -139,10 +139,24 @@ pub(super) fn gc(
     } else {
         None
     };
-    let input = match auto_input {
+    let mut input = match auto_input {
         Some(input) => input,
         None => Inputs::read_visiting(storage, &mut observe)?,
     };
+    let keep = if options.keep_largest_pack {
+        input.largest_pack()
+    } else {
+        None
+    };
+    let repack = RepackOptions {
+        all: true,
+        delete: true,
+        write_midx: true,
+        write_bitmap: bitmap && storage.db.alternate_count() == 0,
+        local: true,
+        ..RepackOptions::default()
+    };
+    input.scan_keeps(storage, repack, |name| keep.as_deref() == Some(name))?;
     // A pack retired during an inventory retry may already have been visited.
     // Use only objects still present in the final inventory.
     packed.links.retain(|id, _| input.packed_ids.contains(id));
@@ -179,24 +193,10 @@ pub(super) fn gc(
             .filter(|id| input.packed_ids.contains(id) || input.loose.contains_key(id))
             .copied()
             .collect();
-        let keep = if options.keep_largest_pack {
-            input.largest_pack().map(|(name, rows)| {
-                reachable_selected.retain(|id| !rows.contains_key(id));
-                name
-            })
-        } else {
-            None
-        };
+        input.exclude_pack(&mut reachable_selected, keep.as_deref());
         input.run_cruft(
             storage,
-            RepackOptions {
-                all: true,
-                delete: true,
-                write_midx: true,
-                write_bitmap: bitmap && storage.db.alternate_count() == 0,
-                local: true,
-                ..RepackOptions::default()
-            },
+            repack,
             &reachable_selected,
             cruft_cutoff,
             PackStrategy {
@@ -226,24 +226,10 @@ pub(super) fn gc(
         // Preserve reachability if a concurrent writer names an expired object
         // after the snapshot. Every removed loose name has a durable packed copy.
         selected.extend(expired.iter().copied());
-        let keep = if options.keep_largest_pack {
-            input.largest_pack().map(|(name, rows)| {
-                selected.retain(|id| !rows.contains_key(id));
-                name
-            })
-        } else {
-            None
-        };
+        input.exclude_pack(&mut selected, keep.as_deref());
         input.run(
             storage,
-            RepackOptions {
-                all: true,
-                delete: true,
-                write_midx: true,
-                write_bitmap: bitmap && storage.db.alternate_count() == 0,
-                local: true,
-                ..RepackOptions::default()
-            },
+            repack,
             &selected,
             PackStrategy {
                 gc: Some(guard),
@@ -256,6 +242,10 @@ pub(super) fn gc(
         )?;
     }
     failpoint("maintenance.gc-after-repack")?;
+    guard.confirm_ownership()?;
+    if let Some(cutoff) = cutoff {
+        prune_pack_temps(storage, guard, cutoff)?;
+    }
     guard.confirm_ownership()?;
     repo.expire_maintenance_reflogs(&reflogs)?;
     if pack {
@@ -377,7 +367,11 @@ pub(super) fn integer(value: Option<&[u8]>, default: i64) -> Result<i64, Error> 
     })
 }
 
-fn prune_cutoff(value: Option<&[u8]>, now: i64, nanos: u32) -> Result<Option<(i64, u32)>, Error> {
+pub(super) fn prune_cutoff(
+    value: Option<&[u8]>,
+    now: i64,
+    nanos: u32,
+) -> Result<Option<(i64, u32)>, Error> {
     let date = value.map_or(Ok("2.weeks.ago"), |bytes| {
         std::str::from_utf8(bytes).map_err(boxed)
     })?;
@@ -432,4 +426,41 @@ fn reflog_options(repo: &Repository, now: i64) -> Result<ExpireOptions, Error> {
     }
     options.scoped = scoped.into_iter().collect();
     Ok(options)
+}
+
+/// Git's unindexed temporary pack and index basenames have no role in
+/// publication. Never treat arbitrary sidecars or lockfiles as temporaries.
+fn prune_pack_temps(
+    storage: &Storage<'_>,
+    guard: GcGuards<'_>,
+    cutoff: (i64, u32),
+) -> Result<(), Error> {
+    use crate::fsx::{FsyncComponent, Kind};
+    if storage.objects.lstat(b"pack")?.is_none() {
+        return Ok(());
+    }
+    let pack = storage.objects.sub(b"pack")?;
+    for (name, kind) in storage.objects.read_dir(b"pack")? {
+        if !matches!(kind, Kind::File { .. }) || !rgit_kernel::pack_keep::temporary(&name) {
+            continue;
+        }
+        let Some(meta) = pack.lstat(&name)? else {
+            continue;
+        };
+        if !matches!(meta.kind, Kind::File { .. }) || meta.mtime >= cutoff {
+            continue;
+        }
+        failpoint("maintenance.before-temp-unlink")?;
+        guard.confirm_ownership()?;
+        if storage.objects.sub(b"pack")?.id()? != pack.id()? {
+            return Err(super::changed("pack directory"));
+        }
+        if pack.lstat(&[name.as_slice(), b".idx"].concat())?.is_none()
+            && pack.lstat(&name)? == Some(meta)
+        {
+            super::prune::unlink_in(&pack, b"pack", &name)?;
+            super::prune::sync_dir(&pack, b"pack", FsyncComponent::Pack)?;
+        }
+    }
+    Ok(())
 }

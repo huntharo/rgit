@@ -33,6 +33,8 @@ use super::{
     prune::{sync_dir, unlink_in},
 };
 
+mod recovery;
+
 const MIDX: &[u8] = b"multi-pack-index";
 const MAX_PACKS: usize = 96;
 const MIN_PACK_SIZE: u64 = 1024 * 1024;
@@ -123,8 +125,10 @@ impl Repository {
         let storage = Storage::open(self)?;
         storage.mutation_policy()?;
         storage.deletion_policy(options.delete)?;
-        let input = Inputs::read(&storage)?;
+        let mut input = Inputs::read(&storage)?;
+        input.scan_keeps(&storage, options, |name| kept_cli.contains(name))?;
         let (retire, mut selected) = input.geometric_batch_excluding(factor, &kept_cli);
+        input.stale.retain(|name, _| retire.contains(name));
         selected.extend(
             input
                 .loose
@@ -173,13 +177,16 @@ impl Repository {
         storage.deletion_policy(options.delete)?;
         // A missing or unparseable cache entry takes the ordinary checked read path.
         let mut known = bitmap::Inventory::default();
-        let input = if options.write_bitmap {
+        let mut input = if options.write_bitmap {
             Inputs::read_with(&storage, |reader| {
                 reader.pack_inventory_for_bitmap(&mut known)
             })?
         } else {
             Inputs::read(&storage)?
         };
+        if options.all {
+            input.scan_keeps(&storage, options, |name| kept_cli.contains(name))?;
+        }
         // Match Git's kept-pack rules:
         // - Disable single-pack bitmaps first for unconditional disqualifiers
         //   (split packs, `--keep-pack`, or local-only alternates) so implicit
@@ -203,17 +210,14 @@ impl Repository {
         let pack_dot_keep = options
             .pack_kept_objects
             .unwrap_or(options.write_bitmap && !options.write_midx);
-        let has_excluded_dot_keep = !pack_dot_keep
-            && input
-                .packs
-                .keys()
-                .any(|name| input.pack_files.contains_key(&sibling(name, b".keep")));
+        let has_excluded_dot_keep =
+            !pack_dot_keep && input.packs.keys().any(|name| input.pinned(name));
         if options.write_bitmap && !options.write_midx && has_excluded_dot_keep {
             options.write_bitmap = false;
         }
         let mut kept_excluded_ids = BTreeSet::new();
         for (name, rows) in &input.packs {
-            let dot_keep = input.pack_files.contains_key(&sibling(name, b".keep"));
+            let dot_keep = input.pinned(name);
             let cli_keep = kept_cli.contains(name);
             if cli_keep || (dot_keep && !pack_dot_keep) {
                 kept_excluded_ids.extend(rows.keys().copied());
@@ -232,7 +236,7 @@ impl Repository {
                 if input.pack_files.contains_key(&sibling(name, b".mtimes")) {
                     continue;
                 }
-                let dot_keep = input.pack_files.contains_key(&sibling(name, b".keep"));
+                let dot_keep = input.pinned(name);
                 let cli_keep = kept_cli.contains(name);
                 if cli_keep || (dot_keep && !pack_dot_keep) {
                     continue;
@@ -338,7 +342,8 @@ impl Repository {
         options.all = true;
         options.write_bitmap |= self.config_bool("repack.writebitmaps")? == Some(true);
         let shallow = storage.graph_policy()?;
-        let input = Inputs::read(&storage)?;
+        let mut input = Inputs::read(&storage)?;
+        input.scan_keeps(&storage, options, |name| kept_cli.contains(name))?;
         let reachable = storage.closure(storage.roots()?, &shallow, false, Default::default())?;
         let mut reachable_ids: BTreeSet<Oid> = reachable
             .links
@@ -361,17 +366,14 @@ impl Repository {
         let pack_dot_keep = options
             .pack_kept_objects
             .unwrap_or(options.write_bitmap && !options.write_midx);
-        let has_excluded_dot_keep = !pack_dot_keep
-            && input
-                .packs
-                .keys()
-                .any(|name| input.pack_files.contains_key(&sibling(name, b".keep")));
+        let has_excluded_dot_keep =
+            !pack_dot_keep && input.packs.keys().any(|name| input.pinned(name));
         if options.write_bitmap && !options.write_midx && has_excluded_dot_keep {
             options.write_bitmap = false;
         }
         // Keep objects already covered by excluded `.keep` or `--keep-pack` packs out of the new main pack.
         for (name, rows) in &input.packs {
-            let dot_keep = input.pack_files.contains_key(&sibling(name, b".keep"));
+            let dot_keep = input.pinned(name);
             let cli_keep = kept_cli.contains(name);
             if cli_keep || (dot_keep && !pack_dot_keep) {
                 for id in rows.keys() {
@@ -425,6 +427,8 @@ pub(super) struct Inputs<'a> {
     pub(super) packed_ids: BTreeSet<Oid>,
     packs: PackInventory,
     pack_files: BTreeMap<Vec<u8>, Meta>,
+    /// Original notes by index name. Metadata stays in pack_files for CAS.
+    stale: BTreeMap<Vec<u8>, Vec<u8>>,
     midx: Option<Vec<u8>>,
     reader: ReadSession<&'a ObjectDatabase>,
 }
@@ -524,6 +528,7 @@ impl<'a> Inputs<'a> {
             packed_ids,
             packs,
             pack_files,
+            stale: BTreeMap::new(),
             midx,
             reader,
         })
@@ -613,12 +618,10 @@ impl<'a> Inputs<'a> {
                 .map(|s| (s.idx_name(), s.hash))
         };
         let write_midx = options.write_midx || self.midx.is_some();
-        let has_kept = strategy.keep.is_some()
+        let has_kept = !self.stale.is_empty()
+            || strategy.keep.is_some()
             || !strategy.keep_packs.is_empty()
-            || self
-                .packs
-                .keys()
-                .any(|name| self.pack_files.contains_key(&sibling(name, b".keep")));
+            || self.packs.keys().any(|name| self.pinned(name));
         let replace = options.delete
             && (options.all || strategy.retire_only.is_some())
             && (!staged.is_empty() || (selected.is_empty() && has_kept));
@@ -643,7 +646,7 @@ impl<'a> Inputs<'a> {
                 && Some(name.as_slice()) != strategy.keep
                 && !strategy.keep_packs.contains(name)
                 && strategy.retire_only.is_none_or(|only| only.contains(name))
-                && !self.pack_files.contains_key(&sibling(name, b".keep"))
+                && !self.pinned(name)
                 && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
             {
                 retire.push(name);
@@ -849,8 +852,7 @@ impl<'a> Inputs<'a> {
                 },
             )?;
         }
-        if !retire.is_empty() {
-            failpoint("maintenance.before-retire")?;
+        self.retire_packs(storage, &pack, &final_packs, retire, false, || {
             transaction.confirm_ownership()?;
             if let Some(guard) = &midx_guard {
                 guard.confirm_ownership()?;
@@ -858,10 +860,8 @@ impl<'a> Inputs<'a> {
             if let Some(guard) = strategy.gc {
                 guard.confirm_ownership()?;
             }
-            for name in retire {
-                self.retire(&pack, name)?;
-            }
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -879,7 +879,7 @@ impl<'a> Inputs<'a> {
     ) -> Result<(), Error> {
         let mut kept_pack_ids = BTreeSet::new();
         for (name, rows) in &self.packs {
-            if self.pack_files.contains_key(&sibling(name, b".keep"))
+            if self.pinned(name)
                 || Some(name.as_slice()) == strategy.keep
                 || strategy.keep_packs.contains(name)
             {
@@ -905,7 +905,7 @@ impl<'a> Inputs<'a> {
             None
         };
         for (name, rows) in &self.packs {
-            if self.pack_files.contains_key(&sibling(name, b".keep"))
+            if self.pinned(name)
                 || Some(name.as_slice()) == strategy.keep
                 || strategy.keep_packs.contains(name)
             {
@@ -938,7 +938,19 @@ impl<'a> Inputs<'a> {
         let mut expired_ids = BTreeSet::new();
         if let Some(cutoff) = cutoff {
             let before: BTreeSet<Oid> = cruft_mtimes.keys().copied().collect();
-            filter_cruft_by_expiration(storage.hash, &mut self.reader, &mut cruft_mtimes, cutoff)?;
+            // Even an expired, unreachable object from a recovered transfer
+            // gets a new copy this run. Rescue its older dependencies too.
+            let protected = self
+                .stale
+                .keys()
+                .flat_map(|name| self.packs[name].keys().copied());
+            filter_cruft_by_expiration(
+                storage.hash,
+                &mut self.reader,
+                &mut cruft_mtimes,
+                cutoff,
+                protected,
+            )?;
             expired_ids = before
                 .into_iter()
                 .filter(|id| !cruft_mtimes.contains_key(id))
@@ -1055,7 +1067,7 @@ impl<'a> Inputs<'a> {
                     && cruft_idx.as_ref() != Some(name)
                     && Some(name.as_slice()) != strategy.keep
                     && !strategy.keep_packs.contains(name)
-                    && !self.pack_files.contains_key(&sibling(name, b".keep"))
+                    && !self.pinned(name)
                 {
                     final_packs.remove(name);
                     retire.push(name);
@@ -1147,7 +1159,7 @@ impl<'a> Inputs<'a> {
         }
         // An additive pack without a manifest change needs only its own
         // publication locks. Retirement must exclude Git's MIDX writer.
-        let mut midx_lock = (midx.is_some() || !retire.is_empty())
+        let mut midx_lock = (midx.is_some() || !retire.is_empty() || !self.stale.is_empty())
             .then(|| LockFile::acquire_at(&pack, MIDX, crate::fsx::FsyncComponent::PackMetadata))
             .transpose()?;
         if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
@@ -1200,9 +1212,16 @@ impl<'a> Inputs<'a> {
         if let Some(guard) = strategy.gc {
             guard.confirm_ownership()?;
         }
-        for name in retire {
-            self.retire_pack(&pack, name, true)?;
-        }
+        self.retire_packs(storage, &pack, &final_packs, retire, true, || {
+            transaction.confirm_ownership()?;
+            if let Some(guard) = &midx_guard {
+                guard.confirm_ownership()?;
+            }
+            if let Some(guard) = strategy.gc {
+                guard.confirm_ownership()?;
+            }
+            Ok(())
+        })?;
         drop(midx_guard);
         if let Some(guard) = strategy.gc {
             guard.confirm_ownership()?;
@@ -1274,13 +1293,10 @@ impl<'a> Inputs<'a> {
     }
 
     pub(super) fn pack_count(&self) -> usize {
-        self.packs
-            .keys()
-            .filter(|name| !self.pack_files.contains_key(&sibling(name, b".keep")))
-            .count()
+        self.packs.keys().filter(|name| !self.pinned(name)).count()
     }
 
-    pub(super) fn largest_pack(&self) -> Option<(Vec<u8>, &BTreeMap<Oid, u64>)> {
+    pub(super) fn largest_pack(&self) -> Option<Vec<u8>> {
         self.packs
             .iter()
             .filter(|(name, _)| !self.pack_files.contains_key(&sibling(name, b".mtimes")))
@@ -1289,7 +1305,13 @@ impl<'a> Inputs<'a> {
                     .get(&sibling(name, b".pack"))
                     .map(|meta| meta.len)
             })
-            .map(|(name, rows)| (name.clone(), rows))
+            .map(|(name, _)| name.clone())
+    }
+
+    pub(super) fn exclude_pack(&self, selected: &mut BTreeSet<Oid>, keep: Option<&[u8]>) {
+        if let Some(rows) = keep.and_then(|name| self.packs.get(name)) {
+            selected.retain(|id| !rows.contains_key(id));
+        }
     }
 
     fn geometric_batch_excluding(
@@ -1302,7 +1324,7 @@ impl<'a> Inputs<'a> {
             .iter()
             .filter(|(name, _)| {
                 !keep_packs.contains(*name)
-                    && !self.pack_files.contains_key(&sibling(name, b".keep"))
+                    && !self.pinned(name)
                     && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
             })
             .collect();
@@ -1341,8 +1363,7 @@ impl<'a> Inputs<'a> {
             .packs
             .iter()
             .filter(|(name, _)| {
-                !self.pack_files.contains_key(&sibling(name, b".keep"))
-                    && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
+                !self.pinned(name) && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
             })
             .collect();
         if candidates.len() < 2 {
@@ -1384,12 +1405,13 @@ impl<'a> Inputs<'a> {
         Ok(())
     }
 
-    fn retire(&self, pack: &Anchor, name: &[u8]) -> Result<(), Error> {
-        self.retire_pack(pack, name, false)
-    }
-
-    fn retire_pack(&self, pack: &Anchor, name: &[u8], include_cruft: bool) -> Result<(), Error> {
-        let lock = LockFile::acquire_at(pack, name, crate::fsx::FsyncComponent::Pack)?;
+    fn retire_pack(
+        &self,
+        pack: &Anchor,
+        name: &[u8],
+        include_cruft: bool,
+        lock: &LockFile<'_>,
+    ) -> Result<(), Error> {
         if pack.lstat(&sibling(name, b".keep"))?.is_some()
             || (!include_cruft && pack.lstat(&sibling(name, b".mtimes"))?.is_some())
         {
