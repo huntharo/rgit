@@ -15,6 +15,7 @@ mod add_write_perf;
 mod anchored_readonly;
 mod blame_revwalk_perf;
 mod commit_refs;
+mod diff_attr_tree_scaling;
 mod fs_hardening_selection;
 mod fsx_unix;
 mod fsx_unix_worktree;

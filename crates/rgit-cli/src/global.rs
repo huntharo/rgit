@@ -21,6 +21,7 @@ pub(super) fn prepare(
     let mut start = dunce::canonicalize(cwd)?;
     let mut git = rgit_core::environment::var_os("GIT_DIR").map(PathBuf::from);
     let mut tree = rgit_core::environment::var_os("GIT_WORK_TREE").map(PathBuf::from);
+    let mut attr_source = None;
     let mut changed = false;
     let mut bare = false;
     while let Some(arg) = args.next() {
@@ -82,6 +83,14 @@ pub(super) fn prepare(
             git = Some(native_path(path)?);
         } else if let Some(path) = raw.strip_prefix(b"--work-tree=") {
             tree = Some(native_path(path)?);
+        } else if arg == "--attr-source" {
+            let value = args
+                .next()
+                .ok_or_else(|| usage("no tree-ish given for '--attr-source' option".into()))?;
+            attr_source = Some(crate::os_bytes(&value)?.to_vec());
+        } else if raw.starts_with(b"--attr-source=") {
+            let value: &[u8] = crate::os_bytes(&arg)?.as_ref();
+            attr_source = Some(value[b"--attr-source=".len()..].to_vec());
         } else if arg == "--config-env" || raw.starts_with(b"--config-env=") {
             let next;
             let pair = if let Some(pair) = raw.strip_prefix(b"--config-env=") {
@@ -157,6 +166,7 @@ pub(super) fn prepare(
             start,
             git_dir: git,
             work_tree,
+            attr_source,
             ceilings,
             across_filesystems,
             query_layout: false,
@@ -423,6 +433,7 @@ pub(crate) const CONFIG_KEYS: &[&str] = &[
     "advice.statusHints",
     "alias.<name>.command",
     "am.keepCR",
+    "attr.tree",
     "branch.<name>.merge",
     "branch.<name>.remote",
     "color.ui",

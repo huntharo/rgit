@@ -61,6 +61,10 @@ pub struct ContentDiff<'a> {
     pub anchors: &'a [Vec<u8>],
     /// Named drivers that would need an external text conversion.
     pub textconv_drivers: &'a [&'a [u8]],
+    /// Caller's full configuration stack (`attr.tree`, `core.attributesFile`,
+    /// `diff.<driver>.*`). `None` falls back to repository config and `-c`
+    /// overrides.
+    pub config_settings: Option<&'a [crate::store::config_stack::Setting]>,
     pub indent_heuristic: Option<bool>,
     pub reverse_prefixes: bool,
     pub suppress_blank_empty: bool,
@@ -85,6 +89,7 @@ impl Default for ContentDiff<'_> {
         Self {
             anchors: &[],
             textconv_drivers: &[],
+            config_settings: None,
             indent_heuristic: None,
             reverse_prefixes: false,
             suppress_blank_empty: false,

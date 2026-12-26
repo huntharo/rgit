@@ -10529,6 +10529,24 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/store/refs.rs::a_pruned_directory_lists_as_empty"
     },
+    "REQ-PARITY-611": {
+      "statement": "Diff attribute resolution honors --attr-source, GIT_ATTR_SOURCE, attr.tree, core.attributesFile, info/attributes, and full-stack diff driver config across bare and worktree repos in SHA-1 and SHA-256, ignoring non-blob .gitattributes entries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_attr_source.rs::bare_and_worktree_attr_tree_sources_match_git"
+    },
+    "REQ-PARITY-612": {
+      "statement": "Seeded bare and worktree repositories with nested .gitattributes, info/attributes, core.attributesFile, and attr.tree/--attr-source/GIT_ATTR_SOURCE selectors match C Git byte-for-byte on diff patches and stats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_attr_source.rs::seeded_diff_attr_sources_mbt_matches_git"
+    },
+    "REQ-PERF-600": {
+      "statement": "Bare-repo diff with attr.tree or --attr-source reads O(depth) ancestor trees and .gitattributes blobs independent of total sibling directory count (10, 100, 500) and reuses cached ancestor trees across changed files in the same directory.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/diff_attr_tree_scaling.rs::bare_attr_tree_lookup_is_o_depth_independent_of_total_directories"
+    },
     "REQ-PERF-740": {
       "statement": "A worktree patch performs the same number of directory scans, opens and stats for any number of tracked files, and a constant number for each file that it touches.",
       "tier": "os_oracle",

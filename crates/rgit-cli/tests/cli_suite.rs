@@ -59,6 +59,7 @@ mod cow_sampled_repair;
 mod daily_workflows;
 mod diff;
 mod diff_alignment_parity;
+mod diff_attr_source;
 mod diff_cli;
 
 mod diff_blame_grep_encoding_p3_matrix;
