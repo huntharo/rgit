@@ -719,7 +719,7 @@ pub(crate) enum ChangeFilter {
     Lines {
         pattern: Pattern,
         /// Text that every matching line contains.
-        literal: Option<bstr::Finder<'static>>,
+        literal: Option<Box<bstr::Finder<'static>>>,
         states: Vec<bool>,
         folded: Option<Vec<u8>>,
     },
@@ -931,7 +931,7 @@ impl ChangeFilter {
                 pattern: Pattern::Extended(Regex::compile(expression, fold)?),
                 literal: required_literal(expression)
                     .filter(|_| !fold)
-                    .map(|text| bstr::Finder::new(&text).into_owned()),
+                    .map(|text| Box::new(bstr::Finder::new(&text).into_owned())),
                 states: Vec::new(),
                 folded: fold.then(Vec::new),
             }));
