@@ -133,7 +133,20 @@ fn cli_repack_no_reuse_delta_threads_determinism_and_config_flags() -> Result {
     );
     git(copy1.path(), &["fsck", "--strict"])?;
 
-    // 3. `rgit --list-cmds=config` exposes the new config keys in sorted order.
+    // 3. CLI `-c` overrides MUST be honored (invalid values fail closed).
+    for bad in [
+        "pack.threads=notanumber",
+        "repack.plannerMemoryLimit=bogus",
+        "pack.windowMemory=nope",
+    ] {
+        let bad_out = rgit(copy1.path(), &["-c", bad, "repack", "-a", "-d", "-f"])?;
+        assert!(
+            !bad_out.status.success(),
+            "CLI -c {bad} must fail closed rather than being ignored"
+        );
+    }
+
+    // 4. `rgit --list-cmds=config` exposes the new config keys in sorted order.
     let cfg = rgit(root, &["--list-cmds=config"])?;
     assert!(cfg.status.success());
     let text = String::from_utf8(cfg.stdout)?;

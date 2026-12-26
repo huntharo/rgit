@@ -1929,10 +1929,10 @@ fn resolve_pack_threads(repo: &Repository) -> Result<usize, Error> {
     let default = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(8);
-    let Some(bytes) = repo.config_value("pack.threads") else {
+    let Some(bytes) = repo.config_cow("pack.threads") else {
         return Ok(default);
     };
-    let text = std::str::from_utf8(bytes)
+    let text = std::str::from_utf8(bytes.as_ref())
         .map_err(|_| Error::UnsupportedCapability("non-UTF-8 pack.threads"))?;
     let parsed: usize = text
         .trim()
@@ -1946,10 +1946,10 @@ fn resolve_pack_threads(repo: &Repository) -> Result<usize, Error> {
 }
 
 fn resolve_planner_memory_limit(repo: &Repository) -> Result<usize, Error> {
-    let Some(bytes) = repo.config_value("repack.plannerMemoryLimit") else {
+    let Some(bytes) = repo.config_cow("repack.plannerMemoryLimit") else {
         return Ok(DEFAULT_PLANNER_MEMORY_LIMIT);
     };
-    let text = std::str::from_utf8(bytes)
+    let text = std::str::from_utf8(bytes.as_ref())
         .map_err(|_| Error::UnsupportedCapability("non-UTF-8 repack.plannerMemoryLimit"))?;
     match parse_pack_size_value(text)? {
         None => Ok(usize::MAX),
@@ -1958,10 +1958,10 @@ fn resolve_planner_memory_limit(repo: &Repository) -> Result<usize, Error> {
 }
 
 fn resolve_pack_window_memory(repo: &Repository) -> Result<Option<usize>, Error> {
-    let Some(bytes) = repo.config_value("pack.windowMemory") else {
+    let Some(bytes) = repo.config_cow("pack.windowMemory") else {
         return Ok(None);
     };
-    let text = std::str::from_utf8(bytes)
+    let text = std::str::from_utf8(bytes.as_ref())
         .map_err(|_| Error::UnsupportedCapability("non-UTF-8 pack.windowMemory"))?;
     Ok(parse_pack_size_value(text)?.map(|limit| usize::try_from(limit).unwrap_or(usize::MAX)))
 }
@@ -1970,9 +1970,9 @@ fn resolve_max_pack_size(repo: &Repository, explicit: Option<u64>) -> Result<Opt
     let raw = match explicit {
         Some(0) => None,
         Some(limit) => Some(limit),
-        None => match repo.config_value("pack.packSizeLimit") {
+        None => match repo.config_cow("pack.packSizeLimit") {
             Some(bytes) => {
-                let text = std::str::from_utf8(bytes)
+                let text = std::str::from_utf8(bytes.as_ref())
                     .map_err(|_| Error::UnsupportedCapability("non-UTF-8 pack.packSizeLimit"))?;
                 parse_pack_size_value(text)?
             }
