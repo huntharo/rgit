@@ -5471,4 +5471,228 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn dst_failpoints_oversized_blob_streaming_repack_and_limit_refusal() -> Result<(), Error> {
+        // Child-process re-exec mode for thread-safe failpoint injection (both `:error` and SIGABRT).
+        if let Ok(repo_dir) = std::env::var("RGIT_DST_REPACK_CHILD_REPO") {
+            let repo = crate::Repository::discover(std::path::Path::new(&repo_dir))?;
+            let res = repo.repack(crate::maintenance::RepackOptions {
+                all: true,
+                delete: true,
+                no_reuse_delta: true,
+                ..Default::default()
+            });
+            if std::env::var("RGIT_DST_EXPECT_INJECTED").is_ok() {
+                assert!(
+                    res.is_err(),
+                    "expected injected failpoint error in child repack"
+                );
+            } else {
+                res?;
+            }
+            return Ok(());
+        }
+
+        let blob_17m = 17 * 1024 * 1024;
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            // 1. Always-on ADR-0003 refusal-before-first-write check on a corrupted 17 MiB packed blob
+            //    driven through real end-to-end `Repository::repack`.
+            {
+                let dir = tempfile::tempdir()?;
+                let (large_oids, _) =
+                    build_large_blob_repo(dir.path(), hash, &[(b'D', blob_17m, "dst.bin")])?;
+                let pack_dir = dir.path().join(".git/objects/pack");
+                let mut pack_path = None;
+                let mut idx_path = None;
+                for entry in std::fs::read_dir(&pack_dir)? {
+                    let p = entry?.path();
+                    if p.extension().is_some_and(|e| e == "pack") {
+                        pack_path = Some(p);
+                    } else if p.extension().is_some_and(|e| e == "idx") {
+                        idx_path = Some(p);
+                    }
+                }
+                let pack_path = pack_path.ok_or(crate::store::Error::Malformed("missing pack"))?;
+                let idx_path = idx_path.ok_or(crate::store::Error::Malformed("missing idx"))?;
+                let orig_pack = std::fs::read(&pack_path)?;
+                let orig_idx = std::fs::read(&idx_path)?;
+                let parsed_idx = super::super::Index::parse(hash, orig_idx.clone())?;
+                let entry = parsed_idx
+                    .find(large_oids[0])?
+                    .ok_or(crate::store::Error::MissingObject(large_oids[0]))?;
+                let rec_start = entry.offset as usize;
+                let rec_end = entry
+                    .end
+                    .unwrap_or((orig_pack.len() - hash.byte_len()) as u64)
+                    as usize;
+                let mut rest = &orig_pack[rec_start..rec_end];
+                let (_, _) = super::super::read_header(&mut rest, entry.offset, hash)?;
+                let hdr_len = (rec_end - rec_start) - rest.len();
+                let mut oid_row = None;
+                for (row_i, row) in parsed_idx.rows().enumerate() {
+                    if row?.0 == large_oids[0] {
+                        oid_row = Some(row_i);
+                        break;
+                    }
+                }
+                let oid_row = oid_row.ok_or(crate::store::Error::MissingObject(large_oids[0]))?;
+                let (_, forged_z) = compress_repeating_blob(hash, b'Z', blob_17m)?;
+                let mut bad_pack = orig_pack;
+                let mut bad_idx = orig_idx;
+                bad_pack[rec_start + hdr_len..rec_end].copy_from_slice(&forged_z);
+                resign_pack_and_idx(
+                    hash,
+                    &mut bad_pack,
+                    &mut bad_idx,
+                    rec_start,
+                    rec_end,
+                    oid_row,
+                    parsed_idx.object_count(),
+                )?;
+                let h_len = hash.byte_len();
+                let new_p_oid = Oid::from_bytes(hash, &bad_pack[bad_pack.len() - h_len..])?;
+                let new_hex = String::from_utf8(new_p_oid.to_hex()?)
+                    .map_err(|_| crate::store::Error::Malformed("hex"))?;
+                std::fs::remove_file(&pack_path)?;
+                std::fs::remove_file(&idx_path)?;
+                let new_pack_path = pack_dir.join(format!("pack-{new_hex}.pack"));
+                let new_idx_path = pack_dir.join(format!("pack-{new_hex}.idx"));
+                std::fs::write(&new_pack_path, &bad_pack)?;
+                std::fs::write(&new_idx_path, &bad_idx)?;
+
+                let repo = crate::Repository::discover(dir.path())?;
+                let res = repo.repack(crate::maintenance::RepackOptions {
+                    all: true,
+                    delete: true,
+                    no_reuse_delta: true,
+                    ..Default::default()
+                });
+                assert!(
+                    res.is_err(),
+                    "{hash:?}: Repository::repack must refuse forged 17 MiB blob fail-closed"
+                );
+                let mut files: Vec<String> = std::fs::read_dir(&pack_dir)?
+                    .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+                    .collect::<Result<_, std::io::Error>>()?;
+                files.sort();
+                assert_eq!(
+                    files,
+                    vec![
+                        format!("pack-{new_hex}.idx"),
+                        format!("pack-{new_hex}.pack")
+                    ],
+                    "{hash:?}: refusal-before-write leaked temp/published artifacts: {files:?}"
+                );
+                assert_eq!(std::fs::read(&new_pack_path)?, bad_pack);
+                assert_eq!(std::fs::read(&new_idx_path)?, bad_idx);
+            }
+
+            // 2. `--features failpoints` crash-recovery & error-propagation matrix over real
+            //    oversized-blob streaming repack (`:error` unwind AND real `:abort` crash).
+            #[cfg(all(feature = "failpoints", debug_assertions))]
+            {
+                let exe = std::env::current_exe()?;
+                let test_name = "store::pack::repack_plan::tests::dst_failpoints_oversized_blob_streaming_repack_and_limit_refusal";
+                for (fp_spec, is_abort) in [
+                    ("maintenance.stream-raw-base-before-emit:error", false),
+                    ("maintenance.stream-raw-base-before-emit", true),
+                    ("maintenance.temp-pack-synced:error", false),
+                    ("maintenance.temp-pack-synced", true),
+                    ("maintenance.pack-before-index:error", false),
+                ] {
+                    let dir = tempfile::tempdir()?;
+                    let _ =
+                        build_large_blob_repo(dir.path(), hash, &[(b'F', blob_17m, "crash.bin")])?;
+                    let pack_dir = dir.path().join(".git/objects/pack");
+                    let snapshot_before: std::collections::BTreeMap<String, Vec<u8>> =
+                        std::fs::read_dir(&pack_dir)?
+                            .map(|e| {
+                                let e = e?;
+                                Ok((
+                                    e.file_name().to_string_lossy().into_owned(),
+                                    std::fs::read(e.path())?,
+                                ))
+                            })
+                            .collect::<Result<_, std::io::Error>>()?;
+
+                    let mut cmd = std::process::Command::new(&exe);
+                    cmd.args(["--exact", test_name])
+                        .env("RGIT_DST_REPACK_CHILD_REPO", dir.path())
+                        .env("RGIT_FAILPOINT", fp_spec);
+                    if !is_abort {
+                        cmd.env("RGIT_DST_EXPECT_INJECTED", "1");
+                    }
+                    let out = cmd.output()?;
+                    if is_abort {
+                        assert!(
+                            !out.status.success(),
+                            "{hash:?} {fp_spec}: expected SIGABRT crash"
+                        );
+                    } else {
+                        assert!(
+                            out.status.success(),
+                            "{hash:?} {fp_spec}: child error test failed:\nstdout: {}\nstderr: {}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                    }
+
+                    // Original pack + idx bytes must remain byte-identical after every crash cut!
+                    for (name, bytes) in &snapshot_before {
+                        assert_eq!(
+                            std::fs::read(pack_dir.join(name))?,
+                            *bytes,
+                            "{hash:?} {fp_spec}: pre-existing pack file {name} was mutated!"
+                        );
+                    }
+                    // On `:error` unwind, zero temp/lock files may be leaked anywhere in pack dir.
+                    if !is_abort {
+                        let after_names: Vec<String> = std::fs::read_dir(&pack_dir)?
+                            .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+                            .collect::<Result<_, std::io::Error>>()?;
+                        assert!(
+                            after_names.iter().all(|name| {
+                                !name.starts_with("tmp_")
+                                    && !name.ends_with(".tmp")
+                                    && !name.ends_with(".lock")
+                            }),
+                            "{hash:?} {fp_spec}: leaked temp/lock files after error unwind: {after_names:?}"
+                        );
+                        if fp_spec.starts_with("maintenance.pack-before-index") {
+                            // ADR-0003: `.pack` was published before `.idx`; no new `.idx` may be published yet.
+                            let idx_count = after_names
+                                .iter()
+                                .filter(|name| name.ends_with(".idx"))
+                                .count();
+                            assert_eq!(
+                                idx_count, 1,
+                                "{hash:?} {fp_spec}: new .idx was published before index cut: {after_names:?}"
+                            );
+                        } else {
+                            assert_eq!(
+                                after_names.len(),
+                                snapshot_before.len(),
+                                "{hash:?} {fp_spec}: leaked files before publication: {after_names:?}"
+                            );
+                        }
+                    }
+
+                    // Fresh-handle C Git fsck MUST pass after every simulated crash!
+                    git_ok(dir.path(), &["fsck", "--strict"])?;
+
+                    // Clean recovery repack after the crash MUST succeed and pass C Git verification.
+                    let recovered = crate::Repository::discover(dir.path())?;
+                    recovered.repack(crate::maintenance::RepackOptions {
+                        all: true,
+                        delete: true,
+                        no_reuse_delta: true,
+                        ..Default::default()
+                    })?;
+                    git_ok(dir.path(), &["fsck", "--strict"])?;
+                }
+            }
+        }
+        Ok(())
+    }
 }

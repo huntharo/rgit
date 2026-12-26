@@ -2036,6 +2036,98 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn scaling_wire_ref_advertisement_and_ls_refs_linear_across_n_2n_4n() -> Result<(), Error> {
+        struct CountingChunkReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            chunk: usize,
+            bytes_transferred: usize,
+        }
+        impl Read for CountingChunkReader<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = out.len().min(self.chunk).min(self.data.len() - self.pos);
+                out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                self.bytes_transferred += n;
+                Ok(n)
+            }
+        }
+
+        let cancel = Cancellation::default();
+        let cap = v2_capabilities(
+            &[b"version 2".to_vec(), b"ls-refs".to_vec()],
+            &PromisorPolicy::None,
+        )?;
+        let oid = "1".repeat(40);
+        let mut ls_headers = Vec::new();
+        let mut legacy_headers = Vec::new();
+        let mut ls_transferred = Vec::new();
+
+        for n in [2_000usize, 4_000, 8_000] {
+            // 1. Protocol v2 `ls-refs` response under fragmented 13-byte chunk reads.
+            let mut ls_wire = Vec::new();
+            for i in 0..n {
+                let line = format!("{oid} refs/tags/v{i:06}\n");
+                pktline::append(&mut ls_wire, line.as_bytes())?;
+            }
+            ls_wire.extend_from_slice(b"0000");
+
+            HEADER_BYTES.set(0);
+            let mut reader = Reader::new(&cancel);
+            let mut input = CountingChunkReader {
+                data: &ls_wire,
+                pos: 0,
+                chunk: 13,
+                bytes_transferred: 0,
+            };
+            let lines = reader.lines(&mut input)?;
+            let parsed = parse_ls_refs(&cap, &lines)?;
+            assert_eq!(parsed.refs.len(), n);
+            assert_eq!(input.bytes_transferred, ls_wire.len());
+            ls_headers.push(HEADER_BYTES.get());
+            ls_transferred.push(input.bytes_transferred);
+
+            // 2. Protocol v0/v1 legacy ref advertisement under fragmented 13-byte chunk reads.
+            let mut legacy_wire = Vec::new();
+            for i in 0..n {
+                let line = if i == 0 {
+                    format!("{oid} refs/tags/v{i:06}\0side-band-64k ofs-delta\n")
+                } else {
+                    format!("{oid} refs/tags/v{i:06}\n")
+                };
+                pktline::append(&mut legacy_wire, line.as_bytes())?;
+            }
+            legacy_wire.extend_from_slice(b"0000");
+
+            HEADER_BYTES.set(0);
+            let mut reader = Reader::new(&cancel);
+            let mut input = CountingChunkReader {
+                data: &legacy_wire,
+                pos: 0,
+                chunk: 13,
+                bytes_transferred: 0,
+            };
+            let lines = reader.lines(&mut input)?;
+            let legacy = legacy_advertisement(&lines)?;
+            assert_eq!(legacy.refs.refs.len(), n);
+            assert_eq!(input.bytes_transferred, legacy_wire.len());
+            legacy_headers.push(HEADER_BYTES.get());
+        }
+
+        // Exact 4*(n+1) header bytes scanned across n / 2n / 4n (strictly O(n)).
+        assert_eq!(ls_headers, [4 * 2_001, 4 * 4_001, 4 * 8_001]);
+        assert_eq!(legacy_headers, [4 * 2_001, 4 * 4_001, 4 * 8_001]);
+        assert!(
+            ls_transferred[2] * 10 <= ls_transferred[0] * 41,
+            "superlinear wire transfer bytes across n/2n/4n: {ls_transferred:?}"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]

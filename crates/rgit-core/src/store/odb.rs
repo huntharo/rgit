@@ -3309,10 +3309,10 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 }
                 // Stream oversized non-delta blobs in bounded 64 KiB chunks instead of
                 // buffering up to 256 MiB of compressed bytes in `compressed`.
-                let rec_len = pack.record_len(entry).map_err(Error::from)?;
+                let rec_len = pack.record_len(entry)?;
                 if rec_len > 16 * 1024 * 1024
                     && matches!(
-                        pack.record_kind(entry).map_err(Error::from)?,
+                        pack.record_kind(entry)?,
                         pack::Kind::Object(ObjectKind::Blob)
                     )
                 {
@@ -3518,15 +3518,13 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     let rec_len = catalog
                         .open_pack(slot)
                         .map_err(Error::from)?
-                        .record_len(entry)
-                        .map_err(Error::from)?;
+                        .record_len(entry)?;
                     if rec_len > 16 * 1024 * 1024
                         && matches!(
                             catalog
                                 .open_pack(slot)
                                 .map_err(Error::from)?
-                                .record_kind(entry)
-                                .map_err(Error::from)?,
+                                .record_kind(entry)?,
                             pack::Kind::Object(ObjectKind::Blob)
                         )
                     {
@@ -3538,9 +3536,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                                 .ok_or(Error::Malformed("missing open pack"))?
                                 .verify_raw_base_streaming(entry, id, 0, false, &mut decode);
                             catalog.decode = Some(decode);
-                            let _ = verified
-                                .map_err(Error::from)?
-                                .ok_or(Error::Malformed("expected direct blob record"))?;
+                            let _ =
+                                verified?.ok_or(Error::Malformed("expected direct blob record"))?;
                         }
                         let pack = catalog.open_pack(slot).map_err(Error::from)?;
                         let result = writer.emit_reused_stream(rec_len, |out| {

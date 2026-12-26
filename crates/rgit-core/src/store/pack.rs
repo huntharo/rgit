@@ -2097,6 +2097,9 @@ impl Pack {
             inflate_buffered(&mut reader, size, &mut decode.stream, &mut decode.scratch)?
         };
         let end = reader.pos;
+        if entry.crc.is_some() && end != entry.end.unwrap_or(self.end) {
+            return Err(Error::Malformed("trailing zlib data"));
+        }
         self.verify_record_crc(entry, end)?;
         if data.len() != size {
             return Err(Error::Malformed("pack entry size"));
@@ -2174,8 +2177,16 @@ impl Pack {
                 Ok(())
             },
         )?;
-        if actual != size || entry.end.is_some_and(|end| end != input.pos) {
+        if actual != size {
             return Err(Error::Malformed("pack entry size"));
+        }
+        let expected_end = if entry.crc.is_some() {
+            Some(entry.end.unwrap_or(self.end))
+        } else {
+            entry.end
+        };
+        if expected_end.is_some_and(|end| end != input.pos) {
+            return Err(Error::Malformed("trailing zlib data"));
         }
         if crc.map(crc32fast::Hasher::finalize) != expected {
             return Err(Error::Checksum("pack entry"));
@@ -4482,6 +4493,340 @@ mod oversized_and_streaming_tests {
                 ),
                 Err(Error::Limit("object size"))
             ));
+        }
+        Ok(())
+    }
+
+    /// Deterministic SplitMix64 PRNG for zero-bloat seeded MBT.
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+    }
+
+    /// BufRead wrapper that yields fixed small/odd/large slices (`chunk_size`)
+    /// to stress zlib header/trailer/chunk-boundary streaming splits.
+    struct FragmentedBufReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk_size: usize,
+    }
+    impl Read for FragmentedBufReader<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let buf = self.fill_buf()?;
+            let n = buf.len().min(out.len());
+            out[..n].copy_from_slice(&buf[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+    impl BufRead for FragmentedBufReader<'_> {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            let end = (self.pos + self.chunk_size).min(self.data.len());
+            Ok(&self.data[self.pos..end])
+        }
+        fn consume(&mut self, amt: usize) {
+            self.pos = (self.pos + amt).min(self.data.len());
+        }
+    }
+
+    /// Independent full-buffer oracle derived directly from the object/limit spec.
+    fn full_buffer_verify_oracle(
+        compressed: &[u8],
+        oid: Oid,
+        kind: ObjectKind,
+        expected_size: usize,
+    ) -> bool {
+        if expected_size > object_limit_for_kind(kind) {
+            return false;
+        }
+        let Ok(raw) = loose::inflate(compressed, expected_size) else {
+            return false;
+        };
+        if raw.len() != expected_size {
+            return false;
+        }
+        loose::object_id(oid.kind(), kind, &raw).is_ok_and(|actual| actual == oid)
+    }
+
+    #[test]
+    fn mbt_streaming_verify_and_kind_limits_agree_with_oracle_and_c_git()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runs = std::env::var("RGIT_MBT_RUNS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(64);
+        let chunk_sizes = [1usize, 2, 7, 513, 4096, 65_535, 65_536, 65_537, 131_072];
+        let scratch_sizes = [1usize, 17, 4096, 65_536, 131_072];
+        let kinds = [
+            ObjectKind::Blob,
+            ObjectKind::Commit,
+            ObjectKind::Tree,
+            ObjectKind::Tag,
+        ];
+        let mut deflater = zlib_rs::Deflate::new(1, true, 15);
+        let mut z_scratch = [0u8; 64 * 1024];
+        let mut stream = Inflate::new(true, 15);
+
+        for seed in 0..runs as u64 {
+            let mut rng = SplitMix64(seed ^ 0x517c_c1b7_2722_0a95);
+            let hash = if rng.next() & 1 == 0 {
+                HashKind::Sha1
+            } else {
+                HashKind::Sha256
+            };
+            let kind = kinds[(rng.next() as usize) % kinds.len()];
+            let len_choice = (rng.next() as usize) % 7;
+            let len = match len_choice {
+                0 => 0,
+                1 => 1,
+                2 => 64 * 1024 - 1,
+                3 => 64 * 1024,
+                4 => 64 * 1024 + 1,
+                5 => 128 * 1024 + ((rng.next() as usize) % 512),
+                _ => (rng.next() as usize) % 4096,
+            };
+            let mut payload = vec![0u8; len];
+            for b in &mut payload {
+                *b = rng.next() as u8;
+            }
+            let oid = loose::object_id(hash, kind, &payload)?;
+            let mut comp = Vec::new();
+            deflater.reset();
+            crate::write::object::compress_with(
+                &mut comp,
+                b"",
+                &payload,
+                &mut deflater,
+                &mut z_scratch,
+            )?;
+
+            let mutation = (rng.next() as usize) % 8;
+            let mut declared_size = len;
+            match mutation {
+                0 => {} // Valid
+                1 if !comp.is_empty() => {
+                    // 1-bit flip inside compressed payload
+                    let idx = (rng.next() as usize) % comp.len();
+                    let bit = 1u8 << ((rng.next() as usize) % 8);
+                    comp[idx] ^= bit;
+                }
+                2 if !payload.is_empty() => {
+                    // Forged valid zlib stream with 1-bit flipped inflated payload (OID mismatch)
+                    let idx = (rng.next() as usize) % payload.len();
+                    payload[idx] ^= 1u8 << ((rng.next() as usize) % 8);
+                    comp.clear();
+                    deflater.reset();
+                    crate::write::object::compress_with(
+                        &mut comp,
+                        b"",
+                        &payload,
+                        &mut deflater,
+                        &mut z_scratch,
+                    )?;
+                }
+                3 => {
+                    declared_size = len.saturating_add(1);
+                }
+                4 if len > 0 => {
+                    declared_size = len - 1;
+                }
+                5 if comp.len() > 1 => {
+                    let cut = 1 + ((rng.next() as usize) % comp.len().min(16));
+                    comp.truncate(comp.len().saturating_sub(cut));
+                }
+                6 => {
+                    let extra = 1 + ((rng.next() as usize) % 32);
+                    for _ in 0..extra {
+                        comp.push(rng.next() as u8);
+                    }
+                }
+                7 => {
+                    declared_size = object_limit_for_kind(kind) + 1;
+                }
+                _ => {}
+            }
+
+            let chunk_size = chunk_sizes[(rng.next() as usize) % chunk_sizes.len()];
+            let scratch_len = scratch_sizes[(rng.next() as usize) % scratch_sizes.len()];
+            let mut scratch = vec![0u8; scratch_len];
+            let mut reader = FragmentedBufReader {
+                data: &comp,
+                pos: 0,
+                chunk_size,
+            };
+
+            VERIFY_STREAM_MAX_SCRATCH.set(0);
+            let mut comp_seen = 0usize;
+            let streaming_res = verify_object_id_streaming(
+                &mut reader,
+                oid,
+                kind,
+                declared_size,
+                &mut stream,
+                &mut scratch,
+                |slice| {
+                    comp_seen += slice.len();
+                    Ok(())
+                },
+            );
+            let oracle_ok = full_buffer_verify_oracle(&comp, oid, kind, declared_size);
+            assert_eq!(
+                streaming_res.is_ok(),
+                oracle_ok,
+                "MBT mismatch seed={seed} hash={hash:?} kind={kind:?} len={len} mutation={mutation} chunk={chunk_size} scratch={scratch_len}: streaming={streaming_res:?} oracle={oracle_ok}"
+            );
+            assert!(
+                VERIFY_STREAM_MAX_SCRATCH.get() <= STREAM_VERIFY_CHUNK,
+                "seed={seed}: scratch exceeded 64 KiB cap: {}",
+                VERIFY_STREAM_MAX_SCRATCH.get()
+            );
+            if streaming_res.is_ok() {
+                assert_eq!(
+                    comp_seen,
+                    comp.len(),
+                    "seed={seed}: compressed byte accounting mismatch"
+                );
+            }
+        }
+
+        // Pinned regression + black-box C Git oracle:
+        // Last physical record in a packfile is a >= 1 MiB direct blob with 16 bytes
+        // of trailing garbage before the pack trailer AND a forged `.idx` CRC32 covering
+        // only `entry.offset..zlib_end`. Both `Pack::stream_direct_blob` (used by
+        // `pack_inventory_verified` / `fsck`), `Pack::read` (WindowReader path), and
+        // `verify_raw_base_streaming` MUST reject it fail-closed, agreeing with `git verify-pack`.
+        let large_len = 1024 * 1024 + 1024;
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let (zbytes, blob_oid) =
+                stream_compress_repeating(hash, ObjectKind::Blob, b'T', large_len)?;
+            let mut pack = Vec::new();
+            pack.extend_from_slice(b"PACK");
+            pack.extend_from_slice(&2u32.to_be_bytes());
+            pack.extend_from_slice(&1u32.to_be_bytes());
+            let rec_start = pack.len();
+            transfer::full_object_header(&mut pack, ObjectKind::Blob, large_len);
+            pack.extend_from_slice(&zbytes);
+            let zlib_end = pack.len();
+            // Append 16 trailing garbage bytes before pack trailer!
+            pack.extend_from_slice(&[0xde; 16]);
+            let pack_hash = loose::checksum(hash, pack.as_slice())?;
+            pack.extend_from_slice(pack_hash.as_bytes());
+            // Forge CRC matching ONLY `rec_start..zlib_end` (excluding trailing garbage).
+            let forged_crc = crc32fast::hash(&pack[rec_start..zlib_end]);
+            let mut entries = BTreeMap::new();
+            entries.insert(blob_oid, (rec_start as u64, forged_crc));
+            let idx = transfer::encode_index(pack_hash, &entries)?;
+
+            let dir = tempfile::tempdir()?;
+            let hash_name = match hash {
+                HashKind::Sha1 => "sha1",
+                HashKind::Sha256 => "sha256",
+            };
+            let init = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(["init", "-q", "-b", "main", "--object-format", hash_name])
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", dir.path().join("no-global"))
+                .output()?;
+            assert!(init.status.success(), "{init:?}");
+            let pack_hex = String::from_utf8(pack_hash.to_hex().map_err(Error::from)?)?;
+            let pack_dir = dir.path().join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+            let pack_file = pack_dir.join(format!("pack-{pack_hex}.pack"));
+            std::fs::write(&pack_file, &pack)?;
+            std::fs::write(pack_dir.join(format!("pack-{pack_hex}.idx")), &idx)?;
+
+            // Black-box C Git oracle MUST reject this pack.
+            let cgit = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(["verify-pack", "-v", &pack_file.to_string_lossy()])
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", dir.path().join("no-global"))
+                .output()?;
+            assert!(
+                !cgit.status.success(),
+                "{hash:?}: C Git verify-pack unexpectedly accepted trailing-garbage last record"
+            );
+
+            // rgit MUST agree across `pack_inventory_verified` (stream_direct_blob),
+            // `ReadSession::bounded` (Pack::read WindowReader), and `verify_raw_base_streaming`.
+            let common = Anchor::open(&dir.path().join(".git"), crate::fsx::Root::GitDir)?;
+            let db = ObjectDatabase::open(&common, hash)?;
+            assert!(
+                ReadSession::new(&db).pack_inventory_verified().is_err(),
+                "{hash:?}: pack_inventory_verified / stream_direct_blob bypassed last-record trailing garbage!"
+            );
+            assert!(
+                ReadSession::bounded(&db, BLOB_OBJECT_LIMIT)
+                    .read(blob_oid)
+                    .is_err(),
+                "{hash:?}: Pack::read WindowReader path bypassed last-record trailing garbage!"
+            );
+            assert!(
+                ReadSession::new(&db)
+                    .verify_raw_base_streaming(blob_oid, 0)
+                    .is_err(),
+                "{hash:?}: verify_raw_base_streaming bypassed last-record trailing garbage!"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scaling_streaming_blob_verification_constant_scratch_and_linear_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = 1024 * 1024; // 1 MiB -> 2 MiB -> 4 MiB
+        let mut stream = Inflate::new(true, 15);
+        // Deliberately pass a 256 KiB scratch buffer to prove streaming caps to <= 64 KiB!
+        let mut scratch = vec![0u8; 256 * 1024];
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let mut verified_bytes = Vec::new();
+            let mut inflated_in_bytes = Vec::new();
+            for mult in [1usize, 2, 4] {
+                let sz = base * mult;
+                let (comp, oid) = stream_compress_repeating(hash, ObjectKind::Blob, b'S', sz)?;
+                VERIFY_STREAM_MAX_SCRATCH.set(0);
+                VERIFY_STREAM_BYTES.set(0);
+                loose::INFLATE_BYTES.set(0);
+                verify_object_id_streaming(
+                    &mut comp.as_slice(),
+                    oid,
+                    ObjectKind::Blob,
+                    sz,
+                    &mut stream,
+                    &mut scratch,
+                    |_| Ok(()),
+                )?;
+                assert!(
+                    VERIFY_STREAM_MAX_SCRATCH.get() <= STREAM_VERIFY_CHUNK,
+                    "{hash:?} mult={mult}: scratch grew past O(1) 64 KiB cap: {}",
+                    VERIFY_STREAM_MAX_SCRATCH.get()
+                );
+                verified_bytes.push(VERIFY_STREAM_BYTES.get());
+                inflated_in_bytes.push(loose::INFLATE_BYTES.get());
+            }
+            // Exact 1x : 2x : 4x linear scaling of verified output bytes.
+            assert_eq!(
+                verified_bytes[1],
+                verified_bytes[0] * 2,
+                "{hash:?}: 2n verified bytes"
+            );
+            assert_eq!(
+                verified_bytes[2],
+                verified_bytes[0] * 4,
+                "{hash:?}: 4n verified bytes"
+            );
+            // Compressed bytes consumed must scale linearly (<= 4.5x for 4n, zero O(n^2) rescan).
+            assert!(
+                inflated_in_bytes[2] * 10 <= inflated_in_bytes[0] * 45,
+                "{hash:?}: superlinear compressed input reads across n/2n/4n: {inflated_in_bytes:?}"
+            );
         }
         Ok(())
     }

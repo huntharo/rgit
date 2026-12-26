@@ -46,14 +46,15 @@ pub(super) fn read_bounded(
         std::io::BufReader::with_capacity(LOOSE_STREAM_CHUNK, file.take(max_compressed as u64 + 1));
     let mut hash = Checksum::new(oid.kind());
     let mut header_buf = Vec::new();
-    let mut parsed_header: Option<ObjectHeader> = None;
+    let mut parsed_header: Option<(ObjectHeader, u64)> = None;
     let mut data = Vec::new();
+    let compressed_seen = std::cell::Cell::new(0u64);
     inflate_chunks(
         &mut input,
         max_inflated,
         &mut Inflate::new(true, 15),
         &mut vec![0; LOOSE_STREAM_CHUNK],
-        |_| {},
+        |used| compressed_seen.set(compressed_seen.get().saturating_add(used.len() as u64)),
         |mut chunk| {
             hash.update(chunk);
             if parsed_header.is_none() {
@@ -74,13 +75,16 @@ pub(super) fn read_bounded(
                     return Err(Error::Limit("object size"));
                 }
                 let kind_comp_limit = kind_limit.saturating_add(COMPRESSED_OVERHEAD) as u64;
-                if meta.len > kind_comp_limit {
+                if meta.len > kind_comp_limit || compressed_seen.get() > kind_comp_limit {
                     return Err(Error::Limit("repository file size"));
                 }
-                parsed_header = Some(header);
+                parsed_header = Some((header, kind_comp_limit));
                 chunk = &chunk[n..];
             }
-            if let Some(header) = parsed_header {
+            if let Some((header, kind_comp_limit)) = parsed_header {
+                if compressed_seen.get() > kind_comp_limit {
+                    return Err(Error::Limit("repository file size"));
+                }
                 let next_len = data.len().saturating_add(chunk.len());
                 if next_len > header.size {
                     return Err(rgit_kernel::KernelError::ObjectLengthMismatch.into());
@@ -95,10 +99,20 @@ pub(super) fn read_bounded(
     if !input.fill_buf()?.is_empty() {
         return Err(Error::Malformed("trailing zlib data"));
     }
-    let header = match parsed_header {
-        Some(h) => h,
-        None => ObjectHeader::parse(&header_buf)?.0,
+    let (header, kind_comp_limit) = match parsed_header {
+        Some(parsed) => parsed,
+        None => {
+            let header = ObjectHeader::parse(&header_buf)?.0;
+            let kind_limit = limit_for_kind(header.kind, caller_limit);
+            (
+                header,
+                kind_limit.saturating_add(COMPRESSED_OVERHEAD) as u64,
+            )
+        }
     };
+    if compressed_seen.get() > kind_comp_limit {
+        return Err(Error::Limit("repository file size"));
+    }
     if data.len() != header.size {
         return Err(rgit_kernel::KernelError::ObjectLengthMismatch.into());
     }
@@ -199,12 +213,13 @@ pub(crate) fn inspect(objects: &Anchor, path: &[u8], id: Oid) -> Result<Object, 
     let mut data = Vec::new();
     let mut header = None;
     let mut payload_seen = 0usize;
+    let compressed_seen = std::cell::Cell::new(0u64);
     let total = inflate_chunks(
         &mut input,
         BLOB_OBJECT_LIMIT + 32,
         &mut Inflate::new(true, 15),
         &mut vec![0; LOOSE_STREAM_CHUNK],
-        |_| {},
+        |used| compressed_seen.set(compressed_seen.get().saturating_add(used.len() as u64)),
         |chunk| {
             hash.update(chunk);
             if header.is_none() {
@@ -215,7 +230,8 @@ pub(crate) fn inspect(objects: &Anchor, path: &[u8], id: Oid) -> Result<Object, 
                     if parsed.size > kind_limit {
                         return Err(Error::Limit("object size"));
                     }
-                    if meta.len > (kind_limit + COMPRESSED_OVERHEAD) as u64 {
+                    let kind_comp_limit = (kind_limit + COMPRESSED_OVERHEAD) as u64;
+                    if meta.len > kind_comp_limit || compressed_seen.get() > kind_comp_limit {
                         return Err(Error::Limit("repository file size"));
                     }
                     payload_seen = data.len() - offset;
@@ -227,9 +243,12 @@ pub(crate) fn inspect(objects: &Anchor, path: &[u8], id: Oid) -> Result<Object, 
                     } else {
                         data.drain(..offset);
                     }
-                    header = Some((parsed, offset));
+                    header = Some((parsed, offset, kind_comp_limit));
                 }
-            } else if let Some((parsed, _)) = header {
+            } else if let Some((parsed, _, kind_comp_limit)) = header {
+                if compressed_seen.get() > kind_comp_limit {
+                    return Err(Error::Limit("repository file size"));
+                }
                 payload_seen = payload_seen.saturating_add(chunk.len());
                 if payload_seen > parsed.size {
                     return Err(rgit_kernel::KernelError::ObjectLengthMismatch.into());
@@ -243,7 +262,11 @@ pub(crate) fn inspect(objects: &Anchor, path: &[u8], id: Oid) -> Result<Object, 
             Ok(())
         },
     )?;
-    let (header, offset) = header.ok_or(rgit_kernel::KernelError::InvalidObjectHeader)?;
+    let (header, offset, kind_comp_limit) =
+        header.ok_or(rgit_kernel::KernelError::InvalidObjectHeader)?;
+    if compressed_seen.get() > kind_comp_limit {
+        return Err(Error::Limit("repository file size"));
+    }
     if !input.fill_buf()?.is_empty() {
         return Err(Error::Malformed("trailing zlib data"));
     }
