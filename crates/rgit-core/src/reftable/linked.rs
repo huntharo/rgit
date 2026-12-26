@@ -2,8 +2,8 @@
 //! records by namespace before sorting, never by comparing the two indices.
 //! The common stack's private records belong to the main worktree.
 use super::{
-    Change, DIR, Error, FormatError, Header, LIST, Layer, LogChange, RefValue, Stack, Table,
-    failpoint, file, lock_layers, merge, read, split_log_key, stage_list,
+    Change, DIR, Error, FormatError, Header, LIST, Layer, LogChange, Plan, RefValue, Stack,
+    StagedList, Table, failpoint, file, lock_layers, merge, read, split_log_key, stage_list,
 };
 use crate::{fsx::Anchor, store::refs::is_per_worktree, write::LockFile};
 
@@ -49,24 +49,32 @@ fn locked_table(stack: &Stack, dir: &Anchor) -> Result<(Vec<Layer>, Table), Erro
 
 // Stage the entire list and its durable table before allowing either rename.
 // Preserve the main worktree's private records verbatim, including tombstones.
-fn stage(
-    dir: &Anchor,
+fn stage<'a>(
+    dir: &'a Anchor,
     lock: &mut LockFile<'_>,
     mut original: Table,
     mut edited: Table,
     private: bool,
-) -> Result<bool, Error> {
+) -> Result<Option<StagedList<'a>>, Error> {
     select(&mut edited, private)?;
     let mut visible = original.clone();
     select(&mut visible, private)?;
     if visible.refs == edited.refs && visible.logs == edited.logs {
-        return Ok(false);
+        return Ok(None);
     }
     select(&mut original, !private)?;
     append(&mut edited, original);
     let bytes = file::encode(&edited)?;
-    stage_list(dir, lock, &[], edited.header, &bytes)?;
-    Ok(true)
+    stage_list(dir, lock, &[], edited.header, bytes).map(Some)
+}
+
+fn stage_plan<'a>(
+    dir: &'a Anchor,
+    lock: &mut LockFile<'_>,
+    plan: Option<&'a Plan<'_>>,
+) -> Result<Option<StagedList<'a>>, Error> {
+    plan.map(|plan| stage_list(dir, lock, &plan.prefix, plan.header, plan.bytes.as_slice()))
+        .transpose()
 }
 
 // Separate directory renames cannot be atomic together. Publish shared
@@ -74,11 +82,11 @@ fn stage(
 fn publish_pair(
     shared: LockFile<'_>,
     local: LockFile<'_>,
-    shared_changed: bool,
-    local_changed: bool,
+    shared_list: Option<StagedList<'_>>,
+    local_list: Option<StagedList<'_>>,
     before_publish: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
-    if shared_changed || local_changed {
+    if shared_list.is_some() || local_list.is_some() {
         shared.sync_content()?;
         local.sync_content()?;
         failpoint("reftable.table-written")?;
@@ -88,12 +96,12 @@ fn publish_pair(
     before_publish()?;
     shared.confirm_ownership()?;
     local.confirm_ownership()?;
-    if shared_changed {
-        shared.publish_synced()?;
+    if let Some(list) = shared_list {
+        list.publish_synced(shared)?;
         failpoint("reftable.after-common")?;
     }
-    if local_changed {
-        local.publish_synced()?;
+    if let Some(list) = local_list {
+        list.publish_synced(local)?;
         failpoint("reftable.after-local")?;
     }
     Ok(())
@@ -152,24 +160,16 @@ impl Stack {
             &private_checks,
             scripting,
         )?;
-        let mut update = None;
-        for (dir, lock, plan) in [
-            (&shared_dir, &mut shared_lock, &common),
-            (&local_dir, &mut local_lock, &own),
-        ] {
-            if let Some(plan) = plan {
-                stage_list(dir, lock, &plan.prefix, plan.header, &plan.bytes)?;
-                update = update.max(Some(plan.header.max));
-            }
-        }
+        let shared_list = stage_plan(&shared_dir, &mut shared_lock, common.as_ref())?;
+        let local_list = stage_plan(&local_dir, &mut local_lock, own.as_ref())?;
         publish_pair(
             shared_lock,
             local_lock,
-            common.is_some(),
-            own.is_some(),
+            shared_list,
+            local_list,
             before_publish,
         )?;
-        Ok(update)
+        Ok(common.iter().chain(&own).map(|plan| plan.header.max).max())
     }
 
     pub(super) fn edit_linked(

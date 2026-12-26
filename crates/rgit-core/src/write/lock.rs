@@ -155,6 +155,8 @@ enum Publication {
     ReplaceReadOnly,
 }
 
+type SuccessorCheck<'a> = &'a dyn Fn(&ObservedTarget) -> bool;
+
 enum LockHandle {
     File(File),
     #[cfg(windows)]
@@ -641,18 +643,28 @@ impl<'a> LockFile<'a> {
     /// Rename an already synced lock and sync its parent. Keep the
     /// reachability and ownership rechecks adjacent to the publication.
     pub(crate) fn publish_synced(self) -> Result<(), Error> {
-        self.publish(Publication::Replace)
+        self.publish(Publication::Replace, None)
+    }
+
+    /// Require evidence from a replacement target that it incorporates our
+    /// publication. Only an anchored rename in a still-reachable parent is
+    /// eligible. An accepted successor still goes through directory sync.
+    pub(crate) fn publish_synced_with_successor(
+        self,
+        check: SuccessorCheck<'_>,
+    ) -> Result<(), Error> {
+        self.publish(Publication::Replace, Some(check))
     }
 
     /// Publish a generated file over a prior read-only copy. Windows needs
     /// an explicit rename flag to match Unix's replacement behavior.
     pub(crate) fn publish_replacing_readonly(self) -> Result<(), Error> {
-        self.publish(Publication::ReplaceReadOnly)
+        self.publish(Publication::ReplaceReadOnly, None)
     }
 
     pub(crate) fn commit_new(self) -> Result<(), Error> {
         self.sync_content()?;
-        self.publish(Publication::New)
+        self.publish(Publication::New, None)
     }
 
     /// Publish a file that may be lost or damaged without consequence. Its
@@ -661,17 +673,25 @@ impl<'a> LockFile<'a> {
     /// treat such content as absent, and nothing may depend on it.
     pub(crate) fn commit_hint(self) -> Result<(), Error> {
         self.sync_content()?;
-        self.install(Publication::Replace)
+        self.install(Publication::Replace, None)
     }
 
-    fn publish(self, publication: Publication) -> Result<(), Error> {
+    fn publish(
+        self,
+        publication: Publication,
+        successor: Option<SuccessorCheck<'_>>,
+    ) -> Result<(), Error> {
         // Nothing may be named while content it depends on (objects, this
         // lock, reflog lines) could still be lost from a drive cache.
         crate::fsx::settle()?;
-        self.install(publication)
+        self.install(publication, successor)
     }
 
-    fn install(mut self, publication: Publication) -> Result<(), Error> {
+    fn install(
+        mut self,
+        publication: Publication,
+        successor: Option<SuccessorCheck<'_>>,
+    ) -> Result<(), Error> {
         super::failpoint("lock.before-rename")?;
         if let Some(guard) = &self.private {
             guard.confirm_ownership()?;
@@ -723,38 +743,37 @@ impl<'a> LockFile<'a> {
                 self.trace("publish");
                 #[cfg(test)]
                 tests::after_rename_hook();
+                // The Windows deny-delete handle protects the source through
+                // rename. Let a later writer replace it before observation.
+                #[cfg(windows)]
+                drop(self.file.take());
+                super::failpoint("lock.renamed-unverified")
+                    .map_err(|source| unsynced(target_display.clone(), source))?;
+                #[cfg(windows)]
+                let inspect = true;
                 #[cfg(not(windows))]
-                {
-                    super::failpoint("lock.renamed-unverified")
-                        .map_err(|source| unsynced(target_display.clone(), source))?;
+                let inspect = {
                     let observed = root.lstat(target_rel).ok().flatten();
-                    // Our lock was released by the rename, so a successor
-                    // writer may already have taken the lock and replaced
-                    // (or removed) the target. That successor observed our
-                    // publication, which happened inside the held directory.
-                    // The outcome is uncertain only when the root no longer
-                    // reaches that directory, not merely when the target
-                    // changed after us (PWR-504).
-                    if observed.and_then(|meta| Identity::of_id(meta.id)) != Some(self.identity)
-                        && !self.parent_reachable_from_root()
-                    {
+                    // The rename released our lock. A successor can replace
+                    // the target without making its parent unreachable
+                    // (PWR-504). Only callers requesting evidence need to
+                    // inspect the replacement contents on Unix.
+                    let changed =
+                        observed.and_then(|meta| Identity::of_id(meta.id)) != Some(self.identity);
+                    if changed && !self.parent_reachable_from_root() {
                         return Err(Error::Other(Box::new(LockPublishedUnreachableError {
                             target: target_display,
                             observed: observed.map(|meta| (meta.id.volume, meta.id.index)),
                         })));
                     }
-                }
-                #[cfg(windows)]
+                    changed && successor.is_some()
+                };
+                if inspect
+                    && let Some(observed) = observe_anchored(root, target_rel, self.identity)
+                    && !successor
+                        .is_some_and(|check| self.parent_reachable_from_root() && check(&observed))
                 {
-                    // The deny-delete handle protects the source through the
-                    // rename. Release it after publication so a later writer
-                    // can replace the visible reference while we observe it.
-                    drop(self.file.take());
-                    super::failpoint("lock.renamed-unverified")
-                        .map_err(|source| unsynced(target_display.clone(), source))?;
-                    if let Some(observed) = observe_anchored(root, target_rel, self.identity) {
-                        return Err(uncertain(target_display, self.identity, observed));
-                    }
+                    return Err(uncertain(target_display, self.identity, observed));
                 }
                 #[cfg(not(windows))]
                 drop(self.file.take());
@@ -1073,11 +1092,19 @@ fn uncertain(target: PathBuf, ours: Identity, observed: ObservedTarget) -> Error
     }))
 }
 
-#[cfg(windows)]
 fn observe_anchored(root: &Anchor, target: &[u8], ours: Identity) -> Option<ObservedTarget> {
-    match root.open_observation(target) {
+    #[cfg(windows)]
+    let opened = root.open_observation(target);
+    #[cfg(not(windows))]
+    let opened = root.open_read(target);
+    match opened {
         Ok((file, metadata)) => {
-            let id = Identity { id: metadata.id };
+            let Some(id) = Identity::of_id(metadata.id) else {
+                return Some(ObservedTarget::unavailable(
+                    None,
+                    &std::io::ErrorKind::InvalidData.into(),
+                ));
+            };
             if id == ours {
                 None
             } else if matches!(metadata.kind, crate::fsx::Kind::File { .. }) {
@@ -1091,7 +1118,7 @@ fn observe_anchored(root: &Anchor, target: &[u8], ours: Identity) -> Option<Obse
             || {
                 root.lstat(target)
                     .map_err(into_io)?
-                    .map(|meta| Identity { id: meta.id })
+                    .and_then(|meta| Identity::of_id(meta.id))
                     .ok_or_else(|| std::io::ErrorKind::NotFound.into())
             },
             ours,
@@ -1282,7 +1309,7 @@ impl std::fmt::Display for ObservedTarget {
     }
 }
 
-/// A Windows lock rename succeeded, but the target could not be confirmed
+/// A lock rename succeeded, but the target could not be confirmed
 /// to still have the lock's identity. The target may already have been
 /// replaced, moved, or become unavailable. The error reports what can be
 /// observed through the root and no publication is rolled back.
