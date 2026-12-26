@@ -671,6 +671,7 @@ impl<'a> Inputs<'a> {
             .cloned()
             .collect();
         let planned_packs = load_planned_packs(&storage.objects, storage.hash);
+        let planned_ids: BTreeSet<Oid> = planned_packs.keys().copied().collect();
         let explicit_recompute = strategy.aggressive || options.no_reuse_delta;
         let auto_promote = if explicit_recompute || !full_repack || selected.is_empty() {
             record_bloat_telemetry(crate::store::pack::PackBloatReport::default(), false);
@@ -688,7 +689,7 @@ impl<'a> Inputs<'a> {
                 RepackPlannerMode::Auto => {
                     let report = self
                         .reader
-                        .inspect_pack_bloat(&eligible_packs, &planned_packs)?;
+                        .inspect_pack_bloat(&eligible_packs, &planned_ids)?;
                     let promote = report.should_promote(planner_policy.auto_bloat_min_bytes);
                     record_bloat_telemetry(report, promote);
                     promote
@@ -1027,39 +1028,22 @@ impl<'a> Inputs<'a> {
                 self.retire(&pack, name)?;
             }
         }
-        let used_hierarchical_planner =
-            !staged.is_empty() && (force_recompute || options.max_pack_size.is_some());
-        let all_eligible_planned = !eligible_packs.is_empty()
-            && eligible_packs.iter().all(|name| {
-                idx_pack_hash(name, storage.hash).is_some_and(|oid| planned_packs.contains(&oid))
-            });
-        let loose_bytes: u64 = self.loose.values().map(|m| m.len).sum();
-        let eligible_bytes: u64 = eligible_packs
-            .iter()
-            .filter_map(|name| self.pack_files.get(&sibling(name, b".pack")).map(|m| m.len))
-            .sum();
-        let small_loose_tail = self.loose.len().saturating_mul(10) <= selected.len()
-            && loose_bytes.saturating_mul(10) <= eligible_bytes
-            && (planner_policy.auto_bloat_min_bytes == 0
-                || loose_bytes < planner_policy.auto_bloat_min_bytes);
-        let inherited_planned = !staged.is_empty()
-            && !used_hierarchical_planner
-            && planner_policy.mode != RepackPlannerMode::Legacy
-            && all_eligible_planned
-            && !planned_packs.is_empty()
-            && small_loose_tail;
-        if used_hierarchical_planner || inherited_planned {
-            let live_hashes: BTreeSet<Oid> = final_packs
-                .keys()
-                .filter_map(|name| idx_pack_hash(name, storage.hash))
-                .collect();
-            let mut updated: BTreeSet<Oid> =
-                planned_packs.intersection(&live_hashes).copied().collect();
-            for item in &staged {
-                updated.insert(item.hash);
-            }
-            let _ = store_planned_packs(&storage.objects, storage.hash, &updated);
-        }
+        update_planned_packs_after_repack(
+            &storage.objects,
+            storage.hash,
+            full_repack,
+            planner_policy,
+            force_recompute,
+            options.max_pack_size.is_some(),
+            &eligible_packs,
+            &self.pack_files,
+            self.loose.len(),
+            self.loose.values().map(|m| m.len).sum(),
+            selected.len(),
+            &planned_packs,
+            &final_packs,
+            &staged,
+        );
         Ok(())
     }
 
@@ -1173,9 +1157,11 @@ impl<'a> Inputs<'a> {
             })
             .cloned()
             .collect();
+        let full_repack = options.all && strategy.retire_only.is_none();
         let planned_packs = load_planned_packs(&storage.objects, storage.hash);
+        let planned_ids: BTreeSet<Oid> = planned_packs.keys().copied().collect();
         let explicit_recompute = strategy.aggressive || options.no_reuse_delta;
-        let auto_promote = if explicit_recompute || reachable_selected.is_empty() {
+        let auto_promote = if explicit_recompute || !full_repack || reachable_selected.is_empty() {
             record_bloat_telemetry(crate::store::pack::PackBloatReport::default(), false);
             false
         } else {
@@ -1191,7 +1177,7 @@ impl<'a> Inputs<'a> {
                 RepackPlannerMode::Auto => {
                     let report = self
                         .reader
-                        .inspect_pack_bloat(&eligible_packs, &planned_packs)?;
+                        .inspect_pack_bloat(&eligible_packs, &planned_ids)?;
                     let promote = report.should_promote(planner_policy.auto_bloat_min_bytes);
                     record_bloat_telemetry(report, promote);
                     promote
@@ -1199,7 +1185,10 @@ impl<'a> Inputs<'a> {
             }
         };
         let force_recompute = explicit_recompute || auto_promote;
-        if !force_recompute && options.max_pack_size.is_none() {
+        // `staged_cruft` calls `StagedPack::encode(..., force_recompute, ...)` even
+        // when `options.max_pack_size.is_some()` splits `staged_main`, so verify the
+        // opened catalog whenever reuse may execute for either pack.
+        if !force_recompute && (options.max_pack_size.is_none() || !cruft_selected.is_empty()) {
             self.reader.ensure_inventory_verified()?;
         }
         let roots = if options.write_bitmap && storage.graph_policy()?.is_empty() {
@@ -1475,39 +1464,22 @@ impl<'a> Inputs<'a> {
                 self.prune_expired_loose_files(storage, &expired_ids)?;
             }
         }
-        let used_hierarchical_planner =
-            !staged_main.is_empty() && (force_recompute || options.max_pack_size.is_some());
-        let all_eligible_planned = !eligible_packs.is_empty()
-            && eligible_packs.iter().all(|name| {
-                idx_pack_hash(name, storage.hash).is_some_and(|oid| planned_packs.contains(&oid))
-            });
-        let loose_bytes: u64 = self.loose.values().map(|m| m.len).sum();
-        let eligible_bytes: u64 = eligible_packs
-            .iter()
-            .filter_map(|name| self.pack_files.get(&sibling(name, b".pack")).map(|m| m.len))
-            .sum();
-        let small_loose_tail = self.loose.len().saturating_mul(10) <= reachable_selected.len()
-            && loose_bytes.saturating_mul(10) <= eligible_bytes
-            && (planner_policy.auto_bloat_min_bytes == 0
-                || loose_bytes < planner_policy.auto_bloat_min_bytes);
-        let inherited_planned = !staged_main.is_empty()
-            && !used_hierarchical_planner
-            && planner_policy.mode != RepackPlannerMode::Legacy
-            && all_eligible_planned
-            && !planned_packs.is_empty()
-            && small_loose_tail;
-        if used_hierarchical_planner || inherited_planned {
-            let live_hashes: BTreeSet<Oid> = final_packs
-                .keys()
-                .filter_map(|name| idx_pack_hash(name, storage.hash))
-                .collect();
-            let mut updated: BTreeSet<Oid> =
-                planned_packs.intersection(&live_hashes).copied().collect();
-            for item in &staged_main {
-                updated.insert(item.hash);
-            }
-            let _ = store_planned_packs(&storage.objects, storage.hash, &updated);
-        }
+        update_planned_packs_after_repack(
+            &storage.objects,
+            storage.hash,
+            full_repack,
+            planner_policy,
+            force_recompute,
+            options.max_pack_size.is_some(),
+            &eligible_packs,
+            &self.pack_files,
+            self.loose.len(),
+            self.loose.values().map(|m| m.len).sum(),
+            reachable_selected.len(),
+            &planned_packs,
+            &final_packs,
+            &staged_main,
+        );
         Ok(())
     }
 
@@ -2247,25 +2219,92 @@ fn idx_pack_hash(name: &[u8], hash: rgit_kernel::oid::HashKind) -> Option<Oid> {
     (oid.kind() == hash).then_some(oid)
 }
 
-fn load_planned_packs(objects: &Anchor, hash: rgit_kernel::oid::HashKind) -> BTreeSet<Oid> {
+/// Maximum cumulative un-planned loose bytes that may inherit `rgit-repack-planned`
+/// when `rgit.repackAutoBloatMinBytes = 0` (ratio-only mode).
+const ZERO_MIN_INHERITED_BYTE_CAP: u64 = 64 * 1024;
+
+#[allow(clippy::too_many_arguments)]
+fn update_planned_packs_after_repack(
+    objects: &Anchor,
+    hash: rgit_kernel::oid::HashKind,
+    full_repack: bool,
+    planner_policy: RepackPlannerPolicy,
+    force_recompute: bool,
+    is_split: bool,
+    eligible_packs: &BTreeSet<Vec<u8>>,
+    pack_files: &BTreeMap<Vec<u8>, Meta>,
+    loose_count: usize,
+    loose_bytes: u64,
+    selected_count: usize,
+    planned_packs: &BTreeMap<Oid, u64>,
+    final_packs: &PackInventory,
+    staged_main: &[StagedPack<'_>],
+) {
+    if !full_repack || staged_main.is_empty() {
+        return;
+    }
+    let used_hierarchical_planner = force_recompute || is_split;
+    let inherited_bytes = if used_hierarchical_planner {
+        Some(0u64)
+    } else if planner_policy.mode != RepackPlannerMode::Legacy
+        && eligible_packs.len() == 1
+        && staged_main.len() == 1
+        && let Some(only_eligible) = eligible_packs.iter().next()
+        && let Some(only_oid) = idx_pack_hash(only_eligible, hash)
+        && let Some(&prev_inherited) = planned_packs.get(&only_oid)
+        && loose_count.saturating_mul(10) <= selected_count
+    {
+        let eligible_bytes = pack_files
+            .get(&sibling(only_eligible, b".pack"))
+            .map_or(0, |m| m.len);
+        let abs_cap = if planner_policy.auto_bloat_min_bytes == 0 {
+            ZERO_MIN_INHERITED_BYTE_CAP
+        } else {
+            planner_policy.auto_bloat_min_bytes
+        };
+        let cumulative_cap = abs_cap.min(eligible_bytes / 10);
+        let next_inherited = prev_inherited.saturating_add(loose_bytes);
+        (next_inherited <= cumulative_cap).then_some(next_inherited)
+    } else {
+        None
+    };
+
+    if let Some(inherited) = inherited_bytes {
+        let live_hashes: BTreeSet<Oid> = final_packs
+            .keys()
+            .filter_map(|name| idx_pack_hash(name, hash))
+            .collect();
+        let mut updated: BTreeMap<Oid, u64> = planned_packs
+            .iter()
+            .filter(|(oid, _)| live_hashes.contains(oid))
+            .map(|(&oid, &bytes)| (oid, bytes))
+            .collect();
+        for item in staged_main {
+            updated.insert(item.hash, inherited);
+        }
+        let _ = store_planned_packs(objects, hash, &updated);
+    }
+}
+
+fn load_planned_packs(objects: &Anchor, hash: rgit_kernel::oid::HashKind) -> BTreeMap<Oid, u64> {
     let Ok(Some(info_meta)) = objects.lstat(b"info") else {
-        return BTreeSet::new();
+        return BTreeMap::new();
     };
     if info_meta.kind != Kind::Dir {
-        return BTreeSet::new();
+        return BTreeMap::new();
     }
     let Ok(info) = objects.sub(b"info") else {
-        return BTreeSet::new();
+        return BTreeMap::new();
     };
     let Ok(Some(meta)) = info.lstat(PLANNED_PACKS_FILE) else {
-        return BTreeSet::new();
+        return BTreeMap::new();
     };
     if !matches!(meta.kind, Kind::File { .. }) {
-        return BTreeSet::new();
+        return BTreeMap::new();
     }
-    let max_len = 12 + (MAX_PACKS + 1) * 32;
+    let max_len = 12 + MAX_PACKS * (32 + 8) + 32;
     let Ok(Some(raw)) = crate::store::read_optional(&info, PLANNED_PACKS_FILE, max_len) else {
-        return BTreeSet::new();
+        return BTreeMap::new();
     };
     decode_planned_packs(&raw, hash).unwrap_or_default()
 }
@@ -2273,7 +2312,7 @@ fn load_planned_packs(objects: &Anchor, hash: rgit_kernel::oid::HashKind) -> BTr
 fn store_planned_packs(
     objects: &Anchor,
     hash: rgit_kernel::oid::HashKind,
-    packs: &BTreeSet<Oid>,
+    packs: &BTreeMap<Oid, u64>,
 ) -> Result<(), Error> {
     objects.mkdir(b"info")?;
     let info = objects.sub(b"info")?;
@@ -2296,28 +2335,33 @@ fn hash_tag(hash: rgit_kernel::oid::HashKind) -> u8 {
 
 fn encode_planned_packs(
     hash: rgit_kernel::oid::HashKind,
-    packs: &BTreeSet<Oid>,
+    packs: &BTreeMap<Oid, u64>,
 ) -> Result<Vec<u8>, Error> {
     let count = packs.len().min(MAX_PACKS);
     let width = hash.byte_len();
-    let mut out = Vec::with_capacity(12 + (count + 1) * width);
+    let mut out = Vec::with_capacity(12 + count * (width + 8) + width);
     out.extend_from_slice(PLANNED_PACKS_MAGIC);
     out.push(hash_tag(hash));
     out.extend_from_slice(&[0u8; 3]);
     out.extend_from_slice(&(count as u32).to_be_bytes());
-    for oid in packs.iter().take(count) {
+    for (oid, &inherited_bytes) in packs.iter().take(count) {
         if oid.kind() != hash {
             return Err(crate::store::Error::Malformed("planned pack hash kind").into());
         }
         out.extend_from_slice(oid.as_bytes());
+        out.extend_from_slice(&inherited_bytes.to_be_bytes());
     }
     let checksum = loose::checksum(hash, out.as_slice())?;
     out.extend_from_slice(checksum.as_bytes());
     Ok(out)
 }
 
-fn decode_planned_packs(raw: &[u8], hash: rgit_kernel::oid::HashKind) -> Option<BTreeSet<Oid>> {
+fn decode_planned_packs(
+    raw: &[u8],
+    hash: rgit_kernel::oid::HashKind,
+) -> Option<BTreeMap<Oid, u64>> {
     let width = hash.byte_len();
+    let stride = width + 8;
     if raw.len() < 12 + width || &raw[..4] != PLANNED_PACKS_MAGIC || raw[4] != hash_tag(hash) {
         return None;
     }
@@ -2328,7 +2372,7 @@ fn decode_planned_packs(raw: &[u8], hash: rgit_kernel::oid::HashKind) -> Option<
     if count > MAX_PACKS {
         return None;
     }
-    let body_end = 12usize.checked_add(count.checked_mul(width)?)?;
+    let body_end = 12usize.checked_add(count.checked_mul(stride)?)?;
     if raw.len() != body_end.checked_add(width)? {
         return None;
     }
@@ -2336,17 +2380,18 @@ fn decode_planned_packs(raw: &[u8], hash: rgit_kernel::oid::HashKind) -> Option<
     if actual.as_bytes() != &raw[body_end..] {
         return None;
     }
-    let mut set = BTreeSet::new();
+    let mut map = BTreeMap::new();
     let mut prev: Option<Oid> = None;
-    for chunk in raw[12..body_end].chunks_exact(width) {
-        let oid = Oid::from_bytes(hash, chunk).ok()?;
+    for chunk in raw[12..body_end].chunks_exact(stride) {
+        let oid = Oid::from_bytes(hash, &chunk[..width]).ok()?;
+        let inherited = u64::from_be_bytes(chunk[width..stride].try_into().ok()?);
         if prev.is_some_and(|p| p >= oid) {
             return None;
         }
         prev = Some(oid);
-        set.insert(oid);
+        map.insert(oid, inherited);
     }
-    Some(set)
+    Some(map)
 }
 
 fn resolve_pack_threads(repo: &Repository) -> Result<usize, Error> {
@@ -2545,9 +2590,9 @@ mod tests {
                 Oid::from_bytes(hash, &[0x11; 32][..width]).map_err(crate::store::Error::from)?;
             let oid2 =
                 Oid::from_bytes(hash, &[0x22; 32][..width]).map_err(crate::store::Error::from)?;
-            let set = BTreeSet::from([oid1, oid2]);
-            let encoded = encode_planned_packs(hash, &set)?;
-            assert_eq!(decode_planned_packs(&encoded, hash), Some(set.clone()));
+            let map = BTreeMap::from([(oid1, 0u64), (oid2, 12_345u64)]);
+            let encoded = encode_planned_packs(hash, &map)?;
+            assert_eq!(decode_planned_packs(&encoded, hash), Some(map.clone()));
 
             // Wrong hash kind rejected.
             let other = match hash {

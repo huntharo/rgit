@@ -904,6 +904,8 @@ pub(crate) struct PlannedPack<'a> {
     store: PayloadStore<'a>,
     #[cfg(test)]
     pub(crate) telemetry: PlanTelemetry,
+    #[cfg(test)]
+    pub(crate) path_ids: Vec<u32>,
 }
 
 /// Plan and stream `remaining` objects directly into `writer` in tip-locality DFS order.
@@ -951,6 +953,8 @@ impl<'a> PlannedPack<'a> {
                 store: PayloadStore::with_threshold(staging, 64 * 1024 * 1024),
                 #[cfg(test)]
                 telemetry: PlanTelemetry::default(),
+                #[cfg(test)]
+                path_ids: Vec::new(),
             });
         }
 
@@ -1018,6 +1022,8 @@ impl<'a> PlannedPack<'a> {
             HashMap::with_hasher(OidBuildHasher);
         let mut raw_hist_edges: Vec<Vec<(u32, u32)>> = vec![Vec::new()];
 
+        const NON_FULL_DISCOVERY_MIN_CONTENT: usize = 8;
+
         let mut commit_oids: Vec<(u64, Oid)> = Vec::new();
         let has_rem_commits = kinds.contains(&ObjectKind::Commit);
         let content_rem_count = kinds
@@ -1033,20 +1039,22 @@ impl<'a> PlannedPack<'a> {
                 }
             }
             commit_oids.sort_unstable_by_key(|&(off, oid)| (off, oid));
-        } else if content_rem_count > 0 {
+        } else if content_rem_count >= NON_FULL_DISCOVERY_MIN_CONTENT {
             // Non-full-commit path (e.g. partial reuse where commits were reused):
-            // walk ALL ref tips (HEAD + branches + remotes + tags) across ALL parents
-            // AND discover any remaining commits in `selected`, never capping at
-            // `HEAD` first-parent `>= 4,096`.
-            discover_selected_commits(
+            // run fair multi-ref BFS across HEAD + all ref tips with a budget
+            // proportional to `content_rem_count`, never exhausting HEAD first-parent
+            // before visiting non-HEAD branches and never scanning all of `selected`.
+            let max_commits = content_rem_count.saturating_mul(64).clamp(512, 8_192);
+            discover_selected_commits_bounded(
                 read,
                 hash,
                 selected,
                 &oid_index,
                 head_oid,
                 ref_tips,
+                max_commits,
                 &mut commit_oids,
-            )?;
+            );
         }
 
         let mut parsed_commits: Vec<ParsedCommit> =
@@ -1210,7 +1218,9 @@ impl<'a> PlannedPack<'a> {
         drop(head_diff_pairs);
 
         // Promote regular-file blobs touched in the first-parent window `HEAD..HEAD~32`.
-        let recent_blob_count = if let Some(head) = head_oid {
+        let recent_blob_count = if let Some(head) = head_oid
+            && !commit_walk_order.is_empty()
+        {
             mark_recent_first_parent_blobs(
                 read,
                 hash,
@@ -1329,7 +1339,20 @@ impl<'a> PlannedPack<'a> {
             let mut visited_diff_pairs: HashSet<(ObjectId, ObjectId), OidBuildHasher> =
                 HashSet::with_hasher(OidBuildHasher);
             let mut visited_non_rem: OidSet = HashSet::with_hasher(OidBuildHasher);
+            let mut unassigned_remaining = if walk_only_remaining {
+                usize::MAX
+            } else {
+                (0..n)
+                    .filter(|&i| {
+                        matches!(kinds[i], ObjectKind::Tree | ObjectKind::Blob)
+                            && best_rank[i].load(Ordering::Relaxed) == u32::MAX
+                    })
+                    .count()
+            };
             for (rel, &(root_tree, p_tree)) in rest_walk.iter().enumerate() {
+                if !walk_only_remaining && unassigned_remaining == 0 {
+                    break;
+                }
                 let commit_rank = (head_count + rel) as u32;
                 if walk_only_remaining {
                     if let Some(root_idx) = oid_index.get(root_tree)
@@ -1357,6 +1380,7 @@ impl<'a> PlannedPack<'a> {
                         commit_rank,
                         &oid_index,
                         &best_rank,
+                        &mut unassigned_remaining,
                         &mut visited_non_rem,
                         &mut local_arena,
                         &mut local_assigned,
@@ -1383,24 +1407,29 @@ impl<'a> PlannedPack<'a> {
 
         // Mixed partial-reuse fallback: if `remaining` contained some commits (e.g. a
         // loose commit on `HEAD`) while other commits in `selected` were reused (e.g.
-        // on `refs/remotes/upstream/main`) and left trees/blobs in `remaining` without
-        // a path, discover all commits across all refs & `selected` and walk them.
+        // on `refs/remotes/upstream/main`) and left >= NON_FULL_DISCOVERY_MIN_CONTENT
+        // trees/blobs in `remaining` without a path, run bounded fair multi-ref BFS
+        // across all ref tips and stop as soon as all `remaining` content is assigned.
         if has_rem_commits && remaining.len() < selected.len() && content_rem_count > 0 {
-            let has_unassigned_content = (0..n).any(|i| {
-                matches!(kinds[i], ObjectKind::Tree | ObjectKind::Blob)
-                    && best_rank[i].load(Ordering::Relaxed) == u32::MAX
-            });
-            if has_unassigned_content {
+            let mut unassigned_remaining = (0..n)
+                .filter(|&i| {
+                    matches!(kinds[i], ObjectKind::Tree | ObjectKind::Blob)
+                        && best_rank[i].load(Ordering::Relaxed) == u32::MAX
+                })
+                .count();
+            if unassigned_remaining >= NON_FULL_DISCOVERY_MIN_CONTENT {
+                let max_commits = unassigned_remaining.saturating_mul(64).clamp(512, 8_192);
                 let mut extra_commit_oids: Vec<(u64, Oid)> = Vec::new();
-                discover_selected_commits(
+                discover_selected_commits_bounded(
                     read,
                     hash,
                     selected,
                     &oid_index,
                     head_oid,
                     ref_tips,
+                    max_commits,
                     &mut extra_commit_oids,
-                )?;
+                );
                 let mut extra_parsed: Vec<ParsedCommit> =
                     Vec::with_capacity(extra_commit_oids.len());
                 for &(_, cid) in &extra_commit_oids {
@@ -1434,6 +1463,9 @@ impl<'a> PlannedPack<'a> {
                     HashSet::with_hasher(OidBuildHasher);
                 let mut visited_non_rem: OidSet = HashSet::with_hasher(OidBuildHasher);
                 for (rel, pc) in extra_parsed.iter().enumerate() {
+                    if unassigned_remaining == 0 {
+                        break;
+                    }
                     let Some(root_tree) = pc.tree else {
                         continue;
                     };
@@ -1445,6 +1477,7 @@ impl<'a> PlannedPack<'a> {
                         commit_rank,
                         &oid_index,
                         &best_rank,
+                        &mut unassigned_remaining,
                         &mut visited_non_rem,
                         &mut extra_arena,
                         &mut extra_assigned,
@@ -2308,6 +2341,8 @@ impl<'a> PlannedPack<'a> {
 
         drop(worker_sessions);
         drop(global_arena);
+        #[cfg(test)]
+        let test_path_ids = path_ids.clone();
         drop(path_ids);
         state.store.finish_writes()?;
 
@@ -2375,6 +2410,8 @@ impl<'a> PlannedPack<'a> {
             store: state.store,
             #[cfg(test)]
             telemetry,
+            #[cfg(test)]
+            path_ids: test_path_ids,
         })
     }
 
@@ -3280,19 +3317,23 @@ impl RawObjectLru {
     }
 }
 
-/// Discover all commits in `selected \ remaining` across ALL ref tips (HEAD,
-/// local branches, remote tracking refs, tags peeled to commits) following ALL
-/// merge parents, plus any unvisited commits in `selected` classified via
-/// header-only pack scanning — never truncating at `HEAD` first-parent `>= 4,096`.
-fn discover_selected_commits(
+/// Bounded fair multi-ref BFS discovering commits in `selected \ remaining`
+/// across ALL ref tips (HEAD, local branches, remote tracking refs, peeled tags)
+/// up to `max_commits`. Seeding every ref tip at BFS distance 0 guarantees that
+/// non-HEAD branches (such as `refs/remotes/upstream/main`) are visited even when
+/// `HEAD` has > 4,096 commits, while strictly bounding work for partial loose tails
+/// without scanning all of `selected`.
+#[allow(clippy::too_many_arguments)]
+fn discover_selected_commits_bounded(
     read: &mut ReadSession<&ObjectDatabase>,
     hash: HashKind,
     selected: &BTreeSet<Oid>,
     oid_index: &OidFanout<'_>,
     head_oid: Option<Oid>,
     ref_tips: &[Oid],
+    max_commits: usize,
     out: &mut Vec<(u64, Oid)>,
-) -> Result<(), Error> {
+) {
     let mut q: VecDeque<Oid> = VecDeque::new();
     let mut seen_c: OidSet = HashSet::with_hasher(OidBuildHasher);
     let mut parents = Vec::with_capacity(4);
@@ -3300,10 +3341,7 @@ fn discover_selected_commits(
     let mut enqueue_seed = |seed: Oid, read: &mut ReadSession<&ObjectDatabase>| {
         let mut cur = seed;
         for _ in 0..16 {
-            if !selected.contains(&cur) {
-                return;
-            }
-            if seen_c.contains(&cur.into()) {
+            if !selected.contains(&cur) || seen_c.contains(&cur.into()) {
                 return;
             }
             let Ok(obj) = read.read_arc(cur) else {
@@ -3330,12 +3368,21 @@ fn discover_selected_commits(
     if let Some(head) = head_oid {
         enqueue_seed(head, read);
     }
-    for &tip in ref_tips {
+    let mut sorted_tips: Vec<Oid> = ref_tips.to_vec();
+    sorted_tips.sort_unstable();
+    sorted_tips.dedup();
+    for tip in sorted_tips {
         enqueue_seed(tip, read);
     }
 
     while let Some(cid) = q.pop_front() {
+        if out.len() >= max_commits {
+            break;
+        }
         out.push((u64::MAX, cid));
+        if out.len() >= max_commits {
+            break;
+        }
         if let Ok(obj) = read.read_arc(cid)
             && obj.kind == ObjectKind::Commit
         {
@@ -3347,41 +3394,7 @@ fn discover_selected_commits(
             }
         }
     }
-
-    // Catch any commits in `selected \ remaining` not reachable from `ref_tips`
-    // (e.g. detached/reflog commits or callers with empty `ref_tips`).
-    let extra_selected: Vec<Oid> = selected
-        .iter()
-        .copied()
-        .filter(|oid| !oid_index.contains(*oid) && !seen_c.contains(&(*oid).into()))
-        .collect();
-    if !extra_selected.is_empty() {
-        let mut extra_kinds: Vec<Option<ObjectKind>> = vec![None; extra_selected.len()];
-        let mut extra_offsets: Vec<u64> = vec![u64::MAX; extra_selected.len()];
-        if extra_selected.len() >= 64 {
-            let extra_fanout = OidFanout::new(&extra_selected);
-            read.classify_packed_kinds(
-                &extra_selected,
-                |oid| extra_fanout.get(oid),
-                &mut extra_kinds,
-                &mut extra_offsets,
-            )?;
-        }
-        for (i, &oid) in extra_selected.iter().enumerate() {
-            let kind = match extra_kinds[i] {
-                Some(k) => k,
-                None => match read.read_header(oid) {
-                    Ok((k, _)) => k,
-                    Err(_) => continue,
-                },
-            };
-            if kind == ObjectKind::Commit && seen_c.insert(oid.into()) {
-                out.push((extra_offsets[i], oid));
-            }
-        }
-    }
     out.sort_unstable_by_key(|&(off, oid)| (off, oid));
-    Ok(())
 }
 
 fn parse_commit_all_parents(raw: &[u8], hash: HashKind, out: &mut Vec<Oid>) {
@@ -3893,6 +3906,7 @@ fn walk_tree_incremental(
     commit_rank: u32,
     oid_index: &OidFanout<'_>,
     best_rank: &[AtomicU32],
+    unassigned_remaining: &mut usize,
     visited_trees: &mut OidSet,
     local_arena: &mut PathArena,
     local_assigned: &mut Vec<(u32, u32, u32)>,
@@ -3914,6 +3928,9 @@ fn walk_tree_incremental(
         name_len: 0,
     }];
     while let Some(frame) = stack.pop() {
+        if *unassigned_remaining == 0 {
+            break;
+        }
         if frame.depth > MAX_TREE_WALK_DEPTH {
             continue;
         }
@@ -3926,11 +3943,15 @@ fn walk_tree_incremental(
                 &name_arena[frame.name_start..frame.name_start + frame.name_len],
             );
         }
-        if let Some(idx) = oid_index.get(frame.tree_oid)
-            && claim_min_rank(best_rank, idx as usize, commit_rank)
-        {
-            let lpid = local_arena.intern(&path_buf);
-            local_assigned.push((idx, commit_rank, lpid));
+        if let Some(idx) = oid_index.get(frame.tree_oid) {
+            let was_unassigned = best_rank[idx as usize].load(Ordering::Relaxed) == u32::MAX;
+            if claim_min_rank(best_rank, idx as usize, commit_rank) {
+                if was_unassigned {
+                    *unassigned_remaining = unassigned_remaining.saturating_sub(1);
+                }
+                let lpid = local_arena.intern(&path_buf);
+                local_assigned.push((idx, commit_rank, lpid));
+            }
         }
         if !visited_trees.insert(frame.tree_oid.into()) {
             continue;
@@ -3959,16 +3980,20 @@ fn walk_tree_incremental(
                         name_len: entry.name.len(),
                     });
                 }
-            } else if let Some(idx) = oid_index.get(entry.oid)
-                && claim_min_rank(best_rank, idx as usize, commit_rank)
-            {
-                path_buf.truncate(base_len);
-                if base_len > 0 {
-                    path_buf.push(b'/');
+            } else if let Some(idx) = oid_index.get(entry.oid) {
+                let was_unassigned = best_rank[idx as usize].load(Ordering::Relaxed) == u32::MAX;
+                if claim_min_rank(best_rank, idx as usize, commit_rank) {
+                    if was_unassigned {
+                        *unassigned_remaining = unassigned_remaining.saturating_sub(1);
+                    }
+                    path_buf.truncate(base_len);
+                    if base_len > 0 {
+                        path_buf.push(b'/');
+                    }
+                    path_buf.extend_from_slice(entry.name);
+                    let lpid = local_arena.intern(&path_buf);
+                    local_assigned.push((idx, commit_rank, lpid));
                 }
-                path_buf.extend_from_slice(entry.name);
-                let lpid = local_arena.intern(&path_buf);
-                local_assigned.push((idx, commit_rank, lpid));
             }
         }
         drop(obj);
@@ -4573,8 +4598,13 @@ mod tests {
     fn non_full_commit_path_discovers_non_head_ref_beyond_4096_head_commits() -> Result<(), Error> {
         // Construct a repo where `HEAD` (`refs/heads/main`) has 4,200 first-parent commits
         // (exceeding the legacy 4,096 cap) and a separate branch `refs/remotes/upstream/main`
-        // holds 12 revisions of a shared path `logs/session.tm.jsonl` whose blobs sit in
-        // `remaining` WITHOUT their commits (and also mixed with 1 commit on `HEAD`).
+        // (with OLDER timestamps than HEAD!) holds 12 revisions of `logs/session.tm.jsonl`
+        // AND 12 revisions of `other/decoy.json` whose blobs sit in `remaining` WITHOUT their
+        // commits (and also mixed with 1 commit on `HEAD`).
+        //
+        // Falsifiability: we assert DIRECTLY on `planned.path_ids` that every upstream blob
+        // receives a non-zero `path_id` (`!= 0`) and that the two paths receive DISTINCT
+        // non-zero `path_id`s (impossible if `discover_selected_commits_bounded` were skipped!).
         let mut stream = String::new();
         stream.push_str(
             "commit refs/heads/main\nmark :1\ncommitter Dev <d@example.org> 1700000000 +0000\ndata 4\ninit\nM 100644 inline root.txt\ndata 5\nroot\n",
@@ -4585,22 +4615,24 @@ mod tests {
                 1_700_000_001 + c
             ));
         }
-        // Build `refs/remotes/upstream/main` branched from `:1` with 12 large revisions of
-        // `logs/session.tm.jsonl` whose size grows enough that without exact-path discovery
-        // they would fail to group cleanly by path.
-        let base_lines: String = (0..120)
+        let log_base: String = (0..120)
             .map(|i| format!("{{\"seq\":{i:04},\"payload\":\"upstream-branch-json-line\"}}\n"))
+            .collect();
+        let decoy_base: String = (0..115)
+            .map(|i| format!("DECOY_REC[{i:04}]::unrelated_content_block_data\n"))
             .collect();
         for rev in 0..12usize {
             stream.push_str(&format!(
                 "commit refs/remotes/upstream/main\ncommitter Up <u@example.org> {} +0000\ndata 5\nu{rev:04}\n{}",
-                1_700_100_000 + rev * 10,
+                1_699_000_000 + rev * 10,
                 if rev == 0 { "from :1\n" } else { "" },
             ));
-            let body = format!("{base_lines}{{\"rev\":{rev}}}\n");
+            let log_body = format!("{log_base}{{\"rev\":{rev}}}\n");
+            let decoy_body = format!("{decoy_base}decoy_rev={rev}\n");
             stream.push_str(&format!(
-                "M 100644 inline logs/session.tm.jsonl\ndata {}\n{body}\n",
-                body.len()
+                "M 100644 inline logs/session.tm.jsonl\ndata {}\n{log_body}\nM 100644 inline other/decoy.json\ndata {}\n{decoy_body}\n",
+                log_body.len(),
+                decoy_body.len()
             ));
         }
 
@@ -4626,22 +4658,64 @@ mod tests {
             "expected both main and upstream/main refs"
         );
 
-        // Collect ONLY the 12 blobs from `refs/remotes/upstream/main` (zero commits in `remaining`).
-        let mut upstream_blobs = Vec::new();
+        let mut log_oids = BTreeSet::new();
+        let mut decoy_oids = BTreeSet::new();
         for &oid in &selected {
-            if let Ok((ObjectKind::Blob, size)) = read.read_header(oid)
-                && size > 2048
+            if let Ok(obj) = read.read_arc(oid)
+                && obj.kind == ObjectKind::Blob
+                && obj.data.len() > 2048
             {
-                upstream_blobs.push(oid);
+                if obj.data.starts_with(b"{\"seq\":") {
+                    log_oids.insert(oid);
+                } else if obj.data.starts_with(b"DECOY_REC") {
+                    decoy_oids.insert(oid);
+                }
             }
         }
+        assert_eq!(log_oids.len(), 12);
+        assert_eq!(decoy_oids.len(), 12);
+        let mut upstream_blobs: Vec<Oid> =
+            log_oids.iter().chain(decoy_oids.iter()).copied().collect();
         upstream_blobs.sort_unstable();
-        assert_eq!(upstream_blobs.len(), 12);
 
         let staging_dir = tempfile::tempdir()?;
         let staging = Anchor::open(staging_dir.path(), crate::fsx::Root::GitDir)?;
 
-        // Case 1: `!has_rem_commits` (only blobs in `remaining`).
+        let assert_paths_assigned = |planned: &PlannedPack<'_>, label: &str| {
+            let mut log_pids = BTreeSet::new();
+            let mut decoy_pids = BTreeSet::new();
+            for (i, oid) in planned.remaining.iter().enumerate() {
+                if log_oids.contains(oid) {
+                    assert_ne!(
+                        planned.path_ids[i], 0,
+                        "{label}: log blob {oid:?} was left unassigned (path_id == 0)!"
+                    );
+                    log_pids.insert(planned.path_ids[i]);
+                } else if decoy_oids.contains(oid) {
+                    assert_ne!(
+                        planned.path_ids[i], 0,
+                        "{label}: decoy blob {oid:?} was left unassigned (path_id == 0)!"
+                    );
+                    decoy_pids.insert(planned.path_ids[i]);
+                }
+            }
+            assert_eq!(
+                log_pids.len(),
+                1,
+                "{label}: all 12 log blobs must share 1 non-zero path_id"
+            );
+            assert_eq!(
+                decoy_pids.len(),
+                1,
+                "{label}: all 12 decoy blobs must share 1 non-zero path_id"
+            );
+            assert_ne!(
+                log_pids, decoy_pids,
+                "{label}: logs/session.tm.jsonl and other/decoy.json must get DISTINCT path_ids"
+            );
+        };
+
+        // Case 1: `!has_rem_commits` (only the 24 upstream blobs in `remaining`).
         let planned_blobs = PlannedPack::build(
             &mut read,
             &staging,
@@ -4652,18 +4726,19 @@ mod tests {
             &ref_tips,
             PlannerConfig::default(),
         )?;
+        assert_paths_assigned(&planned_blobs, "non-commit");
         let deltas_1 = planned_blobs
             .slots
             .iter()
             .filter(|s| s.parent_idx != NO_PARENT)
             .count();
         assert_eq!(
-            deltas_1, 11,
-            "expected all 11 upstream revisions to deltify against 1 base even past 4,200 HEAD commits"
+            deltas_1, 22,
+            "expected 11 + 11 deltas across both upstream paths even past 4,200 HEAD commits"
         );
         drop(planned_blobs);
 
-        // Case 2: mixed partial-reuse (`HEAD` commit in `remaining` alongside the 12 upstream blobs).
+        // Case 2: mixed partial-reuse (`HEAD` commit in `remaining` alongside the 24 upstream blobs).
         let mut mixed = upstream_blobs;
         if let Some(head) = head_oid {
             mixed.push(head);
@@ -4679,14 +4754,15 @@ mod tests {
             &ref_tips,
             PlannerConfig::default(),
         )?;
+        assert_paths_assigned(&planned_mixed, "mixed");
         let deltas_2 = planned_mixed
             .slots
             .iter()
             .filter(|s| s.parent_idx != NO_PARENT)
             .count();
         assert_eq!(
-            deltas_2, 11,
-            "mixed partial-reuse must also discover upstream/main paths past 4,200 HEAD commits"
+            deltas_2, 22,
+            "mixed partial-reuse must assign exact distinct paths and deltify all 22 upstream revisions"
         );
         Ok(())
     }

@@ -1122,3 +1122,500 @@ fn auto_bloat_corrupt_planned_stamp_fails_open_and_corrupt_pack_still_rejected()
     );
     Ok(())
 }
+
+#[test]
+fn cruft_split_max_pack_size_verifies_catalog_under_auto_and_hierarchical() -> Result {
+    // Review Finding #1: `repack --cruft --max-pack-size=<n>` (without `-b`/`-f`) on a
+    // non-bloated repo with unreachable objects MUST verify the pack catalog before
+    // `staged_cruft` invokes `reuse_pack_records` under BOTH `auto` and `hierarchical`
+    // (including when `reachable_selected` is empty).
+    for mode in ["auto", "hierarchical"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        git(root, &["config", "gc.auto", "0"])?;
+        git(root, &["config", "maintenance.auto", "false"])?;
+        git(root, &["config", "rgit.repackPlanner", mode])?;
+
+        fs::write(root.join("live.txt"), b"reachable content\n")?;
+        git(root, &["add", "live.txt"])?;
+        git(root, &["commit", "-qm", "live"])?;
+        git(root, &["checkout", "-qb", "dead-branch"])?;
+        fs::write(root.join("dead.txt"), b"unreachable cruft payload\n")?;
+        git(root, &["add", "dead.txt"])?;
+        git(root, &["commit", "-qm", "dead"])?;
+        git(root, &["checkout", "-q", "main"])?;
+        git(root, &["branch", "-D", "dead-branch"])?;
+        git(
+            root,
+            &[
+                "reflog",
+                "expire",
+                "--expire=now",
+                "--expire-unreachable=now",
+                "--all",
+            ],
+        )?;
+        git(root, &["repack", "-a", "-d", "-q"])?;
+
+        // Case A: reachable + unreachable objects with `--max-pack-size=1m` (default `auto`/`hierarchical`).
+        Repository::discover(root)?.repack_cruft(
+            RepackOptions {
+                all: true,
+                delete: true,
+                max_pack_size: Some(1024 * 1024),
+                ..Default::default()
+            },
+            None,
+        )?;
+        assert!(!pack_files_with_ext(root, "mtimes")?.is_empty());
+        fsck(root)?;
+
+        // Case B: unreachable-only repo (`reachable_selected.is_empty()`!) under `hierarchical` / `auto`.
+        git(root, &["update-ref", "-d", "refs/heads/main"])?;
+        git(
+            root,
+            &[
+                "reflog",
+                "expire",
+                "--expire=now",
+                "--expire-unreachable=now",
+                "--all",
+            ],
+        )?;
+        Repository::discover(root)?.repack_cruft(
+            RepackOptions {
+                all: true,
+                delete: true,
+                max_pack_size: Some(1024 * 1024),
+                ..Default::default()
+            },
+            None,
+        )?;
+        assert!(!pack_files_with_ext(root, "mtimes")?.is_empty());
+        fsck(root)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn tiny_or_unassigned_loose_tail_does_not_walk_full_repo_history() -> Result {
+    // Review Finding #2: ordinary non-promoted `repack -a -d` with 2 uncommitted loose blobs
+    // (or 1 loose commit + 1 uncommitted loose blob) on a >4,096-object repo (taking the
+    // `reuse_dense` path so `remaining` holds ONLY the loose tail) must stay O(loose)
+    // rather than inflating and walking all 1,400 packed commits/trees!
+    let mut stream = String::new();
+    for c in 0..1_400usize {
+        let body = format!("packed-history-file-revision-{c:04}\n");
+        stream.push_str(&format!(
+            "commit refs/heads/main\ncommitter Dev <d@example.org> {} +0000\ndata 5\nc{c:04}\nM 100644 inline src/f_{}.txt\ndata {}\n{body}\n",
+            1_700_000_000 + c * 10,
+            c % 8,
+            body.len()
+        ));
+    }
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    run_fast_import(root, "sha1", &stream)?;
+    git(root, &["repack", "-a", "-d", "-q"])?;
+
+    // Case A: 2 uncommitted loose blobs (no loose commits).
+    {
+        let c = tempfile::tempdir()?;
+        copy_dir_recursive(root, c.path())?;
+        for i in 0..2 {
+            let p = c.path().join(format!("uncommitted_{i}.txt"));
+            fs::write(&p, format!("uncommitted staged blob payload {i}\n"))?;
+            git(c.path(), &["hash-object", "-w", p.to_str().ok_or("p")?])?;
+            fs::remove_file(&p)?;
+        }
+        reset_hotpath_counters();
+        Repository::discover(c.path())?.repack(RepackOptions {
+            all: true,
+            delete: true,
+            ..Default::default()
+        })?;
+        let w = hotpath_counters();
+        assert!(
+            w.object_reads < 32,
+            "2 uncommitted loose blobs must NOT walk all 1,400 packed commits (object_reads={})",
+            w.object_reads
+        );
+        fsck(c.path())?;
+    }
+
+    // Case B: 1 loose commit + 1 uncommitted loose blob (mixed partial-reuse).
+    {
+        let c = tempfile::tempdir()?;
+        copy_dir_recursive(root, c.path())?;
+        fs::write(c.path().join("new_tip.txt"), b"new tip commit content\n")?;
+        git(c.path(), &["add", "new_tip.txt"])?;
+        git(c.path(), &["commit", "-qm", "one loose commit"])?;
+        let orphan = c.path().join("orphan.txt");
+        fs::write(&orphan, b"uncommitted loose blob alongside loose commit\n")?;
+        git(
+            c.path(),
+            &["hash-object", "-w", orphan.to_str().ok_or("p")?],
+        )?;
+        fs::remove_file(&orphan)?;
+
+        reset_hotpath_counters();
+        Repository::discover(c.path())?.repack(RepackOptions {
+            all: true,
+            delete: true,
+            ..Default::default()
+        })?;
+        let w = hotpath_counters();
+        assert!(
+            w.object_reads < 48,
+            "1 loose commit + 1 uncommitted blob must NOT walk all 1,400 packed commits (object_reads={})",
+            w.object_reads
+        );
+        fsck(c.path())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn planned_stamp_inheritance_prevents_ratchet_and_skips_partial_or_merged_packs() -> Result {
+    // Review Finding #3:
+    // (A) Repeated small incremental loose commits (< 10% and < autoBloatMinBytes each)
+    //     MUST hit the cumulative inherited-byte ceiling rather than ratcheting forever.
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        git(root, &["config", "gc.auto", "0"])?;
+        git(root, &["config", "maintenance.auto", "false"])?;
+        git(root, &["config", "rgit.repackAutoBloatMinBytes", "128k"])?;
+
+        // Seed a ~500 KiB planned pack (using distinct unique text files + hierarchical Run #1).
+        for i in 0..8usize {
+            let body = build_distinct_unique_text(i + 200, 3600);
+            fs::write(root.join(format!("seed_{i:02}.txt")), body)?;
+        }
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "seed"])?;
+        Repository::discover(root)?.repack(RepackOptions {
+            all: true,
+            delete: true,
+            no_reuse_delta: true,
+            ..Default::default()
+        })?;
+        assert!(root.join(".git/objects/info/rgit-repack-planned").exists());
+
+        // Each cycle adds ~24 KiB incompressible loose bytes (< 5% of ~500 KiB pack and < 128 KiB).
+        // `cumulative_cap = min(128 KiB, ~500 KiB / 10 ≈ 50 KiB)`: after 3 cycles (~72 KiB > 50 KiB),
+        // inheritance MUST stop so the next `gc` actually inspects the pack (`skipped_planned_packs == 0`)!
+        let mut rng = 0x1122_3344_5566_7788u64;
+        let mut broke_inheritance = false;
+        for cycle in 0..5usize {
+            let mut blob = vec![0u8; 24 * 1024];
+            for chunk in blob.as_chunks_mut::<8>().0 {
+                rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = rng;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                chunk.copy_from_slice(&z.to_le_bytes());
+            }
+            fs::write(root.join(format!("drip_{cycle:02}.bin")), &blob)?;
+            git(root, &["add", "."])?;
+            git(root, &["commit", "-qm", &format!("drip {cycle}")])?;
+
+            reset_repack_bloat_telemetry();
+            Repository::discover(root)?.gc_with_options(GcOptions {
+                prune: Prune::No,
+                ..Default::default()
+            })?;
+            let t = last_repack_bloat_telemetry();
+            if cycle > 0 && t.skipped_planned_packs == 0 {
+                broke_inheritance = true;
+                break;
+            }
+        }
+        assert!(
+            broke_inheritance,
+            "cumulative loose drips MUST exhaust inheritance cap instead of ratcheting forever"
+        );
+        fsck(root)?;
+    }
+
+    // (B) When `rgit.repackAutoBloatMinBytes = 0`, inheritance still enforces the 64 KiB cap.
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        git(root, &["config", "gc.auto", "0"])?;
+        git(root, &["config", "maintenance.auto", "false"])?;
+        git(root, &["config", "rgit.repackAutoBloatMinBytes", "0"])?;
+        let mut rng = 0xaa55_aa55_1234_5678u64;
+        let mut fill_rand = |len: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; len];
+            for chunk in buf.as_chunks_mut::<8>().0 {
+                rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = rng;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                chunk.copy_from_slice(&z.to_le_bytes());
+            }
+            buf
+        };
+        for i in 0..8usize {
+            fs::write(root.join(format!("base_{i}.bin")), fill_rand(128 * 1024))?;
+        }
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-qm", "1 MiB base"])?;
+        Repository::discover(root)?.repack(RepackOptions {
+            all: true,
+            delete: true,
+            no_reuse_delta: true,
+            ..Default::default()
+        })?;
+        // Add 80 KiB loose (< 10% of 1 MiB, but > 64 KiB cap under min_bytes=0!).
+        fs::write(root.join("extra_80k.bin"), fill_rand(80 * 1024))?;
+        git(root, &["add", "extra_80k.bin"])?;
+        git(root, &["commit", "-qm", "80k"])?;
+        Repository::discover(root)?.gc_with_options(GcOptions {
+            prune: Prune::No,
+            ..Default::default()
+        })?;
+        // Next `gc` MUST inspect the resulting pack (`skipped_planned_packs == 0`)!
+        reset_repack_bloat_telemetry();
+        Repository::discover(root)?.gc_with_options(GcOptions {
+            prune: Prune::No,
+            ..Default::default()
+        })?;
+        assert_eq!(
+            last_repack_bloat_telemetry().skipped_planned_packs,
+            0,
+            "autoBloatMinBytes=0 must still enforce the 64 KiB inheritance ceiling"
+        );
+        fsck(root)?;
+    }
+
+    // (C) Partial incremental `repack -f` (without `-a`) MUST NOT stamp the partial pack,
+    //     and merging 2 packs (`eligible_packs.len() == 2`) via reuse MUST NOT inherit!
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"])?;
+        git(root, &["config", "gc.auto", "0"])?;
+        git(root, &["config", "maintenance.auto", "false"])?;
+        fs::write(root.join("a.txt"), "initial content\n".repeat(100))?;
+        git(root, &["add", "a.txt"])?;
+        git(root, &["commit", "-qm", "c1"])?;
+        // Incremental `repack -f` (all=false): MUST NOT write `rgit-repack-planned`!
+        Repository::discover(root)?.repack(RepackOptions {
+            all: false,
+            delete: true,
+            no_reuse_delta: true,
+            ..Default::default()
+        })?;
+        assert!(
+            !root.join(".git/objects/info/rgit-repack-planned").exists(),
+            "partial incremental `repack -f` (all=false) must NOT stamp planned packs"
+        );
+
+        // Create a planned Pack 1, then a second Pack 2 (`repack -d`), then merge both via
+        // reuse `repack -a -d`: `eligible_packs.len() == 2`, so merged pack MUST NOT inherit!
+        Repository::discover(root)?.repack(RepackOptions {
+            all: true,
+            delete: true,
+            no_reuse_delta: true,
+            ..Default::default()
+        })?;
+        assert!(root.join(".git/objects/info/rgit-repack-planned").exists());
+        fs::write(root.join("b.txt"), "second pack content\n".repeat(100))?;
+        git(root, &["add", "b.txt"])?;
+        git(root, &["commit", "-qm", "c2"])?;
+        git(root, &["repack", "-d", "-q"])?;
+        assert_eq!(pack_files_with_ext(root, "pack")?.len(), 2);
+
+        Repository::discover(root)?.repack(RepackOptions {
+            all: true,
+            delete: true,
+            ..Default::default()
+        })?;
+        reset_repack_bloat_telemetry();
+        Repository::discover(root)?.repack(RepackOptions {
+            all: true,
+            delete: true,
+            ..Default::default()
+        })?;
+        assert_eq!(
+            last_repack_bloat_telemetry().skipped_planned_packs,
+            0,
+            "merging 2+ packs without hierarchical recomputation must NOT inherit planned stamp"
+        );
+        fsck(root)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ref_delta_commit_chain_counted_in_scan_bloat_headers() -> Result {
+    // Review Finding #5: A valid packfile v2 where commits are stored as `OBJ_REF_DELTA`
+    // (including BOTH backward and forward REF_DELTA bases!) must still count every commit
+    // in `report.commit_count` so un-deltified full-blob bloat is never missed!
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    build_bloated_undeltified_repo(root, "sha1", "refs/heads/main", 10)?;
+    git(root, &["config", "rgit.repackAutoBloatMinBytes", "64k"])?;
+
+    let rev_list = String::from_utf8(git(root, &["rev-list", "HEAD"])?.stdout)?;
+    let commits: Vec<String> = rev_list.lines().map(str::to_owned).collect();
+    assert_eq!(commits.len(), 11);
+
+    let all_list = String::from_utf8(
+        git(
+            root,
+            &[
+                "cat-file",
+                "--batch-all-objects",
+                "--batch-check=%(objectname) %(objecttype)",
+            ],
+        )?
+        .stdout,
+    )?;
+    let mut non_commits: Vec<(String, String)> = Vec::new();
+    for line in all_list.lines() {
+        if let Some((oid, kind)) = line.split_once(' ')
+            && kind != "commit"
+        {
+            non_commits.push((oid.to_owned(), kind.to_owned()));
+        }
+    }
+
+    let encode_hdr = |out: &mut Vec<u8>, ty: u8, mut size: usize| {
+        let mut b = (ty << 4) | ((size & 0x0f) as u8);
+        size >>= 4;
+        while size > 0 {
+            out.push(b | 0x80);
+            b = (size & 0x7f) as u8;
+            size >>= 7;
+        }
+        out.push(b);
+    };
+    let encode_varint = |out: &mut Vec<u8>, mut v: usize| loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v > 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    };
+    let deflate = |data: &[u8]| -> Vec<u8> {
+        let mut d = zlib_rs::Deflate::new(6, true, 15);
+        let mut out = Vec::new();
+        let mut scratch = vec![0u8; 64 * 1024];
+        let mut input = data;
+        loop {
+            let bi = d.total_in();
+            let bo = d.total_out();
+            let flush = if input.is_empty() {
+                zlib_rs::DeflateFlush::Finish
+            } else {
+                zlib_rs::DeflateFlush::NoFlush
+            };
+            let st = d.compress(input, &mut scratch, flush);
+            input = &input[(d.total_in() - bi) as usize..];
+            out.extend_from_slice(&scratch[..(d.total_out() - bo) as usize]);
+            if matches!(st, Ok(zlib_rs::Status::StreamEnd)) {
+                break;
+            }
+        }
+        out
+    };
+    let hex_to_bytes = |hex: &str| -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        for pair in hex.as_bytes().as_chunks::<2>().0 {
+            out.push(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?);
+        }
+        Ok(out)
+    };
+
+    // Emit commits[1..11] as OBJ_REF_DELTA against commits[0] BEFORE emitting commits[0]
+    // (testing BOTH REF_DELTA kind propagation AND forward-reference deferred resolution!).
+    let base_commit_oid = &commits[0];
+    let base_commit_raw = git(root, &["cat-file", "commit", base_commit_oid])?.stdout;
+    let base_oid_bytes = hex_to_bytes(base_commit_oid)?;
+
+    let total = non_commits.len() + commits.len();
+    let mut pack = Vec::new();
+    pack.extend_from_slice(b"PACK\0\0\0\x02");
+    pack.extend_from_slice(&(total as u32).to_be_bytes());
+
+    // 1. Emit all 10 delta commits FIRST as forward OBJ_REF_DELTA referencing `commits[0]`.
+    for cid in &commits[1..] {
+        let target = git(root, &["cat-file", "commit", cid])?.stdout;
+        let mut delta = Vec::new();
+        encode_varint(&mut delta, base_commit_raw.len());
+        encode_varint(&mut delta, target.len());
+        for chunk in target.chunks(127) {
+            delta.push(chunk.len() as u8);
+            delta.extend_from_slice(chunk);
+        }
+        encode_hdr(&mut pack, 7, delta.len());
+        pack.extend_from_slice(&base_oid_bytes);
+        pack.extend_from_slice(&deflate(&delta));
+    }
+
+    // 2. Emit `commits[0]` AFTER its REF_DELTA children!
+    encode_hdr(&mut pack, 1, base_commit_raw.len());
+    pack.extend_from_slice(&deflate(&base_commit_raw));
+
+    // 3. Emit all trees and un-deltified blobs as full objects.
+    for (oid, kind) in &non_commits {
+        let data = git(root, &["cat-file", kind, oid])?.stdout;
+        let ty = match kind.as_str() {
+            "tree" => 2,
+            "blob" => 3,
+            "tag" => 4,
+            _ => unreachable!(),
+        };
+        encode_hdr(&mut pack, ty, data.len());
+        pack.extend_from_slice(&deflate(&data));
+    }
+
+    let mut h = sha1dc::Hasher::new();
+    h.update(&pack);
+    let trailer = h.finalize().map_err(|_| "sha1dc")?.as_bytes().to_vec();
+    pack.extend_from_slice(&trailer);
+
+    let pack_dir = root.join(".git/objects/pack");
+    for entry in fs::read_dir(&pack_dir)? {
+        fs::remove_file(entry?.path())?;
+    }
+    let hex: String = trailer.iter().map(|b| format!("{b:02x}")).collect();
+    let new_pack = pack_dir.join(format!("pack-{hex}.pack"));
+    fs::write(&new_pack, &pack)?;
+    git(
+        root,
+        &["index-pack", "--strict", new_pack.to_str().ok_or("pack")?],
+    )?;
+    fsck(root)?;
+
+    let before_bytes = total_pack_bytes(root)?;
+    reset_repack_bloat_telemetry();
+    Repository::discover(root)?.gc_with_options(GcOptions {
+        prune: Prune::No,
+        ..Default::default()
+    })?;
+    let t = last_repack_bloat_telemetry();
+    assert_eq!(
+        t.commit_count, 11,
+        "all 11 commits (1 full + 10 forward REF_DELTA) must be counted ({t:?})"
+    );
+    assert!(
+        t.promoted,
+        "un-deltified full blobs must auto-promote even when commits are OBJ_REF_DELTA ({t:?})"
+    );
+    assert!(total_pack_bytes(root)? * 4 < before_bytes);
+    fsck(root)?;
+    Ok(())
+}

@@ -2198,6 +2198,7 @@ impl Pack {
         // (1=Commit, 2=Tree, 3=Blob, 4=Tag) for OFS_DELTA resolution, and bit 7
         // (`HAS_DELTA_CHILD`) marks bases that already anchor at least one healthy delta.
         let mut resolved_kinds = vec![0u8; count];
+        let mut deferred_deltas: Vec<(u32, u32)> = Vec::new();
         let mut candidate_blobs: Vec<(u32, u8, u64)> = Vec::new();
         let mut io_buf: Vec<u8> = Vec::new();
         let mut io_start: u64 = 0;
@@ -2289,13 +2290,17 @@ impl Pack {
                     if let Some(base_order) = index.order_of_offset(base_off)
                         && base_order < order
                     {
-                        let base_tag = resolved_kinds[base_order] & OBJECT_KIND_MASK;
-                        resolved_kinds[order] = base_tag;
                         if !bloated {
                             resolved_kinds[base_order] |= HAS_DELTA_CHILD;
                         }
-                        if base_tag == object_kind_tag(ObjectKind::Commit) {
-                            report.commit_count = report.commit_count.saturating_add(1);
+                        let base_tag = resolved_kinds[base_order] & OBJECT_KIND_MASK;
+                        if base_tag != 0 {
+                            resolved_kinds[order] |= base_tag;
+                            if base_tag == object_kind_tag(ObjectKind::Commit) {
+                                report.commit_count = report.commit_count.saturating_add(1);
+                            }
+                        } else {
+                            deferred_deltas.push((order as u32, base_order as u32));
                         }
                     }
                     if bloated {
@@ -2305,16 +2310,52 @@ impl Pack {
                 }
                 Kind::Reference(base_oid) => {
                     let bloated = is_bloated_delta_record(comp_bytes, raw_bytes);
-                    if !bloated
-                        && let Some(base_entry) = index.find(base_oid)?
+                    if let Some(base_entry) = index.find(base_oid)?
                         && let Some(base_order) = index.order_of_offset(base_entry.offset)
                     {
-                        resolved_kinds[base_order] |= HAS_DELTA_CHILD;
+                        if !bloated {
+                            resolved_kinds[base_order] |= HAS_DELTA_CHILD;
+                        }
+                        let base_tag = resolved_kinds[base_order] & OBJECT_KIND_MASK;
+                        if base_tag != 0 {
+                            resolved_kinds[order] |= base_tag;
+                            if base_tag == object_kind_tag(ObjectKind::Commit) {
+                                report.commit_count = report.commit_count.saturating_add(1);
+                            }
+                        } else {
+                            deferred_deltas.push((order as u32, base_order as u32));
+                        }
                     }
                     if bloated {
                         report.bloated_delta_bytes =
                             report.bloated_delta_bytes.saturating_add(record_len);
                     }
+                }
+            }
+        }
+
+        // Resolve forward `OBJ_REF_DELTA` chains (and any deltas chained off them)
+        // in bounded fixed-point passes so commit counts stay accurate even when
+        // bases appear after their deltas.
+        if !deferred_deltas.is_empty() {
+            let mut pending = deferred_deltas;
+            for _ in 0..64 {
+                let before = pending.len();
+                let mut next = Vec::new();
+                for (ord, base_ord) in pending {
+                    let base_tag = resolved_kinds[base_ord as usize] & OBJECT_KIND_MASK;
+                    if base_tag != 0 {
+                        resolved_kinds[ord as usize] |= base_tag;
+                        if base_tag == object_kind_tag(ObjectKind::Commit) {
+                            report.commit_count = report.commit_count.saturating_add(1);
+                        }
+                    } else {
+                        next.push((ord, base_ord));
+                    }
+                }
+                pending = next;
+                if pending.is_empty() || pending.len() == before {
+                    break;
                 }
             }
         }
