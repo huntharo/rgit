@@ -32,32 +32,11 @@ pub struct BlameArgs {
     first_parent: bool,
     #[arg(short = 'L', value_parser = line_range)]
     range: Option<RangeInclusive<usize>>,
-    #[arg(short = 'p', long, conflicts_with_all = ["line_porcelain", "incremental"])]
-    porcelain: bool,
-    #[arg(long, conflicts_with = "incremental")]
-    line_porcelain: bool,
-    #[arg(long)]
-    incremental: bool,
-    #[arg(short = 's')]
-    suppress_author: bool,
-    #[arg(long, overrides_with = "no_mailmap")]
-    mailmap: bool,
-    #[arg(long, overrides_with = "mailmap")]
-    no_mailmap: bool,
-    #[arg(long = "ignore-rev", value_name = "REV")]
-    ignore_revs: Vec<OsString>,
-    #[arg(long = "ignore-revs-file", value_name = "FILE")]
-    ignore_revs_files: Vec<OsString>,
-    #[arg(short = 'w')]
-    ignore_whitespace: bool,
-    /// `-M[<num>]`, rewritten by argument normalization.
-    #[arg(long, hide = true, num_args = 0..=1, require_equals = true, default_missing_value = "")]
-    moves: Option<String>,
-    /// `-C[<num>]`, rewritten by argument normalization; may repeat.
-    #[arg(long, hide = true, num_args = 0..=1, require_equals = true, default_missing_value = "")]
-    copies: Vec<String>,
-    #[arg(long, value_name = "FILE")]
-    contents: Option<OsString>,
+    // Keep clap's debug builders in sibling frames on a 256 KiB stack.
+    #[command(flatten)]
+    output: BlameOutput,
+    #[command(flatten)]
+    attribution: BlameAttribution,
     #[arg(short = 'b')]
     blank_boundary: bool,
     #[arg(long, overrides_with = "no_root")]
@@ -92,6 +71,42 @@ pub struct BlameArgs {
     operands: Vec<OsString>,
     #[arg(last = true)]
     path: Option<OsString>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct BlameOutput {
+    #[arg(short = 'p', long, conflicts_with_all = ["line_porcelain", "incremental"])]
+    porcelain: bool,
+    #[arg(long, conflicts_with = "incremental")]
+    line_porcelain: bool,
+    #[arg(long)]
+    incremental: bool,
+    #[arg(short = 's')]
+    suppress_author: bool,
+    #[arg(long, overrides_with = "no_mailmap")]
+    mailmap: bool,
+    #[arg(long, overrides_with = "mailmap")]
+    no_mailmap: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct BlameAttribution {
+    #[arg(long = "ignore-rev", value_name = "REV")]
+    ignore_revs: Vec<OsString>,
+    #[arg(long = "ignore-revs-file", value_name = "FILE")]
+    ignore_revs_files: Vec<OsString>,
+    #[arg(short = 'w')]
+    ignore_whitespace: bool,
+    /// `-M[<num>]`, rewritten by argument normalization.
+    #[arg(long, hide = true, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    moves: Option<String>,
+    /// `-C[<num>]`, rewritten by argument normalization; may repeat.
+    #[arg(long, hide = true, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    copies: Vec<String>,
+    #[arg(long, value_name = "FILE")]
+    contents: Option<OsString>,
 }
 
 /// `first,last` in either order, `first,+count` or `first,-count`. An
@@ -216,11 +231,12 @@ fn blame_inner(
             None => DiffAlgorithm::Myers,
         },
     };
+    let attribution = &args.attribution;
     let mut options = BlameOptions {
         range: args.range.clone(),
         reverse: args.reverse,
         first_parent: args.first_parent,
-        ignore_whitespace: args.ignore_whitespace,
+        ignore_whitespace: attribution.ignore_whitespace,
         diff_algorithm,
         no_textconv: args.no_textconv,
         ..BlameOptions::default()
@@ -237,7 +253,7 @@ fn blame_inner(
             Some(name) => files.push(top.join(native_path(name)?)),
         }
     }
-    for name in &args.ignore_revs_files {
+    for name in &attribution.ignore_revs_files {
         if name.is_empty() {
             files.clear();
         } else {
@@ -255,17 +271,17 @@ fn blame_inner(
             .ignore_revs
             .extend(repo.blame_ignore_revs_file(&data)?);
     }
-    for revision in &args.ignore_revs {
+    for revision in &attribution.ignore_revs {
         options
             .ignore_revs
             .insert(repo.blame_ignore_rev(os_bytes(revision)?)?);
     }
-    if let Some(moves) = &args.moves {
+    if let Some(moves) = &attribution.moves {
         options.moves = Some(score(moves, DEFAULT_MOVE_SCORE)?);
     }
-    if !args.copies.is_empty() {
-        let level = args.copies.len().min(3) as u8;
-        let value = args
+    if !attribution.copies.is_empty() {
+        let level = attribution.copies.len().min(3) as u8;
+        let value = attribution
             .copies
             .iter()
             .rev()
@@ -275,7 +291,7 @@ fn blame_inner(
             })?;
         options.copies = Some((level, value));
     }
-    if let Some(source) = &args.contents {
+    if let Some(source) = &attribution.contents {
         let data = if source == "-" {
             let mut data = Vec::new();
             crate::runner::stdin().read_to_end(&mut data)?;
@@ -292,7 +308,13 @@ fn blame_inner(
     }
 
     let blame = repo.blame_with_options(revision, &normalized[0], &options)?;
-    let mailmap = Mailmap::from_config(&repo, directory, overrides, Some(!args.no_mailmap), None)?;
+    let mailmap = Mailmap::from_config(
+        &repo,
+        directory,
+        overrides,
+        Some(!args.output.no_mailmap),
+        None,
+    )?;
     let date_name = match &args.date {
         Some(date) => Some(date.clone()),
         None => setting(&settings, "blame.date")
@@ -317,10 +339,10 @@ fn blame_inner(
         raw_time: args.raw_time,
     };
     let mut output = Vec::new();
-    if args.incremental {
+    if args.output.incremental {
         porcelain(&mut output, &blame, &mailmap, &display, Layout::Incremental)?;
-    } else if args.porcelain || args.line_porcelain {
-        let layout = if args.line_porcelain {
+    } else if args.output.porcelain || args.output.line_porcelain {
+        let layout = if args.output.line_porcelain {
             Layout::Lines
         } else {
             Layout::Groups
@@ -678,7 +700,7 @@ fn human(
             if args.show_number {
                 write!(out, "{:>original_width$} ", line.original)?;
             }
-            if !args.suppress_author {
+            if !args.output.suppress_author {
                 let pad = author_width - display_width(author.as_bytes());
                 write!(out, "({author}{:pad$} {} ", "", date_column(date, display))?;
             }
