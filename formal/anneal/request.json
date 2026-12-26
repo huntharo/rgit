@@ -17,6 +17,7 @@
       "src/object.rs",
       "src/oid.rs",
       "src/pack.rs",
+      "src/pack_keep.rs",
       "src/path.rs",
       "src/pktline.rs",
       "src/refname.rs",

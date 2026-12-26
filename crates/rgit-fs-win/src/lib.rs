@@ -747,3 +747,38 @@ impl io::Write for MonitorPipe {
 
 #[cfg(all(test, windows))]
 mod tests;
+
+/// Local DNS hostname, independent of the caller's environment.
+#[cfg(windows)]
+pub fn hostname() -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNameDnsHostname, GetComputerNameExW,
+    };
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: len is the capacity in UTF-16 code units and both buffers are writable.
+    if unsafe { GetComputerNameExW(ComputerNameDnsHostname, buf.as_mut_ptr(), &mut len) } == 0 {
+        return None;
+    }
+    String::from_utf16(buf.get(..len as usize)?)
+        .ok()
+        .map(String::into_bytes)
+}
+
+/// Only a missing positive PID qualifies. Access denied and a handle to an
+/// exited process are both inconclusive for pack-pin recovery.
+#[cfg(windows)]
+pub fn process_missing(pid: u32) -> bool {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: scalar arguments request a non-inheritable query-only handle.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+    }
+    // SAFETY: OpenProcess returned a new non-null handle owned by this call.
+    drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+    false
+}

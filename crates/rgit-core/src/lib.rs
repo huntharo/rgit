@@ -205,6 +205,7 @@ pub mod log_show;
 pub mod mailmap;
 pub mod maintenance;
 pub mod name_rev;
+mod pack_owner;
 pub mod range_diff;
 pub mod ref_format;
 pub mod ref_validation;

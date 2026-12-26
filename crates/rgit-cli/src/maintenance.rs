@@ -133,7 +133,7 @@ struct RepackOutput {
     /// Exclude the named pack from repacking (may be repeated).
     #[arg(long = "keep-pack", value_name = "pack-name")]
     keep_packs: Vec<OsString>,
-    /// Include objects in `.keep` packs when repacking without deleting those packs.
+    /// Include pinned objects in repack output. Explicit --no-pack-kept-objects also disables stale pin recovery.
     #[arg(long, overrides_with = "no_pack_kept_objects")]
     pack_kept_objects: bool,
     #[arg(long, overrides_with = "pack_kept_objects")]
@@ -462,6 +462,40 @@ pub(crate) fn run(
     let Command::Maintenance(action) = command else {
         return Ok(None);
     };
+    if matches!(
+        action,
+        MaintenanceCommand::Gc(_)
+            | MaintenanceCommand::Repack(_)
+            | MaintenanceCommand::Maintenance(_)
+    ) {
+        // Core callers use repository configuration. Honor user-wide opt-outs,
+        // includes and command scope here as well, in Git precedence order.
+        let settings = repo.config_stack(directory, None, true, overrides)?;
+        let mut effective = overrides.to_vec();
+        for key in ["gc.staleFetchKeepExpire", "gc.pruneExpire"] {
+            for setting in settings.iter().rev() {
+                if rgit_core::store::config_stack::matches_key(&setting.entry, key.as_bytes())? {
+                    let value =
+                        std::str::from_utf8(setting.entry.value.as_deref().unwrap_or_default())?;
+                    effective.push(format!("{key}={value}").into());
+                    break;
+                }
+            }
+        }
+        return rgit_core::with_config_overrides(&effective, || {
+            run_action(action, repo, directory, overrides, out)
+        })?;
+    }
+    run_action(action, repo, directory, overrides, out)
+}
+
+fn run_action(
+    action: &MaintenanceCommand,
+    repo: &Repository,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<Option<u8>> {
     let code = match action {
         MaintenanceCommand::PackRefs(args) => args.run(repo, directory, overrides)?,
         MaintenanceCommand::Repack(args) => {

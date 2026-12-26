@@ -413,7 +413,7 @@ pub fn fetch_pack(
     failpoint("transport.fetch-pack-before-install")?;
 
     let mut keep_path = None;
-    let mut created_keep: Option<Vec<u8>> = None;
+    let mut created_keep = None;
     let index_name = format!("pack/pack-{}.idx", ObjectId::from(pack_oid)).into_bytes();
 
     let mut write_keep = |pack_oid: rgit_kernel::oid::Oid| -> Result<Option<PathBuf>, Error> {
@@ -425,10 +425,13 @@ pub fn fetch_pack(
         if root.lstat(keep_bytes)?.is_none() {
             let mut lock =
                 LockFile::acquire_at(&root, keep_bytes, crate::fsx::FsyncComponent::PackMetadata)?;
-            let note = format!("fetch-pack {}\n", std::process::id());
-            lock.write_all(note.as_bytes())?;
+            let note = crate::pack_owner::fetch_note();
+            lock.write_all(&note)?;
+            let id = lock.held_id()?;
             lock.commit_new()?;
-            created_keep = Some(keep_bytes.to_vec());
+            if let Some(meta) = root.lstat(keep_bytes)?.filter(|meta| meta.id == id) {
+                created_keep = Some((keep_bytes.to_vec(), meta, note));
+            }
         }
         failpoint("transport.fetch-pack-after-keep")?;
         Ok(Some(
@@ -452,8 +455,18 @@ pub fn fetch_pack(
         })
     };
     if let Err(err) = install_result {
-        if let Some(keep_bytes) = created_keep
+        // An administrator may have replaced our temporary note with a
+        // permanent pin while the rest of the installation was failing.
+        if let Some((keep_bytes, original, note)) = created_keep
+            && let Ok(lock) =
+                LockFile::acquire_at(&root, &keep_bytes, crate::fsx::FsyncComponent::PackMetadata)
             && root.lstat(&index_name).is_ok_and(|meta| meta.is_none())
+            && crate::store::read_optional(&root, &keep_bytes, note.len())
+                .is_ok_and(|now| now.as_ref() == Some(&note))
+            && lock.confirm_ownership().is_ok()
+            && root
+                .lstat(&keep_bytes)
+                .is_ok_and(|meta| meta == Some(original))
         {
             let _ = root.unlink(&keep_bytes);
             let _ = root
@@ -692,7 +705,15 @@ mod tests {
         assert!(outcome.connectivity_ok);
         assert!(outcome.pack_hash.is_some());
         let keep_path = outcome.keep_path.as_ref().ok_or("missing keep file path")?;
-        assert!(keep_path.exists());
+        assert_eq!(std::fs::read(keep_path)?, crate::pack_owner::fetch_note());
+        #[cfg(unix)]
+        assert_eq!(
+            rgit_kernel::pack_keep::local_owner(
+                &std::fs::read(keep_path)?,
+                rustix::system::uname().nodename().to_bytes()
+            ),
+            Some(std::process::id() as i32)
+        );
         assert_eq!(outcome.refs, vec![(c2, b"refs/heads/main".to_vec())]);
         // fetch-pack does NOT mutate local refs.
         assert!(dst.0.inner.exact_ref_id(b"refs/heads/main")?.is_none());
