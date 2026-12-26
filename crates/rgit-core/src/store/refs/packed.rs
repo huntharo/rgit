@@ -273,15 +273,47 @@ impl PackedRefs {
                 })
                 .ok()
                 .map(|at| rows[at].value)),
-            Store::Sorted { .. } => {
-                // The next possible name bounds the read to one reference.
-                let after = [name, b"\0"].concat();
-                let mut found = None;
-                match self.between(name, Some(&after))? {
-                    Some(bytes) => visit(&bytes, self.kind, |_, _, value| found = Some(value))?,
-                    None => found = self.complete()?.get(name)?,
+            Store::Sorted { file, first, len } => {
+                let digits = self.kind.byte_len() * 2;
+                let Some((start, buf, at)) =
+                    seek_with_tail(&mut file.borrow_mut(), digits, *first..*len, name)?
+                else {
+                    return self.complete()?.get(name);
+                };
+                if start == *len {
+                    return Ok(None);
                 }
-                Ok(found)
+                let tail = &buf[at..];
+                let extra;
+                let slice = if start + tail.len() < *len && tail.len() < PROBE {
+                    extra = read_range(&mut file.borrow_mut(), start..(*len).min(start + PROBE))?;
+                    extra.as_slice()
+                } else {
+                    tail
+                };
+                let end = line_end(slice, 0);
+                if end == slice.len() && start + end < *len {
+                    return self.complete()?.get(name);
+                }
+                let Some((found, _)) = line_name(slice, 0, digits) else {
+                    return self.complete()?.get(name);
+                };
+                if found != name {
+                    return Ok(None);
+                }
+                let mut record_end = (end + 1).min(slice.len());
+                if slice.get(record_end) == Some(&b'^') {
+                    let peel_end = line_end(slice, record_end);
+                    if peel_end == slice.len() && start + peel_end < *len {
+                        return self.complete()?.get(name);
+                    }
+                    record_end = (peel_end + 1).min(slice.len());
+                }
+                let mut result = None;
+                visit(&slice[..record_end], self.kind, |_, _, value| {
+                    result = Some(value);
+                })?;
+                Ok(result)
             }
         }
     }
@@ -344,6 +376,17 @@ fn seek(
     lines: Range<usize>,
     name: &[u8],
 ) -> Result<Option<usize>, Error> {
+    Ok(seek_with_tail(file, digits, lines, name)?.map(|(offset, _, _)| offset))
+}
+
+/// Like [`seek`], also returning the final window buffer and slice start so a
+/// single-record probe does not re-read the same bytes from disk.
+fn seek_with_tail(
+    file: &mut File,
+    digits: usize,
+    lines: Range<usize>,
+    name: &[u8],
+) -> Result<Option<(usize, Vec<u8>, usize)>, Error> {
     let (mut low, mut high) = (lines.start, lines.end);
     // Halve the range on disk, then finish within one small read. Every
     // probe finds a line start before `high`.
@@ -382,7 +425,8 @@ fn seek(
         }
         at = line_end(&bytes, at) + 1;
     }
-    Ok(Some(low + at.min(bytes.len())))
+    let pos = at.min(bytes.len());
+    Ok(Some((low + pos, bytes, pos)))
 }
 
 /// The name on the line at `at`, and the end of that line.
@@ -438,12 +482,22 @@ pub(super) fn sorted_has_prefix(
         return Ok(None);
     };
     let digits = kind.byte_len() * 2;
-    let Some(start) = seek(file, digits, first..len, prefix)? else {
+    let Some((start, buf, at)) = seek_with_tail(file, digits, first..len, prefix)? else {
         return Ok(None);
     };
-    let line = read_range(file, start..len.min(start + PROBE))?;
+    if start == len {
+        return Ok(Some(false));
+    }
+    let tail = &buf[at..];
+    let extra;
+    let line = if start + tail.len() < len && tail.len() < PROBE {
+        extra = read_range(file, start..len.min(start + PROBE))?;
+        extra.as_slice()
+    } else {
+        tail
+    };
     Ok(Some(
-        line_name(&line, 0, digits).is_some_and(|(name, _)| name.starts_with(prefix)),
+        line_name(line, 0, digits).is_some_and(|(name, _)| name.starts_with(prefix)),
     ))
 }
 
@@ -614,5 +668,48 @@ mod tests {
                 "{body:?} {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn point_lookup_handles_peels_boundaries_eof_and_malformed_lines() -> Result<(), Error> {
+        for kind in [HashKind::Sha1, HashKind::Sha256] {
+            let oid_a = "a".repeat(kind.byte_len() * 2);
+            let oid_b = "b".repeat(kind.byte_len() * 2);
+            let mut raw = b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
+            for n in 0..2_000 {
+                writeln!(raw, "{oid_a} refs/tags/t{n:04}")?;
+                if n % 2 == 0 {
+                    writeln!(raw, "^{oid_b}")?;
+                }
+            }
+            // Strip final newline to cover EOF-without-LF on a peeled record.
+            raw.pop();
+            let refs = stored(&raw, kind)?;
+            assert!(matches!(refs.store, Store::Sorted { .. }));
+            for n in [0, 1, 511, 512, 1_000, 1_998, 1_999] {
+                let name = format!("refs/tags/t{n:04}");
+                VISITED.set(0);
+                let found = refs.get(name.as_bytes())?.ok_or(Error::Malformed("miss"))?;
+                assert_eq!(found.oid, decode_oid(kind, oid_a.as_bytes())?);
+                assert_eq!(
+                    found.peeled,
+                    (n % 2 == 0)
+                        .then(|| decode_oid(kind, oid_b.as_bytes()))
+                        .transpose()?
+                );
+                assert!(
+                    VISITED.get() <= 200,
+                    "visited {} bytes for {name}",
+                    VISITED.get()
+                );
+            }
+            // Misses before first, in middle, and past EOF visit 0 bytes.
+            for miss in [b"refs/a".as_slice(), b"refs/tags/t0500x", b"refs/zzz"] {
+                VISITED.set(0);
+                assert!(refs.get(miss)?.is_none());
+                assert_eq!(VISITED.get(), 0, "miss {miss:?} visited bytes");
+            }
+        }
+        Ok(())
     }
 }

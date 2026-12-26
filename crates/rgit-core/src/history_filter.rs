@@ -295,8 +295,10 @@ impl OriginMemo {
 
 impl TreeChanges {
     pub(crate) fn new(repo: &Repository) -> Result<Self, Error> {
+        let mut objects = InspectionObjects::new(repo, &repo.common_anchor()?)?;
+        objects.expect_long_walk();
         Ok(Self {
-            objects: InspectionObjects::new(repo, &repo.common_anchor()?)?,
+            objects,
             tree_rows: 0,
             memo: PathMemo::default(),
             origins: OriginMemo::default(),
@@ -1144,6 +1146,7 @@ impl Repository {
             return Ok(Vec::new());
         }
         let mut objects = InspectionObjects::new(self, &common)?;
+        objects.expect_long_walk();
         // First parents of several tips need the full order (see `ordered`).
         if !walk.boundary
             && !walk.uses_graph_selection()
