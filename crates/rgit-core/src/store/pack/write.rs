@@ -5,7 +5,10 @@ use std::{
     io::Write,
 };
 
-use rgit_kernel::oid::{ObjectKind, Oid};
+use rgit_kernel::{
+    oid::{ObjectKind, Oid},
+    pack::delta::{DeltaScratch, encode_blob_delta, encode_delta_with_prepared_into},
+};
 
 use crate::{Error, store::odb::Object, write::object::compress_with};
 
@@ -17,7 +20,9 @@ use super::{
 const BATCH: usize = 128;
 const WINDOW: usize = 4;
 const MAX_DEPTH: u8 = 50;
-const MAX_DELTA_INPUT: usize = 256 * 1024;
+const MAX_DELTA_INPUT: usize = 16 * 1024 * 1024;
+const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CACHED_BASE_BYTES: usize = 64 * 1024 * 1024;
 const BLOCK: usize = 16;
 const MIN_SAVING: usize = 12;
 pub(crate) const HEADER: &[u8; 8] = b"PACK\0\0\0\x02";
@@ -27,10 +32,13 @@ pub(crate) type Entries = BTreeMap<Oid, (u64, u32)>;
 pub(crate) struct PackWriter<W> {
     output: W,
     entries: Entries,
+    planned_entries: Vec<(Oid, u64, u32)>,
     offset: u64,
     limit: u64,
     compressor: zlib_rs::Deflate,
     scratch: Vec<u8>,
+    delta_scratch: DeltaScratch,
+    delta_out: Vec<u8>,
     pending_bytes: usize,
     delta: bool,
     window: usize,
@@ -55,32 +63,14 @@ struct Base {
     offset: u64,
     depth: u8,
     data: Vec<u8>,
-    blocks: Vec<u32>,
-}
-
-// A collision only loses a compression opportunity. Always check all
-// sixteen bytes before emitting a copy. A single bounded probe avoids a
-// general-purpose hash table lookup for every byte of every candidate.
-fn block_slot(bytes: &[u8; BLOCK], mask: usize) -> usize {
-    let value = u128::from_le_bytes(*bytes);
-    let key = value as u64 ^ ((value >> 64) as u64).rotate_left(23);
-    (key.wrapping_mul(0x9e3779b97f4a7c15) >> 32) as usize & mask
 }
 
 impl Base {
     fn new(offset: u64, depth: u8, data: Vec<u8>) -> Self {
-        #[cfg(test)]
-        DELTA_BYTES.with(|work| work.set(work.get() + data.len()));
-        let size = (data.len() / BLOCK * 2).next_power_of_two();
-        let mut blocks = vec![u32::MAX; size];
-        for (index, bytes) in data.as_chunks::<BLOCK>().0.iter().enumerate().rev() {
-            blocks[block_slot(bytes, size - 1)] = (index * BLOCK) as u32;
-        }
         Self {
             offset,
             depth,
             data,
-            blocks,
         }
     }
 }
@@ -100,10 +90,13 @@ impl<W: Write> PackWriter<W> {
         Self {
             output,
             entries: BTreeMap::new(),
+            planned_entries: Vec::new(),
             offset: 12,
             limit,
             compressor: zlib_rs::Deflate::new(1, true, 15),
             scratch: vec![0; 64 * 1024],
+            delta_scratch: DeltaScratch::new(),
+            delta_out: Vec::new(),
             pending_bytes: 0,
             delta: true,
             window: WINDOW,
@@ -176,7 +169,7 @@ impl<W: Write> PackWriter<W> {
         }
         self.pending_bytes += object.data.len();
         self.pending.push((id, object));
-        if self.pending.len() == BATCH || self.pending_bytes >= 2 * 1024 * 1024 {
+        if self.pending.len() == BATCH || self.pending_bytes >= MAX_PENDING_BYTES {
             self.flush()?;
         }
         Ok(())
@@ -226,6 +219,37 @@ impl<W: Write> PackWriter<W> {
             self.emit_parts(&bytes, record.data())?
         };
         Ok(Some((start, crc, depth + 1)))
+    }
+
+    /// Emit a pre-compressed record (full base when `base_offset` is `None`, or
+    /// `OBJ_OFS_DELTA` against `base_offset`) without re-running zlib compression.
+    pub(crate) fn emit_precompressed(
+        &mut self,
+        id: Oid,
+        kind: ObjectKind,
+        raw_size: usize,
+        base_offset: Option<u64>,
+        zlib_payload: &[u8],
+    ) -> Result<u64, Error> {
+        crate::store::count_work(|work| work.packed_objects += 1);
+        let mut header = Vec::with_capacity(32);
+        if let Some(base_off) = base_offset {
+            if !self.offset_deltas || base_off >= self.offset {
+                return Err(crate::store::Error::Malformed("invalid planned delta base").into());
+            }
+            object_header(&mut header, 6, raw_size);
+            offset_bytes(&mut header, self.offset - base_off);
+        } else {
+            full_object_header(&mut header, kind, raw_size);
+        }
+        let start = self.offset;
+        let crc = self.emit_parts(&header, zlib_payload)?;
+        self.planned_entries.push((id, start, crc));
+        Ok(start)
+    }
+
+    pub(crate) fn reserve_planned(&mut self, count: usize) {
+        self.planned_entries.reserve(count);
     }
 
     pub(in crate::store) fn install_reused(&mut self, entries: Entries) {
@@ -290,32 +314,45 @@ impl<W: Write> PackWriter<W> {
         let mut depth = 0;
         let bases = &mut self.bases[kind_order(object.kind)];
         if self.delta && (BLOCK * 2..=MAX_DELTA_INPUT).contains(&object.data.len()) {
+            let hash = id.kind();
             let mut candidate = Vec::new();
             let thin = &self.thin[kind_order(object.kind)];
             let near = thin.partition_point(|(_, base)| base.data.len() < object.data.len());
             let first = near.saturating_sub(self.window / 2);
+            let mut best_raw_limit = object.data.len().saturating_sub(MIN_SAVING);
             for (base_id, base) in &thin[first..(first + self.window).min(thin.len())] {
                 if object.data.len().abs_diff(base.data.len()) >= record.len() {
                     continue;
                 }
-                let delta = make_delta(base, &object.data);
-                if delta.len().saturating_add(MIN_SAVING) >= object.data.len() {
+                let ok = encode_delta_with_prepared_into(
+                    object.kind,
+                    hash,
+                    &base.data,
+                    None,
+                    &object.data,
+                    best_raw_limit,
+                    &mut self.delta_scratch,
+                    &mut self.delta_out,
+                )
+                .map_err(crate::store::Error::from)?;
+                if !ok || self.delta_out.len().saturating_add(MIN_SAVING) >= object.data.len() {
                     continue;
                 }
                 candidate.clear();
-                object_header(&mut candidate, 7, delta.len());
+                object_header(&mut candidate, 7, self.delta_out.len());
                 candidate.extend_from_slice(base_id.as_bytes());
                 self.compressor.reset();
                 compress_with(
                     &mut candidate,
                     b"",
-                    &delta,
+                    &self.delta_out,
                     &mut self.compressor,
                     &mut self.scratch,
                 )?;
                 if candidate.len() + MIN_SAVING <= record.len() {
                     std::mem::swap(&mut record, &mut candidate);
                     depth = 1;
+                    best_raw_limit = best_raw_limit.min(self.delta_out.len());
                 }
             }
             let internal = if self.offset_deltas { bases.len() } else { 0 };
@@ -329,31 +366,62 @@ impl<W: Write> PackWriter<W> {
                 {
                     self.candidates += 1;
                 }
-                let delta = make_delta(base, &object.data);
-                if delta.len().saturating_add(MIN_SAVING) >= object.data.len() {
+                let ok = encode_delta_with_prepared_into(
+                    object.kind,
+                    hash,
+                    &base.data,
+                    None,
+                    &object.data,
+                    best_raw_limit,
+                    &mut self.delta_scratch,
+                    &mut self.delta_out,
+                )
+                .map_err(crate::store::Error::from)?;
+                #[cfg(test)]
+                {
+                    let stats = self.delta_scratch.last_stats();
+                    DELTA_BYTES.with(|work| {
+                        work.set(
+                            work.get()
+                                + stats.prefix_suffix_bytes
+                                + stats.index_entries_built
+                                + stats.byte_comparisons,
+                        )
+                    });
+                }
+                if !ok || self.delta_out.len().saturating_add(MIN_SAVING) >= object.data.len() {
                     continue;
                 }
                 candidate.clear();
-                object_header(&mut candidate, 6, delta.len());
+                object_header(&mut candidate, 6, self.delta_out.len());
                 offset_bytes(&mut candidate, self.offset - base.offset);
                 self.compressor.reset();
                 compress_with(
                     &mut candidate,
                     b"",
-                    &delta,
+                    &self.delta_out,
                     &mut self.compressor,
                     &mut self.scratch,
                 )?;
                 if candidate.len() + MIN_SAVING <= record.len() {
                     std::mem::swap(&mut record, &mut candidate);
                     depth = base.depth + 1;
+                    best_raw_limit = best_raw_limit.min(self.delta_out.len());
                 }
             }
             if self.offset_deltas {
-                if bases.len() == self.window {
-                    bases.pop_front();
+                let mut cached_bytes: usize = bases.iter().map(|b| b.data.len()).sum();
+                while bases.len() >= self.window
+                    || (!bases.is_empty()
+                        && cached_bytes.saturating_add(object.data.len()) > MAX_CACHED_BASE_BYTES)
+                {
+                    if let Some(evicted) = bases.pop_front() {
+                        cached_bytes = cached_bytes.saturating_sub(evicted.data.len());
+                    }
                 }
-                bases.push_back(Base::new(self.offset, depth, object.data));
+                if object.data.len() <= MAX_CACHED_BASE_BYTES {
+                    bases.push_back(Base::new(self.offset, depth, object.data));
+                }
             }
         }
         self.write_record(id, &record)
@@ -388,11 +456,25 @@ impl<W: Write> PackWriter<W> {
 
     pub(crate) fn finish(mut self) -> Result<(W, u64, Entries), Error> {
         self.flush()?;
+        if !self.planned_entries.is_empty() {
+            let mut planned = std::mem::take(&mut self.planned_entries);
+            if self.entries.is_empty() {
+                planned.sort_unstable_by_key(|&(id, _, _)| id);
+                self.entries = planned
+                    .into_iter()
+                    .map(|(id, off, crc)| (id, (off, crc)))
+                    .collect();
+            } else {
+                for (id, off, crc) in planned {
+                    self.entries.insert(id, (off, crc));
+                }
+            }
+        }
         Ok((self.output, self.offset, self.entries))
     }
 }
 
-fn offset_bytes(out: &mut Vec<u8>, mut distance: u64) {
+pub(crate) fn offset_bytes(out: &mut Vec<u8>, mut distance: u64) {
     let mut bytes = [0; 10];
     let mut start = bytes.len() - 1;
     bytes[start] = (distance & 127) as u8;
@@ -404,76 +486,12 @@ fn offset_bytes(out: &mut Vec<u8>, mut distance: u64) {
     out.extend_from_slice(&bytes[start..]);
 }
 
-fn size_bytes(out: &mut Vec<u8>, mut size: usize) {
-    while size > 127 {
-        out.push(128 | (size & 127) as u8);
-        size >>= 7;
-    }
-    out.push(size as u8);
-}
-
-fn copy(out: &mut Vec<u8>, offset: usize, size: usize) {
-    let opcode_index = out.len();
-    let mut opcode = 128;
-    out.push(0);
-    for (index, byte) in (offset as u32)
-        .to_le_bytes()
-        .into_iter()
-        .chain((size as u32).to_le_bytes().into_iter().take(3))
-        .enumerate()
-    {
-        if byte != 0 {
-            opcode |= 1 << index;
-            out.push(byte);
-        }
-    }
-    out[opcode_index] = opcode;
-}
-
-fn literal(out: &mut Vec<u8>, bytes: &[u8]) {
-    for chunk in bytes.chunks(127) {
-        out.push(chunk.len() as u8);
-        out.extend_from_slice(chunk);
-    }
-}
-
-/// Reuse the bounded pack matcher for Git binary patch records.
+/// Reuse the bounded kernel delta encoder for Git binary patch records.
 pub(crate) fn patch_delta(base: &[u8], target: &[u8]) -> Option<Vec<u8>> {
     if base.len().min(target.len()) < BLOCK || base.len().max(target.len()) > MAX_DELTA_INPUT {
         return None;
     }
-    Some(make_delta(&Base::new(0, 0, base.to_vec()), target))
-}
-
-fn make_delta(base: &Base, target: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    size_bytes(&mut out, base.data.len());
-    size_bytes(&mut out, target.len());
-    let mut position = 0;
-    let mut unencoded = 0;
-    while let Some(block) = target[position..].first_chunk::<BLOCK>() {
-        #[cfg(test)]
-        DELTA_BYTES.with(|work| work.set(work.get() + BLOCK));
-        let offset = base.blocks[block_slot(block, base.blocks.len() - 1)] as usize;
-        if offset >= base.data.len() || &base.data[offset..offset + BLOCK] != block {
-            position += 1;
-            continue;
-        };
-        let suffix = base.data[offset + BLOCK..]
-            .iter()
-            .zip(&target[position + BLOCK..])
-            .take_while(|(left, right)| left == right)
-            .count();
-        #[cfg(test)]
-        DELTA_BYTES.with(|work| work.set(work.get() + suffix + 1));
-        let size = BLOCK + suffix;
-        literal(&mut out, &target[unencoded..position]);
-        copy(&mut out, offset, size);
-        position += size;
-        unencoded = position;
-    }
-    literal(&mut out, &target[unencoded..]);
-    out
+    encode_blob_delta(base, target, target.len()).ok().flatten()
 }
 
 #[cfg(test)]
@@ -502,9 +520,12 @@ mod tests {
             let position = (seed as usize * 199) % newer.len();
             let end = newer.len().min(position + 82);
             newer.splice(position..end, generated(seed + 128, seed as usize % 200));
-            let base = Base::new(12, 0, bytes);
-            let delta = make_delta(&base, &newer);
-            assert_eq!(apply_delta(&base.data, &delta)?, newer, "seed {seed}");
+            let Some(delta) = encode_blob_delta(&bytes, &newer, newer.len())
+                .map_err(crate::store::Error::from)?
+            else {
+                panic!("seeded blob delta failed for seed {seed}");
+            };
+            assert_eq!(apply_delta(&bytes, &delta)?, newer, "seed {seed}");
         }
         for distance in [
             1,

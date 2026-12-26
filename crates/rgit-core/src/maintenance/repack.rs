@@ -14,14 +14,15 @@ use crate::{
         odb::{Object, ObjectDatabase, PACK_INDEX_LIMIT, PackInventory, ReadSession},
         pack::{
             PackStream,
-            transfer::{encode_index, full_object_header},
+            repack_plan::{
+                DEFAULT_PLANNER_MEMORY_LIMIT, PLAN_SPILL_FILE, PlannedPack, PlannerConfig,
+                write_planned_pack,
+            },
+            transfer::encode_index,
             write::{HEADER, PackWriter},
         },
     },
-    write::{
-        LockFile, failpoint,
-        object::{compress_with, unique_suffix},
-    },
+    write::{LockFile, failpoint, object::unique_suffix},
 };
 
 use super::{
@@ -55,6 +56,9 @@ pub struct RepackOptions {
     /// Override whether `.keep` pack objects are packed into the new pack
     /// (`Some(true)` for `--pack-kept-objects`, `Some(false)` for `--no-pack-kept-objects`).
     pub pack_kept_objects: Option<bool>,
+    /// Recompute all deltas from scratch without reusing existing packed delta
+    /// records (`-f` / `--no-reuse-delta`).
+    pub no_reuse_delta: bool,
 }
 
 impl Repository {
@@ -123,14 +127,14 @@ impl Repository {
         let storage = Storage::open(self)?;
         storage.mutation_policy()?;
         storage.deletion_policy(options.delete)?;
-        let input = Inputs::read(&storage)?;
+        let _ = resolve_planner_config(self)?;
+        let input = if options.no_reuse_delta && !options.write_bitmap {
+            Inputs::read_checked_trailers(&storage)?
+        } else {
+            Inputs::read(&storage)?
+        };
         let (retire, mut selected) = input.geometric_batch_excluding(factor, &kept_cli);
-        selected.extend(
-            input
-                .loose
-                .keys()
-                .filter(|id| !input.packed_ids.contains(id)),
-        );
+        selected.extend(input.loose.keys().filter(|id| !input.is_packed(id)));
         if selected.is_empty() && !(options.write_midx || options.delete && !input.loose.is_empty())
         {
             return Ok(());
@@ -171,12 +175,15 @@ impl Repository {
         }
         repack_policy(&storage, !options.all && !options.write_midx)?;
         storage.deletion_policy(options.delete)?;
+        let _ = resolve_planner_config(self)?;
         // A missing or unparseable cache entry takes the ordinary checked read path.
         let mut known = bitmap::Inventory::default();
         let input = if options.write_bitmap {
             Inputs::read_with(&storage, |reader| {
                 reader.pack_inventory_for_bitmap(&mut known)
             })?
+        } else if options.no_reuse_delta {
+            Inputs::read_checked_trailers(&storage)?
         } else {
             Inputs::read(&storage)?
         };
@@ -223,7 +230,7 @@ impl Repository {
             .loose
             .keys()
             .filter(|oid| {
-                (options.all || !input.packed_ids.contains(oid)) && !kept_excluded_ids.contains(oid)
+                (options.all || !input.is_packed(oid)) && !kept_excluded_ids.contains(oid)
             })
             .copied()
             .collect();
@@ -338,14 +345,17 @@ impl Repository {
         options.all = true;
         options.write_bitmap |= self.config_bool("repack.writebitmaps")? == Some(true);
         let shallow = storage.graph_policy()?;
-        let input = Inputs::read(&storage)?;
+        let _ = resolve_planner_config(self)?;
+        let input = if options.no_reuse_delta && !options.write_bitmap {
+            Inputs::read_checked_trailers(&storage)?
+        } else {
+            Inputs::read(&storage)?
+        };
         let reachable = storage.closure(storage.roots()?, &shallow, false, Default::default())?;
         let mut reachable_ids: BTreeSet<Oid> = reachable
             .links
             .keys()
-            .filter(|id| {
-                !options.local || input.packed_ids.contains(id) || input.loose.contains_key(id)
-            })
+            .filter(|id| !options.local || input.is_packed(id) || input.loose.contains_key(id))
             .copied()
             .collect();
         if storage.db.alternate_count() > 0 && options.local {
@@ -422,7 +432,6 @@ impl Default for PackStrategy<'_> {
 
 pub(super) struct Inputs<'a> {
     pub(super) loose: BTreeMap<Oid, Meta>,
-    pub(super) packed_ids: BTreeSet<Oid>,
     packs: PackInventory,
     pack_files: BTreeMap<Vec<u8>, Meta>,
     midx: Option<Vec<u8>>,
@@ -430,8 +439,16 @@ pub(super) struct Inputs<'a> {
 }
 
 impl<'a> Inputs<'a> {
+    pub(super) fn is_packed(&self, id: &Oid) -> bool {
+        self.packs.values().any(|rows| rows.contains_key(id))
+    }
+
     pub(super) fn read(storage: &'a Storage<'_>) -> Result<Self, Error> {
         Self::read_visiting(storage, |_, _| {})
+    }
+
+    pub(super) fn read_checked_trailers(storage: &'a Storage<'_>) -> Result<Self, Error> {
+        Self::read_with(storage, |reader| reader.pack_inventory_checked_trailers())
     }
 
     pub(super) fn read_visiting(
@@ -460,7 +477,7 @@ impl<'a> Inputs<'a> {
             || first
                 .loose
                 .keys()
-                .any(|id| !latest.loose.contains_key(id) && !latest.packed_ids.contains(id))
+                .any(|id| !latest.loose.contains_key(id) && !latest.is_packed(id))
         {
             return Err(changed("loose object inventory"));
         }
@@ -485,10 +502,6 @@ impl<'a> Inputs<'a> {
     ) -> Result<Self, Error> {
         let mut reader = ReadSession::new(&storage.db);
         let packs = scan(&mut reader)?;
-        let packed_ids = packs
-            .values()
-            .flat_map(|rows| rows.keys().copied())
-            .collect();
         let loose = storage.loose()?;
         let mut pack_files = BTreeMap::new();
         let mut midx = None;
@@ -521,7 +534,6 @@ impl<'a> Inputs<'a> {
         }
         Ok(Self {
             loose,
-            packed_ids,
             packs,
             pack_files,
             midx,
@@ -543,6 +555,8 @@ impl<'a> Inputs<'a> {
         if selected.is_empty() && self.packs.is_empty() {
             return Ok(());
         }
+        let planner_config = resolve_planner_config(storage.repo)?;
+        let force_recompute = strategy.aggressive || options.no_reuse_delta;
         let roots = if options.write_bitmap && storage.graph_policy()?.is_empty() {
             storage
                 .refs()?
@@ -566,7 +580,7 @@ impl<'a> Inputs<'a> {
         let pack = storage.objects.sub(b"pack")?;
         self.confirm_packs(&pack)?;
 
-        let retained = if strategy.aggressive
+        let retained = if force_recompute
             || strategy.keep.is_some()
             || !strategy.keep_packs.is_empty()
             || options.max_pack_size.is_some()
@@ -590,15 +604,24 @@ impl<'a> Inputs<'a> {
         let staged: Vec<StagedPack<'_>> = if selected.is_empty() || retained.is_some() {
             Vec::new()
         } else if let Some(limit) = options.max_pack_size {
-            StagedPack::encode_split(storage, &pack, selected, write_rev, limit, &mut self.reader)?
+            StagedPack::encode_split(
+                storage,
+                &pack,
+                selected,
+                write_rev,
+                limit,
+                planner_config,
+                &mut self.reader,
+            )?
         } else {
             vec![StagedPack::encode(
                 storage,
                 &pack,
                 selected,
-                strategy.aggressive,
+                force_recompute,
                 write_rev,
                 None,
+                planner_config,
                 &mut self.reader,
             )?]
         };
@@ -832,9 +855,7 @@ impl<'a> Inputs<'a> {
                 self.loose
                     .iter()
                     .map(|(&id, &meta)| (id, meta))
-                    .filter(|(id, _)| {
-                        prune(*id) && (selected.contains(id) || self.packed_ids.contains(id))
-                    }),
+                    .filter(|(id, _)| prune(*id) && (selected.contains(id) || self.is_packed(id))),
                 "maintenance.loose-pruned",
                 |id, path, meta| {
                     if !unchanged_loose(storage, path, meta)? {
@@ -962,6 +983,8 @@ impl<'a> Inputs<'a> {
             return Ok(());
         }
 
+        let planner_config = resolve_planner_config(storage.repo)?;
+        let force_recompute = strategy.aggressive || options.no_reuse_delta;
         let roots = if options.write_bitmap && storage.graph_policy()?.is_empty() {
             storage
                 .refs()?
@@ -998,6 +1021,7 @@ impl<'a> Inputs<'a> {
                 reachable_selected,
                 write_rev,
                 limit,
+                planner_config,
                 &mut self.reader,
             )?
         } else {
@@ -1005,9 +1029,10 @@ impl<'a> Inputs<'a> {
                 storage,
                 &pack,
                 reachable_selected,
-                strategy.aggressive,
+                force_recompute,
                 write_rev,
                 None,
+                planner_config,
                 &mut self.reader,
             )?]
         };
@@ -1018,9 +1043,10 @@ impl<'a> Inputs<'a> {
                 storage,
                 &pack,
                 &cruft_selected,
-                strategy.aggressive,
+                force_recompute,
                 write_rev,
                 Some(&cruft_mtimes),
+                planner_config,
                 &mut self.reader,
             )?)
         };
@@ -1454,6 +1480,7 @@ struct TempPack<'a> {
 
 impl Drop for TempPack<'_> {
     fn drop(&mut self) {
+        let _ = self.staging.unlink(PLAN_SPILL_FILE);
         if self
             .staging
             .lstat(b"pack")
@@ -1461,6 +1488,41 @@ impl Drop for TempPack<'_> {
         {
             let _ = self.staging.unlink(b"pack");
         }
+        if let Ok(id) = self.staging.id()
+            && self
+                .dir
+                .lstat(&self.name)
+                .is_ok_and(|m| m.is_some_and(|m| m.id == id))
+        {
+            let _ = self.dir.rmdir(&self.name);
+        }
+    }
+}
+
+struct TempPlanDir<'a> {
+    dir: &'a Anchor,
+    name: Vec<u8>,
+    staging: Anchor,
+}
+
+impl<'a> TempPlanDir<'a> {
+    fn create(pack: &'a Anchor) -> Result<Self, Error> {
+        let name = format!(".rgit-plan-{}", unique_suffix()).into_bytes();
+        if !pack.mkdir(&name)? {
+            return Err(changed("staged plan directory"));
+        }
+        let staging = pack.sub(&name)?;
+        Ok(Self {
+            dir: pack,
+            name,
+            staging,
+        })
+    }
+}
+
+impl Drop for TempPlanDir<'_> {
+    fn drop(&mut self) {
+        let _ = self.staging.unlink(PLAN_SPILL_FILE);
         if let Ok(id) = self.staging.id()
             && self
                 .dir
@@ -1483,13 +1545,15 @@ struct StagedPack<'a> {
 }
 
 impl<'a> StagedPack<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn encode(
         storage: &Storage<'_>,
         pack: &'a Anchor,
         selected: &BTreeSet<Oid>,
-        aggressive: bool,
+        force_recompute: bool,
         write_rev: bool,
         cruft_mtimes: Option<&BTreeMap<Oid, u32>>,
+        planner_config: PlannerConfig,
         read: &mut ReadSession<&ObjectDatabase>,
     ) -> Result<Self, Error> {
         let name = format!(".rgit-pack-{}", unique_suffix()).into_bytes();
@@ -1510,14 +1574,54 @@ impl<'a> StagedPack<'a> {
             storage.hash,
             selected.len(),
         )?;
-        let mut writer = PackWriter::new(stream, u64::MAX).with_aggressive_window(aggressive);
-        let reused = if aggressive {
+        let mut writer = PackWriter::new(stream, u64::MAX).with_aggressive_window(force_recompute);
+        let reused = if force_recompute {
             BTreeSet::new()
         } else {
             read.reuse_pack_records(selected, &mut writer)?
         };
-        for &id in selected.difference(&reused) {
-            writer.add(id, read.read(id)?)?;
+        let remaining: Vec<Oid> = selected.difference(&reused).copied().collect();
+        if remaining.len() >= 2 {
+            let mut writer = writer.with_compression(6);
+            let head_oid = storage.repo.inner.head_id().ok().flatten();
+            write_planned_pack(
+                &mut writer,
+                read,
+                &temp.staging,
+                storage.hash,
+                selected,
+                remaining,
+                head_oid,
+                planner_config,
+            )?;
+            let (stream, offset, entries) = writer.finish()?;
+            let hash = stream.finish()?;
+            crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
+            drop(file);
+            let (_, observed) = temp.staging.open_read(b"pack")?;
+            if observed.id != id || observed.len != offset + storage.hash.byte_len() as u64 {
+                return Err(changed("staged pack"));
+            }
+            failpoint("maintenance.temp-pack-synced")?;
+            let index = encode_index(hash, &entries)?;
+            let reverse = write_rev
+                .then(|| crate::store::pack::encode_reverse(hash, &entries))
+                .transpose()?;
+            let mtimes = cruft_mtimes
+                .map(|times| crate::store::pack::encode_mtimes(hash, &entries, times))
+                .transpose()?;
+            return Ok(Self {
+                temp,
+                synced: observed,
+                hash,
+                entries,
+                index,
+                reverse,
+                mtimes,
+            });
+        }
+        for oid in remaining {
+            writer.add(oid, read.read(oid)?)?;
         }
         let (stream, offset, entries) = writer.finish()?;
         let hash = stream.finish()?;
@@ -1546,12 +1650,14 @@ impl<'a> StagedPack<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_split(
         storage: &Storage<'_>,
         pack: &'a Anchor,
         selected: &BTreeSet<Oid>,
         write_rev: bool,
         max_pack_size: u64,
+        planner_config: PlannerConfig,
         read: &mut ReadSession<&ObjectDatabase>,
     ) -> Result<Vec<Self>, Error> {
         struct OpenSplit<'a> {
@@ -1630,55 +1736,59 @@ impl<'a> StagedPack<'a> {
             }
         }
 
-        let hash_len = storage.hash.byte_len() as u64;
-        let mut staged = Vec::new();
-        let mut current = OpenSplit::start(pack)?;
-        let mut compressor = zlib_rs::Deflate::new(1, true, 15);
-        let mut scratch = vec![0u8; 64 * 1024];
-        let mut record = Vec::new();
-
-        for &oid in selected {
-            let object = read.read(oid)?;
-            crate::store::count_work(|work| work.packed_objects += 1);
-            record.clear();
-            full_object_header(&mut record, object.kind, object.data.len());
-            compressor.reset();
-            compress_with(
-                &mut record,
-                b"",
-                &object.data,
-                &mut compressor,
-                &mut scratch,
-            )?;
-            let record_len = record.len() as u64;
-            let would_end = current
-                .offset
-                .saturating_add(record_len)
-                .saturating_add(hash_len);
-            if !current.entries.is_empty() && would_end > max_pack_size {
-                if staged.len() + 1 >= MAX_PACKS {
+        let remaining: Vec<Oid> = selected.iter().copied().collect();
+        if remaining.is_empty() {
+            return Ok(Vec::new());
+        }
+        let plan_dir = TempPlanDir::create(pack)?;
+        let head_oid = storage.repo.inner.head_id().ok().flatten();
+        let mut planned = PlannedPack::build(
+            read,
+            &plan_dir.staging,
+            storage.hash,
+            selected,
+            remaining,
+            head_oid,
+            planner_config,
+        )?;
+        let mut staged: Vec<Self> = Vec::new();
+        let staged_count = std::cell::Cell::new(0usize);
+        planned.emit_split(
+            read,
+            storage.hash,
+            max_pack_size,
+            || {
+                if staged_count.get() >= MAX_PACKS {
                     return Err(crate::store::Error::Limit("pack count").into());
                 }
-                staged.push(current.finish(storage, write_rev)?);
-                current = OpenSplit::start(pack)?;
-            }
-            let start = current.offset;
-            let mut crc = crc32fast::Hasher::new();
-            crc.update(&record);
-            current.file.write_all(&record)?;
-            current.offset = current
-                .offset
-                .checked_add(record_len)
-                .ok_or(crate::store::Error::Limit("pack size"))?;
-            current.entries.insert(oid, (start, crc.finalize()));
-        }
-
-        if !current.entries.is_empty() {
-            if staged.len() >= MAX_PACKS {
-                return Err(crate::store::Error::Limit("pack count").into());
-            }
-            staged.push(current.finish(storage, write_rev)?);
-        }
+                OpenSplit::start(pack)
+            },
+            |open, oid, header, payload| {
+                crate::store::count_work(|work| work.packed_objects += 1);
+                let start = open.offset;
+                let mut crc = crc32fast::Hasher::new();
+                crc.update(header);
+                crc.update(payload);
+                open.file.write_all(header)?;
+                open.file.write_all(payload)?;
+                let record_len = (header.len() + payload.len()) as u64;
+                open.offset = open
+                    .offset
+                    .checked_add(record_len)
+                    .ok_or(crate::store::Error::Limit("pack size"))?;
+                open.entries.insert(oid, (start, crc.finalize()));
+                Ok(start)
+            },
+            |open| {
+                let item = open.finish(storage, write_rev)?;
+                staged.push(item);
+                staged_count.set(staged.len());
+                failpoint("maintenance.split-pack-staged")?;
+                Ok(())
+            },
+        )?;
+        drop(planned);
+        drop(plan_dir);
         Ok(staged)
     }
 
@@ -1806,13 +1916,63 @@ fn normalize_keep_packs(keep_packs: &[Vec<u8>]) -> Result<BTreeSet<Vec<u8>>, Err
     Ok(normalized)
 }
 
+fn resolve_planner_config(repo: &Repository) -> Result<PlannerConfig, Error> {
+    Ok(PlannerConfig {
+        threads: resolve_pack_threads(repo)?,
+        memory_limit_bytes: resolve_planner_memory_limit(repo)?,
+        window_memory_bytes: resolve_pack_window_memory(repo)?,
+        ..PlannerConfig::default()
+    })
+}
+
+fn resolve_pack_threads(repo: &Repository) -> Result<usize, Error> {
+    let default = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8);
+    let Some(bytes) = repo.config_cow("pack.threads") else {
+        return Ok(default);
+    };
+    let text = std::str::from_utf8(bytes.as_ref())
+        .map_err(|_| Error::UnsupportedCapability("non-UTF-8 pack.threads"))?;
+    let parsed: usize = text
+        .trim()
+        .parse()
+        .map_err(|_| std::io::Error::other(format!("invalid pack.threads value '{text}'")))?;
+    if parsed == 0 {
+        Ok(default)
+    } else {
+        Ok(parsed.clamp(1, 32))
+    }
+}
+
+fn resolve_planner_memory_limit(repo: &Repository) -> Result<usize, Error> {
+    let Some(bytes) = repo.config_cow("repack.plannerMemoryLimit") else {
+        return Ok(DEFAULT_PLANNER_MEMORY_LIMIT);
+    };
+    let text = std::str::from_utf8(bytes.as_ref())
+        .map_err(|_| Error::UnsupportedCapability("non-UTF-8 repack.plannerMemoryLimit"))?;
+    match parse_pack_size_value(text)? {
+        None => Ok(usize::MAX),
+        Some(limit) => Ok(usize::try_from(limit).unwrap_or(usize::MAX)),
+    }
+}
+
+fn resolve_pack_window_memory(repo: &Repository) -> Result<Option<usize>, Error> {
+    let Some(bytes) = repo.config_cow("pack.windowMemory") else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(bytes.as_ref())
+        .map_err(|_| Error::UnsupportedCapability("non-UTF-8 pack.windowMemory"))?;
+    Ok(parse_pack_size_value(text)?.map(|limit| usize::try_from(limit).unwrap_or(usize::MAX)))
+}
+
 fn resolve_max_pack_size(repo: &Repository, explicit: Option<u64>) -> Result<Option<u64>, Error> {
     let raw = match explicit {
         Some(0) => None,
         Some(limit) => Some(limit),
-        None => match repo.config_value("pack.packSizeLimit") {
+        None => match repo.config_cow("pack.packSizeLimit") {
             Some(bytes) => {
-                let text = std::str::from_utf8(bytes)
+                let text = std::str::from_utf8(bytes.as_ref())
                     .map_err(|_| Error::UnsupportedCapability("non-UTF-8 pack.packSizeLimit"))?;
                 parse_pack_size_value(text)?
             }

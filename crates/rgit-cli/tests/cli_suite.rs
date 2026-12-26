@@ -122,6 +122,9 @@ mod orca_perf_regression;
 mod orphan_apply3way_empty;
 mod p0_transport_matrix;
 mod pack_plumbing;
+mod pack_repack_engine_cli;
+#[cfg(debug_assertions)]
+mod pack_repack_engine_dst;
 #[path = "cli_suite/pack_transfer_perf.rs"]
 mod pack_transfer_perf;
 mod pack_write;

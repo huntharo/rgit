@@ -41,6 +41,7 @@ const SHARED_BASE_MIN: usize = 256 * 1024;
 const SHARED_BASE_MAX: usize = DELTA_CACHE_MAX_BYTES * 3 / 4;
 const HEADER_CACHE_MAX_ENTRIES: usize = 32_768;
 const PACK_BLOOM_MAX_BYTES: usize = 256 * 1024;
+const PACK_BLOOM_MAX_ITEMS: usize = 524_288;
 const LOOSE_SHARD_BLOOM_MAX_BYTES: usize = 16 * 1024;
 const LOOSE_SHARD_BLOOM_MAX_ENTRIES: usize = 8_192;
 
@@ -280,16 +281,20 @@ impl OidBloom {
         }
     }
 
-    fn from_pack_index(index: &Index, hash: HashKind) -> Self {
-        let mut bloom = Self::with_capacity(index.object_count(), PACK_BLOOM_MAX_BYTES);
+    fn from_pack_index(index: &Index, hash: HashKind) -> Option<Self> {
+        let count = index.object_count();
+        if count == 0 || count > PACK_BLOOM_MAX_ITEMS {
+            return None;
+        }
+        let mut bloom = Self::with_capacity(count, PACK_BLOOM_MAX_BYTES);
         if bloom.is_empty() {
-            return bloom;
+            return None;
         }
         let width = hash.byte_len();
         for oid_bytes in index.raw_oids().chunks_exact(width) {
             bloom.insert_bytes(oid_bytes);
         }
-        bloom
+        Some(bloom)
     }
 
     #[inline]
@@ -1199,7 +1204,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     Some(point) => Some(Box::new(point.history_reader().ok()?)),
                     None => None,
                 },
-                bloom: None,
+                bloom: PackBloom::Unbuilt,
                 pack: None,
             });
         }
@@ -1301,6 +1306,121 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
 
     pub(crate) fn read(&mut self, oid: Oid) -> Result<Object, Error> {
         self.read_with_origin(oid).map(|(object, _)| object)
+    }
+
+    /// Zero-copy object read returning an `Arc<Object>` directly from the
+    /// session's delta base cache when packed, avoiding redundant payload clones.
+    pub(crate) fn read_arc(&mut self, oid: Oid) -> Result<Arc<Object>, Error> {
+        let oid = self.replacement_oid(oid)?;
+        let db = self.db.borrow();
+        if oid.kind() != db.kind {
+            return Err(Error::Malformed("object ID for this repository"));
+        }
+        let shard_present = self.shards().contains(oid);
+        let check_loose = shard_present
+            && (self.disable_loose_bloom
+                || self
+                    .loose_blooms
+                    .as_ref()
+                    .is_none_or(|blooms| blooms.may_contain(oid)));
+        if check_loose {
+            bump_loose_probe();
+            if let Some(object) =
+                loose::read_bounded(&self.db.borrow().objects, oid, self.object_limit)?
+            {
+                super::bump_odb_object_read(object.kind);
+                return Ok(Arc::new(object));
+            }
+            if !self.disable_loose_bloom {
+                let objects = &self.db.borrow().objects;
+                self.loose_blooms
+                    .get_or_insert_with(LooseShardBloomCache::new)
+                    .populate_on_miss(objects, oid);
+            }
+        }
+        let result = self.read_packed_arc(oid);
+        if !check_loose && matches!(&result, Err(Error::MissingObject(id)) if *id == oid) {
+            let first = oid.as_bytes()[0];
+            let objects = &self.db.borrow().objects;
+            let should_probe = if !shard_present {
+                if objects.lstat(&rgit_kernel::oid::hex_byte(first))?.is_some() {
+                    self.loose_shards.get_or_insert_default().mark(first);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if should_probe {
+                bump_loose_probe();
+                if let Some(object) = loose::read_bounded(objects, oid, self.object_limit)? {
+                    if let Some(blooms) = &mut self.loose_blooms {
+                        blooms.record_present(oid);
+                    }
+                    super::bump_odb_object_read(object.kind);
+                    return Ok(Arc::new(object));
+                }
+            }
+        }
+        if let Ok(object) = &result {
+            super::bump_odb_object_read(object.kind);
+        }
+        result
+    }
+
+    fn read_packed_arc(&mut self, oid: Oid) -> Result<Arc<Object>, Error> {
+        match self.read_packed_local_arc(oid) {
+            Err(Error::MissingObject(missing)) if missing == oid => {
+                if let Some(object) = self.read_alternate(oid)? {
+                    return Ok(Arc::new(object));
+                }
+                if self.db.borrow().promisor.is_none() {
+                    return Err(Error::MissingObject(oid));
+                }
+                self.prefetch([oid])?;
+                if let Some(object) = loose::read(&self.db.borrow().objects, oid)? {
+                    return Ok(Arc::new(object));
+                }
+                self.read_packed_local_arc(oid)
+            }
+            result => result,
+        }
+    }
+
+    fn read_packed_local_arc(&mut self, oid: Oid) -> Result<Arc<Object>, Error> {
+        if let Some((id, object)) = self.cached_tip.take()
+            && id == oid
+        {
+            return Ok(Arc::new(object));
+        }
+        if std::mem::take(&mut self.stream_tip)
+            && self.catalog.is_none()
+            && let Ok(Some(object)) = self.read_tip(oid)
+        {
+            self.cached_tip = Some((oid, object.clone()));
+            return Ok(Arc::new(object));
+        }
+        let limit = self.object_limit;
+        let verify = self.verify_packs;
+        self.with_points(|db, catalog| {
+            let catalog = catalog.ok_or(Error::MissingObject(oid))?;
+            let (slot, entry) = catalog.lookup(oid)?.ok_or(Error::MissingObject(oid))?;
+            if verify {
+                catalog.open_pack(slot)?.verify()?;
+            }
+            let object = Self::resolve_entry(
+                Some(db),
+                catalog,
+                slot,
+                entry,
+                BaseCache::Session,
+                None,
+                limit,
+            )?
+            .object;
+            Ok(object)
+        })
     }
 
     /// Use the same no-follow fanout snapshot as payload reads. On a pack
@@ -2082,10 +2202,300 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Ok(resolved)
     }
 
+    /// Independent readers over the already-opened pack catalog for parallel
+    /// repack workers. Shares parsed `Arc<Index>` tables and a bounded sharded
+    /// read-only pack window pool across all workers so they never duplicate
+    /// `pread64`s over the same immutable packfile.
+    pub(crate) fn repack_workers(
+        &mut self,
+        count: usize,
+        delta_cache_bytes: usize,
+        shared_window_budget: usize,
+    ) -> Result<Vec<ReadSession<ObjectDatabase>>, Error> {
+        let shards = self.shards();
+        let can_share = self.db.borrow().promisor.is_none()
+            && self.db.borrow().replacements.is_empty()
+            && matches!(
+                &self.catalog,
+                Some(Some(c))
+                    if c.slots.len() <= PACK_LIMIT && c.slots.iter().all(|s| s.index.is_some())
+            );
+
+        let shared_pools: Vec<Option<Arc<pack::SharedPackWindows>>> = if can_share
+            && shared_window_budget > 0
+            && let Some(Some(c)) = &self.catalog
+        {
+            let pack_lens: Vec<u64> = c
+                .slots
+                .iter()
+                .map(|s| s.pack.as_ref().map_or(0, |p| p.len()))
+                .collect();
+            let budgets = allocate_shared_window_budgets(&pack_lens, shared_window_budget);
+            budgets
+                .into_iter()
+                .map(|budget| {
+                    (budget >= pack::SCATTERED_WINDOW_SIZE)
+                        .then(|| Arc::new(pack::SharedPackWindows::new(budget)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let worker_db = self.db.borrow().checkout_reader();
+            let mut session = ReadSession::new(worker_db);
+            session.loose_shards = Some(shards);
+            if can_share && let Some(Some(c)) = &self.catalog {
+                let mut slots = Vec::with_capacity(c.slots.len());
+                for (slot_idx, slot) in c.slots.iter().enumerate() {
+                    let pool = shared_pools.get(slot_idx).and_then(Option::as_ref).cloned();
+                    let pack = match &slot.pack {
+                        Some(pack) => pack.scattered_concurrent_reader(pool).ok(),
+                        None => None,
+                    };
+                    slots.push(Slot {
+                        idx_name: slot.idx_name.clone(),
+                        has_index: slot.has_index,
+                        index: slot.index.clone(),
+                        point: None,
+                        bloom: PackBloom::Unbuilt,
+                        pack,
+                    });
+                }
+                let delta_cache = DeltaBaseCache {
+                    max_bytes: delta_cache_bytes,
+                    max_entries: 32_768,
+                    ..Default::default()
+                };
+                session.catalog = Some(Some(Catalog {
+                    pack_dir: c.pack_dir.clone(),
+                    hash: c.hash,
+                    midx: Vec::new(),
+                    slots,
+                    probe_order: c.probe_order.clone(),
+                    #[cfg(test)]
+                    probes: 0,
+                    index_budget: c.index_budget,
+                    verified: c.verified,
+                    decode: None,
+                    headers: HashMap::new(),
+                    header_stream: None,
+                    delta_cache,
+                    long_walk: false,
+                    inspection: c.inspection,
+                    connectivity: false,
+                    bulk_transfer: true,
+                    shared_bases: None,
+                    reuse_positions: None,
+                }));
+            }
+            out.push(session);
+        }
+        Ok(out)
+    }
+
+    /// Read raw CRC-checked zlib bytes of an already-packed non-delta base
+    /// object whose uncompressed size is at least `min_size`, without full-object
+    /// buffering or re-compression. When the catalog was opened without upfront
+    /// full-object verification (e.g. `read_checked_trailers` on `repack -f`),
+    /// streams the zlib payload through a bounded inflate+OID check so a corrupt
+    /// record can never silently enter the output pack.
+    pub(crate) fn read_raw_base_zlib(
+        &mut self,
+        oid: Oid,
+        min_size: usize,
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<(ObjectKind, usize, usize)>, Error> {
+        if !self.db.borrow().replacements.is_empty() {
+            return Ok(None);
+        }
+        if self.may_be_loose(oid) && self.db.borrow().objects.lstat(&loose_path(oid)?)?.is_some() {
+            return Ok(None);
+        }
+        self.with_catalog(|_, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(None);
+            };
+            // Probe slots in fixed canonical `0..slots.len()` order without MIDX or
+            // `probe_order` rotation so duplicate media/large blobs across packs pick the
+            // exact same physical bytes regardless of `pack.threads` or work stealing.
+            let Some((slot, entry)) = catalog.lookup_canonical(oid)? else {
+                return Ok(None);
+            };
+            let verified = catalog.verified;
+            let mut decode = if verified {
+                None
+            } else {
+                Some(catalog.decode.take().unwrap_or_default())
+            };
+            let result = (|| {
+                let pack = catalog.open_pack(slot)?;
+                let (pack::Kind::Object(kind), size) = pack.record_header(entry)? else {
+                    return Ok(None);
+                };
+                if size < min_size {
+                    return Ok(None);
+                }
+                let record = pack.read_compressed(entry, buf)?;
+                if let Some(dec) = decode.as_mut() {
+                    record.verify_object_id(oid, dec)?;
+                }
+                let data_offset = record.bytes().len() - record.data().len();
+                Ok(Some((kind, record.size, data_offset)))
+            })();
+            if let Some(dec) = decode {
+                catalog.decode = Some(dec);
+            }
+            result
+        })
+    }
+
+    /// Classify packed object kinds and record physical pack offsets in a single
+    /// linear physical-offset pass per pack via 1 MiB sequential sliding windows
+    /// (zero per-object `pread64`, zero zlib inflation). Skips packs where
+    /// `remaining` has too few matching entries (including untouched packs during
+    /// incremental/loose repacks) so callers pay `O(|remaining|)` instead of
+    /// scanning every packfile on disk. Any unresolved entry stays `None` for the
+    /// caller's fallback `read_header`.
+    pub(crate) fn classify_packed_kinds(
+        &mut self,
+        remaining: &[Oid],
+        mut lookup_idx: impl FnMut(Oid) -> Option<u32>,
+        kinds: &mut [Option<ObjectKind>],
+        pack_offsets: &mut [u64],
+    ) -> Result<(), Error> {
+        if !self.db.borrow().replacements.is_empty() || remaining.is_empty() {
+            return Ok(());
+        }
+        self.with_catalog(|_, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(());
+            };
+            let bulk = catalog.bulk_transfer;
+            let mut unresolved = kinds.iter().filter(|k| k.is_none()).count();
+            for slot in 0..catalog.slots.len() {
+                if unresolved == 0 {
+                    break;
+                }
+                let Some(index) = catalog.slots[slot].index.clone() else {
+                    continue;
+                };
+                let pack_objs = index.object_count();
+                if pack_objs == 0 || unresolved.saturating_mul(16) < pack_objs {
+                    continue;
+                }
+                // Probe the in-memory `.idx` before touching `.pack` disk bytes so
+                // untouched packs (e.g. loose-only or geometric repacks) incur zero
+                // `.pack` opens, reads, or `offset_kind` allocations.
+                if remaining.len() <= 4096 {
+                    let mut hits = 0usize;
+                    for (i, &oid) in remaining.iter().enumerate() {
+                        if kinds[i].is_none() && index.find(oid)?.is_some() {
+                            hits += 1;
+                        }
+                    }
+                    if hits == 0 || hits.saturating_mul(16) < pack_objs {
+                        continue;
+                    }
+                } else {
+                    let stride = (remaining.len() / 64).max(1);
+                    let mut sample_hits = 0usize;
+                    let mut k = 0usize;
+                    while k < 64 {
+                        let i = k * stride;
+                        if i >= remaining.len() {
+                            break;
+                        }
+                        if kinds[i].is_none() && index.find(remaining[i])?.is_some() {
+                            sample_hits += 1;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if sample_hits == 0 {
+                        continue;
+                    }
+                }
+                let pack = catalog.open_pack(slot)?;
+                pack.sequential_reads();
+                let mut offset_kind: Vec<(u64, ObjectKind)> = Vec::with_capacity(pack_objs);
+                let slot_tag = (slot as u64) << 48;
+                for entry in index.entries_in_pack_order() {
+                    let entry = entry?;
+                    let kind_opt = match pack.windowed_kind(entry)? {
+                        pack::Kind::Object(k) => Some(k),
+                        pack::Kind::Offset(base_off) => offset_kind
+                            .binary_search_by_key(&base_off, |&(off, _)| off)
+                            .ok()
+                            .map(|pos| offset_kind[pos].1),
+                        pack::Kind::Reference(_) => None,
+                    };
+                    if let Some(k) = kind_opt {
+                        offset_kind.push((entry.offset, k));
+                        if let Some(oid) = entry.oid
+                            && let Some(idx) = lookup_idx(oid)
+                            && kinds[idx as usize].is_none()
+                        {
+                            kinds[idx as usize] = Some(k);
+                            pack_offsets[idx as usize] =
+                                slot_tag | (entry.offset & 0xFFFF_FFFF_FFFF);
+                            unresolved = unresolved.saturating_sub(1);
+                        }
+                    }
+                }
+                if bulk {
+                    pack.enable_scattered_reads();
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Inventory every on-disk pack index, including duplicate copies the
     /// MIDX would hide. Full verification decodes each physical record.
     pub(crate) fn pack_inventory(&mut self, verify: bool) -> Result<PackInventory, Error> {
-        self.pack_inventory_visiting(verify, |_, _| {})
+        if verify {
+            self.pack_inventory_verified()
+        } else {
+            self.pack_inventory_visiting(false, |_, _| {})
+        }
+    }
+
+    /// Lock-free verified inventory scan (avoids per-object mutex contention
+    /// when no object visitor callback is needed).
+    pub(crate) fn pack_inventory_verified(&mut self) -> Result<PackInventory, Error> {
+        self.with_catalog(|db, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(BTreeMap::new());
+            };
+            let result =
+                Self::inventory(db, Some(catalog), false, true, ScanMode::Full, |_, _| {
+                    Ok::<(), Error>(())
+                })?;
+            Self::verify_inventory(db, catalog, true, ScanMode::Full, |_, _| Ok(()))?;
+            Ok(result)
+        })
+    }
+
+    /// Inventory every on-disk pack index and verify every pack trailer checksum
+    /// without full-inflating objects up front (used when the caller decodes and
+    /// authenticates every selected object itself, e.g. `repack -f`).
+    pub(crate) fn pack_inventory_checked_trailers(&mut self) -> Result<PackInventory, Error> {
+        self.with_catalog(|db, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(BTreeMap::new());
+            };
+            let result =
+                Self::inventory(db, Some(catalog), false, true, ScanMode::Full, |_, _| {
+                    Ok::<(), Error>(())
+                })?;
+            for slot in 0..catalog.slots.len() {
+                catalog.open_pack(slot)?.verify()?;
+            }
+            Ok(result)
+        })
     }
 
     pub(crate) fn pack_inventory_visiting(
@@ -2682,20 +3092,40 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     /// Reuse the full indexes needed for record copying during a large
     /// reachability walk, avoiding random positional reads for every edge.
     pub(crate) fn prepare_bulk_transfer(&mut self) -> Result<(), Error> {
+        self.prepare_bulk_transfer_budgeted(96 * 1024 * 1024, 65_536)
+    }
+
+    pub(crate) fn prepare_bulk_transfer_budgeted(
+        &mut self,
+        delta_cache_bytes: usize,
+        delta_cache_entries: usize,
+    ) -> Result<(), Error> {
         self.with_catalog(|_, catalog| {
             if let Some(catalog) = catalog {
-                // History revisits related directory deltas after walking
-                // unrelated subtrees. Keep bases across those visits, with
-                // independent byte and row caps and logarithmic eviction.
                 catalog.bulk_transfer = true;
+                for slot in &mut catalog.slots {
+                    if let Some(pack) = &mut slot.pack {
+                        pack.enable_scattered_reads();
+                    }
+                }
                 catalog.delta_cache = DeltaBaseCache {
-                    max_bytes: 96 * 1024 * 1024,
-                    max_entries: 65_536,
+                    max_bytes: delta_cache_bytes,
+                    max_entries: delta_cache_entries,
                     ..Default::default()
                 };
             }
             Ok(())
         })
+    }
+
+    pub(crate) fn reset_delta_cache(&mut self, max_bytes: usize, max_entries: usize) {
+        if let Some(Some(catalog)) = &mut self.catalog {
+            catalog.delta_cache = DeltaBaseCache {
+                max_bytes,
+                max_entries,
+                ..Default::default()
+            };
+        }
     }
 
     /// Plan in physical order before emitting anything, so a disappearing
@@ -3507,12 +3937,18 @@ impl From<CatalogError> for Error {
     }
 }
 
+enum PackBloom {
+    Unbuilt,
+    Filter(OidBloom),
+    Bypass,
+}
+
 struct Slot {
     idx_name: Vec<u8>,
     has_index: bool,
     index: Option<Arc<Index>>,
     point: Option<Box<pack::point::PointIndex>>,
-    bloom: Option<OidBloom>,
+    bloom: PackBloom,
     pack: Option<Pack>,
 }
 
@@ -3613,7 +4049,7 @@ impl Catalog {
                 has_index: true,
                 index: Some(index),
                 point: None,
-                bloom: None,
+                bloom: PackBloom::Unbuilt,
                 pack: Some(pack),
             }],
             probe_order: vec![0],
@@ -3777,7 +4213,7 @@ impl Catalog {
                 has_index,
                 index: None,
                 point: None,
-                bloom: None,
+                bloom: PackBloom::Unbuilt,
                 pack: None,
             });
         }
@@ -3786,7 +4222,7 @@ impl Catalog {
             has_index: true,
             index: None,
             point: None,
-            bloom: None,
+            bloom: PackBloom::Unbuilt,
             pack: None,
         }));
         if slots.len() > PACK_LIMIT {
@@ -3904,6 +4340,38 @@ impl Catalog {
         })
     }
 
+    /// Deterministic slot-ordered pack lookup (`0..slots.len()`) without MIDX
+    /// shortcuts or adaptive `probe_order` rotation.
+    fn lookup_canonical(&mut self, oid: Oid) -> Result<Option<(usize, Entry)>, CatalogError> {
+        let use_bloom = self.slots.len() >= 2;
+        for slot in 0..self.slots.len() {
+            #[cfg(test)]
+            {
+                self.probes += 1;
+            }
+            if use_bloom
+                && let PackBloom::Filter(bloom) = &self.slots[slot].bloom
+                && !bloom.may_contain(oid)
+            {
+                bump_pack_bloom_skip();
+                continue;
+            }
+            let found = if let Some(point) = &mut self.slots[slot].point {
+                bump_pack_idx_search();
+                point.find(oid)?
+            } else if let Some(index) = self.index(slot)? {
+                bump_pack_idx_search();
+                index.find(oid)?
+            } else {
+                None
+            };
+            if let Some(entry) = found {
+                return Ok(Some((slot, entry)));
+            }
+        }
+        Ok(None)
+    }
+
     fn lookup(&mut self, oid: Oid) -> Result<Option<(usize, Entry)>, CatalogError> {
         let mut base = 0;
         for midx in &self.midx {
@@ -3921,7 +4389,7 @@ impl Catalog {
                 self.probes += 1;
             }
             if use_bloom
-                && let Some(bloom) = &self.slots[slot].bloom
+                && let PackBloom::Filter(bloom) = &self.slots[slot].bloom
                 && !bloom.may_contain(oid)
             {
                 bump_pack_bloom_skip();
@@ -3943,10 +4411,13 @@ impl Catalog {
                 return Ok(Some((slot, entry)));
             }
             if use_bloom
-                && self.slots[slot].bloom.is_none()
+                && matches!(self.slots[slot].bloom, PackBloom::Unbuilt)
                 && let Some(index) = self.slots[slot].index.as_deref()
             {
-                self.slots[slot].bloom = Some(OidBloom::from_pack_index(index, self.hash));
+                self.slots[slot].bloom = match OidBloom::from_pack_index(index, self.hash) {
+                    Some(bloom) => PackBloom::Filter(bloom),
+                    None => PackBloom::Bypass,
+                };
             }
         }
         Ok(None)
@@ -4101,6 +4572,87 @@ fn pack_name(index: &[u8]) -> Result<Vec<u8>, Error> {
     Ok([base, b".pack"].concat())
 }
 
+/// Distribute `total_budget` across `pack_lens` so the sum across all packs
+/// never exceeds `total_budget`, quantized to `SCATTERED_WINDOW_SIZE` windows.
+fn allocate_shared_window_budgets(pack_lens: &[u64], total_budget: usize) -> Vec<usize> {
+    let win = pack::SCATTERED_WINDOW_SIZE;
+    let mut out = vec![0usize; pack_lens.len()];
+    if total_budget < win || pack_lens.is_empty() {
+        return out;
+    }
+    let caps: Vec<usize> = pack_lens
+        .iter()
+        .map(|&len| {
+            if len == 0 {
+                0
+            } else {
+                let raw = usize::try_from(len)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(win);
+                (raw / win).saturating_mul(win).max(win)
+            }
+        })
+        .collect();
+    let non_empty = caps.iter().filter(|&&c| c > 0).count();
+    if non_empty == 0 {
+        return out;
+    }
+
+    // Step 1: bounded per-pack floor whose sum across all packs is <= total_budget.
+    let floor = ((8 * 1024 * 1024).min(total_budget / non_empty) / win) * win;
+    let mut used = 0usize;
+    if floor > 0 {
+        for (alloc, &cap) in out.iter_mut().zip(&caps) {
+            if cap > 0 {
+                let grant = cap.min(floor);
+                *alloc = grant;
+                used = used.saturating_add(grant);
+            }
+        }
+    }
+
+    // Step 2: distribute remaining budget proportionally to unsatisfied pack demand.
+    let mut remaining_budget = total_budget.saturating_sub(used);
+    let rem_demand: u128 = out
+        .iter()
+        .zip(&caps)
+        .map(|(&alloc, &cap)| cap.saturating_sub(alloc) as u128)
+        .sum();
+    if remaining_budget >= win && rem_demand > 0 {
+        let pool = remaining_budget;
+        for (alloc, &cap) in out.iter_mut().zip(&caps) {
+            let need = cap.saturating_sub(*alloc);
+            if need == 0 || remaining_budget < win {
+                continue;
+            }
+            let raw_share = ((need as u128 * pool as u128) / rem_demand) as usize;
+            let share = (raw_share / win) * win;
+            let extra = share.min(need).min((remaining_budget / win) * win);
+            *alloc = alloc.saturating_add(extra);
+            remaining_budget = remaining_budget.saturating_sub(extra);
+        }
+    }
+
+    // Step 3: assign any remaining whole windows (e.g. when pack count exceeds total
+    // windows under small memory limits) deterministically to the largest packs.
+    if remaining_budget >= win {
+        let mut order: Vec<usize> = (0..pack_lens.len()).filter(|&i| out[i] < caps[i]).collect();
+        order.sort_unstable_by(|&a, &b| pack_lens[b].cmp(&pack_lens[a]).then_with(|| a.cmp(&b)));
+        for i in order {
+            if remaining_budget < win {
+                break;
+            }
+            let need = caps[i].saturating_sub(out[i]);
+            if need >= win {
+                out[i] = out[i].saturating_add(win);
+                remaining_budget = remaining_budget.saturating_sub(win);
+            }
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::{path::Path, process::Command};
@@ -4250,12 +4802,23 @@ mod tests {
                     .ok_or("missing catalog")?;
                 assert_eq!(catalog.slots.len(), 2);
                 assert!(catalog.midx.is_empty());
-                assert!(
-                    catalog.slots[hit.0]
-                        .bloom
-                        .as_ref()
-                        .is_some_and(|b| b.may_contain(absent))
+                assert!(matches!(
+                    &catalog.slots[hit.0].bloom,
+                    PackBloom::Filter(b) if b.may_contain(absent)
+                ));
+                assert_eq!(
+                    reader.pack_positions(&[absent, ids[n]])?,
+                    [(usize::MAX, 0), hit]
                 );
+
+                // Bypass mode (used for packs > PACK_BLOOM_MAX_ITEMS) must never
+                // produce false negatives when locating packed objects.
+                let catalog_mut = reader
+                    .catalog
+                    .as_mut()
+                    .and_then(Option::as_mut)
+                    .ok_or("missing catalog")?;
+                catalog_mut.slots[hit.0].bloom = PackBloom::Bypass;
                 assert_eq!(
                     reader.pack_positions(&[absent, ids[n]])?,
                     [(usize::MAX, 0), hit]
@@ -5431,6 +5994,160 @@ mod tests {
                 "unexpectedly high Bloom FP count: {false_positives}/2000"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_window_budget_allocation_never_overshoots_multi_pack_total() {
+        // 1. Single large pack uses the full 128 MiB budget.
+        let single = allocate_shared_window_budgets(&[512 * 1024 * 1024], 128 * 1024 * 1024);
+        assert_eq!(single, vec![128 * 1024 * 1024]);
+
+        // 2. 40 packs of 50 MiB under 128 MiB budget must stay <= 128 MiB (never 320 MiB).
+        let forty = vec![50 * 1024 * 1024u64; 40];
+        let alloc40 = allocate_shared_window_budgets(&forty, 128 * 1024 * 1024);
+        let sum40: usize = alloc40.iter().sum();
+        assert!(sum40 <= 128 * 1024 * 1024, "sum40={sum40}");
+        assert!(sum40 >= 120 * 1024 * 1024, "underutilized sum40={sum40}");
+
+        // 3. 96 packs under a tight 4 MiB budget (64 windows < 96 packs) must stay <= 4 MiB,
+        //    use all 64 windows, and favor the largest packs.
+        let ninety_six: Vec<u64> = (1..=96u64).map(|i| i * 1024 * 1024).collect();
+        let alloc96 = allocate_shared_window_budgets(&ninety_six, 4 * 1024 * 1024);
+        let sum96: usize = alloc96.iter().sum();
+        assert_eq!(sum96, 4 * 1024 * 1024);
+        assert_eq!(
+            alloc96
+                .iter()
+                .map(|&b| b / pack::SCATTERED_WINDOW_SIZE)
+                .sum::<usize>(),
+            64
+        );
+        // Largest pack (index 95) got >= middle >= smallest (index 0).
+        assert!(alloc96[95] >= pack::SCATTERED_WINDOW_SIZE);
+        assert!(alloc96[95] >= alloc96[0]);
+        assert_eq!(alloc96[0], 0);
+
+        // Equal-sized 96 packs under 4 MiB assign 1 window each to 64 packs (exact 4 MiB).
+        let equal96 = vec![50 * 1024 * 1024u64; 96];
+        let alloc_eq = allocate_shared_window_budgets(&equal96, 4 * 1024 * 1024);
+        assert_eq!(alloc_eq.iter().sum::<usize>(), 4 * 1024 * 1024);
+        assert_eq!(
+            alloc_eq
+                .iter()
+                .filter(|&&b| b == pack::SCATTERED_WINDOW_SIZE)
+                .count(),
+            64
+        );
+
+        // 4. u64::MAX pack length never overflows or truncates to 0.
+        let huge = allocate_shared_window_budgets(&[u64::MAX, 1024 * 1024], 16 * 1024 * 1024);
+        let sum_huge: usize = huge.iter().sum();
+        assert!(sum_huge <= 16 * 1024 * 1024);
+        assert!(huge[0] >= 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn classify_packed_kinds_skips_untouched_packs_and_classifies_full_pack()
+    -> Result<(), crate::Error> {
+        let dir = tempfile::tempdir()?;
+        let repo = crate::write::init(dir.path(), &crate::write::InitOptions::default())?;
+        let sig = crate::write::Signature {
+            name: b"Pack".to_vec(),
+            email: b"pack@example.invalid".to_vec(),
+            seconds: 1_700_000_000,
+            offset_minutes: 0,
+        };
+        let mut tip = None;
+        for step in 0..80usize {
+            let body = format!("packed blob payload number {step:04}\n").repeat(8);
+            let blob = repo.write_blob(body.as_bytes())?;
+            let tree = repo.mktree(
+                format!("100644 blob {blob}\tf{step:03}.txt\n").as_bytes(),
+                false,
+                false,
+            )?;
+            let req = crate::write::CommitRequest {
+                message: format!("p{step}\n").into_bytes(),
+                author: sig.clone(),
+                committer: sig.clone(),
+                allow_empty: false,
+            };
+            tip = Some(repo.commit_tree(tree, tip.as_slice(), &req)?);
+        }
+        let head = tip.ok_or_else(|| std::io::Error::other("missing head"))?;
+        repo.update_ref(&crate::write::RefUpdate {
+            name: b"refs/heads/main".to_vec(),
+            new: head,
+            expected: crate::write::RefExpectation::MustNotExist,
+            log: None,
+        })?;
+        repo.repack(crate::maintenance::RepackOptions {
+            all: true,
+            delete: true,
+            ..Default::default()
+        })?;
+
+        // Write 70 loose objects so `remaining.len() >= 64` enters `classify_packed_kinds`.
+        let mut loose_oids = Vec::new();
+        for step in 0..70usize {
+            let body = format!("loose-only object {step:04}\n");
+            loose_oids.push(repo.write_blob(body.as_bytes())?.oid());
+        }
+        loose_oids.sort_unstable();
+
+        let common = repo.common_anchor()?;
+        let db = ObjectDatabase::open(&common, HashKind::Sha1)?;
+        let mut read = ReadSession::new(&db);
+        let inv = read.pack_inventory(false)?;
+        let mut packed_oids: Vec<Oid> = inv.values().flat_map(|r| r.keys().copied()).collect();
+        packed_oids.sort_unstable();
+        assert!(packed_oids.len() >= 200);
+
+        // 1. Loose-only batch: in-RAM `.idx` probe finds 0 hits and never opens/reads `.pack`.
+        reset_odb_perf_counters();
+        let mut loose_kinds = vec![None; loose_oids.len()];
+        let mut loose_offs = vec![u64::MAX; loose_oids.len()];
+        read.classify_packed_kinds(
+            &loose_oids,
+            |oid| loose_oids.binary_search(&oid).ok().map(|i| i as u32),
+            &mut loose_kinds,
+            &mut loose_offs,
+        )?;
+        let perf_loose = odb_perf_counters();
+        assert_eq!(perf_loose.pack_window_fills, 0);
+        assert_eq!(perf_loose.pack_window_bytes, 0);
+        assert_eq!(perf_loose.pack_file_reads, 0);
+        assert!(loose_kinds.iter().all(Option::is_none));
+
+        // 2. Tiny subset of packed OIDs (`5 * 16 < 240`): skips sequential pack scan.
+        reset_odb_perf_counters();
+        let tiny = &packed_oids[..5];
+        let mut tiny_kinds = vec![None; tiny.len()];
+        let mut tiny_offs = vec![u64::MAX; tiny.len()];
+        read.classify_packed_kinds(
+            tiny,
+            |oid| tiny.binary_search(&oid).ok().map(|i| i as u32),
+            &mut tiny_kinds,
+            &mut tiny_offs,
+        )?;
+        let perf_tiny = odb_perf_counters();
+        assert_eq!(perf_tiny.pack_window_fills, 0);
+        assert_eq!(perf_tiny.pack_file_reads, 0);
+
+        // 3. Full packed batch: scans the pack sequentially and classifies every object.
+        reset_odb_perf_counters();
+        let mut all_kinds = vec![None; packed_oids.len()];
+        let mut all_offs = vec![u64::MAX; packed_oids.len()];
+        read.classify_packed_kinds(
+            &packed_oids,
+            |oid| packed_oids.binary_search(&oid).ok().map(|i| i as u32),
+            &mut all_kinds,
+            &mut all_offs,
+        )?;
+        let perf_full = odb_perf_counters();
+        assert!(perf_full.pack_window_fills >= 1);
+        assert!(all_kinds.iter().all(Option::is_some));
         Ok(())
     }
 }

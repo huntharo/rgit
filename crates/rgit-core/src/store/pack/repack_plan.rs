@@ -1,0 +1,4362 @@
+//! Multi-core, deterministic, RSS-bounded hierarchical delta repack planner for `rgit`
+//! (100% Git packfile v2 compatible, SHA-1 and SHA-256).
+//!
+//! All pure planning and delta-encoding algorithms live in `rgit_kernel::pack::{plan, delta}`
+//! (ADR-0005). This module handles I/O orchestration, handle-anchored spill storage (`plan.tmp`),
+//! compact contiguous path storage (`PathArena`), parallel worker pools, and streaming emission
+//! (both single-pack and `--max-pack-size` split-pack).
+//!
+//! Key guarantees:
+//! - **100% deterministic across thread counts**: `pack.threads=1` and `pack.threads=N` produce
+//!   byte-identical `.pack`, `.idx`, and `.rev` files via `AtomicU32::fetch_min` rank reduction,
+//!   canonical `(commit_rank, path_bytes)` tie-breaking, associative top-K root retention,
+//!   stateless Stage-4 delta evaluation, and kernel-canonical Stage-5 emission order.
+//! - **Bounded peak RSS**: governed by `repack.plannerMemoryLimit` (default `2 GiB`) and
+//!   `pack.windowMemory`, using a 256 KiB 16-bit OID fanout index (replacing hash maps), a
+//!   contiguous `PathArena` (zero per-path `Vec` allocs), flat CSR grouping/history structures,
+//!   bounded `SharedPackWindows`, bounded `CrossPathConfig`, and anchored `plan.tmp` payload spill.
+//! - **Read-path depth protection**: enforces `HEAD` trees (`depth = 0`), `HEAD` blobs
+//!   (`depth <= 1`), recent first-parent `HEAD~32` regular-file blobs (`depth <= 2`), commits
+//!   (`depth <= 4` with `>=25%` & `>=96 B` savings gate), and general objects (`depth <= 40`).
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{BufWriter, Write};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+};
+
+use rgit_kernel::{
+    oid::{HashKind, ObjectKind, Oid},
+    pack::{
+        delta::{DeltaScratch, PreparedBase, encode_delta_with_prepared_into},
+        plan::{
+            CommitDeltaGate, CrossPathConfig, CrossPathHit, CrossPathIndex, CrossPathRoot,
+            CrossPathViewScratch, DEFAULT_MAX_DEPTH, DEFAULT_RECENT_HISTORY_WINDOW, EmissionNode,
+            GroupMember, HybridSketch, NO_PARENT, ObjectRole, RoleDepthBudgets,
+            accept_cross_path_edges, compute_emission_order, compute_subtree_bounds,
+            normalize_version_path, plan_group, sketch_object, validate_delta_forest,
+        },
+    },
+    tree::TreeMode,
+};
+
+use crate::{
+    Error, ObjectId,
+    fsx::Anchor,
+    store::odb::{Object, ObjectDatabase, ReadSession},
+    write::{failpoint, object::compress_with},
+};
+
+use super::write::PackWriter;
+
+/// Default planner memory cap (`2 GiB`) when `repack.plannerMemoryLimit` is unset.
+pub(crate) const DEFAULT_PLANNER_MEMORY_LIMIT: usize = 2 * 1024 * 1024 * 1024;
+
+const PAYLOAD_WRITE_BUF_BYTES: usize = 256 * 1024;
+const PAYLOAD_READ_CACHE_BYTES: usize = 256 * 1024;
+const WORKER_FLUSH_BYTES: usize = 2 * 1024 * 1024;
+const WORKER_FLUSH_RECS: usize = 2048;
+const SINGLETON_CHUNK_SIZE: usize = 128;
+const SMALL_GROUP_THRESHOLD: usize = 512;
+const SMALL_GROUP_CHUNK_SIZE: usize = 16;
+const STAGE4_DEPTH_HEADROOM: u8 = 4;
+const MAX_TREE_WALK_DEPTH: usize = 256;
+const MAX_DIFF_TREE_DEPTH: usize = 32;
+const MAX_RECENT_BLOBS: usize = 16_384;
+const MAX_INTERNED_PATH_LEN: usize = 4096;
+const LARGE_RAW_COPY_MIN_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const PLAN_SPILL_FILE: &[u8] = b"plan.tmp";
+
+/// Configuration for hierarchical delta planning.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlannerConfig {
+    pub max_depth: u8,
+    pub threads: usize,
+    pub memory_limit_bytes: usize,
+    pub window_memory_bytes: Option<usize>,
+    pub spill_threshold_override: Option<usize>,
+}
+
+impl Default for PlannerConfig {
+    fn default() -> Self {
+        Self {
+            max_depth: DEFAULT_MAX_DEPTH,
+            threads: 1,
+            memory_limit_bytes: DEFAULT_PLANNER_MEMORY_LIMIT,
+            window_memory_bytes: None,
+            spill_threshold_override: None,
+        }
+    }
+}
+
+/// Resolved planner budgets. Output-affecting budgets (`path_arena_max_bytes`,
+/// `group_lru_bytes`, `stage4_budget_bytes`, `max_stage4_roots_per_kind`) are
+/// strictly independent of `threads` so `threads=1` and `threads=N` produce
+/// byte-identical packs.
+#[derive(Clone, Copy, Debug)]
+struct PlannerBudgets {
+    path_arena_max_bytes: usize,
+    group_lru_bytes: usize,
+    stage4_budget_bytes: usize,
+    max_stage4_roots_per_kind: usize,
+    payload_spill_threshold: usize,
+    shared_window_bytes: usize,
+    worker_delta_cache_bytes: usize,
+    stage4_lru_bytes: usize,
+    main_walk_delta_cache_bytes: usize,
+}
+
+impl PlannerBudgets {
+    fn compute(cfg: PlannerConfig, pool_size: usize) -> Self {
+        let unlimited = cfg.memory_limit_bytes == usize::MAX;
+        let budget = cfg.memory_limit_bytes.max(1024 * 1024);
+
+        // At the 2 GiB default: path_arena = 512 MiB, group_lru = 16 MiB,
+        // stage4 = 256 MiB / 250_000 roots, payload_spill = 64 MiB,
+        // shared_window = 128 MiB, delta_total = 192 MiB, main_walk = 64 MiB.
+        // Limits above 2 GiB scale cleanly; `repack.plannerMemoryLimit=0` (`usize::MAX`)
+        // removes the arena, Stage-4, and payload-spill caps while still honoring
+        // explicit `pack.windowMemory` when set.
+        let path_arena_max_bytes = if unlimited {
+            usize::MAX
+        } else {
+            (budget / 4).max(64 * 1024)
+        };
+
+        let mut group_lru_bytes = if unlimited {
+            256 * 1024 * 1024
+        } else if budget <= DEFAULT_PLANNER_MEMORY_LIMIT {
+            (budget / 64).clamp(256 * 1024, 16 * 1024 * 1024)
+        } else {
+            (budget / 128).clamp(16 * 1024 * 1024, 256 * 1024 * 1024)
+        };
+
+        let mut stage4_budget_bytes = if unlimited {
+            usize::MAX
+        } else {
+            (budget / 8).max(256 * 1024)
+        };
+        if let Some(wm) = cfg.window_memory_bytes.filter(|&w| w > 0) {
+            group_lru_bytes = group_lru_bytes.min(wm.max(64 * 1024));
+            stage4_budget_bytes = stage4_budget_bytes.min(wm.max(64 * 1024));
+        }
+
+        let max_stage4_roots_per_kind = if stage4_budget_bytes == usize::MAX {
+            usize::MAX
+        } else if budget <= DEFAULT_PLANNER_MEMORY_LIMIT {
+            (stage4_budget_bytes / 1024).min(250_000)
+        } else {
+            stage4_budget_bytes / 1024
+        };
+
+        let payload_spill_threshold = cfg.spill_threshold_override.unwrap_or_else(|| {
+            if unlimited {
+                usize::MAX
+            } else {
+                (budget / 32).max(1024 * 1024)
+            }
+        });
+
+        let shared_window_bytes = if unlimited {
+            1024 * 1024 * 1024
+        } else if budget < 32 * 1024 * 1024 {
+            (budget / 8).max(512 * 1024)
+        } else {
+            (budget / 16).clamp(4 * 1024 * 1024, 1024 * 1024 * 1024)
+        };
+
+        let delta_total = if unlimited {
+            1024 * 1024 * 1024
+        } else if budget <= DEFAULT_PLANNER_MEMORY_LIMIT {
+            (budget / 8).clamp(2 * 1024 * 1024, 192 * 1024 * 1024)
+        } else {
+            ((budget / 32).saturating_mul(3)).clamp(192 * 1024 * 1024, 1024 * 1024 * 1024)
+        };
+        let worker_delta_cap = if unlimited || budget > DEFAULT_PLANNER_MEMORY_LIMIT {
+            128 * 1024 * 1024
+        } else {
+            24 * 1024 * 1024
+        };
+        let worker_delta_cache_bytes = if let Some(per_worker) = delta_total.checked_div(pool_size)
+        {
+            let mut per = per_worker.clamp(1024 * 1024, worker_delta_cap);
+            if let Some(wm) = cfg.window_memory_bytes.filter(|&w| w > 0) {
+                per = per.min(wm.max(256 * 1024));
+            }
+            per
+        } else {
+            delta_total.min(if budget <= DEFAULT_PLANNER_MEMORY_LIMIT {
+                64 * 1024 * 1024
+            } else {
+                256 * 1024 * 1024
+            })
+        };
+
+        let main_walk_delta_cache_bytes = if unlimited {
+            512 * 1024 * 1024
+        } else if budget <= DEFAULT_PLANNER_MEMORY_LIMIT {
+            (budget / 16).clamp(1024 * 1024, 64 * 1024 * 1024)
+        } else {
+            (budget / 32).clamp(64 * 1024 * 1024, 512 * 1024 * 1024)
+        };
+
+        let stage4_lru_budget = if unlimited {
+            512 * 1024 * 1024
+        } else {
+            budget / 16
+        };
+        let stage4_lru_bytes = if let Some(per_worker) = stage4_lru_budget.checked_div(pool_size) {
+            let cap = if budget <= DEFAULT_PLANNER_MEMORY_LIMIT {
+                16 * 1024 * 1024
+            } else {
+                64 * 1024 * 1024
+            };
+            per_worker.clamp(1024 * 1024, cap)
+        } else if unlimited {
+            256 * 1024 * 1024
+        } else if budget <= DEFAULT_PLANNER_MEMORY_LIMIT {
+            (budget / 16).clamp(1024 * 1024, 32 * 1024 * 1024)
+        } else {
+            (budget / 32).clamp(32 * 1024 * 1024, 256 * 1024 * 1024)
+        };
+
+        Self {
+            path_arena_max_bytes,
+            group_lru_bytes,
+            stage4_budget_bytes,
+            max_stage4_roots_per_kind,
+            payload_spill_threshold,
+            shared_window_bytes,
+            worker_delta_cache_bytes,
+            stage4_lru_bytes,
+            main_walk_delta_cache_bytes,
+        }
+    }
+}
+
+/// Telemetry exposed for deterministic audit/scaling/policy tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PlanTelemetry {
+    pub spilled: bool,
+    pub stage4_budget_capped: bool,
+    pub max_depth_observed: u8,
+    pub max_head_tree_depth: u8,
+    pub max_head_blob_depth: u8,
+    pub max_recent_blob_depth: u8,
+    pub recent_blob_count: usize,
+    pub stage4_accepted_edges: usize,
+}
+
+/// Fast non-cryptographic hasher tuned for already-cryptographic OID keys
+/// and short integer/pair keys (zero `RandomState`).
+#[derive(Default, Clone, Copy)]
+struct OidBuildHasher;
+
+#[derive(Default)]
+struct OidHasher(u64);
+
+impl BuildHasher for OidBuildHasher {
+    type Hasher = OidHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        OidHasher(0)
+    }
+}
+
+impl Hasher for OidHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        if bytes.len() == 20 || bytes.len() == 32 {
+            let v = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.0 = self.0.rotate_left(5).wrapping_mul(K) ^ v;
+            return;
+        }
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            let v = u64::from_le_bytes(c);
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type OidSet = HashSet<ObjectId, OidBuildHasher>;
+
+#[inline]
+fn fx_hash_bytes(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = K ^ (bytes.len() as u64);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(c)).wrapping_mul(K);
+    }
+    for &b in rem {
+        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// 256 KiB exact OID -> index lookup backed by the already-sorted `remaining: &[Oid]`
+/// slice (eliminates ~550–750 MiB `HashMap<ObjectId, u32>` on 9M–12M object repos).
+struct OidFanout<'a> {
+    oids: &'a [Oid],
+    buckets: Vec<u32>,
+}
+
+impl<'a> OidFanout<'a> {
+    fn new(oids: &'a [Oid]) -> Self {
+        debug_assert!(oids.windows(2).all(|w| w[0] < w[1]));
+        let mut counts = vec![0u32; 65_536];
+        for oid in oids {
+            counts[Self::prefix16(*oid)] += 1;
+        }
+        let mut buckets = Vec::with_capacity(65_537);
+        let mut acc = 0u32;
+        for c in counts {
+            buckets.push(acc);
+            acc += c;
+        }
+        buckets.push(acc);
+        Self { oids, buckets }
+    }
+
+    #[inline]
+    fn prefix16(oid: Oid) -> usize {
+        let b = oid.as_bytes();
+        ((b[0] as usize) << 8) | (b[1] as usize)
+    }
+
+    #[inline]
+    fn get(&self, oid: Oid) -> Option<u32> {
+        let p = Self::prefix16(oid);
+        let start = self.buckets[p] as usize;
+        let end = self.buckets[p + 1] as usize;
+        if start == end {
+            return None;
+        }
+        self.oids[start..end]
+            .binary_search(&oid)
+            .ok()
+            .map(|rel| (start + rel) as u32)
+    }
+
+    #[inline]
+    fn contains(&self, oid: Oid) -> bool {
+        self.get(oid).is_some()
+    }
+}
+
+/// Compact contiguous byte arena for interning native path bytes with zero per-path
+/// `Vec<u8>` heap allocations and zero duplicate key copies.
+struct PathArena {
+    bytes: Vec<u8>,
+    offsets: Vec<u32>,
+    slots: Vec<u32>,
+    mask: usize,
+    max_bytes: usize,
+}
+
+impl PathArena {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            offsets: vec![0, 0], // ID 0 is always b"".
+            slots: Vec::new(),
+            mask: 0,
+            max_bytes,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    #[inline]
+    fn get(&self, id: u32) -> &[u8] {
+        let idx = id as usize;
+        let s = self.offsets[idx] as usize;
+        let e = self.offsets[idx + 1] as usize;
+        &self.bytes[s..e]
+    }
+
+    fn ensure_table(&mut self) {
+        let count = self.len();
+        let cap = self.slots.len();
+        if cap == 0 {
+            let init = 64usize;
+            self.slots = vec![u32::MAX; init];
+            self.mask = init - 1;
+            return;
+        }
+        if count.saturating_mul(2) < cap {
+            return;
+        }
+        let new_cap = cap.saturating_mul(2);
+        let new_mask = new_cap - 1;
+        let mut new_slots = vec![u32::MAX; new_cap];
+        for id in 1..count as u32 {
+            let h = fx_hash_bytes(self.get(id));
+            let mut idx = (h as usize) & new_mask;
+            while new_slots[idx] != u32::MAX {
+                idx = (idx + 1) & new_mask;
+            }
+            new_slots[idx] = id;
+        }
+        self.slots = new_slots;
+        self.mask = new_mask;
+    }
+
+    fn intern(&mut self, path: &[u8]) -> u32 {
+        if path.is_empty() || path.len() > MAX_INTERNED_PATH_LEN {
+            return 0;
+        }
+        self.ensure_table();
+        let h = fx_hash_bytes(path);
+        let mask = self.mask;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot == u32::MAX {
+                break;
+            }
+            if self.get(slot) == path {
+                return slot;
+            }
+            idx = (idx + 1) & mask;
+        }
+        let new_end = self.bytes.len().saturating_add(path.len());
+        if new_end > self.max_bytes
+            || new_end > u32::MAX as usize
+            || self.offsets.len() >= u32::MAX as usize
+        {
+            return 0;
+        }
+        let id = self.len() as u32;
+        self.bytes.extend_from_slice(path);
+        self.offsets.push(self.bytes.len() as u32);
+        self.slots[idx] = id;
+        id
+    }
+
+    fn finish_interning(&mut self) {
+        self.slots = Vec::new();
+        self.mask = 0;
+        self.bytes.shrink_to_fit();
+        self.offsets.shrink_to_fit();
+    }
+}
+
+#[inline]
+fn claim_min_rank(ranks: &[AtomicU32], idx: usize, commit_rank: u32) -> bool {
+    let slot = &ranks[idx];
+    if slot.load(Ordering::Relaxed) <= commit_rank {
+        return false;
+    }
+    slot.fetch_min(commit_rank, Ordering::Relaxed) > commit_rank
+}
+
+#[derive(Clone, Copy)]
+struct EncodedSlot {
+    store_offset: u64,
+    comp_len: u32,
+    raw_len: u32,
+    parent_idx: u32,
+}
+
+impl EncodedSlot {
+    const EMPTY: Self = Self {
+        store_offset: 0,
+        comp_len: 0,
+        raw_len: 0,
+        parent_idx: NO_PARENT,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct RootBaseInfo {
+    global_idx: u32,
+    kind: ObjectKind,
+    subtree_height: u8,
+    max_root_depth: u8,
+    role: ObjectRole,
+    comp_len: u32,
+    sketch: HybridSketch,
+}
+
+pub(crate) struct PayloadStore<'a> {
+    staging: &'a Anchor,
+    threshold: usize,
+    mem: Vec<u8>,
+    writer: Option<BufWriter<File>>,
+    reader: Option<File>,
+    read_cache: Vec<u8>,
+    read_cache_start: u64,
+    read_cache_len: usize,
+    file_len: u64,
+    spilled: bool,
+}
+
+impl<'a> PayloadStore<'a> {
+    fn with_threshold(staging: &'a Anchor, threshold: usize) -> Self {
+        Self {
+            staging,
+            threshold,
+            mem: Vec::new(),
+            writer: None,
+            reader: None,
+            read_cache: Vec::new(),
+            read_cache_start: 0,
+            read_cache_len: 0,
+            file_len: 0,
+            spilled: false,
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<u64, Error> {
+        if !self.spilled && self.mem.len().saturating_add(bytes.len()) <= self.threshold {
+            let off = self.mem.len() as u64;
+            self.mem.extend_from_slice(bytes);
+            return Ok(off);
+        }
+        if !self.spilled {
+            let f = self.staging.create_new(PLAN_SPILL_FILE, 0o600)?;
+            self.spilled = true;
+            let mut bw = BufWriter::with_capacity(PAYLOAD_WRITE_BUF_BYTES, f);
+            if !self.mem.is_empty() {
+                bw.write_all(&self.mem)?;
+            }
+            self.file_len = self.mem.len() as u64;
+            self.mem.clear();
+            self.mem.shrink_to_fit();
+            self.writer = Some(bw);
+            failpoint("maintenance.plan-spill-created")?;
+        }
+        let Some(bw) = self.writer.as_mut() else {
+            return Err(crate::store::Error::Malformed("missing spill file").into());
+        };
+        let off = self.file_len;
+        bw.write_all(bytes)?;
+        self.file_len = self.file_len.saturating_add(bytes.len() as u64);
+        Ok(off)
+    }
+
+    fn finish_writes(&mut self) -> Result<(), Error> {
+        if self.spilled {
+            if let Some(bw) = self.writer.as_mut() {
+                bw.flush()?;
+            }
+            failpoint("maintenance.plan-spill-before-reopen")?;
+            // `Anchor::create_new` opens write-only (`O_WRONLY`); close the write handle
+            // and reopen read-only for Stage 5 streaming emission.
+            self.writer = None;
+            let (rf, _) = self.staging.open_read(PLAN_SPILL_FILE)?;
+            self.reader = Some(rf);
+            self.read_cache_start = 0;
+            self.read_cache_len = 0;
+        }
+        Ok(())
+    }
+
+    fn read_into(&mut self, offset: u64, len: usize, out: &mut Vec<u8>) -> Result<(), Error> {
+        out.resize(len, 0);
+        if len == 0 {
+            return Ok(());
+        }
+        if !self.spilled {
+            let start = offset as usize;
+            let end = start.saturating_add(len);
+            if end > self.mem.len() {
+                return Err(crate::store::Error::Malformed("payload store bounds").into());
+            }
+            out.copy_from_slice(&self.mem[start..end]);
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or(crate::store::Error::Malformed(
+                "payload store offset overflow",
+            ))?;
+        if end > self.file_len {
+            return Err(crate::store::Error::Malformed("payload store bounds").into());
+        }
+        if self.read_cache_len > 0
+            && offset >= self.read_cache_start
+            && end
+                <= self
+                    .read_cache_start
+                    .saturating_add(self.read_cache_len as u64)
+        {
+            let rel = (offset - self.read_cache_start) as usize;
+            out.copy_from_slice(&self.read_cache[rel..rel + len]);
+            return Ok(());
+        }
+        let Some(f) = self.reader.as_mut() else {
+            return Err(crate::store::Error::Malformed("missing spill file").into());
+        };
+        if len > PAYLOAD_READ_CACHE_BYTES {
+            read_exact_at(f, out, offset)?;
+            return Ok(());
+        }
+        if self.read_cache.len() < PAYLOAD_READ_CACHE_BYTES {
+            self.read_cache.resize(PAYLOAD_READ_CACHE_BYTES, 0);
+        }
+        let want = ((self.file_len - offset) as usize).min(PAYLOAD_READ_CACHE_BYTES);
+        let filled = read_fill_at(f, &mut self.read_cache[..want], offset, len)?;
+        self.read_cache_start = offset;
+        self.read_cache_len = filled;
+        out.copy_from_slice(&self.read_cache[..len]);
+        Ok(())
+    }
+}
+
+fn read_exact_at(file: &mut File, mut buf: &mut [u8], mut offset: u64) -> Result<(), Error> {
+    while !buf.is_empty() {
+        let n = super::read_at_file(file, buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated plan spill file",
+            )
+            .into());
+        }
+        offset = offset.saturating_add(n as u64);
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+fn read_fill_at(
+    file: &mut File,
+    buf: &mut [u8],
+    offset: u64,
+    min_needed: usize,
+) -> Result<usize, Error> {
+    let mut filled = 0usize;
+    while filled < min_needed {
+        let n = super::read_at_file(
+            file,
+            &mut buf[filled..],
+            offset.saturating_add(filled as u64),
+        )?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated plan spill file",
+            )
+            .into());
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+impl Drop for PayloadStore<'_> {
+    fn drop(&mut self) {
+        self.writer = None;
+        self.reader = None;
+        if self.spilled {
+            let _ = self.staging.unlink(PLAN_SPILL_FILE);
+        }
+    }
+}
+
+struct SharedStage3<'a> {
+    store: PayloadStore<'a>,
+    slots: Vec<EncodedSlot>,
+    blob_roots: Vec<RootBaseInfo>,
+    tree_roots: Vec<RootBaseInfo>,
+    max_roots_per_kind: usize,
+}
+
+impl SharedStage3<'_> {
+    /// Associative, commutative top-K truncation by canonical Stage-4 DAG order
+    /// `(size DESC, recency ASC, global_idx/oid ASC)` so surviving roots are
+    /// mathematically identical across arbitrary worker flush orders and thread counts.
+    fn compact_roots(roots: &mut Vec<RootBaseInfo>, cap: usize, recency: &[u32]) {
+        if cap == 0 {
+            roots.clear();
+            return;
+        }
+        if cap == usize::MAX || roots.len() <= cap {
+            return;
+        }
+        roots.sort_unstable_by(|a, b| {
+            b.sketch
+                .size
+                .cmp(&a.sketch.size)
+                .then_with(|| recency[a.global_idx as usize].cmp(&recency[b.global_idx as usize]))
+                .then_with(|| a.global_idx.cmp(&b.global_idx))
+        });
+        roots.truncate(cap);
+    }
+}
+
+struct ParsedCommit {
+    cid: Oid,
+    tree: Option<Oid>,
+    parent1: Option<Oid>,
+    author_hash: u64,
+    timestamp: i64,
+}
+
+struct Stage4Win {
+    child_li: usize,
+    base_li: usize,
+    raw_len: u32,
+    zbytes: Vec<u8>,
+}
+
+struct GroupOutRecord {
+    global_idx: u32,
+    rel_offset: usize,
+    comp_len: u32,
+    raw_len: u32,
+    parent_idx: u32,
+}
+
+#[derive(Default)]
+struct WorkerBatch {
+    comp: Vec<u8>,
+    recs: Vec<GroupOutRecord>,
+    roots: Vec<RootBaseInfo>,
+}
+
+/// Flat 2-Vec CSR adjacency list for deduplicated commit-parent history edges.
+struct HistCsr {
+    offsets: Vec<u32>,
+    targets: Vec<u32>,
+}
+
+impl HistCsr {
+    fn from_edge_lists(n: usize, lists: &[Vec<(u32, u32)>]) -> Self {
+        let mut counts = vec![0u32; n];
+        let mut total = 0usize;
+        for list in lists {
+            for &(u, v) in list {
+                if u != v && (u as usize) < n && (v as usize) < n {
+                    counts[u as usize] = counts[u as usize].saturating_add(1);
+                    total += 1;
+                }
+            }
+        }
+        let mut offsets = vec![0u32; n + 1];
+        let mut sum = 0u32;
+        for i in 0..n {
+            offsets[i] = sum;
+            sum = sum.saturating_add(counts[i]);
+        }
+        offsets[n] = sum;
+
+        let mut targets = vec![0u32; total];
+        let mut write_pos = offsets[..n].to_vec();
+        for list in lists {
+            for &(u, v) in list {
+                if u != v && (u as usize) < n && (v as usize) < n {
+                    let p = write_pos[u as usize] as usize;
+                    targets[p] = v;
+                    write_pos[u as usize] += 1;
+                }
+            }
+        }
+        // Sort and deduplicate each adjacency list in place so `HistCsr` is
+        // bit-for-bit independent of worker edge arrival order.
+        let mut compacted_off = vec![0u32; n + 1];
+        let mut dst = 0usize;
+        for i in 0..n {
+            compacted_off[i] = dst as u32;
+            let s = offsets[i] as usize;
+            let e = offsets[i + 1] as usize;
+            if e > s {
+                targets[s..e].sort_unstable();
+                let mut prev = u32::MAX;
+                for pos in s..e {
+                    let val = targets[pos];
+                    if val != prev {
+                        targets[dst] = val;
+                        dst += 1;
+                        prev = val;
+                    }
+                }
+            }
+        }
+        compacted_off[n] = dst as u32;
+        targets.truncate(dst);
+        targets.shrink_to_fit();
+        Self {
+            offsets: compacted_off,
+            targets,
+        }
+    }
+
+    #[inline]
+    fn neighbors(&self, u: u32) -> &[u32] {
+        let i = u as usize;
+        let s = self.offsets[i] as usize;
+        let e = self.offsets[i + 1] as usize;
+        &self.targets[s..e]
+    }
+}
+
+/// Flat CSR group descriptors (eliminates millions of small per-group `Vec<u32>` allocs).
+struct GroupTable {
+    members: Vec<u32>,
+    groups: Vec<GroupDesc>,
+}
+
+#[derive(Clone, Copy)]
+struct GroupDesc {
+    kind: ObjectKind,
+    rep_pid: u32,
+    start: u32,
+    len: u32,
+}
+
+impl GroupDesc {
+    #[inline]
+    fn slice<'a>(&self, members: &'a [u32]) -> &'a [u32] {
+        let s = self.start as usize;
+        &members[s..s + self.len as usize]
+    }
+}
+
+enum WorkUnit {
+    Group(usize),
+    GroupChunk(usize, usize),
+    Singletons(usize, usize),
+}
+
+struct WorkerScratch {
+    deflater: zlib_rs::Deflate,
+    z_scratch: Vec<u8>,
+    raw_buf: Vec<u8>,
+    delta_scratch: DeltaScratch,
+    cand_delta: Vec<u8>,
+    best_delta: Vec<u8>,
+    delta_zbuf: Vec<u8>,
+    full_zbuf: Vec<u8>,
+    lru: RawObjectLru,
+}
+
+impl WorkerScratch {
+    fn new(lru_bytes: usize) -> Self {
+        Self {
+            deflater: zlib_rs::Deflate::new(6, true, 15),
+            z_scratch: vec![0u8; 64 * 1024],
+            raw_buf: Vec::new(),
+            delta_scratch: DeltaScratch::new(),
+            cand_delta: Vec::new(),
+            best_delta: Vec::new(),
+            delta_zbuf: Vec::new(),
+            full_zbuf: Vec::new(),
+            lru: RawObjectLru::new(lru_bytes),
+        }
+    }
+}
+
+/// Planned hierarchical delta pack ready for single-pack or split-pack streaming.
+pub(crate) struct PlannedPack<'a> {
+    remaining: Vec<Oid>,
+    kinds: Vec<ObjectKind>,
+    slots: Vec<EncodedSlot>,
+    emit_order: Vec<u32>,
+    store: PayloadStore<'a>,
+    #[cfg(test)]
+    pub(crate) telemetry: PlanTelemetry,
+}
+
+/// Plan and stream `remaining` objects directly into `writer` in tip-locality DFS order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_planned_pack<W: Write>(
+    writer: &mut PackWriter<W>,
+    read: &mut ReadSession<&ObjectDatabase>,
+    staging: &Anchor,
+    hash: HashKind,
+    selected: &BTreeSet<Oid>,
+    remaining: Vec<Oid>,
+    head_oid: Option<Oid>,
+    config: PlannerConfig,
+) -> Result<(), Error> {
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    let mut planned =
+        PlannedPack::build(read, staging, hash, selected, remaining, head_oid, config)?;
+    planned.emit_into(writer)
+}
+
+impl<'a> PlannedPack<'a> {
+    /// Build a complete, validated hierarchical delta plan over `remaining`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build(
+        read: &mut ReadSession<&ObjectDatabase>,
+        staging: &'a Anchor,
+        hash: HashKind,
+        selected: &BTreeSet<Oid>,
+        remaining: Vec<Oid>,
+        head_oid: Option<Oid>,
+        config: PlannerConfig,
+    ) -> Result<Self, Error> {
+        let n = remaining.len();
+        if n == 0 {
+            return Ok(Self {
+                remaining,
+                kinds: Vec::new(),
+                slots: Vec::new(),
+                emit_order: Vec::new(),
+                store: PayloadStore::with_threshold(staging, 64 * 1024 * 1024),
+                #[cfg(test)]
+                telemetry: PlanTelemetry::default(),
+            });
+        }
+
+        let pool_size = if n < 256 || config.threads <= 1 {
+            0
+        } else {
+            config.threads.clamp(1, 32)
+        };
+        let budgets = PlannerBudgets::compute(config, pool_size);
+        let final_budgets = RoleDepthBudgets::with_max_depth(config.max_depth);
+        let intra_max_depth = if config.max_depth == 0 {
+            0
+        } else {
+            config
+                .max_depth
+                .saturating_sub(STAGE4_DEPTH_HEADROOM)
+                .max(1)
+        };
+        let intra_budgets = RoleDepthBudgets::with_max_depth(intra_max_depth);
+
+        if n >= 64 {
+            let _ =
+                read.prepare_bulk_transfer_budgeted(budgets.main_walk_delta_cache_bytes, 65_536);
+        }
+
+        // Build 256 KiB exact OID -> index lookup over sorted `remaining`.
+        let oid_index = OidFanout::new(&remaining);
+
+        // Classify packed object kinds AND physical pack offsets in one linear pass
+        // when the batch is large enough to amortize sequential pack scanning.
+        let mut opt_kinds: Vec<Option<ObjectKind>> = vec![None; n];
+        let mut pack_offsets: Vec<u64> = vec![u64::MAX; n];
+        if n >= 64 {
+            read.classify_packed_kinds(
+                &remaining,
+                |oid| oid_index.get(oid),
+                &mut opt_kinds,
+                &mut pack_offsets,
+            )?;
+        }
+        let mut kinds: Vec<ObjectKind> = Vec::with_capacity(n);
+        for (i, k_opt) in opt_kinds.into_iter().enumerate() {
+            let kind = match k_opt {
+                Some(k) => k,
+                None => read.read_header(remaining[i])?.0,
+            };
+            kinds.push(kind);
+        }
+
+        // Reusable warm worker sessions shared across Stages 1a, 1b+1c, 3, and 4.
+        let mut worker_sessions: Vec<ReadSession<ObjectDatabase>> = if pool_size > 0 {
+            read.repack_workers(
+                pool_size,
+                budgets.worker_delta_cache_bytes,
+                budgets.shared_window_bytes,
+            )?
+        } else {
+            Vec::new()
+        };
+
+        // 1a. Discover commits, author hashes, and canonical chronological order.
+        let mut roles: Vec<ObjectRole> = vec![ObjectRole::General; n];
+        let mut recency: Vec<u32> = vec![u32::MAX; n];
+        let mut commit_author: HashMap<u32, u64, OidBuildHasher> =
+            HashMap::with_hasher(OidBuildHasher);
+        let mut raw_hist_edges: Vec<Vec<(u32, u32)>> = vec![Vec::new()];
+
+        let mut commit_oids: Vec<(u64, Oid)> = Vec::new();
+        let has_rem_commits = kinds.contains(&ObjectKind::Commit);
+        let content_rem_count = kinds
+            .iter()
+            .filter(|&&k| matches!(k, ObjectKind::Tree | ObjectKind::Blob))
+            .count();
+
+        if has_rem_commits {
+            for (i, &k) in kinds.iter().enumerate() {
+                if k == ObjectKind::Commit {
+                    roles[i] = ObjectRole::Commit;
+                    commit_oids.push((pack_offsets[i], remaining[i]));
+                }
+            }
+            commit_oids.sort_unstable_by_key(|&(off, oid)| (off, oid));
+        } else if content_rem_count > 0 && remaining.len() >= 16 {
+            let mut q = VecDeque::new();
+            let mut seen_c: OidSet = HashSet::with_hasher(OidBuildHasher);
+            if let Some(head) = head_oid
+                && selected.contains(&head)
+                && seen_c.insert(head.into())
+            {
+                q.push_back(head);
+            }
+            while let Some(cid) = q.pop_front() {
+                if commit_oids.len() >= 65_536 {
+                    break;
+                }
+                commit_oids.push((u64::MAX, cid));
+                if let Ok(obj) = read.read_arc(cid)
+                    && obj.kind == ObjectKind::Commit
+                {
+                    let (_, p1, _, _) = parse_commit_refs(&obj.data, hash);
+                    if let Some(p) = p1
+                        && selected.contains(&p)
+                        && seen_c.insert(p.into())
+                    {
+                        q.push_back(p);
+                    }
+                }
+            }
+            if commit_oids.len() < 4096 {
+                for &oid in selected {
+                    if commit_oids.len() >= 4096 {
+                        break;
+                    }
+                    if !oid_index.contains(oid)
+                        && seen_c.insert(oid.into())
+                        && let Ok((ObjectKind::Commit, _)) = read.read_header(oid)
+                    {
+                        commit_oids.push((u64::MAX, oid));
+                    }
+                }
+            }
+        }
+
+        let mut parsed_commits: Vec<ParsedCommit> =
+            if commit_oids.len() >= 1024 && !worker_sessions.is_empty() {
+                let cw = worker_sessions.len();
+                let chunk_sz = commit_oids.len().div_ceil(cw);
+                let mut parts: Vec<Vec<ParsedCommit>> = (0..cw).map(|_| Vec::new()).collect();
+                std::thread::scope(|scope| {
+                    for ((slot, w_read), chunk) in parts
+                        .iter_mut()
+                        .zip(worker_sessions.iter_mut())
+                        .zip(commit_oids.chunks(chunk_sz))
+                    {
+                        scope.spawn(move || {
+                            slot.reserve(chunk.len());
+                            for &(_, cid) in chunk {
+                                if let Ok(obj) = w_read.read_arc(cid)
+                                    && obj.kind == ObjectKind::Commit
+                                {
+                                    let (tree, parent1, author_hash, timestamp) =
+                                        parse_commit_refs(&obj.data, hash);
+                                    slot.push(ParsedCommit {
+                                        cid,
+                                        tree,
+                                        parent1,
+                                        author_hash,
+                                        timestamp,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                });
+                let mut all = Vec::with_capacity(commit_oids.len());
+                for part in parts {
+                    all.extend(part);
+                }
+                all
+            } else {
+                let mut all = Vec::with_capacity(commit_oids.len());
+                for &(_, cid) in &commit_oids {
+                    if let Ok(obj) = read.read_arc(cid)
+                        && obj.kind == ObjectKind::Commit
+                    {
+                        let (tree, parent1, author_hash, timestamp) =
+                            parse_commit_refs(&obj.data, hash);
+                        all.push(ParsedCommit {
+                            cid,
+                            tree,
+                            parent1,
+                            author_hash,
+                            timestamp,
+                        });
+                    }
+                }
+                all
+            };
+
+        // Strict total chronological order: HEAD first, committer timestamp DESC, OID ASC.
+        parsed_commits.sort_unstable_by(|a, b| {
+            (Some(a.cid) != head_oid)
+                .cmp(&(Some(b.cid) != head_oid))
+                .then_with(|| b.timestamp.cmp(&a.timestamp))
+                .then_with(|| a.cid.cmp(&b.cid))
+        });
+
+        // Build sorted `(cid, tree_oid, parent1)` lookup for O(log C) tree resolution (low RSS).
+        let mut commit_meta_by_oid: Vec<(Oid, Option<Oid>, Option<Oid>)> =
+            Vec::with_capacity(parsed_commits.len());
+        let mut commit_walk_order: Vec<(Oid, Oid, Option<Oid>, bool)> =
+            Vec::with_capacity(parsed_commits.len());
+
+        for (rank, pc) in parsed_commits.iter().enumerate() {
+            let cid = pc.cid;
+            if let Some(c_idx) = oid_index.get(cid) {
+                commit_author.insert(c_idx, pc.author_hash);
+                recency[c_idx as usize] = rank as u32;
+                if let Some(p1) = pc.parent1
+                    && let Some(p_idx) = oid_index.get(p1)
+                {
+                    raw_hist_edges[0].push((c_idx, p_idx));
+                }
+            }
+            commit_meta_by_oid.push((cid, pc.tree, pc.parent1));
+            if let Some(tree_oid) = pc.tree {
+                commit_walk_order.push((cid, tree_oid, pc.parent1, head_oid == Some(cid)));
+            }
+        }
+        drop(parsed_commits);
+        commit_meta_by_oid.sort_unstable_by_key(|&(cid, _, _)| cid);
+
+        let lookup_commit_tree = |cid: Oid| -> Option<Oid> {
+            commit_meta_by_oid
+                .binary_search_by_key(&cid, |&(id, _, _)| id)
+                .ok()
+                .and_then(|pos| commit_meta_by_oid[pos].1)
+        };
+        let lookup_commit_parent1 = |cid: Oid| -> Option<Oid> {
+            commit_meta_by_oid
+                .binary_search_by_key(&cid, |&(id, _, _)| id)
+                .ok()
+                .and_then(|pos| commit_meta_by_oid[pos].2)
+        };
+
+        // 1b + 1c. Deterministic tree path, role (`HeadTree`, `HeadBlob`, `RecentBlob`),
+        // recency, and commit-parent history edge discovery.
+        let mut global_arena = PathArena::new(budgets.path_arena_max_bytes);
+        let mut path_ids = vec![0u32; n];
+        let walk_only_remaining = has_rem_commits;
+
+        // First mark HEAD trees (`HeadTree`, depth=0), HEAD blobs (`HeadBlob`, depth<=1),
+        // and recent first-parent `HEAD~32` changed regular-file blobs (`RecentBlob`, depth<=2).
+        let mut head_count = 0usize;
+        let best_rank: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(u32::MAX)).collect();
+        let mut head_arena = PathArena::new(usize::MAX);
+        let mut head_assigned: Vec<(u32, u32, u32)> = Vec::new();
+        let mut head_edges: Vec<(u32, u32)> = Vec::new();
+        let mut head_diff_pairs: HashSet<(ObjectId, ObjectId), OidBuildHasher> =
+            HashSet::with_hasher(OidBuildHasher);
+
+        while head_count < commit_walk_order.len() && commit_walk_order[head_count].3 {
+            let (_cid, root_tree, p1_opt, _) = commit_walk_order[head_count];
+            let rank = head_count as u32;
+            head_count += 1;
+            walk_tree_iterative(
+                read,
+                hash,
+                root_tree,
+                rank,
+                true,
+                walk_only_remaining,
+                &oid_index,
+                &best_rank,
+                Some(&mut roles),
+                &mut head_arena,
+                &mut head_assigned,
+            );
+            if let Some(p1) = p1_opt
+                && let Some(pt) = lookup_commit_tree(p1)
+                && pt != root_tree
+                && (!walk_only_remaining
+                    || (oid_index.contains(root_tree) && oid_index.contains(pt)))
+            {
+                diff_trees_history(
+                    read,
+                    hash,
+                    root_tree,
+                    pt,
+                    walk_only_remaining,
+                    &oid_index,
+                    &mut head_edges,
+                    &mut head_diff_pairs,
+                    0,
+                );
+            }
+        }
+        if !head_edges.is_empty() {
+            raw_hist_edges.push(head_edges);
+        }
+        head_arena.finish_interning();
+        drop(head_diff_pairs);
+
+        // Promote regular-file blobs touched in the first-parent window `HEAD..HEAD~32`.
+        let recent_blob_count = if let Some(head) = head_oid {
+            mark_recent_first_parent_blobs(
+                read,
+                hash,
+                head,
+                walk_only_remaining,
+                &oid_index,
+                &lookup_commit_tree,
+                &lookup_commit_parent1,
+                &mut roles,
+            )
+        } else {
+            0
+        };
+        #[cfg(not(test))]
+        let _ = recent_blob_count;
+
+        // Pre-resolve `(root_tree, parent1_tree)` for all remaining commits.
+        let rest_walk: Vec<(Oid, Option<Oid>)> = commit_walk_order[head_count..]
+            .iter()
+            .map(|&(_cid, root_tree, p1_opt, _)| {
+                let p_tree = p1_opt.and_then(&lookup_commit_tree).filter(|&pt| {
+                    pt != root_tree
+                        && (!walk_only_remaining
+                            || (oid_index.contains(root_tree) && oid_index.contains(pt)))
+                });
+                (root_tree, p_tree)
+            })
+            .collect();
+        let total_walk_commits = commit_walk_order.len() as u32;
+        drop(commit_meta_by_oid);
+        drop(commit_walk_order);
+
+        type S1WorkerOut = (PathArena, Vec<(u32, u32, u32)>, Vec<(u32, u32)>);
+        let mut all_s1_outputs: Vec<S1WorkerOut> = Vec::new();
+        all_s1_outputs.push((head_arena, head_assigned, Vec::new()));
+
+        if walk_only_remaining && rest_walk.len() >= 128 && !worker_sessions.is_empty() {
+            let next_commit = AtomicUsize::new(0);
+            let oid_index_ref = &oid_index;
+            let best_rank_ref = &best_rank;
+            let rest_walk_ref = &rest_walk;
+            let next_commit_ref = &next_commit;
+            let pw = worker_sessions.len();
+            let mut worker_out: Vec<S1WorkerOut> = (0..pw)
+                .map(|_| (PathArena::new(usize::MAX), Vec::new(), Vec::new()))
+                .collect();
+
+            std::thread::scope(|scope| {
+                for (out_slot, w_read) in worker_out.iter_mut().zip(worker_sessions.iter_mut()) {
+                    scope.spawn(move || {
+                        let (local_arena, local_assigned, local_edges) = out_slot;
+                        let mut visited_diff_pairs: HashSet<(ObjectId, ObjectId), OidBuildHasher> =
+                            HashSet::with_hasher(OidBuildHasher);
+                        loop {
+                            let start = next_commit_ref.fetch_add(64, Ordering::Relaxed);
+                            if start >= rest_walk_ref.len() {
+                                break;
+                            }
+                            let end = (start + 64).min(rest_walk_ref.len());
+                            for (rel, &(root_tree, _)) in
+                                rest_walk_ref[start..end].iter().enumerate()
+                            {
+                                let Some(root_idx) = oid_index_ref.get(root_tree) else {
+                                    continue;
+                                };
+                                let commit_rank = (head_count + start + rel) as u32;
+                                if best_rank_ref[root_idx as usize].load(Ordering::Relaxed)
+                                    <= commit_rank
+                                {
+                                    continue;
+                                }
+                                walk_tree_iterative(
+                                    w_read,
+                                    hash,
+                                    root_tree,
+                                    commit_rank,
+                                    false,
+                                    true,
+                                    oid_index_ref,
+                                    best_rank_ref,
+                                    None,
+                                    local_arena,
+                                    local_assigned,
+                                );
+                            }
+                            for &(root_tree, p_tree) in &rest_walk_ref[start..end] {
+                                if let Some(pt) = p_tree {
+                                    diff_trees_history(
+                                        w_read,
+                                        hash,
+                                        root_tree,
+                                        pt,
+                                        true,
+                                        oid_index_ref,
+                                        local_edges,
+                                        &mut visited_diff_pairs,
+                                        0,
+                                    );
+                                }
+                            }
+                            if local_assigned.len() >= 65_536 {
+                                local_assigned.retain(|&(idx, r, _)| {
+                                    best_rank_ref[idx as usize].load(Ordering::Relaxed) >= r
+                                });
+                            }
+                        }
+                        local_arena.finish_interning();
+                    });
+                }
+            });
+            all_s1_outputs.extend(worker_out);
+        } else {
+            let mut local_arena = PathArena::new(usize::MAX);
+            let mut local_assigned: Vec<(u32, u32, u32)> = Vec::new();
+            let mut local_edges: Vec<(u32, u32)> = Vec::new();
+            let mut visited_diff_pairs: HashSet<(ObjectId, ObjectId), OidBuildHasher> =
+                HashSet::with_hasher(OidBuildHasher);
+            let mut visited_non_rem: OidSet = HashSet::with_hasher(OidBuildHasher);
+            for (rel, &(root_tree, p_tree)) in rest_walk.iter().enumerate() {
+                let commit_rank = (head_count + rel) as u32;
+                if walk_only_remaining {
+                    if let Some(root_idx) = oid_index.get(root_tree)
+                        && best_rank[root_idx as usize].load(Ordering::Relaxed) > commit_rank
+                    {
+                        walk_tree_iterative(
+                            read,
+                            hash,
+                            root_tree,
+                            commit_rank,
+                            false,
+                            true,
+                            &oid_index,
+                            &best_rank,
+                            None,
+                            &mut local_arena,
+                            &mut local_assigned,
+                        );
+                    }
+                } else {
+                    walk_tree_incremental(
+                        read,
+                        hash,
+                        root_tree,
+                        commit_rank,
+                        &oid_index,
+                        &best_rank,
+                        &mut visited_non_rem,
+                        &mut local_arena,
+                        &mut local_assigned,
+                    );
+                }
+                if let Some(pt) = p_tree {
+                    diff_trees_history(
+                        read,
+                        hash,
+                        root_tree,
+                        pt,
+                        walk_only_remaining,
+                        &oid_index,
+                        &mut local_edges,
+                        &mut visited_diff_pairs,
+                        0,
+                    );
+                }
+            }
+            local_arena.finish_interning();
+            all_s1_outputs.push((local_arena, local_assigned, local_edges));
+        }
+        drop(rest_walk);
+        drop(best_rank);
+        drop(oid_index);
+
+        // Deterministic minimum `(commit_rank, path_bytes)` reduction across all workers,
+        // followed by canonical `0..n` interning into `global_arena`.
+        let mut winner: Vec<(u32, u16, u32)> = vec![(u32::MAX, u16::MAX, 0); n];
+        for (w_idx, (_, assigned, _)) in all_s1_outputs.iter().enumerate() {
+            for &(obj_idx, rank, lpid) in assigned {
+                let i = obj_idx as usize;
+                let (cur_rank, cur_w, cur_lpid) = winner[i];
+                let better = if cur_rank == u32::MAX {
+                    true
+                } else {
+                    match rank.cmp(&cur_rank) {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Greater => false,
+                        std::cmp::Ordering::Equal => {
+                            let cand_path = all_s1_outputs[w_idx].0.get(lpid);
+                            let cur_path = all_s1_outputs[cur_w as usize].0.get(cur_lpid);
+                            cand_path < cur_path
+                        }
+                    }
+                };
+                if better {
+                    winner[i] = (rank, w_idx as u16, lpid);
+                }
+            }
+        }
+        for (_, assigned, _) in &mut all_s1_outputs {
+            *assigned = Vec::new();
+        }
+        for i in 0..n {
+            let (rank, w_idx, lpid) = winner[i];
+            if rank != u32::MAX {
+                let path = all_s1_outputs[w_idx as usize].0.get(lpid);
+                path_ids[i] = global_arena.intern(path);
+                recency[i] = rank;
+            }
+        }
+        drop(winner);
+        for (_, _, edges) in all_s1_outputs {
+            if !edges.is_empty() {
+                raw_hist_edges.push(edges);
+            }
+        }
+        global_arena.finish_interning();
+
+        // Deterministic recency for objects unreachable from walked commits.
+        for r in &mut recency {
+            if *r == u32::MAX {
+                *r = total_walk_commits;
+            }
+        }
+
+        let history_adj = HistCsr::from_edge_lists(n, &raw_hist_edges);
+        drop(raw_hist_edges);
+
+        // Shrink main session delta cache if parallel workers take over Stage 3/4.
+        if !worker_sessions.is_empty() {
+            read.reset_delta_cache(1024 * 1024, 256);
+        }
+
+        // 2. Two-tier flat CSR grouping (zero per-group HashMap<_, Vec> allocations).
+        //    Tier 1: exact (ObjectKind, PathId) for trees/blobs, author hash for commits, tags together.
+        //    Tier 2: version-normalized path consolidation via `rgit_kernel::pack::plan::normalize_version_path`
+        //            strictly for exact-path singleton trees/blobs.
+        let mut tier1_keys: Vec<(u8, u64, u32)> = Vec::with_capacity(n);
+        for (i, &k) in kinds.iter().enumerate() {
+            let gi = i as u32;
+            let (kt, key) = match k {
+                ObjectKind::Commit => (1u8, commit_author.get(&gi).copied().unwrap_or(0)),
+                ObjectKind::Tree => (2u8, u64::from(path_ids[i])),
+                ObjectKind::Blob => (3u8, u64::from(path_ids[i])),
+                ObjectKind::Tag => (4u8, 0u64),
+            };
+            tier1_keys.push((kt, key, gi));
+        }
+        drop(commit_author);
+        tier1_keys.sort_unstable();
+
+        let mut small_commits: Vec<u32> = Vec::new();
+        let mut versioned_arena = PathArena::new(budgets.path_arena_max_bytes);
+        let mut versioned_keys: Vec<(u8, u32, u32)> = Vec::new();
+        let mut group_members: Vec<u32> = Vec::with_capacity(n);
+        let mut group_descs: Vec<GroupDesc> = Vec::new();
+        let mut singletons: Vec<(ObjectKind, u32, u32)> = Vec::new();
+
+        let mut cursor = 0usize;
+        while cursor < tier1_keys.len() {
+            let (kt, key, _) = tier1_keys[cursor];
+            let mut end = cursor + 1;
+            while end < tier1_keys.len() && tier1_keys[end].0 == kt && tier1_keys[end].1 == key {
+                end += 1;
+            }
+            let run_len = end - cursor;
+            if kt == 1 && run_len < 4 {
+                for &(_, _, gi) in &tier1_keys[cursor..end] {
+                    small_commits.push(gi);
+                }
+            } else if (kt == 2 || kt == 3) && run_len == 1 {
+                let gi = tier1_keys[cursor].2;
+                let pid = path_ids[gi as usize];
+                let is_tree = kt == 2;
+                let norm = if pid != 0 {
+                    normalize_version_path(global_arena.get(pid), is_tree)
+                        .map_err(crate::store::Error::from)?
+                } else {
+                    None
+                };
+                if let Some(norm_bytes) = norm {
+                    let vpid = versioned_arena.intern(&norm_bytes);
+                    if vpid != 0 {
+                        versioned_keys.push((kt, vpid, gi));
+                    } else {
+                        let kind = if is_tree {
+                            ObjectKind::Tree
+                        } else {
+                            ObjectKind::Blob
+                        };
+                        singletons.push((kind, pid, gi));
+                    }
+                } else {
+                    let kind = if is_tree {
+                        ObjectKind::Tree
+                    } else {
+                        ObjectKind::Blob
+                    };
+                    singletons.push((kind, pid, gi));
+                }
+            } else {
+                let kind = match kt {
+                    1 => ObjectKind::Commit,
+                    2 => ObjectKind::Tree,
+                    3 => ObjectKind::Blob,
+                    _ => ObjectKind::Tag,
+                };
+                let rep_pid = if kt == 2 || kt == 3 { key as u32 } else { 0 };
+                if run_len == 1 {
+                    singletons.push((kind, rep_pid, tier1_keys[cursor].2));
+                } else {
+                    let start = group_members.len() as u32;
+                    for &(_, _, gi) in &tier1_keys[cursor..end] {
+                        group_members.push(gi);
+                    }
+                    group_descs.push(GroupDesc {
+                        kind,
+                        rep_pid,
+                        start,
+                        len: run_len as u32,
+                    });
+                }
+            }
+            cursor = end;
+        }
+        drop(tier1_keys);
+        drop(versioned_arena);
+
+        if !versioned_keys.is_empty() {
+            versioned_keys.sort_unstable();
+            let mut vc = 0usize;
+            while vc < versioned_keys.len() {
+                let (kt, vpid, _) = versioned_keys[vc];
+                let mut ve = vc + 1;
+                while ve < versioned_keys.len()
+                    && versioned_keys[ve].0 == kt
+                    && versioned_keys[ve].1 == vpid
+                {
+                    ve += 1;
+                }
+                let kind = if kt == 2 {
+                    ObjectKind::Tree
+                } else {
+                    ObjectKind::Blob
+                };
+                let rep_pid = path_ids[versioned_keys[vc].2 as usize];
+                if ve - vc == 1 {
+                    singletons.push((kind, rep_pid, versioned_keys[vc].2));
+                } else {
+                    let start = group_members.len() as u32;
+                    for &(_, _, gi) in &versioned_keys[vc..ve] {
+                        group_members.push(gi);
+                    }
+                    group_descs.push(GroupDesc {
+                        kind,
+                        rep_pid,
+                        start,
+                        len: (ve - vc) as u32,
+                    });
+                }
+                vc = ve;
+            }
+        }
+        drop(versioned_keys);
+
+        if !small_commits.is_empty() {
+            small_commits.sort_unstable_by_key(|&gi| (recency[gi as usize], gi));
+            for chunk in small_commits.chunks(4096) {
+                if chunk.len() == 1 {
+                    singletons.push((ObjectKind::Commit, 0, chunk[0]));
+                } else {
+                    let start = group_members.len() as u32;
+                    group_members.extend_from_slice(chunk);
+                    group_descs.push(GroupDesc {
+                        kind: ObjectKind::Commit,
+                        rep_pid: 0,
+                        start,
+                        len: chunk.len() as u32,
+                    });
+                }
+            }
+        }
+        drop(small_commits);
+
+        // Sort members within every multi-object group and the global singleton list in
+        // physical `pack_offset` ascending order (with canonical `gi` tie-break) so Stage 3
+        // decodes source OFS_DELTA chains sequentially in O(D).
+        for desc in &group_descs {
+            let s = desc.start as usize;
+            let e = s + desc.len as usize;
+            group_members[s..e].sort_unstable_by_key(|&gi| (pack_offsets[gi as usize], gi));
+        }
+        singletons.sort_unstable_by_key(|&(_, _, gi)| (pack_offsets[gi as usize], gi));
+
+        let mut large_descs: Vec<GroupDesc> = Vec::new();
+        let mut small_descs: Vec<GroupDesc> = Vec::new();
+        for desc in group_descs {
+            if desc.len as usize > SMALL_GROUP_THRESHOLD {
+                large_descs.push(desc);
+            } else {
+                small_descs.push(desc);
+            }
+        }
+        large_descs.sort_unstable_by(|a, b| {
+            b.len
+                .cmp(&a.len)
+                .then_with(|| (b.kind == ObjectKind::Blob).cmp(&(a.kind == ObjectKind::Blob)))
+                .then_with(|| group_members[a.start as usize].cmp(&group_members[b.start as usize]))
+        });
+        small_descs.sort_unstable_by_key(|d| {
+            let first = group_members[d.start as usize];
+            (pack_offsets[first as usize], first)
+        });
+        let large_count = large_descs.len();
+        large_descs.extend(small_descs);
+        let group_table = GroupTable {
+            members: group_members,
+            groups: large_descs,
+        };
+
+        let mut work_units: Vec<WorkUnit> = Vec::with_capacity(
+            large_count
+                + (group_table.groups.len() - large_count).div_ceil(SMALL_GROUP_CHUNK_SIZE)
+                + singletons.len().div_ceil(SINGLETON_CHUNK_SIZE),
+        );
+        for i in 0..large_count {
+            work_units.push(WorkUnit::Group(i));
+        }
+        let mut g_pos = large_count;
+        while g_pos < group_table.groups.len() {
+            let g_end = (g_pos + SMALL_GROUP_CHUNK_SIZE).min(group_table.groups.len());
+            work_units.push(WorkUnit::GroupChunk(g_pos, g_end));
+            g_pos = g_end;
+        }
+        let mut s_pos = 0usize;
+        while s_pos < singletons.len() {
+            let s_end = (s_pos + SINGLETON_CHUNK_SIZE).min(singletons.len());
+            work_units.push(WorkUnit::Singletons(s_pos, s_end));
+            s_pos = s_end;
+        }
+
+        // 3. Multi-core fused per-group Read + Sketch + Kernel `plan_group` + Delta + Deflate.
+        #[cfg(test)]
+        let delta_bytes_total = AtomicUsize::new(0);
+        let shared = Mutex::new(SharedStage3 {
+            store: PayloadStore::with_threshold(staging, budgets.payload_spill_threshold),
+            slots: vec![EncodedSlot::EMPTY; n],
+            blob_roots: Vec::new(),
+            tree_roots: Vec::new(),
+            max_roots_per_kind: budgets.max_stage4_roots_per_kind,
+        });
+
+        if worker_sessions.is_empty() || work_units.len() <= 1 {
+            let mut ws = WorkerScratch::new(budgets.group_lru_bytes);
+            let mut batch = WorkerBatch::default();
+            for unit in &work_units {
+                match *unit {
+                    WorkUnit::Group(idx) => {
+                        let desc = group_table.groups[idx];
+                        let path = global_arena.get(desc.rep_pid);
+                        encode_group(
+                            desc.kind,
+                            path,
+                            desc.slice(&group_table.members),
+                            hash,
+                            &remaining,
+                            &recency,
+                            &roles,
+                            &history_adj,
+                            intra_budgets,
+                            final_budgets,
+                            read,
+                            &mut ws,
+                            &mut batch,
+                        )?;
+                    }
+                    WorkUnit::GroupChunk(start, end) => {
+                        for desc in &group_table.groups[start..end] {
+                            let path = global_arena.get(desc.rep_pid);
+                            encode_group(
+                                desc.kind,
+                                path,
+                                desc.slice(&group_table.members),
+                                hash,
+                                &remaining,
+                                &recency,
+                                &roles,
+                                &history_adj,
+                                intra_budgets,
+                                final_budgets,
+                                read,
+                                &mut ws,
+                                &mut batch,
+                            )?;
+                        }
+                    }
+                    WorkUnit::Singletons(start, end) => {
+                        for &(kind, rep_pid, gi) in &singletons[start..end] {
+                            let path = global_arena.get(rep_pid);
+                            encode_singleton(
+                                kind,
+                                path,
+                                gi,
+                                hash,
+                                &remaining,
+                                &roles,
+                                final_budgets,
+                                read,
+                                &mut ws.deflater,
+                                &mut ws.z_scratch,
+                                &mut ws.raw_buf,
+                                &mut batch,
+                            )?;
+                        }
+                    }
+                }
+                if batch.comp.len() >= WORKER_FLUSH_BYTES || batch.recs.len() >= WORKER_FLUSH_RECS {
+                    flush_batch(&shared, &mut batch, &recency)?;
+                }
+            }
+            flush_batch(&shared, &mut batch, &recency)?;
+            #[cfg(test)]
+            delta_bytes_total.fetch_add(ws.lru.delta_bytes, Ordering::Relaxed);
+        } else {
+            let next_unit = AtomicUsize::new(0);
+            let has_err = AtomicBool::new(false);
+            let first_err: Mutex<Option<Error>> = Mutex::new(None);
+            let work_units_ref = &work_units;
+            let group_table_ref = &group_table;
+            let singletons_ref = &singletons;
+            let arena_ref = &global_arena;
+            let remaining_ref = &remaining;
+            let recency_ref = &recency;
+            let roles_ref = &roles;
+            let history_adj_ref = &history_adj;
+            let shared_ref = &shared;
+            let next_unit_ref = &next_unit;
+            let has_err_ref = &has_err;
+            let first_err_ref = &first_err;
+            #[cfg(test)]
+            let delta_bytes_ref = &delta_bytes_total;
+            let group_lru_bytes = budgets.group_lru_bytes;
+
+            std::thread::scope(|scope| {
+                for w_read in worker_sessions.iter_mut() {
+                    scope.spawn(move || {
+                        let mut ws = WorkerScratch::new(group_lru_bytes);
+                        let mut batch = WorkerBatch::default();
+                        let mut worker_failed = false;
+                        loop {
+                            if has_err_ref.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let uidx = next_unit_ref.fetch_add(1, Ordering::Relaxed);
+                            let Some(unit) = work_units_ref.get(uidx) else {
+                                break;
+                            };
+                            let res = match *unit {
+                                WorkUnit::Group(idx) => {
+                                    let desc = group_table_ref.groups[idx];
+                                    let path = arena_ref.get(desc.rep_pid);
+                                    encode_group(
+                                        desc.kind,
+                                        path,
+                                        desc.slice(&group_table_ref.members),
+                                        hash,
+                                        remaining_ref,
+                                        recency_ref,
+                                        roles_ref,
+                                        history_adj_ref,
+                                        intra_budgets,
+                                        final_budgets,
+                                        w_read,
+                                        &mut ws,
+                                        &mut batch,
+                                    )
+                                }
+                                WorkUnit::GroupChunk(start, end) => {
+                                    let mut r = Ok(());
+                                    for desc in &group_table_ref.groups[start..end] {
+                                        let path = arena_ref.get(desc.rep_pid);
+                                        if let Err(err) = encode_group(
+                                            desc.kind,
+                                            path,
+                                            desc.slice(&group_table_ref.members),
+                                            hash,
+                                            remaining_ref,
+                                            recency_ref,
+                                            roles_ref,
+                                            history_adj_ref,
+                                            intra_budgets,
+                                            final_budgets,
+                                            w_read,
+                                            &mut ws,
+                                            &mut batch,
+                                        ) {
+                                            r = Err(err);
+                                            break;
+                                        }
+                                        if (batch.comp.len() >= WORKER_FLUSH_BYTES
+                                            || batch.recs.len() >= WORKER_FLUSH_RECS)
+                                            && let Err(err) =
+                                                flush_batch(shared_ref, &mut batch, recency_ref)
+                                        {
+                                            r = Err(err);
+                                            break;
+                                        }
+                                    }
+                                    r
+                                }
+                                WorkUnit::Singletons(start, end) => {
+                                    let mut r = Ok(());
+                                    for &(kind, rep_pid, gi) in &singletons_ref[start..end] {
+                                        let path = arena_ref.get(rep_pid);
+                                        if let Err(err) = encode_singleton(
+                                            kind,
+                                            path,
+                                            gi,
+                                            hash,
+                                            remaining_ref,
+                                            roles_ref,
+                                            final_budgets,
+                                            w_read,
+                                            &mut ws.deflater,
+                                            &mut ws.z_scratch,
+                                            &mut ws.raw_buf,
+                                            &mut batch,
+                                        ) {
+                                            r = Err(err);
+                                            break;
+                                        }
+                                        if batch.comp.len() >= WORKER_FLUSH_BYTES
+                                            && let Err(err) =
+                                                flush_batch(shared_ref, &mut batch, recency_ref)
+                                        {
+                                            r = Err(err);
+                                            break;
+                                        }
+                                    }
+                                    r
+                                }
+                            };
+                            if let Err(err) = res {
+                                has_err_ref.store(true, Ordering::Relaxed);
+                                if let Ok(mut guard) = first_err_ref.lock()
+                                    && guard.is_none()
+                                {
+                                    *guard = Some(err);
+                                }
+                                worker_failed = true;
+                                break;
+                            }
+                            if (batch.comp.len() >= WORKER_FLUSH_BYTES
+                                || batch.recs.len() >= WORKER_FLUSH_RECS)
+                                && let Err(err) = flush_batch(shared_ref, &mut batch, recency_ref)
+                            {
+                                has_err_ref.store(true, Ordering::Relaxed);
+                                if let Ok(mut guard) = first_err_ref.lock()
+                                    && guard.is_none()
+                                {
+                                    *guard = Some(err);
+                                }
+                                worker_failed = true;
+                                break;
+                            }
+                        }
+                        if !worker_failed
+                            && !has_err_ref.load(Ordering::Relaxed)
+                            && let Err(err) = flush_batch(shared_ref, &mut batch, recency_ref)
+                        {
+                            has_err_ref.store(true, Ordering::Relaxed);
+                            if let Ok(mut guard) = first_err_ref.lock()
+                                && guard.is_none()
+                            {
+                                *guard = Some(err);
+                            }
+                        }
+                        #[cfg(test)]
+                        delta_bytes_ref.fetch_add(ws.lru.delta_bytes, Ordering::Relaxed);
+                    });
+                }
+            });
+            if let Some(err) = first_err
+                .into_inner()
+                .map_err(|_| crate::store::Error::Malformed("stage3 worker error lock"))?
+            {
+                return Err(err);
+            }
+        }
+
+        drop(work_units);
+        drop(group_table);
+        drop(singletons);
+        drop(pack_offsets);
+        drop(history_adj);
+
+        let mut state = shared
+            .into_inner()
+            .map_err(|_| crate::store::Error::Malformed("stage3 shared lock"))?;
+
+        // Final associative top-K normalization on each root bucket so the surviving set
+        // is guaranteed identical regardless of worker arrival order.
+        SharedStage3::compact_roots(&mut state.blob_roots, state.max_roots_per_kind, &recency);
+        SharedStage3::compact_roots(&mut state.tree_roots, state.max_roots_per_kind, &recency);
+
+        #[cfg(test)]
+        let mut stage4_budget_capped = false;
+        #[cfg(test)]
+        let mut stage4_accepted_edges = 0usize;
+
+        // 4. Parallel cross-path multi-hop root-base deduplication using `rgit_kernel::pack::plan`
+        //    (`CrossPathIndex`, parallel 19-view scan, stateless delta evaluation, and
+        //    `accept_cross_path_edges` enforcing strict `RoleDepthBudgets` + `max_depth`).
+        if config.max_depth > 0 {
+            let mut root_buckets = [
+                (ObjectKind::Blob, std::mem::take(&mut state.blob_roots)),
+                (ObjectKind::Tree, std::mem::take(&mut state.tree_roots)),
+            ];
+            for (target_kind, subset) in &mut root_buckets {
+                if subset.len() < 2 {
+                    continue;
+                }
+                // Canonical order matching `CrossPathIndex::build`: `(size DESC, recency ASC, oid ASC)`.
+                subset.sort_unstable_by(|a, b| {
+                    b.sketch
+                        .size
+                        .cmp(&a.sketch.size)
+                        .then_with(|| {
+                            recency[a.global_idx as usize].cmp(&recency[b.global_idx as usize])
+                        })
+                        .then_with(|| {
+                            remaining[a.global_idx as usize].cmp(&remaining[b.global_idx as usize])
+                        })
+                });
+
+                let cp_roots: Vec<CrossPathRoot<'_>> = subset
+                    .iter()
+                    .map(|r| CrossPathRoot {
+                        oid: remaining[r.global_idx as usize],
+                        sketch: r.sketch,
+                        path: global_arena.get(path_ids[r.global_idx as usize]),
+                        recency: recency[r.global_idx as usize],
+                        role: r.role,
+                        subtree_height: r.subtree_height,
+                        max_root_depth: r.max_root_depth,
+                    })
+                    .collect();
+
+                let cp_config = CrossPathConfig {
+                    top_k: 4,
+                    memory_budget_bytes: (budgets.stage4_budget_bytes < usize::MAX)
+                        .then_some(budgets.stage4_budget_bytes),
+                    max_indexed_roots: (budgets.max_stage4_roots_per_kind < usize::MAX)
+                        .then_some(budgets.max_stage4_roots_per_kind),
+                    max_total_hits: None,
+                };
+                let index = CrossPathIndex::build(&cp_roots, cp_config)
+                    .map_err(crate::store::Error::from)?;
+                #[cfg(test)]
+                {
+                    stage4_budget_capped |= index.was_budget_capped();
+                }
+
+                if index.indexed_count() < 2 {
+                    continue;
+                }
+
+                let num_views = index.num_views();
+                let mut all_hits: Vec<Vec<CrossPathHit>> =
+                    (0..num_views).map(|_| Vec::new()).collect();
+                let scan_threads = config.threads.clamp(1, num_views);
+                if scan_threads <= 1 || index.indexed_count() < 256 {
+                    let mut scratch = CrossPathViewScratch::new();
+                    for (view_id, slot) in all_hits.iter_mut().enumerate() {
+                        let (hits, _vstats) = index
+                            .scan_view(view_id, &mut scratch)
+                            .map_err(crate::store::Error::from)?;
+                        #[cfg(test)]
+                        {
+                            stage4_budget_capped |= _vstats.hit_budget_capped;
+                        }
+                        *slot = hits;
+                    }
+                } else {
+                    let next_view = AtomicUsize::new(0);
+                    let scan_err: Mutex<Option<Error>> = Mutex::new(None);
+                    let capped_flag = AtomicBool::new(false);
+                    let index_ref = &index;
+                    let next_view_ref = &next_view;
+                    let scan_err_ref = &scan_err;
+                    let capped_flag_ref = &capped_flag;
+                    let hits_out: Vec<Mutex<Vec<CrossPathHit>>> =
+                        (0..num_views).map(|_| Mutex::new(Vec::new())).collect();
+                    let hits_out_ref = &hits_out;
+
+                    std::thread::scope(|scope| {
+                        for _ in 0..scan_threads {
+                            scope.spawn(move || {
+                                let mut scratch = CrossPathViewScratch::new();
+                                loop {
+                                    let view_id = next_view_ref.fetch_add(1, Ordering::Relaxed);
+                                    if view_id >= num_views {
+                                        break;
+                                    }
+                                    match index_ref.scan_view(view_id, &mut scratch) {
+                                        Ok((hits, vstats)) => {
+                                            if vstats.hit_budget_capped {
+                                                capped_flag_ref.store(true, Ordering::Relaxed);
+                                            }
+                                            if let Ok(mut guard) = hits_out_ref[view_id].lock() {
+                                                *guard = hits;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            if let Ok(mut guard) = scan_err_ref.lock()
+                                                && guard.is_none()
+                                            {
+                                                *guard =
+                                                    Some(crate::store::Error::from(err).into());
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    if let Some(err) = scan_err
+                        .into_inner()
+                        .map_err(|_| crate::store::Error::Malformed("stage4 view scan lock"))?
+                    {
+                        return Err(err);
+                    }
+                    #[cfg(test)]
+                    {
+                        stage4_budget_capped |= capped_flag.load(Ordering::Relaxed);
+                    }
+                    for (slot, m) in all_hits.iter_mut().zip(hits_out) {
+                        *slot = m
+                            .into_inner()
+                            .map_err(|_| crate::store::Error::Malformed("stage4 hits lock"))?;
+                    }
+                }
+
+                let cand_lists = index
+                    .merge_view_hits(&all_hits)
+                    .map_err(crate::store::Error::from)?;
+                drop(all_hits);
+                drop(index);
+
+                let sub_n = subset.len();
+                let mut winners: Vec<Option<(usize, u32, Vec<u8>)>> = vec![None; sub_n];
+
+                if sub_n < 128 || worker_sessions.is_empty() {
+                    let mut ws = WorkerScratch::new(budgets.stage4_lru_bytes);
+                    for (child_li, slot) in winners.iter_mut().enumerate().skip(1) {
+                        *slot = evaluate_cross_path_child(
+                            child_li,
+                            *target_kind,
+                            hash,
+                            final_budgets,
+                            subset.as_slice(),
+                            &cp_roots,
+                            &cand_lists[child_li],
+                            &remaining,
+                            &mut ws,
+                            read,
+                        )?;
+                    }
+                    #[cfg(test)]
+                    delta_bytes_total.fetch_add(ws.lru.delta_bytes, Ordering::Relaxed);
+                } else {
+                    let next_child = AtomicUsize::new(1);
+                    let has_err = AtomicBool::new(false);
+                    let first_err: Mutex<Option<Error>> = Mutex::new(None);
+                    let results: Mutex<Vec<Stage4Win>> = Mutex::new(Vec::new());
+                    let subset_ref = subset.as_slice();
+                    let cp_roots_ref = cp_roots.as_slice();
+                    let cand_lists_ref = cand_lists.as_slice();
+                    let remaining_ref = remaining.as_slice();
+                    let next_child_ref = &next_child;
+                    let has_err_ref = &has_err;
+                    let first_err_ref = &first_err;
+                    let results_ref = &results;
+                    #[cfg(test)]
+                    let delta_bytes_ref = &delta_bytes_total;
+                    let stage4_lru_bytes = budgets.stage4_lru_bytes;
+                    let target_kind_val = *target_kind;
+
+                    std::thread::scope(|scope| {
+                        for w_read in worker_sessions.iter_mut() {
+                            scope.spawn(move || {
+                                let mut ws = WorkerScratch::new(stage4_lru_bytes);
+                                let mut local_wins: Vec<Stage4Win> = Vec::new();
+                                'worker: loop {
+                                    if has_err_ref.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let start = next_child_ref.fetch_add(16, Ordering::Relaxed);
+                                    if start >= sub_n {
+                                        break;
+                                    }
+                                    let end = (start + 16).min(sub_n);
+                                    for (child_li, cands) in
+                                        cand_lists_ref.iter().enumerate().take(end).skip(start)
+                                    {
+                                        match evaluate_cross_path_child(
+                                            child_li,
+                                            target_kind_val,
+                                            hash,
+                                            final_budgets,
+                                            subset_ref,
+                                            cp_roots_ref,
+                                            cands,
+                                            remaining_ref,
+                                            &mut ws,
+                                            w_read,
+                                        ) {
+                                            Ok(Some((base_li, raw_len, zbytes))) => {
+                                                local_wins.push(Stage4Win {
+                                                    child_li,
+                                                    base_li,
+                                                    raw_len,
+                                                    zbytes,
+                                                });
+                                            }
+                                            Ok(None) => {}
+                                            Err(err) => {
+                                                has_err_ref.store(true, Ordering::Relaxed);
+                                                if let Ok(mut guard) = first_err_ref.lock()
+                                                    && guard.is_none()
+                                                {
+                                                    *guard = Some(err);
+                                                }
+                                                break 'worker;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !local_wins.is_empty()
+                                    && let Ok(mut guard) = results_ref.lock()
+                                {
+                                    guard.extend(local_wins);
+                                }
+                                #[cfg(test)]
+                                delta_bytes_ref.fetch_add(ws.lru.delta_bytes, Ordering::Relaxed);
+                            });
+                        }
+                    });
+                    if let Some(err) = first_err
+                        .into_inner()
+                        .map_err(|_| crate::store::Error::Malformed("stage4 worker error lock"))?
+                    {
+                        return Err(err);
+                    }
+                    for win in results
+                        .into_inner()
+                        .map_err(|_| crate::store::Error::Malformed("stage4 results lock"))?
+                    {
+                        winners[win.child_li] = Some((win.base_li, win.raw_len, win.zbytes));
+                    }
+                }
+
+                let mut proposals: Vec<rgit_kernel::pack::plan::CrossPathProposal> = Vec::new();
+                for (child_li, win_opt) in winners.iter().enumerate() {
+                    if let Some((base_li, _, zbytes)) = win_opt {
+                        let saved = (subset[child_li].comp_len as usize)
+                            .saturating_sub(zbytes.len())
+                            as u64;
+                        proposals.push(rgit_kernel::pack::plan::CrossPathProposal {
+                            child: child_li as u32,
+                            base: *base_li as u32,
+                            score: saved,
+                        });
+                    }
+                }
+
+                let acceptance = accept_cross_path_edges(&cp_roots, &proposals, final_budgets)
+                    .map_err(crate::store::Error::from)?;
+                #[cfg(test)]
+                {
+                    stage4_accepted_edges += acceptance.accepted_edges;
+                }
+
+                for (child_li, win_opt) in winners.into_iter().enumerate() {
+                    let accepted_base = acceptance.parent[child_li];
+                    if accepted_base == NO_PARENT {
+                        continue;
+                    }
+                    let Some((base_li, raw_len, zbytes)) = win_opt else {
+                        continue;
+                    };
+                    debug_assert_eq!(base_li as u32, accepted_base);
+                    let off = state.store.append(&zbytes)?;
+                    let child_g = subset[child_li].global_idx;
+                    let base_g = subset[base_li].global_idx;
+                    state.slots[child_g as usize] = EncodedSlot {
+                        store_offset: off,
+                        comp_len: zbytes.len() as u32,
+                        raw_len,
+                        parent_idx: base_g,
+                    };
+                }
+            }
+        }
+
+        drop(worker_sessions);
+        drop(global_arena);
+        drop(path_ids);
+        state.store.finish_writes()?;
+
+        // 5. Validate final delta forest and compute deterministic emission order via kernel.
+        let final_parents: Vec<u32> = state.slots.iter().map(|s| s.parent_idx).collect();
+        let bounds = validate_delta_forest(&final_parents, &roles, final_budgets)
+            .map_err(crate::store::Error::from)?;
+
+        #[cfg(test)]
+        let telemetry = {
+            let mut max_depth_observed = 0u8;
+            let mut max_head_tree_depth = 0u8;
+            let mut max_head_blob_depth = 0u8;
+            let mut max_recent_blob_depth = 0u8;
+            for (i, &d) in bounds.depth.iter().enumerate() {
+                max_depth_observed = max_depth_observed.max(d);
+                match roles[i] {
+                    ObjectRole::HeadTree => max_head_tree_depth = max_head_tree_depth.max(d),
+                    ObjectRole::HeadBlob => max_head_blob_depth = max_head_blob_depth.max(d),
+                    ObjectRole::RecentBlob => max_recent_blob_depth = max_recent_blob_depth.max(d),
+                    ObjectRole::Commit | ObjectRole::General => {}
+                }
+            }
+            PlanTelemetry {
+                spilled: state.store.spilled,
+                stage4_budget_capped,
+                max_depth_observed,
+                max_head_tree_depth,
+                max_head_blob_depth,
+                max_recent_blob_depth,
+                recent_blob_count,
+                stage4_accepted_edges,
+            }
+        };
+        drop(bounds);
+
+        let emission_nodes: Vec<EmissionNode> = (0..n)
+            .map(|i| EmissionNode {
+                oid: remaining[i],
+                kind: kinds[i],
+                recency: recency[i],
+                role: roles[i],
+            })
+            .collect();
+        drop(recency);
+        drop(roles);
+
+        let emit_order = compute_emission_order(&emission_nodes, &final_parents)
+            .map_err(crate::store::Error::from)?;
+        drop(emission_nodes);
+        drop(final_parents);
+
+        #[cfg(test)]
+        {
+            let total = delta_bytes_total.load(Ordering::Relaxed);
+            crate::store::pack::write::DELTA_BYTES
+                .with(|work| work.set(work.get().saturating_add(total)));
+        }
+
+        Ok(Self {
+            remaining,
+            kinds,
+            slots: state.slots,
+            emit_order,
+            store: state.store,
+            #[cfg(test)]
+            telemetry,
+        })
+    }
+
+    /// Stream all planned records into a single `PackWriter`.
+    pub(crate) fn emit_into<W: Write>(&mut self, writer: &mut PackWriter<W>) -> Result<(), Error> {
+        let n = self.remaining.len();
+        writer.reserve_planned(n);
+        let mut emitted_offset = vec![u64::MAX; n];
+        let mut read_buf = Vec::with_capacity(64 * 1024);
+
+        for &u in &self.emit_order {
+            let gi = u as usize;
+            let slot = self.slots[gi];
+            self.store
+                .read_into(slot.store_offset, slot.comp_len as usize, &mut read_buf)?;
+            let base_off = if slot.parent_idx != NO_PARENT {
+                let bo = emitted_offset[slot.parent_idx as usize];
+                if bo == u64::MAX {
+                    return Err(
+                        crate::store::Error::Malformed("delta base emitted after child").into(),
+                    );
+                }
+                Some(bo)
+            } else {
+                None
+            };
+            let off = writer.emit_precompressed(
+                self.remaining[gi],
+                self.kinds[gi],
+                slot.raw_len as usize,
+                base_off,
+                &read_buf,
+            )?;
+            emitted_offset[gi] = off;
+        }
+        Ok(())
+    }
+
+    /// Stream planned records across self-contained split packs bounded by `max_pack_size`.
+    /// Any delta whose base landed in an earlier split pack is promoted to a depth-0 full
+    /// base in the new split pack so every split pack has zero cross-pack references and
+    /// strictly preserves or lowers delta chain depth.
+    pub(crate) fn emit_split<S, StartFn, WriteFn, FinishFn>(
+        &mut self,
+        read: &mut ReadSession<&ObjectDatabase>,
+        hash: HashKind,
+        max_pack_size: u64,
+        mut start_pack: StartFn,
+        mut write_record: WriteFn,
+        mut finish_pack: FinishFn,
+    ) -> Result<(), Error>
+    where
+        StartFn: FnMut() -> Result<S, Error>,
+        WriteFn: FnMut(&mut S, Oid, &[u8], &[u8]) -> Result<u64, Error>,
+        FinishFn: FnMut(S) -> Result<(), Error>,
+    {
+        let n = self.remaining.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let hash_len = hash.byte_len() as u64;
+        // `(pack_seq, offset_in_pack)` for each emitted node.
+        let mut emitted_loc: Vec<(u32, u64)> = vec![(u32::MAX, u64::MAX); n];
+        let mut read_buf = Vec::with_capacity(64 * 1024);
+        let mut header_buf = Vec::with_capacity(32);
+        let mut promoted_zbuf = Vec::new();
+        let mut deflater = zlib_rs::Deflate::new(6, true, 15);
+        let mut z_scratch = vec![0u8; 64 * 1024];
+
+        let mut pack_seq = 0u32;
+        let mut current = start_pack()?;
+        let mut cur_offset = 12u64;
+        let mut cur_count = 0usize;
+
+        for &u in &self.emit_order {
+            let gi = u as usize;
+            let oid = self.remaining[gi];
+            let kind = self.kinds[gi];
+            let slot = self.slots[gi];
+
+            // Determine whether this record can stay an OFS_DELTA in `current` pack
+            // (its base is already in `pack_seq`) or must be emitted as a full base.
+            let same_pack_base = if slot.parent_idx != NO_PARENT {
+                let (b_seq, b_off) = emitted_loc[slot.parent_idx as usize];
+                if b_seq == pack_seq { Some(b_off) } else { None }
+            } else {
+                None
+            };
+
+            let (use_delta, raw_size, payload_len) = if slot.parent_idx == NO_PARENT {
+                self.store
+                    .read_into(slot.store_offset, slot.comp_len as usize, &mut read_buf)?;
+                (false, slot.raw_len as usize, read_buf.len())
+            } else if same_pack_base.is_some() {
+                self.store
+                    .read_into(slot.store_offset, slot.comp_len as usize, &mut read_buf)?;
+                (true, slot.raw_len as usize, read_buf.len())
+            } else {
+                // Base landed in an earlier split pack: promote to depth-0 full base.
+                let obj = read.read_arc(oid)?;
+                promoted_zbuf.clear();
+                deflater.reset();
+                compress_with(
+                    &mut promoted_zbuf,
+                    b"",
+                    &obj.data,
+                    &mut deflater,
+                    &mut z_scratch,
+                )?;
+                (false, obj.data.len(), promoted_zbuf.len())
+            };
+
+            header_buf.clear();
+            if use_delta {
+                let base_off = same_pack_base.ok_or(crate::store::Error::Malformed(
+                    "missing split delta base offset",
+                ))?;
+                super::transfer::object_header(&mut header_buf, 6, raw_size);
+                super::write::offset_bytes(&mut header_buf, cur_offset - base_off);
+            } else {
+                super::transfer::full_object_header(&mut header_buf, kind, raw_size);
+            }
+
+            let record_len = (header_buf.len() + payload_len) as u64;
+            let would_end = cur_offset
+                .saturating_add(record_len)
+                .saturating_add(hash_len);
+
+            if cur_count > 0 && would_end > max_pack_size {
+                finish_pack(current)?;
+                pack_seq = pack_seq
+                    .checked_add(1)
+                    .ok_or(crate::store::Error::Limit("pack count"))?;
+                current = start_pack()?;
+                cur_count = 0;
+
+                // If this record was going to be a delta against the previous pack,
+                // promote it to a depth-0 full base at the start of the new split pack!
+                if use_delta {
+                    let obj = read.read_arc(oid)?;
+                    promoted_zbuf.clear();
+                    deflater.reset();
+                    compress_with(
+                        &mut promoted_zbuf,
+                        b"",
+                        &obj.data,
+                        &mut deflater,
+                        &mut z_scratch,
+                    )?;
+                    header_buf.clear();
+                    super::transfer::full_object_header(&mut header_buf, kind, obj.data.len());
+                    let start_off = write_record(&mut current, oid, &header_buf, &promoted_zbuf)?;
+                    cur_offset = start_off + (header_buf.len() + promoted_zbuf.len()) as u64;
+                    cur_count += 1;
+                    emitted_loc[gi] = (pack_seq, start_off);
+                    continue;
+                }
+            }
+
+            let payload = if slot.parent_idx != NO_PARENT && !use_delta {
+                promoted_zbuf.as_slice()
+            } else {
+                read_buf.as_slice()
+            };
+            let start_off = write_record(&mut current, oid, &header_buf, payload)?;
+            cur_offset = start_off + (header_buf.len() + payload.len()) as u64;
+            cur_count += 1;
+            emitted_loc[gi] = (pack_seq, start_off);
+        }
+
+        if cur_count > 0 {
+            finish_pack(current)?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_singleton<D: std::borrow::Borrow<ObjectDatabase>>(
+    kind: ObjectKind,
+    path: &[u8],
+    gi: u32,
+    hash: HashKind,
+    remaining: &[Oid],
+    roles: &[ObjectRole],
+    final_budgets: RoleDepthBudgets,
+    read: &mut ReadSession<D>,
+    deflater: &mut zlib_rs::Deflate,
+    scratch: &mut [u8],
+    raw_buf: &mut Vec<u8>,
+    batch: &mut WorkerBatch,
+) -> Result<(), Error> {
+    let oid = remaining[gi as usize];
+    if kind == ObjectKind::Blob && is_already_compressed_ext(path) {
+        let rel_offset = batch.comp.len();
+        let raw_len = if let Some((ObjectKind::Blob, rsz, hdr_len)) =
+            read.read_raw_base_zlib(oid, 0, raw_buf)?
+        {
+            batch.comp.extend_from_slice(&raw_buf[hdr_len..]);
+            rsz as u32
+        } else {
+            let obj = read.read_arc(oid)?;
+            deflater.reset();
+            compress_with(&mut batch.comp, b"", &obj.data, deflater, scratch)?;
+            obj.data.len() as u32
+        };
+        let comp_len = (batch.comp.len() - rel_offset) as u32;
+        batch.recs.push(GroupOutRecord {
+            global_idx: gi,
+            rel_offset,
+            comp_len,
+            raw_len,
+            parent_idx: NO_PARENT,
+        });
+        return Ok(());
+    }
+
+    if kind == ObjectKind::Blob
+        && let Some((ObjectKind::Blob, rsz, hdr_len)) =
+            read.read_raw_base_zlib(oid, LARGE_RAW_COPY_MIN_BYTES, raw_buf)?
+    {
+        let rel_offset = batch.comp.len();
+        batch.comp.extend_from_slice(&raw_buf[hdr_len..]);
+        let comp_len = (batch.comp.len() - rel_offset) as u32;
+        batch.recs.push(GroupOutRecord {
+            global_idx: gi,
+            rel_offset,
+            comp_len,
+            raw_len: rsz as u32,
+            parent_idx: NO_PARENT,
+        });
+        return Ok(());
+    }
+
+    let obj = read.read_arc(oid)?;
+    let rel_offset = batch.comp.len();
+    deflater.reset();
+    compress_with(&mut batch.comp, b"", &obj.data, deflater, scratch)?;
+    let comp_len = (batch.comp.len() - rel_offset) as u32;
+    batch.recs.push(GroupOutRecord {
+        global_idx: gi,
+        rel_offset,
+        comp_len,
+        raw_len: obj.data.len() as u32,
+        parent_idx: NO_PARENT,
+    });
+    if matches!(kind, ObjectKind::Tree | ObjectKind::Blob) && obj.data.len() >= 64 {
+        let role = roles[gi as usize];
+        let sk = sketch_object(kind, hash, &obj.data);
+        batch.roots.push(RootBaseInfo {
+            global_idx: gi,
+            kind,
+            subtree_height: 0,
+            max_root_depth: final_budgets.limit_for(role),
+            role,
+            comp_len,
+            sketch: sk,
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
+    kind: ObjectKind,
+    path: &[u8],
+    members: &[u32],
+    hash: HashKind,
+    remaining: &[Oid],
+    recency: &[u32],
+    roles: &[ObjectRole],
+    history_adj: &HistCsr,
+    intra_budgets: RoleDepthBudgets,
+    final_budgets: RoleDepthBudgets,
+    read: &mut ReadSession<D>,
+    ws: &mut WorkerScratch,
+    batch: &mut WorkerBatch,
+) -> Result<(), Error> {
+    let gn = members.len();
+
+    if kind == ObjectKind::Blob && is_already_compressed_ext(path) {
+        for &gi in members {
+            let oid = remaining[gi as usize];
+            let rel_offset = batch.comp.len();
+            let raw_len = if let Some((ObjectKind::Blob, rsz, hdr_len)) =
+                read.read_raw_base_zlib(oid, 0, &mut ws.raw_buf)?
+            {
+                batch.comp.extend_from_slice(&ws.raw_buf[hdr_len..]);
+                rsz as u32
+            } else {
+                let obj = read.read_arc(oid)?;
+                ws.deflater.reset();
+                compress_with(
+                    &mut batch.comp,
+                    b"",
+                    &obj.data,
+                    &mut ws.deflater,
+                    &mut ws.z_scratch,
+                )?;
+                obj.data.len() as u32
+            };
+            let comp_len = (batch.comp.len() - rel_offset) as u32;
+            batch.recs.push(GroupOutRecord {
+                global_idx: gi,
+                rel_offset,
+                comp_len,
+                raw_len,
+                parent_idx: NO_PARENT,
+            });
+        }
+        return Ok(());
+    }
+
+    if gn == 1 {
+        return encode_singleton(
+            kind,
+            path,
+            members[0],
+            hash,
+            remaining,
+            roles,
+            final_budgets,
+            read,
+            &mut ws.deflater,
+            &mut ws.z_scratch,
+            &mut ws.raw_buf,
+            batch,
+        );
+    }
+
+    let mut g2l: HashMap<u32, u32, OidBuildHasher> =
+        HashMap::with_capacity_and_hasher(gn, OidBuildHasher);
+    for (li, &gi) in members.iter().enumerate() {
+        g2l.insert(gi, li as u32);
+    }
+
+    let mut local_hist: Vec<Vec<u32>> = vec![Vec::new(); gn];
+    let mut local_hist_edges: Vec<(u32, u32)> = Vec::new();
+    for (li, &gi) in members.iter().enumerate() {
+        for &nb in history_adj.neighbors(gi) {
+            if let Some(&lj) = g2l.get(&nb)
+                && lj as usize != li
+            {
+                local_hist[li].push(lj);
+                local_hist_edges.push((li as u32, lj));
+            }
+        }
+        local_hist[li].sort_unstable_by_key(|&lj| members[lj as usize]);
+        local_hist[li].dedup();
+    }
+
+    ws.lru.clear();
+    let mut group_members_in: Vec<GroupMember> = Vec::with_capacity(gn);
+    let mut local_roles: Vec<ObjectRole> = Vec::with_capacity(gn);
+    for (li, &gi) in members.iter().enumerate() {
+        let obj = ws
+            .lru
+            .get_or_read(li as u32, remaining[gi as usize], read)?;
+        let sk = sketch_object(kind, hash, &obj.data);
+        let role = roles[gi as usize];
+        local_roles.push(role);
+        group_members_in.push(GroupMember {
+            oid: remaining[gi as usize],
+            sketch: sk,
+            recency: recency[gi as usize],
+            role,
+        });
+    }
+
+    let plan = plan_group(&group_members_in, &local_hist_edges, intra_budgets)
+        .map_err(crate::store::Error::from)?;
+    let commit_gate = CommitDeltaGate::default();
+
+    let mut emitted = vec![false; gn];
+    let mut emitted_depth = vec![0u8; gn];
+    let mut emitted_parent_l = vec![NO_PARENT; gn];
+    let mut emitted_comp_len = vec![0u32; gn];
+    let mut recent_q: VecDeque<u32> = VecDeque::with_capacity(32);
+
+    let mut planned_children = vec![0u32; gn];
+    for &p in &plan.parent {
+        if p != NO_PARENT {
+            planned_children[p as usize] += 1;
+        }
+    }
+
+    for &lu_u32 in &plan.dfs_order {
+        let lu = lu_u32 as usize;
+        let gi = members[lu];
+        let tgt = ws.lru.get_or_read(lu_u32, remaining[gi as usize], read)?;
+        let planned_p = plan.parent[lu];
+        let node_max_depth = plan.max_root_depth[lu];
+        let is_hub = plan.subtree_height[lu] > 0;
+
+        let (win_parent_l, win_parent_g, win_depth, win_raw_len, win_zbytes_is_delta) =
+            if planned_p == NO_PARENT || node_max_depth == 0 {
+                ws.full_zbuf.clear();
+                ws.deflater.reset();
+                compress_with(
+                    &mut ws.full_zbuf,
+                    b"",
+                    &tgt.data,
+                    &mut ws.deflater,
+                    &mut ws.z_scratch,
+                )?;
+                (NO_PARENT, NO_PARENT, 0u8, tgt.data.len() as u32, false)
+            } else {
+                // Any chosen parent `p` must have `emitted_depth[p] + 1 <= node_max_depth`
+                // so neither `lu` nor any planned descendant exceeds its role budget or `max_depth`.
+                let max_p_depth = node_max_depth - 1;
+                let mut cands: Vec<u32> = Vec::with_capacity(6);
+                if emitted[planned_p as usize] && emitted_depth[planned_p as usize] <= max_p_depth {
+                    cands.push(planned_p);
+                }
+                for &hn in &local_hist[lu] {
+                    if hn != planned_p
+                        && emitted[hn as usize]
+                        && ws.lru.contains(hn)
+                        && emitted_depth[hn as usize] <= max_p_depth
+                        && !cands.contains(&hn)
+                        && cands.len() < 4
+                    {
+                        cands.push(hn);
+                    }
+                }
+                if !recent_q.is_empty() {
+                    let mut scored: Vec<(u64, u32, u32)> = Vec::with_capacity(recent_q.len());
+                    for &rn in recent_q.iter().rev() {
+                        if rn != planned_p
+                            && emitted[rn as usize]
+                            && ws.lru.contains(rn)
+                            && emitted_depth[rn as usize] <= max_p_depth
+                            && !cands.contains(&rn)
+                        {
+                            let est = group_members_in[lu]
+                                .sketch
+                                .est_symmetric_diff_bytes(&group_members_in[rn as usize].sketch);
+                            scored.push((est, members[rn as usize], rn));
+                        }
+                    }
+                    scored.sort_unstable();
+                    let extra = if kind == ObjectKind::Tree { 4 } else { 2 };
+                    for &(_, _, rn) in scored.iter().take(extra) {
+                        cands.push(rn);
+                    }
+                }
+
+                let mut best_delta_len = if kind == ObjectKind::Commit {
+                    (tgt.data.len().saturating_mul(75) / 100)
+                        .min(tgt.data.len().saturating_sub(112))
+                } else {
+                    tgt.data.len().saturating_sub(12)
+                };
+                let mut best_meta: Option<(u32, u8)> = None;
+
+                for (ci, &cand) in cands.iter().enumerate() {
+                    let c_depth = emitted_depth[cand as usize];
+                    if c_depth > max_p_depth {
+                        continue;
+                    }
+                    let eff_limit = if is_hub
+                        && ci > 0
+                        && best_meta.is_some_and(|b| c_depth > b.1.saturating_sub(1))
+                    {
+                        best_delta_len * 95 / 100
+                    } else {
+                        best_delta_len
+                    };
+                    if eff_limit < 8 {
+                        break;
+                    }
+                    let ok = ws.lru.make_delta_from(
+                        cand,
+                        remaining[members[cand as usize] as usize],
+                        kind,
+                        hash,
+                        &tgt.data,
+                        eff_limit,
+                        planned_children[cand as usize],
+                        read,
+                        &mut ws.delta_scratch,
+                        &mut ws.cand_delta,
+                    )?;
+                    if ok && ws.cand_delta.len() < eff_limit {
+                        best_delta_len = ws.cand_delta.len();
+                        best_meta = Some((cand, c_depth + 1));
+                        std::mem::swap(&mut ws.best_delta, &mut ws.cand_delta);
+                        if (kind == ObjectKind::Tree && best_delta_len <= 64)
+                            || (kind != ObjectKind::Tree
+                                && (best_delta_len * 32 <= tgt.data.len() || best_delta_len <= 48))
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                if let Some((win_l, win_d)) = best_meta {
+                    let d_len = ws.best_delta.len();
+                    ws.delta_zbuf.clear();
+                    ws.deflater.reset();
+                    compress_with(
+                        &mut ws.delta_zbuf,
+                        b"",
+                        &ws.best_delta,
+                        &mut ws.deflater,
+                        &mut ws.z_scratch,
+                    )?;
+                    if kind != ObjectKind::Commit && d_len.saturating_mul(4) < tgt.data.len() {
+                        (win_l, members[win_l as usize], win_d, d_len as u32, true)
+                    } else {
+                        ws.full_zbuf.clear();
+                        ws.deflater.reset();
+                        compress_with(
+                            &mut ws.full_zbuf,
+                            b"",
+                            &tgt.data,
+                            &mut ws.deflater,
+                            &mut ws.z_scratch,
+                        )?;
+                        let accept = if kind == ObjectKind::Commit {
+                            commit_gate.accepts(ws.full_zbuf.len(), ws.delta_zbuf.len())
+                        } else {
+                            ws.delta_zbuf.len().saturating_add(16) <= ws.full_zbuf.len()
+                        };
+                        if accept {
+                            (win_l, members[win_l as usize], win_d, d_len as u32, true)
+                        } else {
+                            (NO_PARENT, NO_PARENT, 0u8, tgt.data.len() as u32, false)
+                        }
+                    }
+                } else {
+                    ws.full_zbuf.clear();
+                    ws.deflater.reset();
+                    compress_with(
+                        &mut ws.full_zbuf,
+                        b"",
+                        &tgt.data,
+                        &mut ws.deflater,
+                        &mut ws.z_scratch,
+                    )?;
+                    (NO_PARENT, NO_PARENT, 0u8, tgt.data.len() as u32, false)
+                }
+            };
+
+        let rel_offset = batch.comp.len();
+        if win_zbytes_is_delta {
+            batch.comp.extend_from_slice(&ws.delta_zbuf);
+        } else {
+            batch.comp.extend_from_slice(&ws.full_zbuf);
+        }
+        let comp_len = (batch.comp.len() - rel_offset) as u32;
+
+        batch.recs.push(GroupOutRecord {
+            global_idx: gi,
+            rel_offset,
+            comp_len,
+            raw_len: win_raw_len,
+            parent_idx: win_parent_g,
+        });
+
+        emitted[lu] = true;
+        emitted_depth[lu] = win_depth;
+        emitted_parent_l[lu] = win_parent_l;
+        emitted_comp_len[lu] = comp_len;
+
+        if recent_q.len() == 32 {
+            recent_q.pop_front();
+        }
+        recent_q.push_back(lu_u32);
+    }
+
+    // Recompute exact bottom-up `subtree_height` and `max_root_depth` via kernel
+    // using `final_budgets` so Stage 4 strictly obeys `max_depth` and all role caps.
+    if matches!(kind, ObjectKind::Tree | ObjectKind::Blob) {
+        let bounds = compute_subtree_bounds(&emitted_parent_l, &local_roles, final_budgets)
+            .map_err(crate::store::Error::from)?;
+        for lu in 0..gn {
+            if emitted_parent_l[lu] == NO_PARENT && group_members_in[lu].sketch.size >= 64 {
+                let gi = members[lu];
+                batch.roots.push(RootBaseInfo {
+                    global_idx: gi,
+                    kind,
+                    subtree_height: bounds.subtree_height[lu],
+                    max_root_depth: bounds.max_root_depth[lu],
+                    role: local_roles[lu],
+                    comp_len: emitted_comp_len[lu],
+                    sketch: group_members_in[lu].sketch,
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn flush_batch(
+    shared: &Mutex<SharedStage3<'_>>,
+    batch: &mut WorkerBatch,
+    recency: &[u32],
+) -> Result<(), Error> {
+    if batch.recs.is_empty() && batch.roots.is_empty() {
+        return Ok(());
+    }
+    let mut guard = shared
+        .lock()
+        .map_err(|_| crate::store::Error::Malformed("stage3 lock poisoned"))?;
+    let base_off = guard.store.append(&batch.comp)?;
+    for r in &batch.recs {
+        guard.slots[r.global_idx as usize] = EncodedSlot {
+            store_offset: base_off.saturating_add(r.rel_offset as u64),
+            comp_len: r.comp_len,
+            raw_len: r.raw_len,
+            parent_idx: r.parent_idx,
+        };
+    }
+    let cap = guard.max_roots_per_kind;
+    for root in batch.roots.drain(..) {
+        match root.kind {
+            ObjectKind::Blob => guard.blob_roots.push(root),
+            ObjectKind::Tree => guard.tree_roots.push(root),
+            ObjectKind::Commit | ObjectKind::Tag => {}
+        }
+    }
+    if cap > 0 && cap < usize::MAX && guard.blob_roots.len() >= cap.saturating_mul(2) {
+        SharedStage3::compact_roots(&mut guard.blob_roots, cap, recency);
+    }
+    if cap > 0 && cap < usize::MAX && guard.tree_roots.len() >= cap.saturating_mul(2) {
+        SharedStage3::compact_roots(&mut guard.tree_roots, cap, recency);
+    }
+    drop(guard);
+    batch.comp.clear();
+    batch.recs.clear();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_cross_path_child<D: std::borrow::Borrow<ObjectDatabase>>(
+    child_li: usize,
+    target_kind: ObjectKind,
+    hash: HashKind,
+    final_budgets: RoleDepthBudgets,
+    subset: &[RootBaseInfo],
+    cp_roots: &[CrossPathRoot<'_>],
+    cands: &[u32],
+    remaining: &[Oid],
+    ws: &mut WorkerScratch,
+    read: &mut ReadSession<D>,
+) -> Result<Option<(usize, u32, Vec<u8>)>, Error> {
+    if cands.is_empty() {
+        return Ok(None);
+    }
+    let child_info = subset[child_li];
+    let eff_cap = child_info
+        .max_root_depth
+        .min(final_budgets.limit_for(child_info.role));
+    if eff_cap == 0 || child_info.subtree_height.saturating_add(1) > final_budgets.max_depth {
+        return Ok(None);
+    }
+    if target_kind == ObjectKind::Blob && is_already_compressed_ext(cp_roots[child_li].path) {
+        return Ok(None);
+    }
+
+    let tgt_obj = ws.lru.get_or_read(
+        child_info.global_idx,
+        remaining[child_info.global_idx as usize],
+        read,
+    )?;
+    let mut best_base = usize::MAX;
+    let mut has_best = false;
+    let mut best_len = tgt_obj.data.len().saturating_mul(9) / 10;
+
+    for &base_li_u32 in cands {
+        let base_li = base_li_u32 as usize;
+        if base_li >= child_li {
+            continue;
+        }
+        let base_g = subset[base_li].global_idx;
+        // Stateless (`planned_children = 0`, no persistent `PreparedBase`) so Stage-4
+        // delta encoding is 100% invariant to worker scheduling and LRU eviction order.
+        let ok = ws.lru.make_delta_from(
+            base_g,
+            remaining[base_g as usize],
+            target_kind,
+            hash,
+            &tgt_obj.data,
+            best_len,
+            0,
+            read,
+            &mut ws.delta_scratch,
+            &mut ws.cand_delta,
+        )?;
+        if ok
+            && ws.cand_delta.len().saturating_add(24) < tgt_obj.data.len()
+            && ws.cand_delta.len() < best_len
+        {
+            best_len = ws.cand_delta.len();
+            best_base = base_li;
+            has_best = true;
+            std::mem::swap(&mut ws.best_delta, &mut ws.cand_delta);
+            if best_len.saturating_mul(7) <= tgt_obj.data.len() {
+                break;
+            }
+        }
+    }
+
+    if !has_best {
+        return Ok(None);
+    }
+    let mut zbytes = Vec::new();
+    ws.deflater.reset();
+    compress_with(
+        &mut zbytes,
+        b"",
+        &ws.best_delta,
+        &mut ws.deflater,
+        &mut ws.z_scratch,
+    )?;
+    if zbytes.len().saturating_add(16) < child_info.comp_len as usize {
+        Ok(Some((best_base, ws.best_delta.len() as u32, zbytes)))
+    } else {
+        Ok(None)
+    }
+}
+
+struct LruEntry {
+    obj: Arc<Object>,
+    prepared: PreparedBase,
+}
+
+struct RawObjectLru {
+    map: HashMap<u32, LruEntry, OidBuildHasher>,
+    order: VecDeque<u32>,
+    bytes: usize,
+    max_bytes: usize,
+    #[cfg(test)]
+    delta_bytes: usize,
+}
+
+impl RawObjectLru {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::with_hasher(OidBuildHasher),
+            order: VecDeque::new(),
+            bytes: 0,
+            max_bytes,
+            #[cfg(test)]
+            delta_bytes: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+
+    fn contains(&self, idx: u32) -> bool {
+        self.map.contains_key(&idx)
+    }
+
+    fn evict_to_fit(&mut self, incoming: usize, protect: Option<u32>) {
+        while self.bytes.saturating_add(incoming) > self.max_bytes {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if protect == Some(old) {
+                self.order.push_back(old);
+                if self.order.len() <= 1 {
+                    break;
+                }
+                continue;
+            }
+            if let Some(evicted) = self.map.remove(&old) {
+                let entry_bytes = evicted
+                    .obj
+                    .data
+                    .len()
+                    .saturating_add(evicted.prepared.mem_bytes());
+                self.bytes = self.bytes.saturating_sub(entry_bytes);
+            }
+        }
+    }
+
+    fn get_or_read<D: std::borrow::Borrow<ObjectDatabase>>(
+        &mut self,
+        idx: u32,
+        oid: Oid,
+        read: &mut ReadSession<D>,
+    ) -> Result<Arc<Object>, Error> {
+        if let Some(hit) = self.map.get(&idx) {
+            return Ok(Arc::clone(&hit.obj));
+        }
+        let obj = read.read_arc(oid)?;
+        let sz = obj.data.len();
+        if sz <= self.max_bytes / 2 {
+            self.evict_to_fit(sz, None);
+            if self
+                .map
+                .insert(
+                    idx,
+                    LruEntry {
+                        obj: Arc::clone(&obj),
+                        prepared: PreparedBase::for_planned_children(0),
+                    },
+                )
+                .is_none()
+            {
+                self.order.push_back(idx);
+                self.bytes = self.bytes.saturating_add(sz);
+            }
+        }
+        Ok(obj)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_delta_from<D: std::borrow::Borrow<ObjectDatabase>>(
+        &mut self,
+        base_idx: u32,
+        base_oid: Oid,
+        kind: ObjectKind,
+        hash: HashKind,
+        tgt_data: &[u8],
+        limit: usize,
+        planned_children: u32,
+        read: &mut ReadSession<D>,
+        scratch: &mut DeltaScratch,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, Error> {
+        if !self.map.contains_key(&base_idx) {
+            let obj = read.read_arc(base_oid)?;
+            let sz = obj.data.len();
+            if sz <= self.max_bytes / 2 {
+                self.evict_to_fit(sz, None);
+                if self
+                    .map
+                    .insert(
+                        base_idx,
+                        LruEntry {
+                            obj,
+                            prepared: PreparedBase::for_planned_children(planned_children),
+                        },
+                    )
+                    .is_none()
+                {
+                    self.order.push_back(base_idx);
+                    self.bytes = self.bytes.saturating_add(sz);
+                }
+            } else {
+                let ok = encode_delta_with_prepared_into(
+                    kind, hash, &obj.data, None, tgt_data, limit, scratch, out,
+                )
+                .map_err(crate::store::Error::from)?;
+                #[cfg(test)]
+                {
+                    let stats = scratch.last_stats();
+                    self.delta_bytes = self.delta_bytes.saturating_add(
+                        stats.prefix_suffix_bytes
+                            + stats.index_entries_built
+                            + stats.byte_comparisons,
+                    );
+                }
+                return Ok(ok);
+            }
+        }
+
+        let (ok, added_mem) = {
+            let Some(entry) = self.map.get_mut(&base_idx) else {
+                return Ok(false);
+            };
+            if planned_children >= rgit_kernel::pack::delta::HUB_PREPARED_MIN_CHILDREN
+                && !entry.prepared.is_enabled()
+            {
+                entry.prepared = PreparedBase::for_planned_children(planned_children);
+            }
+            let before = entry.prepared.mem_bytes();
+            let prep = (entry.prepared.is_enabled() || before > 0).then_some(&mut entry.prepared);
+            let ok = encode_delta_with_prepared_into(
+                kind,
+                hash,
+                &entry.obj.data,
+                prep,
+                tgt_data,
+                limit,
+                scratch,
+                out,
+            )
+            .map_err(crate::store::Error::from)?;
+            #[cfg(test)]
+            {
+                let stats = scratch.last_stats();
+                self.delta_bytes = self.delta_bytes.saturating_add(
+                    stats.prefix_suffix_bytes + stats.index_entries_built + stats.byte_comparisons,
+                );
+            }
+            let after = entry.prepared.mem_bytes();
+            (ok, after.saturating_sub(before))
+        };
+        if added_mem > 0 {
+            self.bytes = self.bytes.saturating_add(added_mem);
+            self.evict_to_fit(0, Some(base_idx));
+        }
+        Ok(ok)
+    }
+}
+
+fn parse_commit_refs(raw: &[u8], hash: HashKind) -> (Option<Oid>, Option<Oid>, u64, i64) {
+    let hex_len = hash.byte_len() * 2;
+    let mut tree_oid = None;
+    let mut parent1 = None;
+    let mut author_hash = 0u64;
+    let mut timestamp = 0i64;
+    for line in raw.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with(b"tree ") && line.len() == 5 + hex_len {
+            if let Ok(oid) = Oid::from_hex(&line[5..])
+                && oid.kind() == hash
+            {
+                tree_oid = Some(oid);
+            }
+        } else if line.starts_with(b"parent ") && line.len() == 7 + hex_len && parent1.is_none() {
+            if let Ok(oid) = Oid::from_hex(&line[7..])
+                && oid.kind() == hash
+            {
+                parent1 = Some(oid);
+            }
+        } else if line.starts_with(b"author ") {
+            let trimmed = match line.iter().rposition(|&b| b == b'>') {
+                Some(idx) => {
+                    if timestamp == 0 {
+                        timestamp = parse_ident_timestamp(&line[idx + 1..]);
+                    }
+                    &line[7..=idx]
+                }
+                None => &line[7..],
+            };
+            let mut h = 0x517c_c1b7_2722_0a95u64;
+            for &b in trimmed {
+                h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+            author_hash = h;
+        } else if line.starts_with(b"committer ")
+            && let Some(idx) = line.iter().rposition(|&b| b == b'>')
+        {
+            timestamp = parse_ident_timestamp(&line[idx + 1..]);
+        }
+    }
+    (tree_oid, parent1, author_hash, timestamp)
+}
+
+fn parse_ident_timestamp(tail: &[u8]) -> i64 {
+    let mut it = tail.split(|&b| b == b' ').filter(|s| !s.is_empty());
+    let Some(tok) = it.next() else {
+        return 0;
+    };
+    std::str::from_utf8(tok)
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+/// Mark regular-file blobs (`100644` / `100755`) touched in the last
+/// `DEFAULT_RECENT_HISTORY_WINDOW` (`HEAD~32`) first-parent commits as
+/// `ObjectRole::RecentBlob` (`depth <= 2`), preserving `HeadBlob` (`depth <= 1`).
+#[allow(clippy::too_many_arguments)]
+fn mark_recent_first_parent_blobs<FT, FP>(
+    read: &mut ReadSession<&ObjectDatabase>,
+    hash: HashKind,
+    head_oid: Oid,
+    walk_only_remaining: bool,
+    oid_index: &OidFanout<'_>,
+    lookup_tree: &FT,
+    lookup_parent1: &FP,
+    roles: &mut [ObjectRole],
+) -> usize
+where
+    FT: Fn(Oid) -> Option<Oid>,
+    FP: Fn(Oid) -> Option<Oid>,
+{
+    let mut seen_commits: OidSet = HashSet::with_hasher(OidBuildHasher);
+    let mut visited_diff_pairs: HashSet<(ObjectId, ObjectId), OidBuildHasher> =
+        HashSet::with_hasher(OidBuildHasher);
+    let mut promoted = 0usize;
+    let mut cur = head_oid;
+
+    for _step in 0..DEFAULT_RECENT_HISTORY_WINDOW {
+        if promoted >= MAX_RECENT_BLOBS || !seen_commits.insert(cur.into()) {
+            break;
+        }
+        let cur_tree = lookup_tree(cur).or_else(|| {
+            if walk_only_remaining {
+                return None;
+            }
+            read.read_arc(cur)
+                .ok()
+                .filter(|o| o.kind == ObjectKind::Commit)
+                .and_then(|o| parse_commit_refs(&o.data, hash).0)
+        });
+        let parent1 = lookup_parent1(cur).or_else(|| {
+            if walk_only_remaining {
+                return None;
+            }
+            read.read_arc(cur)
+                .ok()
+                .filter(|o| o.kind == ObjectKind::Commit)
+                .and_then(|o| parse_commit_refs(&o.data, hash).1)
+        });
+        let Some(t_cur) = cur_tree else {
+            break;
+        };
+        if walk_only_remaining && !oid_index.contains(t_cur) {
+            break;
+        }
+        let Some(p1) = parent1 else {
+            // Reached a root commit within the recent window: promote its regular-file blobs.
+            mark_tree_regular_blobs_recent(read, hash, t_cur, oid_index, roles, &mut promoted, 0);
+            break;
+        };
+        let p_tree = lookup_tree(p1).or_else(|| {
+            if walk_only_remaining {
+                return None;
+            }
+            read.read_arc(p1)
+                .ok()
+                .filter(|o| o.kind == ObjectKind::Commit)
+                .and_then(|o| parse_commit_refs(&o.data, hash).0)
+        });
+        if let Some(t_old) = p_tree
+            && t_cur != t_old
+            && (!walk_only_remaining || oid_index.contains(t_old))
+        {
+            diff_trees_mark_recent_blobs(
+                read,
+                hash,
+                t_cur,
+                t_old,
+                oid_index,
+                roles,
+                &mut promoted,
+                &mut visited_diff_pairs,
+                0,
+            );
+        }
+        cur = p1;
+    }
+    promoted
+}
+
+#[inline]
+fn is_regular_blob_mode(mode: TreeMode) -> bool {
+    matches!(mode, TreeMode::File | TreeMode::Executable)
+}
+
+#[inline]
+fn promote_recent_blob(
+    oid: Oid,
+    oid_index: &OidFanout<'_>,
+    roles: &mut [ObjectRole],
+    count: &mut usize,
+) {
+    if *count >= MAX_RECENT_BLOBS {
+        return;
+    }
+    if let Some(idx) = oid_index.get(oid)
+        && roles[idx as usize] == ObjectRole::General
+    {
+        roles[idx as usize] = ObjectRole::RecentBlob;
+        *count += 1;
+    }
+}
+
+fn mark_tree_regular_blobs_recent(
+    read: &mut ReadSession<&ObjectDatabase>,
+    hash: HashKind,
+    tree_oid: Oid,
+    oid_index: &OidFanout<'_>,
+    roles: &mut [ObjectRole],
+    promoted: &mut usize,
+    depth: usize,
+) {
+    if depth > MAX_DIFF_TREE_DEPTH || *promoted >= MAX_RECENT_BLOBS {
+        return;
+    }
+    let Ok(obj) = read.read_arc(tree_oid) else {
+        return;
+    };
+    if obj.kind != ObjectKind::Tree {
+        return;
+    }
+    let mut subtrees = Vec::new();
+    let mut data = obj.data.as_slice();
+    while let Ok((entry, rest)) = rgit_kernel::tree::parse_entry(data, hash) {
+        data = rest;
+        if entry.mode == TreeMode::Tree {
+            subtrees.push(entry.oid);
+        } else if is_regular_blob_mode(entry.mode) {
+            promote_recent_blob(entry.oid, oid_index, roles, promoted);
+            if *promoted >= MAX_RECENT_BLOBS {
+                return;
+            }
+        }
+    }
+    drop(obj);
+    for sub in subtrees {
+        mark_tree_regular_blobs_recent(read, hash, sub, oid_index, roles, promoted, depth + 1);
+        if *promoted >= MAX_RECENT_BLOBS {
+            return;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diff_trees_mark_recent_blobs(
+    read: &mut ReadSession<&ObjectDatabase>,
+    hash: HashKind,
+    t_new: Oid,
+    t_old: Oid,
+    oid_index: &OidFanout<'_>,
+    roles: &mut [ObjectRole],
+    promoted: &mut usize,
+    visited_pairs: &mut HashSet<(ObjectId, ObjectId), OidBuildHasher>,
+    depth: usize,
+) {
+    if t_new == t_old
+        || depth > MAX_DIFF_TREE_DEPTH
+        || *promoted >= MAX_RECENT_BLOBS
+        || !visited_pairs.insert((t_new.into(), t_old.into()))
+    {
+        return;
+    }
+    let (Ok(o_new), Ok(o_old)) = (read.read_arc(t_new), read.read_arc(t_old)) else {
+        return;
+    };
+    if o_new.kind != ObjectKind::Tree || o_old.kind != ObjectKind::Tree {
+        return;
+    }
+
+    let mut r1 = o_new.data.as_slice();
+    let mut r2 = o_old.data.as_slice();
+    let mut e1 = rgit_kernel::tree::parse_entry(r1, hash).ok();
+    let mut e2 = rgit_kernel::tree::parse_entry(r2, hash).ok();
+    let mut sub_pairs: Vec<(Oid, Oid)> = Vec::new();
+    let mut added_or_removed_trees: Vec<Oid> = Vec::new();
+
+    while *promoted < MAX_RECENT_BLOBS {
+        match (e1, e2) {
+            (Some((a, rest1)), Some((b, rest2))) => {
+                let a_dir = a.mode == TreeMode::Tree;
+                let b_dir = b.mode == TreeMode::Tree;
+                match cmp_tree_name(a.name, a_dir, b.name, b_dir) {
+                    std::cmp::Ordering::Equal => {
+                        if a.oid != b.oid {
+                            if a_dir && b_dir {
+                                sub_pairs.push((a.oid, b.oid));
+                            } else {
+                                if is_regular_blob_mode(a.mode) {
+                                    promote_recent_blob(a.oid, oid_index, roles, promoted);
+                                } else if a_dir {
+                                    added_or_removed_trees.push(a.oid);
+                                }
+                                if is_regular_blob_mode(b.mode) {
+                                    promote_recent_blob(b.oid, oid_index, roles, promoted);
+                                } else if b_dir {
+                                    added_or_removed_trees.push(b.oid);
+                                }
+                            }
+                        }
+                        r1 = rest1;
+                        r2 = rest2;
+                        e1 = rgit_kernel::tree::parse_entry(r1, hash).ok();
+                        e2 = rgit_kernel::tree::parse_entry(r2, hash).ok();
+                    }
+                    std::cmp::Ordering::Less => {
+                        if is_regular_blob_mode(a.mode) {
+                            promote_recent_blob(a.oid, oid_index, roles, promoted);
+                        } else if a_dir {
+                            added_or_removed_trees.push(a.oid);
+                        }
+                        r1 = rest1;
+                        e1 = rgit_kernel::tree::parse_entry(r1, hash).ok();
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if is_regular_blob_mode(b.mode) {
+                            promote_recent_blob(b.oid, oid_index, roles, promoted);
+                        } else if b_dir {
+                            added_or_removed_trees.push(b.oid);
+                        }
+                        r2 = rest2;
+                        e2 = rgit_kernel::tree::parse_entry(r2, hash).ok();
+                    }
+                }
+            }
+            (Some((a, rest1)), None) => {
+                if is_regular_blob_mode(a.mode) {
+                    promote_recent_blob(a.oid, oid_index, roles, promoted);
+                } else if a.mode == TreeMode::Tree {
+                    added_or_removed_trees.push(a.oid);
+                }
+                r1 = rest1;
+                e1 = rgit_kernel::tree::parse_entry(r1, hash).ok();
+            }
+            (None, Some((b, rest2))) => {
+                if is_regular_blob_mode(b.mode) {
+                    promote_recent_blob(b.oid, oid_index, roles, promoted);
+                } else if b.mode == TreeMode::Tree {
+                    added_or_removed_trees.push(b.oid);
+                }
+                r2 = rest2;
+                e2 = rgit_kernel::tree::parse_entry(r2, hash).ok();
+            }
+            (None, None) => break,
+        }
+    }
+    drop(o_new);
+    drop(o_old);
+    for (s1, s2) in sub_pairs {
+        diff_trees_mark_recent_blobs(
+            read,
+            hash,
+            s1,
+            s2,
+            oid_index,
+            roles,
+            promoted,
+            visited_pairs,
+            depth + 1,
+        );
+        if *promoted >= MAX_RECENT_BLOBS {
+            return;
+        }
+    }
+    for sub in added_or_removed_trees {
+        mark_tree_regular_blobs_recent(read, hash, sub, oid_index, roles, promoted, depth + 1);
+        if *promoted >= MAX_RECENT_BLOBS {
+            return;
+        }
+    }
+}
+
+/// Deterministic iterative DFS tree walk using `AtomicU32::fetch_min` over `best_rank`.
+/// Visits entries in exact canonical Git tree order and records `(obj_idx, commit_rank, lpid)`
+/// whenever `commit_rank < prev_best_rank`.
+#[allow(clippy::too_many_arguments)]
+fn walk_tree_iterative<D: std::borrow::Borrow<ObjectDatabase>>(
+    read: &mut ReadSession<D>,
+    hash: HashKind,
+    root_tree: Oid,
+    commit_rank: u32,
+    from_head: bool,
+    walk_only_remaining: bool,
+    oid_index: &OidFanout<'_>,
+    best_rank: &[AtomicU32],
+    mut roles: Option<&mut [ObjectRole]>,
+    local_arena: &mut PathArena,
+    local_assigned: &mut Vec<(u32, u32, u32)>,
+) {
+    struct Frame {
+        tree_oid: Oid,
+        path_len: usize,
+        depth: usize,
+        name_start: usize,
+        name_len: usize,
+    }
+
+    let mut path_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut name_arena: Vec<u8> = Vec::with_capacity(1024);
+    let mut stack: Vec<Frame> = Vec::with_capacity(32);
+    let mut visited_non_rem: OidSet = HashSet::with_hasher(OidBuildHasher);
+
+    stack.push(Frame {
+        tree_oid: root_tree,
+        path_len: 0,
+        depth: 0,
+        name_start: 0,
+        name_len: 0,
+    });
+
+    while let Some(frame) = stack.pop() {
+        if frame.depth > MAX_TREE_WALK_DEPTH {
+            continue;
+        }
+        path_buf.truncate(frame.path_len);
+        if frame.name_len > 0 {
+            if !path_buf.is_empty() {
+                path_buf.push(b'/');
+            }
+            path_buf.extend_from_slice(
+                &name_arena[frame.name_start..frame.name_start + frame.name_len],
+            );
+        }
+
+        if let Some(tree_idx) = oid_index.get(frame.tree_oid) {
+            if from_head && let Some(r) = roles.as_deref_mut() {
+                r[tree_idx as usize] = ObjectRole::HeadTree;
+            }
+            if !claim_min_rank(best_rank, tree_idx as usize, commit_rank) {
+                continue;
+            }
+            let lpid = local_arena.intern(&path_buf);
+            local_assigned.push((tree_idx, commit_rank, lpid));
+        } else if walk_only_remaining || !visited_non_rem.insert(frame.tree_oid.into()) {
+            continue;
+        }
+
+        let Ok(obj) = read.read_arc(frame.tree_oid) else {
+            continue;
+        };
+        if obj.kind != ObjectKind::Tree {
+            continue;
+        }
+
+        let base_len = path_buf.len();
+        let name_mark = name_arena.len();
+        let mut child_trees: Vec<Frame> = Vec::new();
+        let mut data = obj.data.as_slice();
+
+        while let Ok((entry, rest)) = rgit_kernel::tree::parse_entry(data, hash) {
+            data = rest;
+            if entry.mode == TreeMode::Tree {
+                let should_enter = match oid_index.get(entry.oid) {
+                    Some(c_idx) => best_rank[c_idx as usize].load(Ordering::Relaxed) > commit_rank,
+                    None => !walk_only_remaining && !visited_non_rem.contains(&entry.oid.into()),
+                };
+                if should_enter {
+                    let ns = name_arena.len();
+                    name_arena.extend_from_slice(entry.name);
+                    child_trees.push(Frame {
+                        tree_oid: entry.oid,
+                        path_len: base_len,
+                        depth: frame.depth + 1,
+                        name_start: ns,
+                        name_len: entry.name.len(),
+                    });
+                }
+            } else if entry.mode != TreeMode::Gitlink
+                && let Some(idx) = oid_index.get(entry.oid)
+            {
+                if from_head
+                    && let Some(r) = roles.as_deref_mut()
+                    && matches!(
+                        r[idx as usize],
+                        ObjectRole::General | ObjectRole::RecentBlob
+                    )
+                {
+                    r[idx as usize] = ObjectRole::HeadBlob;
+                }
+                if claim_min_rank(best_rank, idx as usize, commit_rank) {
+                    path_buf.truncate(base_len);
+                    if base_len > 0 {
+                        path_buf.push(b'/');
+                    }
+                    path_buf.extend_from_slice(entry.name);
+                    let lpid = local_arena.intern(&path_buf);
+                    local_assigned.push((idx, commit_rank, lpid));
+                }
+            }
+        }
+        drop(obj);
+        path_buf.truncate(base_len);
+        if child_trees.is_empty() {
+            name_arena.truncate(name_mark);
+        } else {
+            // Push in reverse so stack pop visits subtrees in exact forward canonical Git tree order.
+            for child in child_trees.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+}
+
+/// Incremental non-commit walk (used only when `remaining` has content objects without commits).
+#[allow(clippy::too_many_arguments)]
+fn walk_tree_incremental(
+    read: &mut ReadSession<&ObjectDatabase>,
+    hash: HashKind,
+    root_tree: Oid,
+    commit_rank: u32,
+    oid_index: &OidFanout<'_>,
+    best_rank: &[AtomicU32],
+    visited_trees: &mut OidSet,
+    local_arena: &mut PathArena,
+    local_assigned: &mut Vec<(u32, u32, u32)>,
+) {
+    struct Frame {
+        tree_oid: Oid,
+        path_len: usize,
+        depth: usize,
+        name_start: usize,
+        name_len: usize,
+    }
+    let mut path_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut name_arena: Vec<u8> = Vec::with_capacity(512);
+    let mut stack: Vec<Frame> = vec![Frame {
+        tree_oid: root_tree,
+        path_len: 0,
+        depth: 0,
+        name_start: 0,
+        name_len: 0,
+    }];
+    while let Some(frame) = stack.pop() {
+        if frame.depth > MAX_TREE_WALK_DEPTH {
+            continue;
+        }
+        path_buf.truncate(frame.path_len);
+        if frame.name_len > 0 {
+            if !path_buf.is_empty() {
+                path_buf.push(b'/');
+            }
+            path_buf.extend_from_slice(
+                &name_arena[frame.name_start..frame.name_start + frame.name_len],
+            );
+        }
+        if let Some(idx) = oid_index.get(frame.tree_oid)
+            && claim_min_rank(best_rank, idx as usize, commit_rank)
+        {
+            let lpid = local_arena.intern(&path_buf);
+            local_assigned.push((idx, commit_rank, lpid));
+        }
+        if !visited_trees.insert(frame.tree_oid.into()) {
+            continue;
+        }
+        let Ok(obj) = read.read_arc(frame.tree_oid) else {
+            continue;
+        };
+        if obj.kind != ObjectKind::Tree {
+            continue;
+        }
+        let base_len = path_buf.len();
+        let name_mark = name_arena.len();
+        let mut child_trees = Vec::new();
+        let mut data = obj.data.as_slice();
+        while let Ok((entry, rest)) = rgit_kernel::tree::parse_entry(data, hash) {
+            data = rest;
+            if entry.mode == TreeMode::Tree {
+                if !visited_trees.contains(&entry.oid.into()) {
+                    let ns = name_arena.len();
+                    name_arena.extend_from_slice(entry.name);
+                    child_trees.push(Frame {
+                        tree_oid: entry.oid,
+                        path_len: base_len,
+                        depth: frame.depth + 1,
+                        name_start: ns,
+                        name_len: entry.name.len(),
+                    });
+                }
+            } else if let Some(idx) = oid_index.get(entry.oid)
+                && claim_min_rank(best_rank, idx as usize, commit_rank)
+            {
+                path_buf.truncate(base_len);
+                if base_len > 0 {
+                    path_buf.push(b'/');
+                }
+                path_buf.extend_from_slice(entry.name);
+                let lpid = local_arena.intern(&path_buf);
+                local_assigned.push((idx, commit_rank, lpid));
+            }
+        }
+        drop(obj);
+        path_buf.truncate(base_len);
+        if child_trees.is_empty() {
+            name_arena.truncate(name_mark);
+        } else {
+            for child in child_trees.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diff_trees_history<D: std::borrow::Borrow<ObjectDatabase>>(
+    read: &mut ReadSession<D>,
+    hash: HashKind,
+    t_new: Oid,
+    t_old: Oid,
+    walk_only_remaining: bool,
+    oid_index: &OidFanout<'_>,
+    edges: &mut Vec<(u32, u32)>,
+    visited_pairs: &mut HashSet<(ObjectId, ObjectId), OidBuildHasher>,
+    depth: usize,
+) {
+    if t_new == t_old
+        || depth > MAX_DIFF_TREE_DEPTH
+        || !visited_pairs.insert((t_new.into(), t_old.into()))
+    {
+        return;
+    }
+    if let (Some(ni), Some(oi)) = (oid_index.get(t_new), oid_index.get(t_old)) {
+        edges.push((ni, oi));
+        edges.push((oi, ni));
+    }
+    let (Ok(o_new), Ok(o_old)) = (read.read_arc(t_new), read.read_arc(t_old)) else {
+        return;
+    };
+    if o_new.kind != ObjectKind::Tree || o_old.kind != ObjectKind::Tree {
+        return;
+    }
+
+    let mut r1 = o_new.data.as_slice();
+    let mut r2 = o_old.data.as_slice();
+    let mut e1 = rgit_kernel::tree::parse_entry(r1, hash).ok();
+    let mut e2 = rgit_kernel::tree::parse_entry(r2, hash).ok();
+    let mut sub_pairs: Vec<(Oid, Oid)> = Vec::new();
+
+    while let (Some((a, rest1)), Some((b, rest2))) = (e1, e2) {
+        let a_dir = a.mode == TreeMode::Tree;
+        let b_dir = b.mode == TreeMode::Tree;
+        match cmp_tree_name(a.name, a_dir, b.name, b_dir) {
+            std::cmp::Ordering::Equal => {
+                if a.oid != b.oid {
+                    if a_dir && b_dir {
+                        if !walk_only_remaining
+                            || (oid_index.contains(a.oid) && oid_index.contains(b.oid))
+                        {
+                            sub_pairs.push((a.oid, b.oid));
+                        }
+                    } else if !a_dir
+                        && !b_dir
+                        && let (Some(ni), Some(oi)) = (oid_index.get(a.oid), oid_index.get(b.oid))
+                    {
+                        edges.push((ni, oi));
+                        edges.push((oi, ni));
+                    }
+                }
+                r1 = rest1;
+                r2 = rest2;
+                e1 = rgit_kernel::tree::parse_entry(r1, hash).ok();
+                e2 = rgit_kernel::tree::parse_entry(r2, hash).ok();
+            }
+            std::cmp::Ordering::Less => {
+                r1 = rest1;
+                e1 = rgit_kernel::tree::parse_entry(r1, hash).ok();
+            }
+            std::cmp::Ordering::Greater => {
+                r2 = rest2;
+                e2 = rgit_kernel::tree::parse_entry(r2, hash).ok();
+            }
+        }
+    }
+    drop(o_new);
+    drop(o_old);
+    for (s1, s2) in sub_pairs {
+        diff_trees_history(
+            read,
+            hash,
+            s1,
+            s2,
+            walk_only_remaining,
+            oid_index,
+            edges,
+            visited_pairs,
+            depth + 1,
+        );
+    }
+}
+
+#[inline]
+fn cmp_tree_name(a: &[u8], a_dir: bool, b: &[u8], b_dir: bool) -> std::cmp::Ordering {
+    let m = a.len().min(b.len());
+    match a[..m].cmp(&b[..m]) {
+        std::cmp::Ordering::Equal => {
+            let ca = if a.len() > m {
+                a[m]
+            } else if a_dir {
+                b'/'
+            } else {
+                0
+            };
+            let cb = if b.len() > m {
+                b[m]
+            } else if b_dir {
+                b'/'
+            } else {
+                0
+            };
+            ca.cmp(&cb)
+        }
+        ord => ord,
+    }
+}
+
+fn is_already_compressed_ext(path: &[u8]) -> bool {
+    let fname = match path.iter().rposition(|&b| b == b'/') {
+        Some(idx) => &path[idx + 1..],
+        None => path,
+    };
+    let Some(dot) = fname.iter().rposition(|&b| b == b'.') else {
+        return false;
+    };
+    let ext = &fname[dot + 1..];
+    ext.eq_ignore_ascii_case(b"png")
+        || ext.eq_ignore_ascii_case(b"jpg")
+        || ext.eq_ignore_ascii_case(b"jpeg")
+        || ext.eq_ignore_ascii_case(b"gif")
+        || ext.eq_ignore_ascii_case(b"webp")
+        || ext.eq_ignore_ascii_case(b"mp4")
+        || ext.eq_ignore_ascii_case(b"mov")
+        || ext.eq_ignore_ascii_case(b"webm")
+        || ext.eq_ignore_ascii_case(b"woff2")
+        || ext.eq_ignore_ascii_case(b"zip")
+        || ext.eq_ignore_ascii_case(b"gz")
+        || ext.eq_ignore_ascii_case(b"tgz")
+        || ext.eq_ignore_ascii_case(b"br")
+        || ext.eq_ignore_ascii_case(b"zst")
+        || ext.eq_ignore_ascii_case(b"avif")
+        || ext.eq_ignore_ascii_case(b"heic")
+        || ext.eq_ignore_ascii_case(b"mp3")
+        || ext.eq_ignore_ascii_case(b"ogg")
+        || ext.eq_ignore_ascii_case(b"m4a")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_arena_interns_dedups_and_respects_memory_cap() {
+        let mut arena = PathArena::new(64);
+        let id0 = arena.intern(b"");
+        assert_eq!(id0, 0);
+        let a = arena.intern(b"src/lib.rs");
+        let b = arena.intern(b"src/main.rs");
+        let a2 = arena.intern(b"src/lib.rs");
+        assert_eq!(a, a2);
+        assert_ne!(a, b);
+        assert_eq!(arena.get(a), b"src/lib.rs");
+        assert_eq!(arena.get(b), b"src/main.rs");
+
+        // Cap exceeded returns empty path ID 0 gracefully without panicking.
+        let huge = arena.intern(&[b'x'; 128]);
+        assert_eq!(huge, 0);
+
+        arena.finish_interning();
+        assert_eq!(arena.get(a), b"src/lib.rs");
+        assert_eq!(arena.get(b), b"src/main.rs");
+    }
+
+    #[test]
+    fn oid_fanout_matches_linear_lookup_for_sha1_and_sha256() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let mut oids = Vec::new();
+            for i in 0u32..512 {
+                let mut raw = [0u8; 32];
+                raw[0] = (i & 0xFF) as u8;
+                raw[1] = ((i >> 8) & 0xFF) as u8;
+                raw[4..8].copy_from_slice(&i.to_be_bytes());
+                oids.push(
+                    Oid::from_bytes(hash, &raw[..hash.byte_len()])
+                        .map_err(crate::store::Error::from)?,
+                );
+            }
+            oids.sort();
+            let fanout = OidFanout::new(&oids);
+            for (idx, &oid) in oids.iter().enumerate() {
+                assert_eq!(fanout.get(oid), Some(idx as u32));
+            }
+            let absent = Oid::from_bytes(hash, &[0xFF; 32][..hash.byte_len()])
+                .map_err(crate::store::Error::from)?;
+            assert_eq!(fanout.get(absent), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn payload_store_spills_reads_back_and_cleans_up() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let anchor = Anchor::open(dir.path(), crate::fsx::Root::GitDir)?;
+        {
+            let mut store = PayloadStore::with_threshold(&anchor, 16);
+            let off1 = store.append(b"hello-world-")?;
+            assert!(!store.spilled);
+            let off2 = store.append(b"spilled-payload-bytes!")?;
+            assert!(store.spilled);
+            store.finish_writes()?;
+
+            let mut buf = Vec::new();
+            store.read_into(off2, 22, &mut buf)?;
+            assert_eq!(buf, b"spilled-payload-bytes!");
+            store.read_into(off1, 12, &mut buf)?;
+            assert_eq!(buf, b"hello-world-");
+        }
+        assert!(
+            anchor.lstat(PLAN_SPILL_FILE)?.is_none(),
+            "plan.tmp must be unlinked on Drop"
+        );
+        Ok(())
+    }
+
+    fn git_fast_import(root: &std::path::Path, hash: &str, stream: &str) -> Result<(), Error> {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let init = Command::new("git")
+            .current_dir(root)
+            .args(["init", "-q", "-b", "main", "--object-format", hash])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+            .output()?;
+        assert!(init.status.success(), "{init:?}");
+
+        let mut child = Command::new("git")
+            .current_dir(root)
+            .args(["fast-import", "--quiet"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(stream.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        assert!(
+            out.status.success(),
+            "fast-import failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+
+    fn build_recent_and_cross_path_stream() -> String {
+        let mut s = String::new();
+        let base_body: String = (0..180)
+            .map(|line| format!("shared-payload-line-{line:04}-abcdefghijklmno\n"))
+            .collect();
+        for c in 0..44usize {
+            s.push_str(&format!(
+                "commit refs/heads/main\ncommitter T <t@example.org> {} +0000\ndata 5\nc{c:04}\n",
+                1_700_000_000 + c * 60
+            ));
+            // Modify a tracked file across all 44 commits so HEAD~1..HEAD~31 are RecentBlob
+            // and HEAD~32..HEAD~43 are General.
+            let body = format!("{base_body}revision={c:04}\n");
+            s.push_str(&format!(
+                "M 100644 inline src/app.rs\ndata {}\n{body}\n",
+                body.len()
+            ));
+            // On commit 0, also write two distinct paths with nearly identical large blobs
+            // to guarantee Stage 4 cross-path edge acceptance.
+            if c == 0 {
+                let copy_a = format!("{base_body}copy-variant-alpha\n");
+                let copy_b = format!("{base_body}copy-variant-beta\n");
+                s.push_str(&format!(
+                    "M 100644 inline assets/original.dat\ndata {}\n{copy_a}\n",
+                    copy_a.len()
+                ));
+                s.push_str(&format!(
+                    "M 100644 inline mirror/cloned.dat\ndata {}\n{copy_b}\n",
+                    copy_b.len()
+                ));
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn planned_pack_telemetry_enforces_head_recent32_spill_and_stage4_cap() -> Result<(), Error> {
+        let stream = build_recent_and_cross_path_stream();
+        for (hash_name, hash_kind) in [("sha1", HashKind::Sha1), ("sha256", HashKind::Sha256)] {
+            let dir = tempfile::tempdir()?;
+            git_fast_import(dir.path(), hash_name, &stream)?;
+            let repo = crate::Repository::discover(dir.path())?;
+            let common = repo.common_anchor()?;
+            let db = ObjectDatabase::open(&common, hash_kind)?;
+            let mut read = ReadSession::new(&db);
+            let inv = read.pack_inventory(false)?;
+            let selected: BTreeSet<Oid> =
+                inv.values().flat_map(|rows| rows.keys().copied()).collect();
+            let remaining: Vec<Oid> = selected.iter().copied().collect();
+            let head_oid = repo.inner.head_id()?;
+
+            let staging_dir = tempfile::tempdir()?;
+            let staging = Anchor::open(staging_dir.path(), crate::fsx::Root::GitDir)?;
+
+            // Force spill via low threshold and verify telemetry invariants.
+            let cfg = PlannerConfig {
+                max_depth: DEFAULT_MAX_DEPTH,
+                threads: 2,
+                memory_limit_bytes: 32 * 1024 * 1024,
+                window_memory_bytes: None,
+                spill_threshold_override: Some(1024),
+            };
+            {
+                let planned = PlannedPack::build(
+                    &mut read,
+                    &staging,
+                    hash_kind,
+                    &selected,
+                    remaining.clone(),
+                    head_oid,
+                    cfg,
+                )?;
+                let t = planned.telemetry;
+                assert!(t.spilled, "{hash_name}: expected plan.tmp spill");
+                assert_eq!(t.max_head_tree_depth, 0, "{hash_name}: HEAD tree depth > 0");
+                assert!(
+                    t.max_head_blob_depth <= 1,
+                    "{hash_name}: HEAD blob depth > 1"
+                );
+                assert!(
+                    t.max_recent_blob_depth <= 2,
+                    "{hash_name}: RecentBlob depth > 2"
+                );
+                assert!(
+                    t.recent_blob_count >= 25,
+                    "{hash_name}: expected >=25 HEAD~32 recent blobs, got {}",
+                    t.recent_blob_count
+                );
+                assert!(t.max_depth_observed <= DEFAULT_MAX_DEPTH);
+                assert!(
+                    t.stage4_accepted_edges >= 1,
+                    "{hash_name}: expected >=1 cross-path accepted edge"
+                );
+                assert!(!t.stage4_budget_capped);
+            }
+            assert!(
+                staging.lstat(PLAN_SPILL_FILE)?.is_none(),
+                "{hash_name}: plan.tmp leaked after PlannedPack::drop"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn planner_budgets_honor_above_default_and_unlimited() {
+        let low = PlannerBudgets::compute(
+            PlannerConfig {
+                memory_limit_bytes: 32 * 1024 * 1024,
+                ..PlannerConfig::default()
+            },
+            4,
+        );
+        let default = PlannerBudgets::compute(PlannerConfig::default(), 8);
+        assert_eq!(default.path_arena_max_bytes, 512 * 1024 * 1024);
+        assert_eq!(default.group_lru_bytes, 16 * 1024 * 1024);
+        assert_eq!(default.stage4_budget_bytes, 256 * 1024 * 1024);
+        assert_eq!(default.max_stage4_roots_per_kind, 250_000);
+        assert_eq!(default.payload_spill_threshold, 64 * 1024 * 1024);
+        assert_eq!(default.shared_window_bytes, 128 * 1024 * 1024);
+        assert_eq!(default.main_walk_delta_cache_bytes, 64 * 1024 * 1024);
+        assert!(low.stage4_budget_bytes < default.stage4_budget_bytes);
+
+        let large = PlannerBudgets::compute(
+            PlannerConfig {
+                memory_limit_bytes: 8 * 1024 * 1024 * 1024,
+                ..PlannerConfig::default()
+            },
+            8,
+        );
+        assert!(large.path_arena_max_bytes > default.path_arena_max_bytes);
+        assert!(large.group_lru_bytes > default.group_lru_bytes);
+        assert!(large.stage4_budget_bytes > default.stage4_budget_bytes);
+        assert!(large.max_stage4_roots_per_kind > default.max_stage4_roots_per_kind);
+        assert!(large.payload_spill_threshold > default.payload_spill_threshold);
+        assert!(large.shared_window_bytes > default.shared_window_bytes);
+        assert!(large.worker_delta_cache_bytes > default.worker_delta_cache_bytes);
+        assert!(large.main_walk_delta_cache_bytes > default.main_walk_delta_cache_bytes);
+
+        let unlimited = PlannerBudgets::compute(
+            PlannerConfig {
+                memory_limit_bytes: usize::MAX,
+                ..PlannerConfig::default()
+            },
+            8,
+        );
+        assert_eq!(unlimited.path_arena_max_bytes, usize::MAX);
+        assert_eq!(unlimited.stage4_budget_bytes, usize::MAX);
+        assert_eq!(unlimited.max_stage4_roots_per_kind, usize::MAX);
+        assert_eq!(unlimited.payload_spill_threshold, usize::MAX);
+        assert!(unlimited.shared_window_bytes > large.shared_window_bytes);
+
+        // Explicit `pack.windowMemory` still constrains Stage-4 & group LRU when unlimited.
+        let unlimited_with_wm = PlannerBudgets::compute(
+            PlannerConfig {
+                memory_limit_bytes: usize::MAX,
+                window_memory_bytes: Some(32 * 1024 * 1024),
+                ..PlannerConfig::default()
+            },
+            8,
+        );
+        assert_eq!(unlimited_with_wm.stage4_budget_bytes, 32 * 1024 * 1024);
+        assert_eq!(unlimited_with_wm.group_lru_bytes, 32 * 1024 * 1024);
+        assert!(unlimited_with_wm.max_stage4_roots_per_kind < usize::MAX);
+        assert_eq!(unlimited_with_wm.payload_spill_threshold, usize::MAX);
+    }
+
+    #[test]
+    fn emit_split_promotes_boundary_crossing_deltas_to_depth_zero() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let repo = crate::write::init(dir.path(), &crate::write::InitOptions::default())?;
+
+        // Build 12 revisions of one blob sharing a 64 KiB incompressible prefix plus
+        // a unique 12 KiB incompressible tail per revision so the planned delta chain
+        // is ~210 KiB compressed and MUST cross a 96 KiB split-pack boundary.
+        let mut rng = 0x243f_6a88_85a3_08d3u64;
+        let mut next_byte = || -> u8 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng & 0xFF) as u8
+        };
+        let mut shared_prefix = vec![0u8; 64 * 1024];
+        for b in &mut shared_prefix {
+            *b = next_byte();
+        }
+        let mut selected = BTreeSet::new();
+        let mut tip = None;
+        let sig = crate::write::Signature {
+            name: b"Split".to_vec(),
+            email: b"split@example.invalid".to_vec(),
+            seconds: 1_700_000_000,
+            offset_minutes: 0,
+        };
+        for rev in 0..12usize {
+            let mut body = shared_prefix.clone();
+            body.reserve(12 * 1024);
+            for _ in 0..(12 * 1024) {
+                body.push(next_byte());
+            }
+            let blob = repo.write_blob(&body)?;
+            selected.insert(blob.oid());
+            let row = format!("100644 blob {blob}\tdata.bin\n");
+            let tree = repo.mktree(row.as_bytes(), false, false)?;
+            selected.insert(tree.oid());
+            let req = crate::write::CommitRequest {
+                message: format!("rev {rev}\n").into_bytes(),
+                author: sig.clone(),
+                committer: sig.clone(),
+                allow_empty: false,
+            };
+            let commit = repo.commit_tree(tree, tip.as_slice(), &req)?;
+            selected.insert(commit.oid());
+            tip = Some(commit);
+        }
+        let head = tip.ok_or_else(|| std::io::Error::other("missing tip"))?;
+        repo.update_ref(&crate::write::RefUpdate {
+            name: b"refs/heads/main".to_vec(),
+            new: head,
+            expected: crate::write::RefExpectation::MustNotExist,
+            log: None,
+        })?;
+
+        let common = repo.common_anchor()?;
+        let db = ObjectDatabase::open(&common, HashKind::Sha1)?;
+        let mut read = ReadSession::new(&db);
+        let remaining: Vec<Oid> = selected.iter().copied().collect();
+        let staging_dir = tempfile::tempdir()?;
+        let staging = Anchor::open(staging_dir.path(), crate::fsx::Root::GitDir)?;
+
+        let mut planned = PlannedPack::build(
+            &mut read,
+            &staging,
+            HashKind::Sha1,
+            &selected,
+            remaining,
+            Some(head.oid()),
+            PlannerConfig::default(),
+        )?;
+
+        let planned_deltas = planned
+            .slots
+            .iter()
+            .filter(|s| s.parent_idx != NO_PARENT)
+            .count();
+        assert!(
+            planned_deltas >= 8,
+            "fixture must plan a multi-revision delta chain (got {planned_deltas})"
+        );
+
+        let mut oid_to_gi = std::collections::BTreeMap::new();
+        for (gi, &oid) in planned.remaining.iter().enumerate() {
+            oid_to_gi.insert(oid, gi);
+        }
+        let planned_parents: Vec<u32> = planned.slots.iter().map(|s| s.parent_idx).collect();
+
+        struct PackRec {
+            pack_seq: usize,
+            offset: u64,
+            type_code: u8,
+        }
+        let mut emitted: HashMap<usize, PackRec, OidBuildHasher> =
+            HashMap::with_hasher(OidBuildHasher);
+        let mut pack_count = 0usize;
+
+        planned.emit_split(
+            &mut read,
+            HashKind::Sha1,
+            96 * 1024,
+            || {
+                let seq = pack_count;
+                pack_count += 1;
+                Ok((seq, 12u64))
+            },
+            |state, oid, header, payload| {
+                let start = state.1;
+                let type_code = (header[0] >> 4) & 0x7;
+                let gi = oid_to_gi[&oid];
+                emitted.insert(
+                    gi,
+                    PackRec {
+                        pack_seq: state.0,
+                        offset: start,
+                        type_code,
+                    },
+                );
+                state.1 = start + (header.len() + payload.len()) as u64;
+                Ok(start)
+            },
+            |_| Ok(()),
+        )?;
+
+        assert!(
+            pack_count >= 3,
+            "expected >=3 split packs, got {pack_count}"
+        );
+        assert_eq!(emitted.len(), planned_parents.len());
+
+        let mut in_pack_deltas = 0usize;
+        let mut promoted_boundary_deltas = 0usize;
+        for (gi, &parent) in planned_parents.iter().enumerate() {
+            if parent == NO_PARENT {
+                continue;
+            }
+            let child_rec = &emitted[&gi];
+            let base_rec = &emitted[&(parent as usize)];
+            if child_rec.pack_seq == base_rec.pack_seq {
+                assert_eq!(
+                    child_rec.type_code, 6,
+                    "same-pack planned delta should emit OBJ_OFS_DELTA"
+                );
+                assert!(child_rec.offset > base_rec.offset);
+                in_pack_deltas += 1;
+            } else {
+                assert_ne!(
+                    child_rec.type_code, 6,
+                    "cross-pack planned delta MUST be promoted from OBJ_OFS_DELTA to full base"
+                );
+                assert_ne!(child_rec.type_code, 7);
+                promoted_boundary_deltas += 1;
+            }
+        }
+        assert!(
+            in_pack_deltas >= 1,
+            "expected >=1 in-pack OFS_DELTA inside split packs"
+        );
+        assert!(
+            promoted_boundary_deltas >= 1,
+            "expected >=1 boundary-crossing delta promoted to depth-0 full base"
+        );
+        Ok(())
+    }
+}

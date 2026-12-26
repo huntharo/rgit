@@ -577,7 +577,10 @@ mod scaling_tests {
     fn gc_and_maintenance_work_scale_with_shared_dense_history() -> Result<(), Error> {
         for maintenance in [false, true] {
             let mut work = Vec::new();
-            for n in [8, 16, 32] {
+            // Start at n = 16 so the hierarchical planner's depth-4 commit tree
+            // is past its tiny-group root/hub warm-up transient while verifying
+            // linear scaling across n, 2n, and 4n.
+            for n in [16, 32, 64] {
                 let root = tempfile::tempdir()?;
                 let repo = crate::write::init(root.path(), &InitOptions::default())?;
                 let mut rows = String::new();
