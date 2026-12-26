@@ -44,6 +44,7 @@ pub enum KernelError {
     InvalidIndexHeader,
     InvalidPackVarint,
     InvalidPackOffset,
+    InvalidPackDelta,
     InvalidIndexEntry,
     InvalidIndexOrder,
     InvalidIndexChecksum,
