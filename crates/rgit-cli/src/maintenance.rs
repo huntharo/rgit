@@ -133,6 +133,9 @@ struct RepackOutput {
     /// Exclude the named pack from repacking (may be repeated).
     #[arg(long = "keep-pack", value_name = "pack-name")]
     keep_packs: Vec<OsString>,
+    /// Recompute all deltas from scratch without reusing existing packed delta records.
+    #[arg(short = 'f', long = "no-reuse-delta")]
+    no_reuse_delta: bool,
     /// Include pinned objects in repack output. Explicit --no-pack-kept-objects also disables stale pin recovery.
     #[arg(long, overrides_with = "no_pack_kept_objects")]
     pack_kept_objects: bool,
@@ -549,6 +552,7 @@ fn run_action(
                 write_rev_index: None,
                 max_pack_size,
                 pack_kept_objects,
+                no_reuse_delta: args.output.no_reuse_delta,
             };
             if args.scope.cruft {
                 repo.repack_cruft_with_kept(
