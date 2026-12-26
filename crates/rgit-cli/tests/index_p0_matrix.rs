@@ -190,14 +190,38 @@ fn large_blob_threshold_and_pack_round_trip() -> Result {
         p.compare(&["diff", "--cached", "--numstat"], 0)?;
         p.seed(&["commit", "-m", "sizes"])?;
         p.apply(&["repack", "-ad"])?;
-        p.compare(&["cat-file", "blob", "HEAD:above"], 0)?;
+        for file in ["below", "equal", "above"] {
+            p.compare(&["cat-file", "blob", &format!("HEAD:{file}")], 0)?;
+        }
         for root in p.roots() {
             fs::remove_file(root.join("above"))?;
         }
         p.apply(&["checkout", "--", "above"])?;
         for root in p.roots() {
             assert_eq!(fs::read(root.join("above"))?, vec![b'x'; 65537]);
-            git(root, &["fsck", "--strict"])?;
+            let mut idx_count = 0usize;
+            for entry in fs::read_dir(root.join(".git/objects/pack"))? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "idx") {
+                    git(
+                        root,
+                        &["verify-pack", "-v", path.to_str().ok_or("idx path")?],
+                    )?;
+                    idx_count += 1;
+                }
+            }
+            assert!(idx_count >= 1, "expected at least one pack index");
+            // Upstream C Git `fsck` has an off-by-one boundary bug where any non-delta
+            // packed blob whose exact uncompressed size equals `core.bigFileThreshold`
+            // (here `equal` = 65536 == `64k`, reproducible with pure C Git on a lone
+            // 64 KiB blob or `git repack -adf --depth=0`) is falsely reported corrupt.
+            // Override `core.bigFileThreshold` for C Git's `fsck --strict`, and also
+            // run `rgit fsck --strict` with the configured `64k` threshold intact.
+            git(
+                root,
+                &["-c", "core.bigFileThreshold=512m", "fsck", "--strict"],
+            )?;
+            success(Driver::Rgit, root, &["fsck", "--strict"], b"")?;
         }
     }
     Ok(())

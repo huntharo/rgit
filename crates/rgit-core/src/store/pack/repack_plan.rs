@@ -2194,6 +2194,42 @@ impl<'a> PlannedPack<'a> {
                     }
                 }
 
+                if let Some(w_read) = worker_sessions.first_mut() {
+                    let fb_delta_bytes = resolve_stage4_depth_fallbacks(
+                        *target_kind,
+                        hash,
+                        final_budgets,
+                        budgets.stage4_lru_bytes,
+                        subset.as_slice(),
+                        &cp_roots,
+                        &cand_lists,
+                        &remaining,
+                        &mut winners,
+                        w_read,
+                    )?;
+                    #[cfg(test)]
+                    delta_bytes_total.fetch_add(fb_delta_bytes, Ordering::Relaxed);
+                    #[cfg(not(test))]
+                    let _ = fb_delta_bytes;
+                } else {
+                    let fb_delta_bytes = resolve_stage4_depth_fallbacks(
+                        *target_kind,
+                        hash,
+                        final_budgets,
+                        budgets.stage4_lru_bytes,
+                        subset.as_slice(),
+                        &cp_roots,
+                        &cand_lists,
+                        &remaining,
+                        &mut winners,
+                        read,
+                    )?;
+                    #[cfg(test)]
+                    delta_bytes_total.fetch_add(fb_delta_bytes, Ordering::Relaxed);
+                    #[cfg(not(test))]
+                    let _ = fb_delta_bytes;
+                }
+
                 let mut proposals: Vec<rgit_kernel::pack::plan::CrossPathProposal> = Vec::new();
                 for (child_li, win_opt) in winners.iter().enumerate() {
                     if let Some((base_li, _, zbytes)) = win_opt {
@@ -3028,6 +3064,108 @@ fn evaluate_cross_path_child<D: std::borrow::Borrow<ObjectDatabase>>(
     } else {
         Ok(None)
     }
+}
+
+/// Deterministically resolve Stage-4 depth-cap collisions in strict canonical DAG
+/// order (`0..subset.len()`).
+///
+/// When `child_li`'s winning `base_li` itself became a Stage-4 delta whose resulting
+/// depth violates `child_li`'s role or subtree budget (for example, a cluster of many
+/// near-identical `HeadBlob`s with `max_depth = 1` or `RecentBlob`s with `max_depth = 2`),
+/// walk up the accepted Stage-4 ancestor chain to the deepest depth-eligible ancestor
+/// (and consider any remaining depth-eligible LSH candidates) and re-evaluate statelessly.
+/// Runs strictly in canonical index order so output is 100% invariant across thread counts.
+#[allow(clippy::too_many_arguments)]
+fn resolve_stage4_depth_fallbacks<D: std::borrow::Borrow<ObjectDatabase>>(
+    target_kind: ObjectKind,
+    hash: HashKind,
+    final_budgets: RoleDepthBudgets,
+    stage4_lru_bytes: usize,
+    subset: &[RootBaseInfo],
+    cp_roots: &[CrossPathRoot<'_>],
+    cand_lists: &[Vec<u32>],
+    remaining: &[Oid],
+    winners: &mut [Option<(usize, u32, Vec<u8>)>],
+    read: &mut ReadSession<D>,
+) -> Result<usize, Error> {
+    let sub_n = subset.len();
+    let mut sim_parent = vec![NO_PARENT; sub_n];
+    let mut sim_depth = vec![0u8; sub_n];
+    let mut fb_ws: Option<WorkerScratch> = None;
+    let mut fb_cands: Vec<u32> = Vec::with_capacity(8);
+
+    for child_li in 1..sub_n {
+        let Some((base_li, _, _)) = winners[child_li] else {
+            continue;
+        };
+        let child_root = &cp_roots[child_li];
+        let child_eff_cap = child_root
+            .max_root_depth
+            .min(final_budgets.limit_for(child_root.role));
+        let can_attach = |base_depth: u8| -> bool {
+            base_depth.checked_add(1).is_some_and(|new_d| {
+                new_d <= child_eff_cap
+                    && new_d
+                        .checked_add(child_root.subtree_height)
+                        .is_some_and(|deepest| deepest <= final_budgets.max_depth)
+            })
+        };
+        if !can_attach(0) {
+            winners[child_li] = None;
+            continue;
+        }
+        if can_attach(sim_depth[base_li]) {
+            sim_parent[child_li] = base_li as u32;
+            sim_depth[child_li] = sim_depth[base_li] + 1;
+            continue;
+        }
+
+        // Walk up the accepted Stage-4 chain to the deepest depth-eligible ancestor
+        // (guaranteed to terminate at depth 0 at worst since `can_attach(0)` holds).
+        let mut anc = base_li;
+        while !can_attach(sim_depth[anc]) {
+            let p = sim_parent[anc];
+            if p == NO_PARENT {
+                break;
+            }
+            anc = p as usize;
+        }
+
+        fb_cands.clear();
+        if anc < child_li && can_attach(sim_depth[anc]) {
+            fb_cands.push(anc as u32);
+        }
+        for &c in &cand_lists[child_li] {
+            let c_idx = c as usize;
+            if c_idx < child_li && can_attach(sim_depth[c_idx]) && !fb_cands.contains(&c) {
+                fb_cands.push(c);
+            }
+        }
+
+        let ws = fb_ws.get_or_insert_with(|| WorkerScratch::new(stage4_lru_bytes));
+        winners[child_li] = evaluate_cross_path_child(
+            child_li,
+            target_kind,
+            hash,
+            final_budgets,
+            subset,
+            cp_roots,
+            &fb_cands,
+            remaining,
+            ws,
+            read,
+        )?;
+        if let Some((fb_base, _, _)) = winners[child_li] {
+            sim_parent[child_li] = fb_base as u32;
+            sim_depth[child_li] = sim_depth[fb_base] + 1;
+        }
+    }
+
+    #[cfg(test)]
+    let delta_bytes = fb_ws.map_or(0, |ws| ws.lru.delta_bytes);
+    #[cfg(not(test))]
+    let delta_bytes = 0usize;
+    Ok(delta_bytes)
 }
 
 struct LruEntry {
@@ -4356,6 +4494,136 @@ mod tests {
         assert!(
             promoted_boundary_deltas >= 1,
             "expected >=1 boundary-crossing delta promoted to depth-0 full base"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage4_depth_cap_ancestor_fallback_preserves_head_and_recent_blob_density_and_determinism()
+    -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let repo = crate::write::init(dir.path(), &crate::write::InitOptions::default())?;
+
+        // Build 80 near-identical 4 KiB blobs in HEAD (all `ObjectRole::HeadBlob`, max_depth=1)
+        // plus 40 near-identical blobs touched in HEAD~1 (`ObjectRole::RecentBlob`, max_depth=2),
+        // all on distinct paths so every blob enters Stage 4 as a cross-path singleton.
+        let mut rng: u64 = 913;
+        let mut next_u64 = || {
+            rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let mut base_bytes: Vec<u8> = (0..512).flat_map(|_| next_u64().to_le_bytes()).collect();
+        let mut selected = BTreeSet::new();
+        let sig = crate::write::Signature {
+            name: b"Stage4 Fallback".to_vec(),
+            email: b"stage4@example.invalid".to_vec(),
+            seconds: 1_700_000_000,
+            offset_minutes: 0,
+        };
+
+        // Commit 1 (HEAD~1): 40 recent blobs later modified in HEAD.
+        let mut tree1_rows = String::new();
+        for i in 0..40u32 {
+            base_bytes[1900..1904].copy_from_slice(&(10_000 + i).to_le_bytes());
+            let blob = repo.write_blob(&base_bytes)?;
+            selected.insert(blob.oid());
+            tree1_rows.push_str(&format!("100644 blob {blob}\trecent-{i:04}.bin\n"));
+        }
+        let tree1 = repo.mktree(tree1_rows.as_bytes(), false, false)?;
+        selected.insert(tree1.oid());
+        let c1 = repo.commit_tree(
+            tree1,
+            &[],
+            &crate::write::CommitRequest {
+                message: b"recent cluster\n".to_vec(),
+                author: sig.clone(),
+                committer: sig.clone(),
+                allow_empty: false,
+            },
+        )?;
+        selected.insert(c1.oid());
+
+        // Commit 2 (HEAD): 80 HEAD blobs with distinct non-versioned paths.
+        let mut tree2_rows = String::new();
+        for i in 0..80u32 {
+            base_bytes[1900..1904].copy_from_slice(&i.to_le_bytes());
+            let blob = repo.write_blob(&base_bytes)?;
+            selected.insert(blob.oid());
+            tree2_rows.push_str(&format!("100644 blob {blob}\thead-{i:04}.bin\n"));
+        }
+        let tree2 = repo.mktree(tree2_rows.as_bytes(), false, false)?;
+        selected.insert(tree2.oid());
+        let c2 = repo.commit_tree(
+            tree2,
+            &[c1],
+            &crate::write::CommitRequest {
+                message: b"head cluster\n".to_vec(),
+                author: sig.clone(),
+                committer: sig,
+                allow_empty: false,
+            },
+        )?;
+        selected.insert(c2.oid());
+        repo.update_ref(&crate::write::RefUpdate {
+            name: b"refs/heads/main".to_vec(),
+            new: c2,
+            expected: crate::write::RefExpectation::MustNotExist,
+            log: None,
+        })?;
+
+        let common = repo.common_anchor()?;
+        let db = ObjectDatabase::open(&common, HashKind::Sha1)?;
+        let remaining: Vec<Oid> = selected.iter().copied().collect();
+
+        let build_with_threads =
+            |threads: usize| -> Result<(Vec<u32>, Vec<u32>, PlanTelemetry), Error> {
+                let mut read = ReadSession::new(&db);
+                let staging_dir = tempfile::tempdir()?;
+                let staging = Anchor::open(staging_dir.path(), crate::fsx::Root::GitDir)?;
+                let planned = PlannedPack::build(
+                    &mut read,
+                    &staging,
+                    HashKind::Sha1,
+                    &selected,
+                    remaining.clone(),
+                    Some(c2.oid()),
+                    PlannerConfig {
+                        threads,
+                        ..PlannerConfig::default()
+                    },
+                )?;
+                let parents: Vec<u32> = planned.slots.iter().map(|s| s.parent_idx).collect();
+                Ok((parents, planned.emit_order, planned.telemetry))
+            };
+
+        let (p1, o1, t1) = build_with_threads(1)?;
+        let (p4, o4, t4) = build_with_threads(4)?;
+        assert_eq!(
+            p1, p4,
+            "Stage-4 fallback parent forest must be thread-invariant"
+        );
+        assert_eq!(
+            o1, o4,
+            "Stage-4 fallback emission order must be thread-invariant"
+        );
+        assert!(
+            t1.max_head_blob_depth <= 1,
+            "HeadBlob depth cap violated: {t1:?}"
+        );
+        assert!(
+            t1.max_recent_blob_depth <= 2,
+            "RecentBlob depth cap violated: {t1:?}"
+        );
+        assert_eq!(t1.stage4_accepted_edges, t4.stage4_accepted_edges);
+        // Out of 120 near-identical blobs (80 HEAD + 40 recent), at least 115 must delta-encode
+        // onto depth-0 bases despite every HEAD blob having `max_depth = 1`.
+        let blob_deltas = p1.iter().filter(|&&p| p != NO_PARENT).count();
+        assert!(
+            blob_deltas >= 115,
+            "expected >=115 deltas across 120 near-identical Head+Recent blobs, got {blob_deltas} ({t1:?})"
         );
         Ok(())
     }
