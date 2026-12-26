@@ -527,3 +527,122 @@ fn scaling_repack_n_2n_4n_linear_work_and_memory_cap_adherence() -> Result {
     );
     Ok(())
 }
+
+#[test]
+fn incremental_loose_repack_skips_untouched_large_pack_scan() -> Result {
+    // Build a >1.5 MiB base pack (above Pack::open's 1 MiB whole-pack preload threshold)
+    // with >300 packed objects, then add loose commits in two sizes (<64 and >64 objects)
+    // and verify incremental `repack` never scans the untouched base packfile windows.
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut rng = SplitMix64(0x736f_6d65_7073_6575);
+    let mut stream = String::new();
+    for c in 0..120usize {
+        stream.push_str(&format!(
+            "commit refs/heads/main\ncommitter Base <b@example.org> {} +0000\ndata 6\nb{c:05}\n",
+            1_700_000_000 + c * 30
+        ));
+        // 16 KiB pseudo-random hex payload per commit (~1.6 MiB compressed base pack).
+        let mut body = String::with_capacity(16 * 1024);
+        for _ in 0..1024 {
+            body.push_str(&format!("{:016x}", rng.next_u64()));
+        }
+        stream.push_str(&format!(
+            "M 100644 inline dir/base_{c:03}.bin\ndata {}\n{body}\n",
+            body.len()
+        ));
+    }
+    run_fast_import(root, "sha1", &stream)?;
+    git(root, &["config", "gc.auto", "0"])?;
+    git(root, &["config", "maintenance.auto", "false"])?;
+    git(root, &["repack", "-a", "-d", "-q"])?;
+    let base_pack = pack_files_with_ext(root, "pack")?
+        .into_iter()
+        .next()
+        .ok_or("missing base pack")?;
+    let base_pack_len = fs::metadata(&base_pack)?.len();
+    assert!(
+        base_pack_len > 1024 * 1024,
+        "expected >1 MiB base pack, got {base_pack_len}"
+    );
+
+    let template: String = (0..40)
+        .map(|i| format!("loose-batch-line-{i:03}-content-block\n"))
+        .collect();
+    let mut expected_packs = 1usize;
+    for (label, loose_commits, no_reuse_delta) in [
+        ("small-loose (<64 objs, -f)", 8usize, true),
+        ("medium-loose (>64 objs, -f)", 30usize, true),
+        ("medium-loose (>64 objs, default)", 30usize, false),
+    ] {
+        let repo = Repository::discover(root)?;
+        let sig = rgit_core::write::Signature {
+            name: b"Loose".to_vec(),
+            email: b"loose@example.invalid".to_vec(),
+            seconds: 1_710_000_000 + expected_packs as i64 * 1000,
+            offset_minutes: 0,
+        };
+        let tip_hex = String::from_utf8(git(root, &["rev-parse", "refs/heads/main"])?.stdout)?;
+        let mut tip = rgit_core::ObjectId::from_hex(tip_hex.trim().as_bytes())?;
+        for step in 0..loose_commits {
+            let body = format!("{template}loose batch {expected_packs} step {step}\n");
+            let blob = repo.write_blob(body.as_bytes())?;
+            let tree = repo.mktree(
+                format!("100644 blob {blob}\tloose_{step:02}.txt\n").as_bytes(),
+                false,
+                false,
+            )?;
+            let req = rgit_core::write::CommitRequest {
+                message: format!("loose {expected_packs}-{step}\n").into_bytes(),
+                author: sig.clone(),
+                committer: sig.clone(),
+                allow_empty: false,
+            };
+            tip = repo.commit_tree(tree, &[tip], &req)?;
+        }
+        repo.update_ref(&rgit_core::write::RefUpdate {
+            name: b"refs/heads/main".to_vec(),
+            new: tip,
+            expected: rgit_core::write::RefExpectation::Any,
+            log: None,
+        })?;
+
+        reset_hotpath_counters();
+        reset_odb_perf_counters();
+        Repository::discover(root)?.repack(RepackOptions {
+            all: false,
+            delete: false,
+            no_reuse_delta,
+            ..Default::default()
+        })?;
+        let work = hotpath_counters();
+        let perf = odb_perf_counters();
+        expected_packs += 1;
+
+        // Under `-f` (`Inputs::read_checked_trailers`), existing packs are only trailer-checked
+        // (zero record decodes). Any `classify_packed_kinds` scan over the untouched base pack
+        // would register hundreds of `pack_window_hits`. Under default `no_reuse_delta=false`,
+        // `Inputs::read` runs upfront `pack_inventory(true)` verification over existing packs
+        // before `PlannedPack::build`, so exact zero-scan verification for `classify_packed_kinds`
+        // is also asserted directly in `store::odb::tests::classify_packed_kinds_skips_untouched_packs_and_classifies_full_pack`.
+        if no_reuse_delta {
+            assert_eq!(
+                perf.pack_window_hits, 0,
+                "{label}: classify_packed_kinds unexpectedly scanned existing pack records ({perf:?})"
+            );
+            assert_eq!(
+                work.pack_record_reads, 0,
+                "{label}: incremental loose repack unexpectedly read existing pack records ({work:?})"
+            );
+        }
+        assert_eq!(
+            pack_files_with_ext(root, "pack")?.len(),
+            expected_packs,
+            "{label}: expected {expected_packs} packs"
+        );
+        // Clean up loose objects so the next batch starts with a fresh loose set.
+        git(root, &["prune-packed"])?;
+        fsck(root)?;
+    }
+    Ok(())
+}
