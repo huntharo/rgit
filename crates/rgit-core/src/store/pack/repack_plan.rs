@@ -2510,18 +2510,27 @@ impl<'a> PlannedPack<'a> {
     /// Any delta whose base landed in an earlier split pack is promoted to a depth-0 full
     /// base in the new split pack so every split pack has zero cross-pack references and
     /// strictly preserves or lowers delta chain depth.
-    pub(crate) fn emit_split<S, StartFn, WriteFn, FinishFn>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_split<S, StartFn, WriteFn, WriteStreamFn, FinishFn>(
         &mut self,
         read: &mut ReadSession<&ObjectDatabase>,
         hash: HashKind,
         max_pack_size: u64,
         mut start_pack: StartFn,
         mut write_record: WriteFn,
+        mut write_stream: WriteStreamFn,
         mut finish_pack: FinishFn,
     ) -> Result<(), Error>
     where
         StartFn: FnMut() -> Result<S, Error>,
         WriteFn: FnMut(&mut S, Oid, &[u8], &[u8]) -> Result<u64, Error>,
+        WriteStreamFn: FnMut(
+            &mut S,
+            Oid,
+            &[u8],
+            u64,
+            &mut dyn FnMut(&mut dyn Write) -> Result<(), crate::store::Error>,
+        ) -> Result<u64, Error>,
         FinishFn: FnMut(S) -> Result<(), Error>,
     {
         let n = self.remaining.len();
@@ -2557,19 +2566,25 @@ impl<'a> PlannedPack<'a> {
                 None
             };
 
-            let (use_delta, raw_size, payload_len) = if slot.parent_idx == NO_PARENT {
+            let (use_delta, raw_size, payload_len_u64, stream_raw) = if slot.parent_idx == NO_PARENT
+            {
                 match slot.payload {
                     SlotPayload::Store { offset } => {
                         self.store
                             .read_into(offset, slot.comp_len as usize, &mut read_buf)?;
+                        (false, slot.raw_len as usize, read_buf.len() as u64, None)
                     }
                     SlotPayload::RawPack(raw) => {
-                        failpoint("maintenance.stream-raw-base-before-emit")?;
-                        read_buf.clear();
-                        read.stream_raw_base_payload(raw, &mut read_buf)?;
+                        // Compute rollover size from `slot.comp_len` without buffering the
+                        // compressed blob payload in RAM; stream 64 KiB chunks directly.
+                        (
+                            false,
+                            slot.raw_len as usize,
+                            u64::from(slot.comp_len),
+                            Some(raw),
+                        )
                     }
                 }
-                (false, slot.raw_len as usize, read_buf.len())
             } else if same_pack_base.is_some() {
                 match slot.payload {
                     SlotPayload::Store { offset } => {
@@ -2583,7 +2598,7 @@ impl<'a> PlannedPack<'a> {
                         .into());
                     }
                 }
-                (true, slot.raw_len as usize, read_buf.len())
+                (true, slot.raw_len as usize, read_buf.len() as u64, None)
             } else {
                 // Base landed in an earlier split pack: promote to depth-0 full base.
                 let obj = read.read_arc(oid)?;
@@ -2596,7 +2611,7 @@ impl<'a> PlannedPack<'a> {
                     &mut deflater,
                     &mut z_scratch,
                 )?;
-                (false, obj.data.len(), promoted_zbuf.len())
+                (false, obj.data.len(), promoted_zbuf.len() as u64, None)
             };
 
             header_buf.clear();
@@ -2610,7 +2625,7 @@ impl<'a> PlannedPack<'a> {
                 super::transfer::full_object_header(&mut header_buf, kind, raw_size);
             }
 
-            let record_len = (header_buf.len() + payload_len) as u64;
+            let record_len = (header_buf.len() as u64).saturating_add(payload_len_u64);
             let would_end = cur_offset
                 .saturating_add(record_len)
                 .saturating_add(hash_len);
@@ -2646,13 +2661,25 @@ impl<'a> PlannedPack<'a> {
                 }
             }
 
-            let payload = if slot.parent_idx != NO_PARENT && !use_delta {
-                promoted_zbuf.as_slice()
+            let start_off = if let Some(raw) = stream_raw {
+                failpoint("maintenance.stream-raw-base-before-emit")?;
+                let mut stream_fn = |out: &mut dyn Write| read.stream_raw_base_payload(raw, out);
+                write_stream(
+                    &mut current,
+                    oid,
+                    &header_buf,
+                    payload_len_u64,
+                    &mut stream_fn,
+                )?
             } else {
-                read_buf.as_slice()
+                let payload = if slot.parent_idx != NO_PARENT && !use_delta {
+                    promoted_zbuf.as_slice()
+                } else {
+                    read_buf.as_slice()
+                };
+                write_record(&mut current, oid, &header_buf, payload)?
             };
-            let start_off = write_record(&mut current, oid, &header_buf, payload)?;
-            cur_offset = start_off + (header_buf.len() + payload.len()) as u64;
+            cur_offset = start_off + record_len;
             cur_count += 1;
             emitted_loc[gi] = (pack_seq, start_off);
             if read_buf.capacity() > 1024 * 1024 {
@@ -2884,6 +2911,77 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
         );
     }
 
+    ws.lru.clear();
+    let mut active_members: Vec<u32> = Vec::with_capacity(members.len());
+    let mut group_members_in: Vec<GroupMember> = Vec::with_capacity(members.len());
+    let mut local_roles: Vec<ObjectRole> = Vec::with_capacity(members.len());
+    for &gi in members {
+        let oid = remaining[gi as usize];
+        let obj = read.read_arc(oid)?;
+        // Giant (>= 16 MiB) blobs that arrived via OFS_DELTA/REF_DELTA or loose storage
+        // were omitted from Stage-0 `large_blobs`. Emit them directly as depth-0 full bases
+        // without caching them in `ws.lru`, planning deltas against them, or pushing them
+        // into `batch.roots`, so they cannot accumulate in RAM or emit >64 MiB OBJ_OFS_DELTA.
+        if kind == ObjectKind::Blob && obj.data.len() >= LARGE_RAW_COPY_MIN_BYTES {
+            let rel_offset = batch.comp.len();
+            ws.deflater.reset();
+            compress_with(
+                &mut batch.comp,
+                b"",
+                &obj.data,
+                &mut ws.deflater,
+                &mut ws.z_scratch,
+            )?;
+            let comp_len = u32::try_from(batch.comp.len() - rel_offset)
+                .map_err(|_| crate::store::Error::Limit("compressed pack entry size"))?;
+            let raw_len = u32::try_from(obj.data.len())
+                .map_err(|_| crate::store::Error::Limit("object size"))?;
+            batch.recs.push(GroupOutRecord {
+                global_idx: gi,
+                rel_offset,
+                raw_pack: None,
+                comp_len,
+                raw_len,
+                parent_idx: NO_PARENT,
+            });
+            continue;
+        }
+        let li = active_members.len() as u32;
+        let sk = sketch_object(kind, hash, &obj.data);
+        ws.lru.insert_loaded(li, obj);
+        let role = roles[gi as usize];
+        active_members.push(gi);
+        local_roles.push(role);
+        group_members_in.push(GroupMember {
+            oid,
+            sketch: sk,
+            recency: recency[gi as usize],
+            role,
+        });
+    }
+
+    let members = active_members.as_slice();
+    let gn = members.len();
+    if gn == 0 {
+        return Ok(());
+    }
+    if gn == 1 {
+        return encode_singleton(
+            kind,
+            path,
+            members[0],
+            hash,
+            remaining,
+            roles,
+            final_budgets,
+            read,
+            &mut ws.deflater,
+            &mut ws.z_scratch,
+            &mut ws.raw_buf,
+            batch,
+        );
+    }
+
     let mut g2l: HashMap<u32, u32, OidBuildHasher> =
         HashMap::with_capacity_and_hasher(gn, OidBuildHasher);
     for (li, &gi) in members.iter().enumerate() {
@@ -2903,24 +3001,6 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
         }
         local_hist[li].sort_unstable_by_key(|&lj| members[lj as usize]);
         local_hist[li].dedup();
-    }
-
-    ws.lru.clear();
-    let mut group_members_in: Vec<GroupMember> = Vec::with_capacity(gn);
-    let mut local_roles: Vec<ObjectRole> = Vec::with_capacity(gn);
-    for (li, &gi) in members.iter().enumerate() {
-        let obj = ws
-            .lru
-            .get_or_read(li as u32, remaining[gi as usize], read)?;
-        let sk = sketch_object(kind, hash, &obj.data);
-        let role = roles[gi as usize];
-        local_roles.push(role);
-        group_members_in.push(GroupMember {
-            oid: remaining[gi as usize],
-            sketch: sk,
-            recency: recency[gi as usize],
-            role,
-        });
     }
 
     let plan = plan_group(&group_members_in, &local_hist_edges, intra_budgets)
@@ -3006,7 +3086,8 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
                         .min(tgt.data.len().saturating_sub(112))
                 } else {
                     tgt.data.len().saturating_sub(12)
-                };
+                }
+                .min(crate::store::odb::OBJECT_LIMIT);
                 let mut best_meta: Option<(u32, u8)> = None;
 
                 for (ci, &cand) in cands.iter().enumerate() {
@@ -3132,7 +3213,11 @@ fn encode_group<D: std::borrow::Borrow<ObjectDatabase>>(
         let bounds = compute_subtree_bounds(&emitted_parent_l, &local_roles, final_budgets)
             .map_err(crate::store::Error::from)?;
         for lu in 0..gn {
-            if emitted_parent_l[lu] == NO_PARENT && group_members_in[lu].sketch.size >= 64 {
+            if emitted_parent_l[lu] == NO_PARENT
+                && group_members_in[lu].sketch.size >= 64
+                && (kind != ObjectKind::Blob
+                    || (group_members_in[lu].sketch.size as usize) < LARGE_RAW_COPY_MIN_BYTES)
+            {
                 let gi = members[lu];
                 batch.roots.push(RootBaseInfo {
                     global_idx: gi,
@@ -3234,7 +3319,8 @@ fn evaluate_cross_path_child<D: std::borrow::Borrow<ObjectDatabase>>(
     )?;
     let mut best_base = usize::MAX;
     let mut has_best = false;
-    let mut best_len = tgt_obj.data.len().saturating_mul(9) / 10;
+    let mut best_len =
+        (tgt_obj.data.len().saturating_mul(9) / 10).min(crate::store::odb::OBJECT_LIMIT);
 
     for &base_li_u32 in cands {
         let base_li = base_li_u32 as usize;
@@ -3344,6 +3430,27 @@ impl RawObjectLru {
                     .len()
                     .saturating_add(evicted.prepared.mem_bytes());
                 self.bytes = self.bytes.saturating_sub(entry_bytes);
+            }
+        }
+    }
+
+    fn insert_loaded(&mut self, idx: u32, obj: Arc<Object>) {
+        let sz = obj.data.len();
+        if sz <= self.max_bytes / 2 {
+            self.evict_to_fit(sz, None);
+            if self
+                .map
+                .insert(
+                    idx,
+                    LruEntry {
+                        obj,
+                        prepared: PreparedBase::for_planned_children(0),
+                    },
+                )
+                .is_none()
+            {
+                self.order.push_back(idx);
+                self.bytes = self.bytes.saturating_add(sz);
             }
         }
     }
@@ -4675,8 +4782,8 @@ mod tests {
             offset: u64,
             type_code: u8,
         }
-        let mut emitted: HashMap<usize, PackRec, OidBuildHasher> =
-            HashMap::with_hasher(OidBuildHasher);
+        let emitted: std::cell::RefCell<HashMap<usize, PackRec, OidBuildHasher>> =
+            std::cell::RefCell::new(HashMap::with_hasher(OidBuildHasher));
         let mut pack_count = 0usize;
 
         planned.emit_split(
@@ -4692,7 +4799,7 @@ mod tests {
                 let start = state.1;
                 let type_code = (header[0] >> 4) & 0x7;
                 let gi = oid_to_gi[&oid];
-                emitted.insert(
+                emitted.borrow_mut().insert(
                     gi,
                     PackRec {
                         pack_seq: state.0,
@@ -4703,8 +4810,27 @@ mod tests {
                 state.1 = start + (header.len() + payload.len()) as u64;
                 Ok(start)
             },
+            |state, oid, header, payload_len, stream_payload| {
+                let start = state.1;
+                let type_code = (header[0] >> 4) & 0x7;
+                let gi = oid_to_gi[&oid];
+                let mut sink = Vec::new();
+                stream_payload(&mut sink)?;
+                assert_eq!(sink.len() as u64, payload_len);
+                emitted.borrow_mut().insert(
+                    gi,
+                    PackRec {
+                        pack_seq: state.0,
+                        offset: start,
+                        type_code,
+                    },
+                );
+                state.1 = start + header.len() as u64 + payload_len;
+                Ok(start)
+            },
             |_| Ok(()),
         )?;
+        let emitted = emitted.into_inner();
 
         assert!(
             pack_count >= 3,
@@ -5692,6 +5818,480 @@ mod tests {
                     git_ok(dir.path(), &["fsck", "--strict"])?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Encode a valid Git delta instruction stream copying `copy_len` bytes from
+    /// offset 0 of a `base_len`-byte base and appending `tail` literal bytes.
+    fn encode_copy_and_tail_delta(base_len: usize, copy_len: usize, tail: &[u8]) -> Vec<u8> {
+        let mut delta = Vec::new();
+        let write_varint = |out: &mut Vec<u8>, mut v: usize| loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        };
+        write_varint(&mut delta, base_len);
+        write_varint(&mut delta, copy_len + tail.len());
+        let mut off = 0usize;
+        let mut rem = copy_len;
+        while rem > 0 {
+            let chunk = rem.min(0x00ff_ffff);
+            let mut cmd = 0x80u8;
+            let mut ops = Vec::with_capacity(7);
+            for shift in 0..4 {
+                let byte = ((off >> (shift * 8)) & 0xff) as u8;
+                if byte != 0 {
+                    cmd |= 1 << shift;
+                    ops.push(byte);
+                }
+            }
+            if chunk != 0x10000 {
+                for shift in 0..3 {
+                    let byte = ((chunk >> (shift * 8)) & 0xff) as u8;
+                    if byte != 0 {
+                        cmd |= 1 << (4 + shift);
+                        ops.push(byte);
+                    }
+                }
+            }
+            delta.push(cmd);
+            delta.extend_from_slice(&ops);
+            off += chunk;
+            rem -= chunk;
+        }
+        for lit in tail.chunks(127) {
+            delta.push(lit.len() as u8);
+            delta.extend_from_slice(lit);
+        }
+        delta
+    }
+
+    #[test]
+    fn repack_plan_ofs_delta_large_blobs_in_ge_64_object_repo_never_emit_oversized_deltas()
+    -> Result<(), Error> {
+        // Construct a repo with >= 64 objects (triggering `classify_packed_kinds_with_large`)
+        // containing a 65 MiB direct base blob PLUS two 65 MiB `OBJ_OFS_DELTA` blobs at
+        // the exact same path `large.bin`. `encode_group` must keep the OFS_DELTA large
+        // blobs out of group delta planning and `batch.roots`, emitting depth-0 full bases
+        // (never >64 MiB `OBJ_OFS_DELTA`) that pass both rgit and C Git verification.
+        let blob_65m = 65 * 1024 * 1024;
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let dir = tempfile::tempdir()?;
+            let hash_name = match hash {
+                HashKind::Sha1 => "sha1",
+                HashKind::Sha256 => "sha256",
+            };
+            git_ok(
+                dir.path(),
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+
+            let mut writer = new_in_memory_pack_writer();
+            let mut emitted_bases = std::collections::BTreeMap::new();
+            let mut prev_commit: Option<Oid> = None;
+
+            // Emit 25 small blobs + 1 tree + 40 commits (66 small objects >= 64 threshold).
+            let mut small_entries = Vec::new();
+            for i in 0..25usize {
+                let data = format!("small-padding-object-{i:03}\n").into_bytes();
+                let oid = crate::store::loose::object_id(hash, ObjectKind::Blob, &data)?;
+                let (off, crc, _) = writer.emit_base(&Object {
+                    kind: ObjectKind::Blob,
+                    data,
+                })?;
+                emitted_bases.insert(oid, (off, crc));
+                small_entries.push((format!("s{i:02}.txt"), oid));
+            }
+            let mut base_tree_bytes = Vec::new();
+            for (name, oid) in &small_entries {
+                base_tree_bytes.extend_from_slice(&tree_entry_bytes("100644", name, *oid));
+            }
+            let base_tree_oid =
+                crate::store::loose::object_id(hash, ObjectKind::Tree, &base_tree_bytes)?;
+            let (off, crc, _) = writer.emit_base(&Object {
+                kind: ObjectKind::Tree,
+                data: base_tree_bytes,
+            })?;
+            emitted_bases.insert(base_tree_oid, (off, crc));
+            let base_tree_hex = String::from_utf8(base_tree_oid.to_hex()?)
+                .map_err(|_| crate::store::Error::Malformed("hex"))?;
+            for i in 0..40usize {
+                let mut cdata = format!("tree {base_tree_hex}\n");
+                if let Some(p) = prev_commit {
+                    let p_hex = String::from_utf8(p.to_hex()?)
+                        .map_err(|_| crate::store::Error::Malformed("hex"))?;
+                    cdata.push_str(&format!("parent {p_hex}\n"));
+                }
+                let ts = 1_700_000_000 + i * 10;
+                cdata.push_str(&format!(
+                    "author T <t@example.org> {ts} +0000\ncommitter T <t@example.org> {ts} +0000\n\npad {i}\n"
+                ));
+                let coid =
+                    crate::store::loose::object_id(hash, ObjectKind::Commit, cdata.as_bytes())?;
+                let (off, crc, _) = writer.emit_base(&Object {
+                    kind: ObjectKind::Commit,
+                    data: cdata.into_bytes(),
+                })?;
+                emitted_bases.insert(coid, (off, crc));
+                prev_commit = Some(coid);
+            }
+
+            // Base 65 MiB blob (OBJ_BLOB) + two 65 MiB revisions encoded as OBJ_OFS_DELTA!
+            let (base_oid, base_zlib) = compress_repeating_blob(hash, b'A', blob_65m)?;
+            let base_off = writer.emit_precompressed(
+                base_oid,
+                ObjectKind::Blob,
+                blob_65m,
+                None,
+                &base_zlib,
+            )?;
+
+            let mut large_oids = vec![base_oid];
+            let mut deflater = zlib_rs::Deflate::new(1, true, 15);
+            let mut z_scratch = [0u8; 64 * 1024];
+            for tail in [b"REV2_OFS_DELTA!!", b"REV3_OFS_DELTA!!"] {
+                let copy_len = blob_65m - tail.len();
+                let delta = encode_copy_and_tail_delta(blob_65m, copy_len, tail);
+                // Compute exact OID of the reconstructed 65 MiB delta target in O(1) RAM.
+                let mut cksum = crate::store::loose::Checksum::new(hash);
+                let hdr = rgit_kernel::oid::ObjectHeader {
+                    kind: ObjectKind::Blob,
+                    size: blob_65m,
+                }
+                .encode()
+                .map_err(crate::store::Error::from)?;
+                cksum.update(&hdr);
+                let chunk = [b'A'; 64 * 1024];
+                let mut rem = copy_len;
+                while rem > 0 {
+                    let n = rem.min(chunk.len());
+                    cksum.update(&chunk[..n]);
+                    rem -= n;
+                }
+                cksum.update(tail);
+                let target_oid = cksum.finish()?;
+
+                let mut delta_z = Vec::new();
+                deflater.reset();
+                compress_with(&mut delta_z, b"", &delta, &mut deflater, &mut z_scratch)?;
+                writer.emit_precompressed(
+                    target_oid,
+                    ObjectKind::Blob,
+                    delta.len(),
+                    Some(base_off),
+                    &delta_z,
+                )?;
+                large_oids.push(target_oid);
+            }
+
+            // Reference all 3 65 MiB blobs at the exact same path `large.bin`.
+            for (rev_i, &blob_oid) in large_oids.iter().enumerate() {
+                let tree_bytes = tree_entry_bytes("100644", "large.bin", blob_oid);
+                let tree_oid = crate::store::loose::object_id(hash, ObjectKind::Tree, &tree_bytes)?;
+                let (off, crc, _) = writer.emit_base(&Object {
+                    kind: ObjectKind::Tree,
+                    data: tree_bytes,
+                })?;
+                emitted_bases.insert(tree_oid, (off, crc));
+                let t_hex = String::from_utf8(tree_oid.to_hex()?)
+                    .map_err(|_| crate::store::Error::Malformed("hex"))?;
+                let mut cdata = format!("tree {t_hex}\n");
+                if let Some(p) = prev_commit {
+                    let p_hex = String::from_utf8(p.to_hex()?)
+                        .map_err(|_| crate::store::Error::Malformed("hex"))?;
+                    cdata.push_str(&format!("parent {p_hex}\n"));
+                }
+                let ts = 1_700_010_000 + rev_i * 60;
+                cdata.push_str(&format!(
+                    "author T <t@example.org> {ts} +0000\ncommitter T <t@example.org> {ts} +0000\n\nlarge rev {rev_i}\n"
+                ));
+                let coid =
+                    crate::store::loose::object_id(hash, ObjectKind::Commit, cdata.as_bytes())?;
+                let (off, crc, _) = writer.emit_base(&Object {
+                    kind: ObjectKind::Commit,
+                    data: cdata.into_bytes(),
+                })?;
+                emitted_bases.insert(coid, (off, crc));
+                prev_commit = Some(coid);
+            }
+
+            writer.install_reused(emitted_bases);
+            let (pack_bytes, pack_hash, index_bytes) = finish_in_memory_pack(writer, hash)?;
+            let pack_hex = String::from_utf8(pack_hash.to_hex()?)
+                .map_err(|_| crate::store::Error::Malformed("hex"))?;
+            let pack_dir = dir.path().join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+            std::fs::write(pack_dir.join(format!("pack-{pack_hex}.pack")), &pack_bytes)?;
+            std::fs::write(pack_dir.join(format!("pack-{pack_hex}.idx")), &index_bytes)?;
+            let head = prev_commit.ok_or(crate::store::Error::Malformed("no commits"))?;
+            let head_hex = String::from_utf8(head.to_hex()?)
+                .map_err(|_| crate::store::Error::Malformed("hex"))?;
+            std::fs::write(
+                dir.path().join(".git/refs/heads/main"),
+                format!("{head_hex}\n"),
+            )?;
+            git_ok(dir.path(), &["fsck", "--strict"])?;
+
+            let repo = crate::Repository::discover(dir.path())?;
+            let common = repo.common_anchor()?;
+            let db = ObjectDatabase::open(&common, hash)?;
+            let mut read = ReadSession::new(&db);
+            let inv = read.pack_inventory_verified()?;
+            let selected: BTreeSet<Oid> = inv.values().flat_map(|r| r.keys().copied()).collect();
+            assert!(
+                selected.len() >= 64,
+                "must exercise >= 64 classify_packed_kinds_with_large"
+            );
+            let remaining: Vec<Oid> = selected.iter().copied().collect();
+
+            let staging_dir = tempfile::tempdir()?;
+            let staging = Anchor::open(staging_dir.path(), crate::fsx::Root::GitDir)?;
+            let mut planned = PlannedPack::build(
+                &mut read,
+                &staging,
+                hash,
+                &selected,
+                remaining,
+                Some(head),
+                &[head],
+                PlannerConfig::default(),
+            )?;
+            // Every 65 MiB blob (both direct base and OFS_DELTA revisions) MUST be emitted
+            // as a depth-0 full base (`parent_idx == NO_PARENT`).
+            for &oid in &large_oids {
+                let gi = planned
+                    .remaining
+                    .iter()
+                    .position(|&id| id == oid)
+                    .ok_or(crate::store::Error::MissingObject(oid))?;
+                assert_eq!(
+                    planned.slots[gi].parent_idx, NO_PARENT,
+                    "{hash:?}: 65 MiB blob {oid:?} was delta-encoded instead of depth-0 full base!"
+                );
+            }
+            let mut out_writer = new_in_memory_pack_writer();
+            planned.emit_into(&mut out_writer, &mut read)?;
+            let (new_pack, new_hash, new_idx) = finish_in_memory_pack(out_writer, hash)?;
+            for entry in std::fs::read_dir(&pack_dir)? {
+                std::fs::remove_file(entry?.path())?;
+            }
+            let new_hex = String::from_utf8(new_hash.to_hex()?)
+                .map_err(|_| crate::store::Error::Malformed("hex"))?;
+            let new_pack_path = pack_dir.join(format!("pack-{new_hex}.pack"));
+            std::fs::write(&new_pack_path, &new_pack)?;
+            std::fs::write(pack_dir.join(format!("pack-{new_hex}.idx")), &new_idx)?;
+            git_ok(
+                dir.path(),
+                &["verify-pack", "-v", &new_pack_path.to_string_lossy()],
+            )?;
+            git_ok(dir.path(), &["fsck", "--strict"])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn emit_split_streams_oversized_raw_pack_blobs_without_buffering() -> Result<(), Error> {
+        let blob_17m = 17 * 1024 * 1024;
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let dir = tempfile::tempdir()?;
+            let (_, head) = build_large_blob_repo(
+                dir.path(),
+                hash,
+                &[
+                    (b'X', blob_17m, "split1.bin"),
+                    (b'Y', blob_17m, "split2.bin"),
+                ],
+            )?;
+            let repo = crate::Repository::discover(dir.path())?;
+            let common = repo.common_anchor()?;
+            let db = ObjectDatabase::open(&common, hash)?;
+            let mut read = ReadSession::new(&db);
+            let inv = read.pack_inventory_verified()?;
+            let selected: BTreeSet<Oid> = inv.values().flat_map(|r| r.keys().copied()).collect();
+            let remaining: Vec<Oid> = selected.iter().copied().collect();
+
+            let staging_dir = tempfile::tempdir()?;
+            let staging = Anchor::open(staging_dir.path(), crate::fsx::Root::GitDir)?;
+            let mut planned = PlannedPack::build(
+                &mut read,
+                &staging,
+                hash,
+                &selected,
+                remaining,
+                Some(head),
+                &[head],
+                PlannerConfig::default(),
+            )?;
+            assert_eq!(planned.telemetry.streamed_raw_copies, 2);
+
+            let mut streamed_calls = 0usize;
+            let mut max_chunk_seen = 0usize;
+            let mut pack_count = 0usize;
+            planned.emit_split(
+                &mut read,
+                hash,
+                20 * 1024, // Tiny split threshold forcing rollover across the two 17 MiB blobs.
+                || {
+                    pack_count += 1;
+                    Ok(12u64)
+                },
+                |off, _, header, payload| {
+                    let start = *off;
+                    *off += (header.len() + payload.len()) as u64;
+                    Ok(start)
+                },
+                |off, _, header, payload_len, stream_payload| {
+                    streamed_calls += 1;
+                    struct ChunkProbe {
+                        total: u64,
+                        max_chunk: usize,
+                    }
+                    impl Write for ChunkProbe {
+                        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                            self.max_chunk = self.max_chunk.max(buf.len());
+                            self.total += buf.len() as u64;
+                            Ok(buf.len())
+                        }
+                        fn flush(&mut self) -> std::io::Result<()> {
+                            Ok(())
+                        }
+                    }
+                    let mut probe = ChunkProbe {
+                        total: 0,
+                        max_chunk: 0,
+                    };
+                    stream_payload(&mut probe)?;
+                    assert_eq!(probe.total, payload_len);
+                    max_chunk_seen = max_chunk_seen.max(probe.max_chunk);
+                    let start = *off;
+                    *off += header.len() as u64 + payload_len;
+                    Ok(start)
+                },
+                |_| Ok(()),
+            )?;
+            assert_eq!(
+                streamed_calls, 2,
+                "{hash:?}: both RawPack blobs MUST emit via write_stream callback"
+            );
+            assert!(
+                max_chunk_seen <= 64 * 1024,
+                "{hash:?}: emit_split raw stream exceeded 64 KiB chunk bound: {max_chunk_seen}"
+            );
+            assert!(
+                pack_count >= 2,
+                "{hash:?}: expected split across >= 2 packs"
+            );
+
+            // End-to-end production `Repository::repack` with `max_pack_size` must also stream
+            // and pass black-box C Git `fsck --strict`.
+            repo.repack(crate::maintenance::RepackOptions {
+                all: true,
+                delete: true,
+                no_reuse_delta: true,
+                max_pack_size: Some(1024 * 1024),
+                ..Default::default()
+            })?;
+            git_ok(dir.path(), &["fsck", "--strict"])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_pack_record_reuse_streams_incompressible_blob_and_rejects_corruption()
+    -> Result<(), Error> {
+        // Build a deterministic incompressible 16 MiB + 128 KiB blob so its compressed
+        // record length strictly exceeds the 16 MiB `emit_reused_stream` threshold!
+        let size = 16 * 1024 * 1024 + 128 * 1024;
+        let mut raw = vec![0u8; size];
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        for chunk in raw.as_chunks_mut::<8>().0 {
+            rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes());
+        }
+        let mut deflater = zlib_rs::Deflate::new(1, true, 15);
+        let mut zbytes = Vec::with_capacity(size + 8192);
+        let mut z_scratch = [0u8; 64 * 1024];
+        compress_with(&mut zbytes, b"", &raw, &mut deflater, &mut z_scratch)?;
+        assert!(
+            zbytes.len() > 16 * 1024 * 1024,
+            "incompressible blob compressed to {} <= 16 MiB",
+            zbytes.len()
+        );
+
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let dir = tempfile::tempdir()?;
+            let hash_name = match hash {
+                HashKind::Sha1 => "sha1",
+                HashKind::Sha256 => "sha256",
+            };
+            git_ok(
+                dir.path(),
+                &["init", "-q", "-b", "main", "--object-format", hash_name],
+            )?;
+
+            let blob_oid = crate::store::loose::object_id(hash, ObjectKind::Blob, &raw)?;
+            let mut writer = new_in_memory_pack_writer();
+            writer.emit_precompressed(blob_oid, ObjectKind::Blob, size, None, &zbytes)?;
+            let (pack_bytes, pack_hash, idx_bytes) = finish_in_memory_pack(writer, hash)?;
+            let pack_hex = String::from_utf8(pack_hash.to_hex()?)
+                .map_err(|_| crate::store::Error::Malformed("hex"))?;
+            let pack_dir = dir.path().join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+            let pack_path = pack_dir.join(format!("pack-{pack_hex}.pack"));
+            std::fs::write(&pack_path, &pack_bytes)?;
+            std::fs::write(pack_dir.join(format!("pack-{pack_hex}.idx")), &idx_bytes)?;
+
+            let repo = crate::Repository::discover(dir.path())?;
+            let common = repo.common_anchor()?;
+            let db = ObjectDatabase::open(&common, hash)?;
+            let mut read = ReadSession::new(&db);
+            let _ = read.pack_inventory_verified()?;
+            let selected = BTreeSet::from([blob_oid]);
+
+            // 1. Valid incompressible >16 MiB record MUST execute `emit_reused_stream` + `stream_raw_record`.
+            super::super::write::REUSED_STREAM_CALLS.set(0);
+            let mut reuse_writer = new_in_memory_pack_writer();
+            let reused = read.reuse_pack_records(&selected, &mut reuse_writer)?;
+            assert_eq!(reused, selected);
+            assert_eq!(
+                super::super::write::REUSED_STREAM_CALLS.get(),
+                1,
+                "{hash:?}: reuse_pack_records failed to execute emit_reused_stream!"
+            );
+            let (reused_pack, _, _) = finish_in_memory_pack(reuse_writer, hash)?;
+            let mut reused_tmp = tempfile::tempfile()?;
+            std::io::Write::write_all(&mut reused_tmp, &reused_pack)?;
+            std::io::Seek::seek(&mut reused_tmp, std::io::SeekFrom::Start(0))?;
+            let indexed = super::super::index_stream(reused_tmp, hash, || Ok(()))?;
+            let parsed = super::super::Index::parse(hash, indexed.index)?;
+            assert_eq!(parsed.object_count(), 1);
+            assert!(parsed.find(blob_oid)?.is_some());
+
+            // 2. 1-bit corruption in on-disk pack MUST be rejected by `stream_raw_record` CRC check.
+            let mut corrupt = pack_bytes;
+            let mid = corrupt.len() / 2;
+            corrupt[mid] ^= 0x01;
+            std::fs::write(&pack_path, &corrupt)?;
+            let db_bad = ObjectDatabase::open(&common, hash)?;
+            let mut read_bad = ReadSession::new(&db_bad);
+            let mut bad_writer = new_in_memory_pack_writer();
+            let bad_res =
+                read_bad.stage_selected(&selected, &mut bad_writer, || Ok::<(), Error>(()));
+            assert!(
+                bad_res.is_err(),
+                "{hash:?}: stream_raw_record failed to reject 1-bit corrupt incompressible blob!"
+            );
         }
         Ok(())
     }

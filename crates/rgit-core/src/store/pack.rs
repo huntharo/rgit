@@ -2097,9 +2097,6 @@ impl Pack {
             inflate_buffered(&mut reader, size, &mut decode.stream, &mut decode.scratch)?
         };
         let end = reader.pos;
-        if entry.crc.is_some() && end != entry.end.unwrap_or(self.end) {
-            return Err(Error::Malformed("trailing zlib data"));
-        }
         self.verify_record_crc(entry, end)?;
         if data.len() != size {
             return Err(Error::Malformed("pack entry size"));
@@ -2323,6 +2320,9 @@ impl Pack {
             .crc
             .ok_or(Error::Malformed("missing pack entry CRC"))?;
         let len = self.record_len(entry)?;
+        if len > BLOB_COMPRESSED_LIMIT as u64 {
+            return Err(Error::Limit("compressed pack entry size"));
+        }
         let end = entry
             .offset
             .checked_add(len)
@@ -4754,8 +4754,8 @@ mod oversized_and_streaming_tests {
                 "{hash:?}: C Git verify-pack unexpectedly accepted trailing-garbage last record"
             );
 
-            // rgit MUST agree across `pack_inventory_verified` (stream_direct_blob),
-            // `ReadSession::bounded` (Pack::read WindowReader), and `verify_raw_base_streaming`.
+            // rgit MUST agree across `pack_inventory_verified` (`Pack::stream_direct_blob`),
+            // indexed `Pack::read` (`ReadSession::bounded`), and `verify_raw_base_streaming`.
             let common = Anchor::open(&dir.path().join(".git"), crate::fsx::Root::GitDir)?;
             let db = ObjectDatabase::open(&common, hash)?;
             assert!(
@@ -4766,7 +4766,7 @@ mod oversized_and_streaming_tests {
                 ReadSession::bounded(&db, BLOB_OBJECT_LIMIT)
                     .read(blob_oid)
                     .is_err(),
-                "{hash:?}: Pack::read WindowReader path bypassed last-record trailing garbage!"
+                "{hash:?}: indexed Pack::read bypassed last-record trailing garbage!"
             );
             assert!(
                 ReadSession::new(&db)
@@ -4826,6 +4826,45 @@ mod oversized_and_streaming_tests {
             assert!(
                 inflated_in_bytes[2] * 10 <= inflated_in_bytes[0] * 45,
                 "{hash:?}: superlinear compressed input reads across n/2n/4n: {inflated_in_bytes:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stream_raw_record_enforces_blob_compressed_limit_before_reading()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Use a sparse temp file larger than `BLOB_COMPRESSED_LIMIT` (257 MiB) so
+        // zero disk blocks are allocated and verify `Pack::stream_raw_record` rejects
+        // an oversized record span upfront with `Error::Limit("compressed pack entry size")`.
+        let over_len = BLOB_COMPRESSED_LIMIT as u64 + 1;
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let hash_len = hash.byte_len() as u64;
+            let file_len = PACK_HEADER + over_len + hash_len;
+            let file = tempfile::tempfile()?;
+            file.set_len(file_len)?;
+            let mut pack = Pack::from_verified_file(
+                file,
+                file_len,
+                PACK_HEADER + over_len,
+                Oid::from_bytes(hash, &vec![0u8; hash.byte_len()]).map_err(Error::from)?,
+                hash,
+            );
+            let entry = Entry {
+                position: 0,
+                oid: None,
+                offset: PACK_HEADER,
+                end: Some(PACK_HEADER + over_len),
+                crc: Some(0),
+                stream_crc: None,
+            };
+            let mut sink = std::io::sink();
+            assert!(
+                matches!(
+                    pack.stream_raw_record(entry, &mut sink),
+                    Err(Error::Limit("compressed pack entry size"))
+                ),
+                "{hash:?}: stream_raw_record must reject > BLOB_COMPRESSED_LIMIT upfront"
             );
         }
         Ok(())

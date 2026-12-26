@@ -1443,7 +1443,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     return Err(Error::MissingObject(oid));
                 }
                 self.prefetch([oid])?;
-                if let Some(object) = loose::read(&self.db.borrow().objects, oid)? {
+                if let Some(object) =
+                    loose::read_bounded(&self.db.borrow().objects, oid, self.object_limit)?
+                {
                     return Ok(Arc::new(object));
                 }
                 self.read_packed_local_arc(oid)
@@ -1624,7 +1626,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                     return Err(Error::MissingObject(oid));
                 }
                 self.prefetch([oid])?;
-                if let Some(object) = loose::read(&self.db.borrow().objects, oid)? {
+                if let Some(object) =
+                    loose::read_bounded(&self.db.borrow().objects, oid, self.object_limit)?
+                {
                     return Ok(object);
                 }
                 self.read_packed_local(oid)
@@ -6754,6 +6758,53 @@ mod tests {
             assert_eq!(hot.pack_headers, 0);
             assert_eq!(perf.delta_applies, 0);
             assert_eq!(perf.pack_window_fills, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn promisor_loose_fallback_enforces_bounded_session_object_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let dir = tempfile::tempdir()?;
+            let hash_name = match hash {
+                HashKind::Sha1 => "sha1",
+                HashKind::Sha256 => "sha256",
+            };
+            let init = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(["init", "-q", "-b", "main", "--object-format", hash_name])
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", dir.path().join("no-global"))
+                .output()?;
+            assert!(init.status.success(), "{init:?}");
+
+            let repo = crate::Repository::discover(dir.path())?;
+            let blob_id = repo.write_blob(&vec![b'P'; 2048])?.oid();
+            let store_repo = crate::store::Repository::discover(dir.path())?;
+            let common = repo.common_anchor()?;
+            let mut db = ObjectDatabase::open(&common, hash)?;
+            db.promisor = Some(Box::new(store_repo));
+
+            // Both `read_packed` and `read_packed_arc` fall back to loose storage after
+            // promisor `prefetch` (which sees the loose object already present and does
+            // no network fetch). A bounded session cap of 1024 bytes MUST fail closed.
+            let mut bounded = ReadSession::bounded(&db, 1024);
+            let res_packed = bounded.read_packed(blob_id);
+            assert!(
+                matches!(res_packed, Err(Error::Limit(_))),
+                "{hash:?}: read_packed promisor loose fallback bypassed self.object_limit: {res_packed:?}"
+            );
+            let res_arc = bounded.read_packed_arc(blob_id);
+            assert!(
+                matches!(res_arc, Err(Error::Limit(_))),
+                "{hash:?}: read_packed_arc promisor loose fallback bypassed self.object_limit: {res_arc:?}"
+            );
+
+            // Unbounded session still succeeds through the exact same path.
+            let mut unbounded = ReadSession::new(&db);
+            assert_eq!(unbounded.read_packed(blob_id)?.data.len(), 2048);
+            assert_eq!(unbounded.read_packed_arc(blob_id)?.data.len(), 2048);
         }
         Ok(())
     }
