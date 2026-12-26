@@ -524,10 +524,12 @@ fn fetch_with_heads(
                         .is_some_and(|name| local.get(&name) == Some(&new))
                 });
             }
-            for spec in &specs {
-                if let Some(name) = spec.destination(&reference.name) {
-                    let name = if prefetch { prefetch_ref(&name) } else { name };
-                    targets.insert(name, true);
+            if !explicit || integrated {
+                for spec in &specs {
+                    if let Some(name) = spec.destination(&reference.name) {
+                        let name = if prefetch { prefetch_ref(&name) } else { name };
+                        targets.insert(name, true);
+                    }
                 }
             }
             // A configured merge source can lie outside a narrow fetch
@@ -751,11 +753,23 @@ fn fetch_with_heads(
         && filter.is_none()
         && depth == Depth::Keep
         && !promisor::configured(&repo.inner)
-        && shallow::read(repo, repo.inner.shared())?.is_empty()
     {
         // Local peers can select the exact difference in one pass. The
         // receiver still validates every omitted dependency before publishing.
-        haves.extend(prior_tips.iter().copied().take(128));
+        // For shallow local receivers, `receive()` checks that every persisted
+        // shallow boundary is present locally and unchanged before trusting
+        // these haves. Always include HEAD and explicitly updated ref tips
+        // first so large multi-thousand-ref repos never truncate the active
+        // branch out of haves.
+        if let Some(head) = repo.inner.head_id()? {
+            haves.insert(head);
+        }
+        for entry in updates.values() {
+            if let RefExpectation::MustEqual(id) = entry.expected {
+                haves.insert(id.oid());
+            }
+        }
+        haves.extend(prior_tips.iter().copied().take(4_096));
         if branch.is_some() {
             // Pulling a new tracking branch can still share the current
             // branch's history. Offer published local tips just as for a
@@ -765,20 +779,33 @@ fn fetch_with_heads(
                     .iter()
                     .filter(|(name, _)| name.starts_with(b"refs/heads/"))
                     .map(|(_, id)| id.oid())
-                    .take(128),
+                    .take(4_096),
             );
         }
     } else if !noop && !refs.is_empty() && matches!(peer, Peer::Network(..)) {
-        // Prefer the tips of changed branches. A new destination (or an
-        // explicit URL) can still share history with local branches.
-        let mut tips = updates
-            .values()
-            .filter_map(|e| match e.expected {
-                RefExpectation::MustEqual(id) if prior_tips.contains(&id.oid()) => Some(id.oid()),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>();
-        if tips.is_empty()
+        // Prefer HEAD and the tips of changed branches before arbitrary branch
+        // sets so repositories with >512 refs never drop the active branch.
+        let mut priority_tips: Vec<rgit_kernel::oid::Oid> = Vec::new();
+        let mut queued_seed = BTreeSet::new();
+        let mut push_priority = |id: rgit_kernel::oid::Oid| {
+            if queued_seed.insert(id) {
+                priority_tips.push(id);
+            }
+        };
+        if let Some(head) = repo.inner.head_id()? {
+            push_priority(head);
+        }
+        let mut has_updated_prior_tip = false;
+        for entry in updates.values() {
+            if let RefExpectation::MustEqual(id) = entry.expected
+                && prior_tips.contains(&id.oid())
+            {
+                has_updated_prior_tip = true;
+                push_priority(id.oid());
+            }
+        }
+        let mut tips = BTreeSet::new();
+        if !has_updated_prior_tip
             || updates
                 .values()
                 .any(|e| matches!(e.expected, RefExpectation::MustNotExist))
@@ -797,8 +824,21 @@ fn fetch_with_heads(
         // Walk first parents within a fixed work budget. Skipping
         // progressively spaces the offers along each branch, while
         // always including the previous tip. Respect local shallow cuts.
-        let mut pending: std::collections::VecDeque<_> =
-            tips.into_iter().take(512).map(|id| (id, 0usize)).collect();
+        let mut pending: std::collections::VecDeque<_> = std::collections::VecDeque::new();
+        for id in priority_tips {
+            if pending.len() >= 512 {
+                break;
+            }
+            pending.push_back((id, 0usize));
+        }
+        for id in tips {
+            if pending.len() >= 512 {
+                break;
+            }
+            if queued_seed.insert(id) {
+                pending.push_back((id, 0usize));
+            }
+        }
         let mut seen = BTreeSet::new();
         while let Some((id, distance)) = pending.pop_front() {
             if seen.len() >= 512 {
@@ -2508,6 +2548,12 @@ fn receive(
             }
         }
     }
+    if matches!(peer, Peer::Local(..))
+        && !previous.is_empty()
+        && (available.len() != previous.len() || plan.depth != Depth::Keep)
+    {
+        plan.haves.clear();
+    }
     if plan.depth == Depth::Complete && previous.is_empty() {
         return Err(Error::Protocol("cannot unshallow a complete repository"));
     }
@@ -2723,6 +2769,7 @@ fn receive(
             crate::fsx::sync_file(&file, crate::fsx::FsyncComponent::Pack)?;
             drop(file);
             write::failpoint("transport.fetch-before-validate")?;
+            let shallow_unchanged = available == previous && next == previous;
             let validation = Validation {
                 required: &plan.refs,
                 optional: &plan.optional_tags,
@@ -2734,9 +2781,9 @@ fn receive(
                 common_tips: (!plan.haves.is_empty()
                     && plan.log.is_some()
                     && plan.depth == Depth::Keep
-                    && available.is_empty()
-                    && next.is_empty()
+                    && shallow_unchanged
                     && plan.filter.is_none()
+                    && !promisor::configured(&repo.inner)
                     && matches!(peer, Peer::Network(..) | Peer::Local(..)))
                 .then_some(&plan.haves),
                 wants: &wants,
