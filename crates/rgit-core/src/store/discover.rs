@@ -23,6 +23,7 @@ pub struct Selection {
     pub start: PathBuf,
     pub git_dir: Option<PathBuf>,
     pub work_tree: Option<PathBuf>,
+    pub attr_source: Option<Vec<u8>>,
     pub ceilings: Vec<PathBuf>,
     pub across_filesystems: bool,
     pub query_layout: bool,
@@ -51,6 +52,10 @@ impl Selection {
 
     pub fn explicit_git_dir() -> Option<PathBuf> {
         SELECTION.with_borrow(|s| s.as_ref()?.git_dir.clone())
+    }
+
+    pub fn explicit_attr_source() -> Option<Vec<u8>> {
+        SELECTION.with_borrow(|s| s.as_ref()?.attr_source.clone())
     }
 }
 

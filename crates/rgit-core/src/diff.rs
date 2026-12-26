@@ -730,7 +730,7 @@ impl Repository {
                     Ok((Vec::new(), Some((objects, root))))
                 })?;
             let (entries, baseline) = baseline?;
-            if style == HistoryDiff::Patch {
+            if payload || inspect_lines {
                 indexed_attributes.extend(
                     (0..view.len())
                         .filter(|&pos| {
@@ -1099,8 +1099,14 @@ impl Repository {
             } else {
                 None
             };
-        let mut headings = if style == HistoryDiff::Patch {
-            Headings::new(self, request.content.textconv_drivers, indexed_attributes)
+        let mut headings = if payload || inspect_lines {
+            Headings::new(
+                self,
+                request.content.textconv_drivers,
+                request.content.config_settings,
+                indexed_attributes,
+                style == HistoryDiff::Patch,
+            )
         } else {
             Headings::default()
         };
@@ -1267,7 +1273,13 @@ impl Repository {
                 } else {
                     diff_blob_pair(&mut objects, old_entry.copied(), new_entry.copied())?
                 };
-                let binary = binary_overrides.get(path).copied().unwrap_or_else(|| {
+                let path_attrs = headings.for_path(path)?;
+                let binary = if path_attrs.from_tree {
+                    path_attrs.binary
+                } else {
+                    binary_overrides.get(path).copied().or(path_attrs.binary)
+                }
+                .unwrap_or_else(|| {
                     request.content.is_binary(
                         old.as_ref().map_or(b"".as_slice(), |version| &version.data),
                         new.as_ref().map_or(b"".as_slice(), |version| &version.data),
@@ -1311,7 +1323,7 @@ impl Repository {
                     change.code,
                     request,
                     Some(PairAttributes {
-                        heading: headings.for_path(path)?,
+                        heading: path_attrs.heading,
                         binary,
                     }),
                     abbreviations.as_mut(),
