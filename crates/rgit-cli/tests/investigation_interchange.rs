@@ -773,8 +773,9 @@ fn blame_follows_edited_renames_and_diff_treats_metacharacters_literally() -> Re
     );
     std::os::unix::fs::symlink("destination", root.join("symlink"))?;
     commit(root, "add symlink")?;
-    let invalid = invoke(root, &["blame", "HEAD", "symlink"], 128)?;
-    assert!(invalid.stdout.is_empty());
+    compare(root, &["blame", "HEAD", "symlink"])?;
+    compare(root, &["blame", "--porcelain", "HEAD", "symlink"])?;
+    compare(root, &["blame", "--porcelain", "symlink"])?;
     Ok(())
 }
 

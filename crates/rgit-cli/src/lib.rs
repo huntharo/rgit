@@ -1709,6 +1709,7 @@ fn dispatch_args(
                                         | "ls-tree"
                                         | "update-index"
                                         | "cat-file"
+                                        | "grep"
                                         | "mktag"
                                         | "show-ref"
                                         | "refs"

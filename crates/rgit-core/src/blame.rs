@@ -99,6 +99,19 @@ const BATCH_WORKERS: usize = 4;
 #[cfg(unix)]
 const MAX_BATCH: usize = 16 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum FileKind {
+    Regular,
+    Symlink,
+}
+
+#[derive(Clone, Copy)]
+enum ParentEntry {
+    SameKind(ObjectId),
+    TypeChange,
+    Absent,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Source {
     commit: ObjectId,
@@ -297,7 +310,7 @@ impl LineKeys {
 }
 
 /// One version of the file and the claims to explain there.
-type Step = (Source, Arc<File>, Vec<Claim>);
+type Step = (Source, FileKind, Arc<File>, Vec<Claim>);
 
 /// Files whose claims have not reached their origin, newest commit first.
 /// Several children can pass lines to one version of a file. Taking
@@ -315,7 +328,14 @@ struct Pending {
 type Rank = (u64, i64);
 
 impl Pending {
-    fn push(&mut self, rank: Rank, source: Source, file: Arc<File>, mut claims: Vec<Claim>) {
+    fn push(
+        &mut self,
+        rank: Rank,
+        source: Source,
+        kind: FileKind,
+        file: Arc<File>,
+        mut claims: Vec<Claim>,
+    ) {
         let mut last = None;
         for claim in &mut claims {
             claim.first = last.is_none_or(|last| !claim.follows(last));
@@ -325,14 +345,14 @@ impl Pending {
             return;
         }
         if let Some(&at) = self.index.get(&source)
-            && let Some((_, _, waiting)) = &mut self.entries[at]
+            && let Some((_, _, _, waiting)) = &mut self.entries[at]
         {
             waiting.extend(claims);
             return;
         }
         let at = self.entries.len();
         self.index.insert(source.clone(), at);
-        self.entries.push(Some((source, file, claims)));
+        self.entries.push(Some((source, kind, file, claims)));
         self.order.push((rank, at));
     }
 
@@ -998,11 +1018,33 @@ impl Repository {
         let working = if let Some(contents) = &options.contents {
             let id =
                 crate::write::hash_object(self.object_hash(), ObjectKind::Blob, &contents.data)?;
-            Some(Arc::new(walk.lines.file(
-                id,
-                contents.data.clone(),
-                None,
-            )?))
+            // Like C Git, `--contents` inherits the index entry's mode class
+            // when the path is in the index, and defaults to a regular file
+            // otherwise (including bare repositories).
+            let kind = if self.work_dir().is_some() {
+                let index = self.read_index_view(&self.git_dir_anchor()?)?;
+                let start = index.lower_bound(path);
+                let indexed_symlink = (start..start + 4)
+                    .filter_map(|pos| index.get(pos))
+                    .take_while(|row| row.path == path)
+                    .min_by_key(|row| match row.stage {
+                        0 | 2 => 0,
+                        3 => 1,
+                        _ => 2,
+                    })
+                    .is_some_and(|row| row.mode == 0o120000);
+                if indexed_symlink {
+                    FileKind::Symlink
+                } else {
+                    FileKind::Regular
+                }
+            } else {
+                FileKind::Regular
+            };
+            Some((
+                Arc::new(walk.lines.file(id, contents.data.clone(), None)?),
+                Some(kind),
+            ))
         } else if use_worktree && self.work_dir().is_some() {
             let index = self.read_index_view(&self.git_dir_anchor()?)?;
             let start = index.lower_bound(path);
@@ -1032,36 +1074,78 @@ impl Repository {
                     }
                 }
             }
-            // Only `.gitattributes` along ancestor directories can affect `path`.
-            let mut attr_entries = Vec::new();
-            let mut push_attr = |attr_path: &[u8]| {
-                if let Some(row) = index.stage_zero(attr_path)
-                    && !row.intent_to_add
-                    && row.mode & 0o170000 == 0o100000
-                {
-                    attr_entries.push(row.to_index_entry());
+            let anchor = self.worktree_anchor()?;
+            let disk_meta = anchor
+                .lstat(&entry.path)?
+                .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
+            let (file, kind) = match disk_meta.kind {
+                crate::fsx::Kind::Symlink => {
+                    // Never follow the symlink target on disk; blame the raw
+                    // link target bytes through the handle-anchored worktree.
+                    crate::write::failpoint("inspect.before-leaf-open")?;
+                    let data = anchor.read_link(&entry.path)?;
+                    if anchor.lstat(&entry.path)? != Some(disk_meta) {
+                        return Err(Error::UnsupportedCapability(
+                            "tracked path changed while opening",
+                        ));
+                    }
+                    let id =
+                        crate::write::hash_object(self.object_hash(), ObjectKind::Blob, &data)?;
+                    (
+                        Arc::new(walk.lines.file(id, data, None)?),
+                        FileKind::Symlink,
+                    )
+                }
+                crate::fsx::Kind::Dir => return Err(Error::InvalidPath(path.to_vec())),
+                crate::fsx::Kind::Other => {
+                    return Err(Error::UnsupportedCapability(
+                        "special tracked worktree file",
+                    ));
+                }
+                crate::fsx::Kind::File { .. } => {
+                    // Only `.gitattributes` along ancestor directories can affect `path`.
+                    let mut attr_entries = Vec::new();
+                    let mut push_attr = |attr_path: &[u8]| {
+                        if let Some(row) = index.stage_zero(attr_path)
+                            && !row.intent_to_add
+                            && row.mode & 0o170000 == 0o100000
+                        {
+                            attr_entries.push(row.to_index_entry());
+                        }
+                    };
+                    push_attr(b".gitattributes");
+                    for (offset, &byte) in path.iter().enumerate() {
+                        if byte == b'/' {
+                            let mut attr_path =
+                                Vec::with_capacity(offset + b"/.gitattributes".len());
+                            attr_path.extend_from_slice(&path[..offset]);
+                            attr_path.extend_from_slice(b"/.gitattributes");
+                            push_attr(&attr_path);
+                        }
+                    }
+                    let mut reader = WorktreeRead::new_lazy(self, &anchor, common, attr_entries)?;
+                    reader.ensure_metadata(&entry.path)?;
+                    // With `core.symlinks = false`, an indexed symlink is stored
+                    // as a regular file on disk; read its raw bytes without
+                    // text filters and classify the disk entry as regular.
+                    let version = if entry.mode == 0o120000 && !self.inner.settings().symlinks {
+                        reader.version(&entry)?
+                    } else {
+                        reader.blame_version(&entry)?
+                    }
+                    .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
+                    (
+                        Arc::new(walk.lines.file(version.id, version.data, None)?),
+                        FileKind::Regular,
+                    )
                 }
             };
-            push_attr(b".gitattributes");
-            for (offset, &byte) in path.iter().enumerate() {
-                if byte == b'/' {
-                    let mut attr_path = Vec::with_capacity(offset + b"/.gitattributes".len());
-                    attr_path.extend_from_slice(&path[..offset]);
-                    attr_path.extend_from_slice(b"/.gitattributes");
-                    push_attr(&attr_path);
-                }
-            }
-            let anchor = self.worktree_anchor()?;
-            let mut reader = WorktreeRead::new_lazy(self, &anchor, common, attr_entries)?;
-            reader.ensure_metadata(&entry.path)?;
-            let version = reader
-                .blame_version(&entry)?
-                .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
-            Some(Arc::new(walk.lines.file(version.id, version.data, None)?))
+            Some((file, Some(kind)))
         } else {
             None
         };
         let mut sources = Vec::new();
+        let mut found_in_parents = false;
         for commit in parents {
             let mut parent = read_commit(&mut objects, commit, shallow)?;
             if let Some(graph) = commit_graph
@@ -1086,13 +1170,26 @@ impl Repository {
             if let Some(entry) =
                 find_tree_entry_cached(&mut objects, &mut tree_components, parent.tree, path, hash)?
             {
-                let file_id = regular_file(entry)?;
-                let file = if let Some(working_file) = &working
+                let Some((kind, file_id)) = blameable_entry(entry) else {
+                    if working.is_none() {
+                        return Err(Error::UnsupportedCapability(
+                            "blame requires a regular file or symlink",
+                        ));
+                    }
+                    continue;
+                };
+                found_in_parents = true;
+                if let Some((_, Some(working_kind))) = &working
+                    && kind != *working_kind
+                {
+                    continue;
+                }
+                let file = if let Some((working_file, _)) = &working
                     && working_file.id == file_id
                 {
                     Arc::clone(working_file)
                 } else {
-                    let near = working.as_deref();
+                    let near = working.as_ref().map(|(file, _)| file.as_ref());
                     read_file(
                         &mut objects,
                         &mut cached_files,
@@ -1106,6 +1203,7 @@ impl Repository {
                         commit,
                         path: path.to_vec(),
                     },
+                    kind,
                     file,
                 ));
                 if let Some(pos) = parent.graph_pos {
@@ -1118,11 +1216,12 @@ impl Repository {
                 revisions.insert(commit, parent);
             }
         }
-        if sources.is_empty() && options.contents.is_some() {
+        if !found_in_parents && options.contents.is_some() {
             return Err(Error::InvalidPath(path.to_vec()));
         }
         let tip_file = working
-            .or_else(|| sources.first().map(|(_, file)| Arc::clone(file)))
+            .map(|(file, _)| file)
+            .or_else(|| sources.first().map(|(_, _, file)| Arc::clone(file)))
             .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
         let slice = if let Some(range) = options.range.clone() {
             let (first, last) = range.into_inner();
@@ -1154,20 +1253,20 @@ impl Repository {
         };
         let previous = sources
             .first()
-            .map(|(source, _)| (source.commit, source.path.clone()));
-        for (source, file) in &sources {
+            .map(|(source, _, _)| (source.commit, source.path.clone()));
+        for (source, kind, file) in &sources {
             let passed = if tip_file.id == file.id {
                 std::mem::take(&mut claims)
             } else {
                 walk.pass(file, &tip_file, &mut claims)
             };
             let rank = rank_of(&revisions[&source.commit]);
-            pending.push(rank, source.clone(), Arc::clone(file), passed);
+            pending.push(rank, source.clone(), *kind, Arc::clone(file), passed);
         }
-        for (source, file) in sources {
+        for (source, kind, file) in sources {
             let passed = walk.moves(&file, &tip_file, &mut claims)?;
             let rank = rank_of(&revisions[&source.commit]);
-            pending.push(rank, source, file, passed);
+            pending.push(rank, source, kind, file, passed);
         }
         if !claims.is_empty() {
             let origin = blame.origins.len();
@@ -1190,7 +1289,7 @@ impl Repository {
         }
         let mut origins = HashMap::new();
         let mut steps = 0usize;
-        while let Some((source, file, mut claims)) = pending.pop() {
+        while let Some((source, kind, file, mut claims)) = pending.pop() {
             if damaged.load(Relaxed) {
                 return Err(store_corrupt("commit-graph changed during blame"));
             }
@@ -1258,7 +1357,7 @@ impl Repository {
                             &source.path,
                             hash,
                         )?;
-                        if found.map(regular_file).transpose()? != Some(file.id) {
+                        if found.and_then(blameable_entry) != Some((kind, file.id)) {
                             break;
                         }
                     }
@@ -1296,7 +1395,7 @@ impl Repository {
                         path: source.path,
                     };
                     let rank = (graph.level(cur_pos), graph.time(cur_pos));
-                    pending.push(rank, source, file, claims);
+                    pending.push(rank, source, kind, file, claims);
                     continue;
                 }
             }
@@ -1336,38 +1435,46 @@ impl Repository {
                 if link_count > limits.max_parent_links {
                     return Err(store_corrupt("Blame parent link limit exceeded"));
                 }
-                let id = if parent_tree == tree {
-                    Some(file.id)
+                let entry = if parent_tree == tree {
+                    ParentEntry::SameKind(file.id)
                 } else {
                     // The component cache already memoizes this exact lookup,
                     // including misses, for each root and subtree.
-                    find_tree_entry_cached(
+                    match find_tree_entry_cached(
                         &mut objects,
                         &mut tree_components,
                         parent_tree,
                         &source.path,
                         hash,
-                    )?
-                    .map(regular_file)
-                    .transpose()?
+                    )? {
+                        None | Some((TreeMode::Tree, _)) => ParentEntry::Absent,
+                        Some((mode, id)) if file_kind(mode) == Some(kind) => {
+                            ParentEntry::SameKind(id)
+                        }
+                        Some(_) => ParentEntry::TypeChange,
+                    }
                 };
-                if id == Some(file.id) {
+                if let ParentEntry::SameKind(id) = entry
+                    && id == file.id
+                {
                     whole = Some((rank, *parent, source.path.clone()));
                     break;
                 }
-                found.push((rank, id));
+                found.push((rank, entry));
             }
-            let mut candidates = Vec::new();
+            let mut candidates: Vec<(Rank, Source, ObjectId)> = Vec::new();
             if whole.is_none() {
-                for (&(parent, parent_tree), (rank, id)) in parent_trees.iter().zip(found) {
-                    let candidate = match id {
-                        Some(id) => Some((source.path.clone(), id)),
-                        None => {
+                for (&(parent, parent_tree), (rank, entry)) in parent_trees.iter().zip(found) {
+                    let candidate = match entry {
+                        ParentEntry::SameKind(id) => Some((source.path.clone(), id)),
+                        ParentEntry::TypeChange => None,
+                        ParentEntry::Absent => {
                             let renames = rename_candidates(
                                 &mut objects,
                                 tree,
                                 parent_tree,
                                 hash,
+                                kind,
                                 file.id,
                                 rename_limit,
                             )?;
@@ -1381,6 +1488,11 @@ impl Repository {
                         whole = Some((rank, parent, path));
                         break;
                     }
+                    if candidates.iter().any(|(_, existing, existing_id)| {
+                        existing.path == path && *existing_id == id
+                    }) {
+                        continue;
+                    }
                     let source = Source {
                         commit: parent,
                         path,
@@ -1389,7 +1501,7 @@ impl Repository {
                 }
             }
             if let Some((rank, commit, path)) = whole {
-                pending.push(rank, Source { commit, path }, file, claims);
+                pending.push(rank, Source { commit, path }, kind, file, claims);
                 continue;
             }
             let mut loaded = Vec::new();
@@ -1406,33 +1518,29 @@ impl Repository {
                 )?;
                 let passed = walk.pass(&previous, &file, &mut claims);
                 loaded.push(Arc::clone(&previous));
-                pending.push(*rank, parent.clone(), previous, passed);
+                pending.push(*rank, parent.clone(), kind, previous, passed);
             }
             for ((rank, parent, _), previous) in candidates.iter().zip(&loaded) {
                 let passed = walk.moves(previous, &file, &mut claims)?;
-                pending.push(*rank, parent.clone(), Arc::clone(previous), passed);
+                pending.push(*rank, parent.clone(), kind, Arc::clone(previous), passed);
             }
             if let Some((level, threshold)) = options.copies
                 && !claims.is_empty()
             {
-                let created = candidates
-                    .iter()
-                    .all(|(_, candidate, _)| candidate.path != source.path);
                 for (parent, parent_tree) in &parent_trees {
                     if claims.is_empty() {
                         break;
                     }
-                    let sources = copy_sources(
-                        &mut objects,
-                        tree,
-                        *parent_tree,
-                        &source.path,
-                        level >= 3 || (level >= 2 && created),
-                        hash,
-                    )?;
+                    let created_in_parent = !candidates.iter().any(|(_, candidate, _)| {
+                        candidate.commit == *parent && candidate.path == source.path
+                    });
+                    let exclude = (!created_in_parent).then_some(source.path.as_slice());
+                    let every_file = level >= 3 || (level >= 2 && created_in_parent);
+                    let sources =
+                        copy_sources(&mut objects, tree, *parent_tree, exclude, every_file, hash)?;
                     let rank = rank_of(&revisions[parent]);
                     let load = &mut |lines: &mut LineKeys, at: usize| {
-                        read_file(&mut objects, &mut cached_files, lines, sources[at].1, None)
+                        read_file(&mut objects, &mut cached_files, lines, sources[at].2, None)
                     };
                     let all = (0..sources.len()).collect();
                     let copied = walk.blocks(all, load, &file, &mut claims, threshold)?;
@@ -1441,7 +1549,7 @@ impl Repository {
                             commit: *parent,
                             path: sources[at].0.clone(),
                         };
-                        pending.push(rank, source, previous, passed);
+                        pending.push(rank, source, sources[at].1, previous, passed);
                     }
                 }
             }
@@ -1450,7 +1558,7 @@ impl Repository {
                     (candidates.first(), loaded.first())
                 {
                     let passed = walk.guess(previous, &file, &mut claims)?;
-                    pending.push(*rank, parent.clone(), Arc::clone(previous), passed);
+                    pending.push(*rank, parent.clone(), kind, Arc::clone(previous), passed);
                 }
                 for claim in &claims {
                     walk.mark(claim.destination as usize, UNBLAMABLE);
@@ -1688,22 +1796,30 @@ fn cmp_tree_key(a: &[u8], a_is_dir: bool, b: &[u8], b_is_dir: bool) -> std::cmp:
     }
 }
 
-/// Regular files of `parent` that `-C` may copy from, in path order.
-/// Reuses the caller's object reader and skips identical subtrees when
-/// `every_file` is false.
+/// Blameable files (regular files and symlinks) of `parent` that `-C` may
+/// copy from, in path order. Reuses the caller's object reader and skips
+/// identical subtrees when `every_file` is false.
 fn copy_sources(
     objects: &mut InspectionObjects,
     child: ObjectId,
     parent: ObjectId,
-    path: &[u8],
+    exclude: Option<&[u8]>,
     every_file: bool,
     hash: crate::store::HashKind,
-) -> Result<Vec<(Vec<u8>, ObjectId)>, Error> {
+) -> Result<Vec<(Vec<u8>, FileKind, ObjectId)>, Error> {
     let mut sources = Vec::new();
     if every_file {
-        collect_tree_files(objects, parent, Vec::new(), path, hash, &mut sources)?;
+        collect_tree_files(objects, parent, Vec::new(), exclude, hash, &mut sources)?;
     } else {
-        collect_changed_parent_files(objects, child, parent, Vec::new(), path, hash, &mut sources)?;
+        collect_changed_parent_files(
+            objects,
+            child,
+            parent,
+            Vec::new(),
+            exclude,
+            hash,
+            &mut sources,
+        )?;
     }
     sources.sort();
     Ok(sources)
@@ -1724,9 +1840,9 @@ fn collect_tree_files(
     objects: &mut InspectionObjects,
     tree: ObjectId,
     prefix: Vec<u8>,
-    exclude: &[u8],
+    exclude: Option<&[u8]>,
     hash: crate::store::HashKind,
-    out: &mut Vec<(Vec<u8>, ObjectId)>,
+    out: &mut Vec<(Vec<u8>, FileKind, ObjectId)>,
 ) -> Result<(), Error> {
     let mut pending = vec![(prefix, tree)];
     while let Some((dir, id)) = pending.pop() {
@@ -1738,10 +1854,10 @@ fn collect_tree_files(
             if entry.mode == TreeMode::Tree {
                 full.push(b'/');
                 pending.push((full, entry.oid.into()));
-            } else if matches!(entry.mode, TreeMode::File | TreeMode::Executable)
-                && full.as_slice() != exclude
+            } else if let Some(entry_kind) = file_kind(entry.mode)
+                && exclude != Some(full.as_slice())
             {
-                out.push((full, entry.oid.into()));
+                out.push((full, entry_kind, entry.oid.into()));
                 if out.len() > MAX_COPY_SOURCES {
                     return Err(Error::UnsupportedHistory("blame copy source limit"));
                 }
@@ -1756,9 +1872,9 @@ fn collect_changed_parent_files(
     child: ObjectId,
     parent: ObjectId,
     prefix: Vec<u8>,
-    exclude: &[u8],
+    exclude: Option<&[u8]>,
     hash: crate::store::HashKind,
-    out: &mut Vec<(Vec<u8>, ObjectId)>,
+    out: &mut Vec<(Vec<u8>, FileKind, ObjectId)>,
 ) -> Result<(), Error> {
     if child == parent {
         return Ok(());
@@ -1794,12 +1910,12 @@ fn collect_changed_parent_files(
                 };
                 full.push(b'/');
                 pending.push((full, matching_child, parent_id));
-            } else if matches!(entry.mode, TreeMode::File | TreeMode::Executable)
-                && full.as_slice() != exclude
+            } else if let Some(entry_kind) = file_kind(entry.mode)
+                && exclude != Some(full.as_slice())
             {
                 // A change of mode alone also offers the file.
                 if child_map.get(entry.name) != Some(&(entry.mode, parent_id)) {
-                    out.push((full, parent_id));
+                    out.push((full, entry_kind, parent_id));
                     if out.len() > MAX_COPY_SOURCES {
                         return Err(Error::UnsupportedHistory("blame copy source limit"));
                     }
@@ -1896,22 +2012,28 @@ fn read_commit(
     })
 }
 
-fn regular_file((mode, id): (TreeMode, ObjectId)) -> Result<ObjectId, Error> {
-    if !matches!(mode, TreeMode::File | TreeMode::Executable) {
-        return Err(Error::UnsupportedCapability(
-            "blame requires a regular file",
-        ));
+fn file_kind(mode: TreeMode) -> Option<FileKind> {
+    match mode {
+        TreeMode::File | TreeMode::Executable => Some(FileKind::Regular),
+        TreeMode::Symlink => Some(FileKind::Symlink),
+        TreeMode::Tree | TreeMode::Gitlink => None,
     }
-    Ok(id)
 }
 
-/// Regular files present in `parent` and absent from `child`, skipping
-/// unchanged subtrees in O(1) and reusing the caller's object reader.
+fn blameable_entry((mode, id): (TreeMode, ObjectId)) -> Option<(FileKind, ObjectId)> {
+    file_kind(mode).map(|kind| (kind, id))
+}
+
+/// Same-kind entries present in `parent` and absent from `child` (or replaced
+/// by a directory), skipping unchanged subtrees in O(1) and reusing the
+/// caller's object reader. Symlinks participate only in exact renames, matching
+/// Git's diff rename detector.
 fn rename_candidates(
     objects: &mut InspectionObjects,
     child: ObjectId,
     parent: ObjectId,
     hash: crate::store::HashKind,
+    kind: FileKind,
     target: ObjectId,
     limit: usize,
 ) -> Result<Vec<crate::IndexEntry>, Error> {
@@ -1953,7 +2075,7 @@ fn rename_candidates(
                 };
                 full.push(b'/');
                 pending.push((full, matching_child, parent_id));
-            } else if matches!(entry.mode, TreeMode::File | TreeMode::Executable)
+            } else if file_kind(entry.mode) == Some(kind)
                 && child_map
                     .get(entry.name)
                     .is_none_or(|&(mode, _)| mode == TreeMode::Tree)
@@ -1963,7 +2085,7 @@ fn rename_candidates(
                     if exact.as_ref().is_none_or(|old| candidate.path < old.path) {
                         exact = Some(candidate);
                     }
-                } else if !oversized && exact.is_none() {
+                } else if kind == FileKind::Regular && !oversized && exact.is_none() {
                     if candidates.len() == limit {
                         oversized = true;
                         candidates.clear();
