@@ -14,7 +14,7 @@ use std::{
 use super::{
     Error, HashKind, ObjectKind, Oid,
     loose::{checksum, inflate_buffered, inflate_stream},
-    odb::OBJECT_LIMIT,
+    odb::{BLOB_OBJECT_LIMIT, OBJECT_LIMIT, limit_for_kind, object_limit_for_kind},
 };
 use crate::fsx::Anchor;
 use rgit_kernel::pack as codec;
@@ -28,6 +28,19 @@ pub(crate) const MAX_PACK_OBJECTS: usize = 16_777_216;
 pub(super) const MAX_ROW_SIDECAR: usize = 12 + MAX_PACK_OBJECTS * 4 + 2 * 32;
 const FANOUT_SIZE: usize = 256 * 4;
 const COMPRESSED_LIMIT: usize = OBJECT_LIMIT + 1024 * 1024;
+const BLOB_COMPRESSED_LIMIT: usize = BLOB_OBJECT_LIMIT + 1024 * 1024;
+/// Fixed bounded chunk size (64 KiB) for O(1)-memory streaming verification & raw copy.
+pub(super) const STREAM_VERIFY_CHUNK: usize = 64 * 1024;
+
+#[inline]
+pub(super) const fn compressed_limit_for_kind(kind: Kind) -> usize {
+    match kind {
+        Kind::Object(ObjectKind::Blob) => BLOB_COMPRESSED_LIMIT,
+        Kind::Object(ObjectKind::Commit | ObjectKind::Tree | ObjectKind::Tag)
+        | Kind::Offset(_)
+        | Kind::Reference(_) => COMPRESSED_LIMIT,
+    }
+}
 /// Fixed aligned window size for large packs (1 MiB).
 const PACK_WINDOW_SIZE: usize = 1024 * 1024;
 /// Maximum resident windows per open pack (16 MiB bounded LRU cap).
@@ -1470,7 +1483,7 @@ impl Default for DecodeBuffers {
         Self {
             stream: Inflate::new(true, 15),
             compressed: Vec::new(),
-            scratch: vec![0; 32 * 1024],
+            scratch: vec![0; STREAM_VERIFY_CHUNK],
         }
     }
 }
@@ -1587,6 +1600,94 @@ pub(crate) struct CompressedRecord<'a> {
     data_offset: usize,
 }
 
+/// Stream-verify a non-delta pack object's zlib payload using a bounded
+/// `<= STREAM_VERIFY_CHUNK` (64 KiB) scratch buffer — never allocating the
+/// full uncompressed payload in RAM.
+///
+/// Enforces kind-aware size caps (`BLOB_OBJECT_LIMIT` for `Blob`, `OBJECT_LIMIT`
+/// for `Commit`/`Tree`/`Tag`), complete zlib integrity, exact uncompressed length,
+/// zero trailing garbage bytes, and cryptographic SHA-1 (`sha1dc`) / SHA-256 OID
+/// match. Calls `on_compressed` with every consumed compressed byte slice.
+pub(super) fn verify_object_id_streaming(
+    input: &mut impl BufRead,
+    oid: Oid,
+    kind: ObjectKind,
+    expected_size: usize,
+    stream: &mut Inflate,
+    scratch: &mut [u8],
+    mut on_compressed: impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<usize, Error> {
+    if expected_size > object_limit_for_kind(kind) {
+        return Err(Error::Limit("object size"));
+    }
+    let chunk_cap = scratch.len().clamp(1, STREAM_VERIFY_CHUNK);
+    let chunk_buf = &mut scratch[..chunk_cap];
+    #[cfg(test)]
+    {
+        VERIFY_STREAM_CALLS.set(VERIFY_STREAM_CALLS.get() + 1);
+        VERIFY_STREAM_MAX_SCRATCH.set(VERIFY_STREAM_MAX_SCRATCH.get().max(chunk_buf.len()));
+    }
+    let mut hash = super::loose::Checksum::new(oid.kind());
+    hash.update(
+        &rgit_kernel::oid::ObjectHeader {
+            kind,
+            size: expected_size,
+        }
+        .encode()?,
+    );
+    stream.reset(true);
+    let mut total = 0usize;
+    let mut compressed_total = 0usize;
+    loop {
+        let available = (expected_size - total + 1).min(chunk_buf.len());
+        let before = stream.total_in();
+        let compressed = input.fill_buf()?;
+        let status = stream.decompress(
+            compressed,
+            &mut chunk_buf[..available],
+            InflateFlush::NoFlush,
+        );
+        let read = (stream.total_in() - before) as usize;
+        if read > 0 {
+            on_compressed(&compressed[..read])?;
+            compressed_total = compressed_total.saturating_add(read);
+            #[cfg(test)]
+            super::loose::INFLATE_BYTES.set(super::loose::INFLATE_BYTES.get() + read);
+            input.consume(read);
+        }
+        let status = status.map_err(Error::Inflate)?;
+        let written = stream.total_out() as usize - total;
+        if written > expected_size - total {
+            return Err(Error::Limit("inflated object size"));
+        }
+        if written > 0 {
+            hash.update(&chunk_buf[..written]);
+            total += written;
+            #[cfg(test)]
+            VERIFY_STREAM_BYTES.set(VERIFY_STREAM_BYTES.get().saturating_add(written));
+        }
+        if status == Status::StreamEnd {
+            break;
+        }
+        if read == 0 && written == 0 {
+            return Err(Error::Malformed("truncated zlib stream"));
+        }
+    }
+    if !input.fill_buf()?.is_empty() {
+        return Err(Error::Malformed("trailing zlib data"));
+    }
+    if total != expected_size {
+        return Err(Error::Malformed("pack entry size"));
+    }
+    if hash.finish()? != oid {
+        return Err(Error::HashMismatch(oid));
+    }
+    if kind == ObjectKind::Blob {
+        super::count_work(|w| w.streamed_blob_bytes = w.streamed_blob_bytes.saturating_add(total));
+    }
+    Ok(compressed_total)
+}
+
 impl CompressedRecord<'_> {
     pub(super) fn inflate(&self, decode: &mut DecodeBuffers) -> Result<(Kind, Vec<u8>), Error> {
         Ok((self.kind, decode.inflate_bytes(self.data(), self.size)?))
@@ -1603,36 +1704,16 @@ impl CompressedRecord<'_> {
         let Kind::Object(kind) = self.kind else {
             return Err(Error::Malformed("non-base raw record"));
         };
-        let mut hash = super::loose::Checksum::new(oid.kind());
-        hash.update(
-            &rgit_kernel::oid::ObjectHeader {
-                kind,
-                size: self.size,
-            }
-            .encode()?,
-        );
         let mut input = self.data();
-        decode.stream.reset(true);
-        let actual = super::loose::inflate_chunks(
+        verify_object_id_streaming(
             &mut input,
+            oid,
+            kind,
             self.size,
             &mut decode.stream,
             &mut decode.scratch,
-            |_| {},
-            |chunk| {
-                hash.update(chunk);
-                Ok(())
-            },
+            |_| Ok(()),
         )?;
-        if !input.is_empty() {
-            return Err(Error::Malformed("trailing zlib data"));
-        }
-        if actual != self.size {
-            return Err(Error::Malformed("pack entry size"));
-        }
-        if hash.finish()? != oid {
-            return Err(Error::HashMismatch(oid));
-        }
         Ok(())
     }
 
@@ -1937,30 +2018,25 @@ impl Pack {
         &mut self,
         entry: Entry,
         decode: &mut DecodeBuffers,
-        limit: usize,
+        limit: Option<usize>,
     ) -> Result<(Kind, Vec<u8>), Error> {
         #[cfg(test)]
         RECORD_READS.set(RECORD_READS.get() + 1);
         super::bump_pack_record_reads();
         if let Some(crc) = entry.crc {
-            if limit < OBJECT_LIMIT {
-                // Check a bounded reader's base-object limit before loading
-                // the record into the CRC buffer.
-                let remaining = self.windows.file_len.saturating_sub(entry.offset);
-                let mut reader = WindowReader {
-                    file: &mut self.file,
-                    windows: &mut self.windows,
-                    pos: entry.offset,
-                    remaining,
-                };
-                let (kind, size) = read_header(&mut reader, entry.offset, self.hash)?;
-                if matches!(kind, Kind::Object(_)) && size > limit {
+            let len = self.record_len(entry)?;
+            if limit.is_some() || len > COMPRESSED_LIMIT as u64 {
+                // Check a bounded reader's limit and kind-aware compressed cap
+                // before loading the record into the CRC buffer.
+                let (kind, size) = self.record_header(entry)?;
+                if len > compressed_limit_for_kind(kind) as u64 {
+                    return Err(Error::Limit("compressed pack entry size"));
+                }
+                if let Kind::Object(obj_kind) = kind
+                    && size > limit_for_kind(obj_kind, limit)
+                {
                     return Err(Error::Limit("object size"));
                 }
-            }
-            let len = self.record_len(entry)?;
-            if len > COMPRESSED_LIMIT as u64 {
-                return Err(Error::Limit("compressed pack entry size"));
             }
             if let Some(slice) =
                 self.windows
@@ -1971,14 +2047,18 @@ impl Pack {
                 }
                 let mut rest = slice;
                 let (kind, size) = read_header(&mut rest, entry.offset, self.hash)?;
-                if matches!(kind, Kind::Object(_)) && size > limit {
+                if let Kind::Object(obj_kind) = kind
+                    && size > limit_for_kind(obj_kind, limit)
+                {
                     return Err(Error::Limit("object size"));
                 }
                 let data = decode.inflate_bytes(rest, size)?;
                 return Ok((kind, data));
             }
             let (kind, size, start) = self.read_record(entry, &mut decode.compressed)?;
-            if matches!(kind, Kind::Object(_)) && size > limit {
+            if let Kind::Object(obj_kind) = kind
+                && size > limit_for_kind(obj_kind, limit)
+            {
                 return Err(Error::Limit("object size"));
             }
             let data = decode.inflate(start, size)?;
@@ -1994,10 +2074,18 @@ impl Pack {
             file: &mut self.file,
             windows: &mut self.windows,
             pos: entry.offset,
-            remaining: len.min(COMPRESSED_LIMIT as u64),
+            remaining: len.min(BLOB_COMPRESSED_LIMIT as u64),
         };
         let (kind, size) = read_header(&mut reader, entry.offset, self.hash)?;
-        if matches!(kind, Kind::Object(_)) && size > limit {
+        let hdr_len = reader.pos - entry.offset;
+        let comp_limit = compressed_limit_for_kind(kind) as u64;
+        if hdr_len > comp_limit {
+            return Err(Error::Limit("compressed pack entry size"));
+        }
+        reader.remaining = (len - hdr_len).min(comp_limit - hdr_len);
+        if let Kind::Object(obj_kind) = kind
+            && size > limit_for_kind(obj_kind, limit)
+        {
             return Err(Error::Limit("object size"));
         }
         decode.stream.reset(true);
@@ -2036,7 +2124,7 @@ impl Pack {
         oid: Oid,
         decode: &mut DecodeBuffers,
         out: &mut dyn std::io::Write,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<usize>, Error> {
         let len = self.record_len(entry)?;
         // Connectivity consumes each direct blob once. Limit the ordinary
         // MiB windows here without changing positional or bulk readers.
@@ -2048,11 +2136,14 @@ impl Pack {
             file: &mut self.file,
             windows: &mut self.windows,
             pos: entry.offset,
-            remaining: len.min(COMPRESSED_LIMIT as u64),
+            remaining: len.min(BLOB_COMPRESSED_LIMIT as u64),
         };
         let (kind, size) = read_header(&mut input, entry.offset, self.hash)?;
         if !matches!(kind, Kind::Object(ObjectKind::Blob)) {
-            return Ok(false);
+            return Ok(None);
+        }
+        if entry.end.is_some() && len > BLOB_COMPRESSED_LIMIT as u64 {
+            return Err(Error::Limit("compressed pack entry size"));
         }
         super::bump_pack_record_reads();
         // Include the pack header, then only the compressed bytes zlib
@@ -2083,8 +2174,16 @@ impl Pack {
                 Ok(())
             },
         )?;
-        if actual != size || entry.end.is_some_and(|end| end != input.pos) {
+        if actual != size {
             return Err(Error::Malformed("pack entry size"));
+        }
+        let expected_end = if entry.crc.is_some() {
+            Some(entry.end.unwrap_or(self.end))
+        } else {
+            entry.end
+        };
+        if expected_end.is_some_and(|end| end != input.pos) {
+            return Err(Error::Malformed("trailing zlib data"));
         }
         if crc.map(crc32fast::Hasher::finalize) != expected {
             return Err(Error::Checksum("pack entry"));
@@ -2093,7 +2192,162 @@ impl Pack {
             return Err(Error::HashMismatch(oid));
         }
         super::count_work(|w| w.streamed_blob_bytes = w.streamed_blob_bytes.saturating_add(actual));
-        Ok(true)
+        Ok(Some(actual))
+    }
+
+    /// Verify an indexed non-delta `Blob` record (`size >= min_size`) in O(1) memory
+    /// using `STREAM_VERIFY_CHUNK` (64 KiB) chunks without buffering the full compressed
+    /// or inflated payload. Returns `Ok(Some((data_offset, comp_len, raw_len, crc)))`.
+    pub(super) fn verify_raw_base_streaming(
+        &mut self,
+        entry: Entry,
+        oid: Oid,
+        min_size: usize,
+        verified: bool,
+        decode: &mut DecodeBuffers,
+    ) -> Result<Option<(u64, u32, u32, u32)>, Error> {
+        let Some(expected_crc) = entry.crc else {
+            return Ok(None);
+        };
+        let len = self.record_len(entry)?;
+        let mut hdr_reader = WindowReader {
+            file: &mut self.file,
+            windows: &mut self.windows,
+            pos: entry.offset,
+            remaining: len.min(48),
+        };
+        let (kind, size) = read_header(&mut hdr_reader, entry.offset, self.hash)?;
+        if !matches!(kind, Kind::Object(ObjectKind::Blob)) || size < min_size {
+            return Ok(None);
+        }
+        if len > BLOB_COMPRESSED_LIMIT as u64 {
+            return Err(Error::Limit("compressed pack entry size"));
+        }
+        let hdr_len = hdr_reader.pos - entry.offset;
+        let data_offset = entry.offset + hdr_len;
+        let comp_len_u64 = len
+            .checked_sub(hdr_len)
+            .ok_or(Error::Malformed("pack entry range"))?;
+        let comp_len =
+            u32::try_from(comp_len_u64).map_err(|_| Error::Limit("compressed pack entry size"))?;
+        let raw_len = u32::try_from(size).map_err(|_| Error::Limit("object size"))?;
+        let mut crc = self
+            .windows
+            .record_crc(&mut self.file, entry.offset, data_offset)?;
+        let mut payload = WindowReader {
+            file: &mut self.file,
+            windows: &mut self.windows,
+            pos: data_offset,
+            remaining: comp_len_u64,
+        };
+        if !verified {
+            verify_object_id_streaming(
+                &mut payload,
+                oid,
+                ObjectKind::Blob,
+                size,
+                &mut decode.stream,
+                &mut decode.scratch,
+                |chunk| {
+                    crc.update(chunk);
+                    Ok(())
+                },
+            )?;
+        } else {
+            while payload.remaining > 0 {
+                let buf = payload.fill_buf()?;
+                if buf.is_empty() {
+                    return Err(Error::Checksum("pack entry"));
+                }
+                crc.update(buf);
+                let n = buf.len();
+                payload.consume(n);
+            }
+        }
+        if crc.finalize() != expected_crc {
+            return Err(Error::Checksum("pack entry"));
+        }
+        Ok(Some((data_offset, comp_len, raw_len, expected_crc)))
+    }
+
+    /// Stream raw compressed payload bytes of a previously verified non-delta
+    /// record in `<= STREAM_VERIFY_CHUNK` (64 KiB) chunks while re-checking
+    /// the full source record CRC32 (header + payload) against `expected_crc`.
+    pub(super) fn stream_verified_raw_payload(
+        &mut self,
+        record_offset: u64,
+        data_offset: u64,
+        comp_len: u64,
+        expected_crc: u32,
+        out: &mut dyn std::io::Write,
+    ) -> Result<(), Error> {
+        let end = data_offset
+            .checked_add(comp_len)
+            .filter(|&e| record_offset < data_offset && e <= self.end)
+            .ok_or(Error::Malformed("pack entry range"))?;
+        let mut crc = self
+            .windows
+            .record_crc(&mut self.file, record_offset, data_offset)?;
+        let mut pos = data_offset;
+        while pos < end {
+            let slice = self.windows.slice_at(&mut self.file, pos)?;
+            if slice.is_empty() {
+                return Err(Error::Checksum("pack entry"));
+            }
+            let n = slice
+                .len()
+                .min((end - pos) as usize)
+                .min(STREAM_VERIFY_CHUNK);
+            let chunk = &slice[..n];
+            crc.update(chunk);
+            out.write_all(chunk)?;
+            pos += n as u64;
+        }
+        if crc.finalize() != expected_crc {
+            return Err(Error::Checksum("pack entry"));
+        }
+        Ok(())
+    }
+
+    /// Stream an entire raw non-delta record (header + compressed payload) in
+    /// `<= STREAM_VERIFY_CHUNK` chunks while verifying its `.idx` CRC32.
+    pub(super) fn stream_raw_record(
+        &mut self,
+        entry: Entry,
+        out: &mut dyn std::io::Write,
+    ) -> Result<(), Error> {
+        let expected_crc = entry
+            .crc
+            .ok_or(Error::Malformed("missing pack entry CRC"))?;
+        let len = self.record_len(entry)?;
+        if len > BLOB_COMPRESSED_LIMIT as u64 {
+            return Err(Error::Limit("compressed pack entry size"));
+        }
+        let end = entry
+            .offset
+            .checked_add(len)
+            .filter(|&e| e <= self.end)
+            .ok_or(Error::Malformed("pack entry range"))?;
+        let mut crc = crc32fast::Hasher::new();
+        let mut pos = entry.offset;
+        while pos < end {
+            let slice = self.windows.slice_at(&mut self.file, pos)?;
+            if slice.is_empty() {
+                return Err(Error::Checksum("pack entry"));
+            }
+            let n = slice
+                .len()
+                .min((end - pos) as usize)
+                .min(STREAM_VERIFY_CHUNK);
+            let chunk = &slice[..n];
+            crc.update(chunk);
+            out.write_all(chunk)?;
+            pos += n as u64;
+        }
+        if crc.finalize() != expected_crc {
+            return Err(Error::Checksum("pack entry"));
+        }
+        Ok(())
     }
 
     pub(super) fn read_compressed<'a>(
@@ -2122,7 +2376,10 @@ impl Pack {
             .ok_or(Error::Malformed("missing pack entry CRC"))?;
         let len = self.record_len(entry)?;
         if len > COMPRESSED_LIMIT as u64 {
-            return Err(Error::Limit("compressed pack entry size"));
+            let (kind, _) = self.record_header(entry)?;
+            if len > compressed_limit_for_kind(kind) as u64 {
+                return Err(Error::Limit("compressed pack entry size"));
+            }
         }
         bytes.resize(len as usize, 0);
         if let Err(error) = self
@@ -2156,21 +2413,20 @@ impl Pack {
         Ok(read_header(&mut &buf[..n], entry.offset, self.hash)?.0)
     }
 
-    /// Read a record's kind through the sequential sliding window cache so linear
-    /// pack-order scans issue ~1 `pread64` per MiB instead of one per object.
-    pub(super) fn windowed_kind(&mut self, entry: Entry) -> Result<Kind, Error> {
+    /// Read a record's `(Kind, size)` header through the sequential sliding window cache.
+    pub(super) fn windowed_header(&mut self, entry: Entry) -> Result<(Kind, usize), Error> {
         let n = self.record_len(entry)?.min(48) as usize;
         if let Some(slice) = self
             .windows
             .single_window_range(&mut self.file, entry.offset, n)?
         {
             let mut rest = slice;
-            return Ok(read_header(&mut rest, entry.offset, self.hash)?.0);
+            return read_header(&mut rest, entry.offset, self.hash);
         }
         let mut buf = [0u8; 48];
         self.windows
             .read_exact_into(&mut self.file, entry.offset, &mut buf[..n])?;
-        Ok(read_header(&mut &buf[..n], entry.offset, self.hash)?.0)
+        read_header(&mut &buf[..n], entry.offset, self.hash)
     }
 
     /// Header-only, zero-inflation `O(n)` scan of all physical records in this packfile
@@ -2447,7 +2703,7 @@ impl Pack {
         read_header(&mut reader, entry.offset, self.hash)
     }
 
-    fn record_len(&self, entry: Entry) -> Result<u64, Error> {
+    pub(super) fn record_len(&self, entry: Entry) -> Result<u64, Error> {
         let end = entry.end.unwrap_or(self.end);
         let len = end
             .checked_sub(entry.offset)
@@ -2652,25 +2908,66 @@ pub(crate) fn index_received(
     let mut offset = PACK_HEADER;
     let mut remaining = MAX_STREAM_PACK;
     let mut stream = Inflate::new(true, 15);
-    let mut scratch = [0; 32 * 1024];
+    let mut scratch = vec![0u8; STREAM_VERIFY_CHUNK];
     for row in 0..count {
         check()?;
         scan.crc.reset();
-        let limit = (end - offset).min(COMPRESSED_LIMIT as u64);
-        let mut record = (&mut scan).take(limit);
-        let (kind, size) = read_header(&mut record, offset, hash)?;
+        let avail = end - offset;
+        let hdr_cap = avail.min(48);
+        let mut hdr_reader = (&mut scan).take(hdr_cap);
+        let (kind, size) = read_header(&mut hdr_reader, offset, hash)?;
+        let hdr_len = hdr_cap - hdr_reader.limit();
+        let comp_limit = compressed_limit_for_kind(kind) as u64;
+        if hdr_len > comp_limit {
+            return Err(Error::Limit("compressed pack entry size"));
+        }
+        let body_limit = (avail - hdr_len).min(comp_limit - hdr_len);
+        let mut body_reader = (&mut scan).take(body_limit);
         stream.reset(true);
-        let data = inflate_buffered(&mut record, size, &mut stream, &mut scratch)?;
-        if data.len() != size {
+        let (actual, oid_opt) = match kind {
+            Kind::Object(obj_kind) => {
+                let mut hasher = super::loose::Checksum::new(hash);
+                hasher.update(
+                    &rgit_kernel::oid::ObjectHeader {
+                        kind: obj_kind,
+                        size,
+                    }
+                    .encode()?,
+                );
+                let actual = super::loose::inflate_chunks(
+                    &mut body_reader,
+                    size,
+                    &mut stream,
+                    &mut scratch,
+                    |_| {},
+                    |chunk| {
+                        hasher.update(chunk);
+                        Ok(())
+                    },
+                )?;
+                (actual, Some(hasher.finish()?))
+            }
+            Kind::Offset(_) | Kind::Reference(_) => {
+                let actual = super::loose::inflate_chunks(
+                    &mut body_reader,
+                    size,
+                    &mut stream,
+                    &mut scratch,
+                    |_| {},
+                    |_| Ok(()),
+                )?;
+                (actual, None)
+            }
+        };
+        if actual != size {
             return Err(Error::Malformed("pack object size"));
         }
-        let next = offset + (limit - record.limit());
+        let next = offset + hdr_len + (body_limit - body_reader.limit());
         let crc = std::mem::take(&mut scan.crc).finalize();
-        if let Kind::Object(kind) = kind {
+        if let Some(id) = oid_opt {
             remaining = remaining
                 .checked_sub(size as u64)
                 .ok_or(Error::Limit("inflated pack size"))?;
-            let id = super::loose::object_id(hash, kind, &data)?;
             if entries.insert(id, (offset, crc)).is_some() {
                 return Err(Error::Malformed("duplicate object in pack"));
             }
@@ -2779,14 +3076,14 @@ pub(crate) fn index_received(
                     stream_crc: None,
                     oid: None,
                 };
-                let (kind, data) = pack.read(entry, &mut decode, OBJECT_LIMIT)?;
+                let (kind, data) = pack.read(entry, &mut decode, None)?;
                 object = if matches!(kind, Kind::Object(_)) {
                     data
                 } else {
                     instructions = instructions
                         .checked_sub(data.len())
                         .ok_or(Error::Limit("delta chain instructions"))?;
-                    apply_delta(&object, &data)?
+                    apply_delta_bounded(&object, &data, object_limit_for_kind(base_kind))?
                 };
             }
             remaining = remaining
@@ -2934,7 +3231,7 @@ fn delta_sizes(
     }
     let [source, target] = sizes;
     super::count_work(|w| w.delta_header_bytes += stream.total_out() as usize);
-    if target > OBJECT_LIMIT as u64 {
+    if target > BLOB_OBJECT_LIMIT as u64 {
         return Err(Error::Limit("delta result size"));
     }
     if target != 0 && stream.total_out() == size as u64 {
@@ -2951,9 +3248,6 @@ fn read_header(input: &mut impl Read, offset: u64, hash: HashKind) -> Result<(Ki
         u64::from(codec::size_nibble(first)),
         4,
     )?;
-    if size > OBJECT_LIMIT as u64 {
-        return Err(Error::Limit("pack entry size"));
-    }
     let kind = match codec::entry_type(first) {
         1 => Kind::Object(ObjectKind::Commit),
         2 => Kind::Object(ObjectKind::Tree),
@@ -2977,6 +3271,13 @@ fn read_header(input: &mut impl Read, offset: u64, hash: HashKind) -> Result<(Ki
         }
         _ => return Err(Error::Malformed("pack entry kind")),
     };
+    let max_size = match kind {
+        Kind::Object(obj_kind) => object_limit_for_kind(obj_kind),
+        Kind::Offset(_) | Kind::Reference(_) => OBJECT_LIMIT,
+    };
+    if size > max_size as u64 {
+        return Err(Error::Limit("pack entry size"));
+    }
     Ok((kind, size as usize))
 }
 
@@ -3008,6 +3309,7 @@ fn integer(
     Ok(value)
 }
 
+#[cfg(test)]
 pub(crate) fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
     apply_delta_bounded(base, delta, OBJECT_LIMIT)
 }
@@ -3030,7 +3332,7 @@ pub(super) fn stream_blob_delta(
     mut delta: &[u8],
     out: &mut dyn std::io::Write,
 ) -> Result<(), Error> {
-    let target = delta_target(base, &mut delta, OBJECT_LIMIT)?;
+    let target = delta_target(base, &mut delta, BLOB_OBJECT_LIMIT)?;
     let mut hash = blob_hash(oid, target)?;
     walk_delta(base, delta, target, |slice| {
         hash.update(slice);
@@ -3376,6 +3678,9 @@ std::thread_local! {
     static RECORD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OID_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FULL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static VERIFY_STREAM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static VERIFY_STREAM_MAX_SCRATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static VERIFY_STREAM_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -3616,4 +3921,952 @@ fn pack_bloat_report_threshold_and_bucket_boundaries() {
     finalize_full_blob_buckets(&buckets, &mut multi_commit);
     assert_eq!(multi_commit.bloated_full_blob_bytes, 49 * 400 * 1024);
     assert!(multi_commit.should_promote(min16));
+}
+
+#[cfg(test)]
+mod oversized_and_streaming_tests {
+    use super::*;
+    use crate::fsx::Anchor;
+    use crate::store::loose::{self, Checksum};
+    use crate::store::odb::{ObjectDatabase, ReadSession};
+    use std::io::{Seek as _, Write as _};
+
+    /// Stream-compress `total_len` copies of `fill` in 64 KiB chunks so even
+    /// 65 MiB / 256 MiB+1 test payloads take milliseconds and O(1) memory.
+    fn stream_compress_repeating(
+        hash: HashKind,
+        kind: ObjectKind,
+        fill: u8,
+        total_len: usize,
+    ) -> Result<(Vec<u8>, Oid), Error> {
+        let mut deflater = zlib_rs::Deflate::new(1, true, 15);
+        let mut comp = Vec::with_capacity(64 * 1024);
+        let mut out_chunk = [0u8; 64 * 1024];
+        let in_chunk = [fill; 64 * 1024];
+        let mut checksum = Checksum::new(hash);
+        let header = rgit_kernel::oid::ObjectHeader {
+            kind,
+            size: total_len,
+        }
+        .encode()?;
+        checksum.update(&header);
+
+        let mut remaining = total_len;
+        while remaining > 0 {
+            let n = remaining.min(in_chunk.len());
+            let mut slice = &in_chunk[..n];
+            checksum.update(slice);
+            while !slice.is_empty() {
+                let before_in = deflater.total_in();
+                let before_out = deflater.total_out();
+                let _ = deflater.compress(slice, &mut out_chunk, zlib_rs::DeflateFlush::NoFlush);
+                let consumed = (deflater.total_in() - before_in) as usize;
+                let produced = (deflater.total_out() - before_out) as usize;
+                comp.extend_from_slice(&out_chunk[..produced]);
+                slice = &slice[consumed..];
+            }
+            remaining -= n;
+        }
+        loop {
+            let before_out = deflater.total_out();
+            let status = deflater.compress(&[], &mut out_chunk, zlib_rs::DeflateFlush::Finish);
+            let produced = (deflater.total_out() - before_out) as usize;
+            comp.extend_from_slice(&out_chunk[..produced]);
+            if matches!(status, Ok(zlib_rs::Status::StreamEnd)) {
+                break;
+            }
+        }
+        Ok((comp, checksum.finish()?))
+    }
+
+    fn write_loose_streaming(
+        objects_dir: &std::path::Path,
+        hash: HashKind,
+        kind: ObjectKind,
+        declared_size: usize,
+        fill: u8,
+        actual_payload_len: usize,
+    ) -> Result<Oid, Error> {
+        let header = rgit_kernel::oid::ObjectHeader {
+            kind,
+            size: declared_size,
+        }
+        .encode()?;
+        let mut deflater = zlib_rs::Deflate::new(1, true, 15);
+        let mut comp = Vec::with_capacity(64 * 1024);
+        let mut out_chunk = [0u8; 64 * 1024];
+        let in_chunk = [fill; 64 * 1024];
+        let mut checksum = Checksum::new(hash);
+
+        let mut feed = |mut slice: &[u8]| {
+            checksum.update(slice);
+            while !slice.is_empty() {
+                let before_in = deflater.total_in();
+                let before_out = deflater.total_out();
+                let _ = deflater.compress(slice, &mut out_chunk, zlib_rs::DeflateFlush::NoFlush);
+                let consumed = (deflater.total_in() - before_in) as usize;
+                let produced = (deflater.total_out() - before_out) as usize;
+                comp.extend_from_slice(&out_chunk[..produced]);
+                slice = &slice[consumed..];
+            }
+        };
+        feed(&header);
+        let mut remaining = actual_payload_len;
+        while remaining > 0 {
+            let n = remaining.min(in_chunk.len());
+            feed(&in_chunk[..n]);
+            remaining -= n;
+        }
+        loop {
+            let before_out = deflater.total_out();
+            let status = deflater.compress(&[], &mut out_chunk, zlib_rs::DeflateFlush::Finish);
+            let produced = (deflater.total_out() - before_out) as usize;
+            comp.extend_from_slice(&out_chunk[..produced]);
+            if matches!(status, Ok(zlib_rs::Status::StreamEnd)) {
+                break;
+            }
+        }
+        let oid = checksum.finish()?;
+        let hex = String::from_utf8(oid.to_hex()?).map_err(|_| Error::Malformed("hex"))?;
+        let dir = objects_dir.join(&hex[..2]);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(&hex[2..]), &comp)?;
+        Ok(oid)
+    }
+
+    fn build_single_record_pack(
+        hash: HashKind,
+        type_code: u8,
+        declared_size: usize,
+        compressed_payload: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        let mut pack = Vec::with_capacity(64 + compressed_payload.len());
+        pack.extend_from_slice(b"PACK");
+        pack.extend_from_slice(&2u32.to_be_bytes());
+        pack.extend_from_slice(&1u32.to_be_bytes());
+        transfer::object_header(&mut pack, type_code, declared_size);
+        pack.extend_from_slice(compressed_payload);
+        let trailer = loose::checksum(hash, pack.as_slice())?;
+        pack.extend_from_slice(trailer.as_bytes());
+        Ok(pack)
+    }
+
+    #[test]
+    fn kind_aware_limits_accept_oversized_blob_and_reject_oversized_metadata_and_256m_blob()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let blob_65m = OBJECT_LIMIT + 1024 * 1024; // 65 MiB (> 64 MiB OBJECT_LIMIT)
+        let meta_over = OBJECT_LIMIT + 1; // 64 MiB + 1
+        let blob_over = BLOB_OBJECT_LIMIT + 1; // 256 MiB + 1
+
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let dir = tempfile::tempdir()?;
+            let objects_dir = dir.path().join("objects");
+            std::fs::create_dir_all(objects_dir.join("pack"))?;
+            let objects = Anchor::open(&objects_dir, crate::fsx::Root::GitDir)?;
+            let common = Anchor::open(dir.path(), crate::fsx::Root::GitDir)?;
+
+            // 1. Valid 65 MiB blob accepted across loose read/stream/inspect AND pack ingest/read/verify.
+            let loose_blob_oid = write_loose_streaming(
+                &objects_dir,
+                hash,
+                ObjectKind::Blob,
+                blob_65m,
+                b'A',
+                blob_65m,
+            )?;
+            let read_back = loose::read(&objects, loose_blob_oid)?
+                .ok_or(Error::MissingObject(loose_blob_oid))?;
+            assert_eq!(read_back.kind, ObjectKind::Blob);
+            assert_eq!(read_back.data.len(), blob_65m);
+            drop(read_back);
+
+            struct SinkCount(usize);
+            impl std::io::Write for SinkCount {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0 += buf.len();
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut sink = SinkCount(0);
+            assert!(loose::stream_blob(&objects, loose_blob_oid, &mut sink)?);
+            assert_eq!(sink.0, blob_65m);
+
+            let hex = String::from_utf8(loose_blob_oid.to_hex().map_err(Error::from)?)?;
+            let rel_path = format!("{}/{}", &hex[..2], &hex[2..]);
+            let inspected = loose::inspect(&objects, rel_path.as_bytes(), loose_blob_oid)?;
+            assert_eq!(inspected.kind, ObjectKind::Blob);
+            assert!(inspected.data.is_empty());
+
+            // Caller-supplied tighter bound still caps even blobs.
+            let db = ObjectDatabase::open(&common, hash)?;
+            let mut tight = ReadSession::bounded(&db, 1024);
+            assert!(matches!(tight.read(loose_blob_oid), Err(Error::Limit(_))));
+
+            // Pack-level 65 MiB blob: read_header, verify_object_id_streaming (<= 64 KiB scratch),
+            // index_received, ReadSession::read, and pack_inventory_verified(true).
+            let (blob_65m_zlib, blob_65m_oid) =
+                stream_compress_repeating(hash, ObjectKind::Blob, b'B', blob_65m)?;
+            let mut hdr_bytes = Vec::new();
+            transfer::full_object_header(&mut hdr_bytes, ObjectKind::Blob, blob_65m);
+            let (parsed_kind, parsed_size) = read_header(&mut hdr_bytes.as_slice(), 12, hash)?;
+            assert!(matches!(parsed_kind, Kind::Object(ObjectKind::Blob)));
+            assert_eq!(parsed_size, blob_65m);
+
+            VERIFY_STREAM_CALLS.set(0);
+            VERIFY_STREAM_MAX_SCRATCH.set(0);
+            VERIFY_STREAM_BYTES.set(0);
+            let mut stream = Inflate::new(true, 15);
+            let mut scratch = vec![0u8; STREAM_VERIFY_CHUNK];
+            let mut comp_seen = 0usize;
+            verify_object_id_streaming(
+                &mut blob_65m_zlib.as_slice(),
+                blob_65m_oid,
+                ObjectKind::Blob,
+                blob_65m,
+                &mut stream,
+                &mut scratch,
+                |chunk| {
+                    comp_seen += chunk.len();
+                    Ok(())
+                },
+            )?;
+            assert_eq!(comp_seen, blob_65m_zlib.len());
+            assert_eq!(VERIFY_STREAM_CALLS.get(), 1);
+            assert!(
+                VERIFY_STREAM_MAX_SCRATCH.get() <= STREAM_VERIFY_CHUNK,
+                "streaming verifier exceeded 64 KiB scratch cap: {}",
+                VERIFY_STREAM_MAX_SCRATCH.get()
+            );
+            assert_eq!(VERIFY_STREAM_BYTES.get(), blob_65m);
+
+            let pack_65m = build_single_record_pack(hash, 3, blob_65m, &blob_65m_zlib)?;
+            let mut pack_tmp = tempfile::tempfile()?;
+            pack_tmp.write_all(&pack_65m)?;
+            pack_tmp.seek(std::io::SeekFrom::Start(0))?;
+            let received = index_received(pack_tmp, hash, None, || Ok(()))?;
+            let parsed_idx = Index::parse(hash, received.index.clone())?;
+            assert_eq!(parsed_idx.object_count(), 1);
+            assert!(parsed_idx.find(blob_65m_oid)?.is_some());
+
+            let pack_hex = String::from_utf8(received.hash.to_hex().map_err(Error::from)?)?;
+            std::fs::write(
+                objects_dir.join(format!("pack/pack-{pack_hex}.pack")),
+                &pack_65m,
+            )?;
+            std::fs::write(
+                objects_dir.join(format!("pack/pack-{pack_hex}.idx")),
+                &received.index,
+            )?;
+            let db_pack = ObjectDatabase::open(&common, hash)?;
+            let mut session = ReadSession::new(&db_pack);
+            let inv = session.pack_inventory_verified()?;
+            assert_eq!(inv.len(), 1);
+            let mut pack_sink = SinkCount(0);
+            session.checkout_blob(blob_65m_oid, &mut pack_sink)?;
+            assert_eq!(pack_sink.0, blob_65m);
+
+            // 2. Structured metadata (Commit, Tree, Tag) > 64 MiB MUST fail closed everywhere.
+            for (kind, type_code) in [
+                (ObjectKind::Commit, 1u8),
+                (ObjectKind::Tree, 2u8),
+                (ObjectKind::Tag, 4u8),
+            ] {
+                let over_oid =
+                    write_loose_streaming(&objects_dir, hash, kind, meta_over, b'X', 64)?;
+                assert!(
+                    matches!(
+                        loose::read(&objects, over_oid),
+                        Err(Error::Limit("object size"))
+                    ),
+                    "{hash:?} {kind:?} loose::read must reject >64 MiB"
+                );
+                let hex = String::from_utf8(over_oid.to_hex().map_err(Error::from)?)?;
+                let rel = format!("{}/{}", &hex[..2], &hex[2..]);
+                assert!(
+                    matches!(
+                        loose::inspect(&objects, rel.as_bytes(), over_oid),
+                        Err(Error::Limit("object size"))
+                    ),
+                    "{hash:?} {kind:?} loose::inspect must reject >64 MiB"
+                );
+                // Even a caller cap larger than OBJECT_LIMIT cannot loosen metadata cap!
+                let mut generous = ReadSession::bounded(&db, BLOB_OBJECT_LIMIT);
+                assert!(
+                    matches!(generous.read(over_oid), Err(Error::Limit("object size"))),
+                    "{hash:?} {kind:?} generous caller cap must not bypass OBJECT_LIMIT"
+                );
+
+                // Pack header & streaming verifier & index_received reject >64 MiB metadata.
+                let mut meta_hdr = Vec::new();
+                transfer::full_object_header(&mut meta_hdr, kind, meta_over);
+                assert!(
+                    matches!(
+                        read_header(&mut meta_hdr.as_slice(), 12, hash),
+                        Err(Error::Limit("pack entry size"))
+                    ),
+                    "{hash:?} {kind:?} read_header must reject >64 MiB"
+                );
+                assert!(
+                    matches!(
+                        verify_object_id_streaming(
+                            &mut [].as_slice(),
+                            over_oid,
+                            kind,
+                            meta_over,
+                            &mut stream,
+                            &mut scratch,
+                            |_| Ok(()),
+                        ),
+                        Err(Error::Limit("object size"))
+                    ),
+                    "{hash:?} {kind:?} verify_object_id_streaming must reject >64 MiB"
+                );
+                let bad_meta_pack =
+                    build_single_record_pack(hash, type_code, meta_over, &[0u8; 16])?;
+                let mut f = tempfile::tempfile()?;
+                f.write_all(&bad_meta_pack)?;
+                f.seek(std::io::SeekFrom::Start(0))?;
+                assert!(
+                    matches!(
+                        index_received(f, hash, None, || Ok(())),
+                        Err(Error::Limit("pack entry size"))
+                    ),
+                    "{hash:?} {kind:?} index_received must reject >64 MiB"
+                );
+                // Delta targeting >64 MiB for Commit/Tree/Tag must reject via object_limit_for_kind.
+                let mut delta_hdr = Vec::new();
+                encode_delta_varint(&mut delta_hdr, 16);
+                encode_delta_varint(&mut delta_hdr, meta_over as u64);
+                assert!(matches!(
+                    apply_delta_bounded(&[0u8; 16], &delta_hdr, object_limit_for_kind(kind)),
+                    Err(Error::Limit("delta result size"))
+                ));
+            }
+
+            // Delta instruction stream headers > 64 MiB must also fail closed in read_header.
+            for delta_code in [6u8, 7u8] {
+                let mut dhdr = Vec::new();
+                transfer::object_header(&mut dhdr, delta_code, meta_over);
+                if delta_code == 6 {
+                    dhdr.push(1);
+                } else {
+                    dhdr.extend(std::iter::repeat_n(0x11, hash.byte_len()));
+                }
+                assert!(matches!(
+                    read_header(&mut dhdr.as_slice(), 64, hash),
+                    Err(Error::Limit("pack entry size"))
+                ));
+            }
+
+            // Lying-header loose Commit ("commit 10\0" followed by 128 KiB payload) aborts early.
+            let lying_oid = write_loose_streaming(
+                &objects_dir,
+                hash,
+                ObjectKind::Commit,
+                10,
+                b'L',
+                128 * 1024,
+            )?;
+            assert!(loose::read(&objects, lying_oid).is_err());
+            let hex = String::from_utf8(lying_oid.to_hex().map_err(Error::from)?)?;
+            let rel = format!("{}/{}", &hex[..2], &hex[2..]);
+            assert!(loose::inspect(&objects, rel.as_bytes(), lying_oid).is_err());
+
+            // 3. Oversized > 256 MiB (BLOB_OBJECT_LIMIT + 1) Blob MUST fail closed everywhere.
+            let over_blob_oid =
+                write_loose_streaming(&objects_dir, hash, ObjectKind::Blob, blob_over, b'Z', 64)?;
+            assert!(matches!(
+                loose::read(&objects, over_blob_oid),
+                Err(Error::Limit("object size"))
+            ));
+            let mut over_sink = SinkCount(0);
+            assert!(matches!(
+                loose::stream_blob(&objects, over_blob_oid, &mut over_sink),
+                Err(Error::Limit("object size"))
+            ));
+            let hex = String::from_utf8(over_blob_oid.to_hex().map_err(Error::from)?)?;
+            let rel = format!("{}/{}", &hex[..2], &hex[2..]);
+            assert!(matches!(
+                loose::inspect(&objects, rel.as_bytes(), over_blob_oid),
+                Err(Error::Limit("object size"))
+            ));
+            let mut blob_over_hdr = Vec::new();
+            transfer::full_object_header(&mut blob_over_hdr, ObjectKind::Blob, blob_over);
+            assert!(matches!(
+                read_header(&mut blob_over_hdr.as_slice(), 12, hash),
+                Err(Error::Limit("pack entry size"))
+            ));
+            assert!(matches!(
+                verify_object_id_streaming(
+                    &mut [].as_slice(),
+                    over_blob_oid,
+                    ObjectKind::Blob,
+                    blob_over,
+                    &mut stream,
+                    &mut scratch,
+                    |_| Ok(()),
+                ),
+                Err(Error::Limit("object size"))
+            ));
+            let mut over_delta = Vec::new();
+            encode_delta_varint(&mut over_delta, 16);
+            encode_delta_varint(&mut over_delta, blob_over as u64);
+            assert!(matches!(
+                apply_delta_bounded(&[0u8; 16], &over_delta, BLOB_OBJECT_LIMIT),
+                Err(Error::Limit("delta result size"))
+            ));
+        }
+        Ok(())
+    }
+
+    fn encode_delta_varint(out: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn verify_object_id_streaming_rejects_every_corruption_class()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let len = 256 * 1024 + 37;
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            // Non-periodic deterministic bytes so every LZ77/Huffman bit flip alters
+            // deflate syntax, output bytes, or Adler-32.
+            let mut state = 0x9e37_79b9_7f4a_7c15u64;
+            let payload: Vec<u8> = (0..len)
+                .map(|_| {
+                    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    let mut z = state;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    (z ^ (z >> 31)) as u8
+                })
+                .collect();
+            let oid = loose::object_id(hash, ObjectKind::Blob, &payload)?;
+            let mut deflater = zlib_rs::Deflate::new(6, true, 15);
+            let mut comp = Vec::new();
+            let mut z_scratch = [0u8; 64 * 1024];
+            crate::write::object::compress_with(
+                &mut comp,
+                b"",
+                &payload,
+                &mut deflater,
+                &mut z_scratch,
+            )?;
+
+            let mut stream = Inflate::new(true, 15);
+            let mut scratch = vec![0u8; STREAM_VERIFY_CHUNK];
+
+            // Valid stream passes.
+            verify_object_id_streaming(
+                &mut comp.as_slice(),
+                oid,
+                ObjectKind::Blob,
+                len,
+                &mut stream,
+                &mut scratch,
+                |_| Ok(()),
+            )?;
+
+            // 1. 1-bit flip inside compressed stream fails closed.
+            let mut bitflip = comp.clone();
+            let mid = bitflip.len() / 2;
+            bitflip[mid] ^= 0x01;
+            assert!(
+                verify_object_id_streaming(
+                    &mut bitflip.as_slice(),
+                    oid,
+                    ObjectKind::Blob,
+                    len,
+                    &mut stream,
+                    &mut scratch,
+                    |_| Ok(()),
+                )
+                .is_err()
+            );
+
+            // 2. Valid zlib stream with 1-bit flipped inflated byte fails with HashMismatch.
+            let mut altered = payload.clone();
+            altered[len / 2] ^= 0x01;
+            let mut altered_comp = Vec::new();
+            deflater.reset();
+            crate::write::object::compress_with(
+                &mut altered_comp,
+                b"",
+                &altered,
+                &mut deflater,
+                &mut z_scratch,
+            )?;
+            assert!(matches!(
+                verify_object_id_streaming(
+                    &mut altered_comp.as_slice(),
+                    oid,
+                    ObjectKind::Blob,
+                    len,
+                    &mut stream,
+                    &mut scratch,
+                    |_| Ok(()),
+                ),
+                Err(Error::HashMismatch(bad)) if bad == oid
+            ));
+
+            // 3. Size header mismatch (size - 1 and size + 1) fails closed.
+            for bad_size in [len - 1, len + 1] {
+                assert!(
+                    verify_object_id_streaming(
+                        &mut comp.as_slice(),
+                        oid,
+                        ObjectKind::Blob,
+                        bad_size,
+                        &mut stream,
+                        &mut scratch,
+                        |_| Ok(()),
+                    )
+                    .is_err(),
+                    "expected size mismatch rejection for {bad_size}"
+                );
+            }
+
+            // 4. Truncated stream fails closed.
+            assert!(
+                verify_object_id_streaming(
+                    &mut &comp[..comp.len() - 1],
+                    oid,
+                    ObjectKind::Blob,
+                    len,
+                    &mut stream,
+                    &mut scratch,
+                    |_| Ok(()),
+                )
+                .is_err()
+            );
+
+            // 5. Trailing garbage after valid zlib stream fails closed.
+            let mut trailing = comp.clone();
+            trailing.push(0x42);
+            assert!(matches!(
+                verify_object_id_streaming(
+                    &mut trailing.as_slice(),
+                    oid,
+                    ObjectKind::Blob,
+                    len,
+                    &mut stream,
+                    &mut scratch,
+                    |_| Ok(()),
+                ),
+                Err(Error::Malformed("trailing zlib data"))
+            ));
+
+            // 6. Kind-aware limit checks fail before inflating.
+            assert!(matches!(
+                verify_object_id_streaming(
+                    &mut comp.as_slice(),
+                    oid,
+                    ObjectKind::Commit,
+                    OBJECT_LIMIT + 1,
+                    &mut stream,
+                    &mut scratch,
+                    |_| Ok(()),
+                ),
+                Err(Error::Limit("object size"))
+            ));
+            assert!(matches!(
+                verify_object_id_streaming(
+                    &mut comp.as_slice(),
+                    oid,
+                    ObjectKind::Blob,
+                    BLOB_OBJECT_LIMIT + 1,
+                    &mut stream,
+                    &mut scratch,
+                    |_| Ok(()),
+                ),
+                Err(Error::Limit("object size"))
+            ));
+        }
+        Ok(())
+    }
+
+    /// Deterministic SplitMix64 PRNG for zero-bloat seeded MBT.
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+    }
+
+    /// BufRead wrapper that yields fixed small/odd/large slices (`chunk_size`)
+    /// to stress zlib header/trailer/chunk-boundary streaming splits.
+    struct FragmentedBufReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk_size: usize,
+    }
+    impl Read for FragmentedBufReader<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let buf = self.fill_buf()?;
+            let n = buf.len().min(out.len());
+            out[..n].copy_from_slice(&buf[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+    impl BufRead for FragmentedBufReader<'_> {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            let end = (self.pos + self.chunk_size).min(self.data.len());
+            Ok(&self.data[self.pos..end])
+        }
+        fn consume(&mut self, amt: usize) {
+            self.pos = (self.pos + amt).min(self.data.len());
+        }
+    }
+
+    /// Independent full-buffer oracle derived directly from the object/limit spec.
+    fn full_buffer_verify_oracle(
+        compressed: &[u8],
+        oid: Oid,
+        kind: ObjectKind,
+        expected_size: usize,
+    ) -> bool {
+        if expected_size > object_limit_for_kind(kind) {
+            return false;
+        }
+        let Ok(raw) = loose::inflate(compressed, expected_size) else {
+            return false;
+        };
+        if raw.len() != expected_size {
+            return false;
+        }
+        loose::object_id(oid.kind(), kind, &raw).is_ok_and(|actual| actual == oid)
+    }
+
+    #[test]
+    fn mbt_streaming_verify_and_kind_limits_agree_with_oracle_and_c_git()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runs = std::env::var("RGIT_MBT_RUNS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(64);
+        let chunk_sizes = [1usize, 2, 7, 513, 4096, 65_535, 65_536, 65_537, 131_072];
+        let scratch_sizes = [1usize, 17, 4096, 65_536, 131_072];
+        let kinds = [
+            ObjectKind::Blob,
+            ObjectKind::Commit,
+            ObjectKind::Tree,
+            ObjectKind::Tag,
+        ];
+        let mut deflater = zlib_rs::Deflate::new(1, true, 15);
+        let mut z_scratch = [0u8; 64 * 1024];
+        let mut stream = Inflate::new(true, 15);
+
+        for seed in 0..runs as u64 {
+            let mut rng = SplitMix64(seed ^ 0x517c_c1b7_2722_0a95);
+            let hash = if rng.next() & 1 == 0 {
+                HashKind::Sha1
+            } else {
+                HashKind::Sha256
+            };
+            let kind = kinds[(rng.next() as usize) % kinds.len()];
+            let len_choice = (rng.next() as usize) % 7;
+            let len = match len_choice {
+                0 => 0,
+                1 => 1,
+                2 => 64 * 1024 - 1,
+                3 => 64 * 1024,
+                4 => 64 * 1024 + 1,
+                5 => 128 * 1024 + ((rng.next() as usize) % 512),
+                _ => (rng.next() as usize) % 4096,
+            };
+            let mut payload = vec![0u8; len];
+            for b in &mut payload {
+                *b = rng.next() as u8;
+            }
+            let oid = loose::object_id(hash, kind, &payload)?;
+            let mut comp = Vec::new();
+            deflater.reset();
+            crate::write::object::compress_with(
+                &mut comp,
+                b"",
+                &payload,
+                &mut deflater,
+                &mut z_scratch,
+            )?;
+
+            let mutation = (rng.next() as usize) % 8;
+            let mut declared_size = len;
+            match mutation {
+                0 => {} // Valid
+                1 if !comp.is_empty() => {
+                    // 1-bit flip inside compressed payload
+                    let idx = (rng.next() as usize) % comp.len();
+                    let bit = 1u8 << ((rng.next() as usize) % 8);
+                    comp[idx] ^= bit;
+                }
+                2 if !payload.is_empty() => {
+                    // Forged valid zlib stream with 1-bit flipped inflated payload (OID mismatch)
+                    let idx = (rng.next() as usize) % payload.len();
+                    payload[idx] ^= 1u8 << ((rng.next() as usize) % 8);
+                    comp.clear();
+                    deflater.reset();
+                    crate::write::object::compress_with(
+                        &mut comp,
+                        b"",
+                        &payload,
+                        &mut deflater,
+                        &mut z_scratch,
+                    )?;
+                }
+                3 => {
+                    declared_size = len.saturating_add(1);
+                }
+                4 if len > 0 => {
+                    declared_size = len - 1;
+                }
+                5 if comp.len() > 1 => {
+                    let cut = 1 + ((rng.next() as usize) % comp.len().min(16));
+                    comp.truncate(comp.len().saturating_sub(cut));
+                }
+                6 => {
+                    let extra = 1 + ((rng.next() as usize) % 32);
+                    for _ in 0..extra {
+                        comp.push(rng.next() as u8);
+                    }
+                }
+                7 => {
+                    declared_size = object_limit_for_kind(kind) + 1;
+                }
+                _ => {}
+            }
+
+            let chunk_size = chunk_sizes[(rng.next() as usize) % chunk_sizes.len()];
+            let scratch_len = scratch_sizes[(rng.next() as usize) % scratch_sizes.len()];
+            let mut scratch = vec![0u8; scratch_len];
+            let mut reader = FragmentedBufReader {
+                data: &comp,
+                pos: 0,
+                chunk_size,
+            };
+
+            VERIFY_STREAM_MAX_SCRATCH.set(0);
+            let mut comp_seen = 0usize;
+            let streaming_res = verify_object_id_streaming(
+                &mut reader,
+                oid,
+                kind,
+                declared_size,
+                &mut stream,
+                &mut scratch,
+                |slice| {
+                    comp_seen += slice.len();
+                    Ok(())
+                },
+            );
+            let oracle_ok = full_buffer_verify_oracle(&comp, oid, kind, declared_size);
+            assert_eq!(
+                streaming_res.is_ok(),
+                oracle_ok,
+                "MBT mismatch seed={seed} hash={hash:?} kind={kind:?} len={len} mutation={mutation} chunk={chunk_size} scratch={scratch_len}: streaming={streaming_res:?} oracle={oracle_ok}"
+            );
+            assert!(
+                VERIFY_STREAM_MAX_SCRATCH.get() <= STREAM_VERIFY_CHUNK,
+                "seed={seed}: scratch exceeded 64 KiB cap: {}",
+                VERIFY_STREAM_MAX_SCRATCH.get()
+            );
+            if streaming_res.is_ok() {
+                assert_eq!(
+                    comp_seen,
+                    comp.len(),
+                    "seed={seed}: compressed byte accounting mismatch"
+                );
+            }
+        }
+
+        // Pinned regression + black-box C Git oracle:
+        // Last physical record in a packfile is a >= 1 MiB direct blob with 16 bytes
+        // of trailing garbage before the pack trailer AND a forged `.idx` CRC32 covering
+        // only `entry.offset..zlib_end`. Both `Pack::stream_direct_blob` (used by
+        // `pack_inventory_verified` / `fsck`), `Pack::read` (WindowReader path), and
+        // `verify_raw_base_streaming` MUST reject it fail-closed, agreeing with `git verify-pack`.
+        let large_len = 1024 * 1024 + 1024;
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let (zbytes, blob_oid) =
+                stream_compress_repeating(hash, ObjectKind::Blob, b'T', large_len)?;
+            let mut pack = Vec::new();
+            pack.extend_from_slice(b"PACK");
+            pack.extend_from_slice(&2u32.to_be_bytes());
+            pack.extend_from_slice(&1u32.to_be_bytes());
+            let rec_start = pack.len();
+            transfer::full_object_header(&mut pack, ObjectKind::Blob, large_len);
+            pack.extend_from_slice(&zbytes);
+            let zlib_end = pack.len();
+            // Append 16 trailing garbage bytes before pack trailer!
+            pack.extend_from_slice(&[0xde; 16]);
+            let pack_hash = loose::checksum(hash, pack.as_slice())?;
+            pack.extend_from_slice(pack_hash.as_bytes());
+            // Forge CRC matching ONLY `rec_start..zlib_end` (excluding trailing garbage).
+            let forged_crc = crc32fast::hash(&pack[rec_start..zlib_end]);
+            let mut entries = BTreeMap::new();
+            entries.insert(blob_oid, (rec_start as u64, forged_crc));
+            let idx = transfer::encode_index(pack_hash, &entries)?;
+
+            let dir = tempfile::tempdir()?;
+            let hash_name = match hash {
+                HashKind::Sha1 => "sha1",
+                HashKind::Sha256 => "sha256",
+            };
+            let init = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(["init", "-q", "-b", "main", "--object-format", hash_name])
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", dir.path().join("no-global"))
+                .output()?;
+            assert!(init.status.success(), "{init:?}");
+            let pack_hex = String::from_utf8(pack_hash.to_hex().map_err(Error::from)?)?;
+            let pack_dir = dir.path().join(".git/objects/pack");
+            std::fs::create_dir_all(&pack_dir)?;
+            let pack_file = pack_dir.join(format!("pack-{pack_hex}.pack"));
+            std::fs::write(&pack_file, &pack)?;
+            std::fs::write(pack_dir.join(format!("pack-{pack_hex}.idx")), &idx)?;
+
+            // Black-box C Git oracle MUST reject this pack.
+            let cgit = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(["verify-pack", "-v", &pack_file.to_string_lossy()])
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", dir.path().join("no-global"))
+                .output()?;
+            assert!(
+                !cgit.status.success(),
+                "{hash:?}: C Git verify-pack unexpectedly accepted trailing-garbage last record"
+            );
+
+            // rgit MUST agree across `pack_inventory_verified` (`Pack::stream_direct_blob`),
+            // indexed `Pack::read` (`ReadSession::bounded`), and `verify_raw_base_streaming`.
+            let common = Anchor::open(&dir.path().join(".git"), crate::fsx::Root::GitDir)?;
+            let db = ObjectDatabase::open(&common, hash)?;
+            assert!(
+                ReadSession::new(&db).pack_inventory_verified().is_err(),
+                "{hash:?}: pack_inventory_verified / stream_direct_blob bypassed last-record trailing garbage!"
+            );
+            assert!(
+                ReadSession::bounded(&db, BLOB_OBJECT_LIMIT)
+                    .read(blob_oid)
+                    .is_err(),
+                "{hash:?}: indexed Pack::read bypassed last-record trailing garbage!"
+            );
+            assert!(
+                ReadSession::new(&db)
+                    .verify_raw_base_streaming(blob_oid, 0)
+                    .is_err(),
+                "{hash:?}: verify_raw_base_streaming bypassed last-record trailing garbage!"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scaling_streaming_blob_verification_constant_scratch_and_linear_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = 1024 * 1024; // 1 MiB -> 2 MiB -> 4 MiB
+        let mut stream = Inflate::new(true, 15);
+        // Deliberately pass a 256 KiB scratch buffer to prove streaming caps to <= 64 KiB!
+        let mut scratch = vec![0u8; 256 * 1024];
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let mut verified_bytes = Vec::new();
+            let mut inflated_in_bytes = Vec::new();
+            for mult in [1usize, 2, 4] {
+                let sz = base * mult;
+                let (comp, oid) = stream_compress_repeating(hash, ObjectKind::Blob, b'S', sz)?;
+                VERIFY_STREAM_MAX_SCRATCH.set(0);
+                VERIFY_STREAM_BYTES.set(0);
+                loose::INFLATE_BYTES.set(0);
+                verify_object_id_streaming(
+                    &mut comp.as_slice(),
+                    oid,
+                    ObjectKind::Blob,
+                    sz,
+                    &mut stream,
+                    &mut scratch,
+                    |_| Ok(()),
+                )?;
+                assert!(
+                    VERIFY_STREAM_MAX_SCRATCH.get() <= STREAM_VERIFY_CHUNK,
+                    "{hash:?} mult={mult}: scratch grew past O(1) 64 KiB cap: {}",
+                    VERIFY_STREAM_MAX_SCRATCH.get()
+                );
+                verified_bytes.push(VERIFY_STREAM_BYTES.get());
+                inflated_in_bytes.push(loose::INFLATE_BYTES.get());
+            }
+            // Exact 1x : 2x : 4x linear scaling of verified output bytes.
+            assert_eq!(
+                verified_bytes[1],
+                verified_bytes[0] * 2,
+                "{hash:?}: 2n verified bytes"
+            );
+            assert_eq!(
+                verified_bytes[2],
+                verified_bytes[0] * 4,
+                "{hash:?}: 4n verified bytes"
+            );
+            // Compressed bytes consumed must scale linearly (<= 4.5x for 4n, zero O(n^2) rescan).
+            assert!(
+                inflated_in_bytes[2] * 10 <= inflated_in_bytes[0] * 45,
+                "{hash:?}: superlinear compressed input reads across n/2n/4n: {inflated_in_bytes:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stream_raw_record_enforces_blob_compressed_limit_before_reading()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Use a sparse temp file larger than `BLOB_COMPRESSED_LIMIT` (257 MiB) so
+        // zero disk blocks are allocated and verify `Pack::stream_raw_record` rejects
+        // an oversized record span upfront with `Error::Limit("compressed pack entry size")`.
+        let over_len = BLOB_COMPRESSED_LIMIT as u64 + 1;
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let hash_len = hash.byte_len() as u64;
+            let file_len = PACK_HEADER + over_len + hash_len;
+            let file = tempfile::tempfile()?;
+            file.set_len(file_len)?;
+            let mut pack = Pack::from_verified_file(
+                file,
+                file_len,
+                PACK_HEADER + over_len,
+                Oid::from_bytes(hash, &vec![0u8; hash.byte_len()]).map_err(Error::from)?,
+                hash,
+            );
+            let entry = Entry {
+                position: 0,
+                oid: None,
+                offset: PACK_HEADER,
+                end: Some(PACK_HEADER + over_len),
+                crc: Some(0),
+                stream_crc: None,
+            };
+            let mut sink = std::io::sink();
+            assert!(
+                matches!(
+                    pack.stream_raw_record(entry, &mut sink),
+                    Err(Error::Limit("compressed pack entry size"))
+                ),
+                "{hash:?}: stream_raw_record must reject > BLOB_COMPRESSED_LIMIT upfront"
+            );
+        }
+        Ok(())
+    }
 }

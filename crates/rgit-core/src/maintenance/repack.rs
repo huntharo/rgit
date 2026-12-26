@@ -2016,6 +2016,67 @@ impl<'a> StagedPack<'a> {
                 open.entries.insert(oid, (start, crc.finalize()));
                 Ok(start)
             },
+            |open, oid, header, payload_len, stream_payload| {
+                crate::store::count_work(|work| work.packed_objects += 1);
+                let start = open.offset;
+                let record_len = (header.len() as u64)
+                    .checked_add(payload_len)
+                    .ok_or(crate::store::Error::Limit("pack size"))?;
+                let next_offset = open
+                    .offset
+                    .checked_add(record_len)
+                    .ok_or(crate::store::Error::Limit("pack size"))?;
+                let mut crc = crc32fast::Hasher::new();
+                crc.update(header);
+                open.file.write_all(header)?;
+                struct SplitStreamSink<'a, W> {
+                    output: &'a mut W,
+                    crc: &'a mut crc32fast::Hasher,
+                    written: u64,
+                    expected: u64,
+                }
+                impl<W: std::io::Write> std::io::Write for SplitStreamSink<'_, W> {
+                    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                        let next = self.written.checked_add(buf.len() as u64).ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "streamed split payload overflow",
+                            )
+                        })?;
+                        if next > self.expected {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "streamed split payload exceeded declared length",
+                            ));
+                        }
+                        self.output.write_all(buf)?;
+                        self.crc.update(buf);
+                        self.written = next;
+                        Ok(buf.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        self.output.flush()
+                    }
+                }
+                let written = {
+                    let mut sink = SplitStreamSink {
+                        output: &mut open.file,
+                        crc: &mut crc,
+                        written: 0,
+                        expected: payload_len,
+                    };
+                    stream_payload(&mut sink)?;
+                    sink.written
+                };
+                if written != payload_len {
+                    return Err(
+                        crate::store::Error::Malformed("streamed split pack entry length").into(),
+                    );
+                }
+                open.offset = next_offset;
+                open.entries.insert(oid, (start, crc.finalize()));
+                Ok(start)
+            },
             |open| {
                 let item = open.finish(storage, write_rev)?;
                 staged.push(item);

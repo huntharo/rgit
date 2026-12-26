@@ -1,41 +1,127 @@
 use std::io::{BufRead, Read};
 
-use rgit_kernel::oid::{ObjectHeader, parse_loose};
+use rgit_kernel::oid::ObjectHeader;
 use sha2::{Digest, Sha256};
 use zlib_rs::{Inflate, InflateFlush, Status};
 
-use super::{Error, HashKind, Oid, read_optional};
+use super::{Error, HashKind, Oid};
 use crate::fsx::Anchor;
 
-use super::odb::{OBJECT_LIMIT, Object};
+use super::odb::{BLOB_OBJECT_LIMIT, Object, limit_for_kind, object_limit_for_kind};
+
+const COMPRESSED_OVERHEAD: usize = 1024 * 1024;
+const BLOB_COMPRESSED_LIMIT: usize = BLOB_OBJECT_LIMIT + COMPRESSED_OVERHEAD;
+const LOOSE_STREAM_CHUNK: usize = 64 * 1024;
 
 pub(crate) fn read(objects: &Anchor, oid: Oid) -> Result<Option<Object>, Error> {
-    read_bounded(objects, oid, OBJECT_LIMIT)
+    read_bounded(objects, oid, None)
 }
 
 pub(super) fn read_bounded(
     objects: &Anchor,
     oid: Oid,
-    limit: usize,
+    caller_limit: Option<usize>,
 ) -> Result<Option<Object>, Error> {
     let mut path = oid.to_hex()?;
     path.insert(2, b'/');
-    let Some(compressed) = read_optional(objects, &path, limit + 1024 * 1024)? else {
-        return Ok(None);
+    let (file, meta) = match objects.open_read(&path) {
+        Ok(entry) => entry,
+        Err(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
     };
-    let mut raw = inflate(&compressed, limit + 32)?;
-    let (header, payload) = parse_loose(&raw)?;
-    if header.size > limit {
-        return Err(Error::Limit("object size"));
+    let max_compressed = match caller_limit {
+        Some(cap) if cap < BLOB_OBJECT_LIMIT => cap.saturating_add(COMPRESSED_OVERHEAD),
+        _ => BLOB_COMPRESSED_LIMIT,
+    };
+    if meta.len > max_compressed as u64 {
+        return Err(Error::Limit("repository file size"));
     }
-    if checksum(oid.kind(), raw.as_slice())? != oid {
+    let max_inflated = match caller_limit {
+        Some(cap) if cap < BLOB_OBJECT_LIMIT => cap.saturating_add(32),
+        _ => BLOB_OBJECT_LIMIT.saturating_add(32),
+    };
+    let mut input =
+        std::io::BufReader::with_capacity(LOOSE_STREAM_CHUNK, file.take(max_compressed as u64 + 1));
+    let mut hash = Checksum::new(oid.kind());
+    let mut header_buf = Vec::new();
+    let mut parsed_header: Option<(ObjectHeader, u64)> = None;
+    let mut data = Vec::new();
+    let compressed_seen = std::cell::Cell::new(0u64);
+    inflate_chunks(
+        &mut input,
+        max_inflated,
+        &mut Inflate::new(true, 15),
+        &mut vec![0; LOOSE_STREAM_CHUNK],
+        |used| compressed_seen.set(compressed_seen.get().saturating_add(used.len() as u64)),
+        |mut chunk| {
+            hash.update(chunk);
+            if parsed_header.is_none() {
+                let n = chunk
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map_or(chunk.len(), |i| i + 1);
+                if header_buf.len() + n > 32 {
+                    return Err(rgit_kernel::KernelError::InvalidObjectHeader.into());
+                }
+                header_buf.extend_from_slice(&chunk[..n]);
+                if !header_buf.ends_with(&[0]) {
+                    return Ok(());
+                }
+                let (header, _) = ObjectHeader::parse(&header_buf)?;
+                let kind_limit = limit_for_kind(header.kind, caller_limit);
+                if header.size > kind_limit {
+                    return Err(Error::Limit("object size"));
+                }
+                let kind_comp_limit = kind_limit.saturating_add(COMPRESSED_OVERHEAD) as u64;
+                if meta.len > kind_comp_limit || compressed_seen.get() > kind_comp_limit {
+                    return Err(Error::Limit("repository file size"));
+                }
+                parsed_header = Some((header, kind_comp_limit));
+                chunk = &chunk[n..];
+            }
+            if let Some((header, kind_comp_limit)) = parsed_header {
+                if compressed_seen.get() > kind_comp_limit {
+                    return Err(Error::Limit("repository file size"));
+                }
+                let next_len = data.len().saturating_add(chunk.len());
+                if next_len > header.size {
+                    return Err(rgit_kernel::KernelError::ObjectLengthMismatch.into());
+                }
+                data.try_reserve(chunk.len())
+                    .map_err(|_| Error::Limit("inflated object allocation"))?;
+                data.extend_from_slice(chunk);
+            }
+            Ok(())
+        },
+    )?;
+    if !input.fill_buf()?.is_empty() {
+        return Err(Error::Malformed("trailing zlib data"));
+    }
+    let (header, kind_comp_limit) = match parsed_header {
+        Some(parsed) => parsed,
+        None => {
+            let header = ObjectHeader::parse(&header_buf)?.0;
+            let kind_limit = limit_for_kind(header.kind, caller_limit);
+            (
+                header,
+                kind_limit.saturating_add(COMPRESSED_OVERHEAD) as u64,
+            )
+        }
+    };
+    if compressed_seen.get() > kind_comp_limit {
+        return Err(Error::Limit("repository file size"));
+    }
+    if data.len() != header.size {
+        return Err(rgit_kernel::KernelError::ObjectLengthMismatch.into());
+    }
+    if hash.finish()? != oid {
         return Err(Error::HashMismatch(oid));
     }
-    let offset = raw.len() - payload.len();
-    raw.drain(..offset);
     Ok(Some(Object {
         kind: header.kind,
-        data: raw,
+        data,
     }))
 }
 
@@ -51,18 +137,22 @@ pub(super) fn stream_blob(
         return Ok(false);
     }
     let (file, meta) = objects.open_read(&path)?;
-    if meta.len > (OBJECT_LIMIT + 1024 * 1024) as u64 {
+    if meta.len > BLOB_COMPRESSED_LIMIT as u64 {
         return Err(Error::Limit("compressed object size"));
     }
-    let mut input = std::io::BufReader::new(file);
+    let mut input = std::io::BufReader::with_capacity(
+        LOOSE_STREAM_CHUNK,
+        file.take(BLOB_COMPRESSED_LIMIT as u64 + 1),
+    );
     let mut hash = Checksum::new(oid.kind());
     let mut header = Vec::new();
     let mut size = None;
+    let mut emitted = 0usize;
     let total = inflate_chunks(
         &mut input,
-        OBJECT_LIMIT + 32,
+        BLOB_OBJECT_LIMIT + 32,
         &mut Inflate::new(true, 15),
-        &mut vec![0; 32768],
+        &mut vec![0; LOOSE_STREAM_CHUNK],
         |_| {},
         |mut bytes| {
             hash.update(bytes);
@@ -79,11 +169,20 @@ pub(super) fn stream_blob(
                     return Ok(());
                 }
                 let (parsed, _) = ObjectHeader::parse(&header)?;
-                if parsed.kind != super::ObjectKind::Blob || parsed.size > OBJECT_LIMIT {
+                if parsed.kind != super::ObjectKind::Blob {
                     return Err(Error::Malformed("checkout blob"));
+                }
+                if parsed.size > BLOB_OBJECT_LIMIT {
+                    return Err(Error::Limit("object size"));
                 }
                 size = Some(parsed.size);
                 bytes = &bytes[n..];
+            }
+            if let Some(expected) = size {
+                emitted = emitted.saturating_add(bytes.len());
+                if emitted > expected {
+                    return Err(Error::Malformed("loose blob length"));
+                }
             }
             out.write_all(bytes)?;
             Ok(())
@@ -105,45 +204,72 @@ pub(super) fn stream_blob(
 /// of a blob. A later .gitmodules or lost-found read needs its payload.
 pub(crate) fn inspect(objects: &Anchor, path: &[u8], id: Oid) -> Result<Object, Error> {
     let (file, meta) = objects.open_read(path)?;
-    let limit = (OBJECT_LIMIT + 1024 * 1024) as u64;
+    let limit = BLOB_COMPRESSED_LIMIT as u64;
     if meta.len > limit {
         return Err(Error::Limit("repository file size"));
     }
-    let mut input = std::io::BufReader::new(file.take(limit));
+    let mut input = std::io::BufReader::with_capacity(LOOSE_STREAM_CHUNK, file.take(limit + 1));
     let mut hash = Checksum::new(id.kind());
     let mut data = Vec::new();
     let mut header = None;
+    let mut payload_seen = 0usize;
+    let compressed_seen = std::cell::Cell::new(0u64);
     let total = inflate_chunks(
         &mut input,
-        OBJECT_LIMIT + 32,
+        BLOB_OBJECT_LIMIT + 32,
         &mut Inflate::new(true, 15),
-        &mut vec![0; 32 * 1024],
-        |_| {},
+        &mut vec![0; LOOSE_STREAM_CHUNK],
+        |used| compressed_seen.set(compressed_seen.get().saturating_add(used.len() as u64)),
         |chunk| {
             hash.update(chunk);
             if header.is_none() {
                 data.extend_from_slice(chunk);
                 if data.len() >= 32 || data.contains(&0) {
                     let (parsed, offset) = ObjectHeader::parse(&data)?;
-                    if parsed.size > OBJECT_LIMIT {
+                    let kind_limit = object_limit_for_kind(parsed.kind);
+                    if parsed.size > kind_limit {
                         return Err(Error::Limit("object size"));
+                    }
+                    let kind_comp_limit = (kind_limit + COMPRESSED_OVERHEAD) as u64;
+                    if meta.len > kind_comp_limit || compressed_seen.get() > kind_comp_limit {
+                        return Err(Error::Limit("repository file size"));
+                    }
+                    payload_seen = data.len() - offset;
+                    if payload_seen > parsed.size {
+                        return Err(rgit_kernel::KernelError::ObjectLengthMismatch.into());
                     }
                     if parsed.kind == super::ObjectKind::Blob {
                         data.clear();
                     } else {
                         data.drain(..offset);
                     }
-                    header = Some((parsed, offset));
+                    header = Some((parsed, offset, kind_comp_limit));
                 }
-            } else if header.is_some_and(|(h, _)| h.kind != super::ObjectKind::Blob) {
-                data.try_reserve(chunk.len())
-                    .map_err(|_| Error::Limit("inflated object allocation"))?;
-                data.extend_from_slice(chunk);
+            } else if let Some((parsed, _, kind_comp_limit)) = header {
+                if compressed_seen.get() > kind_comp_limit {
+                    return Err(Error::Limit("repository file size"));
+                }
+                payload_seen = payload_seen.saturating_add(chunk.len());
+                if payload_seen > parsed.size {
+                    return Err(rgit_kernel::KernelError::ObjectLengthMismatch.into());
+                }
+                if parsed.kind != super::ObjectKind::Blob {
+                    data.try_reserve(chunk.len())
+                        .map_err(|_| Error::Limit("inflated object allocation"))?;
+                    data.extend_from_slice(chunk);
+                }
             }
             Ok(())
         },
     )?;
-    let (header, offset) = header.ok_or(rgit_kernel::KernelError::InvalidObjectHeader)?;
+    let (header, offset, kind_comp_limit) =
+        header.ok_or(rgit_kernel::KernelError::InvalidObjectHeader)?;
+    if compressed_seen.get() > kind_comp_limit {
+        return Err(Error::Limit("repository file size"));
+    }
+    if !input.fill_buf()?.is_empty() {
+        return Err(Error::Malformed("trailing zlib data"));
+    }
     if total - offset != header.size {
         return Err(rgit_kernel::KernelError::ObjectLengthMismatch.into());
     }
