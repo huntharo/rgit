@@ -6,7 +6,6 @@
 //! across every sort, MST edge, hub contraction, LSH candidate, DAG attachment, and
 //! emission order.
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::KernelError;
@@ -398,8 +397,46 @@ pub fn sketch_object(kind: ObjectKind, hash: HashKind, data: &[u8]) -> HybridSke
     }
 }
 
-/// Return `true` if `seg` looks like a version, numeric release, date, or PR
-/// path component suitable for Tier-2 singleton path consolidation.
+#[inline]
+fn is_valid_version_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')
+}
+
+/// Returns `true` if `body` begins with a dotted numeric version (`major.minor` or longer,
+/// e.g. `1.0`, `2.10.0`, `131.0.6778.86`) followed either by end-of-segment or an ASCII
+/// prerelease/build suffix starting with `-`, `_`, or `+`.
+fn has_dotted_version_core(body: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut parts = 0usize;
+    while i < body.len() {
+        let start = i;
+        while i < body.len() && body[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+        parts += 1;
+        if i == body.len() {
+            return parts >= 2;
+        }
+        if body[i] == b'.' {
+            i += 1;
+            continue;
+        }
+        if parts >= 2 && matches!(body[i], b'-' | b'_' | b'+') {
+            let tail = &body[i + 1..];
+            return !tail.is_empty()
+                && tail[0].is_ascii_alphanumeric()
+                && tail.iter().all(|&b| is_valid_version_char(b));
+        }
+        return false;
+    }
+    false
+}
+
+/// Return `true` if `seg` looks like a version, numeric release, semver/prerelease,
+/// date, or PR path component suitable for Tier-2 singleton path consolidation.
 #[inline]
 pub fn is_version_segment(seg: &[u8]) -> bool {
     if seg.len() < 2 || seg.len() > 48 {
@@ -416,22 +453,32 @@ pub fn is_version_segment(seg: &[u8]) -> bool {
     {
         return true;
     }
-    let starts_ver =
-        seg[0].is_ascii_digit() || ((seg[0] == b'v' || seg[0] == b'V') && seg[1].is_ascii_digit());
-    if !starts_ver {
+    let body = if (seg[0] == b'v' || seg[0] == b'V') && seg[1].is_ascii_digit() {
+        &seg[1..]
+    } else if seg[0].is_ascii_digit() {
+        seg
+    } else {
         return false;
+    };
+    if body.iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    if has_dotted_version_core(body) {
+        return true;
     }
     let mut digits = 0usize;
     let mut has_sep = false;
     for &b in seg {
+        if !is_valid_version_char(b) {
+            return false;
+        }
         if b.is_ascii_digit() {
             digits += 1;
-        } else if b == b'.' || b == b'-' || b == b'_' {
+        } else if b == b'.' || b == b'-' || b == b'_' || b == b'+' {
             has_sep = true;
         }
     }
-    (digits + 1 == seg.len() && (seg[0] == b'v' || seg[0] == b'V'))
-        || (has_sep && digits * 2 >= seg.len())
+    has_sep && digits * 2 >= seg.len()
 }
 
 /// Collapse version/date/PR path segments to `\0V` for Tier-2 singleton consolidation
@@ -850,7 +897,7 @@ pub fn plan_group(
     let mut c_parent = try_vec_filled(n, NO_PARENT)?;
     let mut c_depth = try_vec_filled(n, 0u8)?;
     let mut g2l = try_vec_filled(n, NO_PARENT)?;
-    let mut bfs_q: VecDeque<u32> = VecDeque::new();
+    let mut bfs_q: Vec<u32> = try_vec_cap(n)?;
     let mut comp_roots: Vec<u32> = Vec::new();
 
     for start in 0..n {
@@ -860,13 +907,16 @@ pub fn plan_group(
         let mut comp: Vec<u32> = Vec::new();
         visited[start] = true;
         bfs_q.clear();
-        bfs_q.push_back(start as u32);
-        while let Some(u) = bfs_q.pop_front() {
+        bfs_q.push(start as u32);
+        let mut bfs_head = 0usize;
+        while bfs_head < bfs_q.len() {
+            let u = bfs_q[bfs_head];
+            bfs_head += 1;
             try_push(&mut comp, u)?;
             for &v in &adj[u as usize] {
                 if !visited[v as usize] {
                     visited[v as usize] = true;
-                    bfs_q.push_back(v);
+                    bfs_q.push(v);
                 }
             }
         }
@@ -897,9 +947,12 @@ pub fn plan_group(
         let mut seen = try_vec_filled(cn, false)?;
         seen[local_root as usize] = true;
         bfs_q.clear();
-        bfs_q.push_back(local_root);
+        bfs_q.push(local_root);
+        let mut bfs_head = 0usize;
         let mut topo_order = try_vec_cap::<u32>(cn)?;
-        while let Some(lu) = bfs_q.pop_front() {
+        while bfs_head < bfs_q.len() {
+            let lu = bfs_q[bfs_head];
+            bfs_head += 1;
             topo_order.push(lu);
             let gu = comp[lu as usize];
             for &gv in &adj[gu as usize] {
@@ -908,7 +961,7 @@ pub fn plan_group(
                     seen[lv as usize] = true;
                     l_parent[lv as usize] = lu;
                     try_push(&mut comp_children[lu as usize], lv)?;
-                    bfs_q.push_back(lv);
+                    bfs_q.push(lv);
                 }
             }
         }
@@ -1574,6 +1627,19 @@ impl CrossPathViewScratch {
     }
 }
 
+/// Exact maximum number of candidate pair comparisons performed by a sliding
+/// window of width `window` over `n` sorted items.
+#[inline]
+const fn max_window_pairs(n: usize, window: usize) -> usize {
+    if n <= 1 {
+        return 0;
+    }
+    let w = if window < n - 1 { window } else { n - 1 };
+    let full = n - 1 - w;
+    full.saturating_mul(w)
+        .saturating_add(w.saturating_mul(w + 1) / 2)
+}
+
 /// Canonicalized Stage-4 cross-path LSH inverted index supporting both sequential
 /// execution ([`discover_cross_path_candidates`]) and parallel per-view execution
 /// across caller-managed worker threads (`&self` is `Sync`).
@@ -1688,21 +1754,30 @@ impl CrossPathIndex {
                 .then_with(|| a.cmp(&b))
         });
         order.truncate(root_cap);
+        let canon_to_input = if order.len() < order.capacity() {
+            let mut shrunk = try_vec_cap::<u32>(order.len())?;
+            shrunk.extend_from_slice(&order);
+            shrunk
+        } else {
+            order
+        };
 
-        let indexed = order.len();
+        let indexed = canon_to_input.len();
         let mut sketches = try_vec_cap::<HybridSketch>(indexed)?;
         let mut path_keys = try_vec_cap::<[u64; 3]>(indexed)?;
-        for &inp in &order {
+        for &inp in &canon_to_input {
             let r = &roots[inp as usize];
             sketches.push(r.sketch);
             path_keys.push(compute_path_keys(r.path));
         }
 
-        let planned_hit_bytes = if hit_cap_total == usize::MAX {
-            0
-        } else {
-            hit_cap_total.saturating_mul(core::mem::size_of::<CrossPathHit>())
-        };
+        // Exact upper bound on hits across the 19 views: 2 path views with window 6
+        // plus 17 views with window 4.
+        let max_possible_hits = max_window_pairs(indexed, 6)
+            .saturating_mul(2)
+            .saturating_add(max_window_pairs(indexed, 4).saturating_mul(17));
+        let planned_hits = hit_cap_total.min(max_possible_hits);
+        let planned_hit_bytes = planned_hits.saturating_mul(core::mem::size_of::<CrossPathHit>());
         let estimated_memory_bytes = RADIX_SCRATCH_FIXED_BYTES
             .saturating_add(indexed.saturating_mul(bytes_per_root))
             .saturating_add(planned_hit_bytes);
@@ -1713,7 +1788,7 @@ impl CrossPathIndex {
             hit_cap_total,
             estimated_memory_bytes,
             budget_capped,
-            canon_to_input: order,
+            canon_to_input,
             sketches,
             path_keys,
         })
@@ -1765,7 +1840,7 @@ impl CrossPathIndex {
         let n = self.sketches.len();
         let view_hit_cap = self.max_hits_for_view(view_id);
         if n < 2 || view_id >= CROSS_PATH_VIEWS || view_hit_cap == 0 {
-            if n >= 2 && view_id < CROSS_PATH_VIEWS && self.hit_cap_total == 0 {
+            if n >= 2 && view_id < CROSS_PATH_VIEWS && view_hit_cap == 0 {
                 vstats.hit_budget_capped = true;
             }
             return Ok((Vec::new(), vstats));
@@ -2309,7 +2384,8 @@ const fn emit_kind_slot(kind: ObjectKind) -> usize {
 /// flat 2-Vec CSR children graph (`Commits -> Tags -> Trees -> Blobs`, HEAD/recent tips
 /// first, light-child-first DFS, base strictly before every descendant).
 ///
-/// Rejects invalid parent indices (`KernelError::InvalidGraph`) and cycles (`KernelError::Cycle`).
+/// Rejects invalid parent indices or cross-kind delta edges (`KernelError::InvalidGraph`),
+/// and cycles (`KernelError::Cycle`).
 pub fn compute_emission_order(
     nodes: &[EmissionNode],
     parent: &[u32],
@@ -2340,6 +2416,9 @@ pub fn compute_emission_order(
             }
             if pu == i {
                 return Err(KernelError::Cycle);
+            }
+            if nodes[i].kind != nodes[pu].kind {
+                return Err(KernelError::InvalidGraph);
             }
             child_cnt[pu] += 1;
             total_edges += 1;
@@ -2539,12 +2618,22 @@ mod tests {
             Some(b"manifests/a/Pub/Pkg/\0V/Pub.Pkg.yaml".as_slice())
         );
 
-        // Tree mode normalizes the final versioned directory component.
+        // Tree mode normalizes the final versioned directory component (including prereleases).
         let ta = b"manifests/a/Pub/Pkg/v2.10.0-beta.1";
         let tb = b"manifests/a/Pub/Pkg/v2.11.0-rc.2";
+        let expected_tree = Some(b"manifests/a/Pub/Pkg/\0V".as_slice());
+        assert_eq!(normalize_version_path(ta, true)?.as_deref(), expected_tree);
+        assert_eq!(normalize_version_path(tb, true)?.as_deref(), expected_tree);
+        // Blob mode leaves the final component untouched when no earlier segment is versioned.
+        assert_eq!(normalize_version_path(ta, false)?, None);
+        assert_eq!(normalize_version_path(tb, false)?, None);
         assert_eq!(
-            normalize_version_path(ta, true)?,
-            normalize_version_path(tb, true)?
+            normalize_version_path(b"tree/PR-99/1.0_rc1", true)?.as_deref(),
+            Some(b"tree/\0V/\0V".as_slice())
+        );
+        assert_eq!(
+            normalize_version_path(b"tree/PR-99/1.0_rc1", false)?.as_deref(),
+            Some(b"tree/\0V/1.0_rc1".as_slice())
         );
 
         // Non-UTF8 native bytes outside version segments survive untouched.
@@ -2554,11 +2643,12 @@ mod tests {
             Some(b"pkg/\xff\xfe/\0V/data-\x80.bin".as_slice())
         );
 
-        // Ordinary source paths are left untouched (`None`).
+        // Ordinary source paths and non-version `v*` identifiers are left untouched (`None`).
         assert_eq!(
             normalize_version_path(b"src/gateway/server.ts", false)?,
             None
         );
+        assert_eq!(normalize_version_path(b"src/v2_handler/v2.rs", true)?, None);
         assert_eq!(
             normalize_version_path(b"drivers/net/ethernet/intel/e1000/e1000_main.c", false)?,
             None
