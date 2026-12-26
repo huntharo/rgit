@@ -445,6 +445,125 @@ fn an_executable_patch_recovers_before_index_publication() -> Result {
     no_leftovers(root)
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn interrupted_apply_recovers_a_streamed_private_image() -> Result {
+    // Above the direct-write threshold but below the buffer flush threshold.
+    let large = "line\n".repeat(30 * 1024);
+    let base: Files = [
+        ("a".into(), file("original\n")),
+        ("b".into(), file("old\n")),
+    ]
+    .into();
+    let next: Files = [
+        ("a".into(), file(large.as_bytes())),
+        ("b".into(), file("new\n")),
+    ]
+    .into();
+    let temp = forks("sha1", &[&base, &next])?;
+    let root = temp.path();
+    fs::write(
+        root.join(".git/patch"),
+        git(root, &["diff", "b0", "b1"])?.stdout,
+    )?;
+    let stopped = Command::new(RGIT)
+        .current_dir(root)
+        .env("RGIT_FAILPOINT", "apply.journal-published:error")
+        .args(["apply", ".git/patch"])
+        .output()?;
+    assert_eq!(stopped.status.code(), Some(128), "{stopped:?}");
+    assert!(root.join(".git/rgit-apply").is_file());
+    assert_eq!(fs::read(root.join("a"))?, b"original\n");
+    let recovered = run(RGIT, root, &["apply"], b"")?;
+    assert!(recovered.status.success(), "{recovered:?}");
+    assert_eq!(fs::read(root.join("a"))?, large.as_bytes());
+    assert_eq!(fs::read(root.join("b"))?, b"new\n");
+    no_leftovers(root)
+}
+
+#[test]
+fn apply_rechecks_redirects_after_discovery() -> Result {
+    let base: Files = [("a".into(), file("old\n"))].into();
+    let next: Files = [("a".into(), file("new\n"))].into();
+    for common in [true, false] {
+        let temp = forks("sha1", &[&base, &next])?;
+        let root = temp.path();
+        let other = forks("sha1", &[&base])?;
+        let repo = rgit_core::Repository::discover(root)?;
+        let patch = git(root, &["diff", "b0", "b1"])?.stdout;
+        let patches = rgit_core::patch_exchange::parse(&patch, 1, false)?;
+        let target = rgit_core::write::ApplyTarget::Worktree;
+        repo.apply_patches(&patches, target, true)?;
+        if common {
+            fs::write(
+                root.join(".git/commondir"),
+                format!("{}\n", other.path().join(".git").display()),
+            )?;
+        } else {
+            git(
+                root,
+                &[
+                    "config",
+                    "core.worktree",
+                    other.path().to_str().ok_or("path")?,
+                ],
+            )?;
+        }
+        assert!(
+            repo.apply_patches(&patches, target, false).is_err(),
+            "commondir={common}"
+        );
+        for dir in [root, other.path()] {
+            assert_eq!(fs::read(dir.join("a"))?, b"old\n");
+            no_leftovers(dir)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn bulk_apply_bounds_open_directories() -> Result {
+    let next: Files = (0..100)
+        .flat_map(|d| (0..16).map(move |i| (format!("d{d}/f{i}"), file("x\n"))))
+        .collect();
+    for interrupted in [false, true] {
+        if interrupted && !cfg!(debug_assertions) {
+            continue;
+        }
+        let temp = forks("sha1", &[&Files::new(), &next])?;
+        let root = temp.path();
+        fs::write(
+            root.join(".git/patch"),
+            git(root, &["diff", "b0", "b1"])?.stdout,
+        )?;
+        if interrupted {
+            let stopped = Command::new(RGIT)
+                .current_dir(root)
+                .env("RGIT_FAILPOINT", "apply.journal-published:error")
+                .args(["apply", ".git/patch"])
+                .output()?;
+            assert_eq!(stopped.status.code(), Some(128), "{stopped:?}");
+            assert!(root.join(".git/rgit-apply").is_file());
+        }
+        // Only the child gets the low limit. A handle per directory would exhaust it.
+        let out = Command::new("sh")
+            .current_dir(root)
+            .args(["-c", r#"ulimit -n 80 && exec "$@""#, "apply", RGIT, "apply"])
+            .args((!interrupted).then_some(".git/patch"))
+            .output()?;
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(listing(root)?.len(), next.len());
+        git(root, &["add", "-A"])?;
+        assert_eq!(
+            text(root, &["write-tree"])?,
+            text(root, &["rev-parse", "b1^{tree}"])?
+        );
+        no_leftovers(root)?;
+    }
+    Ok(())
+}
+
 /// Many files at once take the parallel parser, the parallel creation and the
 /// private directories. The result must be what one file at a time gives.
 #[test]
@@ -932,14 +1051,17 @@ fn a_merge_refuses_a_missing_directory() -> Result {
     Ok(())
 }
 
-/// The commit graph is checked while it is already in use. An answer from a
-/// damaged or untrue file must not get out.
-#[test]
-fn merge_base_never_trusts_a_damaged_commit_graph() -> Result {
+fn packed_branches(positional: bool) -> Result<tempfile::TempDir> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     git(root, &["init", "-qb", "main"])?;
     let mut stream = Vec::new();
+    if positional {
+        // A SHA-1 pack index needs over 37,400 entries to exceed 1 MiB.
+        for i in 0..38_000 {
+            writeln!(stream, "blob\ndata 5\n{i:05}")?;
+        }
+    }
     // Two long branches from commit 40, so that no nearby base is found.
     for i in 1..=400_usize {
         let (branch, parent) = match i {
@@ -963,8 +1085,43 @@ fn merge_base_never_trusts_a_damaged_commit_graph() -> Result {
             .status
             .success()
     );
-    git(root, &["repack", "-adq"])?;
+    if positional {
+        assert!(
+            fs::read_dir(root.join(".git/objects/pack"))?
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|s| s == "idx")
+                    && e.metadata().is_ok_and(|m| m.len() >= 1024 * 1024))
+        );
+    } else {
+        git(root, &["repack", "-adq"])?;
+    }
     git(root, &["commit-graph", "write", "--reachable"])?;
+    Ok(temp)
+}
+
+#[test]
+fn packed_walk_checks_loose_interior_commits() -> Result {
+    let temp = packed_branches(true)?;
+    let root = temp.path();
+    let args = ["merge-base", "main", "side"];
+    let clean = rgit_subprocess(root, &args)?;
+    assert!(clean.status.success(), "{clean:?}");
+    assert_eq!(clean.stdout, git(root, &args)?.stdout);
+    let id = text(root, &["rev-parse", "main~80"])?;
+    let dir = root.join(".git/objects").join(&id[..2]);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join(&id[2..]), b"broken loose commit")?;
+    let out = rgit_subprocess(root, &args)?;
+    assert!(!out.status.success(), "{out:?}");
+    Ok(())
+}
+
+/// The commit graph is checked while it is already in use. An answer from a
+/// damaged or untrue file must not get out.
+#[test]
+fn merge_base_never_trusts_a_damaged_commit_graph() -> Result {
+    let temp = packed_branches(false)?;
+    let root = temp.path();
     let expected = git(root, &["rev-parse", "main~160"])?.stdout;
     let path = root.join(".git/objects/info/commit-graph");
     let intact = fs::read(&path)?;
@@ -1101,6 +1258,7 @@ fn a_patch_is_written_under_the_rules_before_it() -> Result {
 
 /// The same for a file that changes while the journal is published, also when
 /// the patch replaces the index.
+#[cfg(debug_assertions)]
 #[test]
 fn an_edit_during_the_journal_leaves_none() -> Result {
     let old: Files = [("a", "1\n"), ("b", "1\n")]

@@ -76,7 +76,10 @@ impl Body {
     /// and that line.
     pub(super) fn last(&self) -> Option<Line<'_>> {
         let raw = self.raw();
-        let body = raw.strip_suffix(NO_NEWLINE).unwrap_or(raw);
+        let body = raw
+            .strip_suffix(NO_NEWLINE)
+            .filter(|before| before.ends_with(b"\n"))
+            .unwrap_or(raw);
         let start = body
             .strip_suffix(b"\n")
             .and_then(|rest| rest.rfind_byte(b'\n'))

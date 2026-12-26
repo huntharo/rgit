@@ -451,8 +451,9 @@ input with no patches. `--recount` derives hunk sizes from the body.
 and decoded binary payload is limited to 128 MiB. Traditional unified diffs
 without Git headers share one section. The input and the transaction's
 retained blobs each have a 256 MiB aggregate budget. A section can contain
-up to one million lines. The parser also caps retained file and hunk records
-at one million. Validation and publication still cover the entire patch.
+up to one million lines, including an unterminated final line. The parser
+charges file and hunk records against a shared one-million-record limit as
+it reads them. Validation and publication still cover the entire patch.
 Mail input retains its 128 MiB limit.
 
 Like C Git, `apply` without `--index`, `--cached` or `-N` does not open the
@@ -461,7 +462,11 @@ attributes that exist only in the index are ignored. The index is read only
 for a gitlink patch, for `--reject`, and when an attribute or setting can
 convert a touched file (PWR-1001).
 A patch that changes `.gitattributes` writes its files under the rules that
-held before it, also as in C Git.
+held before it, also as in C Git. After reading patch input, rgit reopens
+the repository and refuses changes to the common directory or worktree.
+On Unix, bulk publication stages new directories in batches sized for the
+descriptor limit. Cleanup checks the identities of the private directory
+and the entries created inside it before removing them.
 
 On Windows or with `core.fileMode=false`, a regular file's worktree
 executable bit cannot block `apply` or its reverse. `--index` takes the
@@ -488,7 +493,9 @@ patch unless combined with `--apply`.
 `--ignore-whitespace` and `--ignore-space-change` match runs of whitespace
 while preserving context bytes. `apply.ignoreWhitespace=change` enables the
 same behavior. `--no-ignore-whitespace` disables it. `--inaccurate-eof` handles
-missing end-of-file markers. `--whitespace=warn|nowarn|error|error-all|fix|strip`
+missing end-of-file markers. A marker must occupy a separate line.
+The same text in an added line is ordinary file content.
+`--whitespace=warn|nowarn|error|error-all|fix|strip`
 overrides `apply.whitespace`. Rules come from `core.whitespace`. Per-path
 whitespace attributes and exact warning text for every combination are
 outside this matrix.

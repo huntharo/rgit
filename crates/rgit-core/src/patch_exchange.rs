@@ -504,7 +504,15 @@ pub fn parse_with(
         return Err(oversized());
     }
     let text = Arc::new(input.to_vec());
-    let mut patches = parse_range(&text, 0..input.len(), strip, reverse, options)?;
+    let mut remaining = usize::MAX;
+    let mut patches = parse_range(
+        &text,
+        0..input.len(),
+        strip,
+        reverse,
+        options,
+        &mut remaining,
+    )?;
     if reverse {
         patches.reverse();
     }
@@ -523,6 +531,7 @@ fn parse_range(
     strip: usize,
     reverse: bool,
     options: ParseOptions,
+    remaining: &mut usize,
 ) -> Result<Vec<FilePatch>, Error> {
     let base = range.start;
     let input = text.get(range).ok_or_else(invalid)?;
@@ -547,6 +556,7 @@ fn parse_range(
         if git.is_none() && !lines.peek().is_some_and(|next| next.starts_with(b"+++ ")) {
             continue;
         }
+        *remaining = remaining.checked_sub(1).ok_or(stream::LIMIT)?;
         let mut old = None;
         let mut new = None;
         let mut old_mode = None;
@@ -660,6 +670,7 @@ fn parse_range(
             if !headers {
                 return Err(invalid());
             }
+            *remaining = remaining.checked_sub(1).ok_or(stream::LIMIT)?;
             let header = lines.next().ok_or_else(invalid)?;
             let (mut hunk, mut old_count, mut new_count) = hunk_header(header)?;
             let offset = offset_of(header);

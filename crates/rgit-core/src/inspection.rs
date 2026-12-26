@@ -1072,6 +1072,18 @@ impl InspectionObjects {
         mut visit: impl FnMut(crate::store::Oid, &[u8]) -> Result<bool, Error>,
     ) -> Result<bool, Error> {
         let mut wanted: std::collections::BTreeSet<_> = ids.iter().copied().collect();
+        // A packed run can also encounter a requested commit after the
+        // initial lookup. Exclude every possible loose or replaced object
+        // from the entire run and use ordinary lookup for those IDs.
+        let mut individual = Vec::new();
+        for &id in &wanted {
+            if self.has_replacements() || self.may_have_loose(id.into()) {
+                individual.push(id);
+            }
+        }
+        for id in &individual {
+            wanted.remove(id);
+        }
         let mut failed = None;
         let together =
             self.packed
@@ -1090,6 +1102,7 @@ impl InspectionObjects {
         if !together {
             return Ok(false);
         }
+        wanted.extend(individual);
         for &id in ids {
             if wanted.remove(&id) {
                 let (kind, data) = self.read(id.into())?;
@@ -1101,17 +1114,20 @@ impl InspectionObjects {
         Ok(true)
     }
 
+    fn may_have_loose(&mut self, id: ObjectId) -> bool {
+        !self.fanout_absent(&id)
+            && self
+                .loose_blooms
+                .as_ref()
+                .is_none_or(|blooms| blooms.may_contain(id.oid()))
+    }
+
     fn read_object(&mut self, id: ObjectId) -> Result<(ObjectKind, Vec<u8>), Error> {
         if id.is_empty_tree() {
             return Ok((ObjectKind::Tree, Vec::new()));
         }
         let id = ObjectId::from(self.packed.replacement_oid(id.oid())?);
-        let fanout_absent = self.fanout_absent(&id);
-        let check_loose = !fanout_absent
-            && self
-                .loose_blooms
-                .as_ref()
-                .is_none_or(|blooms| blooms.may_contain(id.oid()));
+        let check_loose = self.may_have_loose(id);
         if check_loose {
             crate::store::odb::bump_loose_probe();
             if let Some(loose) = crate::write::read_inspection_loose(&self.objects, &id)? {

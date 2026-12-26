@@ -17,7 +17,9 @@ pub struct ApplyInput {
     expected: usize,
 }
 
-const LIMIT: Error = Error::UnsupportedCapability("patch input exceeds byte limit");
+pub(super) const LIMIT: Error = Error::UnsupportedCapability("patch input exceeds byte limit");
+const MAX_LINES: usize = 1_000_000;
+const MAX_RECORDS: usize = 1_000_000;
 const HEADER: &[u8] = b"\ndiff --git ";
 /// Below this many bytes a second thread costs more than it saves.
 const PARALLEL: usize = 1024 * 1024;
@@ -46,21 +48,28 @@ impl ApplyInput {
         self.bytes += text.len();
         let text = Arc::new(text);
         let mut sections = Vec::new();
+        let remaining = MAX_RECORDS - self.records;
         let mut start = 0;
-        for at in text.find_iter(HEADER) {
-            sections.push(start..at + 1);
-            start = at + 1;
+        for end in text.find_iter(HEADER).map(|at| at + 1).chain([text.len()]) {
+            // Each header after the optional cover letter needs a file record.
+            if sections.len() > remaining {
+                return Err(LIMIT);
+            }
+            sections.push(start..end);
+            start = end;
         }
-        sections.push(start..text.len());
 
         let options_each = ParseOptions {
             allow_empty: true,
             ..options
         };
         let parse = |sections: &[Range<usize>]| {
-            parse_sections(&text, sections, strip, reverse, options_each)
+            parse_sections(&text, sections, strip, reverse, options_each, remaining)
         };
-        let lanes = if text.len() < PARALLEL {
+        // Each file and hunk consumes a distinct header line. If the line
+        // count cannot prove all groups fit together, use one shared budget
+        // in input order so the first error is deterministic.
+        let lanes = if text.len() < PARALLEL || newlines(&text) >= remaining {
             1
         } else {
             std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
@@ -101,9 +110,6 @@ impl ApplyInput {
                     hunk.number += lines;
                 }
                 self.records += 1 + patch.hunks.len();
-                if self.records > 1_000_000 {
-                    return Err(LIMIT);
-                }
                 self.patches.push(patch);
             }
             lines += count;
@@ -130,17 +136,30 @@ fn parse_sections(
     strip: usize,
     reverse: bool,
     options: ParseOptions,
+    mut remaining: usize,
 ) -> Result<(Vec<FilePatch>, usize), Error> {
-    let mut patches = Vec::with_capacity(sections.len());
+    let mut patches = Vec::new();
     let mut lines = 0;
     for section in sections {
-        for mut patch in parse_range(text, section.clone(), strip, reverse, options)? {
+        let bytes = &text[section.clone()];
+        let count = newlines(bytes);
+        if count + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n")) > MAX_LINES {
+            return Err(LIMIT);
+        }
+        for mut patch in parse_range(
+            text,
+            section.clone(),
+            strip,
+            reverse,
+            options,
+            &mut remaining,
+        )? {
             for hunk in &mut patch.hunks {
                 hunk.number += lines;
             }
             patches.push(patch);
         }
-        lines += newlines(text.get(section.clone()).unwrap_or_default());
+        lines += count;
     }
     Ok((patches, lines))
 }
@@ -245,6 +264,86 @@ mod tests {
                 .read(data.as_slice(), 1, false, ParseOptions::default())
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn section_line_limit_counts_an_unterminated_final_line() -> Result<(), Error> {
+        let options = ParseOptions {
+            allow_empty: true,
+            ..Default::default()
+        };
+        let mut data = vec![b'\n'; MAX_LINES];
+        ApplyInput::default().read(data.as_slice(), 1, false, options)?;
+        data.push(b'x');
+        assert!(
+            ApplyInput::default()
+                .read(data.as_slice(), 1, false, options)
+                .is_err()
+        );
+        let mut additions =
+            format!("--- /dev/null\n+++ b/new\n@@ -0,0 +1,{MAX_LINES} @@\n").into_bytes();
+        additions.extend_from_slice(&b"+x\n".repeat(MAX_LINES));
+        assert!(
+            ApplyInput::default()
+                .read(additions.as_slice(), 1, false, options)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn record_budget_is_charged_while_parsing() -> Result<(), Error> {
+        let options = ParseOptions::default();
+        let mode = b"diff --git a/a b/a\nold mode 100644\nnew mode 100755\n";
+        let mut input = ApplyInput {
+            records: MAX_RECORDS - 2,
+            ..Default::default()
+        };
+        input.read(mode.as_slice(), 1, false, options)?;
+        let patch = b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n";
+        // One remaining record fits the file but not its hunk. It must
+        // stop before processing a malformed later section.
+        let mut data = vec![b' '; PARALLEL];
+        data.extend_from_slice(b"\n");
+        data.extend_from_slice(patch);
+        data.extend_from_slice(b"\ndiff --git bad\n");
+        assert!(matches!(
+            input.read(data.as_slice(), 1, false, options),
+            Err(Error::UnsupportedCapability(
+                "patch input exceeds byte limit"
+            ))
+        ));
+        let mut input = ApplyInput {
+            records: MAX_RECORDS - 1,
+            ..Default::default()
+        };
+        assert!(
+            input
+                .read(mode.repeat(4).as_slice(), 1, false, options)
+                .is_err()
+        );
+        assert!(input.finish().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn literal_eof_marker_in_an_addition_keeps_the_eof_anchor() -> Result<(), Error> {
+        let patch = b"--- a/f\n+++ b/f\n@@ -1 +1,2 @@\n context\n+\\ No newline at end of file\n";
+        let parsed = parse_with(
+            patch,
+            1,
+            false,
+            ParseOptions {
+                anchor: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            parsed[0].edit(b"context\n", b"f")?,
+            b"context\n\\ No newline at end of file\n"
+        );
+        assert!(parsed[0].edit(b"context\nmore\n", b"f").is_err());
         Ok(())
     }
 

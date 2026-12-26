@@ -332,30 +332,11 @@ impl Repository {
     }
 
     pub(super) fn patch_repository(&self) -> Result<LocalRepository, Error> {
-        // Discovery from the worktree would only find this repository again,
-        // unless something redirects one of its roots.
-        let plain = match self.work_dir() {
-            Some(dir) => {
-                self.git_dir() == dir.join(".git")
-                    && self.common_dir() == self.git_dir()
-                    && self.worktree_anchor()?.lstat(b".git")?.is_some_and(|meta| {
-                        meta.kind == Kind::Dir
-                            && self
-                                .git_dir_anchor()
-                                .is_ok_and(|git| git.id().is_ok_and(|id| id == meta.id))
-                    })
-                    && ![Some(self.inner.config()), self.inner.worktree_config()]
-                        .into_iter()
-                        .flatten()
-                        .any(|config| config.get(b"core", None, b"worktree").is_some())
-            }
-            None => false,
-        };
-        let local = LocalRepository::from_store(if plain {
-            self.inner.clone()
-        } else {
-            crate::store::Repository::discover_transport(self.work_dir().unwrap_or(self.git_dir()))?
-        })?;
+        // A redirect can change while the caller reads patch input, even
+        // when the .git directory itself still has the same identity.
+        let local = LocalRepository::from_store(crate::store::Repository::discover_transport(
+            self.work_dir().unwrap_or(self.git_dir()),
+        )?)?;
         for (ours, reopened) in [
             (self.git_dir_anchor()?, &local.git),
             (self.common_anchor()?, &local.common),
@@ -1031,11 +1012,12 @@ impl PatchPlan {
                 return Err(Error::UnsupportedCapability("patch journal byte limit"));
             }
             pending.extend_from_slice(&u32::try_from(bytes.len()).map_err(boxed)?.to_be_bytes());
-            if pending.len() + bytes.len() > 256 * 1024 {
+            let direct = bytes.len() > 128 * 1024;
+            if direct || pending.len() + bytes.len() > 256 * 1024 {
                 put(&pending)?;
                 pending.clear();
             }
-            if bytes.len() > 128 * 1024 {
+            if direct {
                 put(bytes)?;
             } else {
                 pending.extend_from_slice(bytes);

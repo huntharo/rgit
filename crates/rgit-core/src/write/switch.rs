@@ -399,6 +399,8 @@ impl LocalRepository {
         // Names that did not come from `previous`.
         let mut added = Vec::new();
         let mut sync = BTreeSet::new();
+        const ENTRY_LIMIT: usize = 1_000_000;
+        const TREE_BATCH: usize = 32;
         let mut level = vec![(Vec::new(), root)];
         let mut count = 0;
         let mut depth = 0;
@@ -437,43 +439,60 @@ impl LocalRepository {
                     false
                 });
             }
-            let ids: Vec<_> = level.iter().map(|&(_, oid)| oid).collect();
+            if count > ENTRY_LIMIT {
+                return Err(WorkflowError::Limit("checkout tree").into());
+            }
             let mut next = Vec::new();
-            for ((prefix, oid), (object, loose)) in
-                level.into_iter().zip(read_level(reader, &mut lanes, &ids)?)
-            {
-                if count >= 1_000_000 {
+            // A level can reference the same large subtree thousands of
+            // times. Decode and charge each batch before reading more.
+            let mut pending = level.into_iter();
+            while !pending.as_slice().is_empty() {
+                if count >= ENTRY_LIMIT {
                     return Err(WorkflowError::Limit("checkout tree").into());
                 }
-                if loose {
-                    sync.insert(oid);
-                }
-                if object.kind != ObjectKind::Tree {
-                    return Err(WorkflowError::Malformed("tree type").into());
-                }
-                for entry in crate::inspection::decode_tree(&object.data, self.hash())? {
-                    count += 1;
-                    let path = join(&prefix, entry.name);
-                    let mode = match entry.mode {
-                        TreeMode::Tree => {
-                            next.push((path, entry.oid));
-                            continue;
-                        }
-                        TreeMode::File => 0o100644,
-                        TreeMode::Executable => 0o100755,
-                        TreeMode::Symlink => 0o120000,
-                        TreeMode::Gitlink => 0o160000,
-                    };
-                    let leaf = Leaf {
-                        mode,
-                        oid: entry.oid,
-                    };
-                    if previous.is_none_or(|old| !old.leaves.contains_key(&path)) {
-                        added.push(path.clone());
+                let ids: Vec<_> = pending
+                    .as_slice()
+                    .iter()
+                    .take(TREE_BATCH)
+                    .map(|&(_, oid)| oid)
+                    .collect();
+                let objects = read_level(reader, &mut lanes, &ids)?;
+                for ((prefix, oid), (object, loose)) in
+                    pending.by_ref().take(ids.len()).zip(objects)
+                {
+                    if loose {
+                        sync.insert(oid);
                     }
-                    leaves.push((path, leaf));
+                    if object.kind != ObjectKind::Tree {
+                        return Err(WorkflowError::Malformed("tree type").into());
+                    }
+                    for entry in crate::inspection::decode_tree(&object.data, self.hash())? {
+                        count += 1;
+                        if count > ENTRY_LIMIT {
+                            return Err(WorkflowError::Limit("checkout tree").into());
+                        }
+                        let path = join(&prefix, entry.name);
+                        let mode = match entry.mode {
+                            TreeMode::Tree => {
+                                next.push((path, entry.oid));
+                                continue;
+                            }
+                            TreeMode::File => 0o100644,
+                            TreeMode::Executable => 0o100755,
+                            TreeMode::Symlink => 0o120000,
+                            TreeMode::Gitlink => 0o160000,
+                        };
+                        let leaf = Leaf {
+                            mode,
+                            oid: entry.oid,
+                        };
+                        if previous.is_none_or(|old| !old.leaves.contains_key(&path)) {
+                            added.push(path.clone());
+                        }
+                        leaves.push((path, leaf));
+                    }
+                    directories.push((prefix, oid));
                 }
-                directories.push((prefix, oid));
             }
             level = next;
         }
@@ -1583,6 +1602,7 @@ impl<'a> CloneParents<'a> {
         &'b mut self,
         root: &'b Anchor,
         path: &'a [u8],
+        mut created: impl FnMut(&'a [u8], crate::fsx::FileId),
     ) -> Result<(&'b Anchor, &'a [u8]), Error> {
         const LIMIT: usize = 32;
         self.leave_until(root, path)?;
@@ -1591,8 +1611,11 @@ impl<'a> CloneParents<'a> {
             let parent = self.stack.back().map_or(root, |(_, dir)| dir);
             let end = start + slash;
             let name = &path[start..end];
-            parent.mkdir(name)?;
+            let new = parent.mkdir(name)?;
             let dir = parent.sub(name)?;
+            if new {
+                created(&path[..end], dir.id()?);
+            }
             if dir.lstat(b".git")?.is_some() {
                 return Err(Error::UnsupportedCapability(
                     "checkout into a nested repository",
@@ -3018,7 +3041,7 @@ impl Checkout {
         let mut parents = CloneParents::default();
         for (path, change) in &self.write {
             failpoint("checkout.before-leaf")?;
-            let (parent, leaf) = parents.open(wt, path)?;
+            let (parent, leaf) = parents.open(wt, path, |_, _| {})?;
             if change.is_symlink() {
                 parent.symlink(&change.data, leaf)?;
             } else if let Some(donor) = write_file(
@@ -3240,7 +3263,6 @@ impl Checkout {
         donors: Option<&Donors>,
     ) -> Result<BTreeSet<&[u8]>, Error> {
         const FEWEST: usize = 16;
-        const LANE: usize = 256;
         if self.write.len() < FEWEST
             || super::object::failpoint_active()
             || !self.case_moves.is_empty()
@@ -3266,10 +3288,27 @@ impl Checkout {
             }
         }
         groups.retain(|(_, files)| files.len() >= FEWEST);
-        let mut staged = Vec::with_capacity(groups.len());
-        for (dir, files) in groups {
-            staged.push(StagedDirectory::create(self, wt, dir, files)?);
+        // Each active directory can pin both its root and its parent.
+        let batch = checkout_batch(crate::fsx::descriptor_limit(), checkout_lanes());
+        let mut groups = groups.into_iter();
+        let mut published = BTreeSet::new();
+        while !groups.as_slice().is_empty() {
+            let staged = groups
+                .by_ref()
+                .take(batch)
+                .map(|(dir, files)| StagedDirectory::create(self, wt, dir, files))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.fill_directories(&staged)?;
+            for stage in staged {
+                published.insert(stage.publish(self, wt)?);
+            }
         }
+        Ok(published)
+    }
+
+    #[cfg(unix)]
+    fn fill_directories(&self, staged: &[StagedDirectory<'_>]) -> Result<(), Error> {
+        const LANE: usize = 256;
         let jobs: Vec<_> = staged
             .iter()
             .flat_map(|stage| stage.files.chunks(LANE).map(move |files| (stage, files)))
@@ -3289,9 +3328,15 @@ impl Checkout {
                 let mut parents = CloneParents::default();
                 for &(path, change) in files {
                     let name = &path[stage.dir.len() + 1..];
-                    let (parent, leaf) = parents.open(&stage.root, name)?;
+                    let (parent, leaf) =
+                        parents.open(&stage.root, name, |dir, id| stage.record(dir, id))?;
                     if change.is_symlink() {
                         parent.symlink(&change.data, leaf)?;
+                        let meta = parent
+                            .lstat(leaf)?
+                            .filter(|m| m.kind == Kind::Symlink)
+                            .ok_or_else(|| WorkflowError::ChangedPath(path.clone()))?;
+                        stage.record(name, meta.id);
                     } else {
                         let mode = if change.leaf.mode == 0o100755 {
                             0o777
@@ -3299,6 +3344,7 @@ impl Checkout {
                             0o666
                         };
                         let mut file = parent.create_new(leaf, mode)?;
+                        stage.record(name, crate::fsx::file_id(&file)?);
                         self.write_content(&mut file, change, &mut reader)?;
                     }
                     if self.stamps {
@@ -3330,11 +3376,7 @@ impl Checkout {
                 Ok(())
             })?;
         }
-        drop(jobs);
-        staged
-            .into_iter()
-            .map(|stage| stage.publish(self, wt))
-            .collect()
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -4127,7 +4169,7 @@ impl Drop for StagedLeaf {
 }
 
 /// A directory under construction beside its final name. Dropping it before
-/// publication removes exactly the entries it was asked to create.
+/// publication removes only entries recorded after successful creation.
 #[cfg(unix)]
 struct StagedDirectory<'a> {
     dir: &'a [u8],
@@ -4135,6 +4177,7 @@ struct StagedDirectory<'a> {
     parent: Anchor,
     name: Vec<u8>,
     root: Anchor,
+    created: std::sync::Mutex<BTreeMap<&'a [u8], crate::fsx::FileId>>,
     published: bool,
 }
 
@@ -4159,8 +4202,24 @@ impl<'a> StagedDirectory<'a> {
             parent,
             name,
             root,
+            created: Default::default(),
             published: false,
         })
+    }
+
+    fn record(&self, name: &'a [u8], id: crate::fsx::FileId) {
+        self.created
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name, id);
+    }
+
+    fn owned(&self) -> Result<bool, Error> {
+        let id = self.root.id()?;
+        Ok(self
+            .parent
+            .lstat(&self.name)?
+            .is_some_and(|m| m.kind == Kind::Dir && m.id == id))
     }
 
     fn publish(mut self, plan: &Checkout, wt: &Anchor) -> Result<&'a [u8], Error> {
@@ -4185,20 +4244,91 @@ impl<'a> StagedDirectory<'a> {
 #[cfg(unix)]
 impl Drop for StagedDirectory<'_> {
     fn drop(&mut self) {
-        if self.published {
+        if self.published || !matches!(self.owned(), Ok(true)) {
             return;
         }
-        let mut dirs = BTreeSet::new();
-        for (path, _) in &self.files {
-            let name = &path[self.dir.len() + 1..];
-            dirs.extend(parents(name));
-            let _ = self.root.unlink(name);
+        // Reverse path order visits descendants before their parents.
+        let created = self
+            .created
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (&name, &id) in created.iter().rev() {
+            if let Ok(Some(meta)) = self.root.lstat(name)
+                && meta.id == id
+            {
+                if meta.kind == Kind::Dir {
+                    let _ = self.root.rmdir(name);
+                } else {
+                    let _ = self.root.unlink(name);
+                }
+            }
         }
-        for dir in dirs.into_iter().rev() {
-            let _ = self.root.rmdir(dir);
+        if matches!(self.owned(), Ok(true)) {
+            let _ = self.parent.rmdir(&self.name);
         }
-        let _ = self.parent.rmdir(&self.name);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_cleanup_preserves_replacements() -> Result<(), Error> {
+    let tmp = tempfile::tempdir()?;
+    let parent = Anchor::open(tmp.path(), crate::fsx::Root::Worktree)?;
+    let stage = || -> Result<StagedDirectory<'static>, Error> {
+        assert!(parent.mkdir(b"private")?);
+        Ok(StagedDirectory {
+            dir: b"final",
+            files: Vec::new(),
+            parent: parent.clone(),
+            name: b"private".to_vec(),
+            root: parent.sub(b"private")?,
+            created: Default::default(),
+            published: false,
+        })
+    };
+    let first = stage()?;
+    std::fs::rename(tmp.path().join("private"), tmp.path().join("moved"))?;
+    assert!(parent.mkdir(b"private")?);
+    drop(first);
+    assert!(parent.lstat(b"private")?.is_some());
+    parent.rmdir(b"private")?;
+
+    let second = stage()?;
+    for name in [b"ours".as_slice(), b"replaced"] {
+        let file = second.root.create_new(name, 0o600)?;
+        second.record(name, crate::fsx::file_id(&file)?);
+    }
+    let dir = tmp.path().join("private");
+    std::fs::rename(dir.join("replaced"), dir.join("saved"))?;
+    std::fs::write(dir.join("replaced"), b"foreign")?;
+    drop(second);
+    assert!(!dir.join("ours").exists());
+    assert_eq!(std::fs::read(dir.join("replaced"))?, b"foreign");
+    Ok(())
+}
+
+#[test]
+fn checkout_validates_a_tree_batch_before_reading_more_siblings() -> Result<(), Error> {
+    let tmp = tempfile::tempdir()?;
+    let repo = crate::write::init(tmp.path(), &Default::default())?;
+    let blob = repo.write_blob(b"not a tree")?;
+    let mut data = Vec::new();
+    for i in 0..64 {
+        write!(data, "40000 d{i:02}\0")?;
+        data.extend_from_slice(blob.as_bytes());
+    }
+    // A missing later tree must never be read past an invalid first batch.
+    data.extend_from_slice(b"40000 z\0");
+    data.extend_from_slice(&[1; 20]);
+    let root = repo.write_loose_object(crate::ObjectKind::Tree, &data)?;
+    let local = LocalRepository::discover(tmp.path())?;
+    let db = local.store.object_database().map_err(boxed)?;
+    let result = local.flatten_tree(&db, root.oid());
+    assert!(
+        matches!(&result, Err(error) if error.to_string().contains("malformed tree type")),
+        "{result:?}"
+    );
+    Ok(())
 }
 
 /// Publish one leaf through a private temporary entry; return the verified

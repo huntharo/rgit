@@ -10763,6 +10763,60 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::binary_conflict_keeps_our_bytes_and_the_merged_mode"
     },
+    "REQ-PARITY-657": {
+      "statement": "A private worktree apply journal replays streamed images in field order after interruption before the first replacement.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::interrupted_apply_recovers_a_streamed_private_image"
+    },
+    "REQ-PARITY-658": {
+      "statement": "Apply reopens the repository after reading input and refuses a changed common directory or worktree before mutation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::apply_rechecks_redirects_after_discovery"
+    },
+    "REQ-PARITY-659": {
+      "statement": "Bulk apply publishes newly created directories in batches bounded by the open descriptor limit on Unix.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::bulk_apply_bounds_open_directories"
+    },
+    "REQ-PARITY-660": {
+      "statement": "Cleanup of an unpublished checkout directory preserves replacement directories and replaced entries on Unix.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/switch.rs::staged_cleanup_preserves_replacements"
+    },
+    "REQ-PARITY-661": {
+      "statement": "Each patch section has at most one million lines, including an unterminated final line.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/patch_exchange/stream.rs::section_line_limit_counts_an_unterminated_final_line"
+    },
+    "REQ-PARITY-662": {
+      "statement": "Apply enforces the aggregate file and hunk record limit during parsing across all input files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/patch_exchange/stream.rs::record_budget_is_charged_while_parsing"
+    },
+    "REQ-PARITY-663": {
+      "statement": "A corrupt loose commit takes precedence over a packed copy during batched commit-graph verification.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::packed_walk_checks_loose_interior_commits"
+    },
+    "REQ-PARITY-664": {
+      "statement": "Checkout validates a bounded batch of sibling trees before reading another batch.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/switch.rs::checkout_validates_a_tree_batch_before_reading_more_siblings"
+    },
+    "REQ-PARITY-665": {
+      "statement": "A literal end-of-file marker in an added line does not disable the hunk's end anchor.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/patch_exchange/stream.rs::literal_eof_marker_in_an_addition_keeps_the_eof_anchor"
+    },
     "REQ-PARITY-613": {
       "statement": "Blame supports committed and worktree symlinks (120000) without following link targets on disk, matching C Git across mode transitions, renames, copies, -L, -w, --reverse, and SHA-1/SHA-256 while rejecting directories and gitlinks.",
       "tier": "os_oracle",
