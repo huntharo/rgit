@@ -471,7 +471,9 @@ impl Anchor {
         self.inner.rename_lock(file, to, mode)
     }
 
-    #[cfg(windows)]
+    /// Observe identity and kind from one handle. Only regular files may
+    /// be read for content.
+    #[cfg(any(unix, windows))]
     pub(crate) fn open_observation(&self, rel: &[u8]) -> Result<(File, Meta), Error> {
         self.inner.open_observation(rel)
     }

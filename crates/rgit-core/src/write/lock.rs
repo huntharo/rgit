@@ -1093,9 +1093,9 @@ fn uncertain(target: PathBuf, ours: Identity, observed: ObservedTarget) -> Error
 }
 
 fn observe_anchored(root: &Anchor, target: &[u8], ours: Identity) -> Option<ObservedTarget> {
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     let opened = root.open_observation(target);
-    #[cfg(not(windows))]
+    #[cfg(not(any(unix, windows)))]
     let opened = root.open_read(target);
     match opened {
         Ok((file, metadata)) => {
@@ -1784,6 +1784,15 @@ mod tests {
                 id: directory.parts()
             }
         );
+        #[cfg(any(unix, windows))]
+        {
+            let root = Anchor::open(&dir, crate::fsx::Root::GitDir)?;
+            assert_eq!(
+                observe_anchored(&root, b"HEAD", ours).as_ref(),
+                Some(&observed)
+            );
+            assert!(root.open_read(b"HEAD").is_err());
+        }
         assert!(
             observed.to_string().contains("not a regular file"),
             "{observed}"
