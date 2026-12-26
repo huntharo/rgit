@@ -2,6 +2,9 @@
 
 use crate::KernelError;
 
+pub mod delta;
+pub mod plan;
+
 pub const HEADER_LEN: u64 = 12;
 
 /// The first record byte carries the object type between the continuation
