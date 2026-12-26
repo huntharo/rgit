@@ -4046,10 +4046,14 @@ along the diffed paths. An unresolvable explicit `--attr-source` or
 unresolvable `attr.tree` falls back cleanly and a valid non-tree object uses an
 empty attribute tree. Driver settings (`diff.<driver>.xfuncname`, `funcname`,
 and `binary`) are read from the full configuration stack, including `-c`
-overrides. An attribute file that cannot be read (a symbolic link, a directory,
-an oversized or unreadable file) holds no rules for headings. C Git also warns
-about some of these. Only `diff` applies drivers: `diff-tree -p` uses the
-default rule, and `show`, `log -p` and `format-patch` print no heading text.
+overrides. An unsupported `core.attributesFile` path (such as a repo-local path
+escaping the repository) is refused explicitly, while a missing or unreadable
+attribute file (a symbolic link, a directory, an oversized or unreadable file)
+holds no rules for headings. C Git also warns about some of these. For
+worktree-side diffs, conversion attributes (`text`, `eol`, `crlf`, `filter` and
+`ident`) still consult the worktree snapshot rather than the selected attribute
+tree. Only `diff` applies drivers: `diff-tree -p` uses the default rule, and
+`show`, `log -p` and `format-patch` print no heading text.
 
 `--ignore-cr-at-eol` ignores one CR before LF and preserves other
 whitespace and unterminated lines. `--ignore-blank-lines` drops a change of

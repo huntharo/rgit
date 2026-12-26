@@ -62,6 +62,10 @@ struct Source<'a> {
     /// so comparisons that never inspect content (e.g. `--name-only` or empty
     /// diffs) match C Git by avoiding unnecessary revision resolution.
     attr_tree: AttrTreeState,
+    /// Unsupported `core.attributesFile` error (e.g., repo-local path outside
+    /// the worktree) deferred until attributes are actually consulted so
+    /// unsupported config is refused explicitly rather than silently ignored.
+    configure_error: Option<Error>,
 }
 
 enum AttrTreeState {
@@ -79,12 +83,19 @@ enum AttrTreeState {
 /// Ancestor-stack `.gitattributes` reader over one tree object.
 ///
 /// Only traverses ancestor directories along each queried path (`O(depth)` per
-/// unique directory) and ignores non-regular entries (symlinks, subtrees,
-/// gitlinks) to match C Git safely.
+/// unique directory), decodes each ancestor tree at most once into a sorted
+/// subtree index for `O(log W)` child lookup and `O(1)` `.gitattributes`
+/// lookup, and ignores non-regular entries (symlinks, subtrees, gitlinks) to
+/// match C Git safely.
 struct TreeAttributes {
     root: ObjectId,
-    root_bytes: Option<Vec<u8>>,
-    stack: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    root_tree: Option<DecodedTree>,
+    stack: Vec<(Vec<u8>, Option<DecodedTree>)>,
+}
+
+struct DecodedTree {
+    gitattributes: Option<ObjectId>,
+    subtrees: Vec<(Vec<u8>, ObjectId)>,
 }
 
 struct Driver {
@@ -158,6 +169,13 @@ impl<'a> Headings<'a> {
             }
         };
 
+        let mut configure_error = None;
+        let record_configure = |res: Result<(), crate::store::Error>, out: &mut Option<Error>| {
+            if let Err(error) = res {
+                *out = Some(error.into());
+            }
+        };
+
         if let Some(settings) = config_settings {
             let mut ignore_case = None;
             let mut attributes_file: Option<&Setting> = None;
@@ -178,7 +196,10 @@ impl<'a> Headings<'a> {
                 }
             }
             attributes.ignore_case = ignore_case;
-            let _ = attributes.configure(&repo.inner, attributes_file);
+            record_configure(
+                attributes.configure(&repo.inner, attributes_file),
+                &mut configure_error,
+            );
         } else {
             let overrides = crate::config_overrides();
             let mut ignore_case = None;
@@ -212,7 +233,10 @@ impl<'a> Headings<'a> {
             }
             attributes.ignore_case = ignore_case;
             if let Some((entry, protected)) = attributes_file.as_ref() {
-                let _ = attributes.configure_entry(&repo.inner, entry, *protected);
+                record_configure(
+                    attributes.configure_entry(&repo.inner, entry, *protected),
+                    &mut configure_error,
+                );
             }
         }
 
@@ -237,6 +261,7 @@ impl<'a> Headings<'a> {
                     explicit,
                     configured: attr_tree_cfg,
                 },
+                configure_error,
             }),
             textconv,
             drivers,
@@ -429,6 +454,9 @@ impl Source<'_> {
     /// The `diff` attribute for `path`. Each directory's rules are read once.
     /// A path with no rule costs no object or index access.
     fn diff_attribute(&mut self, path: &[u8]) -> Result<(Option<Attribute>, bool), Error> {
+        if let Some(error) = self.configure_error.take() {
+            return Err(error);
+        }
         let from_tree = self.resolve_attr_tree()?;
         let directory = parent(path);
         if self.dirs.is_some() && directory != self.directory.as_slice() {
@@ -502,7 +530,7 @@ impl TreeAttributes {
     fn new(root: ObjectId) -> Self {
         Self {
             root,
-            root_bytes: None,
+            root_tree: None,
             stack: Vec::new(),
         }
     }
@@ -516,15 +544,8 @@ impl TreeAttributes {
             return Ok(None);
         };
         let hash = self.root.kind();
-        if self.root_bytes.is_none() {
-            let (kind, bytes) = objects.read(self.root)?;
-            if kind != ObjectKind::Tree {
-                return Err(Error::UnexpectedKind {
-                    expected: ObjectKind::Tree,
-                    actual: kind,
-                });
-            }
-            self.root_bytes = Some(bytes);
+        if self.root_tree.is_none() {
+            self.root_tree = Some(decode_tree_index(objects, self.root, hash)?);
         }
         let shared = self
             .stack
@@ -534,41 +555,23 @@ impl TreeAttributes {
             .count();
         self.stack.truncate(shared);
         for &component in &components[shared..] {
-            let parent_bytes = if self.stack.is_empty() {
-                self.root_bytes.as_deref()
+            let parent = if self.stack.is_empty() {
+                self.root_tree.as_ref()
             } else {
-                self.stack.last().and_then(|(_, bytes)| bytes.as_deref())
+                self.stack.last().and_then(|(_, tree)| tree.as_ref())
             };
-            let next = match parent_bytes {
-                Some(bytes) => match find_entry_in_tree(bytes, hash, component)? {
-                    Some((TreeMode::Tree, subtree_id)) => {
-                        let (kind, subtree_bytes) = objects.read(subtree_id)?;
-                        if kind != ObjectKind::Tree {
-                            return Err(Error::UnexpectedKind {
-                                expected: ObjectKind::Tree,
-                                actual: kind,
-                            });
-                        }
-                        Some(subtree_bytes)
-                    }
-                    _ => None,
-                },
+            let next = match parent.and_then(|tree| tree.subtree(component)) {
+                Some(subtree_id) => Some(decode_tree_index(objects, subtree_id, hash)?),
                 None => None,
             };
             self.stack.push((component.to_vec(), next));
         }
-        let target_bytes = if components.is_empty() {
-            self.root_bytes.as_deref()
+        let target = if components.is_empty() {
+            self.root_tree.as_ref()
         } else {
-            self.stack.last().and_then(|(_, bytes)| bytes.as_deref())
+            self.stack.last().and_then(|(_, tree)| tree.as_ref())
         };
-        let Some(dir_bytes) = target_bytes else {
-            return Ok(None);
-        };
-        // Ignore symlinks, directories, and gitlinks named `.gitattributes`.
-        let Some((TreeMode::File | TreeMode::Executable, blob_id)) =
-            find_entry_in_tree(dir_bytes, hash, b".gitattributes")?
-        else {
+        let Some(blob_id) = target.and_then(|tree| tree.gitattributes) else {
             return Ok(None);
         };
         let (kind, bytes) = objects.read(blob_id)?;
@@ -579,6 +582,49 @@ impl TreeAttributes {
     }
 }
 
+impl DecodedTree {
+    fn subtree(&self, name: &[u8]) -> Option<ObjectId> {
+        self.subtrees
+            .binary_search_by(|(entry_name, _)| entry_name.as_slice().cmp(name))
+            .ok()
+            .map(|idx| self.subtrees[idx].1)
+    }
+}
+
+fn decode_tree_index(
+    objects: &mut InspectionObjects,
+    id: ObjectId,
+    hash: HashKind,
+) -> Result<DecodedTree, Error> {
+    let (kind, data) = objects.read(id)?;
+    if kind != ObjectKind::Tree {
+        return Err(Error::UnexpectedKind {
+            expected: ObjectKind::Tree,
+            actual: kind,
+        });
+    }
+    let mut gitattributes = None;
+    let mut subtrees = Vec::new();
+    for entry in decode_tree(&data, hash)? {
+        match entry.mode {
+            TreeMode::Tree => subtrees.push((entry.name.to_vec(), entry.oid.into())),
+            // Ignore symlinks, directories, and gitlinks named `.gitattributes`.
+            TreeMode::File | TreeMode::Executable if entry.name == b".gitattributes" => {
+                gitattributes = Some(entry.oid.into());
+            }
+            _ => {}
+        }
+    }
+    // Git orders directory entries with a virtual trailing `/`, which can differ
+    // from plain byte order when names share prefixes (`a-b` vs `a`). Sort by
+    // raw component name once per tree for exact binary search.
+    subtrees.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(DecodedTree {
+        gitattributes,
+        subtrees,
+    })
+}
+
 fn attr_dir_components(name: &[u8]) -> Option<Vec<&[u8]>> {
     let prefix = name.strip_suffix(b".gitattributes")?;
     if prefix.is_empty() {
@@ -586,17 +632,6 @@ fn attr_dir_components(name: &[u8]) -> Option<Vec<&[u8]>> {
     }
     let dir = prefix.strip_suffix(b"/")?;
     Some(dir.split(|&b| b == b'/').collect())
-}
-
-fn find_entry_in_tree(
-    data: &[u8],
-    hash: HashKind,
-    target: &[u8],
-) -> Result<Option<(TreeMode, ObjectId)>, Error> {
-    Ok(decode_tree(data, hash)?
-        .into_iter()
-        .find(|entry| entry.name == target)
-        .map(|entry| (entry.mode, entry.oid.into())))
 }
 
 fn os_string_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
@@ -663,5 +698,67 @@ impl Heading {
             return Ok(Some(span));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        inspection::DECODED_TREE_ROWS,
+        write::{CommitRequest, InitOptions, Signature},
+    };
+
+    #[test]
+    fn tree_attributes_decode_each_parent_once_across_many_siblings() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let local = crate::write::init(dir.path(), &InitOptions::default())?;
+        let repo = Repository::discover(dir.path())?;
+        let attr_blob = local.write_blob(b"*.c diff=cpp\n")?;
+        let file_blob = local.write_blob(b"int f(void) { return 0; }\n")?;
+
+        let width = 200usize;
+        let sub_text =
+            format!("100644 blob {attr_blob}\t.gitattributes\n100644 blob {file_blob}\tf.c\n");
+        let sub_id = local.mktree(sub_text.as_bytes(), false, false)?;
+        let root_text: String = (0..width)
+            .map(|i| format!("040000 tree {sub_id}\td{i:04}\n"))
+            .collect();
+        let root_id = local.mktree(root_text.as_bytes(), false, false)?;
+        let sig = Signature {
+            name: b"Test".to_vec(),
+            email: b"t@example.invalid".to_vec(),
+            seconds: 1_767_300_000,
+            offset_minutes: 0,
+        };
+        let req = CommitRequest {
+            author: sig.clone(),
+            committer: sig,
+            message: b"root\n".to_vec(),
+            allow_empty: false,
+        };
+        let _ = local.commit_tree(root_id, &[], &req)?;
+
+        let common = repo.common_anchor()?;
+        let mut objects = InspectionObjects::new(&repo, &common)?;
+        let mut decoded_by_siblings = Vec::new();
+        for changed in [10usize, 50, 200] {
+            let mut tree_attrs = TreeAttributes::new(root_id);
+            DECODED_TREE_ROWS.set(0);
+            for i in 0..changed {
+                let attr_path = format!("d{i:04}/.gitattributes");
+                let bytes = tree_attrs.read_gitattributes(&mut objects, attr_path.as_bytes())?;
+                assert_eq!(bytes.as_deref(), Some(b"*.c diff=cpp\n".as_slice()));
+            }
+            decoded_by_siblings.push(DECODED_TREE_ROWS.get());
+        }
+        // Root tree (200 entries) is decoded ONCE, plus 2 entries per visited sibling:
+        // 10 -> 220, 50 -> 300, 200 -> 600 (linear O(W + M), never quadratic O(M * W)!).
+        assert_eq!(
+            decoded_by_siblings,
+            vec![width + 2 * 10, width + 2 * 50, width + 2 * 200],
+            "parent tree must be decoded once regardless of changed sibling count"
+        );
+        Ok(())
     }
 }

@@ -264,3 +264,72 @@ fn bare_attr_tree_lookup_is_o_depth_independent_of_total_directories() -> Result
     );
     Ok(())
 }
+
+/// Changing files across many sibling directories under a wide root reads the
+/// root tree at most once and each touched sibling tree once (linear `O(M)`).
+#[test]
+fn bare_attr_tree_lookup_scales_linearly_across_changed_siblings() -> Result {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q", "--bare", "-b", "main"])?;
+    git(root, &["config", "gc.auto", "0"])?;
+
+    let width = 120usize;
+    let mut stream = Vec::new();
+    let attr = b"*.c diff=cpp\n";
+    write!(
+        stream,
+        "commit refs/heads/main\nmark :1\ncommitter Test <t@e.invalid> 1767300000 +0000\ndata 3\none\n"
+    )?;
+    for s in 0..width {
+        write!(
+            stream,
+            "M 100644 inline sib{s:04}/.gitattributes\ndata {}\n",
+            attr.len()
+        )?;
+        stream.extend_from_slice(attr);
+        write!(
+            stream,
+            "M 100644 inline sib{s:04}/f.c\ndata {}\n",
+            C_BEFORE.len()
+        )?;
+        stream.extend_from_slice(C_BEFORE.as_bytes());
+    }
+    stream.push(b'\n');
+
+    write!(
+        stream,
+        "commit refs/heads/main\nmark :2\ncommitter Test <t@e.invalid> 1767300060 +0000\ndata 3\ntwo\nfrom :1\n"
+    )?;
+    for s in 0..width {
+        write!(
+            stream,
+            "M 100644 inline sib{s:04}/f.c\ndata {}\n",
+            C_AFTER.len()
+        )?;
+        stream.extend_from_slice(C_AFTER.as_bytes());
+    }
+    stream.push(b'\n');
+    stream.extend_from_slice(b"reset refs/tags/one\nfrom :1\n\n");
+    stream.extend_from_slice(b"reset refs/tags/two\nfrom :2\n\n");
+    import(root, &stream)?;
+
+    let (_, base_work) = run_diff_with_attr_source(root, None)?;
+    let (attr_patch, attr_work) = run_diff_with_attr_source(root, Some(b"HEAD"))?;
+    assert_eq!(
+        String::from_utf8_lossy(&attr_patch)
+            .matches("@@ -6,5 +6,5 @@ static void cifs_prepare_write(void)")
+            .count(),
+        width
+    );
+    let extra_trees = attr_work
+        .odb_tree_reads
+        .saturating_sub(base_work.odb_tree_reads);
+    // Root tree read once + each of the `width` sibling trees read once (+1 commit peel slack).
+    assert!(
+        extra_trees <= width + 2,
+        "expected <= {} extra tree reads for {width} changed siblings, got {extra_trees}",
+        width + 2
+    );
+    Ok(())
+}

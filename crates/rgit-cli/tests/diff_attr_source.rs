@@ -449,6 +449,26 @@ fn bare_and_worktree_attr_tree_sources_match_git() -> Result {
             assert_same_output(&bare, &args, &envs, &format!("{label} {case}"))?;
         }
 
+        // Unsupported repo-local `core.attributesFile` pointing outside the repository is
+        // refused explicitly (never silently dropped while controlling binary/text output),
+        // while a missing relative file stays absent.
+        git(&bare, &["config", "core.attributesFile", "absent"])?;
+        assert_same_output(
+            &bare,
+            &["diff", "one", "two"],
+            &[],
+            &format!("{label} bare missing core.attributesFile"),
+        )?;
+        git(&bare, &["config", "core.attributesFile", "../outside"])?;
+        let refused = rgit(&bare, &["diff", "one", "two"])?;
+        assert_eq!(
+            refused.status.code(),
+            Some(128),
+            "{label} unsupported core.attributesFile should exit 128: {refused:?}"
+        );
+        assert!(refused.stdout.is_empty());
+        git(&bare, &["config", "--unset", "core.attributesFile"])?;
+
         // Unborn HEAD in bare repo: attr.tree=HEAD succeeds cleanly, --attr-source=HEAD fails 128.
         git(&bare, &["symbolic-ref", "HEAD", "refs/heads/unborn"])?;
         assert_same_output(
