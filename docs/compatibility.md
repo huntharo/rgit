@@ -2767,8 +2767,11 @@ another worktree's private refs; rgit retains them.
   those environments.
 - Recovery verifies all objects from each eligible pack against the published
   local survivors before removing any marker. Even unreachable objects in
-  those packs survive this pass of cruft expiration. Recovery adds a full
-  pack verification pass only when stale pins are being reclaimed.
+  those packs survive this pass of cruft expiration. Cruft expiry also follows
+  dependencies from retained packs, so an independently pinned tree cannot
+  lose its only child. Recovery adds a full pack verification pass only when
+  stale pins are being reclaimed. Its final per-marker comparisons inspect
+  the replacement packs that cover that source, plus the published metadata.
 - GC also removes old unindexed `objects/pack/tmp_pack_*` and `tmp_idx_*`
   regular files with a nonempty alphanumeric suffix. This uses the separate
   `gc.pruneExpire` cutoff (default two weeks), honors `--prune=<date>`,

@@ -432,17 +432,27 @@ compare-and-unlink against writers ignoring those locks.
 
 1. Include the candidate's objects in selection or account for them in
    retained local packs. Protect even unreachable transfer objects and
-   their dependencies from cruft expiry on this pass.
+   their dependencies from cruft expiry on this pass. Retained objects
+   outside the cruft expiry table remain roots, including intermediate trees
+   in independently pinned packs.
 2. Publish the pack, index, requested manifest and bitmap with the normal
    component sync policy. Under the maintenance and manifest guards,
    reopen the local inventory, verify its packed objects and compare the
    final indexes. Every candidate object must occur in that final set.
    Loose copies, alternates and packs about to be retired cannot satisfy
    coverage. An identical output identity survives with only the pin removed.
+   Bind the manifest and bitmap to their publication-lock identities before
+   releasing those locks. Preserve an absent manifest as an expected absence.
+   A newly missing physical output index is a conflict even if the MIDX
+   permits an in-memory reconstruction.
 3. Hold the index and marker locks. Recheck the guards, pack directory,
    replacement generations, source files, local owner death and the
-   marker's identity, mtime and full bytes. Unlink the marker and sync
-   its directory before retiring the old index, pack and sidecars.
+   marker's identity, mtime and full bytes. Check the objects directory from
+   the common-directory anchor as well as the pack directory below it.
+   Coverage records one surviving pack per object and deduplicates those
+   witnesses per source, avoiding repeated scans of unrelated permanent pins.
+   Unlink the marker and sync its directory before retiring the old index,
+   pack and sidecars.
    If a new pin appears, leave the pack. A crash can leave redundant copies
    or the interrupted writer's locks. Remove only confirmed stale locks
    before retrying.

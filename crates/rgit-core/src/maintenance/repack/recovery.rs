@@ -1,6 +1,7 @@
 //! Stale transport pins are candidates until the published pack set has been
 //! independently reopened and the original marker compared under lock.
 use std::{
+    collections::BTreeMap,
     io::Read,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -8,8 +9,8 @@ use std::{
 use rgit_kernel::pack_keep::{MAX_NOTE, expired};
 
 use super::{
-    Anchor, BTreeSet, Error, Inputs, LockFile, MIDX, Meta, PackInventory, ReadSession,
-    RepackOptions, Storage, changed, check_file, failpoint, sibling, sync_dir, unlink_in,
+    Anchor, BTreeSet, Error, Inputs, LockFile, Meta, PackInventory, ReadSession, RepackOptions,
+    Storage, changed, check_file, failpoint, sibling, sync_dir, unlink_in,
 };
 use crate::{
     fsx::FsyncComponent,
@@ -17,7 +18,68 @@ use crate::{
     pack_owner::confirmed_dead,
 };
 
-type PublishedFiles = Vec<(Vec<u8>, Option<Meta>)>;
+/// Bind retirement to the exact manifest and bitmap installed under the
+/// publication locks, even when a swap precedes inventory verification.
+#[derive(Default)]
+pub(super) struct Publication(Vec<(Vec<u8>, Meta)>);
+
+impl Publication {
+    pub(super) fn publish(
+        &mut self,
+        pack: &Anchor,
+        name: &[u8],
+        lock: LockFile<'_>,
+        track: bool,
+        bitmap: bool,
+    ) -> Result<(), Error> {
+        let id = track.then(|| lock.held_id()).transpose()?;
+        if bitmap {
+            lock.publish_replacing_readonly()?;
+        } else {
+            lock.publish_synced()?;
+        }
+        if let Some(id) = id {
+            let meta = pack
+                .lstat(name)?
+                .filter(|meta| meta.id == id)
+                .ok_or_else(|| changed("published pack metadata"))?;
+            self.0.push((name.to_vec(), meta));
+        }
+        Ok(())
+    }
+
+    pub(super) fn confirm(&self, pack: &Anchor) -> Result<(), Error> {
+        for (name, meta) in &self.0 {
+            check_file(pack, name, Some(*meta))?;
+        }
+        Ok(())
+    }
+}
+
+struct Survivor<'a> {
+    name: &'a [u8],
+    index: Option<Meta>,
+    data: Meta,
+}
+
+#[derive(Default)]
+struct Coverage<'a> {
+    packs: Vec<Survivor<'a>>,
+    // Per source, one verified replacement for each OID, deduplicated by
+    // pack. Unrelated pins do not multiply the cost of the two CAS checks.
+    required: BTreeMap<Vec<u8>, BTreeSet<usize>>,
+}
+
+impl Coverage<'_> {
+    fn confirm(&self, pack: &Anchor, index: &[u8]) -> Result<(), Error> {
+        for &slot in &self.required[index] {
+            let survivor = &self.packs[slot];
+            check_file(pack, survivor.name, survivor.index)?;
+            check_file(pack, &sibling(survivor.name, b".pack"), Some(survivor.data))?;
+        }
+        Ok(())
+    }
+}
 
 fn read_note(pack: &Anchor, name: &[u8], expected: Meta) -> Result<Vec<u8>, Error> {
     let (file, opened) = pack.open_read(name)?;
@@ -89,41 +151,53 @@ impl Inputs<'_> {
     /// Check the actual local packs, never loose objects, alternates or the
     /// union of old and new packs. Snapshot their generation around the scan
     /// so a later replacement invalidates this proof before the first unlink.
-    fn coverage(
+    fn coverage<'a>(
         &self,
         storage: &Storage<'_>,
         pack: &Anchor,
-        final_packs: &PackInventory,
-    ) -> Result<PublishedFiles, Error> {
-        let mut generation = Vec::new();
+        final_packs: &'a PackInventory,
+    ) -> Result<Coverage<'a>, Error> {
+        let mut coverage = Coverage::default();
         for name in final_packs.keys() {
-            let data = sibling(name, b".pack");
-            let meta = pack
-                .lstat(&data)?
+            let data = pack
+                .lstat(&sibling(name, b".pack"))?
                 .ok_or_else(|| changed("replacement pack"))?;
-            generation.push((data, Some(meta)));
-            // A retained pack may have an index reconstructed from the MIDX.
-            generation.push((name.clone(), pack.lstat(name)?));
+            let index = pack.lstat(name)?;
+            // Only an originally MIDX-only survivor may lack a physical index.
+            if index.is_none()
+                && (!self.packs.contains_key(name)
+                    || self.pack_files.contains_key(name)
+                    || self.stale.contains_key(name))
+            {
+                return Err(changed("replacement pack index"));
+            }
+            coverage.packs.push(Survivor { name, index, data });
         }
-        generation.push((MIDX.to_vec(), pack.lstat(MIDX)?));
         let visible = ReadSession::new(&storage.db).pack_inventory(true)?;
-        let mut needed: BTreeSet<_> = self
+        let mut needed: BTreeMap<_, _> = self
             .stale
             .keys()
-            .flat_map(|name| self.packs[name].keys().copied())
+            .flat_map(|name| self.packs[name].keys().map(|&id| (id, None)))
             .collect();
-        for (name, rows) in final_packs {
+        for (slot, (name, rows)) in final_packs.iter().enumerate() {
             if visible.get(name) != Some(rows) {
                 return Err(changed("published pack inventory"));
             }
             for id in rows.keys() {
-                needed.remove(id);
+                if let Some(witness) = needed.get_mut(id) {
+                    *witness = Some(slot);
+                }
             }
         }
-        if !needed.is_empty() {
-            return Err(changed("incomplete stale pack coverage"));
+        for name in self.stale.keys() {
+            let mut required = BTreeSet::new();
+            for id in self.packs[name].keys() {
+                let slot = needed[id].ok_or_else(|| changed("incomplete stale pack coverage"))?;
+                required.insert(slot);
+            }
+            coverage.required.insert(name.clone(), required);
         }
-        Ok(generation)
+        Ok(coverage)
     }
 
     pub(super) fn retire_packs(
@@ -140,20 +214,16 @@ impl Inputs<'_> {
         }
         failpoint("maintenance.before-retire")?;
         confirm()?;
-        let generation = if self.stale.is_empty() {
-            Vec::new()
+        storage.confirm_pack_dir(pack)?;
+        let coverage = if self.stale.is_empty() {
+            Coverage::default()
         } else {
             self.coverage(storage, pack, final_packs)?
         };
-        let confirm_generation = || -> Result<(), Error> {
+        let confirm_generation = |index: &[u8]| -> Result<(), Error> {
             confirm()?;
-            if storage.objects.sub(b"pack")?.id()? != pack.id()? {
-                return Err(changed("pack directory"));
-            }
-            for (name, meta) in &generation {
-                check_file(pack, name, *meta)?;
-            }
-            Ok(())
+            storage.confirm_pack_dir(pack)?;
+            coverage.confirm(pack, index)
         };
         // A content-identical output is itself a verified survivor. Remove
         // just its note. Otherwise retain both locks through index retirement.
@@ -162,7 +232,7 @@ impl Inputs<'_> {
             let index_lock = LockFile::acquire_at(pack, index, FsyncComponent::Pack)?;
             let keep_lock = LockFile::acquire_at(pack, &keep, FsyncComponent::PackMetadata)?;
             failpoint("maintenance.before-stale-keep-unlink")?;
-            confirm_generation()?;
+            confirm_generation(index)?;
             let data = sibling(index, b".pack");
             check_file(pack, &data, self.pack_files.get(&data).copied())?;
             if !final_packs.contains_key(index) {
@@ -180,7 +250,7 @@ impl Inputs<'_> {
             failpoint("maintenance.after-stale-keep-unlink")?;
             sync_dir(pack, b"pack", FsyncComponent::PackMetadata)?;
             if !final_packs.contains_key(index) {
-                confirm_generation()?;
+                confirm_generation(index)?;
                 keep_lock.confirm_ownership()?;
                 self.retire_pack(pack, index, include_cruft, &index_lock)?;
             }

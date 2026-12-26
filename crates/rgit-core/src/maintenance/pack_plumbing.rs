@@ -1586,10 +1586,15 @@ pub(super) fn filter_cruft_by_expiration(
     cutoff: u32,
     protected: impl Iterator<Item = Oid>,
 ) -> Result<(), Error> {
+    if mtimes.values().all(|&ts| ts > cutoff) {
+        return Ok(());
+    }
     let mut kept = BTreeSet::new();
     let mut worklist = Vec::new();
+    // A retained pack is outside the expiry table but may point into it.
+    // Every object in such a pack is a root, including intermediate trees.
     for oid in protected {
-        if mtimes.contains_key(&oid) && kept.insert(oid) {
+        if kept.insert(oid) && reader.packed_kind(oid)? != Some(ObjectKind::Blob) {
             worklist.push(oid);
         }
     }

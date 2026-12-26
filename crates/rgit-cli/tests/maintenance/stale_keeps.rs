@@ -544,3 +544,87 @@ fn fetch_pack_notes_round_trip_through_gc() -> Result {
     }
     Ok(())
 }
+
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn stale_keep_refuses_replaced_publication_before_verification() -> Result {
+    use lifecycle_support::crash::Paused;
+    for swap in ["manifest", "index", "ancestor"] {
+        let (tmp, idx) = packed("sha1")?;
+        let root = tmp.path();
+        pin(&idx, "fetch-pack")?;
+        git(root, &["multi-pack-index", "write"])?;
+        let objects = root.join(".git/objects");
+        let midx = objects.join("pack/multi-pack-index");
+        let old_midx = fs::read(&midx)?;
+        commit(root, "new tip")?;
+        let before = ids(root)?;
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgit"));
+        cmd.current_dir(root).args(REPACK_MIDX);
+        let paused = Paused::spawn(&mut cmd, "maintenance.before-retire")?;
+        let saved = root.join("saved");
+        let output = paths(root, "idx")?
+            .into_iter()
+            .find(|p| p != &idx)
+            .ok_or("new pack")?;
+        match swap {
+            "manifest" => {
+                assert_ne!(fs::read(&midx)?, old_midx);
+                fs::rename(&midx, &saved)?;
+                fs::write(&midx, &old_midx)?;
+            }
+            "index" => fs::rename(&output, &saved)?,
+            "ancestor" => {
+                fs::rename(&objects, &saved)?;
+                fs::create_dir_all(objects.join("pack"))?;
+            }
+            _ => unreachable!(),
+        }
+        let out = paused.release()?;
+        match swap {
+            "manifest" => fs::rename(&saved, &midx)?,
+            "index" => fs::rename(&saved, &output)?,
+            "ancestor" => {
+                fs::remove_dir(objects.join("pack"))?;
+                fs::remove_dir(&objects)?;
+                fs::rename(&saved, &objects)?;
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            !out.status.success(),
+            "{swap} unexpectedly succeeded: {out:?}"
+        );
+        assert!(
+            idx.exists()
+                && idx.with_extension("keep").exists()
+                && idx.with_extension("pack").exists(),
+            "{swap}"
+        );
+        healthy(root, &before)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn stale_keep_refuses_new_manifest_during_retirement() -> Result {
+    use lifecycle_support::crash::Paused;
+    let (tmp, idx) = packed("sha256")?;
+    let root = tmp.path();
+    pin(&idx, "fetch-pack")?;
+    git(root, &["multi-pack-index", "write"])?;
+    let midx = root.join(".git/objects/pack/multi-pack-index");
+    let bytes = fs::read(&midx)?;
+    fs::remove_file(&midx)?;
+    commit(root, "new tip")?;
+    let before = ids(root)?;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rgit"));
+    cmd.current_dir(root).args(["repack", "-ad"]);
+    let paused = Paused::spawn(&mut cmd, "maintenance.before-retire")?;
+    fs::write(&midx, bytes)?;
+    let out = paused.release()?;
+    assert!(!out.status.success(), "{out:?}");
+    assert!(idx.exists() && idx.with_extension("keep").exists());
+    healthy(root, &before)
+}

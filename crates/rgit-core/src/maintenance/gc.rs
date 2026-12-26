@@ -452,9 +452,7 @@ fn prune_pack_temps(
         }
         failpoint("maintenance.before-temp-unlink")?;
         guard.confirm_ownership()?;
-        if storage.objects.sub(b"pack")?.id()? != pack.id()? {
-            return Err(super::changed("pack directory"));
-        }
+        storage.confirm_pack_dir(&pack)?;
         if pack.lstat(&[name.as_slice(), b".idx"].concat())?.is_none()
             && pack.lstat(&name)? == Some(meta)
         {

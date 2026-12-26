@@ -781,10 +781,10 @@ impl<'a> Inputs<'a> {
         if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
             return Err(changed("multi-pack-index"));
         }
+        let mut publication = recovery::Publication::default();
         let midx_guard = if let Some(bytes) = &midx {
-            midx_lock
-                .ok_or_else(|| changed("multi-pack-index"))?
-                .publish_synced()?;
+            let lock = midx_lock.ok_or_else(|| changed("multi-pack-index"))?;
+            publication.publish(&pack, MIDX, lock, !self.stale.is_empty(), false)?;
             if options.delete {
                 // C Git can also take this lock. Reacquire and validate the
                 // new contents before unlinking any packs it might index.
@@ -808,7 +808,7 @@ impl<'a> Inputs<'a> {
             if bitmap::read(&pack, name)? != old {
                 return Err(changed("bitmap index"));
             }
-            lock.publish_replacing_readonly()?;
+            publication.publish(&pack, name, lock, !self.stale.is_empty(), true)?;
         }
         failpoint("maintenance.before-prune")?;
         if let Some(guard) = strategy.gc {
@@ -854,6 +854,10 @@ impl<'a> Inputs<'a> {
         }
         self.retire_packs(storage, &pack, &final_packs, retire, false, || {
             transaction.confirm_ownership()?;
+            publication.confirm(&pack)?;
+            if !self.stale.is_empty() && midx.is_none() {
+                check_file(&pack, MIDX, None)?;
+            }
             if let Some(guard) = &midx_guard {
                 guard.confirm_ownership()?;
             }
@@ -938,12 +942,14 @@ impl<'a> Inputs<'a> {
         let mut expired_ids = BTreeSet::new();
         if let Some(cutoff) = cutoff {
             let before: BTreeSet<Oid> = cruft_mtimes.keys().copied().collect();
-            // Even an expired, unreachable object from a recovered transfer
-            // gets a new copy this run. Rescue its older dependencies too.
+            // Protect transfers and retained packs alike. A dependency
+            // can cross a pin boundary before reaching an expirable object.
             let protected = self
                 .stale
                 .keys()
-                .flat_map(|name| self.packs[name].keys().copied());
+                .flat_map(|name| self.packs[name].keys().copied())
+                .filter(|id| !reachable_selected.contains(id))
+                .chain(kept_pack_ids.iter().copied());
             filter_cruft_by_expiration(
                 storage.hash,
                 &mut self.reader,
@@ -1177,6 +1183,7 @@ impl<'a> Inputs<'a> {
         if let Some(staged) = &staged_cruft {
             staged.publish()?;
         }
+        let mut publication = recovery::Publication::default();
         if let Some((lock, old)) = bitmap_lock.take()
             && let Some((name, _)) = &bitmap
         {
@@ -1184,16 +1191,15 @@ impl<'a> Inputs<'a> {
             if bitmap::read(&pack, name)? != old {
                 return Err(changed("bitmap index"));
             }
-            lock.publish_replacing_readonly()?;
+            publication.publish(&pack, name, lock, !self.stale.is_empty(), true)?;
         }
         failpoint("maintenance.before-midx")?;
         if midx::read(&pack, MIDX, storage.hash, PACK_INDEX_LIMIT)? != self.midx {
             return Err(changed("multi-pack-index"));
         }
         let midx_guard = if let Some(bytes) = &midx {
-            midx_lock
-                .ok_or_else(|| changed("multi-pack-index"))?
-                .publish_synced()?;
+            let lock = midx_lock.ok_or_else(|| changed("multi-pack-index"))?;
+            publication.publish(&pack, MIDX, lock, !self.stale.is_empty(), false)?;
             if options.delete {
                 let guard =
                     LockFile::acquire_at(&pack, MIDX, crate::fsx::FsyncComponent::PackMetadata)?;
@@ -1214,6 +1220,10 @@ impl<'a> Inputs<'a> {
         }
         self.retire_packs(storage, &pack, &final_packs, retire, true, || {
             transaction.confirm_ownership()?;
+            publication.confirm(&pack)?;
+            if !self.stale.is_empty() && midx.is_none() {
+                check_file(&pack, MIDX, None)?;
+            }
             if let Some(guard) = &midx_guard {
                 guard.confirm_ownership()?;
             }
