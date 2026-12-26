@@ -1796,11 +1796,14 @@ impl Pack {
         }
     }
 
-    // Long histories revisit nearby delta bases. Retain more of the
-    // small positional windows without increasing the bytes per miss.
+    // Long histories revisit nearby delta bases. Retain larger positional
+    // windows across commits and trees without reading whole huge packs.
     pub(super) fn history_reads(&mut self) {
         if self.windows.window_size == 8 * 1024 {
-            self.windows.max_windows = 64;
+            if self.windows.windows.is_empty() {
+                self.windows.window_size = 32 * 1024;
+            }
+            self.windows.max_windows = 128;
         }
     }
 
