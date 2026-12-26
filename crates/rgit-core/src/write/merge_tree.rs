@@ -742,7 +742,8 @@ impl Repository {
                                     })
                                 }
                             } else {
-                                stages.ours
+                                // A binary conflict keeps our bytes, but the mode merges independently.
+                                stages.ours.map(|leaf| Leaf { mode, ..leaf })
                             }
                         }
                     }

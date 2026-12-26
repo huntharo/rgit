@@ -681,6 +681,40 @@ fn merges_with_renames_match_git() -> Result {
     Ok(())
 }
 
+// Reduced from virtual merge-base seeds 57 and 70. The content conflicts,
+// but only the incoming side changed the executable bit.
+#[test]
+fn binary_conflict_keeps_our_bytes_and_the_merged_mode() -> Result {
+    for (old, new) in [("100644", "100755"), ("100755", "100644")] {
+        let tree = |mode, byte| -> Files { [("bin".into(), (mode, vec![0, byte]))].into() };
+        let base = tree(old, b'O');
+        let ours = tree(old, b'L');
+        let theirs = tree(new, b'R');
+        let mut results = Vec::new();
+        for program in ["git", RGIT] {
+            let temp = forks("sha1", &[&base, &ours, &theirs])?;
+            let root = temp.path();
+            git(root, &["checkout", "-qf", "b1"])?;
+            let mt = run(
+                program,
+                root,
+                &["merge-tree", "--write-tree", "--no-messages", "b1", "b2"],
+                b"",
+            )?;
+            assert_eq!(mt.status.code(), Some(1), "{program} {mt:?}");
+            let out = run(program, root, &["merge", "--no-commit", "b2"], b"")?;
+            assert_eq!(out.status.code(), Some(1), "{program} {out:?}");
+            results.push((
+                listing(root)?,
+                git(root, &["ls-files", "-u"])?.stdout,
+                String::from_utf8(mt.stdout)?,
+            ));
+        }
+        assert_eq!(results[0], results[1], "{old} -> {new}");
+    }
+    Ok(())
+}
+
 /// A failpoint that never fires keeps every step in one thread. Its result
 /// has to be the parallel one, down to conflict files and modes.
 #[test]

@@ -1630,8 +1630,10 @@ the sides present. Text edits separated by unchanged lines are combined.
 Overlapping or adjacent text edits can leave `<<<<<<<`, `=======`, and
 `>>>>>>>` markers, laid out by `merge.conflictStyle` (see
 [conflict styles](#conflict-styles)). The first
-8,000 bytes of each input are checked for NUL. A binary conflict preserves
-the current side on disk. Modify/delete, add/add, conflicting file modes and
+8,000 bytes of each input are checked for NUL. For a binary content conflict,
+`merge` and `merge-tree` keep the current side's bytes. If only the incoming
+side changed the executable bit, both use the incoming mode for the result.
+Modify/delete, add/add, conflicting file modes and
 file/directory conflicts retain their unmerged index entries. A file that
 obstructs a merged directory is relocated to a conflict sibling. Hunk
 selection and conflict names may differ from C Git. Stage the resolution

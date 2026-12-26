@@ -10727,6 +10727,12 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::switch_caches_reused_directories_and_their_descendants"
     },
+    "REQ-PARITY-656": {
+      "statement": "When both sides edit a binary file and only the incoming side changes its executable bit, merge and merge-tree keep the current bytes with the incoming mode and preserve all conflict stages, matching C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::binary_conflict_keeps_our_bytes_and_the_merged_mode"
+    },
     "REQ-PARITY-613": {
       "statement": "Blame supports committed and worktree symlinks (120000) without following link targets on disk, matching C Git across mode transitions, renames, copies, -L, -w, --reverse, and SHA-1/SHA-256 while rejecting directories and gitlinks.",
       "tier": "os_oracle",
