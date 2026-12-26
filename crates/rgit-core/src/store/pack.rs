@@ -1634,6 +1634,19 @@ impl Pack {
             }
             return Ok((kind, data));
         }
+        let (kind, data, end) = self.read_stream(entry, decode, limit)?;
+        self.verify_record_crc(entry, end)?;
+        Ok((kind, data))
+    }
+
+    /// Decode one record and report where the next one starts. The caller
+    /// must authenticate the content.
+    pub(super) fn read_stream(
+        &mut self,
+        entry: Entry,
+        decode: &mut DecodeBuffers,
+        limit: usize,
+    ) -> Result<(Kind, Vec<u8>, u64), Error> {
         let len = self.record_len(entry)?;
         // The MIDX selects an offset into a validated pack. Decode one
         // zlib stream even when the next record has no MIDX entry.
@@ -1656,11 +1669,10 @@ impl Pack {
             inflate_buffered(&mut reader, size, &mut decode.stream, &mut decode.scratch)?
         };
         let end = reader.pos;
-        self.verify_record_crc(entry, end)?;
         if data.len() != size {
             return Err(Error::Malformed("pack entry size"));
         }
-        Ok((kind, data))
+        Ok((kind, data, end))
     }
 
     fn verify_record_crc(&mut self, entry: Entry, end: u64) -> Result<(), Error> {

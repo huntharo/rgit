@@ -81,8 +81,9 @@ pub(super) fn save(
         after,
         index,
         staged: Tree::new(),
-        blobs: BTreeMap::new(),
+        blobs: Default::default(),
         private_images,
+        db: None,
     };
     let mut data = HEADER.to_vec();
     if let Some((old, old_id, new, message)) = branch {

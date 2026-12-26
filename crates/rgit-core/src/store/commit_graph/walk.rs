@@ -714,6 +714,15 @@ impl WalkGraph {
     pub(crate) fn uses_v2(&self) -> bool {
         self.uses_v2
     }
+    /// [`Self::generation`] for a graph whose deferred checks may still fail.
+    pub(crate) fn unproven_generation(&self, pos: u32) -> Result<u64, Error> {
+        let (l, i) = self.local(pos);
+        if self.uses_v2 {
+            l.date(i)
+        } else {
+            Ok(l.level(i))
+        }
+    }
     pub(crate) fn generation(&self, pos: u32) -> u64 {
         let (l, i) = self.local(pos);
         if self.uses_v2 {

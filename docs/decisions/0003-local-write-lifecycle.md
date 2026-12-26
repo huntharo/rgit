@@ -774,3 +774,37 @@ new object. A mismatch publishes nothing.
 process before its nth directory change. `write_crash_cuts` sweeps it over
 add, commit, checkout, switch and merge, checks every state with C Git and
 recovers it from a fresh process.
+
+## Large patches and merges (PWR-1001)
+
+A patch that changes only the worktree does not touch the index or the
+object store, so its journal is the filtered format above for every file. The
+journal is published before the first change and removed after the last. If a
+patch changes one path, one rename or removal publishes all of it. Such a
+patch takes the apply guard and checks its preimage as before, but writes no
+journal.
+
+Such a journal has one owner from its publication to its removal. Once it is
+published, all preimages are compared again, and each one a last time directly
+before its replacement. If the first of these comparisons fails, no path has
+changed. The patch is refused and its journal removed. A patch that also
+replaces the index compares all preimages before its journal appears as well.
+A small plan keeps up to 48 observed directories open. Every use checks that
+each name on the way still leads to the open directory.
+
+A missing directory that receives at least 16 files is built under a private
+`.rgit-checkout-*` name in its parent and then renamed into place without
+replacing anything. Nobody sees a file in it before it is complete. A crash can
+leave the private directory behind, as it can leave a private file. Recovery
+starts from the journal and does not depend on it. With an active failpoint or
+`worktree` in `core.fsync`, each file is still published on its own.
+
+A merge checks the names of its input trees and reads its source and target
+blobs on several threads, encodes the next index while it plans the checkout,
+and refreshes the index while it looks for the merge base. All of that happens
+before the integration journal is published. Problems are reported in path
+order, as by one thread. An active failpoint keeps every step on one thread.
+
+A merge takes the directories of the current commit from the index if they hash
+to its tree. It still requires each of those trees to exist before it changes
+anything, because the result and the index can name any of them.

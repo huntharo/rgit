@@ -25,7 +25,8 @@ use super::{
     sparse_checkout::{SparsePaths, SparseWorking},
     switch::{
         BlobSource, Checkout, Images, IndexSnapshot, Leaf, Tree, TreeSnapshot, changed_paths,
-        encode_index, encode_index_with_trees, entry, indexed_gitlinks, validate_names,
+        encode_index, encode_index_with_trees, entry, exclusive_names, file_conflict,
+        indexed_gitlinks, validate_added_names, validate_names,
     },
 };
 
@@ -543,7 +544,25 @@ impl Repository {
             {
                 vec![base.into()]
             } else {
-                self.integration_bases(old.into(), (*id).into())?
+                // A longer walk. Look at the worktree meanwhile: only the
+                // result decides whether anything needs merging, but unlike
+                // the walk this look can be dropped halfway.
+                let (early, bases) = std::thread::scope(|scope| {
+                    let (local, sparse) = (&history.local, history.sparse.is_some());
+                    let io = crate::fsx::current_io_scope();
+                    let look = (!super::object::failpoint_active())
+                        .then(|| {
+                            std::thread::Builder::new().spawn_scoped(scope, move || {
+                                let _guard = crate::fsx::enter_io_scope(io);
+                                Early::look(local, sparse)
+                            })
+                        })
+                        .and_then(Result::ok);
+                    let bases = self.integration_bases(old.into(), (*id).into());
+                    (look.and_then(|look| look.join().ok().flatten()), bases)
+                });
+                history.early = early;
+                bases?
             });
         }
         let mut remaining = Vec::new();
@@ -650,7 +669,8 @@ impl Repository {
         if fast_forward && !state.squash {
             on_fast_forward(old.into(), first.into());
         }
-        history.begin(&mut state)
+        let early = history.early.take();
+        history.begin(&mut state, early)
     }
 
     pub fn replay(
@@ -768,7 +788,7 @@ impl Repository {
             allow_empty: options.allow_empty,
             signed: history.signer.is_some(),
         };
-        history.begin(&mut state)
+        history.begin(&mut state, None)
     }
 
     pub fn rebase(
@@ -1048,7 +1068,7 @@ impl Repository {
             if up_to_date {
                 return Ok(HistoryOutcome::UpToDate);
             }
-            history.begin(&mut state)
+            history.begin(&mut state, None)
         })();
         if state.rebase.autostash.is_some() && history.local.git.lstat(JOURNAL)?.is_none() {
             history.restore_autostash(&state)?;
@@ -1343,7 +1363,7 @@ impl Repository {
                 history.enable_sparse()?;
             }
             let _guard = history.local.worktrees_lock()?;
-            history.clean_external_merge(&state)?;
+            history.clean_external_merge(&state, None)?;
             return Ok(None);
         }
         if !state.manual_resolution() || state.squash || !matches!(state.phase, Phase::Stopped(_)) {
@@ -1494,7 +1514,37 @@ struct History<'a> {
     resolve_strategy: bool,
     rename_threshold: Option<u8>,
     subtree: Option<Vec<u8>>,
+    early: Option<Early>,
     _fsync: crate::fsx::FsyncPolicyGuard,
+}
+
+/// An index that is already being compared with the worktree.
+struct Early {
+    snapshot: IndexSnapshot,
+    input: crate::inspection::IndexState,
+    refresh: super::index::Refresh,
+    staged: Tree,
+    trees: Option<super::switch::StagedTrees>,
+}
+
+impl Early {
+    /// Load the index and start the refresh that planning needs. Problems are
+    /// left for planning to report, in its own order.
+    fn look(local: &LocalRepository, sparse: bool) -> Option<Self> {
+        let snapshot = IndexSnapshot::read(&local.git).ok()?;
+        let input = snapshot.decode_for_projection(local, sparse).ok()?;
+        let files = (local.workdir().ok()?, &local.store);
+        let refresh = super::index::Refresh::start(&input, files);
+        let staged = indexed_gitlinks(&input.entries, sparse).ok()?;
+        let trees = local.staged_trees(&staged).ok()?;
+        Some(Self {
+            snapshot,
+            input,
+            refresh,
+            staged,
+            trees,
+        })
+    }
 }
 
 impl<'a> History<'a> {
@@ -1900,6 +1950,7 @@ impl<'a> History<'a> {
             resolve_strategy: false,
             rename_threshold: None,
             subtree: None,
+            early: None,
             _fsync,
         })
     }
@@ -2011,7 +2062,12 @@ impl<'a> History<'a> {
         Ok(())
     }
 
-    fn clean_external_merge(&self, state: &State) -> Result<(), Error> {
+    /// `checked` is an index snapshot already found free of conflicts.
+    fn clean_external_merge(
+        &self,
+        state: &State,
+        checked: Option<&IndexSnapshot>,
+    ) -> Result<(), Error> {
         let git = &self.local.git;
         if !externally_finished(git, state)?
             || State::load(git, self.local.hash())?
@@ -2023,7 +2079,9 @@ impl<'a> History<'a> {
             return Err(WorkflowError::Conflict(JOURNAL.to_vec()).into());
         }
         let snapshot = IndexSnapshot::read(git)?;
-        self.indexed(&snapshot)?;
+        if checked.is_none_or(|checked| checked.bytes() != snapshot.bytes()) {
+            self.indexed(&snapshot)?;
+        }
         remove_file(git, JOURNAL)
     }
 
@@ -2064,11 +2122,11 @@ impl<'a> History<'a> {
 
     fn base(
         &self,
-        left: Oid,
-        right: Oid,
+        [left, right]: [Oid; 2],
         reader: &mut crate::store::odb::ReadSession<&ObjectDatabase>,
         ours: &TreeSnapshot,
         theirs: &Tree,
+        ready: Option<Result<TreeSnapshot, Error>>,
         strategy: StrategyOptions,
     ) -> Result<(Tree, Vec<u8>, Blobs), Error> {
         const MAX_RESOLVE_BASES: usize = 64;
@@ -2084,9 +2142,11 @@ impl<'a> History<'a> {
         }
         match bases.as_slice() {
             [base] => Ok((
-                self.local
-                    .snapshot_tree(reader, base.oid(), Some(ours))?
-                    .leaves,
+                match ready {
+                    Some(ready) => ready?,
+                    None => self.local.snapshot_tree(reader, base.oid(), Some(ours))?,
+                }
+                .leaves,
                 abbrev(base.oid())?,
                 Blobs::new(),
             )),
@@ -2369,17 +2429,17 @@ impl<'a> History<'a> {
         Ok(())
     }
 
-    fn begin(&self, state: &mut State) -> Result<HistoryOutcome, Error> {
+    fn begin(&self, state: &mut State, early: Option<Early>) -> Result<HistoryOutcome, Error> {
         // Refuse overlaps and planning limits before even taking the
         // worktree lock. install rechecks the snapshot and observed paths.
-        let plan = self.prepare(state)?;
+        let plan = self.prepare(state, early)?;
         let guard = self.local.worktrees_lock()?;
         self.no_operation()?;
         self.local
             .check_head(&state.original_head, Some(state.original))?;
         self.preflight_state(state)?;
         if let Some(previous) = State::load(&self.local.git, self.local.hash())? {
-            self.clean_external_merge(&previous)?;
+            self.clean_external_merge(&previous, Some(&plan.snapshot))?;
         }
         let deferred =
             self.stop_before_commit && !plan.merge_heads.is_empty() && plan.plan.stages.is_empty();
@@ -2494,14 +2554,14 @@ impl<'a> History<'a> {
                                 self.advance(state, None)?;
                             }
                             Control::Reset(_) | Control::Merge { .. } => {
-                                let plan = self.prepare(state)?;
+                                let plan = self.prepare(state, None)?;
                                 self.install(state, plan, false)?;
                             }
                         }
                     } else if state.action(state.position) == ReplayAction::Drop {
                         self.advance(state, None)?;
                     } else {
-                        let plan = self.prepare(state)?;
+                        let plan = self.prepare(state, None)?;
                         self.install(state, plan, false)?;
                     }
                 }
@@ -2525,25 +2585,42 @@ impl<'a> History<'a> {
         }
     }
 
-    fn prepare(&self, state: &State) -> Result<Prepared, Error> {
+    fn prepare(&self, state: &State, early: Option<Early>) -> Result<Prepared, Error> {
         self.local.check_head(&state.head(), Some(state.current))?;
         let snapshot = IndexSnapshot::read(&self.local.git)?;
-        let mut input = self.decode(&snapshot)?;
-        let staged = indexed_gitlinks(&input.entries, self.sparse.is_some())?;
         let files = (self.local.workdir()?, &self.local.store);
-        let refresh = super::index::Refresh::start(&input, files);
+        let (mut input, refresh, looked) = match early {
+            Some(early)
+                if early.snapshot.bytes() == snapshot.bytes()
+                    && early.snapshot.modified() == snapshot.modified() =>
+            {
+                let looked = Some((early.staged, early.trees));
+                (early.input, Some(early.refresh), looked)
+            }
+            _ => (self.decode(&snapshot)?, None, None),
+        };
+        let (staged, trees) = match looked {
+            Some(looked) => looked,
+            None => (
+                indexed_gitlinks(&input.entries, self.sparse.is_some())?,
+                None,
+            ),
+        };
+        let refresh = refresh.unwrap_or_else(|| super::index::Refresh::start(&input, files));
         let mut reader = crate::store::odb::ReadSession::new(&self.db);
-        let current = if state.kind == HistoryKind::Merge {
+        let (current, staged) = if state.kind == HistoryKind::Merge {
             self.local
-                .indexed_snapshot(&mut reader, state.current, &staged)?
+                .integration_snapshot(&mut reader, state.current, staged, trees)?
         } else {
             let mut current = TreeSnapshot::default();
             current.leaves = self.base_tree(state)?;
-            current
+            (current, Some(staged))
         };
         let ours = &current.leaves;
+        // Only an index that differs from the current commit matters.
+        let staged = staged.filter(|staged| staged != ours);
         let carry = state.fast_forward && !state.squash;
-        if !carry && &staged != ours {
+        if !carry && staged.is_some() {
             return Err(WorkflowError::ChangedPath(b"index".to_vec()).into());
         }
         let target = match state.control() {
@@ -2667,20 +2744,28 @@ impl<'a> History<'a> {
                         Vec::new(),
                     )
                 };
+                let mut ready = None;
                 let mut theirs = match theirs {
                     Some(id) => {
-                        other = self.local.snapshot_tree(&mut reader, id, Some(&current))?;
+                        // Their tree and a single merge base are independent.
+                        let base = match self.merge_bases.as_deref() {
+                            Some([base]) if !merge_heads.is_empty() => Some(base.oid()),
+                            _ => None,
+                        };
+                        (other, ready) =
+                            self.local
+                                .snapshot_pair(&mut reader, &self.db, id, base, &current)?;
                         std::mem::take(&mut other.leaves)
                     }
                     None => Tree::new(),
                 };
                 let (base, base_label, mut pending) = if !merge_heads.is_empty() {
                     self.base(
-                        state.current,
-                        target,
+                        [state.current, target],
                         &mut reader,
                         &current,
                         &theirs,
+                        ready.take(),
                         state.strategy,
                     )?
                 } else {
@@ -2727,6 +2812,7 @@ impl<'a> History<'a> {
                     (!pending.is_empty()).then_some(&pending),
                     state.strategy,
                 )?;
+                discard((base, theirs));
                 if state.rebase.fix_whitespace {
                     for (id, bytes) in std::mem::take(&mut pending) {
                         plan.blobs.save(&self.local.git, id, &bytes)?;
@@ -2753,7 +2839,6 @@ impl<'a> History<'a> {
                 }
                 (plan, Some(request), merge_heads)
             };
-        drop(reader);
         known_trees.extend(other.tree_ids());
         let mut paths = changed_paths(ours, &plan.worktree);
         let planned_trees = if state.kind == HistoryKind::Merge && !state.fast_forward {
@@ -2766,9 +2851,10 @@ impl<'a> History<'a> {
         } else {
             None
         };
+        drop(reader);
         // Only the index carries unrelated staged changes. The checkout
         // delta, journal tree and published commit stay HEAD -> target.
-        let overlay = if carry && &staged != ours {
+        let overlay = if carry && let Some(staged) = staged {
             Some(IntegrationPlan::clean(fast_forward_index(
                 ours,
                 staged,
@@ -2782,7 +2868,12 @@ impl<'a> History<'a> {
         // snapshot_tree already validated every target name. Merging
         // staged entries into that tree can introduce a fresh collision.
         if !carry || overlay.is_some() {
-            validate_names(&self.local, index_plan.worktree.keys().map(Vec::as_slice))?;
+            let [_, added] = exclusive_names(ours, &index_plan.worktree);
+            validate_added_names(
+                &self.local,
+                &index_plan.worktree,
+                added.iter().map(|(path, _)| path.as_slice()),
+            )?;
         }
         let wt = self.local.workdir()?;
         let projection = if self.sparse.is_some() {
@@ -2795,9 +2886,6 @@ impl<'a> History<'a> {
         } else {
             SparsePaths::default()
         };
-        refresh.finish(&mut input, files);
-        let bytes =
-            index_plan.index(self.local.hash(), &input, &projection.skipped, &known_trees)?;
         // As in a fast-forward, a clean two-head merge only replaces
         // the planned delta. Keep whole-tree checks for conflicts, replay,
         // sparse projection and squash, whose recovery sets differ.
@@ -2831,7 +2919,12 @@ impl<'a> History<'a> {
             }
             checkout_source = Some(source);
         }
-        let mut checkout =
+        let hash = self.local.hash();
+        let encode = || {
+            refresh.finish(&mut input, files);
+            index_plan.index(hash, &input, &projection.skipped, &known_trees)
+        };
+        let plan_checkout = || {
             if carry && request.is_none() && plan.blobs.is_empty() && plan.stages.is_empty() {
                 Checkout::fast_forward(&self.local, wt, ours, &plan.worktree, &paths, &self.db)
             } else {
@@ -2845,22 +2938,39 @@ impl<'a> History<'a> {
                     (&self.db, Some(&plan.blobs)),
                 )
             }
-            .map_err(|error| {
-                if state.kind == HistoryKind::Merge
-                    && !state.squash
-                    && let Error::Other(cause) = &error
-                    && let Some(WorkflowError::ChangedPath(path)) = cause.downcast_ref()
-                    && !ours.contains_key(path)
-                    && index_plan.worktree.contains_key(path)
-                {
-                    return boxed(UntrackedMerge {
-                        fast_forward: state.fast_forward,
-                        path: path.clone(),
-                        source: error,
-                    });
-                }
-                error
-            })?;
+        };
+        let (bytes, checkout) = if super::object::failpoint_active() {
+            (encode()?, plan_checkout())
+        } else {
+            let io = crate::fsx::current_io_scope();
+            std::thread::scope(|scope| -> Result<_, Error> {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    encode()
+                })?;
+                let checkout = plan_checkout();
+                let bytes = worker
+                    .join()
+                    .map_err(|_| Error::UnsupportedCapability("index encoder panicked"))??;
+                Ok((bytes, checkout))
+            })?
+        };
+        let mut checkout = checkout.map_err(|error| {
+            if state.kind == HistoryKind::Merge
+                && !state.squash
+                && let Error::Other(cause) = &error
+                && let Some(WorkflowError::ChangedPath(path)) = cause.downcast_ref()
+                && !ours.contains_key(path)
+                && index_plan.worktree.contains_key(path)
+            {
+                return boxed(UntrackedMerge {
+                    fast_forward: state.fast_forward,
+                    path: path.clone(),
+                    source: error,
+                });
+            }
+            error
+        })?;
         if delta_only {
             // Use the very snapshot that checkout confirms at each barrier.
             // A prior scan of a detached parent cannot authorize recreation.
@@ -2881,6 +2991,7 @@ impl<'a> History<'a> {
                 &self.db,
             )?;
         }
+        discard((current.leaves, input));
         Ok(Prepared {
             planned_trees,
             checkout,
@@ -4450,6 +4561,14 @@ impl Error {
     }
 }
 
+/// Free large collections of paths without making the caller wait.
+fn discard<T: Send + 'static>(value: T) {
+    if !super::object::failpoint_active() {
+        // Without another thread, the value is dropped here.
+        let _ = std::thread::Builder::new().spawn(move || drop(value));
+    }
+}
+
 struct Prepared {
     planned_trees: Option<super::commit::TreePlan>,
     checkout: Checkout,
@@ -4654,34 +4773,58 @@ impl IntegrationPlan {
             )?,
             None => super::merge_tree::Alignment::default(),
         };
+        // Alignment can add names to a side. Only this tree is known to be free
+        // of file and directory conflicts.
+        let head = ours;
         let [base, ours, theirs] = trees
             .as_ref()
             .map(<[_; 3]>::each_ref)
             .unwrap_or([base, ours, theirs]);
-        aligned.split_types([base, ours, theirs], labels, Some(history.local.workdir()?))?;
+        // Where their side equals the base, our side is the result. Only the
+        // other paths, and those the alignment singled out, need resolving.
+        let mut paths = changed_paths(base, theirs);
+        aligned.split_types(
+            [base, ours, theirs],
+            &paths,
+            labels,
+            Some(history.local.workdir()?),
+        )?;
+        paths.extend(
+            aligned
+                .tree
+                .keys()
+                .chain(&aligned.nested_conflicts)
+                .chain(&aligned.force_conflict)
+                .filter(|path| {
+                    [base, ours, theirs]
+                        .iter()
+                        .any(|tree| tree.contains_key(*path))
+                })
+                .cloned(),
+        );
+        let mut worktree = ours.clone();
+        for path in paths.iter().chain(aligned.conflicts.keys()) {
+            worktree.remove(path);
+        }
+        worktree.extend(aligned.tree);
         let mut plan = Self {
-            worktree: aligned.tree,
+            worktree,
             stages: aligned.conflicts,
             blobs: Images::default(),
         };
-        let paths: BTreeSet<_> = base
-            .keys()
-            .chain(ours.keys())
-            .chain(theirs.keys())
-            .collect();
         for path in &paths {
             let stages = Stages {
-                base: base.get(*path).copied(),
-                ours: ours.get(*path).copied(),
-                theirs: theirs.get(*path).copied(),
+                base: base.get(path).copied(),
+                ours: ours.get(path).copied(),
+                theirs: theirs.get(path).copied(),
             };
-            if plan.stages.contains_key(*path) {
+            if plan.stages.contains_key(path) {
                 continue;
             }
             let result = match super::merge_tree::resolve_path(history.repo, path, stages)? {
                 EntryPlan::Resolved(leaf) => {
-                    if aligned.nested_conflicts.contains(*path) {
-                        plan.stages.insert((*path).clone(), stages);
+                    if aligned.nested_conflicts.contains(path) {
+                        plan.stages.insert(path.clone(), stages);
                     }
                     leaf
                 }
@@ -4694,12 +4837,12 @@ impl IntegrationPlan {
                             merge::Favor::Ours => Some(a),
                             merge::Favor::Theirs => Some(b),
                             merge::Favor::None | merge::Favor::Union => {
-                                plan.stages.insert((*path).clone(), stages);
+                                plan.stages.insert(path.clone(), stages);
                                 Some(a)
                             }
                         }
                     } else {
-                        plan.stages.insert((*path).clone(), stages);
+                        plan.stages.insert(path.clone(), stages);
                         stages.ours.or(stages.theirs)
                     }
                 }
@@ -4795,19 +4938,19 @@ impl IntegrationPlan {
                     {
                         BlobPlan::Clean(data) => {
                             if mode_conflict
-                                || aligned.force_conflict.contains(*path)
-                                || aligned.nested_conflicts.contains(*path)
+                                || aligned.force_conflict.contains(path)
+                                || aligned.nested_conflicts.contains(path)
                             {
-                                plan.stages.insert((*path).clone(), stages);
+                                plan.stages.insert(path.clone(), stages);
                             }
                             Some(data)
                         }
                         BlobPlan::Conflict(data) => {
-                            plan.stages.insert((*path).clone(), stages);
+                            plan.stages.insert(path.clone(), stages);
                             Some(data)
                         }
                         BlobPlan::BinaryConflict => {
-                            plan.stages.insert((*path).clone(), stages);
+                            plan.stages.insert(path.clone(), stages);
                             None
                         }
                     };
@@ -4816,12 +4959,13 @@ impl IntegrationPlan {
                         plan.blobs.save(&history.local.git, oid, &data)?;
                         Some(Leaf { oid, mode })
                     } else {
-                        stages.ours
+                        // A binary conflict keeps our bytes, but the mode merges independently.
+                        stages.ours.map(|leaf| Leaf { mode, ..leaf })
                     }
                 }
             };
             if let Some(leaf) = result {
-                plan.worktree.insert((*path).clone(), leaf);
+                plan.worktree.insert(path.clone(), leaf);
             }
         }
         if !aligned_blobs.is_empty() {
@@ -4861,12 +5005,20 @@ impl IntegrationPlan {
         }
         // A directory and a file cannot occupy the same path. Keep the
         // descendants and put the obstructing file at a conflict sibling.
+        let [_, added] = exclusive_names(head, &plan.worktree);
+        let added = added.iter().map(|(path, _)| path.as_slice());
+        if file_conflict(&plan.worktree, added).is_none() {
+            return Ok(plan);
+        }
         let collisions: Vec<_> =
             merge::file_directory_conflicts(plan.worktree.keys().map(Vec::as_slice))
                 .into_iter()
                 .map(<[u8]>::to_vec)
                 .collect();
-        let path_index: BTreeSet<&[u8]> = paths.iter().map(|path| path.as_slice()).collect();
+        let path_index: BTreeSet<&[u8]> = [base, ours, theirs]
+            .into_iter()
+            .flat_map(|tree| tree.keys().map(Vec::as_slice))
+            .collect();
         let mut conflict_name_work = 0;
         for path in collisions {
             let leaf = plan

@@ -61,11 +61,12 @@ pub(super) fn run_apply(
     let files = &args.target.files;
     for file in if files.is_empty() { &stdin[..] } else { files } {
         let reader: Box<dyn std::io::BufRead> = if file == Path::new("-") {
+            input.reserve(crate::runner::stdin_size());
             crate::runner::stdin()
         } else {
-            Box::new(std::io::BufReader::new(fs::File::open(
-                directory.join(file),
-            )?))
+            let file = fs::File::open(directory.join(file))?;
+            input.reserve(file.metadata()?.len());
+            Box::new(std::io::BufReader::new(file))
         };
         input.read(
             reader,

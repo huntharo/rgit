@@ -2,7 +2,7 @@
 //! Shallow cuts and grafts always use the full walk with effective parents.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::io::Read;
 
 use bstr::ByteSlice;
@@ -43,6 +43,11 @@ struct Graph {
 }
 
 /// One byte per touched position, with no allocation for untouched slabs.
+/// Graph rows verified together, and the fewest that are worth a thread.
+const PAINT_BATCH: usize = 32 * 1024;
+const PAINT_LANE: usize = 1024;
+const PAINT_LANES: usize = 6;
+
 #[derive(Default)]
 struct Paint {
     slabs: Vec<Option<Box<[u8; 1024]>>>,
@@ -54,6 +59,7 @@ struct Paint {
 
 const BOTH: u8 = 3;
 const COVERED: u8 = 4;
+const POPPED: u8 = 8;
 
 /// Count `more` retained items against a caller's budget.
 fn charge(
@@ -79,35 +85,42 @@ impl Paint {
         )
     }
 
+    /// Color a row. Returns false for one that was already popped: then the
+    /// generations do not descend, as they do in every verified graph.
     fn mark(
         &mut self,
         graph: &WalkGraph,
         pos: u32,
         bits: u8,
         limits: GraphLimits,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let slab = pos as usize / 1024;
         if self.slabs.len() <= slab {
             self.slabs.resize_with(slab + 1, || None);
         }
         let flags =
             &mut self.slabs[slab].get_or_insert_with(|| Box::new([0; 1024]))[pos as usize % 1024];
+        if *flags & POPPED != 0 {
+            return Ok(false);
+        }
         if *flags == 0 {
             charge(&mut self.rows, 1, "commits", limits.max_commits)?;
             self.pending
-                .push((graph.generation(pos), graph.time(pos), pos));
+                .push((graph.unproven_generation(pos)?, graph.time(pos), pos));
             self.live += 1;
         }
         if bits & COVERED != 0 && *flags & COVERED == 0 {
             self.live -= 1;
         }
         *flags |= bits;
-        Ok(())
+        Ok(true)
     }
 
     // Strictly descending generations ensure all child colors arrive before
-    // a row is popped. Covered rows must still propagate while any live row
-    // remains, or a redundant older common ancestor might escape.
+    // a row is popped. The graph is still being verified, so give up on one
+    // that breaks this instead of counting a row twice. Covered rows must
+    // still propagate while any live row remains, or a redundant older common
+    // ancestor might escape.
     fn bases(
         &mut self,
         graph: &WalkGraph,
@@ -116,17 +129,19 @@ impl Paint {
         mut validate: impl FnMut(u32, &[u32]) -> Result<bool, Error>,
     ) -> Result<Option<Vec<u32>>, Error> {
         for &(pos, bits) in seeds {
-            self.mark(graph, pos, bits, limits)?;
+            if !self.mark(graph, pos, bits, limits)? {
+                return Ok(None);
+            }
         }
         let mut bases = Vec::new();
         while self.live != 0 {
             let Some((_, _, pos)) = self.pending.pop() else {
                 return Ok(None);
             };
-            let Some(slab) = &self.slabs[pos as usize / 1024] else {
+            let Some(slab) = &mut self.slabs[pos as usize / 1024] else {
                 return Ok(None);
             };
-            let mut flags = slab[pos as usize % 1024];
+            let mut flags = std::mem::replace(&mut slab[pos as usize % 1024], POPPED);
             if flags & COVERED == 0 {
                 self.live -= 1;
                 if flags == BOTH {
@@ -143,7 +158,9 @@ impl Paint {
                 return Ok(None);
             }
             for &p in parents.iter() {
-                self.mark(graph, p, flags, limits)?;
+                if !self.mark(graph, p, flags, limits)? {
+                    return Ok(None);
+                }
             }
         }
         Ok(Some(bases))
@@ -151,6 +168,64 @@ impl Paint {
 }
 
 impl Repository {
+    /// Whether each graph row names exactly the parents its commit object has.
+    fn rows_match(
+        &self,
+        graph: &WalkGraph,
+        rows: &[(u32, Vec<u32>)],
+        common: &crate::fsx::Anchor,
+        objects: &mut crate::inspection::InspectionObjects,
+    ) -> Result<bool, Error> {
+        let check = |objects: &mut crate::inspection::InspectionObjects,
+                     rows: &[(u32, Vec<u32>)]|
+         -> Result<bool, Error> {
+            let ids: Vec<_> = rows.iter().map(|&(pos, _)| graph.id(pos)).collect();
+            let parents: BTreeMap<_, _> = ids.iter().copied().zip(rows).collect();
+            objects.visit_commits(&ids, |id, data| {
+                let Some((_, parents)) = parents.get(&id) else {
+                    return Ok(false);
+                };
+                Ok(commit_parents(data, self.object_hash())?
+                    .iter()
+                    .map(|p| p.oid())
+                    .eq(parents.iter().map(|&p| graph.id(p))))
+            })
+        };
+        let lanes = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(PAINT_LANES))
+            .min(rows.len() / PAINT_LANE);
+        // A lazy fetch must stay in one session.
+        if lanes < 2 || !objects.local_only() {
+            return check(objects, rows);
+        }
+        // Rows come in walk order, so each lane gets its own span of history.
+        let mut chunks = rows.chunks(rows.len().div_ceil(lanes));
+        let first = chunks.next().unwrap_or_default();
+        let io = crate::fsx::current_io_scope();
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for chunk in chunks {
+                let (io, check) = (io.clone(), &check);
+                workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = crate::fsx::enter_io_scope(io);
+                    let mut objects = crate::inspection::InspectionObjects::new(self, common)?;
+                    check(&mut objects, chunk)
+                })?);
+            }
+            // Report the first problem in walk order.
+            let mut valid = check(objects, first);
+            for worker in workers {
+                let next = worker
+                    .join()
+                    .map_err(|_| Error::UnsupportedCapability("graph verifier panicked"))?;
+                if matches!(valid, Ok(true)) {
+                    valid = next;
+                }
+            }
+            valid
+        })
+    }
+
     fn painted_bases(
         &self,
         roots: &[ObjectId],
@@ -164,42 +239,87 @@ impl Repository {
         {
             return Ok(None);
         }
-        let graph = match WalkGraph::load(&common.sub(b"objects")?, self.object_hash()) {
-            Ok(Some(graph)) => graph,
-            Ok(None)
-            | Err(
+        let distrusted = |error: &crate::store::Error| {
+            matches!(
+                error,
                 crate::store::Error::Malformed(_)
-                | crate::store::Error::GenerationMismatch(_)
-                | crate::store::Error::Checksum(_),
-            ) => return Ok(None),
-            Err(e) => return Err(e.into()),
+                    | crate::store::Error::GenerationMismatch(_)
+                    | crate::store::Error::Checksum(_)
+            )
         };
+        let graph = match WalkGraph::load_deferred(&common.sub(b"objects")?, self.object_hash()) {
+            Ok(Some(graph)) => graph,
+            Ok(None) => return Ok(None),
+            Err(error) if distrusted(&error) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        // The walk needs a fraction of the rows, and the checks cover all of
+        // them. Run both at once and use the answer only when both succeed.
+        let (proven, walked) = std::thread::scope(|scope| {
+            let verify = std::thread::Builder::new()
+                .name("rgit-graph-verify".into())
+                .spawn_scoped(scope, || graph.verify_deferred());
+            let walked = self.paint_graph(&graph, roots, limits, &common);
+            let proven = match verify {
+                Ok(worker) => worker
+                    .join()
+                    .unwrap_or(Err(crate::store::Error::Malformed("graph check failed"))),
+                Err(_) => graph.verify_deferred(),
+            };
+            (proven, walked)
+        });
+        match proven {
+            Ok(()) => walked,
+            Err(error) if distrusted(&error) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The merge bases according to `graph`, whose rows are compared with the
+    /// object store. The caller must still prove the generation numbers.
+    fn paint_graph(
+        &self,
+        graph: &WalkGraph,
+        roots: &[ObjectId],
+        limits: GraphLimits,
+        common: &crate::fsx::Anchor,
+    ) -> Result<Option<Vec<ObjectId>>, Error> {
         // An internally consistent cache can still disagree with the ODB.
         // Verify only edges contributing to the answer, including for merge.
-        let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+        let mut objects = crate::inspection::InspectionObjects::new(self, common)?;
         // Both phases draw on the same budgets.
         let mut paint = Paint::default();
         let Some((mut found, seeds)) =
-            self.paint_unindexed(&graph, roots, limits, &mut paint, &mut objects)?
+            self.paint_unindexed(graph, roots, limits, &mut paint, &mut objects)?
         else {
             return Ok(None);
         };
         if !graph.uses_v2()
-            && seeds
-                .iter()
-                .any(|&(p, _)| graph.generation(p) == crate::store::commit_graph::MAX_LEVEL)
+            && seeds.iter().any(|&(p, _)| {
+                graph.unproven_generation(p).ok() == Some(crate::store::commit_graph::MAX_LEVEL)
+            })
         {
             return Ok(None);
         }
-        let Some(bases) = paint.bases(&graph, &seeds, limits, |pos, parents| {
-            let (kind, data) = objects.read(graph.id(pos).into())?;
-            Ok(kind == ObjectKind::Commit
-                && commit_parents(&data, self.object_hash())?
-                    .iter()
-                    .map(|p| p.oid())
-                    .eq(parents.iter().map(|&p| graph.id(p))))
-        })?
-        else {
+        // Collect the rows the walk relies on and verify them in batches: their
+        // commits are usually adjacent in a pack. No answer leaves this
+        // function before every row behind it has been verified.
+        let mut rows = Vec::new();
+        let walked = paint.bases(graph, &seeds, limits, |pos, parents| {
+            rows.push((pos, parents.to_vec()));
+            if rows.len() < PAINT_BATCH {
+                return Ok(true);
+            }
+            let valid = self.rows_match(graph, &rows, common, &mut objects)?;
+            rows.clear();
+            Ok(valid)
+        });
+        // A walk over wrong rows can also run into a limit. Such a graph is
+        // not trusted either, so judge the rows before reporting the error.
+        if !self.rows_match(graph, &rows, common, &mut objects)? {
+            return Ok(None);
+        }
+        let Some(bases) = walked? else {
             return Ok(None);
         };
         found.extend(bases.into_iter().map(|pos| ObjectId::from(graph.id(pos))));

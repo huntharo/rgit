@@ -1,7 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound,
+};
 
 use crate::{Error, IndexEntry, Repository};
 
+use super::super::{branch::parents, switch::exclusive_names};
 use super::{Leaf, Tree};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -72,29 +76,61 @@ pub(in crate::write) fn renames(
     if threshold > 100 {
         return Err(Error::UnsupportedCapability("rename threshold above 100%"));
     }
+    let [left_removed, left_added] = exclusive_names(base, left);
+    let [right_removed, right_added] = exclusive_names(base, right);
+    let policy = repo.directory_renames()?;
+    // A move matters only if the other side changed the file, or added files
+    // to a directory that the move may have carried away.
+    let changed = |other: &Tree, path: &[u8]| other.get(path) != base.get(path);
+    let (left_emptied, right_emptied) = match policy {
+        Policy::Disabled => Default::default(),
+        Policy::Move | Policy::Conflict => (
+            emptied(base, left, &right_added),
+            emptied(base, right, &left_added),
+        ),
+    };
     let mut result = Renames {
-        left: detect(base, left, threshold, &mut read)?,
-        right: detect(base, right, threshold, &mut read)?,
+        left: detect(
+            &left_removed,
+            &left_added,
+            threshold,
+            |path| changed(right, path) || under(&left_emptied, path),
+            &mut read,
+        )?,
+        right: detect(
+            &right_removed,
+            &right_added,
+            threshold,
+            |path| changed(left, path) || under(&right_emptied, path),
+            &mut read,
+        )?,
         moves: Vec::new(),
     };
-    let conflict = match repo.directory_renames()? {
-        Policy::Disabled => return Ok(result),
+    let conflict = match policy {
+        Policy::Disabled => {
+            result.keep_changed(base, left, right);
+            return Ok(result);
+        }
         Policy::Move => false,
         Policy::Conflict => true,
     };
     let mut moves = Vec::new();
     let mut destinations = BTreeSet::new();
     let mut ambiguous = BTreeSet::new();
-    for (ours, added, renamed, pairs) in [
-        (true, left, right, &result.right),
-        (false, right, left, &result.left),
+    for (ours, added, new, renamed, pairs) in [
+        (true, left, &left_added, right, &result.right),
+        (false, right, &right_added, left, &result.left),
     ] {
+        if pairs.is_empty() {
+            continue;
+        }
         let directories = directories(renamed, pairs);
-        for path in added
-            .keys()
-            .filter(|path| !base.contains_key(*path) && !renamed.contains_key(*path))
+        for path in new
+            .iter()
+            .map(|(path, _)| *path)
+            .filter(|path| !renamed.contains_key(*path))
         {
-            let Some((old, new)) = super::super::branch::parents(path)
+            let Some((old, new)) = parents(path)
                 .rev()
                 .find_map(|part| directories.get_key_value(part))
             else {
@@ -122,41 +158,77 @@ pub(in crate::write) fn renames(
     }
     moves.retain(|movement| !ambiguous.contains(&movement.to));
     result.moves = moves;
+    result.keep_changed(base, left, right);
     Ok(result)
 }
 
+impl Renames {
+    /// Drop each pair whose source the other side left alone: the merge takes
+    /// the removal and the addition as they are.
+    fn keep_changed(&mut self, base: &Tree, left: &Tree, right: &Tree) {
+        self.left
+            .retain(|from, _| right.get(from) != base.get(from));
+        self.right
+            .retain(|from, _| left.get(from) != base.get(from));
+    }
+}
+
+/// The directories of `base` that no longer exist on `side`, but in which the
+/// other side `added` files.
+fn emptied<'a>(base: &Tree, side: &Tree, added: &[(&'a Vec<u8>, &Leaf)]) -> BTreeSet<&'a [u8]> {
+    let holds = |tree: &Tree, dir: &[u8]| {
+        let prefix = [dir, b"/"].concat();
+        tree.range::<[u8], _>((Bound::Included(prefix.as_slice()), Bound::Unbounded))
+            .next()
+            .is_some_and(|(path, _)| path.starts_with(&prefix))
+    };
+    let mut seen = BTreeSet::new();
+    let mut found = BTreeSet::new();
+    for (path, _) in added {
+        for dir in parents(path) {
+            if seen.insert(dir) && !holds(side, dir) && holds(base, dir) {
+                found.insert(dir);
+            }
+        }
+    }
+    found
+}
+
+fn under(directories: &BTreeSet<&[u8]>, path: &[u8]) -> bool {
+    !directories.is_empty() && parents(path).any(|dir| directories.contains(dir))
+}
+
 fn detect(
-    base: &Tree,
-    side: &Tree,
+    removed: &[(&Vec<u8>, &Leaf)],
+    added: &[(&Vec<u8>, &Leaf)],
     threshold: u8,
+    relevant: impl Fn(&[u8]) -> bool,
     read: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
-    let convert = |path: &Vec<u8>, leaf: &Leaf| IndexEntry {
-        path: path.clone(),
-        mode: leaf.mode,
-        id: leaf.oid.into(),
-        stage: 0,
-        assume_unchanged: false,
-        skip_worktree: false,
-        intent_to_add: false,
+    let convert = |rows: &[(&Vec<u8>, &Leaf)]| -> Vec<_> {
+        rows.iter()
+            .filter(|(_, leaf)| leaf.mode != crate::submodule::GITLINK)
+            .map(|&(path, leaf)| IndexEntry {
+                path: path.clone(),
+                mode: leaf.mode,
+                id: leaf.oid.into(),
+                stage: 0,
+                assume_unchanged: false,
+                skip_worktree: false,
+                intent_to_add: false,
+            })
+            .collect()
     };
-    let removed: Vec<_> = base
-        .iter()
-        .filter(|(path, leaf)| leaf.mode != crate::submodule::GITLINK && !side.contains_key(*path))
-        .map(|(path, leaf)| convert(path, leaf))
-        .collect();
-    let added: Vec<_> = side
-        .iter()
-        .filter(|(path, leaf)| leaf.mode != crate::submodule::GITLINK && !base.contains_key(*path))
-        .map(|(path, leaf)| convert(path, leaf))
-        .collect();
+    let removed = convert(removed);
+    let added = convert(added);
     if removed.is_empty() || added.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let pairs = crate::rename::detect(
+    let pairs = crate::rename::detect_merge(
         &removed.iter().collect::<Vec<_>>(),
         &added.iter().collect::<Vec<_>>(),
         threshold,
+        |entry| relevant(&entry.path),
         read,
     )?;
     Ok(pairs

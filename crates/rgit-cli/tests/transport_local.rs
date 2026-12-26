@@ -352,7 +352,19 @@ fn local_shallow_transport_matches_c_git() -> Result {
                 git(&actual, &["rev-list", "--count", "HEAD"])?.stdout,
                 b"3\n"
             );
-            git(&actual, &["fetch", "--unshallow"])?;
+            // Let Git finish any repack before the next fetch and fsck.
+            // Detached maintenance can remove loose objects mid-scan.
+            git(
+                &actual,
+                &[
+                    "-c",
+                    "maintenance.autoDetach=false",
+                    "-c",
+                    "gc.autoDetach=false",
+                    "fetch",
+                    "--unshallow",
+                ],
+            )?;
             run(&actual, &["fetch", "--tags"])?;
             run(&cgit, &["fetch", "--unshallow"])?;
             assert_eq!(

@@ -1138,6 +1138,13 @@ impl ReadSession<ObjectDatabase> {
     }
 }
 
+impl<'a> ReadSession<&'a ObjectDatabase> {
+    /// The database this session reads, for opening another one beside it.
+    pub(crate) fn source(&self) -> &'a ObjectDatabase {
+        self.db
+    }
+}
+
 impl ReadSession<&ObjectDatabase> {
     /// Speculative tree reads must use the same local pack snapshot.
     /// Decline alternate and lazy stores and leave wide trees to the
@@ -1478,7 +1485,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     pub(crate) fn is_packed(&mut self, oid: Oid) -> Result<bool, Error> {
         self.with_points(|_, catalog| {
             Ok(match catalog {
-                Some(catalog) => catalog.lookup(oid)?.is_some(),
+                Some(catalog) => catalog.contains(oid)?,
                 None => false,
             })
         })
@@ -1811,6 +1818,75 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             .object;
             Ok(Arc::unwrap_or_clone(object))
         })
+    }
+
+    /// Read those of the `wanted` commits that are stored near each other in
+    /// a local pack, and take them out of the set. History that is walked
+    /// together is usually packed together, so each index lookup also tries
+    /// the records after its own. Such a record has no index entry to trust:
+    /// it is identified by hashing its content. The rest stay in `wanted`.
+    pub(crate) fn read_packed_commits(
+        &mut self,
+        wanted: &mut BTreeSet<Oid>,
+        order: impl IntoIterator<Item = Oid>,
+        mut visit: impl FnMut(Oid, &[u8]) -> Result<bool, Error>,
+    ) -> Result<bool, Error> {
+        /// Unrelated records to pass over before another lookup is cheaper.
+        const MISSES: usize = 32;
+        /// Results held before they are handed out.
+        const BATCH: usize = 1024;
+        for oid in order {
+            if !wanted.contains(&oid) {
+                continue;
+            }
+            let mut next = None;
+            loop {
+                let (found, resume) = self.with_points(|db, catalog| {
+                    let mut found = Vec::new();
+                    let Some(catalog) = catalog else {
+                        return Ok((found, None));
+                    };
+                    let (slot, mut offset) = match next {
+                        Some(at) => at,
+                        None => match catalog.lookup(oid)? {
+                            Some((slot, entry)) if catalog.slots[slot].point.is_some() => {
+                                (slot, entry.offset)
+                            }
+                            _ => return Ok((found, None)),
+                        },
+                    };
+                    let mut misses = 0;
+                    while found.len() < BATCH {
+                        // A bad record ends the run. If a wanted commit is
+                        // behind it, reading that by name reports the problem.
+                        let Some((id, data, end)) = catalog.commit_at(db, slot, offset)? else {
+                            return Ok((found, None));
+                        };
+                        if wanted.contains(&id) {
+                            found.push((id, data));
+                            misses = 0;
+                        } else {
+                            misses += 1;
+                            if misses > MISSES {
+                                return Ok((found, None));
+                            }
+                        }
+                        offset = end;
+                    }
+                    Ok((found, Some((slot, offset))))
+                })?;
+                for (id, data) in found {
+                    if wanted.remove(&id) && !visit(id, &data)? {
+                        return Ok(false);
+                    }
+                }
+                if resume.is_none() || wanted.is_empty() {
+                    break;
+                }
+                next = resume;
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn auto_abbrev(&mut self) -> Result<usize, Error> {
@@ -3952,6 +4028,19 @@ impl Catalog {
         Ok(None)
     }
 
+    /// [`Self::lookup`] for membership only. A single positional index then
+    /// answers from its name table, without a page of each parallel table.
+    fn contains(&mut self, oid: Oid) -> Result<bool, CatalogError> {
+        if self.midx.is_empty()
+            && let [slot] = self.slots.as_mut_slice()
+            && let Some(point) = &mut slot.point
+        {
+            bump_pack_idx_search();
+            return Ok(point.contains(oid)?);
+        }
+        Ok(self.lookup(oid)?.is_some())
+    }
+
     fn local_base(&mut self, slot: usize, base: Oid) -> Result<Option<Entry>, CatalogError> {
         if let Some(point) = &mut self.slots[slot].point {
             Ok(point.find(base)?)
@@ -4077,6 +4166,49 @@ impl Catalog {
         slot.pack
             .as_mut()
             .ok_or_else(|| Error::Malformed("pack slot").into())
+    }
+
+    /// The commit stored at `offset`, named by its content, and the offset of
+    /// the record after it. `None` for anything else, including damage.
+    fn commit_at(
+        &mut self,
+        db: &ObjectDatabase,
+        slot: usize,
+        offset: u64,
+    ) -> Result<Option<(Oid, Vec<u8>, u64)>, CatalogError> {
+        /// Commits are small. Leave an unusual one to the ordinary reader.
+        const LIMIT: usize = 1024 * 1024;
+        let entry = Entry::from_offset(offset, None);
+        let mut decode = self.decode.take().unwrap_or_default();
+        let Ok((kind, data, end)) = self.open_pack(slot)?.read_stream(entry, &mut decode, LIMIT)
+        else {
+            return Ok(None);
+        };
+        self.decode = Some(decode);
+        let data = match kind {
+            pack::Kind::Object(ObjectKind::Commit) => data,
+            pack::Kind::Object(_) => return Ok(None),
+            pack::Kind::Offset(_) | pack::Kind::Reference(_) => {
+                let cache = BaseCache::Session;
+                match ReadSession::<ObjectDatabase>::resolve_entry(
+                    Some(db),
+                    self,
+                    slot,
+                    entry,
+                    cache,
+                    None,
+                    LIMIT,
+                ) {
+                    Ok(resolved) if resolved.object.kind == ObjectKind::Commit => {
+                        Arc::unwrap_or_clone(resolved.object).data
+                    }
+                    Err(error @ CatalogError::Unavailable(_)) => return Err(error),
+                    _ => return Ok(None),
+                }
+            }
+        };
+        let id = loose::object_id(self.hash, ObjectKind::Commit, &data)?;
+        Ok(Some((id, data, end)))
     }
 
     fn read(

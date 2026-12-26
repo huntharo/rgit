@@ -1,4 +1,5 @@
-//! Exhaustive crash simulation for add, commit, checkout and merge (ADR-0003).
+//! Exhaustive crash simulation for add, apply, commit, checkout and merge
+//! (ADR-0003).
 //!
 //! `RGIT_TEST_CRASH_AT=n` kills the process before its nth directory change,
 //! so a sweep reaches every on-disk state, not only the named failpoints.
@@ -174,7 +175,49 @@ fn staged(root: &Path) -> Result {
     Ok(())
 }
 
+/// Leave the staged changes behind as a patch, and the worktree as it was.
+fn as_patch(root: &Path) -> Result {
+    git(root, &["add", "-A"])?;
+    let patch = git(root, &["diff", "--cached", "--binary", "HEAD"])?.stdout;
+    git(root, &["reset", "-q", "--hard"])?;
+    git(root, &["clean", "-fdxq"])?;
+    Ok(fs::write(root.join(".git/patch"), patch)?)
+}
+
+/// Large new directories are built aside, next to files changed in place.
+fn bulk_patch(root: &Path) -> Result {
+    for i in 0..18 {
+        write(root, &format!("bulk/{}/{i}", i % 3), b"bulk\n")?;
+        write(root, &format!("dir/fresh/{i}"), b"fresh\n")?;
+    }
+    write(root, "bulk/tool", b"#!/bin/sh\n")?;
+    fs::set_permissions(root.join("bulk/tool"), fs::Permissions::from_mode(0o755))?;
+    relink(root, "0/0", "bulk/link")?;
+    write(root, "few/one", b"one\n")?;
+    write(root, "edit", b"patched\n")?;
+    write(root, "ours", b"patched\n")?;
+    fs::remove_file(root.join("mode"))?;
+    as_patch(root)
+}
+
+fn small_patch(root: &Path) -> Result {
+    write(root, "dir/sub/edit", b"patched\n")?;
+    as_patch(root)
+}
+
 const CASES: &[Case] = &[
+    Case {
+        name: "bulk patch",
+        prepare: bulk_patch,
+        args: &["apply", ".git/patch"],
+        recover: &[&["apply", ".git/patch"]],
+    },
+    Case {
+        name: "small patch",
+        prepare: small_patch,
+        args: &["apply", ".git/patch"],
+        recover: &[&["apply", ".git/patch"]],
+    },
     Case {
         name: "checkout",
         prepare: nothing,
@@ -346,6 +389,8 @@ macro_rules! sweeps {
 }
 
 sweeps! {
+    bulk_patch_recovers_from_every_cut: "bulk patch",
+    small_patch_recovers_from_every_cut: "small patch",
     checkout_recovers_from_every_cut: "checkout",
     switch_recovers_from_every_cut: "switch",
     path_checkout_recovers_from_every_cut: "path checkout",

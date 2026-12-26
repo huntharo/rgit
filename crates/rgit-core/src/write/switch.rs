@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read, Write},
+    sync::Arc,
 };
 
 use crate::inspection::{IndexState, StoredEntry, validate_path};
@@ -21,6 +22,7 @@ use crate::{
     fsx::{Anchor, Kind, Meta},
     store::{
         attributes::{Attribute, AttributeRules, from_compiled_snapshot},
+        index::{Decoded, IndexView},
         odb::{ObjectDatabase, ReadSession},
     },
 };
@@ -45,6 +47,12 @@ pub(super) use images::Images;
 pub(super) struct TreeSnapshot {
     pub(super) leaves: Tree,
     directories: BTreeMap<Vec<u8>, Oid>,
+}
+
+/// An index's directories by tree ID, and whether it has only valid names.
+pub(super) struct StagedTrees {
+    directories: BTreeMap<Vec<u8>, Oid>,
+    names: Result<(), Error>,
 }
 
 impl TreeSnapshot {
@@ -102,6 +110,7 @@ impl TreeSnapshot {
         self.directories.values().map(|&oid| oid.into())
     }
 
+    /// Drop planned trees this snapshot already has, and return their IDs.
     pub(super) fn discard_existing(&self, plan: &mut super::commit::TreePlan) {
         let known: BTreeSet<_> = self.directories.values().copied().collect();
         plan.objects.retain(|(id, _)| !known.contains(&id.oid()));
@@ -182,6 +191,40 @@ impl LocalRepository {
         self.walk_checkout_tree(reader, root, false, previous)
     }
 
+    /// Snapshot `id` and, at the same time, the merge base if it is known.
+    /// Both reuse what they share with `previous`.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn snapshot_pair(
+        &self,
+        reader: &mut ReadSession<&ObjectDatabase>,
+        db: &ObjectDatabase,
+        id: Oid,
+        base: Option<Oid>,
+        previous: &TreeSnapshot,
+    ) -> Result<(TreeSnapshot, Option<Result<TreeSnapshot, Error>>), Error> {
+        // A lazy fetch must stay in one session.
+        let Some(base) = base.filter(|_| db.local_only() && !super::object::failpoint_active())
+        else {
+            return Ok((self.snapshot_tree(reader, id, Some(previous))?, None));
+        };
+        let io = crate::fsx::current_io_scope();
+        let fsync_policy = crate::fsx::current_fsync_policy();
+        let fsync_scope = crate::fsx::current_fsync_scope();
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _guard = crate::fsx::enter_io_scope(io);
+                let _policy = crate::fsx::enter_fsync_policy(fsync_policy);
+                let _fscope = crate::fsx::enter_fsync_scope(fsync_scope);
+                self.snapshot_tree(&mut ReadSession::new(db), base, Some(previous))
+            })?;
+            let target = self.snapshot_tree(reader, id, Some(previous))?;
+            let base = worker
+                .join()
+                .map_err(|_| Error::UnsupportedCapability("tree reader panicked"))?;
+            Ok((target, Some(base)))
+        })
+    }
+
     // Use the index as the old snapshot only after proving its root against
     // the commit. Staged changes, empty subtrees and noncanonical trees fall
     // back to the ordinary walk. Never bypass loose-object checks or sync.
@@ -191,59 +234,125 @@ impl LocalRepository {
         id: Oid,
         staged: &Tree,
     ) -> Result<TreeSnapshot, Error> {
-        let root = self.checkout_root(reader, id)?;
-        if !staged.is_empty()
-            && staged.len() < 1_000_000
-            && staged.keys().all(|path| parents(path).count() < 128)
-        {
-            let directories = TreeSnapshot::index_directories(self.hash(), staged)?;
-            if directories.get(b"".as_slice()) == Some(&root)
-                && staged.len() + directories.len() < 1_000_000
-            {
-                validate_names(self, staged.keys().map(Vec::as_slice))?;
-                let objects = self.common.sub(b"objects")?;
-                let mut sync = BTreeSet::new();
-                let trees: BTreeSet<_> = directories.values().copied().collect();
-                // Listing all 256 loose shards costs more than looking up
-                // a moderate number of names.
-                let list_shards = trees.len() > 4096 && !super::object::failpoint_active();
-                let loose = if list_shards {
-                    None
-                } else {
-                    Some(loose_objects(&objects, &trees)?)
-                };
-                for oid in trees {
-                    if reader.replacement_oid(oid).map_err(boxed)? != oid {
-                        return self.walk_checkout_tree(reader, root, false, None);
-                    }
-                    let absent = match &loose {
-                        Some(loose) => !loose.contains(&oid),
-                        None => {
-                            !reader.may_be_loose(oid)
-                                || super::object::check_loose_path(&objects, &oid.into())?.is_none()
-                        }
-                    };
-                    // Each ID was hashed above as a tree, so an object with
-                    // that name is one. Its delta chain needs no reading.
-                    if absent && reader.is_packed(oid).map_err(boxed)? {
-                        continue;
-                    }
-                    let (object, loose) = reader.read_with_origin(oid).map_err(boxed)?;
-                    if object.kind != ObjectKind::Tree {
-                        return Err(WorkflowError::Malformed("tree type").into());
-                    }
-                    if loose {
-                        sync.insert(oid);
-                    }
-                }
-                self.sync_checkout_objects(sync)?;
-                return Ok(TreeSnapshot {
-                    leaves: staged.clone(),
+        Ok(match self.index_directories(reader, id, staged, None)? {
+            Ok(directories) => TreeSnapshot {
+                leaves: staged.clone(),
+                directories,
+            },
+            Err(walked) => walked,
+        })
+    }
+
+    /// [`Self::indexed_snapshot`] that takes over `staged` and can start from
+    /// its `trees`. Hands `staged` back unless it is exactly the snapshot.
+    pub(super) fn integration_snapshot(
+        &self,
+        reader: &mut ReadSession<&ObjectDatabase>,
+        id: Oid,
+        staged: Tree,
+        trees: Option<StagedTrees>,
+    ) -> Result<(TreeSnapshot, Option<Tree>), Error> {
+        Ok(match self.index_directories(reader, id, &staged, trees)? {
+            Ok(directories) => (
+                TreeSnapshot {
+                    leaves: staged,
                     directories,
-                });
-            }
+                },
+                None,
+            ),
+            Err(walked) => (walked, Some(staged)),
+        })
+    }
+
+    /// The trees that `staged` would be written as, unless it is too large or
+    /// too deep to compare with a commit that way.
+    pub(super) fn staged_trees(&self, staged: &Tree) -> Result<Option<StagedTrees>, Error> {
+        if staged.is_empty()
+            || staged.len() >= 1_000_000
+            || staged.keys().any(|path| parents(path).count() >= 128)
+        {
+            return Ok(None);
         }
-        self.walk_checkout_tree(reader, root, false, None)
+        let check = || validate_names(self, staged.keys().map(Vec::as_slice));
+        let (directories, names) = std::thread::scope(|scope| {
+            let worker = (staged.len() >= 4096 && !super::object::failpoint_active())
+                .then(|| std::thread::Builder::new().spawn_scoped(scope, check).ok())
+                .flatten();
+            let directories = TreeSnapshot::index_directories(self.hash(), staged);
+            let names = match worker {
+                Some(worker) => worker
+                    .join()
+                    .unwrap_or(Err(Error::UnsupportedCapability("name check panicked"))),
+                None => check(),
+            };
+            (directories, names)
+        });
+        let directories = directories?;
+        if staged.len() + directories.len() >= 1_000_000 {
+            return Ok(None);
+        }
+        Ok(Some(StagedTrees { directories, names }))
+    }
+
+    /// The directories of commit `id` if `staged` is its tree, or else the
+    /// snapshot that a walk found. `trees` can hold the answer of
+    /// [`Self::staged_trees`] for `staged`.
+    fn index_directories(
+        &self,
+        reader: &mut ReadSession<&ObjectDatabase>,
+        id: Oid,
+        staged: &Tree,
+        trees: Option<StagedTrees>,
+    ) -> Result<Result<BTreeMap<Vec<u8>, Oid>, TreeSnapshot>, Error> {
+        let root = self.checkout_root(reader, id)?;
+        let trees = match trees {
+            Some(trees) => Some(trees),
+            None => self.staged_trees(staged)?,
+        };
+        if let Some(StagedTrees { directories, names }) = trees
+            && directories.get(b"".as_slice()) == Some(&root)
+        {
+            names?;
+            let objects = self.common.sub(b"objects")?;
+            let mut sync = BTreeSet::new();
+            let trees: BTreeSet<_> = directories.values().copied().collect();
+            // Listing all 256 loose shards costs more than looking up
+            // a moderate number of names.
+            let list_shards = trees.len() > 4096 && !super::object::failpoint_active();
+            let loose = if list_shards {
+                None
+            } else {
+                Some(loose_objects(&objects, &trees)?)
+            };
+            let packed = packed_objects(reader, &trees)?;
+            for oid in trees {
+                if reader.replacement_oid(oid).map_err(boxed)? != oid {
+                    return self.walk_checkout_tree(reader, root, false, None).map(Err);
+                }
+                let absent = match &loose {
+                    Some(loose) => !loose.contains(&oid),
+                    None => {
+                        !reader.may_be_loose(oid)
+                            || super::object::check_loose_path(&objects, &oid.into())?.is_none()
+                    }
+                };
+                // Each ID was hashed above as a tree, so an object with
+                // that name is one. Its delta chain needs no reading.
+                if absent && packed.contains(&oid) {
+                    continue;
+                }
+                let (object, loose) = reader.read_with_origin(oid).map_err(boxed)?;
+                if object.kind != ObjectKind::Tree {
+                    return Err(WorkflowError::Malformed("tree type").into());
+                }
+                if loose {
+                    sync.insert(oid);
+                }
+            }
+            self.sync_checkout_objects(sync)?;
+            return Ok(Ok(directories));
+        }
+        self.walk_checkout_tree(reader, root, false, None).map(Err)
     }
 
     fn checkout_root(
@@ -282,43 +391,139 @@ impl LocalRepository {
         fresh: bool,
         previous: Option<&TreeSnapshot>,
     ) -> Result<TreeSnapshot, Error> {
-        let mut directories = BTreeMap::new();
+        if fresh {
+            return self.walk_clone_tree(reader, root);
+        }
+        let mut directories = Vec::new();
+        let mut leaves = Vec::new();
+        // Names that did not come from `previous`.
+        let mut added = Vec::new();
+        let mut sync = BTreeSet::new();
+        const ENTRY_LIMIT: usize = 1_000_000;
+        const TREE_BATCH: usize = 32;
+        let mut level = vec![(Vec::new(), root)];
+        let mut count = 0;
+        let mut depth = 0;
+        let mut lanes = Vec::new();
+        while !level.is_empty() {
+            if depth >= 128 {
+                return Err(WorkflowError::Limit("checkout tree").into());
+            }
+            depth += 1;
+            if let Some(old) = previous {
+                level.retain(|(prefix, oid)| {
+                    if old.directories.get(prefix) != Some(oid) {
+                        return true;
+                    }
+                    // Checkout primes the index cache with the reused tree and
+                    // all its descendants. The empty prefix includes the root.
+                    let mut start = prefix.clone();
+                    if !start.is_empty() {
+                        directories.push((prefix.clone(), *oid));
+                        start.push(b'/');
+                    }
+                    directories.extend(
+                        old.directories
+                            .range(start.clone()..)
+                            .take_while(|(name, _)| name.starts_with(&start))
+                            .map(|(name, id)| (name.clone(), *id)),
+                    );
+                    let known = leaves.len();
+                    leaves.extend(
+                        old.leaves
+                            .range(start.clone()..)
+                            .take_while(|(name, _)| name.starts_with(&start))
+                            .map(|(name, leaf)| (name.clone(), *leaf)),
+                    );
+                    count += leaves.len() - known;
+                    false
+                });
+            }
+            if count > ENTRY_LIMIT {
+                return Err(WorkflowError::Limit("checkout tree").into());
+            }
+            let mut next = Vec::new();
+            // A level can reference the same large subtree thousands of
+            // times. Decode and charge each batch before reading more.
+            let mut pending = level.into_iter();
+            while !pending.as_slice().is_empty() {
+                if count >= ENTRY_LIMIT {
+                    return Err(WorkflowError::Limit("checkout tree").into());
+                }
+                let ids: Vec<_> = pending
+                    .as_slice()
+                    .iter()
+                    .take(TREE_BATCH)
+                    .map(|&(_, oid)| oid)
+                    .collect();
+                let objects = read_level(reader, &mut lanes, &ids)?;
+                for ((prefix, oid), (object, loose)) in
+                    pending.by_ref().take(ids.len()).zip(objects)
+                {
+                    if loose {
+                        sync.insert(oid);
+                    }
+                    if object.kind != ObjectKind::Tree {
+                        return Err(WorkflowError::Malformed("tree type").into());
+                    }
+                    for entry in crate::inspection::decode_tree(&object.data, self.hash())? {
+                        count += 1;
+                        if count > ENTRY_LIMIT {
+                            return Err(WorkflowError::Limit("checkout tree").into());
+                        }
+                        let path = join(&prefix, entry.name);
+                        let mode = match entry.mode {
+                            TreeMode::Tree => {
+                                next.push((path, entry.oid));
+                                continue;
+                            }
+                            TreeMode::File => 0o100644,
+                            TreeMode::Executable => 0o100755,
+                            TreeMode::Symlink => 0o120000,
+                            TreeMode::Gitlink => 0o160000,
+                        };
+                        let leaf = Leaf {
+                            mode,
+                            oid: entry.oid,
+                        };
+                        if previous.is_none_or(|old| !old.leaves.contains_key(&path)) {
+                            added.push(path.clone());
+                        }
+                        leaves.push((path, leaf));
+                    }
+                    directories.push((prefix, oid));
+                }
+            }
+            level = next;
+        }
+        // Collecting sorts the runs once instead of searching for each name.
+        let leaves: Tree = leaves.into_iter().collect();
+        let directories = directories.into_iter().collect();
+        if previous.is_some() {
+            validate_added_names(self, &leaves, added.iter().map(Vec::as_slice))?;
+        } else {
+            validate_names(self, leaves.keys().map(Vec::as_slice))?;
+        }
+        self.sync_checkout_objects(sync)?;
+        Ok(TreeSnapshot {
+            leaves,
+            directories,
+        })
+    }
+
+    fn walk_clone_tree(
+        &self,
+        reader: &mut ReadSession<&ObjectDatabase>,
+        root: Oid,
+    ) -> Result<TreeSnapshot, Error> {
         let mut leaves = BTreeMap::new();
         let mut sync = BTreeSet::new();
         let mut pending = vec![(Vec::new(), root, 0)];
         let mut count = 0;
         let mut path_bytes = 0usize;
         while let Some((prefix, oid, depth)) = pending.pop() {
-            if depth >= 128 || (!fresh && count >= 1_000_000) {
+            if depth >= 128 {
                 return Err(WorkflowError::Limit("checkout tree").into());
-            }
-            if let Some(old) = previous
-                && old.directories.get(&prefix) == Some(&oid)
-            {
-                directories.insert(prefix.clone(), oid);
-                let mut start = prefix;
-                if !start.is_empty() {
-                    start.push(b'/');
-                }
-                for (name, &id) in old
-                    .directories
-                    .range(start.clone()..)
-                    .take_while(|(name, _)| name.starts_with(&start))
-                {
-                    directories.insert(name.clone(), id);
-                }
-                for (name, leaf) in old
-                    .leaves
-                    .range(start.clone()..)
-                    .take_while(|(name, _)| name.starts_with(&start))
-                {
-                    leaves.insert(name.clone(), *leaf);
-                    count += 1;
-                }
-                continue;
-            }
-            if !fresh {
-                directories.insert(prefix.clone(), oid);
             }
             let (object, loose) = reader.read_with_origin(oid).map_err(boxed)?;
             if loose {
@@ -331,7 +536,7 @@ impl LocalRepository {
                 count += 1;
                 let path = join(&prefix, entry.name);
                 path_bytes = path_bytes.saturating_add(path.len());
-                if fresh && (count > 4_000_000 || path_bytes > INDEX_LIMIT) {
+                if count > 4_000_000 || path_bytes > INDEX_LIMIT {
                     return Err(WorkflowError::Limit("clone tree").into());
                 }
                 let mode = match entry.mode {
@@ -353,13 +558,10 @@ impl LocalRepository {
                 );
             }
         }
-        if !fresh {
-            validate_names(self, leaves.keys().map(Vec::as_slice))?;
-        }
         self.sync_checkout_objects(sync)?;
         Ok(TreeSnapshot {
             leaves,
-            directories,
+            directories: BTreeMap::new(),
         })
     }
 
@@ -511,6 +713,25 @@ pub(super) fn changed_paths(source: &Tree, target: &Tree) -> BTreeSet<Vec<u8>> {
     changed
 }
 
+/// The names only `source` has, and those only `target` has.
+pub(super) fn exclusive_names<'a>(
+    source: &'a Tree,
+    target: &'a Tree,
+) -> [Vec<(&'a Vec<u8>, &'a Leaf)>; 2] {
+    let mut only = [Vec::new(), Vec::new()];
+    let mut next = target.iter().peekable();
+    for (path, leaf) in source {
+        while let Some(added) = next.next_if(|(name, _)| *name < path) {
+            only[1].push(added);
+        }
+        if next.next_if(|(name, _)| *name == path).is_none() {
+            only[0].push((path, leaf));
+        }
+    }
+    only[1].extend(next);
+    only
+}
+
 pub(super) struct IndexSnapshot {
     pub(super) name: Vec<u8>,
     bytes: Option<Vec<u8>>,
@@ -565,6 +786,46 @@ impl IndexSnapshot {
         self.modified
     }
 
+    /// The stage-zero leaves among `names`, without building the other rows.
+    /// The whole index is still verified, and any row that
+    /// [`check_integration_index`] refuses is refused here too.
+    pub(super) fn into_leaves<'a>(
+        mut self,
+        repo: &LocalRepository,
+        names: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<Tree, Error> {
+        refuse_sparse_config(repo)?;
+        repo.index_version(self.bytes())?;
+        let Some(bytes) = self.bytes.take() else {
+            return Ok(Tree::new());
+        };
+        let view = match IndexView::read(bytes, repo.hash(), self.modified)? {
+            Decoded::View(view) => view,
+            // The owned reader combines a split index with its shared rows.
+            Decoded::Sparse(bytes) => {
+                self.bytes = Some(bytes);
+                return indexed_gitlinks(&self.decode(repo)?.entries, false);
+            }
+        };
+        if let Some(special) = (0..view.len()).find(|&row| !view.plain(row)) {
+            return Err(if view.stage(special) != 0 {
+                Error::UnmergedIndex
+            } else {
+                Error::UnsupportedCapability("special index entries")
+            });
+        }
+        Ok(names
+            .filter_map(|name| {
+                let row = view.stage_zero(name)?;
+                let leaf = Leaf {
+                    mode: row.mode,
+                    oid: row.id.oid(),
+                };
+                Some((name.to_vec(), leaf))
+            })
+            .collect())
+    }
+
     pub(super) fn decode(&self, repo: &LocalRepository) -> Result<IndexState, Error> {
         self.decode_for_projection(repo, false)
     }
@@ -574,21 +835,8 @@ impl IndexSnapshot {
         repo: &LocalRepository,
         sparse: bool,
     ) -> Result<IndexState, Error> {
-        for (section, key) in [
-            (b"core".as_slice(), b"sparsecheckout".as_slice()),
-            (b"index", b"sparse"),
-        ] {
-            if sparse {
-                continue;
-            }
-            for config in [Some(repo.store.config()), repo.store.worktree_config()]
-                .into_iter()
-                .flatten()
-            {
-                if config.boolean(section, key).map_err(boxed)? == Some(true) {
-                    return Err(Error::UnsupportedCapability("sparse index"));
-                }
-            }
+        if !sparse {
+            refuse_sparse_config(repo)?;
         }
         let modified = self.modified;
         let hash = repo.hash();
@@ -637,6 +885,23 @@ impl LocalRepository {
         }
         super::index::index_write_version(version, many_files == Some(true), current)
     }
+}
+
+fn refuse_sparse_config(repo: &LocalRepository) -> Result<(), Error> {
+    for (section, key) in [
+        (b"core".as_slice(), b"sparsecheckout".as_slice()),
+        (b"index", b"sparse"),
+    ] {
+        for config in [Some(repo.store.config()), repo.store.worktree_config()]
+            .into_iter()
+            .flatten()
+        {
+            if config.boolean(section, key).map_err(boxed)? == Some(true) {
+                return Err(Error::UnsupportedCapability("sparse index"));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn indexed(entries: &[StoredEntry]) -> Result<Tree, Error> {
@@ -886,11 +1151,157 @@ pub(super) fn loose_objects(objects: &Anchor, ids: &BTreeSet<Oid>) -> Result<BTr
     })
 }
 
+/// Read the trees of one level, several at a time if there are enough. Their
+/// objects are scattered over the pack, so a cold read spends its time waiting.
+fn read_level<'a>(
+    reader: &mut ReadSession<&'a ObjectDatabase>,
+    lanes: &mut Vec<ReadSession<&'a ObjectDatabase>>,
+    ids: &[Oid],
+) -> Result<Vec<(crate::store::odb::Object, bool)>, Error> {
+    fn read(
+        reader: &mut ReadSession<&ObjectDatabase>,
+        ids: &[Oid],
+    ) -> Result<Vec<(crate::store::odb::Object, bool)>, Error> {
+        ids.iter()
+            .map(|&id| reader.read_with_origin(id).map_err(boxed))
+            .collect()
+    }
+    let db = reader.source();
+    // A lazy fetch must stay in one session.
+    let count = if super::object::failpoint_active() || !db.local_only() {
+        1
+    } else {
+        reader.reader_lanes(8).min(ids.len() / 4).max(1)
+    };
+    if count == 1 {
+        return read(reader, ids);
+    }
+    while lanes.len() + 1 < count {
+        lanes.push(ReadSession::new(db));
+    }
+    let mut chunks = ids.chunks(ids.len().div_ceil(count));
+    let first = chunks.next().unwrap_or_default();
+    let io = crate::fsx::current_io_scope();
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for (chunk, lane) in chunks.zip(lanes.iter_mut()) {
+            let io = io.clone();
+            workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _guard = crate::fsx::enter_io_scope(io);
+                read(lane, chunk)
+            })?);
+        }
+        let mut objects = read(reader, first)?;
+        for worker in workers {
+            objects.extend(
+                worker
+                    .join()
+                    .map_err(|_| Error::UnsupportedCapability("tree reader panicked"))??,
+            );
+        }
+        Ok(objects)
+    })
+}
+
+/// The members of `ids` that a local pack lists. Each is a lookup in an
+/// unrelated part of the pack index, so waiting for one at a time costs far
+/// more than the lookups themselves when the index is not in memory.
+fn packed_objects(
+    reader: &mut ReadSession<&ObjectDatabase>,
+    ids: &BTreeSet<Oid>,
+) -> Result<BTreeSet<Oid>, Error> {
+    fn find(
+        reader: &mut ReadSession<&ObjectDatabase>,
+        ids: &[Oid],
+        found: &mut Vec<Oid>,
+    ) -> Result<(), Error> {
+        for &id in ids {
+            if reader.is_packed(id).map_err(boxed)? {
+                found.push(id);
+            }
+        }
+        Ok(())
+    }
+    // Neighbours in this order share pages, so keep each lane contiguous.
+    let ids: Vec<_> = ids.iter().copied().collect();
+    let (first, rest) = ids.split_at(ids.len().min(1));
+    let mut found = Vec::with_capacity(ids.len());
+    // The first lookup opens the catalog that bounds the number of readers.
+    find(reader, first, &mut found)?;
+    let lanes = if super::object::failpoint_active() {
+        1
+    } else {
+        reader.reader_lanes(8).min(rest.len() / 128).max(1)
+    };
+    if lanes == 1 {
+        find(reader, rest, &mut found)?;
+        return Ok(found.into_iter().collect());
+    }
+    let db = reader.database();
+    let io = crate::fsx::current_io_scope();
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for chunk in rest.chunks(rest.len().div_ceil(lanes)) {
+            let io = io.clone();
+            workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _guard = crate::fsx::enter_io_scope(io);
+                let mut found = Vec::with_capacity(chunk.len());
+                find(&mut ReadSession::new(db), chunk, &mut found)?;
+                Ok::<_, Error>(found)
+            })?);
+        }
+        for worker in workers {
+            found.extend(
+                worker
+                    .join()
+                    .map_err(|_| Error::UnsupportedCapability("object lookup worker panicked"))??,
+            );
+        }
+        Ok(found.into_iter().collect())
+    })
+}
+
 pub(super) fn validate_names<'a>(
     repo: &LocalRepository,
     names: impl Iterator<Item = &'a [u8]>,
 ) -> Result<(), Error> {
     validate_checkout_names(repo, names, None).map(drop)
+}
+
+/// [`validate_names`] for a tree in which only the `added` names are new.
+/// All others already passed together.
+pub(super) fn validate_added_names<'a>(
+    repo: &LocalRepository,
+    all: &Tree,
+    added: impl Iterator<Item = &'a [u8]>,
+) -> Result<(), Error> {
+    if repo.store.settings().ignore_case || cfg!(windows) {
+        // A new spelling can collide with any existing one.
+        return validate_names(repo, all.keys().map(Vec::as_slice));
+    }
+    let added: Vec<_> = added.collect();
+    for path in &added {
+        validate_path(path)?;
+    }
+    match file_conflict(all, added.into_iter()) {
+        Some(path) => Err(WorkflowError::ChangedPath(path.to_vec()).into()),
+        None => Ok(()),
+    }
+}
+
+/// The first name in `all` that is both a file and a directory, if every
+/// such name involves one of the `added` ones.
+pub(super) fn file_conflict<'a>(
+    all: &Tree,
+    added: impl Iterator<Item = &'a [u8]>,
+) -> Option<&'a [u8]> {
+    added
+        .filter_map(|path| {
+            parents(path)
+                .find(|parent| all.contains_key(*parent))
+                .or_else(|| map_has_child(path, all).then_some(path))
+        })
+        .min()
 }
 
 // Only a private, empty clone may share an on-disk directory between two
@@ -1082,6 +1493,11 @@ fn map_has_child<T>(dir: &[u8], paths: &BTreeMap<Vec<u8>, T>) -> bool {
     })
 }
 
+/// How many directories a small plan may keep open.
+#[cfg(unix)]
+const HELD_LIMIT: usize = 48;
+type Held = BTreeMap<Vec<u8>, Anchor>;
+
 pub(super) struct Checkout {
     db: ObjectDatabase,
     images: Images,
@@ -1093,10 +1509,14 @@ pub(super) struct Checkout {
     gitlinks: BTreeSet<Vec<u8>>,
     replaced_modules: BTreeMap<Vec<u8>, (Anchor, Oid)>,
     observed: BTreeMap<Vec<u8>, Option<Meta>>,
+    /// The observed directories of a small plan, kept open. Before one is
+    /// used, its name has to lead to it again.
+    held: Held,
     clean: BTreeMap<Vec<u8>, Change>,
     /// Stat data of the leaves this checkout installed, taken from the
     /// published inode. Filled by `apply`, possibly from several lanes.
     installed: std::sync::Mutex<BTreeMap<Vec<u8>, Meta>>,
+    stamps: bool,
     trust_mode: bool,
     filter_attributes: bool,
 }
@@ -1115,6 +1535,15 @@ impl BlobSource for BTreeMap<Oid, Vec<u8>> {
     }
 }
 
+impl BlobSource for BTreeMap<Oid, Arc<Vec<u8>>> {
+    fn contains_key(&self, oid: &Oid) -> bool {
+        BTreeMap::contains_key(self, oid)
+    }
+    fn load(&self, oid: Oid) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.get(&oid).map(|data| data.to_vec()))
+    }
+}
+
 impl BlobSource for Images {
     fn contains_key(&self, oid: &Oid) -> bool {
         self.contains(*oid)
@@ -1129,6 +1558,9 @@ type CheckoutObjects<'a> = (&'a ObjectDatabase, Option<&'a dyn BlobSource>);
 #[derive(PartialEq, Eq)]
 enum CheckoutMode {
     Worktree,
+    /// The caller applies the plan at once, which compares every preimage
+    /// before its first change. Planning does not need to do so too.
+    Immediate,
     OverwriteIgnored,
     Merge,
     FastForward,
@@ -1170,6 +1602,7 @@ impl<'a> CloneParents<'a> {
         &'b mut self,
         root: &'b Anchor,
         path: &'a [u8],
+        mut created: impl FnMut(&'a [u8], crate::fsx::FileId),
     ) -> Result<(&'b Anchor, &'a [u8]), Error> {
         const LIMIT: usize = 32;
         self.leave_until(root, path)?;
@@ -1178,8 +1611,11 @@ impl<'a> CloneParents<'a> {
             let parent = self.stack.back().map_or(root, |(_, dir)| dir);
             let end = start + slash;
             let name = &path[start..end];
-            parent.mkdir(name)?;
+            let new = parent.mkdir(name)?;
             let dir = parent.sub(name)?;
+            if new {
+                created(&path[..end], dir.id()?);
+            }
             if dir.lstat(b".git")?.is_some() {
                 return Err(Error::UnsupportedCapability(
                     "checkout into a nested repository",
@@ -1218,12 +1654,26 @@ impl Checkout {
         &self,
         db: &ObjectDatabase,
         mut ids: Vec<Oid>,
+        per_lane: usize,
+        budget: usize,
     ) -> Result<BTreeMap<Oid, VerifiedBlob>, Error> {
         let outputs: BTreeSet<_> = self.write.values().map(|c| c.leaf.oid).collect();
-        ids.sort_unstable();
-        ids.dedup();
         let mut hints = ReadSession::new(db);
-        hints.order_by_pack(&mut ids, || Ok::<_, Error>(()))?;
+        if per_lane >= 512 {
+            ids.sort_unstable();
+            ids.dedup();
+            hints.order_by_pack(&mut ids, || Ok::<_, Error>(()))?;
+        } else {
+            // Looking up every position first would wait for the same index
+            // pages one at a time. Path order already keeps both versions of
+            // a file, and so usually their shared delta base, together.
+            let mut seen = HashSet::new();
+            ids.retain(|id| seen.insert(id.as_bytes().to_vec()));
+            if let Some(&first) = ids.first() {
+                // Opening the catalog bounds the number of readers.
+                hints.is_packed(first).map_err(boxed)?;
+            }
+        }
         let lanes = hints.reader_lanes(8);
         drop(hints);
         let io = crate::fsx::current_io_scope();
@@ -1231,14 +1681,14 @@ impl Checkout {
             let mut workers = Vec::new();
             // Delta chains and large payloads cluster by pack offset.
             // Stripe runs across lanes so no one worker owns the entire tail.
-            let lanes = lanes.min(ids.len().div_ceil(512));
+            let lanes = lanes.min(ids.len().div_ceil(per_lane));
             for lane in 0..lanes {
-                let runs = ids.chunks(128).skip(lane).step_by(lanes);
+                let runs = ids.chunks(per_lane / 4).skip(lane).step_by(lanes);
                 let io = io.clone();
                 let outputs = &outputs;
                 workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                     let _guard = crate::fsx::enter_io_scope(io);
-                    let mut remaining = 32 * 1024 * 1024;
+                    let mut remaining = budget / lanes;
                     let mut reader = ReadSession::new(db);
                     let mut verified = Vec::new();
                     for &id in runs.flatten() {
@@ -1333,6 +1783,7 @@ impl Checkout {
         paths: &BTreeSet<Vec<u8>>,
         images: Images,
         objects: CheckoutObjects<'_>,
+        immediate: bool,
     ) -> Result<Self, Error> {
         Self::plan(
             repo,
@@ -1345,7 +1796,11 @@ impl Checkout {
             before,
             images,
             false,
-            CheckoutMode::Worktree,
+            if immediate {
+                CheckoutMode::Immediate
+            } else {
+                CheckoutMode::Worktree
+            },
         )
     }
 
@@ -1664,8 +2119,11 @@ impl Checkout {
             replaced_modules,
             gitlinks,
             observed: BTreeMap::new(),
+            held: Held::new(),
             clean: BTreeMap::new(),
             installed: std::sync::Mutex::default(),
+            // Raw plans never describe what they installed in an index.
+            stamps: convert,
             filter_attributes: false,
             trust_mode: config
                 .boolean(b"core", b"filemode")
@@ -1780,24 +2238,34 @@ impl Checkout {
         };
         let mut reader = ReadSession::new(db);
         let mut sync = BTreeSet::new();
-        let mut verified = if mode == CheckoutMode::FastForward
-            && plan.clean.len() + plan.write.len() >= 2048
+        // A merge usually touches fewer files, but each one costs unrelated
+        // reads of the pack and its index. Wait for several at a time, and
+        // retain less because its resolved trees are still in memory.
+        let (threshold, per_lane, budget) = match mode {
+            CheckoutMode::FastForward => (2048, 512, 256 * 1024 * 1024),
+            CheckoutMode::Merge => (64, 32, 64 * 1024 * 1024),
+            _ => (usize::MAX, 1, 0),
+        };
+        let mut verified = if plan.clean.len() + plan.write.len() >= threshold
             && db.local_only()
             && !super::object::failpoint_active()
         {
-            let ids = [(&plan.clean, &input_rules), (&plan.write, &output_rules)]
+            let mut ids: Vec<_> = [(&plan.clean, &input_rules), (&plan.write, &output_rules)]
                 .into_iter()
                 .flat_map(|(changes, rules)| {
                     changes.iter().filter_map(move |(path, change)| {
                         (change.leaf.mode != 0o120000
+                            && blobs.is_none_or(|blobs| !blobs.contains_key(&change.leaf.oid))
                             && !rules
                                 .get(path.as_slice())
                                 .is_some_and(ConversionRule::needs_conversion))
-                        .then_some(change.leaf.oid)
+                        .then_some((path, change.leaf.oid))
                     })
                 })
                 .collect();
-            plan.preflight_blobs(db, ids)?
+            ids.sort_by_key(|&(path, _)| path);
+            let ids = ids.into_iter().map(|(_, id)| id).collect();
+            plan.preflight_blobs(db, ids, per_lane, budget)?
         } else {
             BTreeMap::new()
         };
@@ -1829,6 +2297,15 @@ impl Checkout {
                 expected.clean_worktree = Some((leaf.oid, blob.size));
                 continue;
             }
+            if leaf.mode != 0o120000
+                && !input_rules
+                    .get(path.as_slice())
+                    .is_some_and(ConversionRule::active)
+                && let Some(data) = plan.images.cached(leaf.oid)
+            {
+                expected.clean_worktree = Some((leaf.oid, data.len() as u64));
+                continue;
+            }
             let oid = if plan.images.contains(leaf.oid) {
                 expected.data = plan.images.read(leaf.oid)?;
                 leaf.oid
@@ -1856,7 +2333,7 @@ impl Checkout {
             expected.pin(oid);
         }
         if let Some(wt) = wt
-            && mode != CheckoutMode::FreshClone
+            && !matches!(mode, CheckoutMode::FreshClone | CheckoutMode::Immediate)
         {
             plan.confirm(wt)?;
         }
@@ -1873,6 +2350,14 @@ impl Checkout {
                 }
                 change.clean_worktree = Some((leaf.oid, verified.size));
                 change.smudged = rule.is_some_and(ConversionRule::active);
+                change.deferred = true;
+                continue;
+            }
+            if !convert
+                && leaf.mode != 0o120000
+                && let Some(data) = plan.images.cached(leaf.oid)
+            {
+                change.clean_worktree = Some((leaf.oid, data.len() as u64));
                 change.deferred = true;
                 continue;
             }
@@ -2241,9 +2726,12 @@ impl Checkout {
             .chain(&self.remove)
             .cloned()
             .collect::<Vec<_>>();
-        // A snapshot belongs to one planning pass. Recheck it from the
-        // root at every confirm barrier, and again before each mutation.
+        // A snapshot belongs to one planning pass, which can keep its
+        // directories open. Recheck it from the root at every confirm
+        // barrier, and again before each mutation.
         let mut checked = HashSet::new();
+        #[cfg(unix)]
+        let small = paths.len() <= HELD_LIMIT;
         #[cfg(unix)]
         let mut cache = crate::fsx::DirCache::new(wt);
         for path in paths {
@@ -2257,14 +2745,23 @@ impl Checkout {
                     break;
                 }
                 #[cfg(unix)]
-                let meta = cache.lstat(parent)?;
+                let meta = cache.lstat_held(parent)?;
                 #[cfg(not(unix))]
                 let meta = observe(wt, parent)?;
                 self.observed.insert(parent.to_vec(), meta);
                 match meta.map(|meta| meta.kind) {
                     Some(Kind::Dir) => {
                         #[cfg(unix)]
-                        let nested = cache.get_held(parent)?.lstat(b".git")?;
+                        let nested = {
+                            let dir = cache.get_held(parent)?;
+                            if small
+                                && self.held.len() < HELD_LIMIT
+                                && meta.is_some_and(|meta| dir.id().is_ok_and(|id| id == meta.id))
+                            {
+                                self.held.insert(parent.to_vec(), (*dir).clone());
+                            }
+                            dir.lstat(b".git")?
+                        };
                         #[cfg(not(unix))]
                         let nested = wt.lstat(&join(parent, b".git"))?;
                         if nested.is_some() {
@@ -2435,8 +2932,12 @@ impl Checkout {
         #[cfg(unix)]
         let mut cache = crate::fsx::DirCache::new(wt);
         for (path, expected) in entries {
+            // The directory itself comes earlier in this walk.
             #[cfg(unix)]
-            let current = cache.lstat_held(path)?;
+            let current = match split_leaf(path) {
+                (dir, leaf) if self.held.contains_key(dir) => self.held[dir].lstat(leaf)?,
+                _ => cache.lstat_held(path)?,
+            };
             #[cfg(not(unix))]
             let current = observe(wt, path)?;
             if !same_identity(*expected, current) {
@@ -2467,8 +2968,14 @@ impl Checkout {
                 // Ancestors were checked in confirm_bindings. Check the
                 // leaf identity on the same descriptor we read. Mutation
                 // revalidates the complete directory chain separately.
-                held = parents.get_held(&path[..pos])?;
-                (&*held, &path[pos + 1..])
+                let dir = match self.held.get(&path[..pos]) {
+                    Some(dir) => dir,
+                    None => {
+                        held = parents.get_held(&path[..pos])?;
+                        &*held
+                    }
+                };
+                (dir, &path[pos + 1..])
             } else {
                 (wt, path.as_slice())
             };
@@ -2534,7 +3041,7 @@ impl Checkout {
         let mut parents = CloneParents::default();
         for (path, change) in &self.write {
             failpoint("checkout.before-leaf")?;
-            let (parent, leaf) = parents.open(wt, path)?;
+            let (parent, leaf) = parents.open(wt, path, |_, _| {})?;
             if change.is_symlink() {
                 parent.symlink(&change.data, leaf)?;
             } else if let Some(donor) = write_file(
@@ -2560,6 +3067,16 @@ impl Checkout {
     /// materialized as verified copy-on-write clones (decision 0011).
     pub(super) fn apply(&self, wt: &Anchor, donors: Option<&Donors>) -> Result<(), Error> {
         self.confirm(wt)?;
+        self.apply_confirmed(wt, donors)
+    }
+
+    /// [`Self::apply`] directly after [`Self::confirm`]. Each path is still
+    /// compared again just before it changes.
+    pub(super) fn apply_confirmed(
+        &self,
+        wt: &Anchor,
+        donors: Option<&Donors>,
+    ) -> Result<(), Error> {
         let result = self.apply_inner(wt, donors);
         if let Some(donors) = donors {
             donors.flush();
@@ -2634,10 +3151,21 @@ impl Checkout {
             parent.rmdir(leaf)?;
             parent.sync_component(crate::fsx::FsyncComponent::Worktree)?;
         }
+        #[cfg(unix)]
+        let built = self.build_directories(wt, donors)?;
+        #[cfg(not(unix))]
+        let built = BTreeSet::<&[u8]>::new();
+        let pending: Vec<_> = self
+            .write
+            .iter()
+            .filter(|(path, _)| {
+                built.is_empty() || !parents(path).any(|parent| built.contains(parent))
+            })
+            .collect();
         // Directories spanning sorted chunks must be created once.
         // All other new directories belong to a single worker.
         let parallel = cfg!(any(target_os = "macos", target_os = "linux"))
-            && self.write.len() >= 4
+            && pending.len() >= 4
             && !super::object::failpoint_active()
             && self.case_moves.is_empty()
             && donors.is_none_or(|d| !d.has_donor());
@@ -2645,32 +3173,30 @@ impl Checkout {
         // shared between threads. Either way a separate drive flush per file
         // would dominate, so stage bounded batches in one lane.
         #[cfg(unix)]
-        let one_lane = !self.write.is_empty()
+        let one_lane = !pending.is_empty()
             && !super::object::failpoint_active()
             && self.case_moves.is_empty()
-            && (self.write.len() < 64 || donors.is_some_and(Donors::has_donor));
+            && (pending.len() < 64 || donors.is_some_and(Donors::has_donor));
         #[cfg(not(unix))]
         let one_lane = false;
         if one_lane {
             #[cfg(unix)]
             {
-                let files: Vec<_> = self.write.iter().collect();
-                self.write_batches(wt, &files, donors, BTreeMap::new(), 1)?;
+                self.write_batches(wt, &pending, donors, BTreeMap::new(), 1)?;
             }
         } else if parallel {
-            let files: Vec<_> = self.write.iter().collect();
             let lanes = checkout_lanes();
-            let size = files.len().div_ceil(lanes);
+            let size = pending.len().div_ceil(lanes);
             let mut shared = BTreeMap::new();
-            for chunk in files.chunks(size).skip(1) {
-                publication_parent(wt, chunk[0].0, &self.observed, &mut shared)?;
+            for chunk in pending.chunks(size).skip(1) {
+                publication_parent(wt, chunk[0].0, (&self.observed, &self.held), &mut shared)?;
             }
             let io = crate::fsx::current_io_scope();
             let fsync_policy = crate::fsx::current_fsync_policy();
             let fsync_scope = crate::fsx::current_fsync_scope();
             std::thread::scope(|scope| -> Result<(), Error> {
                 let mut workers = Vec::new();
-                for chunk in files.chunks(size) {
+                for chunk in pending.chunks(size) {
                     let created = shared.clone();
                     let io = io.clone();
                     let fsync_scope = fsync_scope.clone();
@@ -2693,10 +3219,162 @@ impl Checkout {
                 Ok(())
             })?;
         } else {
-            self.write_files(wt, self.write.iter(), donors, BTreeMap::new())?;
+            self.write_files(wt, pending.iter().copied(), donors, BTreeMap::new())?;
         }
         for path in &self.gitlinks {
             super::submodule::ensure_gitlink(wt, path)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn write_content(
+        &self,
+        file: &mut File,
+        change: &Change,
+        reader: &mut ReadSession<&ObjectDatabase>,
+    ) -> Result<(), Error> {
+        if !change.deferred {
+            file.write_all(&change.data)?;
+        } else if let Some(id) = change.image_id(&self.images) {
+            if let Some(data) = self.images.cached(id) {
+                file.write_all(data)?;
+            } else {
+                file.write_all(&self.images.read(id)?)?;
+            }
+        } else {
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+            reader
+                .checkout_blob(change.leaf.oid, &mut writer)
+                .map_err(boxed)?;
+            writer.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Build each large directory that does not exist yet under a private
+    /// name, then rename it into place. Nobody can see a file before it is
+    /// complete, so the files need no private names of their own. Returns the
+    /// directories that were published.
+    #[cfg(unix)]
+    fn build_directories(
+        &self,
+        wt: &Anchor,
+        donors: Option<&Donors>,
+    ) -> Result<BTreeSet<&[u8]>, Error> {
+        const FEWEST: usize = 16;
+        if self.write.len() < FEWEST
+            || super::object::failpoint_active()
+            || !self.case_moves.is_empty()
+            || donors.is_some_and(Donors::has_donor)
+            || crate::fsx::current_fsync_policy().should_sync(crate::fsx::FsyncComponent::Worktree)
+        {
+            return Ok(BTreeSet::new());
+        }
+        type Group<'a> = (&'a [u8], Vec<(&'a Vec<u8>, &'a Change)>);
+        let mut groups: Vec<Group<'_>> = Vec::new();
+        for (path, change) in &self.write {
+            match groups.last_mut() {
+                Some((dir, files)) if super::branch::is_parent(dir, path) => {
+                    files.push((path, change));
+                }
+                _ => {
+                    if let Some(dir) =
+                        parents(path).find(|dir| matches!(self.observed.get(*dir), Some(None)))
+                    {
+                        groups.push((dir, vec![(path, change)]));
+                    }
+                }
+            }
+        }
+        groups.retain(|(_, files)| files.len() >= FEWEST);
+        // Each active directory can pin both its root and its parent.
+        let batch = checkout_batch(crate::fsx::descriptor_limit(), checkout_lanes());
+        let mut groups = groups.into_iter();
+        let mut published = BTreeSet::new();
+        while !groups.as_slice().is_empty() {
+            let staged = groups
+                .by_ref()
+                .take(batch)
+                .map(|(dir, files)| StagedDirectory::create(self, wt, dir, files))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.fill_directories(&staged)?;
+            for stage in staged {
+                published.insert(stage.publish(self, wt)?);
+            }
+        }
+        Ok(published)
+    }
+
+    #[cfg(unix)]
+    fn fill_directories(&self, staged: &[StagedDirectory<'_>]) -> Result<(), Error> {
+        const LANE: usize = 256;
+        let jobs: Vec<_> = staged
+            .iter()
+            .flat_map(|stage| stage.files.chunks(LANE).map(move |files| (stage, files)))
+            .collect();
+        // Files created side by side contend for one volume lock on APFS.
+        let lanes = if cfg!(target_os = "macos") {
+            1
+        } else {
+            checkout_lanes().min(jobs.len())
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let run = || -> Result<(), Error> {
+            let mut reader = ReadSession::new(&self.db);
+            while let Some(&(stage, files)) =
+                jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            {
+                let mut parents = CloneParents::default();
+                for &(path, change) in files {
+                    let name = &path[stage.dir.len() + 1..];
+                    let (parent, leaf) =
+                        parents.open(&stage.root, name, |dir, id| stage.record(dir, id))?;
+                    if change.is_symlink() {
+                        parent.symlink(&change.data, leaf)?;
+                        let meta = parent
+                            .lstat(leaf)?
+                            .filter(|m| m.kind == Kind::Symlink)
+                            .ok_or_else(|| WorkflowError::ChangedPath(path.clone()))?;
+                        stage.record(name, meta.id);
+                    } else {
+                        let mode = if change.leaf.mode == 0o100755 {
+                            0o777
+                        } else {
+                            0o666
+                        };
+                        let mut file = parent.create_new(leaf, mode)?;
+                        stage.record(name, crate::fsx::file_id(&file)?);
+                        self.write_content(&mut file, change, &mut reader)?;
+                    }
+                    if self.stamps {
+                        self.record_installed(path, parent.lstat(leaf)?);
+                    }
+                }
+                parents.leave_until(&stage.root, b"")?;
+            }
+            Ok(())
+        };
+        if lanes < 2 {
+            run()?;
+        } else {
+            let io = crate::fsx::current_io_scope();
+            std::thread::scope(|scope| -> Result<(), Error> {
+                let mut workers = Vec::new();
+                for _ in 0..lanes {
+                    let (io, run) = (io.clone(), &run);
+                    workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let _guard = crate::fsx::enter_io_scope(io);
+                        run()
+                    })?);
+                }
+                for worker in workers {
+                    worker
+                        .join()
+                        .map_err(|_| Error::UnsupportedCapability("checkout worker panicked"))??;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -2722,7 +3400,7 @@ impl Checkout {
                 let (parent, leaf) = cached_publication_parent(
                     wt,
                     path,
-                    &self.observed,
+                    (&self.observed, &self.held),
                     &mut created,
                     &mut handles,
                 )?;
@@ -2793,21 +3471,7 @@ impl Checkout {
                     published: false,
                 };
                 // Only the staged handles survive until the batch sync.
-                if !change.deferred {
-                    temp.file.write_all(&change.data)?;
-                } else if let Some(id) = change.image_id(&self.images) {
-                    if let Some(data) = self.images.cached(id) {
-                        temp.file.write_all(data)?;
-                    } else {
-                        temp.file.write_all(&self.images.read(id)?)?;
-                    }
-                } else {
-                    let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut temp.file);
-                    reader
-                        .checkout_blob(change.leaf.oid, &mut writer)
-                        .map_err(boxed)?;
-                    writer.flush()?;
-                }
+                self.write_content(&mut temp.file, change, &mut reader)?;
                 staged.push((path, expected, temp, None));
             }
             crate::fsx::sync_files(
@@ -2820,7 +3484,7 @@ impl Checkout {
                 let (parent, leaf) = cached_publication_parent(
                     wt,
                     path,
-                    &self.observed,
+                    (&self.observed, &self.held),
                     &mut created,
                     &mut handles,
                 )?;
@@ -2831,14 +3495,20 @@ impl Checkout {
                 }
                 self.confirm_leaf(path, parent, leaf)?;
                 require_identity(parent, leaf, expected)?;
-                let before = temp.parent.lstat(&temp.name)?;
+                let before = if self.stamps {
+                    temp.parent.lstat(&temp.name)?
+                } else {
+                    None
+                };
                 if expected.is_some() {
                     parent.replace_worktree(&temp.name, leaf)?;
                 } else {
                     parent.rename_noreplace(&temp.name, leaf)?;
                 }
                 temp.published = true;
-                self.record_installed(path, installed_meta(before, parent.lstat(leaf)?));
+                if self.stamps {
+                    self.record_installed(path, installed_meta(before, parent.lstat(leaf)?));
+                }
                 if let (Some(donors), Some(donor)) = (donors, donor) {
                     donors.record(parent, leaf, &donor);
                 }
@@ -2861,7 +3531,8 @@ impl Checkout {
         let mut reader = ReadSession::new(&self.db);
         for (path, change) in files {
             failpoint("checkout.before-leaf")?;
-            let (parent, leaf) = publication_parent(wt, path, &self.observed, &mut created)?;
+            let (parent, leaf) =
+                publication_parent(wt, path, (&self.observed, &self.held), &mut created)?;
             let parent = parent.as_ref().unwrap_or(wt);
             let expected = self
                 .observed
@@ -2986,11 +3657,13 @@ pub(super) struct ConversionRule {
 }
 
 impl ConversionRule {
-    fn needs_conversion(&self) -> bool {
+    /// Whether a checkout can change the bytes of a blob.
+    pub(super) fn needs_conversion(&self) -> bool {
         !self.builtin.plain_lf() || matches!(self.filter, Some(Attribute::Value(_)))
     }
 
-    fn active(&self) -> bool {
+    /// Whether staging can change the bytes of a worktree file.
+    pub(super) fn active(&self) -> bool {
         self.builtin.active() || matches!(self.filter, Some(Attribute::Value(_)))
     }
 }
@@ -3025,6 +3698,13 @@ impl Projection {
             config: ConversionConfig::read(&repo.store)?,
             attrs: if target_first { output } else { input },
         })
+    }
+
+    /// Whether no path can have a conversion, so none needs to be looked up.
+    pub(super) fn plain(&self) -> Result<bool, Error> {
+        Ok(self.attrs.info.is_none()
+            && self.attrs.files.is_empty()
+            && !Conversion::new(self.config, &BTreeMap::new())?.active())
     }
 
     pub(super) fn for_path(&self, path: &[u8]) -> Result<ConversionRule, Error> {
@@ -3488,6 +4168,169 @@ impl Drop for StagedLeaf {
     }
 }
 
+/// A directory under construction beside its final name. Dropping it before
+/// publication removes only entries recorded after successful creation.
+#[cfg(unix)]
+struct StagedDirectory<'a> {
+    dir: &'a [u8],
+    files: Vec<(&'a Vec<u8>, &'a Change)>,
+    parent: Anchor,
+    name: Vec<u8>,
+    root: Anchor,
+    created: std::sync::Mutex<BTreeMap<&'a [u8], crate::fsx::FileId>>,
+    published: bool,
+}
+
+#[cfg(unix)]
+impl<'a> StagedDirectory<'a> {
+    fn create(
+        plan: &Checkout,
+        wt: &Anchor,
+        dir: &'a [u8],
+        files: Vec<(&'a Vec<u8>, &'a Change)>,
+    ) -> Result<Self, Error> {
+        let (parent, _) = plan.open_parent(wt, dir)?;
+        let parent = parent.unwrap_or_else(|| wt.clone());
+        let name = format!(".rgit-checkout-{}", unique_suffix()).into_bytes();
+        if !parent.mkdir(&name)? {
+            return Err(WorkflowError::ChangedPath(dir.to_vec()).into());
+        }
+        let root = parent.sub(&name)?;
+        Ok(Self {
+            dir,
+            files,
+            parent,
+            name,
+            root,
+            created: Default::default(),
+            published: false,
+        })
+    }
+
+    fn record(&self, name: &'a [u8], id: crate::fsx::FileId) {
+        self.created
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name, id);
+    }
+
+    fn owned(&self) -> Result<bool, Error> {
+        let id = self.root.id()?;
+        Ok(self
+            .parent
+            .lstat(&self.name)?
+            .is_some_and(|m| m.kind == Kind::Dir && m.id == id))
+    }
+
+    fn publish(mut self, plan: &Checkout, wt: &Anchor) -> Result<&'a [u8], Error> {
+        // Both the parent and the private name must still be ours.
+        let (parent, leaf) = plan.open_parent(wt, self.dir)?;
+        let parent = parent.as_ref().unwrap_or(wt);
+        let changed = || WorkflowError::ChangedPath(self.dir.to_vec());
+        if parent.id()? != self.parent.id()?
+            || parent
+                .lstat(&self.name)?
+                .is_none_or(|meta| meta.kind != Kind::Dir)
+            || parent.sub(&self.name)?.id()? != self.root.id()?
+        {
+            return Err(changed().into());
+        }
+        parent.rename_noreplace(&self.name, leaf)?;
+        self.published = true;
+        Ok(self.dir)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StagedDirectory<'_> {
+    fn drop(&mut self) {
+        if self.published || !matches!(self.owned(), Ok(true)) {
+            return;
+        }
+        // Reverse path order visits descendants before their parents.
+        let created = self
+            .created
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (&name, &id) in created.iter().rev() {
+            if let Ok(Some(meta)) = self.root.lstat(name)
+                && meta.id == id
+            {
+                if meta.kind == Kind::Dir {
+                    let _ = self.root.rmdir(name);
+                } else {
+                    let _ = self.root.unlink(name);
+                }
+            }
+        }
+        if matches!(self.owned(), Ok(true)) {
+            let _ = self.parent.rmdir(&self.name);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_cleanup_preserves_replacements() -> Result<(), Error> {
+    let tmp = tempfile::tempdir()?;
+    let parent = Anchor::open(tmp.path(), crate::fsx::Root::Worktree)?;
+    let stage = || -> Result<StagedDirectory<'static>, Error> {
+        assert!(parent.mkdir(b"private")?);
+        Ok(StagedDirectory {
+            dir: b"final",
+            files: Vec::new(),
+            parent: parent.clone(),
+            name: b"private".to_vec(),
+            root: parent.sub(b"private")?,
+            created: Default::default(),
+            published: false,
+        })
+    };
+    let first = stage()?;
+    std::fs::rename(tmp.path().join("private"), tmp.path().join("moved"))?;
+    assert!(parent.mkdir(b"private")?);
+    drop(first);
+    assert!(parent.lstat(b"private")?.is_some());
+    parent.rmdir(b"private")?;
+
+    let second = stage()?;
+    for name in [b"ours".as_slice(), b"replaced"] {
+        let file = second.root.create_new(name, 0o600)?;
+        second.record(name, crate::fsx::file_id(&file)?);
+    }
+    let dir = tmp.path().join("private");
+    std::fs::rename(dir.join("replaced"), dir.join("saved"))?;
+    std::fs::write(dir.join("replaced"), b"foreign")?;
+    drop(second);
+    assert!(!dir.join("ours").exists());
+    assert_eq!(std::fs::read(dir.join("replaced"))?, b"foreign");
+    Ok(())
+}
+
+#[test]
+fn checkout_validates_a_tree_batch_before_reading_more_siblings() -> Result<(), Error> {
+    let tmp = tempfile::tempdir()?;
+    let repo = crate::write::init(tmp.path(), &Default::default())?;
+    let blob = repo.write_blob(b"not a tree")?;
+    let mut data = Vec::new();
+    for i in 0..64 {
+        write!(data, "40000 d{i:02}\0")?;
+        data.extend_from_slice(blob.as_bytes());
+    }
+    // A missing later tree must never be read past an invalid first batch.
+    data.extend_from_slice(b"40000 z\0");
+    data.extend_from_slice(&[1; 20]);
+    let root = repo.write_loose_object(crate::ObjectKind::Tree, &data)?;
+    let local = LocalRepository::discover(tmp.path())?;
+    let db = local.store.object_database().map_err(boxed)?;
+    let result = local.flatten_tree(&db, root.oid());
+    assert!(
+        matches!(&result, Err(error) if error.to_string().contains("malformed tree type")),
+        "{result:?}"
+    );
+    Ok(())
+}
+
 /// Publish one leaf through a private temporary entry; return the verified
 /// donor only after successful publication.
 fn publish_file(
@@ -3700,16 +4543,16 @@ fn split_leaf(path: &[u8]) -> (&[u8], &[u8]) {
 fn publication_parent<'a>(
     wt: &Anchor,
     path: &'a [u8],
-    observed: &BTreeMap<Vec<u8>, Option<Meta>>,
+    (observed, open): (&BTreeMap<Vec<u8>, Option<Meta>>, &Held),
     created: &mut BTreeMap<Vec<u8>, Meta>,
 ) -> Result<(Option<Anchor>, &'a [u8]), Error> {
-    cached_publication_parent(wt, path, observed, created, &mut Vec::new())
+    cached_publication_parent(wt, path, (observed, open), created, &mut Vec::new())
 }
 
 fn cached_publication_parent<'a>(
     wt: &Anchor,
     path: &'a [u8],
-    observed: &BTreeMap<Vec<u8>, Option<Meta>>,
+    (observed, open): (&BTreeMap<Vec<u8>, Option<Meta>>, &Held),
     created: &mut BTreeMap<Vec<u8>, Meta>,
     handles: &mut Vec<(crate::fsx::FileId, Anchor)>,
 ) -> Result<(Option<Anchor>, &'a [u8]), Error> {
@@ -3738,9 +4581,11 @@ fn cached_publication_parent<'a>(
             dir.sync_component(crate::fsx::FsyncComponent::Worktree)?;
             meta
         };
-        if let Some((id, child)) = handles.get(depth)
-            && *id == expected.id
-        {
+        let known = handles
+            .get(depth)
+            .filter(|(id, _)| *id == expected.id)
+            .map(|(_, child)| child);
+        if let Some(child) = known.or_else(|| open.get(parent)) {
             require_identity(dir, name, Some(expected))?;
             held = Some(child.clone());
         } else {
@@ -3767,7 +4612,12 @@ fn publication_checks_each_directory_handle_once() -> Result<(), Error> {
         let path = format!("{}file", "d/".repeat(depth));
         let mut created = BTreeMap::new();
         let mut observed = BTreeMap::new();
-        publication_parent(&root, path.as_bytes(), &observed, &mut created)?;
+        publication_parent(
+            &root,
+            path.as_bytes(),
+            (&observed, &Held::new()),
+            &mut created,
+        )?;
         assert_eq!(created.len(), depth);
         observed.extend(created.into_iter().map(|(k, v)| (k, Some(v))));
         let mut handles = Vec::new();
@@ -3775,7 +4625,7 @@ fn publication_checks_each_directory_handle_once() -> Result<(), Error> {
             cached_publication_parent(
                 &root,
                 path.as_bytes(),
-                &observed,
+                (&observed, &Held::new()),
                 &mut BTreeMap::new(),
                 &mut handles,
             )
@@ -3789,7 +4639,7 @@ fn publication_checks_each_directory_handle_once() -> Result<(), Error> {
             cached_publication_parent(
                 &root,
                 path.as_bytes(),
-                &observed,
+                (&observed, &Held::new()),
                 &mut BTreeMap::new(),
                 &mut handles,
             )
@@ -3811,7 +4661,7 @@ fn publication_checks_each_directory_handle_once() -> Result<(), Error> {
             cached_publication_parent(
                 &root,
                 path.as_bytes(),
-                &observed,
+                (&observed, &Held::new()),
                 &mut BTreeMap::new(),
                 &mut handles
             )
@@ -3842,10 +4692,12 @@ fn checkout_observations_share_ancestors_within_each_barrier() -> Result<(), Err
             gitlinks: BTreeSet::new(),
             replaced_modules: BTreeMap::new(),
             observed: BTreeMap::new(),
+            held: Held::new(),
             clean: BTreeMap::new(),
             trust_mode: true,
             filter_attributes: false,
             installed: std::sync::Mutex::default(),
+            stamps: true,
         };
         let (result, io) = crate::fsx::measure_io(|| {
             plan.observe(&root, &Tree::new(), true, None, false)?;
@@ -3893,10 +4745,12 @@ mod directory_replacement_tests {
             gitlinks: BTreeSet::new(),
             replaced_modules: BTreeMap::new(),
             observed: BTreeMap::new(),
+            held: Held::new(),
             clean: BTreeMap::new(),
             trust_mode: true,
             filter_attributes: false,
             installed: std::sync::Mutex::default(),
+            stamps: true,
         })
     }
 

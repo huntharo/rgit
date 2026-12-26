@@ -564,7 +564,7 @@ impl Repository {
                 let mut checkout = State::new(HistoryKind::Rebase, head, tip, vec![new]);
                 checkout.onto = Some(new);
                 checkout.rewrites = Some(Vec::new());
-                history.begin(&mut checkout)?;
+                history.begin(&mut checkout, None)?;
                 if !sibling_updates.is_empty() {
                     let edits: Vec<RefEdit> = sibling_updates
                         .iter()
