@@ -319,6 +319,94 @@ fn explicit_empty_subtree_and_conflict_follow_git() -> Result {
 }
 
 #[test]
+fn commit_staging_keeps_verified_sizes_after_an_old_index() -> Result {
+    use std::time::{Duration, UNIX_EPOCH};
+    for hash in ["sha1", "sha256"] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git(root, &["init", "-qb", "main", "--object-format", hash])?;
+        let path = root.join("file");
+        fs::write(&path, "base")?;
+        git(root, &["add", "file"])?;
+        git(root, &["commit", "-qm", "base"])?;
+        let index = root.join(".git/index");
+        for (args, data) in [
+            (&["commit", "-qam", "all"][..], "staged by all"),
+            (
+                &["commit", "--include", "-qm", "include", "--", "file"],
+                "included",
+            ),
+        ] {
+            let old = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+            fs::File::options()
+                .write(true)
+                .open(&index)?
+                .set_modified(old)?;
+            fs::write(&path, data)?;
+            fs::File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(old + Duration::from_secs(10))?;
+            candidate(root, args)?;
+            assert_eq!(git(root, &["show", "HEAD:file"])?.stdout, data.as_bytes());
+            // First entry's size word follows the header and nine stat words.
+            let bytes = fs::read(&index)?;
+            assert_eq!(
+                &bytes[48..52],
+                &(data.len() as u32).to_be_bytes(),
+                "{args:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn staged_file_replaces_empty_cache_tree_and_its_descendants() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for args in [
+            &["add", "a/empty"][..],
+            &["update-index", "--add", "a/empty"],
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path();
+            git(root, &["init", "-qb", "main", "--object-format", hash])?;
+            let empty = input(root, &["mktree"], b"")?;
+            let wrap = |id: &str, name: &str| {
+                input(
+                    root,
+                    &["mktree"],
+                    format!("040000 tree {id}\t{name}\n").as_bytes(),
+                )
+            };
+            let nested = wrap(&empty, "nested")?;
+            let tree = wrap(&wrap(&nested, "empty")?, "a")?;
+            candidate(root, &["read-tree", &tree])?;
+            assert_eq!(
+                candidate(root, &["write-tree", "--prefix=a/empty/"])?,
+                format!("{nested}\n").as_bytes()
+            );
+            fs::create_dir_all(root.join("a"))?;
+            fs::write(root.join("a/empty"), "now a file")?;
+            candidate(root, args)?;
+            // Check before a full write-tree can repair the invalidated parent.
+            for prefix in ["--prefix=a/empty/", "--prefix=a/empty/nested/"] {
+                let out = in_process(
+                    command(Driver::Rgit, root).args(["write-tree", prefix]),
+                    &[],
+                )?;
+                assert!(!out.status.success(), "{args:?} {prefix} {out:?}");
+            }
+            let root_id = candidate(root, &["write-tree"])?;
+            let spec = format!("{}:a/empty", std::str::from_utf8(&root_id)?.trim());
+            assert_eq!(git(root, &["cat-file", "-t", &spec])?.stdout, b"blob\n");
+            git(root, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn partial_commit_keeps_unselected_parent_and_real_index_distinct() -> Result {
     for extra in ["another", "legacy/pci.h"] {
         for hash in ["sha1", "sha256"] {

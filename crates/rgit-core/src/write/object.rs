@@ -59,6 +59,12 @@ pub(super) fn failpoint_active() -> bool {
 /// Blobs above this size are streamed through staging and never buffered.
 pub(super) const STREAM_BLOB: u64 = 256 * 1024;
 
+/// Keep the caller's path and error type available through verification.
+pub(super) trait BlobSource {
+    fn open(&self) -> Result<File, Error>;
+    fn changed(&self) -> Error;
+}
+
 /// The content of one object in an installation batch.
 #[derive(Clone, Copy)]
 pub(super) enum Payload<'a> {
@@ -68,7 +74,7 @@ pub(super) enum Payload<'a> {
     /// only if the repository does not have it yet.
     Stream {
         size: usize,
-        open: &'a dyn Fn() -> Result<File, Error>,
+        source: &'a dyn BlobSource,
     },
 }
 
@@ -1110,10 +1116,9 @@ fn write_temporary_unsynced(
                 let header = object_header(kind, data.len()).encode()?;
                 compress_with(&mut file, &header, data, deflate, output)?;
             }
-            Payload::Stream { size, open } => {
+            Payload::Stream { size, source } => {
                 let header = object_header(kind, size).encode()?;
-                let mut source = open()?;
-                compress_stream(&mut file, &header, &mut source, size, id, deflate, output)?;
+                compress_stream(&mut file, &header, source, size, id, deflate, output)?;
             }
         }
         set_read_only(&file, sharing)?;
@@ -1188,21 +1193,21 @@ fn compress_part(
 fn compress_stream(
     file: &mut impl Write,
     header: &[u8],
-    source: &mut impl Read,
+    source: &dyn BlobSource,
     size: usize,
     id: &ObjectId,
     deflate: &mut Deflate,
     output: &mut [u8],
 ) -> Result<(), Error> {
-    let changed = || Error::UnsupportedCapability("file changed while it was being staged");
+    let mut reader = source.open()?;
     let mut digest = crate::store::loose::Checksum::new(id.kind());
     digest.update(header);
     compress_part(file, header, DeflateFlush::NoFlush, deflate, output)?;
     let mut input = vec![0; 64 * 1024];
     let mut left = size;
     while left != 0 {
-        let count = match source.read(&mut input[..left.min(64 * 1024)]) {
-            Ok(0) => return Err(changed()),
+        let count = match reader.read(&mut input[..left.min(64 * 1024)]) {
+            Ok(0) => return Err(source.changed()),
             Ok(count) => count,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.into()),
@@ -1217,8 +1222,8 @@ fn compress_stream(
             output,
         )?;
     }
-    if source.read(&mut input[..1])? != 0 || digest.finish()? != id.oid() {
-        return Err(changed());
+    if reader.read(&mut input[..1])? != 0 || digest.finish()? != id.oid() {
+        return Err(source.changed());
     }
     compress_part(file, &[], DeflateFlush::Finish, deflate, output)
 }

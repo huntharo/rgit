@@ -196,20 +196,24 @@ impl Repository {
             && view.can_refresh()
         {
             let mut image = cache.replace(&view)?;
-            // Advancing the index timestamp must not turn racy rows clean.
-            let racy = index::stat::Racy::new(Some(view.modified()), hash, None);
-            let mut smudged = false;
-            for (position, row) in view.iter().enumerate() {
-                if row.mode != 0o160000 && racy.suspects(&row.stat) {
-                    let offset = view.record_offset(position) + 36;
-                    image[offset..offset + 4].fill(0);
-                    smudged = true;
+            // A cache-only refresh advances the timestamp of old rows.
+            // For commit -a and --include, prepare_add already guarded the
+            // unchanged rows and captured fresh stats for staged content.
+            if staged.is_none() {
+                let racy = index::stat::Racy::new(Some(view.modified()), hash, None);
+                let mut smudged = false;
+                for (position, row) in view.iter().enumerate() {
+                    if row.mode != 0o160000 && racy.suspects(&row.stat) {
+                        let offset = view.record_offset(position) + 36;
+                        image[offset..offset + 4].fill(0);
+                        smudged = true;
+                    }
                 }
-            }
-            if smudged {
-                let end = image.len() - hash.byte_len();
-                let sum = crate::inspection::hash_bytes(hash, &image[..end])?;
-                image[end..].copy_from_slice(sum.as_bytes());
+                if smudged {
+                    let end = image.len() - hash.byte_len();
+                    let sum = crate::inspection::hash_bytes(hash, &image[..end])?;
+                    image[end..].copy_from_slice(sum.as_bytes());
+                }
             }
             plan.refresh = Some(Refresh {
                 original: view.into_image(),

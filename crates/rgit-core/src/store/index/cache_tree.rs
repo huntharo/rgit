@@ -60,17 +60,23 @@ impl Cache {
         next
     }
 
-    /// Invalidate exactly the path's ancestors. A missing child already
-    /// implies an invalid branch. Stat-only updates never call this.
+    /// Invalidate ancestors and detach a directory replaced by this file.
+    /// Explicit empty subtrees have no rows to expose that collision.
     pub(crate) fn invalidate(&mut self, path: &[u8]) {
+        let mut parts = path.split(|&c| c == b'/');
+        let Some(leaf) = parts.next_back() else {
+            return;
+        };
         let mut current = 0;
-        for name in path.split(|&c| c == b'/') {
-            self.dirs[current].cached = None;
+        self.dirs[current].cached = None;
+        for name in parts {
             let Some(&child) = self.dirs[current].children.get(name) else {
-                break;
+                return;
             };
             current = child;
+            self.dirs[current].cached = None;
         }
+        self.dirs[current].children.remove(leaf);
     }
 
     /// Bind ranges to the sorted rows, independently of the extension's
