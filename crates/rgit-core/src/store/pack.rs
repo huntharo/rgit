@@ -1,12 +1,14 @@
 //! Git pack v2 and pack index v2 (gitformat-pack).
 pub(crate) mod point;
+pub(crate) mod repack_plan;
 pub(crate) mod transfer;
 pub(crate) mod write;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::{BufRead, BufReader, Read},
     ops::Range,
+    sync::{Arc, Mutex},
 };
 
 use super::{
@@ -33,6 +35,10 @@ const PACK_WINDOW_MAX_COUNT: usize = 16;
 /// Packs at or below 8 MiB are buffered in a single whole-pack window so all
 /// records are served without extra file reads.
 const WHOLE_PACK_THRESHOLD: u64 = 8 * 1024 * 1024;
+
+pub(super) fn read_at_file(file: &mut File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    file_read_at(file, buf, offset)
+}
 
 fn file_read_at(file: &mut File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
     super::odb::bump_pack_file_read();
@@ -912,9 +918,152 @@ impl Index {
     }
 }
 
+const SHARED_POOL_SHARDS: usize = 32;
+pub(super) const SCATTERED_WINDOW_SIZE: usize = 64 * 1024;
+
+struct SharedWindowSlot {
+    offset: u64,
+    data: Arc<Vec<u8>>,
+    last_used: u64,
+}
+
+struct SharedWindowShard {
+    slots: Vec<SharedWindowSlot>,
+    by_offset: HashMap<u64, usize>,
+    max_slots: usize,
+    clock: u64,
+}
+
+impl SharedWindowShard {
+    fn new(max_slots: usize) -> Self {
+        Self {
+            slots: Vec::new(),
+            by_offset: HashMap::new(),
+            max_slots,
+            clock: 0,
+        }
+    }
+
+    fn get(&mut self, offset: u64) -> Option<Arc<Vec<u8>>> {
+        let &idx = self.by_offset.get(&offset)?;
+        self.clock = self.clock.wrapping_add(1);
+        let slot = &mut self.slots[idx];
+        slot.last_used = self.clock;
+        Some(Arc::clone(&slot.data))
+    }
+
+    fn insert(&mut self, offset: u64, data: Arc<Vec<u8>>) {
+        if self.max_slots == 0 {
+            return;
+        }
+        if let Some(&idx) = self.by_offset.get(&offset) {
+            self.clock = self.clock.wrapping_add(1);
+            self.slots[idx].last_used = self.clock;
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let slot = SharedWindowSlot {
+            offset,
+            data,
+            last_used: self.clock,
+        };
+        if self.slots.len() < self.max_slots {
+            let idx = self.slots.len();
+            self.slots.push(slot);
+            self.by_offset.insert(offset, idx);
+        } else {
+            let evict = self
+                .slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_used)
+                .map_or(0, |(i, _)| i);
+            let old_off = self.slots[evict].offset;
+            self.by_offset.remove(&old_off);
+            self.slots[evict] = slot;
+            self.by_offset.insert(offset, evict);
+        }
+    }
+}
+
+/// Sharded read-only 64 KiB pack window cache shared across parallel repack workers.
+/// Strictly bounded in RAM (`budget_bytes`), lock-free on per-worker L0 hits, and
+/// issues `pread64` completely outside shard locks on misses.
+pub(super) struct SharedPackWindows {
+    shards: [Mutex<SharedWindowShard>; SHARED_POOL_SHARDS],
+}
+
+impl SharedPackWindows {
+    pub(super) fn new(budget_bytes: usize) -> Self {
+        let total_windows = budget_bytes / SCATTERED_WINDOW_SIZE;
+        let per_shard = if total_windows == 0 {
+            0
+        } else {
+            total_windows.div_ceil(SHARED_POOL_SHARDS)
+        };
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(SharedWindowShard::new(per_shard))),
+        }
+    }
+
+    #[inline]
+    fn shard_idx(offset: u64) -> usize {
+        ((offset / SCATTERED_WINDOW_SIZE as u64) as usize) & (SHARED_POOL_SHARDS - 1)
+    }
+
+    fn get(&self, offset: u64) -> Option<Arc<Vec<u8>>> {
+        self.shards[Self::shard_idx(offset)]
+            .lock()
+            .ok()
+            .and_then(|mut s| s.get(offset))
+    }
+
+    fn insert(&self, offset: u64, data: Arc<Vec<u8>>) {
+        if let Ok(mut s) = self.shards[Self::shard_idx(offset)].lock() {
+            s.insert(offset, data);
+        }
+    }
+}
+
+enum WindowData {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl WindowData {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(a) => a.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    fn get(&self, range: Range<usize>) -> Option<&[u8]> {
+        self.as_slice().get(range)
+    }
+
+    fn take_owned_buf(&mut self, len: usize) -> Vec<u8> {
+        match self {
+            Self::Owned(v) => {
+                let mut buf = std::mem::take(v);
+                buf.resize(len, 0);
+                buf
+            }
+            Self::Shared(_) => vec![0u8; len],
+        }
+    }
+}
+
 struct PackWindow {
     offset: u64,
-    data: Vec<u8>,
+    data: WindowData,
     last_used: u64,
 }
 
@@ -924,7 +1073,10 @@ struct PackWindowCache {
     max_windows: usize,
     whole_pack_threshold: u64,
     windows: Vec<PackWindow>,
+    by_offset: HashMap<u64, usize>,
+    last_idx: usize,
     clock: u64,
+    shared: Option<Arc<SharedPackWindows>>,
 }
 
 impl PackWindowCache {
@@ -946,11 +1098,16 @@ impl PackWindowCache {
             max_windows: PACK_WINDOW_MAX_COUNT,
             whole_pack_threshold: WHOLE_PACK_THRESHOLD,
             windows: Vec::new(),
+            by_offset: HashMap::new(),
+            last_idx: 0,
             clock: 0,
+            shared: None,
         }
     }
 
     fn with_whole_pack(file_len: u64, data: Vec<u8>) -> Self {
+        let mut by_offset = HashMap::with_capacity(1);
+        by_offset.insert(0, 0);
         Self {
             file_len,
             window_size: PACK_WINDOW_SIZE,
@@ -958,10 +1115,13 @@ impl PackWindowCache {
             whole_pack_threshold: WHOLE_PACK_THRESHOLD,
             windows: vec![PackWindow {
                 offset: 0,
-                data,
+                data: WindowData::Owned(data),
                 last_used: 1,
             }],
+            by_offset,
+            last_idx: 0,
             clock: 1,
+            shared: None,
         }
     }
 
@@ -978,7 +1138,28 @@ impl PackWindowCache {
             max_windows,
             whole_pack_threshold,
             windows: Vec::new(),
+            by_offset: HashMap::new(),
+            last_idx: 0,
             clock: 0,
+            shared: None,
+        }
+    }
+
+    fn clear_windows(&mut self) {
+        self.windows.clear();
+        self.by_offset.clear();
+        self.last_idx = 0;
+    }
+
+    fn truncate_windows(&mut self, keep: usize) {
+        if self.windows.len() > keep {
+            for w in &self.windows[keep..] {
+                self.by_offset.remove(&w.offset);
+            }
+            self.windows.truncate(keep);
+            if self.last_idx >= self.windows.len() {
+                self.last_idx = 0;
+            }
         }
     }
 
@@ -1002,9 +1183,26 @@ impl PackWindowCache {
     }
 
     fn find_window(&self, pos: u64) -> Option<usize> {
-        self.windows
-            .iter()
-            .position(|w| pos >= w.offset && pos - w.offset < w.data.len() as u64)
+        if let Some(w) = self.windows.get(self.last_idx)
+            && pos >= w.offset
+            && pos - w.offset < w.data.len() as u64
+        {
+            return Some(self.last_idx);
+        }
+        let key = if self.file_len <= self.whole_pack_threshold {
+            0u64
+        } else {
+            let ws = self.window_size as u64;
+            (pos / ws) * ws
+        };
+        if let Some(&idx) = self.by_offset.get(&key)
+            && let Some(w) = self.windows.get(idx)
+            && pos >= w.offset
+            && pos - w.offset < w.data.len() as u64
+        {
+            return Some(idx);
+        }
+        None
     }
 
     fn ensure_window(&mut self, file: &mut File, pos: u64) -> std::io::Result<Option<usize>> {
@@ -1012,6 +1210,7 @@ impl PackWindowCache {
             return Ok(None);
         }
         if let Some(idx) = self.find_window(pos) {
+            self.last_idx = idx;
             self.clock = self.clock.wrapping_add(1);
             self.windows[idx].last_used = self.clock;
             super::odb::bump_pack_window_hit();
@@ -1028,8 +1227,8 @@ impl PackWindowCache {
         if want == 0 {
             return Ok(None);
         }
-        let (slot_idx, mut buf) = if self.windows.len() < self.max_windows {
-            (None, vec![0u8; want])
+        let slot_idx = if self.windows.len() < self.max_windows {
+            None
         } else {
             let evict = self
                 .windows
@@ -1037,24 +1236,56 @@ impl PackWindowCache {
                 .enumerate()
                 .min_by_key(|(_, w)| w.last_used)
                 .map_or(0, |(i, _)| i);
-            let mut old = std::mem::take(&mut self.windows[evict].data);
-            old.resize(want, 0);
-            (Some(evict), old)
+            let old_off = self.windows[evict].offset;
+            self.by_offset.remove(&old_off);
+            Some(evict)
         };
-        let mut filled = 0usize;
-        while filled < want {
-            let n = file_read_at(file, &mut buf[filled..want], win_start + filled as u64)?;
-            if n == 0 {
-                break;
+
+        let (data, filled) = if let Some(pool) = self.shared.as_ref()
+            && self.file_len > self.whole_pack_threshold
+        {
+            if let Some(hit) = pool.get(win_start) {
+                super::odb::bump_pack_window_hit();
+                let len = hit.len();
+                (WindowData::Shared(hit), len)
+            } else {
+                let mut buf = vec![0u8; want];
+                let mut filled = 0usize;
+                while filled < want {
+                    let n = file_read_at(file, &mut buf[filled..want], win_start + filled as u64)?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                buf.truncate(filled);
+                super::odb::bump_pack_window_fill(buf.len());
+                let shared_arc = Arc::new(buf);
+                pool.insert(win_start, Arc::clone(&shared_arc));
+                (WindowData::Shared(shared_arc), filled)
             }
-            filled += n;
-        }
-        buf.truncate(filled);
-        super::odb::bump_pack_window_fill(buf.len());
+        } else {
+            let mut buf = match slot_idx {
+                Some(evict) => self.windows[evict].data.take_owned_buf(want),
+                None => vec![0u8; want],
+            };
+            let mut filled = 0usize;
+            while filled < want {
+                let n = file_read_at(file, &mut buf[filled..want], win_start + filled as u64)?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            buf.truncate(filled);
+            super::odb::bump_pack_window_fill(buf.len());
+            (WindowData::Owned(buf), filled)
+        };
+
         self.clock = self.clock.wrapping_add(1);
         let window = PackWindow {
             offset: win_start,
-            data: buf,
+            data,
             last_used: self.clock,
         };
         let idx = match slot_idx {
@@ -1067,6 +1298,8 @@ impl PackWindowCache {
                 self.windows.len() - 1
             }
         };
+        self.by_offset.insert(win_start, idx);
+        self.last_idx = idx;
         if pos - win_start >= filled as u64 {
             return Ok(None);
         }
@@ -1079,7 +1312,7 @@ impl PackWindowCache {
         };
         let w = &self.windows[idx];
         let rel = (pos - w.offset) as usize;
-        Ok(&w.data[rel..])
+        Ok(&w.data.as_slice()[rel..])
     }
 
     fn single_window_range(
@@ -1324,6 +1557,50 @@ impl CompressedRecord<'_> {
         Ok((self.kind, decode.inflate_bytes(self.data(), self.size)?))
     }
 
+    /// Stream-inflate a non-delta base record into a cryptographic hash without
+    /// allocating a full-object buffer, verifying zlib integrity, exact uncompressed
+    /// length, zero trailing bytes, and exact OID match before raw-copying bytes.
+    pub(super) fn verify_object_id(
+        &self,
+        oid: Oid,
+        decode: &mut DecodeBuffers,
+    ) -> Result<(), Error> {
+        let Kind::Object(kind) = self.kind else {
+            return Err(Error::Malformed("non-base raw record"));
+        };
+        let mut hash = super::loose::Checksum::new(oid.kind());
+        hash.update(
+            &rgit_kernel::oid::ObjectHeader {
+                kind,
+                size: self.size,
+            }
+            .encode()?,
+        );
+        let mut input = self.data();
+        decode.stream.reset(true);
+        let actual = super::loose::inflate_chunks(
+            &mut input,
+            self.size,
+            &mut decode.stream,
+            &mut decode.scratch,
+            |_| {},
+            |chunk| {
+                hash.update(chunk);
+                Ok(())
+            },
+        )?;
+        if !input.is_empty() {
+            return Err(Error::Malformed("trailing zlib data"));
+        }
+        if actual != self.size {
+            return Err(Error::Malformed("pack entry size"));
+        }
+        if hash.finish()? != oid {
+            return Err(Error::HashMismatch(oid));
+        }
+        Ok(())
+    }
+
     pub(super) fn bytes(&self) -> &[u8] {
         self.bytes
     }
@@ -1472,6 +1749,18 @@ impl Pack {
         }
     }
 
+    /// Reconfigure an already-opened large pack for high-locality scattered reads
+    /// without 1 MiB read amplification.
+    pub(super) fn enable_scattered_reads(&mut self) {
+        if self.windows.file_len > WHOLE_PACK_THRESHOLD
+            && (self.windows.window_size != 32 * 1024 || self.windows.max_windows < 256)
+        {
+            self.windows.clear_windows();
+            self.windows.window_size = 32 * 1024;
+            self.windows.max_windows = 256;
+        }
+    }
+
     // Long histories revisit nearby delta bases. Retain more of the
     // small positional windows without increasing the bytes per miss.
     pub(super) fn history_reads(&mut self) {
@@ -1522,8 +1811,34 @@ impl Pack {
             self.hash,
         );
         reader.windows.whole_pack_threshold = 0;
-        reader.windows.max_windows = 4;
+        reader.windows.max_windows = 16;
         reader.windows.window_size = 256 * 1024;
+        Ok(reader)
+    }
+
+    /// Concurrent reader tuned for scattered random object reads during parallel
+    /// repack planning. Uses a bounded 32-shard `SharedPackWindows` pool (when
+    /// provided) backed by a lock-free thread-local L0 cache so workers never
+    /// duplicate `pread64`s across the same immutable packfile.
+    pub(super) fn scattered_concurrent_reader(
+        &self,
+        shared: Option<Arc<SharedPackWindows>>,
+    ) -> Result<Self, Error> {
+        let mut reader = Self::from_verified_file(
+            self.file.try_clone()?,
+            self.windows.file_len,
+            self.end,
+            self.expected,
+            self.hash,
+        );
+        reader.windows.whole_pack_threshold = 0;
+        reader.windows.window_size = SCATTERED_WINDOW_SIZE;
+        if let Some(pool) = shared {
+            reader.windows.max_windows = 128;
+            reader.windows.shared = Some(pool);
+        } else {
+            reader.windows.max_windows = 64;
+        }
         Ok(reader)
     }
 
@@ -1549,7 +1864,7 @@ impl Pack {
                 work.pack_verify_bytes += self.end;
             });
             let mut digest = super::loose::Checksum::new(self.hash);
-            let mut buf = [0u8; 64 * 1024];
+            let mut buf = vec![0u8; 1024 * 1024];
             let mut pos = 0u64;
             while pos < self.end {
                 let want = (self.end - pos).min(buf.len() as u64) as usize;
@@ -1689,7 +2004,7 @@ impl Pack {
         // MiB windows here without changing positional or bulk readers.
         if self.windows.window_size == PACK_WINDOW_SIZE && self.windows.max_windows > 2 {
             self.windows.max_windows = 2;
-            self.windows.windows.truncate(2);
+            self.windows.truncate_windows(2);
         }
         let mut input = WindowReader {
             file: &mut self.file,
@@ -1800,6 +2115,23 @@ impl Pack {
         let mut buf = [0; 48];
         let n = self.record_len(entry)?.min(buf.len() as u64) as usize;
         file_read_exact_at(&mut self.file, &mut buf[..n], entry.offset)?;
+        Ok(read_header(&mut &buf[..n], entry.offset, self.hash)?.0)
+    }
+
+    /// Read a record's kind through the sequential sliding window cache so linear
+    /// pack-order scans issue ~1 `pread64` per MiB instead of one per object.
+    pub(super) fn windowed_kind(&mut self, entry: Entry) -> Result<Kind, Error> {
+        let n = self.record_len(entry)?.min(48) as usize;
+        if let Some(slice) = self
+            .windows
+            .single_window_range(&mut self.file, entry.offset, n)?
+        {
+            let mut rest = slice;
+            return Ok(read_header(&mut rest, entry.offset, self.hash)?.0);
+        }
+        let mut buf = [0u8; 48];
+        self.windows
+            .read_exact_into(&mut self.file, entry.offset, &mut buf[..n])?;
         Ok(read_header(&mut &buf[..n], entry.offset, self.hash)?.0)
     }
 

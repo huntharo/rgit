@@ -118,11 +118,16 @@ impl Repository {
                     let selected = input
                         .loose
                         .keys()
-                        .filter(|id| !input.packed_ids.contains(id))
+                        .filter(|id| !input.is_packed(id))
                         .take(limit)
                         .copied()
                         .collect();
-                    let packed = input.packed_ids.clone();
+                    let redundant_loose: std::collections::BTreeSet<_> = input
+                        .loose
+                        .keys()
+                        .filter(|id| input.is_packed(id))
+                        .copied()
+                        .collect();
                     input.run(
                         &storage,
                         RepackOptions {
@@ -131,7 +136,7 @@ impl Repository {
                         },
                         &selected,
                         PackStrategy::default(),
-                        |id| packed.contains(&id),
+                        |id| redundant_loose.contains(&id),
                     )?;
                 }
                 Task::IncrementalRepack => {
