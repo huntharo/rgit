@@ -577,12 +577,22 @@ struct PipelineSnapshot {
 struct Stage4RootRecord {
     global_idx: usize,
     oid: Oid,
+    kind: ObjectKind,
     sketch: rgit_kernel::pack::plan::HybridSketch,
     path: Vec<u8>,
     recency: u32,
     role: ObjectRole,
     subtree_height: u8,
     max_root_depth: u8,
+}
+
+fn kind_section_rank(kind: ObjectKind) -> u8 {
+    match kind {
+        ObjectKind::Commit => 0,
+        ObjectKind::Tag => 1,
+        ObjectKind::Tree => 2,
+        ObjectKind::Blob => 3,
+    }
 }
 
 fn run_full_pipeline_and_verify(
@@ -660,6 +670,7 @@ fn run_full_pipeline_and_verify(
                 stage4_roots.push(Stage4RootRecord {
                     global_idx: base_offset + local_i,
                     oid: m.oid,
+                    kind: grp[orig_i].1,
                     sketch: m.sketch,
                     path: grp[orig_i].2.clone(),
                     recency: m.recency,
@@ -671,58 +682,74 @@ fn run_full_pipeline_and_verify(
         }
     }
 
-    // Shuffle Stage 4 roots as well when checking permutation invariance!
-    let mut root_order: Vec<usize> = (0..stage4_roots.len()).collect();
-    if permute {
-        local_rng.shuffle(&mut root_order);
-    }
-    let root_views: Vec<CrossPathRoot<'_>> = root_order
-        .iter()
-        .map(|&ri| {
-            let r = &stage4_roots[ri];
-            CrossPathRoot {
-                oid: r.oid,
-                sketch: r.sketch,
-                path: r.path.as_slice(),
-                recency: r.recency,
-                role: r.role,
-                subtree_height: r.subtree_height,
-                max_root_depth: r.max_root_depth,
-            }
-        })
-        .collect();
-
-    let disc = discover_cross_path_candidates(&root_views, CrossPathConfig::default())?;
-    let mut cands_by_oid: BTreeMap<Oid, Vec<Oid>> = BTreeMap::new();
-    let mut proposals: Vec<CrossPathProposal> = Vec::new();
-    for (ci, cands) in disc.candidates.iter().enumerate() {
-        let child_oid = root_views[ci].oid;
-        let mapped: Vec<Oid> = cands
-            .iter()
-            .map(|&bi| root_views[bi as usize].oid)
-            .collect();
-        cands_by_oid.insert(child_oid, mapped);
-        for (rank, &bi) in cands.iter().enumerate() {
-            proposals.push(CrossPathProposal {
-                child: ci as u32,
-                base: bi,
-                score: 1000u64.saturating_sub(rank as u64 * 10),
-            });
-        }
-    }
-    if permute {
-        local_rng.shuffle(&mut proposals);
-    }
-
     let within_group_deltas = global_parent.iter().filter(|&&p| p != NO_PARENT).count();
-    let accepted = accept_cross_path_edges(&root_views, &proposals, budgets)?;
+    let mut cands_by_oid: BTreeMap<Oid, Vec<Oid>> = BTreeMap::new();
     let mut stage4_accepted = 0usize;
-    for (ci, &p_root) in accepted.parent.iter().enumerate() {
-        if p_root != NO_PARENT {
-            stage4_accepted += 1;
-            let child_global = stage4_roots[root_order[ci]].global_idx;
-            let base_global = stage4_roots[root_order[p_root as usize]].global_idx;
-            global_parent[child_global] = base_global as u32;
+
+    // Run Stage 4 per ObjectKind (Git packfile v2 deltas must match their base's type),
+    // shuffling roots and proposals under `permute` to prove permutation invariance.
+    for kind in [
+        ObjectKind::Commit,
+        ObjectKind::Tag,
+        ObjectKind::Tree,
+        ObjectKind::Blob,
+    ] {
+        let mut root_order: Vec<usize> = stage4_roots
+            .iter()
+            .enumerate()
+            .filter_map(|(ri, r)| (r.kind == kind).then_some(ri))
+            .collect();
+        if root_order.is_empty() {
+            continue;
+        }
+        if permute {
+            local_rng.shuffle(&mut root_order);
+        }
+        let root_views: Vec<CrossPathRoot<'_>> = root_order
+            .iter()
+            .map(|&ri| {
+                let r = &stage4_roots[ri];
+                CrossPathRoot {
+                    oid: r.oid,
+                    sketch: r.sketch,
+                    path: r.path.as_slice(),
+                    recency: r.recency,
+                    role: r.role,
+                    subtree_height: r.subtree_height,
+                    max_root_depth: r.max_root_depth,
+                }
+            })
+            .collect();
+
+        let disc = discover_cross_path_candidates(&root_views, CrossPathConfig::default())?;
+        let mut proposals: Vec<CrossPathProposal> = Vec::new();
+        for (ci, cands) in disc.candidates.iter().enumerate() {
+            let child_oid = root_views[ci].oid;
+            let mapped: Vec<Oid> = cands
+                .iter()
+                .map(|&bi| root_views[bi as usize].oid)
+                .collect();
+            cands_by_oid.insert(child_oid, mapped);
+            for (rank, &bi) in cands.iter().enumerate() {
+                proposals.push(CrossPathProposal {
+                    child: ci as u32,
+                    base: bi,
+                    score: 1000u64.saturating_sub(rank as u64 * 10),
+                });
+            }
+        }
+        if permute {
+            local_rng.shuffle(&mut proposals);
+        }
+
+        let accepted = accept_cross_path_edges(&root_views, &proposals, budgets)?;
+        for (ci, &p_root) in accepted.parent.iter().enumerate() {
+            if p_root != NO_PARENT {
+                stage4_accepted += 1;
+                let child_global = stage4_roots[root_order[ci]].global_idx;
+                let base_global = stage4_roots[root_order[p_root as usize]].global_idx;
+                global_parent[child_global] = base_global as u32;
+            }
         }
     }
 
@@ -745,6 +772,25 @@ fn run_full_pipeline_and_verify(
         budgets,
         &emit_order,
     );
+    // Independent oracle: every delta edge preserves ObjectKind and emission keeps
+    // `Commits -> Tags -> Trees -> Blobs` section ordering strictly non-decreasing.
+    for (i, &p) in global_parent.iter().enumerate() {
+        if p != NO_PARENT {
+            assert_eq!(
+                global_kinds[i], global_kinds[p as usize],
+                "{unified_label}: cross-kind delta edge {i} -> {p}"
+            );
+        }
+    }
+    let mut last_section = 0u8;
+    for &idx in &emit_order {
+        let sec = kind_section_rank(global_kinds[idx as usize]);
+        assert!(
+            sec >= last_section,
+            "{unified_label}: emission violated Commits->Tags->Trees->Blobs order"
+        );
+        last_section = sec;
+    }
     let unified_bounds = validate_delta_forest(&global_parent, &global_roles, budgets)?;
     assert_eq!(unified_bounds.depth, final_depths);
 
@@ -783,12 +829,15 @@ fn seeded_mbt_multi_group_and_stage4_invariants_and_permutation_determinism()
 -> Result<(), KernelError> {
     let runs = mbt_runs(36);
     let mut rng = SplitMix64(0x91a4_b3c2_0000_0003);
-    let roles_pool = [
-        ObjectRole::HeadTree,
+    let blob_roles = [
         ObjectRole::HeadBlob,
         ObjectRole::RecentBlob,
-        ObjectRole::Commit,
         ObjectRole::General,
+        ObjectRole::General,
+        ObjectRole::General,
+    ];
+    let tree_roles = [
+        ObjectRole::HeadTree,
         ObjectRole::General,
         ObjectRole::General,
     ];
@@ -814,19 +863,28 @@ fn seeded_mbt_multi_group_and_stage4_invariants_and_permutation_determinism()
         };
         let budgets = RoleDepthBudgets::with_max_depth(max_depth);
 
-        let num_groups = 2 + rng.range(5);
+        let num_groups = 4 + rng.range(4);
         let mut next_oid_id = 1u64;
         let mut groups = Vec::with_capacity(num_groups);
         let mut group_hist = Vec::with_capacity(num_groups);
 
-        // Shared base content so cross-path roots have genuine similarity across groups!
+        // Shared base content so cross-path blob roots have genuine similarity across groups!
         let shared_len = 1200 + rng.range(800);
         let shared_root = gen_blob(&mut rng, 3, shared_len);
         for g in 0..num_groups {
+            // Keep every group strictly homogeneous by ObjectKind (Git packfile v2 rule):
+            // even groups are Blobs (sharing `shared_root`), odd groups cover Trees & Commits.
+            let kind = if g.is_multiple_of(2) {
+                ObjectKind::Blob
+            } else if g % 4 == 1 {
+                ObjectKind::Tree
+            } else {
+                ObjectKind::Commit
+            };
             let gn = 1 + rng.range(24);
             let mut grp = Vec::with_capacity(gn);
             let mut hist = Vec::new();
-            let mut cur_blob = if g.is_multiple_of(2) {
+            let mut cur_blob = if kind == ObjectKind::Blob {
                 mutate_blob(&mut rng, &shared_root)
             } else {
                 let g_len = 600 + rng.range(600);
@@ -840,11 +898,11 @@ fn seeded_mbt_multi_group_and_stage4_invariants_and_permutation_determinism()
                         hist.push((i as u32, (i - 1) as u32));
                     }
                 }
-                let role = roles_pool[rng.range(roles_pool.len())];
-                let kind = match role {
-                    ObjectRole::HeadTree => ObjectKind::Tree,
-                    ObjectRole::Commit => ObjectKind::Commit,
-                    _ => ObjectKind::Blob,
+                let role = match kind {
+                    ObjectKind::Blob => blob_roles[rng.range(blob_roles.len())],
+                    ObjectKind::Tree => tree_roles[rng.range(tree_roles.len())],
+                    ObjectKind::Commit => ObjectRole::Commit,
+                    ObjectKind::Tag => ObjectRole::General,
                 };
                 let sketch = sketch_object(kind, hash, &cur_blob);
                 let oid = make_oid(hash, next_oid_id);
@@ -953,22 +1011,57 @@ fn seeded_mbt_sketch_symmetry_and_version_path_normalization_properties() -> Res
         );
     }
 
-    // Native bytes + version normalization idempotence: normalizing an already-normalized
-    // path (with `\0V` placeholder) produces `None` because `\0V` is not a version segment.
-    let samples: [&[u8]; 6] = [
-        b"manifests/m/Microsoft/Edge/131.0.6778.86/Edge.yaml",
-        b"releases/v2.10.0-beta.1/bin-\xff\xfe.dat",
-        b"snapshots/2025-12-25/pr-12345/out.json",
-        b"api/v2/users/index.rs",
-        b"tree/PR-99/1.0_rc1",
-        b"plain/src/lib.rs",
+    // Native bytes + version normalization exact expectations & idempotence:
+    // normalizing an already-normalized path (with `\0V` placeholder) produces `None`
+    // because `\0V` is not a version segment.
+    type NormCase<'a> = (&'a [u8], Option<&'a [u8]>, Option<&'a [u8]>);
+    let cases: [NormCase<'_>; 8] = [
+        (
+            b"manifests/m/Microsoft/Edge/131.0.6778.86/Edge.yaml",
+            Some(b"manifests/m/Microsoft/Edge/\0V/Edge.yaml"),
+            Some(b"manifests/m/Microsoft/Edge/\0V/Edge.yaml"),
+        ),
+        (
+            b"releases/v2.10.0-beta.1/bin-\xff\xfe.dat",
+            Some(b"releases/\0V/bin-\xff\xfe.dat"),
+            Some(b"releases/\0V/bin-\xff\xfe.dat"),
+        ),
+        (
+            b"snapshots/2025-12-25/pr-12345/out.json",
+            Some(b"snapshots/\0V/\0V/out.json"),
+            Some(b"snapshots/\0V/\0V/out.json"),
+        ),
+        (
+            b"api/v2/users/index.rs",
+            Some(b"api/\0V/users/index.rs"),
+            Some(b"api/\0V/users/index.rs"),
+        ),
+        (
+            b"tree/PR-99/1.0_rc1",
+            Some(b"tree/\0V/1.0_rc1"),
+            Some(b"tree/\0V/\0V"),
+        ),
+        (
+            b"manifests/a/Pub/Pkg/v2.11.0-rc.2",
+            None,
+            Some(b"manifests/a/Pub/Pkg/\0V"),
+        ),
+        (b"src/v2_handler/v2.rs", None, None),
+        (b"plain/src/lib.rs", None, None),
     ];
-    for &path in &samples {
-        for include_last in [false, true] {
-            if let Some(norm) = normalize_version_path(path, include_last)? {
-                assert!(norm.len() <= path.len());
+    for &(path, exp_blob, exp_tree) in &cases {
+        for (include_last, expected) in [(false, exp_blob), (true, exp_tree)] {
+            let norm = normalize_version_path(path, include_last)?;
+            assert_eq!(
+                norm.as_deref(),
+                expected,
+                "path={:?} include_last={include_last}",
+                String::from_utf8_lossy(path)
+            );
+            if let Some(norm_bytes) = norm {
+                assert!(norm_bytes.len() <= path.len());
                 // Idempotence: a second pass sees no remaining version segments.
-                assert_eq!(normalize_version_path(&norm, include_last)?, None);
+                assert_eq!(normalize_version_path(&norm_bytes, include_last)?, None);
             }
         }
     }

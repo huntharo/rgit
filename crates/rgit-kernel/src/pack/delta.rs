@@ -340,6 +340,7 @@ impl DeltaScratch {
 }
 
 struct BaseHashIndex {
+    base_len: usize,
     stride: usize,
     mask: usize,
     head: Vec<u32>,
@@ -404,6 +405,7 @@ impl BaseHashIndex {
         stats.index_entries_built = stats.index_entries_built.saturating_add(num_entries);
 
         Ok(Self {
+            base_len: base.len(),
             stride,
             mask,
             head,
@@ -419,6 +421,7 @@ impl BaseHashIndex {
 }
 
 struct BaseLineIndex {
+    base_len: usize,
     line_table: LineTable,
     line_bloom: Vec<u64>,
     bloom_mask: usize,
@@ -461,6 +464,7 @@ impl BaseLineIndex {
         let mut line_bloom = try_vec_filled(bloom_words, 0u64)?;
         line_table.populate_bloom(&mut line_bloom, bloom_mask);
         Ok(Some(Self {
+            base_len: full_base.len(),
             line_table,
             line_bloom,
             bloom_mask,
@@ -480,6 +484,7 @@ impl BaseLineIndex {
 /// (`planned_children < 2`) automatically skip persistent index allocation.
 pub struct PreparedBase {
     enabled: bool,
+    indexed_base_len: Option<usize>,
     hash_idx: Option<BaseHashIndex>,
     line_idx: Option<Option<BaseLineIndex>>,
     mem_bytes: usize,
@@ -496,6 +501,7 @@ impl PreparedBase {
     pub const fn new() -> Self {
         Self {
             enabled: true,
+            indexed_base_len: None,
             hash_idx: None,
             line_idx: None,
             mem_bytes: 0,
@@ -507,6 +513,7 @@ impl PreparedBase {
     pub const fn for_planned_children(planned_children: u32) -> Self {
         Self {
             enabled: planned_children >= HUB_PREPARED_MIN_CHILDREN,
+            indexed_base_len: None,
             hash_idx: None,
             line_idx: None,
             mem_bytes: 0,
@@ -516,6 +523,11 @@ impl PreparedBase {
     /// Whether persistent index caching is enabled for this base.
     pub const fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Byte length of the base object for which cached indices were built, if any.
+    pub const fn indexed_base_len(&self) -> Option<usize> {
+        self.indexed_base_len
     }
 
     /// Heap bytes retained by cached inverted indices on this base.
@@ -533,15 +545,27 @@ impl PreparedBase {
         matches!(self.line_idx, Some(Some(_)))
     }
 
+    #[inline]
+    fn check_base_len(&self, base_len: usize) -> Result<(), KernelError> {
+        if let Some(expected) = self.indexed_base_len
+            && expected != base_len
+        {
+            return Err(KernelError::InvalidPackDelta);
+        }
+        Ok(())
+    }
+
     fn ensure_hash_idx(
         &mut self,
         base: &[u8],
         counts_scratch: &mut Vec<u8>,
         stats: &mut DeltaStats,
     ) -> Result<&BaseHashIndex, KernelError> {
+        self.check_base_len(base.len())?;
         if self.hash_idx.is_none() {
             let built = BaseHashIndex::build(base, counts_scratch, stats)?;
             self.mem_bytes = self.mem_bytes.saturating_add(built.mem_bytes());
+            self.indexed_base_len = Some(base.len());
             return Ok(self.hash_idx.insert(built));
         }
         self.hash_idx.as_ref().ok_or(KernelError::InvalidPackDelta)
@@ -552,11 +576,13 @@ impl PreparedBase {
         base: &[u8],
         stats: &mut DeltaStats,
     ) -> Result<Option<&BaseLineIndex>, KernelError> {
+        self.check_base_len(base.len())?;
         if self.line_idx.is_none() {
             let built = BaseLineIndex::build(base, stats)?;
             if let Some(ref idx) = built {
                 self.mem_bytes = self.mem_bytes.saturating_add(idx.mem_bytes());
             }
+            self.indexed_base_len = Some(base.len());
             self.line_idx = Some(built);
         }
         Ok(self.line_idx.as_ref().and_then(Option::as_ref))
@@ -1150,6 +1176,9 @@ fn encode_blob_delta_impl(
     out: &mut Vec<u8>,
 ) -> Result<bool, KernelError> {
     scratch.last_stats = DeltaStats::default();
+    if let Some(prep) = prepared.as_deref() {
+        prep.check_base_len(base.len())?;
+    }
     if base.len() < 16 || target.is_empty() {
         return Ok(false);
     }
@@ -1370,6 +1399,9 @@ fn encode_line_anchored_with_index(
     builder: &mut DeltaBuilder<'_>,
     scratch: &mut DeltaScratch,
 ) -> Result<bool, KernelError> {
+    if lidx.base_len != full_base.len() {
+        return Err(KernelError::InvalidPackDelta);
+    }
     let mut t_pos = 0usize;
     let mut unenc_start = 0usize;
     let mut last_base_anchor = b_start;
@@ -1635,6 +1667,9 @@ fn encode_hash_span_with_index(
     builder: &mut DeltaBuilder<'_>,
     stats: &mut DeltaStats,
 ) -> Result<(), KernelError> {
+    if idx.base_len != base.len() {
+        return Err(KernelError::InvalidPackDelta);
+    }
     if base.len() < 16 || target.len() < 12 {
         return builder.emit_literal(target);
     }
@@ -1675,7 +1710,11 @@ fn encode_hash_span_with_index(
 
         while cur != u32::MAX {
             stats.hash_probes = stats.hash_probes.saturating_add(1);
-            let b_off = (cur as usize) * stride;
+            let b_off = (cur as usize).saturating_mul(stride);
+            if b_off.saturating_add(8) > base.len() {
+                cur = next[cur as usize];
+                continue;
+            }
             stats.byte_comparisons = stats.byte_comparisons.saturating_add(8);
             if base[b_off..b_off + 8] == target[t_pos..t_pos + 8] {
                 let mut back = 0usize;
@@ -2125,5 +2164,81 @@ mod tests {
             apply_delta_bounded(b"abc", b"\x03\x80\x80\x80\x80\x04\x01a", usize::MAX),
             Err(KernelError::InvalidPackDelta)
         );
+    }
+
+    #[test]
+    fn prepared_base_rejects_mismatched_base_lengths_without_panicking() -> Result<(), KernelError>
+    {
+        let mut scratch = DeltaScratch::new();
+        let mut out = Vec::new();
+
+        // 1. Hash-indexed PreparedBase (< 32 KiB) reused with shorter and longer base slices.
+        let mut base_hash = Vec::new();
+        for i in 0..400u32 {
+            base_hash.extend_from_slice(&format!("row-{i:04}-payload-abcdef012345\n").into_bytes());
+        }
+        let mut target_hash = base_hash.clone();
+        target_hash[0] ^= 0xFF;
+        let last = target_hash.len() - 1;
+        target_hash[last] ^= 0xFF;
+
+        let mut prep_hash = PreparedBase::for_planned_children(2);
+        assert!(encode_blob_delta_with_prepared_into(
+            &base_hash,
+            Some(&mut prep_hash),
+            &target_hash,
+            target_hash.len(),
+            &mut scratch,
+            &mut out,
+        )?);
+        assert!(prep_hash.has_hash_index());
+        assert_eq!(prep_hash.indexed_base_len(), Some(base_hash.len()));
+
+        for bad_base in [&base_hash[..64], &base_hash[..4], &[0u8; 20_000][..]] {
+            assert_eq!(
+                encode_blob_delta_with_prepared_into(
+                    bad_base,
+                    Some(&mut prep_hash),
+                    &target_hash,
+                    target_hash.len(),
+                    &mut scratch,
+                    &mut out,
+                ),
+                Err(KernelError::InvalidPackDelta)
+            );
+        }
+
+        // 2. Line-indexed PreparedBase (>= 32 KiB) reused with shorter base slice.
+        let mut base_line = Vec::new();
+        for i in 0..1500u32 {
+            base_line.extend_from_slice(&format!("line-{i:05}-unique-anchor-data\n").into_bytes());
+        }
+        let mut target_line = base_line.clone();
+        target_line[0] ^= 0xFF;
+        let last_l = target_line.len() - 1;
+        target_line[last_l] ^= 0xFF;
+
+        let mut prep_line = PreparedBase::for_planned_children(2);
+        assert!(encode_blob_delta_with_prepared_into(
+            &base_line,
+            Some(&mut prep_line),
+            &target_line,
+            target_line.len(),
+            &mut scratch,
+            &mut out,
+        )?);
+        assert!(prep_line.has_line_index());
+        assert_eq!(
+            encode_blob_delta_with_prepared_into(
+                &base_line[..1024],
+                Some(&mut prep_line),
+                &target_line,
+                target_line.len(),
+                &mut scratch,
+                &mut out,
+            ),
+            Err(KernelError::InvalidPackDelta)
+        );
+        Ok(())
     }
 }

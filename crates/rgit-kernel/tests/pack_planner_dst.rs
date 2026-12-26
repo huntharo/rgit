@@ -418,7 +418,101 @@ fn dst_cross_path_bloom_is_strictly_and_gated_and_budgets_are_exact() -> Result<
         }
     }
 
-    // 4. Parallel / reversed view scan order produces bit-for-bit identical candidates as sequential.
+    // 4. Hit caps `0 < max_total_hits < 19` must still mark `budget_capped = true`
+    //    when views `0..max_total_hits` yield zero hits and views `max_total_hits..19`
+    //    are skipped with `view_hit_cap == 0`.
+    let xor_only_a = HybridSketch {
+        size: 10_000,
+        feature_count: 100,
+        lanes: [1; SKETCH_LANES],
+        xor_fp: [0x1111_2222_3333_4444; 4],
+        bloom: [u64::MAX; 4],
+    };
+    let xor_only_b = HybridSketch {
+        size: 9_800,
+        feature_count: 100,
+        lanes: [2; SKETCH_LANES],
+        xor_fp: [0x1111_2222_3333_4444; 4],
+        bloom: [u64::MAX; 4],
+    };
+    let xor_only_roots = [
+        CrossPathRoot {
+            oid: oid(300),
+            sketch: xor_only_a,
+            path: b"alpha/one.bin",
+            recency: 0,
+            role: ObjectRole::General,
+            subtree_height: 0,
+            max_root_depth: 40,
+        },
+        CrossPathRoot {
+            oid: oid(301),
+            sketch: xor_only_b,
+            path: b"omega/two.dat",
+            recency: 1,
+            role: ObjectRole::General,
+            subtree_height: 0,
+            max_root_depth: 40,
+        },
+    ];
+    let xor_uncapped = discover_cross_path_candidates(&xor_only_roots, CrossPathConfig::default())?;
+    assert!(
+        xor_uncapped.stats.hits_accepted > 0,
+        "views 11..18 should match identical XOR-FP"
+    );
+    assert!(!xor_uncapped.stats.budget_capped);
+    let xor_small_cap = discover_cross_path_candidates(
+        &xor_only_roots,
+        CrossPathConfig {
+            max_total_hits: Some(5),
+            ..CrossPathConfig::default()
+        },
+    )?;
+    assert_eq!(xor_small_cap.stats.hits_accepted, 0);
+    assert!(
+        xor_small_cap.stats.budget_capped,
+        "skipped views with view_hit_cap == 0 must set budget_capped"
+    );
+
+    // 5. Generous `memory_budget_bytes` (e.g. 256 MiB) on 2 roots must NOT inflate
+    //    `estimated_memory_bytes` to 256 MiB, uncapped builds still report bounded hit
+    //    memory, and truncated `max_indexed_roots` retains exact length.
+    let generous = CrossPathIndex::build(
+        &xor_only_roots,
+        CrossPathConfig {
+            memory_budget_bytes: Some(256 * 1024 * 1024),
+            ..CrossPathConfig::default()
+        },
+    )?;
+    assert!(
+        generous.estimated_memory_bytes() < 128 * 1024,
+        "2-root generous budget estimate should stay bounded (~37 KiB), got {}",
+        generous.estimated_memory_bytes()
+    );
+    let uncapped_idx = CrossPathIndex::build(&similar_roots, CrossPathConfig::default())?;
+    assert_eq!(
+        uncapped_idx.estimated_memory_bytes(),
+        CrossPathIndex::build(
+            &similar_roots,
+            CrossPathConfig {
+                memory_budget_bytes: Some(256 * 1024 * 1024),
+                ..CrossPathConfig::default()
+            }
+        )?
+        .estimated_memory_bytes()
+    );
+    let truncated_idx = CrossPathIndex::build(
+        &similar_roots,
+        CrossPathConfig {
+            max_indexed_roots: Some(4),
+            ..CrossPathConfig::default()
+        },
+    )?;
+    assert_eq!(truncated_idx.indexed_count(), 4);
+    assert_eq!(truncated_idx.canon_to_input().len(), 4);
+    assert!(truncated_idx.was_budget_capped());
+
+    // 6. Parallel / reversed view scan order produces bit-for-bit identical candidates as sequential.
     let idx = CrossPathIndex::build(&similar_roots, CrossPathConfig::default())?;
     let seq = discover_cross_path_candidates(&similar_roots, CrossPathConfig::default())?;
     let mut rev_hits = Vec::with_capacity(CROSS_PATH_VIEWS);
@@ -450,7 +544,8 @@ fn dst_commit_gate_emission_order_and_delta_boundaries() -> Result<(), KernelErr
         }
     }
 
-    // Emission order enforces Commits -> Tags -> Trees -> Blobs and rejects cycles.
+    // Emission order enforces Commits -> Tags -> Trees -> Blobs, rejects cross-kind
+    // delta parent edges, and rejects cycles.
     let nodes = [
         EmissionNode {
             oid: oid(1),
@@ -479,8 +574,44 @@ fn dst_commit_gate_emission_order_and_delta_boundaries() -> Result<(), KernelErr
     ];
     let order = compute_emission_order(&nodes, &[NO_PARENT; 4])?;
     assert_eq!(order, vec![3, 2, 1, 0]);
+    // Cross-kind parent edges (Blob->Tree, Tree->Tag, Tag->Commit, Commit->Blob) MUST fail.
     assert_eq!(
-        compute_emission_order(&nodes, &[1, 0, NO_PARENT, NO_PARENT]),
+        compute_emission_order(&nodes, &[1, NO_PARENT, NO_PARENT, NO_PARENT]),
+        Err(KernelError::InvalidGraph)
+    );
+    assert_eq!(
+        compute_emission_order(&nodes, &[NO_PARENT, 2, NO_PARENT, NO_PARENT]),
+        Err(KernelError::InvalidGraph)
+    );
+    assert_eq!(
+        compute_emission_order(&nodes, &[NO_PARENT, NO_PARENT, 3, NO_PARENT]),
+        Err(KernelError::InvalidGraph)
+    );
+    assert_eq!(
+        compute_emission_order(&nodes, &[NO_PARENT, NO_PARENT, NO_PARENT, 0]),
+        Err(KernelError::InvalidGraph)
+    );
+    // Same-kind 2-cycle and self-loop MUST fail with `KernelError::Cycle`.
+    let same_kind = [
+        EmissionNode {
+            oid: oid(10),
+            kind: ObjectKind::Blob,
+            recency: 0,
+            role: ObjectRole::General,
+        },
+        EmissionNode {
+            oid: oid(11),
+            kind: ObjectKind::Blob,
+            recency: 1,
+            role: ObjectRole::General,
+        },
+    ];
+    assert_eq!(
+        compute_emission_order(&same_kind, &[1, 0]),
+        Err(KernelError::Cycle)
+    );
+    assert_eq!(
+        compute_emission_order(&same_kind, &[0, NO_PARENT]),
         Err(KernelError::Cycle)
     );
     assert_eq!(
@@ -488,11 +619,41 @@ fn dst_commit_gate_emission_order_and_delta_boundaries() -> Result<(), KernelErr
         Err(KernelError::InvalidGraph)
     );
 
-    // Hub-gating boundary on PreparedBase (0, 1 disabled; >= 2 enabled).
+    // Hub-gating boundary on PreparedBase (0, 1 disabled; >= 2 enabled), plus
+    // mismatched-base-length safety guard (returns InvalidPackDelta, never panics).
     for children in 0..=5u32 {
         let prep = PreparedBase::for_planned_children(children);
         assert_eq!(prep.is_enabled(), children >= HUB_PREPARED_MIN_CHILDREN);
     }
+    let base_ok: Vec<u8> = (0..1024u32)
+        .flat_map(|i| format!("k{i:04}=val_{i:04}\n").into_bytes())
+        .collect();
+    let mut tgt_ok = base_ok.clone();
+    tgt_ok[0] ^= 1;
+    let last_idx = tgt_ok.len() - 1;
+    tgt_ok[last_idx] ^= 1;
+    let mut prep_guard = PreparedBase::for_planned_children(2);
+    let mut scratch_guard = DeltaScratch::new();
+    let mut delta_guard = Vec::new();
+    assert!(encode_blob_delta_with_prepared_into(
+        &base_ok,
+        Some(&mut prep_guard),
+        &tgt_ok,
+        tgt_ok.len(),
+        &mut scratch_guard,
+        &mut delta_guard,
+    )?);
+    assert_eq!(
+        encode_blob_delta_with_prepared_into(
+            &base_ok[..32],
+            Some(&mut prep_guard),
+            &tgt_ok,
+            tgt_ok.len(),
+            &mut scratch_guard,
+            &mut delta_guard,
+        ),
+        Err(KernelError::InvalidPackDelta)
+    );
 
     // Delta varint overflow at shift 63 / 70 and huge multi-chunk COPY (> 16 MiB - 1).
     let mut bad_varint = vec![0x80u8; 9];
