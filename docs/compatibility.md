@@ -586,10 +586,17 @@ With `-i`, it folds ASCII case before comparing.
 It compares rename pairs together and emits matching file changes when a diff
 format is requested. `--pickaxe-all` retains all selected paths in a commit
 with any matching change, including changes to binary blobs. Equal subtrees are skipped by object ID and
-each distinct candidate blob is counted once per walk. `log --follow -- <path>`
-tracks one literal file starting at one commit. When an addition has no
-rename match, the walker checks the parent tree for copy sources, including
-unchanged files. The scan counts against the history tree budget.
+a blob that recurs in neighboring commits is counted once. The limits on blob
+bytes and matching steps apply to one file, whose blobs are dropped before the
+next file is read, so a search has no limit on the number of commits.
+`log --follow -- <path>`
+tracks one literal file starting at one commit. At the commit that adds the
+path, it continues at a file with the same content in the parent, then at the
+most similar file that the commit removed, and then at the most similar of all
+other files. As in C Git, a removed file must be among the four most similar
+ones, and other added files do not compete for the source.
+The limit on tree entries applies to one comparison. In a bare repository the
+path starts at the top of the tree.
 Across merges each commit is compared at the path that a listed child passed
 to it, and otherwise at the path followed most recently, as in C Git.
 Similar candidates can still pair differently (see
@@ -1725,8 +1732,8 @@ conflict patch exclusion.
   reachable commit data within the graph limits and a 512 MiB commit-data
   budget. When paths are supplied, a merge whose selected paths match a
   parent follows the first such parent. `--graph` uses topological order
-  and a compact ASCII lane display. Its merge order and lane routing can
-  differ from C Git. `show` computes a merge commit's patch against its first
+  and a compact ASCII lane display (see [`log --graph`](#known-read-differences-pwr-988)).
+  `show` computes a merge commit's patch against its first
   parent. Combined patches, rename detection, decoration, color, mailmap,
   multiple revision arguments, and three-dot ranges are outside this slice.
 - **Pretty formats.** `oneline`, `short`, `medium`, `full` and `raw` are
@@ -2444,7 +2451,10 @@ includes those objects in the total. For symmetric ranges, `--left-right`
 marks each side, `--cherry-mark` marks or counts patches that appear on both
 sides, and `--cherry-pick` omits both copies. `--left-only` and `--right-only`
 keep one side, and `--cherry` is `--right-only --cherry-mark --no-merges`.
-Patch comparison uses the same stable patch signatures as `cherry`.
+Patch comparison uses the same stable patch signatures as `cherry`. Commits
+that change nothing count as equivalent to each other, also in `cherry`, but
+`rebase` still keeps them. Only commits that change the same files as a commit
+on the other side have their patches compared.
 
 For path-limited `log` and `rev-list`, `--full-history` walks all merge
 parents. `--simplify-merges` rewrites parents through unchanged commits,
@@ -3943,14 +3953,23 @@ suppresses the hunks. Line history accepts one range on a regular text file.
 Regex and function-name endpoints, pickaxe combinations, and diffstats
 are outside this contract. Line alignment can differ on ambiguous edits.
 
+With a commit-graph, `--graph`, `--topo-order`, `--date-order` and
+`--author-date-order` read only the commits ranked above the oldest parent of a
+shown commit, so `-n` and `--skip` bound the walk. A range reads its own
+commits and those as new as its bottom. Commits newer than the commit-graph are
+read first. Without a commit-graph these orders read the whole history, as in
+C Git. `--boundary`, `--cherry-mark`, `--left-right`, `--ancestry-path`,
+history simplification, `-L`, grafts, shallow boundaries and replacement
+objects also still load the selected history before `log` shows a commit.
+
 `log --graph` lays out topologically ordered commits with ASCII parent lanes.
 It supports two-dot and symmetric ranges, octopus merges, decoration, custom
 formats and count limits. After the history walk, lane work is proportional
-to the active width for each row. Complex crossings can use a different
-layout from C Git: after a collapsing row, C Git keeps a merging lane
-diagonal (`* / <commit>`) where rgit draws it straight (`* | <commit>`), and
-C Git compresses an octopus merge whose first parent joins a lane to its
-left. Shallow boundaries end the displayed parent edges.
+to the active width for each row. Rows match C Git for histories whose merges
+have two parents. When several octopus merges cross, lanes can join a row
+earlier than in C Git; this affected 8 of 80 random histories dense with such
+merges. C Git also indents some commits that come after a commit without
+parents, and rgit does not. Shallow boundaries end the displayed parent edges.
 
 `log` and `show` accept `--pretty=` and `--format=` with the `oneline`,
 `short`, `medium`, `full`, `fuller`, `raw` and `reference` presets and
@@ -4100,6 +4119,13 @@ Seeded comparisons with Git 2.56.0 and 2.56.1 leave these differences:
 - `log --graph` can draw other lanes for octopus merges beside ranges and for
   `--first-parent` with several tips, where C Git leaves some lanes
   unconnected.
+- `log --until` with `--topo-order` can order several starting points
+  differently when it leaves some of them out. `log --since` with
+  `--author-date-order` can list commits that C Git hides behind an older
+  child. Together with the range difference above, this affected 6 queries over
+  60 random repositories whose commit dates are partly out of order.
+- `log --graph` with a filter that hides parents, such as `--no-merges` or
+  `--author`, does not indent the commits that this leaves without parents.
 - `--first-parent --full-history -- <path>` can omit a merge.
 - `--boundary` with `--topo-order` or `--simplify-merges` can list boundary
   commits in another order.

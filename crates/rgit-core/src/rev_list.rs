@@ -457,6 +457,12 @@ pub(crate) struct CommitNode {
     pub(crate) tree: ObjectId,
 }
 
+pub(crate) struct CommitLinks {
+    pub(crate) tree: ObjectId,
+    pub(crate) parents: usize,
+    pub(crate) first: Option<ObjectId>,
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static REACHABILITY_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -705,6 +711,25 @@ impl QueryWalk {
             return Ok(self.graph.tree(pos)?.into());
         }
         Ok(self.node(id)?.tree)
+    }
+
+    /// The tree and parents of a commit from the graph row or the object.
+    pub(crate) fn links(&mut self, id: ObjectId) -> Result<CommitLinks, Error> {
+        if let Some(pos) = self.graph.position(id.oid()) {
+            self.visit_row(pos)?;
+            let parents = self.graph.parents(pos);
+            return Ok(CommitLinks {
+                tree: self.graph.tree(pos)?.into(),
+                parents: parents.len(),
+                first: parents.first().map(|&p| self.graph.id(p).into()),
+            });
+        }
+        let node = self.node(id)?;
+        Ok(CommitLinks {
+            tree: node.tree,
+            parents: node.parents.len(),
+            first: node.parents.first().copied(),
+        })
     }
 
     pub(crate) fn reachable(
@@ -2085,8 +2110,7 @@ impl Repository {
     ) -> Result<RevList, Error> {
         let mut filter = filter;
         let mut walk = QueryWalk::open(self, limits, options.read_grafts)?;
-        if options.cherry == PatchEquivalence::Ignore
-            && options.order != Order::AuthorDate
+        if options.order != Order::AuthorDate
             && options.missing == MissingAction::Error
             && filter
                 .as_ref()
@@ -2319,9 +2343,8 @@ impl Repository {
                         name
                     })?))
                 };
-                let left = walk.reachable([resolve(left)?])?;
-                let right = walk.reachable([resolve(right)?])?;
-                exclusions.extend(left.intersection(&right).copied());
+                let ends = [resolve(left)?, resolve(right)?];
+                exclusions.extend(self.hypothetical_merge_bases(&ends, limits)?);
             }
         }
         let mut bottoms: HashSet<ObjectId> = exclusions.iter().copied().collect();

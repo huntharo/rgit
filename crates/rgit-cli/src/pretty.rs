@@ -430,9 +430,13 @@ pub(crate) fn history(
 ) -> Result<()> {
     let mut lanes = Graph::default();
     for (index, entry) in entries.iter().enumerate() {
+        let row = graph.then(|| {
+            let parents = entry.graph_parents.as_deref();
+            lanes.advance(entry.id, parents.unwrap_or(&entry.display_parents))
+        });
         if index != 0 && format.separates() {
-            if graph {
-                out.write_all(&lanes.padding())?;
+            if let Some(row) = &row {
+                out.write_all(&row.above)?;
             }
             out.write_all(b"\n")?;
         }
@@ -465,34 +469,24 @@ pub(crate) fn history(
             }
         );
         append_diff(&mut message, entry, format, stats)?;
-        if !graph {
+        let Some(row) = row else {
             out.write_all(&message)?;
             if separated_template && index + 1 < entries.len() {
                 out.write_all(b"\n")?;
             }
             continue;
-        }
-        let row = lanes.advance(
-            entry.id,
-            entry
-                .graph_parents
-                .as_deref()
-                .unwrap_or(&entry.display_parents),
-        );
-        if let Some(shift) = &row.shift {
-            out.write_all(shift)?;
+        };
+        for expand in &row.expand {
+            out.write_all(expand)?;
             out.write_all(b"\n")?;
         }
-        let mut transitions = row.split.iter().chain(row.collapse.iter());
+        let mut transitions = row.transitions.iter();
         out.write_all(&row.commit)?;
         let mut lines = message.split_inclusive(|&byte| byte == b'\n');
         let first = lines.next().unwrap_or_default();
         out.write_all(first)?;
         if !first.ends_with(b"\n")
-            && (!separated_template
-                || index + 1 < entries.len()
-                || row.split.is_some()
-                || row.collapse.is_some())
+            && (!separated_template || index + 1 < entries.len() || !row.transitions.is_empty())
         {
             out.write_all(b"\n")?;
         }

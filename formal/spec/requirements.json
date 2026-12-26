@@ -10558,6 +10558,66 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/blame_symlink_and_grep_exit_parity.rs::grep_exit_codes_match_git_across_usage_match_and_fatal_errors"
+    },
+    "REQ-PERF-621": {
+      "statement": "A log in topological, commit-date or author-date order with a count and skip visits the same bounded number of commits at 1,000, 2,000 and 8,000 commits when a commit-graph covers the history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w55_log_scaling.rs::bounded_graph_log_visits_do_not_grow_with_the_history"
+    },
+    "REQ-PERF-622": {
+      "statement": "Commits above the commit-graph do not make a bounded graph log visit the rest of the history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/w55_log_scaling.rs::commits_above_the_graph_keep_a_graph_log_bounded"
+    },
+    "REQ-PERF-623": {
+      "statement": "Patch equivalence reads blobs only for commits that change the same files on both sides, at 10, 20 and 40 commits per side.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/cherry.rs::unmatched_commits_read_no_blob"
+    },
+    "REQ-PERF-624": {
+      "statement": "Pickaxe searches and patch IDs limit the blobs of one file, never the sum over files or commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w55_log_scale_mbt.rs::searches_and_patch_ids_have_no_cumulative_blob_limit"
+    },
+    "REQ-PERF-625": {
+      "statement": "Ten searches for the origin of a followed path against neighboring trees of 50, 100 and 200 files read each distinct file once.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/history_filter.rs::repeated_origin_searches_read_only_new_files"
+    },
+    "REQ-PARITY-625": {
+      "statement": "log --follow continues at the source C Git picks among equal, removed and kept candidates, in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w55_log_scale_mbt.rs::follow_prefers_sources_as_git_does"
+    },
+    "REQ-PARITY-621": {
+      "statement": "Bounded logs in topological and date orders list the commits C Git lists, over seeded histories with full, partial, chained, level-only and absent commit-graphs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w55_log_scale_mbt.rs::seeded_bounded_orders_match_git"
+    },
+    "REQ-PARITY-622": {
+      "statement": "A followed path gives the commits C Git lists in worktrees and bare repositories, over seeded histories with renames, copies and merges.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w55_log_scale_mbt.rs::seeded_follow_matches_git_in_worktrees_and_bare_repositories"
+    },
+    "REQ-PARITY-623": {
+      "statement": "Seeded branches that share edits, mode changes, additions, deletions, binary changes and empty commits get the equivalence marks C Git prints.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w55_log_scale_mbt.rs::seeded_patch_equivalence_matches_git"
+    },
+    "REQ-PARITY-624": {
+      "statement": "Bounded graph logs draw the lanes C Git draws for seeded topic-branch histories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/w55_log_scale_mbt.rs::seeded_bounded_graph_lanes_match_git"
     }
   }
 }

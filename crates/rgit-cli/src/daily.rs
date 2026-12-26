@@ -498,7 +498,9 @@ pub fn run(
             let paths = if path_args.is_empty() {
                 Vec::new()
             } else if search.follow {
-                relative(path_args)?
+                // A bare repository reads paths from the top of its trees.
+                let prefix = crate::ergonomics_cli::prefix(&repo, directory)?;
+                crate::ergonomics_cli::path_arguments(&prefix, path_args)?
             } else {
                 pathspecs(path_args)?
             };

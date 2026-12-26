@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, fmt::Write as _, fs, io::Write as _, path::Path
 use crate::support::{Result, git, git_command, rgit};
 use crate::w50_read_hotspot_audit::{SplitMix64, bytes, edit, import, init, runs, text};
 
-const START: usize = 1_767_300_000;
+pub(crate) const START: usize = 1_767_300_000;
 
 fn window(bytes: &[u8], at: usize) -> String {
     String::from_utf8_lossy(bytes)
@@ -50,13 +50,18 @@ pub(crate) fn agree(root: &Path, args: &[&str], label: &str) -> Result {
 
 /// Every disagreement of a test, so that one run shows them all.
 #[derive(Default)]
-struct Report {
+pub(crate) struct Report {
     failures: String,
     kept: Vec<tempfile::TempDir>,
 }
 
 impl Report {
-    fn check(&mut self, dir: tempfile::TempDir, queries: &[Vec<String>], label: &str) -> Result {
+    pub(crate) fn check(
+        &mut self,
+        dir: tempfile::TempDir,
+        queries: &[Vec<String>],
+        label: &str,
+    ) -> Result {
         let mut failed = false;
         for query in queries {
             let args: Vec<&str> = query.iter().map(String::as_str).collect();
@@ -72,7 +77,7 @@ impl Report {
         Ok(())
     }
 
-    fn finish(mut self) -> Result {
+    pub(crate) fn finish(mut self) -> Result {
         for dir in &mut self.kept {
             dir.disable_cleanup(true);
         }
@@ -83,7 +88,7 @@ impl Report {
 
 type Tree = BTreeMap<&'static str, (bool, Vec<u8>)>;
 
-const NAMES: [&str; 6] = [
+pub(crate) const NAMES: [&str; 6] = [
     "a.c",
     "b.c",
     "dir/a.c",
@@ -92,9 +97,9 @@ const NAMES: [&str; 6] = [
     "other/a.c",
 ];
 
-struct History {
-    dir: tempfile::TempDir,
-    ids: Vec<String>,
+pub(crate) struct History {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) ids: Vec<String>,
     trees: Vec<Tree>,
     /// The commits reachable from the last one, without it.
     ancestors: Vec<usize>,
@@ -109,7 +114,7 @@ fn split(data: &[u8]) -> Vec<String> {
 
 /// A random history with merges, extra roots, renames, moved blocks, binary
 /// and empty files, mode changes, clock skew and untidy messages.
-fn history(hash: &str, rng: &mut SplitMix64, commits: usize) -> Result<History> {
+pub(crate) fn history(hash: &str, rng: &mut SplitMix64, commits: usize) -> Result<History> {
     let dir = init(hash)?;
     let mut stream = Vec::new();
     let mut trees: Vec<Tree> = Vec::new();
