@@ -126,6 +126,7 @@ mod partial_clone_bundle_uri;
 mod patch_conflict_status;
 mod patch_exchange_mbt_oracle;
 mod patch_grep_notes_plumbing;
+mod patch_merge_scaling;
 mod pathspec_magic;
 mod pathspec_mbt_oracle;
 mod pathspec_p1_matrix;

@@ -149,6 +149,22 @@ pub(crate) fn stdin() -> Box<dyn BufRead> {
     })
 }
 
+/// The size of a regular file given as standard input, or zero.
+pub(crate) fn stdin_size() -> u64 {
+    #[cfg(unix)]
+    if CAPTURE.with_borrow(Option::is_none) {
+        use std::os::fd::AsFd;
+        return io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .and_then(|fd| std::fs::File::from(fd).metadata())
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map_or(0, |meta| meta.len());
+    }
+    0
+}
+
 pub(crate) struct Stderr;
 
 impl Write for Stderr {

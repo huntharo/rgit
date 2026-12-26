@@ -10528,6 +10528,66 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/store/refs.rs::a_pruned_directory_lists_as_empty"
+    },
+    "REQ-PERF-740": {
+      "statement": "A worktree patch performs the same number of directory scans, opens and stats for any number of tracked files, and a constant number for each file that it touches.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::apply_work_follows_the_patch_not_the_repository"
+    },
+    "REQ-PARITY-641": {
+      "statement": "A worktree patch gives C Git's result with a missing, damaged, unmerged or differing index, leaves the index unchanged and writes no objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::worktree_apply_ignores_the_index"
+    },
+    "REQ-PARITY-642": {
+      "statement": "A bulk patch creates the files, modes, symbolic links and converted line endings that C Git creates, in both hash formats, and can be reverted.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::bulk_creation_matches_git"
+    },
+    "REQ-PARITY-643": {
+      "statement": "A bulk patch that meets an obstruction or a failed hunk changes nothing in the worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::a_refused_bulk_patch_changes_nothing"
+    },
+    "REQ-PARITY-644": {
+      "statement": "Merges that skip the content of renamed files the other side left alone agree with C Git on exit status, index stages and worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::merges_with_renames_match_git"
+    },
+    "REQ-PARITY-645": {
+      "statement": "A merge planned on several threads produces the index and worktree of a merge planned on one thread and of C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::parallel_and_sequential_merges_agree"
+    },
+    "REQ-PARITY-646": {
+      "statement": "A merge base computed while the commit-graph is still being checked is discarded if any byte of that file is damaged or a row that was used names other parents than its commit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::merge_base_never_trusts_a_damaged_commit_graph"
+    },
+    "REQ-PARITY-647": {
+      "statement": "A merge pairs edited files whose directory moved when the other side only added files to the old directory, and places those files as C Git does.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::an_edited_directory_takes_new_files_along"
+    },
+    "REQ-PARITY-648": {
+      "statement": "A patch that changes .gitattributes writes its files under the rules that held before it, as C Git does.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::a_patch_is_written_under_the_rules_before_it"
+    },
+    "REQ-PARITY-649": {
+      "statement": "A file that changes after a patch was planned stops the patch before any path is written and leaves no journal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_merge_scaling.rs::a_late_edit_refuses_the_whole_patch"
     }
   }
 }

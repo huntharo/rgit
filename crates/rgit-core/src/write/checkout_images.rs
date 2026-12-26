@@ -3,7 +3,7 @@
 use super::*;
 use std::{
     io::{Seek, SeekFrom},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Default)]
@@ -11,7 +11,7 @@ pub(in crate::write) struct Images {
     offsets: BTreeMap<Oid, (u64, usize)>,
     // Avoid scratch I/O for small projections. Beyond this fixed allowance
     // all additional images go to the anonymous file.
-    small: BTreeMap<Oid, Vec<u8>>,
+    small: BTreeMap<Oid, Arc<Vec<u8>>>,
     retained: usize,
     reader: Option<Mutex<File>>,
     writer: Option<File>,
@@ -22,12 +22,20 @@ impl Images {
     // its capacity to the bounded fast-forward worker cache.
     pub(in crate::write) fn cache_verified(&mut self, id: Oid, data: Vec<u8>) {
         if !self.contains(id) {
-            self.small.insert(id, data);
+            self.small.insert(id, Arc::new(data));
+        }
+    }
+
+    /// Borrow images that the caller has hashed and keeps in memory anyway.
+    pub(in crate::write) fn shared(images: &BTreeMap<Oid, Arc<Vec<u8>>>) -> Self {
+        Self {
+            small: images.clone(),
+            ..Self::default()
         }
     }
 
     pub(super) fn cached(&self, id: Oid) -> Option<&[u8]> {
-        self.small.get(&id).map(Vec::as_slice)
+        self.small.get(&id).map(|data| data.as_slice())
     }
 
     pub(in crate::write) fn contains(&self, id: Oid) -> bool {
@@ -60,7 +68,7 @@ impl Images {
         }
         if data.len() <= 4 * 1024 * 1024 - self.retained {
             self.retained += data.len();
-            self.small.insert(id, data.to_vec());
+            self.small.insert(id, Arc::new(data.to_vec()));
             return Ok(());
         }
         if self.writer.is_none() {
@@ -116,7 +124,7 @@ impl Images {
 
     pub(in crate::write) fn read(&self, id: Oid) -> Result<Vec<u8>, Error> {
         if let Some(data) = self.small.get(&id) {
-            return Ok(data.clone());
+            return Ok(data.to_vec());
         }
         let &(offset, len) = self
             .offsets

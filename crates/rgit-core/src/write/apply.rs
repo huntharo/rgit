@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
+    sync::Arc,
 };
 
 use rgit_kernel::{
@@ -12,11 +13,11 @@ use rgit_kernel::{
 
 use super::{
     LockFile, RefAction, RefEdit, RefExpectation, RefLog,
-    branch::{LocalRepository, WorkflowError, boxed, parents, read},
+    branch::{LocalRepository, WorkflowError, boxed, join, parents, read},
     object::{check_object_store, hash_object},
     switch::{
-        Checkout, Images, IndexSnapshot, Leaf, Projection, Tree, encode_index, entry, indexed,
-        tree_index, validate_names,
+        Checkout, ConversionRule, Images, IndexSnapshot, Leaf, Projection, Tree, encode_index,
+        entry, indexed, tree_index, validate_names,
     },
 };
 use crate::{
@@ -25,6 +26,7 @@ use crate::{
     fsx::{Anchor, Kind},
     inspection::{store_corrupt, validate_path},
     patch_exchange::FilePatch,
+    store::odb::ObjectDatabase,
 };
 
 const STATE: &[u8] = b"rgit-apply";
@@ -68,13 +70,17 @@ pub enum PatchMode {
     MissingBlob,
 }
 
+pub(super) type Blobs = BTreeMap<Oid, Arc<Vec<u8>>>;
+
 pub(super) struct PatchPlan {
     pub(super) before: Tree,
     pub(super) after: Tree,
     pub(super) index: Option<(Option<Vec<u8>>, Vec<u8>)>,
     pub(super) staged: Tree,
-    pub(super) blobs: BTreeMap<Oid, Vec<u8>>,
+    pub(super) blobs: Blobs,
     pub(super) private_images: bool,
+    /// The object database that `prepare` opened.
+    pub(super) db: Option<ObjectDatabase>,
 }
 
 pub(super) struct HeadUpdate<'a> {
@@ -309,6 +315,11 @@ impl Repository {
     /// Resume a journal without reading another patch. Returns whether there
     /// was an interrupted operation.
     pub fn recover_apply(&self) -> Result<bool, Error> {
+        // Every other apply entry point reopens and checks the repository, so
+        // the usual answer needs only this lookup.
+        if self.git_dir_anchor()?.lstat(STATE)?.is_none() {
+            return Ok(false);
+        }
         let _fsync = self.enter_fsync_policy()?;
         let local = self.patch_repository()?;
         local.preflight()?;
@@ -321,9 +332,30 @@ impl Repository {
     }
 
     pub(super) fn patch_repository(&self) -> Result<LocalRepository, Error> {
-        let local = LocalRepository::from_store(crate::store::Repository::discover_transport(
-            self.work_dir().unwrap_or(self.git_dir()),
-        )?)?;
+        // Discovery from the worktree would only find this repository again,
+        // unless something redirects one of its roots.
+        let plain = match self.work_dir() {
+            Some(dir) => {
+                self.git_dir() == dir.join(".git")
+                    && self.common_dir() == self.git_dir()
+                    && self.worktree_anchor()?.lstat(b".git")?.is_some_and(|meta| {
+                        meta.kind == Kind::Dir
+                            && self
+                                .git_dir_anchor()
+                                .is_ok_and(|git| git.id().is_ok_and(|id| id == meta.id))
+                    })
+                    && ![Some(self.inner.config()), self.inner.worktree_config()]
+                        .into_iter()
+                        .flatten()
+                        .any(|config| config.get(b"core", None, b"worktree").is_some())
+            }
+            None => false,
+        };
+        let local = LocalRepository::from_store(if plain {
+            self.inner.clone()
+        } else {
+            crate::store::Repository::discover_transport(self.work_dir().unwrap_or(self.git_dir()))?
+        })?;
         for (ours, reopened) in [
             (self.git_dir_anchor()?, &local.git),
             (self.common_anchor()?, &local.common),
@@ -346,9 +378,13 @@ impl PatchPlan {
         patches: &[FilePatch],
         target: ApplyTarget,
     ) -> Result<Self, Error> {
-        Self::prepare_expected(local, patches, target, None, None)
+        let plan = Self::prepare_expected(local, patches, target, None, None)?;
+        plan.check(local)?;
+        Ok(plan)
     }
 
+    /// Plan without comparing the worktree against the plan again: `publish`
+    /// does that before its first write.
     fn prepare_expected(
         local: &LocalRepository,
         patches: &[FilePatch],
@@ -362,26 +398,51 @@ impl PatchPlan {
         } else {
             Some(local.workdir()?)
         };
-        let snapshot = IndexSnapshot::read(&local.git)?;
-        let index_bytes = read(&local.git, b"index", INDEX_LIMIT)?;
-        snapshot.confirm(&local.git)?;
-        let mut decoded = snapshot.decode(local)?;
-        let mut intents = BTreeSet::new();
         let interactive_index = expected.is_some() && matches!(target, ApplyTarget::Index);
-        if matches!(target, ApplyTarget::Intent) || interactive_index {
-            for entry in &mut decoded.entries {
-                if entry.intent_to_add {
-                    intents.insert(entry.path.clone());
-                    entry.intent_to_add = false;
-                }
-            }
-        }
-        let mut staged = super::switch::indexed_gitlinks(&decoded.entries, false)?;
         let paths: BTreeSet<_> = patches
             .iter()
             .flat_map(|p| p.old.iter().chain(p.new.iter()))
             .cloned()
             .collect();
+        let mut intents = BTreeSet::new();
+        let (index_bytes, mut staged) = if matches!(target, ApplyTarget::Worktree) {
+            // The index stays as it is, and like C Git a plain patch does not
+            // look at it: neither its size nor its state matters. These
+            // modes do need the rows of the paths they touch.
+            let gitlink = Some(0o160000);
+            let staged = if expected.is_some()
+                || rejected.is_some()
+                || patches
+                    .iter()
+                    .any(|p| p.old_mode == gitlink || p.new_mode == gitlink)
+            {
+                let mut names = paths.clone();
+                names.insert(b".gitattributes".to_vec());
+                for path in &paths {
+                    names.insert([path, b".rej".as_slice()].concat());
+                    for parent in parents(path) {
+                        names.insert(join(parent, b".gitattributes"));
+                    }
+                }
+                touched_leaves(local, &names)?
+            } else {
+                Tree::new()
+            };
+            (None, staged)
+        } else {
+            let snapshot = IndexSnapshot::read(&local.git)?;
+            let mut decoded = snapshot.decode(local)?;
+            if matches!(target, ApplyTarget::Intent) || interactive_index {
+                for entry in &mut decoded.entries {
+                    if entry.intent_to_add {
+                        intents.insert(entry.path.clone());
+                        entry.intent_to_add = false;
+                    }
+                }
+            }
+            let staged = super::switch::indexed_gitlinks(&decoded.entries, false)?;
+            (snapshot.bytes().map(<[u8]>::to_vec), staged)
+        };
         // The interactive diff treats intent-to-add as absent. Only replace
         // placeholders for selected paths, preserving all other intent bits.
         if interactive_index {
@@ -396,24 +457,44 @@ impl PatchPlan {
         let rules = worktree
             .map(|wt| Projection::read(local, wt, &staged, &staged, &paths, (&db, None), false))
             .transpose()?;
+        let plain = rules.as_ref().map_or(Ok(true), Projection::plain)?;
+        if !plain && matches!(target, ApplyTarget::Worktree) && staged.is_empty() {
+            // Staging a converted file can depend on its indexed line endings.
+            staged = touched_leaves(local, &paths)?;
+        }
         let mut session = crate::store::odb::ReadSession::new(&db);
-        let mut private_images = rules.as_ref().is_some_and(Projection::has_filters);
-        let mut blobs = BTreeMap::new();
+        // C Git writes no objects when it patches only the worktree. Keep the
+        // images in the recovery journal instead, also when a filter means
+        // that they are not what the index names.
+        let private_images = matches!(target, ApplyTarget::Worktree | ApplyTarget::Intent)
+            || rules.as_ref().is_some_and(Projection::has_filters);
+        let mut blobs = Blobs::new();
         let mut source = Tree::new();
         let mut before_worktree = Tree::new();
         let mut bytes = 0usize;
+        let mut directories = Directories::default();
         for path in &paths {
             let leaf = match (worktree, &rules) {
                 _ if staged.get(path).is_some_and(|leaf| leaf.mode == 0o160000) => {
                     staged.get(path).copied()
                 }
                 (Some(wt), Some(rules)) => {
-                    if let Some((leaf, raw)) = read_image(wt, path, hash)? {
-                        before_worktree.insert(path.clone(), leaf);
-                        let data = if leaf.mode == 0o120000 {
-                            raw.clone()
-                        } else {
-                            let conversion = rules.for_path(path)?;
+                    let image = directories.read(wt, path, hash)?;
+                    let conversion = match &image {
+                        Some((leaf, _)) if !plain && leaf.mode != 0o120000 => {
+                            Some(rules.for_path(path)?).filter(ConversionRule::active)
+                        }
+                        _ => None,
+                    };
+                    match (image, conversion) {
+                        (None, _) => None,
+                        (Some((leaf, raw)), None) => {
+                            before_worktree.insert(path.clone(), leaf);
+                            put_blob(&mut blobs, &mut bytes, leaf.oid, raw)?;
+                            Some(leaf)
+                        }
+                        (Some((leaf, raw)), Some(conversion)) => {
+                            before_worktree.insert(path.clone(), leaf);
                             let data = filter::clean(
                                 &local.store,
                                 conversion.filter.as_ref(),
@@ -422,7 +503,7 @@ impl PatchPlan {
                             )?;
                             let index = staged.get(path).filter(|index| index.mode != 0o120000);
                             let matches_blob = data.is_none() && index == Some(&leaf);
-                            conversion.builtin.clean_tracked(
+                            let data = conversion.builtin.clean_tracked(
                                 data.unwrap_or_else(|| raw.clone()),
                                 matches_blob,
                                 || match index {
@@ -431,14 +512,12 @@ impl PatchPlan {
                                     )),
                                     None => Ok(false),
                                 },
-                            )?
-                        };
-                        let oid = super::hash_object(hash, ObjectKind::Blob, &data)?.oid();
-                        put_blob(&mut blobs, &mut bytes, leaf.oid, raw)?;
-                        put_blob(&mut blobs, &mut bytes, oid, data)?;
-                        Some(Leaf { oid, ..leaf })
-                    } else {
-                        None
+                            )?;
+                            let oid = super::hash_object(hash, ObjectKind::Blob, &data)?.oid();
+                            put_blob(&mut blobs, &mut bytes, leaf.oid, raw)?;
+                            put_blob(&mut blobs, &mut bytes, oid, data)?;
+                            Some(Leaf { oid, ..leaf })
+                        }
                     }
                 }
                 _ => staged.get(path).copied(),
@@ -465,7 +544,12 @@ impl PatchPlan {
             .filter_map(|p| p.old.as_ref())
             .collect();
         let mut displaced = Tree::new();
-        for patch in patches {
+        let mut created = if rejected.is_none() {
+            create_files(patches, hash)
+        } else {
+            BTreeMap::new()
+        };
+        for (position, patch) in patches.iter().enumerate() {
             let old = patch
                 .old
                 .as_ref()
@@ -544,13 +628,18 @@ impl PatchPlan {
                     });
                 }
                 bytes = add_size(bytes, object.data.len())?;
-                slot.insert(object.data);
+                slot.insert(Arc::new(object.data));
             }
             let input = old
                 .and_then(|leaf| blobs.get(&leaf.oid))
-                .map_or(&[][..], Vec::as_slice);
+                .map_or(&[][..], |data| data.as_slice());
             let old_id = old.map_or(ObjectId::null(hash), |leaf| leaf.oid.into());
-            let data = if let Some(rejects) = rejected.as_deref_mut() {
+            let mut known = None;
+            let data = if let Some(file) = created.remove(&position) {
+                let (data, id) = file?;
+                known = Some(id);
+                data
+            } else if let Some(rejects) = rejected.as_deref_mut() {
                 let mut body = Vec::new();
                 let data = patch.edit_rejecting(input, name, old_id, &mut body)?;
                 if !body.is_empty() {
@@ -585,7 +674,10 @@ impl PatchPlan {
                         "invalid symbolic link patch payload",
                     ));
                 }
-                let id = super::hash_object(hash, ObjectKind::Blob, &data)?.oid();
+                let id = match known {
+                    Some(id) => id,
+                    None => super::hash_object(hash, ObjectKind::Blob, &data)?.oid(),
+                };
                 after.insert(path.clone(), Leaf { oid: id, mode });
                 put_blob(&mut blobs, &mut bytes, id, data)?;
             } else if !data.is_empty() {
@@ -650,17 +742,9 @@ impl PatchPlan {
                 tree_index(local, index_bytes.as_deref(), &index_tree)?,
             ))
         };
-        let (before, mut after) = if let Some(wt) = worktree {
-            let rules = Projection::read(
-                local,
-                wt,
-                &staged,
-                &index_tree,
-                &paths,
-                (&db, Some(&blobs)),
-                true,
-            )?;
-            private_images |= rules.has_filters();
+        let (before, mut after) = if let Some(rules) = &rules {
+            // Like C Git, a patch that changes `.gitattributes` is itself
+            // written under the rules that held before it.
             let mut projected = Tree::new();
             for (path, leaf) in after {
                 if leaf.mode == 0o160000 {
@@ -672,21 +756,24 @@ impl PatchPlan {
                     projected.insert(path, raw);
                     continue;
                 }
-                let canonical = blobs.get(&leaf.oid).ok_or_else(|| changed(&path))?.clone();
-                let data = if leaf.mode == 0o120000 {
-                    canonical
-                } else {
-                    let rule = rules.for_path(&path)?;
-                    let physical = rule.builtin.checkout(canonical)?;
-                    let output = filter::convert(
-                        &local.store,
-                        rule.filter.as_ref(),
-                        Direction::Smudge,
-                        &path,
-                        &physical,
-                    )?;
-                    output.unwrap_or(physical)
+                let canonical = blobs.get(&leaf.oid).ok_or_else(|| changed(&path))?;
+                let rule = (!plain && leaf.mode != 0o120000)
+                    .then(|| rules.for_path(&path))
+                    .transpose()?
+                    .filter(ConversionRule::needs_conversion);
+                let Some(rule) = rule else {
+                    projected.insert(path, leaf);
+                    continue;
                 };
+                let physical = rule.builtin.checkout(canonical.to_vec())?;
+                let output = filter::convert(
+                    &local.store,
+                    rule.filter.as_ref(),
+                    Direction::Smudge,
+                    &path,
+                    &physical,
+                )?;
+                let data = output.unwrap_or(physical);
                 let oid = super::hash_object(hash, ObjectKind::Blob, &data)?.oid();
                 projected.insert(path, Leaf { oid, ..leaf });
                 put_blob(&mut blobs, &mut bytes, oid, data)?;
@@ -720,16 +807,16 @@ impl PatchPlan {
         if !partial && !matches!(target, ApplyTarget::Intent) {
             staged = index_tree;
         }
-        let plan = Self {
+        drop(session);
+        Ok(Self {
             before,
             after,
             index,
             staged,
             blobs,
             private_images,
-        };
-        plan.check(local)?;
-        Ok(plan)
+            db: Some(db),
+        })
     }
 
     pub(super) fn checkout(
@@ -743,7 +830,7 @@ impl PatchPlan {
         let wt = local.workdir()?;
         let db = local.store.object_database()?;
         let checkout = Checkout::new(local, Some(wt), &before, &after, &paths, true, &db)?;
-        let mut blobs = BTreeMap::new();
+        let mut blobs = Blobs::new();
         let mut raw_before = Tree::new();
         let mut raw_after = Tree::new();
         let mut size = 0;
@@ -766,6 +853,7 @@ impl PatchPlan {
             index: Some((current, next)),
             blobs,
             private_images: checkout.filter_attributes(),
+            db: None,
         };
         plan.check(local)?;
         Ok(plan)
@@ -783,8 +871,9 @@ impl PatchPlan {
                 &self.after,
                 None,
                 &paths,
-                Images::default(),
+                Images::shared(&self.blobs),
                 (&db, Some(&self.blobs)),
+                false,
             )?;
             checkout.refuse_untracked_overwrites(&self.before)?;
         }
@@ -796,16 +885,23 @@ impl PatchPlan {
         local: &LocalRepository,
         guard_ref: Option<HeadUpdate<'_>>,
     ) -> Result<(), Error> {
-        let saved = if self.private_images {
-            let mut journal = PRIVATE_HEADER.to_vec();
-            self.encode_images(&mut journal)?;
-            journal
-        } else {
-            self.encode()?
-        };
+        if guard_ref.is_none()
+            && self.index.is_none()
+            && changed_paths(&self.before, &self.after).len() < 2
+            && !super::object::failpoint_active()
+        {
+            // One rename or removal publishes the whole patch. There is no
+            // intermediate state that a journal could complete.
+            return self
+                .effects(local, false, false, Images::shared(&self.blobs), true)
+                .and_then(|effects| {
+                    effects.confirm()?;
+                    effects.worktree()
+                });
+        }
         let mut state_lock =
             LockFile::private(&local.git, STATE, crate::fsx::FsyncComponent::Index)?;
-        if read(&local.git, STATE, JOURNAL_LIMIT)?.is_some() {
+        if local.git.lstat(STATE)?.is_some() {
             return Err(changed(STATE));
         }
         let mut needed = BTreeSet::new();
@@ -825,6 +921,11 @@ impl PatchPlan {
                     .map(|leaf| leaf.oid),
             );
         }
+        needed.retain(|id| self.blobs.contains_key(id));
+        if !needed.is_empty() {
+            // Refuse a changed worktree before writing the first object.
+            self.check(local)?;
+        }
         let mut installs = crate::write::object::WriteReader::default();
         for id in needed {
             if let Some(data) = self.blobs.get(&id)
@@ -836,12 +937,28 @@ impl PatchPlan {
                 return Err(store_corrupt("Patch blob hash mismatch"));
             }
         }
-        self.check(local)?;
+        // The journal keeps one owner from its publication to its removal.
+        let guard = state_lock.guard();
+        let mut published = None;
         let publish = || -> Result<(), Error> {
-            let effects = self.effects(local, false, false, Images::default())?;
-            state_lock.write_all(&saved)?;
+            // An index is replaced as a whole, so that patch is confirmed
+            // before its journal appears. Otherwise once is enough, after
+            // the journal and as close to the first change as possible.
+            let late = self.index.is_none() && !super::object::failpoint_active();
+            let effects = self.effects(local, false, false, Images::shared(&self.blobs), late)?;
+            self.write_journal(&mut |bytes| state_lock.write_all(bytes))?;
             state_lock.commit()?;
+            published = local.git.lstat(STATE)?;
             super::failpoint("apply.journal-published")?;
+            if let Err(error) = effects.confirm() {
+                if late {
+                    // Nothing has changed, so there is nothing to complete.
+                    clear(local, guard.as_deref(), |current| {
+                        Ok(published == Some(current))
+                    })?;
+                }
+                return Err(error);
+            }
             effects.worktree()?;
             effects.index()?;
             Ok(())
@@ -865,7 +982,49 @@ impl PatchPlan {
         } else {
             publish()?;
         }
-        clear(local, &saved)
+        clear(local, guard.as_deref(), |current| {
+            Ok(published == Some(current))
+        })
+    }
+
+    /// Stream the journal, borrowing each image instead of copying them all.
+    fn write_journal(&self, put: &mut dyn FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error> {
+        let plan = self.encode()?;
+        if !self.private_images {
+            return put(&plan);
+        }
+        let mut pending = PRIVATE_HEADER.to_vec();
+        let mut size = pending.len();
+        for bytes in std::iter::once(plan.as_slice()).chain(
+            self.image_ids()
+                .iter()
+                .filter_map(|id| Some((id.as_bytes(), self.blobs.get(id)?.as_slice())))
+                .flat_map(|(id, data)| [id, data]),
+        ) {
+            size = size.saturating_add(4).saturating_add(bytes.len());
+            if size > JOURNAL_LIMIT {
+                return Err(Error::UnsupportedCapability("patch journal byte limit"));
+            }
+            pending.extend_from_slice(&u32::try_from(bytes.len()).map_err(boxed)?.to_be_bytes());
+            if pending.len() + bytes.len() > 256 * 1024 {
+                put(&pending)?;
+                pending.clear();
+            }
+            if bytes.len() > 128 * 1024 {
+                put(bytes)?;
+            } else {
+                pending.extend_from_slice(bytes);
+            }
+        }
+        put(&pending)
+    }
+
+    fn image_ids(&self) -> BTreeSet<Oid> {
+        self.before
+            .values()
+            .chain(self.after.values())
+            .map(|leaf| leaf.oid)
+            .collect()
     }
 
     pub(super) fn replay_checkout(
@@ -873,7 +1032,8 @@ impl PatchPlan {
         local: &LocalRepository,
         images: Images,
     ) -> Result<(), Error> {
-        let effects = self.effects(local, true, true, images)?;
+        let effects = self.effects(local, true, true, images, false)?;
+        effects.confirm()?;
         effects.worktree()?;
         effects.index()
     }
@@ -884,6 +1044,7 @@ impl PatchPlan {
         recovery: bool,
         checkout_recovery: bool,
         images: Images,
+        immediate: bool,
     ) -> Result<Effects<'a>, Error> {
         let mut index = None;
         let mut write_index = false;
@@ -939,7 +1100,14 @@ impl PatchPlan {
                     }
                 }
             }
-            let db = local.store.object_database()?;
+            let opened;
+            let db = match &self.db {
+                Some(db) => db,
+                None => {
+                    opened = local.store.object_database()?;
+                    &opened
+                }
+            };
             let plan = Checkout::raw(
                 local,
                 wt,
@@ -948,7 +1116,8 @@ impl PatchPlan {
                 checkout_recovery.then_some(&self.before),
                 &remaining,
                 images,
-                (&db, Some(&self.blobs)),
+                (db, Some(&self.blobs)),
+                immediate,
             )?;
             plan.refuse_untracked_overwrites(&source)?;
             checkout = Some((wt, plan));
@@ -981,23 +1150,6 @@ impl PatchPlan {
         Ok(out)
     }
 
-    pub(super) fn encode_images(&self, out: &mut Vec<u8>) -> Result<(), Error> {
-        put_field(out, &self.encode()?)?;
-        let ids: BTreeSet<_> = self
-            .before
-            .values()
-            .chain(self.after.values())
-            .map(|leaf| leaf.oid)
-            .collect();
-        for id in ids {
-            if let Some(bytes) = self.blobs.get(&id) {
-                put_field(out, id.as_bytes())?;
-                put_field(out, bytes)?;
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn decode_images(mut data: &[u8], hash: HashKind) -> Result<Self, Error> {
         let mut plan = Self::decode(field(&mut data)?, hash)?;
         plan.private_images = true;
@@ -1005,7 +1157,7 @@ impl PatchPlan {
             let id = Oid::from_bytes(hash, field(&mut data)?)?;
             let bytes = field(&mut data)?;
             if super::hash_object(hash, ObjectKind::Blob, bytes)?.oid() != id
-                || plan.blobs.insert(id, bytes.to_vec()).is_some()
+                || plan.blobs.insert(id, Arc::new(bytes.to_vec())).is_some()
             {
                 return Err(bad_journal());
             }
@@ -1055,8 +1207,9 @@ impl PatchPlan {
             after,
             index,
             staged: Tree::new(),
-            blobs: BTreeMap::new(),
+            blobs: Blobs::new(),
             private_images: false,
+            db: None,
         })
     }
 }
@@ -1068,12 +1221,22 @@ struct Effects<'a> {
 }
 
 impl Effects<'_> {
-    fn worktree(&self) -> Result<(), Error> {
+    /// Refuse a path that changed since it was planned, before any other
+    /// path is written.
+    fn confirm(&self) -> Result<(), Error> {
         if let Some(index) = &self.index {
             index.confirm_ownership()?;
         }
+        match &self.checkout {
+            Some((wt, plan)) => plan.confirm(wt),
+            None => Ok(()),
+        }
+    }
+
+    /// Call directly after [`Self::confirm`].
+    fn worktree(&self) -> Result<(), Error> {
         if let Some((wt, plan)) = &self.checkout {
-            plan.apply(wt, None)?;
+            plan.apply_confirmed(wt, None)?;
         }
         super::failpoint("apply.worktree-published")
     }
@@ -1097,19 +1260,37 @@ pub(super) fn recover(local: &LocalRepository) -> Result<bool, Error> {
     } else {
         PatchPlan::decode(&saved, local.hash())?
     };
-    let effects = plan.effects(local, true, false, Images::default())?;
+    let effects = plan.effects(local, true, false, Images::shared(&plan.blobs), false)?;
+    effects.confirm()?;
     effects.worktree()?;
     effects.index()?;
-    clear(local, &saved)?;
+    clear(local, None, |_| {
+        Ok(read(&local.git, STATE, JOURNAL_LIMIT)?.is_some_and(|current| current == saved))
+    })?;
     Ok(true)
 }
 
-fn clear(local: &LocalRepository, saved: &[u8]) -> Result<(), Error> {
-    let lock = LockFile::private(&local.git, STATE, crate::fsx::FsyncComponent::Index)?;
-    if read(&local.git, STATE, JOURNAL_LIMIT)?.as_deref() != Some(saved) {
+/// Remove the journal only while it is still the one this operation used. A
+/// writer knows it by the identity, size and time of the file it published,
+/// and a recovery by the content it replayed.
+fn clear(
+    local: &LocalRepository,
+    guard: Option<&crate::write::Advisory<'_>>,
+    ours: impl FnOnce(crate::fsx::Meta) -> Result<bool, Error>,
+) -> Result<(), Error> {
+    let acquired;
+    let guard = match guard {
+        Some(guard) => guard,
+        None => {
+            acquired = crate::write::Advisory::acquire(&local.git, STATE)?;
+            &acquired
+        }
+    };
+    let current = local.git.lstat(STATE)?.ok_or_else(|| changed(STATE))?;
+    if !ours(current)? {
         return Err(changed(STATE));
     }
-    lock.confirm_ownership()?;
+    guard.confirm_ownership()?;
     local.git.unlink(STATE)?;
     local.git.sync_component(crate::fsx::FsyncComponent::Index)
 }
@@ -1177,12 +1358,137 @@ fn inspect_image(
             Some(_) => return Err(changed(parent)),
         }
     }
-    let Some(meta) = wt.lstat(path)? else {
+    inspect_leaf(wt, path, path, hash, checkout_recovery, capture)
+}
+
+/// The index rows of `names`. The whole index is checked, but not copied.
+fn touched_leaves(local: &LocalRepository, names: &BTreeSet<Vec<u8>>) -> Result<Tree, Error> {
+    IndexSnapshot::read(&local.git)?.into_leaves(local, names.iter().map(Vec::as_slice))
+}
+
+/// The open directories above the last path, for reading paths in sorted
+/// order. The checkout plan observes every one of them again, by identity.
+#[derive(Default)]
+struct Directories {
+    held: Vec<(Vec<u8>, Anchor)>,
+    missing: Option<Vec<u8>>,
+}
+
+impl Directories {
+    /// Keep few descriptors. Directories below these are opened again.
+    const LIMIT: usize = 12;
+
+    /// The file at `path`, unless it or a directory above it is missing.
+    fn read(
+        &mut self,
+        wt: &Anchor,
+        path: &[u8],
+        hash: HashKind,
+    ) -> Result<Option<(Leaf, Vec<u8>)>, Error> {
+        if let Some(missing) = &self.missing
+            && super::branch::is_parent(missing, path)
+        {
+            return Ok(None);
+        }
+        let shared = parents(path)
+            .zip(&self.held)
+            .take_while(|(parent, (held, _))| *parent == held.as_slice())
+            .count();
+        self.held.truncate(shared);
+        let mut deep = None;
+        let mut start = self.held.last().map_or(0, |(held, _)| held.len() + 1);
+        for parent in parents(path).skip(shared) {
+            let base = deep
+                .as_ref()
+                .or(self.held.last().map(|(_, dir)| dir))
+                .unwrap_or(wt);
+            let name = &parent[start..];
+            match base.lstat(name)? {
+                Some(meta) if meta.kind == Kind::Dir => {}
+                None => {
+                    self.missing = Some(parent.to_vec());
+                    return Ok(None);
+                }
+                Some(_) => return Err(changed(parent)),
+            }
+            let next = base.sub(name)?;
+            if self.held.len() < Self::LIMIT {
+                self.held.push((parent.to_vec(), next));
+            } else {
+                deep = Some(next);
+            }
+            start = parent.len() + 1;
+        }
+        let base = deep
+            .as_ref()
+            .or(self.held.last().map(|(_, dir)| dir))
+            .unwrap_or(wt);
+        inspect_leaf(base, &path[start..], path, hash, false, true)
+    }
+}
+
+/// The postimages of new text files, by patch position. They depend on no
+/// other patch, so a large import can compute them on several threads. Each
+/// result keeps its own error for the caller to report in patch order.
+fn create_files(
+    patches: &[FilePatch],
+    hash: HashKind,
+) -> BTreeMap<usize, Result<(Vec<u8>, Oid), Error>> {
+    let work: Vec<_> = patches
+        .iter()
+        .enumerate()
+        .filter(|(_, patch)| patch.creates_text())
+        .collect();
+    let total: usize = work.iter().map(|(_, patch)| patch.text_len()).sum();
+    if work.len() < 16 || total < 1024 * 1024 || super::object::failpoint_active() {
+        return BTreeMap::new();
+    }
+    let lanes = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let run = || {
+        let mut done = Vec::new();
+        while let Some(&(position, patch)) =
+            work.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        {
+            let name = patch.new.as_deref().unwrap_or_default();
+            let file = patch
+                .edit_blob(b"", name, ObjectId::null(hash))
+                .and_then(|data| {
+                    let id = hash_object(hash, ObjectKind::Blob, &data)?.oid();
+                    Ok((data, id))
+                });
+            done.push((position, file));
+        }
+        done
+    };
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (1..lanes)
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, run).ok())
+            .collect();
+        let mut files: BTreeMap<_, _> = run().into_iter().collect();
+        // A position lost to a panicked worker is computed by the caller.
+        for worker in workers {
+            files.extend(worker.join().unwrap_or_default());
+        }
+        files
+    })
+}
+
+/// The file `name` in the directory `wt`. `path` is its full name.
+fn inspect_leaf(
+    wt: &Anchor,
+    name: &[u8],
+    path: &[u8],
+    hash: HashKind,
+    checkout_recovery: bool,
+    capture: bool,
+) -> Result<Option<(Leaf, Vec<u8>)>, Error> {
+    let Some(meta) = wt.lstat(name)? else {
         return Ok(None);
     };
     let (mode, data) = match meta.kind {
         Kind::File { executable } => {
-            let (file, opened) = wt.open_read(path)?;
+            let (file, opened) = wt.open_read(name)?;
             if opened != meta {
                 return Err(changed(path));
             }
@@ -1201,7 +1507,7 @@ fn inspect_image(
             }
             (mode, bytes)
         }
-        Kind::Symlink => (0o120000, wt.read_link(path)?),
+        Kind::Symlink => (0o120000, wt.read_link(name)?),
         Kind::Dir if checkout_recovery => return Ok(None),
         Kind::Dir | Kind::Other => return Err(changed(path)),
     };
@@ -1217,15 +1523,10 @@ fn add_size(previous: usize, length: usize) -> Result<usize, Error> {
     Ok(size)
 }
 
-fn put_blob(
-    blobs: &mut BTreeMap<Oid, Vec<u8>>,
-    bytes: &mut usize,
-    id: Oid,
-    data: Vec<u8>,
-) -> Result<(), Error> {
+fn put_blob(blobs: &mut Blobs, bytes: &mut usize, id: Oid, data: Vec<u8>) -> Result<(), Error> {
     if let std::collections::btree_map::Entry::Vacant(slot) = blobs.entry(id) {
         *bytes = add_size(*bytes, data.len())?;
-        slot.insert(data);
+        slot.insert(Arc::new(data));
     }
     Ok(())
 }
@@ -1480,8 +1781,9 @@ pub(super) fn three_way(
             after: Tree::new(),
             index: Some((current, next)),
             staged: worktree,
-            blobs: BTreeMap::new(),
+            blobs: Blobs::new(),
             private_images: false,
+            db: None,
         }
     } else {
         PatchPlan::checkout(local, ours.clone(), worktree)?

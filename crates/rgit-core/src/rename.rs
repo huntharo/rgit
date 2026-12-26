@@ -149,6 +149,18 @@ pub(crate) fn detect(
     Ok(detect_with_work(removed, added, threshold, Mode::Plain, read_blob)?.0)
 }
 
+/// Pairs renames for a merge, to which only `relevant` sources matter.
+pub(crate) fn detect_merge(
+    removed: &[&IndexEntry],
+    added: &[&IndexEntry],
+    threshold: u8,
+    relevant: impl Fn(&IndexEntry) -> bool,
+    read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
+) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
+    let mode = Mode::Merge(&relevant);
+    Ok(detect_with_work(removed, added, threshold, mode, read_blob)?.0)
+}
+
 /// Pairs renames for `diff`, `status` and blame.
 pub(crate) fn detect_diff(
     removed: &[&IndexEntry],
@@ -196,6 +208,9 @@ pub(crate) fn rewrite_scores(old: &[u8], new: &[u8]) -> Option<(u8, u8)> {
 pub(crate) enum Mode<'a> {
     /// Pair each source once. Equal candidates keep path order.
     Plain,
+    /// Like [`Mode::Plain`] for a merge. A source for which this is false
+    /// matters only if it moved unchanged, so its content is never read.
+    Merge(&'a dyn Fn(&IndexEntry) -> bool),
     /// `diff` renames: pair each source once, with Git's candidate slots.
     Renames,
     /// `diff -B` renames once a file was broken. A shared basename earns no
@@ -293,21 +308,25 @@ fn detect_with_work(
     mut read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<(BTreeMap<Vec<u8>, Rename>, usize), Error> {
     let reusable = matches!(mode, Mode::Copies);
-    let diff_limit = !matches!(mode, Mode::Plain | Mode::Copies);
-    let slotted = !matches!(mode, Mode::Plain);
+    let plain = matches!(mode, Mode::Plain | Mode::Merge(_));
+    let diff_limit = !(plain || reusable);
+    let slotted = !plain;
     let reused = match mode {
         Mode::Copies => Some(removed),
         Mode::WithCopies(all) => Some(all),
         _ => None,
     };
     let (mut used, mut paired) = pair_exact(removed, added, reused);
+    if let Mode::Merge(relevant) = mode {
+        used.extend((0..removed.len()).filter(|&source| !relevant(removed[source])));
+    }
     let mut work = 0;
     if threshold == 100 || used.len() == removed.len() || paired.len() == added.len() {
         return Ok((paired, work));
     }
     // A name that is unique on both sides needs only half of the remaining
     // similarity to pair, even when another file is closer.
-    if matches!(mode, Mode::Plain | Mode::Renames) {
+    if plain || matches!(mode, Mode::Renames) {
         let mut old = BTreeMap::new();
         let mut new = BTreeMap::new();
         for (index, entry) in removed.iter().enumerate() {

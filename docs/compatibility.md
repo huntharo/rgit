@@ -433,10 +433,17 @@ input with no patches. `--recount` derives hunk sizes from the body.
 and decoded binary payload is limited to 128 MiB. Traditional unified diffs
 without Git headers share one section. The input and the transaction's
 retained blobs each have a 256 MiB aggregate budget. A section can contain
-up to one million lines. The parser also caps retained file, hunk and
-uncompressed line records at one million. Larger text hunks are compressed
-between files. Validation and publication still cover the entire patch.
+up to one million lines. The parser also caps retained file and hunk records
+at one million. Validation and publication still cover the entire patch.
 Mail input retains its 128 MiB limit.
+
+Like C Git, `apply` without `--index`, `--cached` or `-N` does not open the
+index. A missing, damaged, unmerged or sparse index does not matter, and
+attributes that exist only in the index are ignored. The index is read only
+for a gitlink patch, for `--reject`, and when an attribute or setting can
+convert a touched file (PWR-1001).
+A patch that changes `.gitattributes` writes its files under the rules that
+held before it, also as in C Git.
 
 PWR-713 adds `--unidiff-zero` for hunks without surrounding context.
 A bare newline can stand for an empty context line. With `--whitespace=fix`,
@@ -744,8 +751,11 @@ from C Git. Each marking invocation accepts one revision.
 
 Apply checks all patches before publishing the first worktree or index change.
 Read-only checks and reports leave repository files untouched. Mutating apply
-stores the old and new worktree blobs and journals their IDs and any index
-transition. A fresh mutating apply replays a pending journal before reading
+journals the old and new files and any index transition. A patch to the
+worktree alone, or with `-N`, keeps the images inside the journal and writes
+no objects. With `--index` the images are stored as objects. A patch to one
+path of the worktree is a single rename or removal and needs no journal. A
+fresh mutating apply replays a pending journal before reading
 another patch. Recovery accepts only the old or already-published value at
 each destination. The operator must confirm the old process is gone before
 clearing its stale locks. See [ADR 0003](decisions/0003-local-write-lifecycle.md).
@@ -1697,6 +1707,12 @@ the file and the index records the adding side's unmerged stage. Detection
 uses bounded file similarity and unambiguous directory destinations.
 Ambiguous mappings and occupied destinations are left at their original
 paths.
+
+As in C Git, a removed file is a candidate for an inexact rename only if the
+move can matter: the other side changed the file, or added files to a
+directory that no longer exists on this side (PWR-1001). Other removals and
+additions merge the same way with or without a pair, and their contents are
+not read.
 
 Three-way text merges use histogram anchors and linear-space Myers search
 for regions without rare matches (PWR-879). Standalone `merge-file` uses
@@ -2764,7 +2780,9 @@ is an error. Iterative validation rejects cycles without recursion. With a
 verified commit-graph, ancestor checks prune strictly lower generations and
 merge-base processes newer generations first. It verifies expanded parent
 lists against the objects and stops when the remaining work is covered by
-known common ancestors. A pruned walk may leave unrelated damage undetected.
+known common ancestors. The checksum and generation numbers of the whole
+graph are checked while the walk runs, and its answer is dropped if they fail.
+A pruned walk may leave unrelated damage undetected.
 Use `commit-graph verify` and `fsck` to check the entire store.
 
 The default `GraphLimits` allows 1,879,048,191 commits (below the reserved

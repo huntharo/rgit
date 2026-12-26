@@ -12,6 +12,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::Error;
 use crate::fsx::{Anchor, FsyncComponent};
@@ -136,7 +137,7 @@ pub(crate) struct LockFile<'a> {
     identity: Identity,
     /// Set once the lock path has been renamed away (or must not be touched).
     released: bool,
-    private: Option<Advisory<'a>>,
+    private: Option<Arc<Advisory<'a>>>,
     component: FsyncComponent,
 }
 
@@ -380,6 +381,11 @@ impl<'a> LockFile<'a> {
         Self::stage(anchor, rel, 0o666, Staging::Private, component)
     }
 
+    /// Keep a private writer domain beyond this file's publication.
+    pub(super) fn guard(&self) -> Option<Arc<Advisory<'a>>> {
+        self.private.clone()
+    }
+
     /// An exclusive temporary hook index, never a publication target.
     pub(super) fn scratch(
         anchor: &'a Anchor,
@@ -447,7 +453,7 @@ impl<'a> LockFile<'a> {
                 Staging::Private => {
                     let guard = Advisory::acquire(anchor, rel)?;
                     lock = format!(".tmp-{}", super::object::unique_suffix()).into_bytes();
-                    Some(guard)
+                    Some(Arc::new(guard))
                 }
                 Staging::Scratch => None,
                 Staging::Git => {

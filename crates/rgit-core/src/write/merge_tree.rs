@@ -573,7 +573,7 @@ impl Repository {
             },
         )?;
         if depth == 0 {
-            aligned.split_types([&base, &left, &right], labels, None)?;
+            aligned.split_types([&base, &left, &right], left.keys(), labels, None)?;
         }
         let mut plan = MergePlan {
             tree: aligned.tree,
@@ -1167,14 +1167,18 @@ pub(super) fn align(
 }
 
 impl Alignment {
-    pub(super) fn split_types(
+    /// `changed` has to cover the paths where `right` differs from `base`.
+    pub(super) fn split_types<'a>(
         &mut self,
         [base, left, right]: [&Tree; 3],
+        changed: impl IntoIterator<Item = &'a Vec<u8>>,
         [ours, theirs]: [&[u8]; 2],
         wt: Option<&crate::fsx::Anchor>,
     ) -> Result<(), Error> {
-        for (path, &a) in left.iter() {
-            let Some(&b) = right.get(path) else { continue };
+        for path in changed {
+            let (Some(&a), Some(&b)) = (left.get(path), right.get(path)) else {
+                continue;
+            };
             let old = base.get(path).copied();
             if !matches!(
                 (a.mode, b.mode),

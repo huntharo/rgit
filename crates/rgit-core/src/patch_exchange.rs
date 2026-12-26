@@ -1,6 +1,10 @@
 //! Unified diff parsing and byte-oriented application, independent of the filesystem.
 
+use std::{ops::Range, sync::Arc};
+
 use bstr::ByteSlice;
+
+use body::{Body, Builder, Count, Line, newlines};
 
 use crate::{
     BStr, Error, ObjectId, Repository,
@@ -10,6 +14,7 @@ use crate::{
 };
 
 pub(crate) mod binary;
+mod body;
 pub(crate) mod mail;
 mod select;
 mod stream;
@@ -47,6 +52,7 @@ pub use mail::{HeaderKind, MailInfo, encode_header, mail_header, mail_info, spli
 pub(crate) use select::select;
 
 const PATCH_LIMIT: usize = 128 * 1024 * 1024;
+const NO_NEWLINE: &[u8] = b"\\ No newline at end of file\n";
 
 #[derive(Clone, Debug)]
 pub struct FilePatch {
@@ -60,7 +66,6 @@ pub struct FilePatch {
     options: ParseOptions,
     fix_eol: Option<bool>,
     pub similarity: Option<u8>,
-    packed: Option<stream::PackedLines>,
     hunks: Vec<Hunk>,
     binary: Option<binary::BinaryPatch>,
 }
@@ -71,13 +76,7 @@ struct Hunk {
     number: usize,
     old: usize,
     new: usize,
-    lines: Vec<Line>,
-}
-
-#[derive(Clone, Debug)]
-struct Line {
-    kind: u8,
-    content: Vec<u8>,
+    body: Body,
 }
 
 pub struct PatchStat<'a> {
@@ -115,6 +114,19 @@ impl FilePatch {
         self.hunks.is_empty() && self.binary.is_none()
     }
 
+    /// Whether this patch only adds a file whose text it holds in full.
+    pub(crate) fn creates_text(&self) -> bool {
+        self.old.is_none()
+            && self.new.is_some()
+            && self.binary.is_none()
+            && self.new_mode != Some(0o160000)
+    }
+
+    /// An upper bound on the text this patch can add.
+    pub(crate) fn text_len(&self) -> usize {
+        self.hunks.iter().map(|hunk| hunk.body.raw().len()).sum()
+    }
+
     pub fn stat(&self) -> PatchStat<'_> {
         let mut stat = PatchStat {
             old: self.old.as_deref(),
@@ -123,14 +135,9 @@ impl FilePatch {
             removed: 0,
             binary: self.binary.is_some(),
         };
-        if let Some((added, removed)) = self.packed_counts() {
-            stat.added = added;
-            stat.removed = removed;
-            return stat;
-        }
-        for line in self.hunks.iter().flat_map(|hunk| &hunk.lines) {
-            stat.added += usize::from(line.kind == b'+');
-            stat.removed += usize::from(line.kind == b'-');
+        for hunk in &self.hunks {
+            stat.added += hunk.body.count.added;
+            stat.removed += hunk.body.count.removed;
         }
         stat
     }
@@ -175,19 +182,21 @@ impl FilePatch {
         path: &[u8],
         mut rejected: Option<&mut Vec<u8>>,
     ) -> Result<(Vec<u8>, usize), Error> {
-        if self.packed.is_some() {
-            let mut expanded = self.clone();
-            expanded.unpack_lines()?;
-            return expanded.edit_text(data, path, rejected);
-        }
         if self.hunks.is_empty() {
             return Ok((data.to_vec(), 0));
         }
         if data.contains(&0) {
             return Err(Error::UnsupportedCapability("patching binary content"));
         }
-        let source: Vec<&[u8]> = data.split_inclusive(|&byte| byte == b'\n').collect();
-        let mut output = Vec::new();
+        let source: Vec<&[u8]> = data.lines_with_terminator().collect();
+        let mut output = Vec::with_capacity(data.len() + self.text_len());
+        // Copy unchanged lines together: they are adjacent in `data`.
+        let at = |line: usize| {
+            source.get(line).map_or(data.len(), |line| {
+                line.as_ptr() as usize - data.as_ptr() as usize
+            })
+        };
+        let span = |lines: Range<usize>| &data[at(lines.start)..at(lines.end)];
         let mut cursor = 0;
         let mut offset = 0;
         let limit = 64 * 1024 * 1024usize;
@@ -201,11 +210,13 @@ impl FilePatch {
         let hunk_count = self.hunks.len();
         let source_no_eof_nl = source.last().is_some_and(|line| !line.ends_with(b"\n"));
         for (hunk_index, hunk) in self.hunks.iter().enumerate() {
+            // The body of a new file has no old lines to look for.
             let old: Vec<_> = hunk
-                .lines
-                .iter()
+                .body
+                .lines()
                 .filter(|line| line.kind != b'+')
-                .map(|line| line.content.as_slice())
+                .map(|line| line.content)
+                .take(hunk.body.count.old_lines())
                 .collect();
             let expected = hunk.old.saturating_add_signed(offset);
             let normalized_old = keys.as_ref().map(|_| normalize(&old));
@@ -215,7 +226,7 @@ impl FilePatch {
             let haystack = keys.as_deref().unwrap_or(&source);
             let needle = pattern.as_deref().unwrap_or(&old);
             // No trailing context means the preimage must end at EOF.
-            let end = self.options.anchor && hunk.lines.last().is_some_and(|l| l.kind != b' ');
+            let end = self.options.anchor && hunk.body.last().is_some_and(|l| l.kind != b' ');
             let start = self.options.anchor && hunk.old == 0 && cursor == 0 && !old.is_empty();
             let first = if end {
                 cursor.max(source.len().saturating_sub(old.len()))
@@ -256,9 +267,9 @@ impl FilePatch {
                         output.extend_from_slice(b"\t(rejected hunks)\n");
                     }
                     output.extend_from_slice(&hunk.header);
-                    for line in &hunk.lines {
+                    for line in hunk.body.lines() {
                         output.push(line.kind);
-                        output.extend_from_slice(&line.content);
+                        output.extend_from_slice(line.content);
                         if !line.content.ends_with(b"\n") {
                             output.extend_from_slice(b"\n\\ No newline at end of file\n");
                         }
@@ -267,26 +278,24 @@ impl FilePatch {
                 }
                 return Err(mismatch(path));
             };
-            for line in &source[cursor..position] {
-                output.extend_from_slice(line);
-            }
+            output.extend_from_slice(span(cursor..position));
             // Git keeps an exact preimage unchanged. When matching required
             // whitespace repair, emit the corrected context from the match.
             let corrected = self.fix_eol.is_some() && source[position..position + old.len()] != old;
             let strip_last_plus = stripped_eof
                 && hunk
-                    .lines
+                    .body
                     .last()
                     .is_some_and(|line| line.kind == b'+' && line.content.ends_with(b"\n"));
-            let last_line_index = hunk.lines.len().saturating_sub(1);
+            let last_line_index = hunk.body.count.total().saturating_sub(1);
             let mut index = position;
-            for (line_idx, line) in hunk.lines.iter().enumerate() {
+            for (line_idx, line) in hunk.body.lines().enumerate() {
                 match line.kind {
                     b'+' => {
                         if strip_last_plus && line_idx == last_line_index {
                             output.extend_from_slice(&line.content[..line.content.len() - 1]);
                         } else {
-                            output.extend_from_slice(&line.content);
+                            output.extend_from_slice(line.content);
                         }
                     }
                     b' ' if corrected => output.extend_from_slice(haystack[index]),
@@ -298,9 +307,7 @@ impl FilePatch {
             offset = position as isize - hunk.old as isize;
             cursor = position + old.len();
         }
-        for line in &source[cursor..] {
-            output.extend_from_slice(line);
-        }
+        output.extend_from_slice(span(cursor..source.len()));
         Ok((output, limit - budget))
     }
 
@@ -316,30 +323,28 @@ impl FilePatch {
         }
         for hunk in &mut self.hunks {
             std::mem::swap(&mut hunk.old, &mut hunk.new);
-            for line in &mut hunk.lines {
-                line.kind = match line.kind {
-                    b'+' => b'-',
-                    b'-' => b'+',
-                    _ => b' ',
-                };
-            }
             // Keep canonical `-` before `+` order within each edit block so
             // rejected hunks and blank-at-eof whitespace checks see standard order.
-            let mut pos = 0;
-            while pos < hunk.lines.len() {
-                if hunk.lines[pos].kind == b' ' {
-                    pos += 1;
-                    continue;
+            let mut body = Builder::with_capacity(hunk.body.raw().len());
+            let mut added = Vec::new();
+            for line in hunk.body.lines() {
+                match line.kind {
+                    b'+' => body.push(b'-', line.content),
+                    b'-' => added.push(line.content),
+                    _ => {
+                        for content in added.drain(..) {
+                            body.push(b'+', content);
+                        }
+                        body.push(b' ', line.content);
+                    }
                 }
-                let end = hunk.lines[pos..]
-                    .iter()
-                    .position(|line| line.kind == b' ')
-                    .map_or(hunk.lines.len(), |delta| pos + delta);
-                hunk.lines[pos..end].sort_by_key(|line| usize::from(line.kind == b'+'));
-                pos = end;
             }
-            let old_count = hunk.lines.iter().filter(|line| line.kind != b'+').count();
-            let new_count = hunk.lines.iter().filter(|line| line.kind != b'-').count();
+            for content in added {
+                body.push(b'+', content);
+            }
+            hunk.body = body.finish();
+            let old_count = hunk.body.count.old_lines();
+            let new_count = hunk.body.count.new_lines();
             let old_start = if old_count == 0 {
                 hunk.old
             } else {
@@ -495,10 +500,37 @@ pub fn parse_with(
     reverse: bool,
     options: ParseOptions,
 ) -> Result<Vec<FilePatch>, Error> {
-    if input.len() > PATCH_LIMIT || input.contains(&0) {
-        return Err(Error::UnsupportedCapability("binary or oversized patch"));
+    if input.len() > PATCH_LIMIT {
+        return Err(oversized());
     }
-    let mut lines = input.split_inclusive(|&byte| byte == b'\n').peekable();
+    let text = Arc::new(input.to_vec());
+    let mut patches = parse_range(&text, 0..input.len(), strip, reverse, options)?;
+    if reverse {
+        patches.reverse();
+    }
+    Ok(patches)
+}
+
+fn oversized() -> Error {
+    Error::UnsupportedCapability("binary or oversized patch")
+}
+
+/// Parse one range of `text`, sharing it with the hunks. Patches keep their
+/// input order, also when each of them is reversed.
+fn parse_range(
+    text: &Arc<Vec<u8>>,
+    range: Range<usize>,
+    strip: usize,
+    reverse: bool,
+    options: ParseOptions,
+) -> Result<Vec<FilePatch>, Error> {
+    let base = range.start;
+    let input = text.get(range).ok_or_else(invalid)?;
+    if input.len() > PATCH_LIMIT || input.find_byte(0).is_some() {
+        return Err(oversized());
+    }
+    let offset_of = |line: &[u8]| line.as_ptr() as usize - input.as_ptr() as usize;
+    let mut lines = input.lines_with_terminator().peekable();
     let mut patches = Vec::new();
     let mut line_number = 1;
     let mut counted = 0;
@@ -630,11 +662,8 @@ pub fn parse_with(
             }
             let header = lines.next().ok_or_else(invalid)?;
             let (mut hunk, mut old_count, mut new_count) = hunk_header(header)?;
-            let offset = header.as_ptr() as usize - input.as_ptr() as usize;
-            line_number += input[counted..offset]
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count();
+            let offset = offset_of(header);
+            line_number += newlines(&input[counted..offset]);
             counted = offset;
             hunk.number = line_number;
             if options.recount {
@@ -664,6 +693,9 @@ pub fn parse_with(
                 hunk.new.checked_add(new_count).ok_or_else(invalid)?,
             );
             let (mut before, mut after) = (old_count, new_count);
+            let start = offset + header.len();
+            let mut end = start;
+            let mut count = Count::default();
             while before != 0 || after != 0 {
                 // Some diff producers omit the prefix on blank context lines.
                 let raw = lines.next().ok_or_else(invalid)?;
@@ -681,17 +713,16 @@ pub fn parse_with(
                 after = after
                     .checked_sub(usize::from(kind != b'-'))
                     .ok_or_else(invalid)?;
-                let no_newline = lines
-                    .next_if(|line| *line == b"\\ No newline at end of file\n")
-                    .is_some();
-                if no_newline && ((kind != b'+' && before != 0) || (kind != b'-' && after != 0)) {
-                    return Err(invalid());
+                end += raw.len();
+                count.add(kind);
+                if lines.next_if(|line| *line == NO_NEWLINE).is_some() {
+                    end += NO_NEWLINE.len();
+                    if (kind != b'+' && before != 0) || (kind != b'-' && after != 0) {
+                        return Err(invalid());
+                    }
                 }
-                hunk.lines.push(Line {
-                    kind,
-                    content: data[..data.len() - usize::from(no_newline)].to_vec(),
-                });
             }
+            hunk.body = Body::new(text.clone(), base + start..base + end, count);
             hunks.push(hunk);
         }
         if binary.is_none() && hunks.is_empty() && old == new && old_mode == new_mode {
@@ -712,7 +743,6 @@ pub fn parse_with(
             new_mode,
             ids: index_ids,
             options,
-            packed: None,
             fix_eol: None,
             similarity,
             hunks,
@@ -725,9 +755,6 @@ pub fn parse_with(
     }
     if patches.is_empty() && !options.allow_empty {
         return Err(invalid());
-    }
-    if reverse {
-        patches.reverse();
     }
     Ok(patches)
 }
@@ -858,7 +885,7 @@ fn hunk_header(header: &[u8]) -> Result<(Hunk, usize, usize), Error> {
             number: 0,
             old,
             new,
-            lines: Vec::new(),
+            body: Builder::default().finish(),
         },
         old_count,
         new_count,
@@ -1269,7 +1296,7 @@ rename to dir/new.txt\n";
         assert_eq!(reversed.len(), 1);
         let hunk = &reversed[0].hunks[0];
         assert_eq!(hunk.header, b"@@ -1,5 +1,4 @@\n");
-        let kinds: Vec<u8> = hunk.lines.iter().map(|line| line.kind).collect();
+        let kinds: Vec<u8> = hunk.body.lines().map(|line| line.kind).collect();
         assert_eq!(kinds, vec![b' ', b'-', b'-', b'-', b'+', b'+', b' ']);
         let edited = reversed[0].edit(b"keep1\nnew1\nnew2\nnew3\nkeep2\n", b"f.txt")?;
         assert_eq!(edited, b"keep1\nold1\nold2\nkeep2\n");

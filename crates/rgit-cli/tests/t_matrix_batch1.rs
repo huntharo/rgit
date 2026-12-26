@@ -172,7 +172,7 @@ fn tree_bytes(root: &Path) -> Result<Vec<(String, Vec<u8>)>> {
 // ---------------------------------------------------------------------------
 
 /// SHA-1 (FIPS 180-4), for pack and idx trailers of hand-made fixtures.
-fn sha1(data: &[u8]) -> [u8; 20] {
+pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [
         0x6745_2301,
         0xEFCD_AB89,

@@ -378,6 +378,13 @@ impl PointIndex {
         Ok(())
     }
 
+    /// Whether the index lists `id`. This needs only the name table, where
+    /// [`Self::find`] also reads a page of the offset and checksum tables.
+    pub(in crate::store) fn contains(&mut self, id: Oid) -> Result<bool, Error> {
+        let row = self.lower_bound(id)?;
+        Ok(row < self.count() && self.id(row)? == id)
+    }
+
     pub(in crate::store) fn find(&mut self, id: Oid) -> Result<Option<Entry>, Error> {
         let row = self.lower_bound(id)?;
         if row == self.count() || self.id(row)? != id {
@@ -546,6 +553,17 @@ mod tests {
                 }
                 assert_eq!(index.page_reads, 12);
             }
+            // A membership test never touches the offset or CRC tables.
+            let mut budget = 4 * 1024 * 1024;
+            let mut names = PointIndex::open(&anchor, name.as_bytes(), hash, &mut budget)?;
+            for row in [17, 2105, 65535] {
+                assert!(names.contains(oid(row)?)?);
+            }
+            assert_eq!(names.page_reads, 3);
+            let mut absent = oid(17)?.as_bytes().to_vec();
+            absent[width - 1] = 1;
+            assert!(!names.contains(Oid::from_bytes(hash, &absent).map_err(crate::Error::from)?)?);
+            assert_eq!(names.page_reads, 3);
             for row in (0..65536).step_by(769) {
                 assert!(index.find(oid(row)?)?.is_some());
             }

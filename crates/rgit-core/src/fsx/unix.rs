@@ -192,6 +192,9 @@ impl<'a> DirCache<'a> {
             None => self.root.lstat(path),
         }
     }
+
+    /// [`Self::lstat_held`] that checks every edge of the prefix again.
+    #[cfg(any(test, not(target_os = "macos")))]
     pub(crate) fn lstat(&mut self, path: &[u8]) -> Result<Option<Meta>, Error> {
         match path.iter().rposition(|&b| b == b'/') {
             Some(end) => self.get(&path[..end])?.lstat(&path[end + 1..]),

@@ -1,6 +1,6 @@
 use std::io::{BufRead, Read, Write};
 
-use super::{FilePatch, Hunk};
+use super::{FilePatch, Hunk, Line};
 use crate::{Error, diff::patch_path};
 
 enum Change {
@@ -169,8 +169,8 @@ fn display(
 }
 
 fn display_hunk(out: &mut impl Write, hunk: &Hunk) -> Result<(), Error> {
-    let old = hunk.lines.iter().filter(|line| line.kind != b'+').count();
-    let new = hunk.lines.iter().filter(|line| line.kind != b'-').count();
+    let old = hunk.body.count.old_lines();
+    let new = hunk.body.count.new_lines();
     writeln!(
         out,
         "@@ -{},{} +{},{} @@",
@@ -179,10 +179,10 @@ fn display_hunk(out: &mut impl Write, hunk: &Hunk) -> Result<(), Error> {
         hunk.new + usize::from(new > 0),
         new
     )?;
-    for line in &hunk.lines {
+    for line in hunk.body.lines() {
         out.write_all(&[line.kind])?;
         // Keep repository-controlled escape sequences out of the terminal.
-        let mut pending = line.content.as_slice();
+        let mut pending = line.content;
         while let Some(i) = pending
             .iter()
             .position(|&byte| byte.is_ascii_control() && byte != b'\n' && byte != b'\t')
@@ -202,7 +202,8 @@ fn display_hunk(out: &mut impl Write, hunk: &Hunk) -> Result<(), Error> {
 fn split(hunk: &Hunk) -> Vec<Hunk> {
     let mut boundaries = Vec::new();
     let mut last_change = None;
-    for (i, line) in hunk.lines.iter().enumerate() {
+    let lines: Vec<Line<'_>> = hunk.body.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
         if line.kind != b' ' {
             if let Some(previous) = last_change
                 && i > previous + 1
@@ -215,17 +216,17 @@ fn split(hunk: &Hunk) -> Vec<Hunk> {
     if boundaries.is_empty() {
         return Vec::new();
     }
-    boundaries.push(hunk.lines.len());
+    boundaries.push(lines.len());
     let (mut start, mut old, mut new) = (0, hunk.old, hunk.new);
     let mut parts = Vec::with_capacity(boundaries.len());
     for end in boundaries {
-        let lines = &hunk.lines[start..end];
+        let lines = &lines[start..end];
         parts.push(Hunk {
             header: Vec::new(),
             number: 0,
             old,
             new,
-            lines: lines.to_vec(),
+            body: lines.iter().copied().collect(),
         });
         old += lines.iter().filter(|line| line.kind != b'+').count();
         new += lines.iter().filter(|line| line.kind != b'-').count();

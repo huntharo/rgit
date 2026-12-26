@@ -1055,6 +1055,47 @@ impl InspectionObjects {
         Ok(result)
     }
 
+    pub(crate) fn local_only(&self) -> bool {
+        self.packed.database().local_only()
+    }
+
+    /// Visit each of `ids` once, all of which must name commits, until
+    /// `visit` answers `false`. Those packed together are read together.
+    pub(crate) fn visit_commits(
+        &mut self,
+        ids: &[crate::store::Oid],
+        mut visit: impl FnMut(crate::store::Oid, &[u8]) -> Result<bool, Error>,
+    ) -> Result<bool, Error> {
+        let mut wanted: std::collections::BTreeSet<_> = ids.iter().copied().collect();
+        let mut failed = None;
+        let together =
+            self.packed
+                .read_packed_commits(&mut wanted, ids.iter().copied(), |id, data| {
+                    match visit(id, data) {
+                        Ok(more) => Ok(more),
+                        Err(error) => {
+                            failed = Some(error);
+                            Ok(false)
+                        }
+                    }
+                })?;
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        if !together {
+            return Ok(false);
+        }
+        for &id in ids {
+            if wanted.remove(&id) {
+                let (kind, data) = self.read(id.into())?;
+                if kind != ObjectKind::Commit || !visit(id, &data)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn read_object(&mut self, id: ObjectId) -> Result<(ObjectKind, Vec<u8>), Error> {
         if id.is_empty_tree() {
             return Ok((ObjectKind::Tree, Vec::new()));

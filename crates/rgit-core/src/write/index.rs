@@ -1965,16 +1965,25 @@ pub(super) fn smudge_racy_entries(
 ///
 /// The files are examined on another thread while the caller plans from the
 /// same rows, whose IDs and modes this never changes.
-pub(super) struct Refresh(Option<std::thread::JoinHandle<Vec<(usize, Stat)>>>);
+pub(super) struct Refresh {
+    worker: Option<std::thread::JoinHandle<Vec<(usize, Stat)>>>,
+    /// Set once nobody wants the answer any more.
+    abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl Refresh {
     /// Copying more rows than this costs more memory than the overlap saves.
     const LIMIT: usize = 1 << 18;
 
     pub(super) fn start(state: &IndexState, (wt, store): stat::Worktree<'_>) -> Self {
+        let abandoned = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
         if state.entries.len() > Self::LIMIT {
-            return Self(None);
+            return Self {
+                worker: None,
+                abandoned,
+            };
         }
+        let stop = abandoned.clone();
         let (entries, hash, modified) = (state.entries.clone(), state.hash, state.modified);
         let (wt, store) = (wt.clone(), store.clone());
         let io = crate::fsx::current_io_scope();
@@ -1986,14 +1995,17 @@ impl Refresh {
                 Some(modified),
                 Some((&wt, &store)),
                 true,
-                |_, _| false,
+                |_, _| stop.load(std::sync::atomic::Ordering::Relaxed),
             )
         });
-        Self(worker.ok())
+        Self {
+            worker: worker.ok(),
+            abandoned,
+        }
     }
 
     pub(super) fn finish(mut self, state: &mut IndexState, worktree: stat::Worktree<'_>) {
-        let judged = self.0.take().and_then(|worker| worker.join().ok());
+        let judged = self.worker.take().and_then(|worker| worker.join().ok());
         let judged = judged.unwrap_or_else(|| stale_entries(state, worktree));
         apply_stats(state, judged);
     }
@@ -2001,7 +2013,9 @@ impl Refresh {
 
 impl Drop for Refresh {
     fn drop(&mut self) {
-        if let Some(worker) = self.0.take() {
+        self.abandoned
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
@@ -2085,6 +2099,8 @@ fn judge_entries(
                         && !entry.assume_valid
                         && !entry.skip_worktree
                         && !entry.intent_to_add
+                        // A refresh settles rows only to give up early.
+                        && !(refresh && settled(i, &entry.path))
                         && (racy.suspects(&entry.stat)
                             || (refresh && racy.outdated(&entry.path, entry.mode, &entry.stat)))
                         && !settled(i, &entry.path)
