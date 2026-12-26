@@ -32,6 +32,7 @@ mod pack_auto_bloat;
 mod pack_auto_bloat_audit;
 mod pack_repack_engine;
 mod pack_repack_engine_audit;
+mod read_path_merge_base_audit;
 mod reftable_interop;
 mod reftable_lifecycle;
 mod status_diff_parallel_bloom_perf;
