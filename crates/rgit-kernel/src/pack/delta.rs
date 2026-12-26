@@ -215,11 +215,13 @@ impl LineTable {
     fn grow(&mut self) -> Result<(), KernelError> {
         let old_len = self.active_len();
         let new_len = old_len.checked_mul(2).ok_or(KernelError::Overflow)?;
-        if new_len > (1 << 22) {
+        if new_len > (1 << 20) {
             return Ok(());
         }
         let mut new_slots = try_vec_filled(new_len, LineSlot::EMPTY)?;
         let new_mask = new_len - 1;
+        let mut new_occupied = 0usize;
+        let mut new_unique = 0usize;
         for &slot in &self.slots[..old_len] {
             if slot.off == LINE_EMPTY {
                 continue;
@@ -228,6 +230,10 @@ impl LineTable {
             for _ in 0..MAX_LINE_PROBES {
                 if new_slots[idx].off == LINE_EMPTY {
                     new_slots[idx] = slot;
+                    new_occupied += 1;
+                    if slot.off != LINE_DUPLICATE {
+                        new_unique += 1;
+                    }
                     break;
                 }
                 idx = (idx + 1) & new_mask;
@@ -235,11 +241,13 @@ impl LineTable {
         }
         self.slots = new_slots;
         self.mask = new_mask;
+        self.occupied = new_occupied;
+        self.unique_cnt = new_unique;
         Ok(())
     }
 
     fn insert(&mut self, hash: u64, off: u32, len: u32) -> Result<(), KernelError> {
-        if self.occupied.saturating_mul(2) >= self.active_len() && self.active_len() < (1 << 22) {
+        if self.occupied.saturating_mul(2) >= self.active_len() && self.active_len() < (1 << 20) {
             self.grow()?;
         }
         let mask = self.mask;

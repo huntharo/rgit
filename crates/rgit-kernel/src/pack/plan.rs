@@ -1331,12 +1331,14 @@ fn enforce_depth_hierarchical(
         if p == NO_PARENT {
             final_depth[u as usize] = 0;
         } else {
-            let d = final_depth[p as usize].saturating_add(1);
-            if d > max_depth {
-                final_parent[u as usize] = root;
-                final_depth[u as usize] = 1;
-            } else {
-                final_depth[u as usize] = d;
+            match final_depth[p as usize].checked_add(1) {
+                Some(d) if d <= max_depth => {
+                    final_depth[u as usize] = d;
+                }
+                _ => {
+                    final_parent[u as usize] = root;
+                    final_depth[u as usize] = 1;
+                }
             }
         }
     }
@@ -1578,7 +1580,7 @@ impl CrossPathViewScratch {
 pub struct CrossPathIndex {
     total_roots: usize,
     top_k: usize,
-    max_hits_per_view: usize,
+    hit_cap_total: usize,
     estimated_memory_bytes: usize,
     budget_capped: bool,
     canon_to_input: Vec<u32>,
@@ -1602,7 +1604,7 @@ impl CrossPathIndex {
             return Ok(Self {
                 total_roots,
                 top_k: config.top_k,
-                max_hits_per_view: 0,
+                hit_cap_total: 0,
                 estimated_memory_bytes: 0,
                 budget_capped: false,
                 canon_to_input: Vec::new(),
@@ -1610,6 +1612,12 @@ impl CrossPathIndex {
                 path_keys: Vec::new(),
             });
         }
+
+        // Include merge top-k slot overhead per indexed root so `estimated_memory_bytes`
+        // accounts for index + radix scratch + top-k merge buffers.
+        let bytes_per_root = CROSS_PATH_BYTES_PER_ROOT
+            .saturating_add(config.top_k.saturating_mul(16))
+            .saturating_add(48);
 
         // Determine deterministic root and hit caps from memory / explicit budgets.
         let mut root_cap = config
@@ -1621,12 +1629,12 @@ impl CrossPathIndex {
 
         if let Some(budget) = config.memory_budget_bytes {
             let min_needed =
-                RADIX_SCRATCH_FIXED_BYTES.saturating_add(CROSS_PATH_BYTES_PER_ROOT * 2);
+                RADIX_SCRATCH_FIXED_BYTES.saturating_add(bytes_per_root.saturating_mul(2));
             if budget < min_needed {
                 return Ok(Self {
                     total_roots,
                     top_k: config.top_k,
-                    max_hits_per_view: 0,
+                    hit_cap_total: 0,
                     estimated_memory_bytes: 0,
                     budget_capped: true,
                     canon_to_input: Vec::new(),
@@ -1636,13 +1644,12 @@ impl CrossPathIndex {
             }
             let avail = budget - RADIX_SCRATCH_FIXED_BYTES;
             let root_budget = avail.saturating_mul(3) / 4;
-            let mem_root_cap = (root_budget / CROSS_PATH_BYTES_PER_ROOT).max(2);
+            let mem_root_cap = (root_budget / bytes_per_root).max(2);
             if mem_root_cap < root_cap {
                 root_cap = mem_root_cap;
                 budget_capped = true;
             }
-            let rem_for_hits =
-                avail.saturating_sub(root_cap.saturating_mul(CROSS_PATH_BYTES_PER_ROOT));
+            let rem_for_hits = avail.saturating_sub(root_cap.saturating_mul(bytes_per_root));
             let mem_hit_cap = rem_for_hits / core::mem::size_of::<CrossPathHit>();
             if mem_hit_cap < hit_cap_total {
                 hit_cap_total = mem_hit_cap;
@@ -1653,7 +1660,7 @@ impl CrossPathIndex {
             return Ok(Self {
                 total_roots,
                 top_k: config.top_k,
-                max_hits_per_view: 0,
+                hit_cap_total: 0,
                 estimated_memory_bytes: 0,
                 budget_capped: true,
                 canon_to_input: Vec::new(),
@@ -1675,6 +1682,9 @@ impl CrossPathIndex {
                 .cmp(&ra.sketch.size)
                 .then_with(|| ra.recency.cmp(&rb.recency))
                 .then_with(|| ra.oid.cmp(&rb.oid))
+                .then_with(|| ra.path.cmp(rb.path))
+                .then_with(|| ra.sketch.cmp(&rb.sketch))
+                .then_with(|| ra.role.cmp(&rb.role))
                 .then_with(|| a.cmp(&b))
         });
         order.truncate(root_cap);
@@ -1688,30 +1698,36 @@ impl CrossPathIndex {
             path_keys.push(compute_path_keys(r.path));
         }
 
-        let max_hits_per_view = if hit_cap_total == usize::MAX {
-            usize::MAX
-        } else {
-            hit_cap_total / CROSS_PATH_VIEWS
-        };
         let planned_hit_bytes = if hit_cap_total == usize::MAX {
             0
         } else {
             hit_cap_total.saturating_mul(core::mem::size_of::<CrossPathHit>())
         };
         let estimated_memory_bytes = RADIX_SCRATCH_FIXED_BYTES
-            .saturating_add(indexed.saturating_mul(CROSS_PATH_BYTES_PER_ROOT))
+            .saturating_add(indexed.saturating_mul(bytes_per_root))
             .saturating_add(planned_hit_bytes);
 
         Ok(Self {
             total_roots,
             top_k: config.top_k,
-            max_hits_per_view,
+            hit_cap_total,
             estimated_memory_bytes,
             budget_capped,
             canon_to_input: order,
             sketches,
             path_keys,
         })
+    }
+
+    #[inline]
+    fn max_hits_for_view(&self, view_id: usize) -> usize {
+        if self.hit_cap_total == usize::MAX {
+            usize::MAX
+        } else {
+            let base = self.hit_cap_total / CROSS_PATH_VIEWS;
+            let extra = usize::from(view_id < (self.hit_cap_total % CROSS_PATH_VIEWS));
+            base + extra
+        }
     }
 
     pub const fn num_views(&self) -> usize {
@@ -1747,7 +1763,11 @@ impl CrossPathIndex {
     ) -> Result<(Vec<CrossPathHit>, CrossPathViewStats), KernelError> {
         let mut vstats = CrossPathViewStats::default();
         let n = self.sketches.len();
-        if n < 2 || view_id >= CROSS_PATH_VIEWS || self.max_hits_per_view == 0 {
+        let view_hit_cap = self.max_hits_for_view(view_id);
+        if n < 2 || view_id >= CROSS_PATH_VIEWS || view_hit_cap == 0 {
+            if n >= 2 && view_id < CROSS_PATH_VIEWS && self.hit_cap_total == 0 {
+                vstats.hit_budget_capped = true;
+            }
             return Ok((Vec::new(), vstats));
         }
 
@@ -1822,7 +1842,7 @@ impl CrossPathIndex {
                 if let Some(hit) =
                     score_cross_path_pair(&self.sketches, u, v, path_bonus, &mut vstats)
                 {
-                    if out_hits.len() >= self.max_hits_per_view {
+                    if out_hits.len() >= view_hit_cap {
                         vstats.hit_budget_capped = true;
                         return Ok((out_hits, vstats));
                     }
@@ -2170,6 +2190,9 @@ pub fn accept_cross_path_edges(
             .cmp(&ra.sketch.size)
             .then_with(|| ra.recency.cmp(&rb.recency))
             .then_with(|| ra.oid.cmp(&rb.oid))
+            .then_with(|| ra.path.cmp(rb.path))
+            .then_with(|| ra.sketch.cmp(&rb.sketch))
+            .then_with(|| ra.role.cmp(&rb.role))
             .then_with(|| a.cmp(&b))
     });
 
